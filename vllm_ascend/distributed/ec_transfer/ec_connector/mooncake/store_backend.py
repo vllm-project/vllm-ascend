@@ -10,20 +10,9 @@ import traceback
 from concurrent.futures import Future
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
-    MooncakeEmbeddingStoreBackend,
-    _StoreSave,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
-    make_embedding_key,
-)
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
-    EmbeddingStoreError,
-    EmbeddingStoreOperationError,
-)
 from vllm.distributed.mooncake_store import DEFAULT_TENANT_ID, MooncakeStoreConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
@@ -32,6 +21,27 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.memory import Asc
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client import AscendMooncakeEmbeddingStoreClient
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
 from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
+        MooncakeEmbeddingStoreBackend,
+        _StoreSave,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+    )
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.backend import (
+        MooncakeEmbeddingStoreBackend,
+        _StoreSave,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (
+        EmbeddingStoreError,
+        EmbeddingStoreOperationError,
+    )
 
 
 def use_store_independent_te() -> bool:
@@ -116,10 +126,7 @@ def create_ascend_mooncake_embedding_store_client(
     except ImportError as error:
         raise ImportError("Install mooncake with Store support to enable cross_encoder_cache.") from error
 
-    if vllm_version_is("0.34.0"):
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import rdma_utils
-    else:
-        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
     store = MooncakeDistributedStore()
     local_hostname = rdma_utils.get_requester_local_hostname(get_ip())

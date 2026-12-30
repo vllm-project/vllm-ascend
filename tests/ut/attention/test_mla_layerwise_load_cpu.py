@@ -43,6 +43,9 @@ def make_pool(has_load):
     worker = SimpleNamespace(
         current_layer=3,
         num_layers=4,
+        pp_size=1,
+        use_block_key_layerwise=False,
+        _enable_early_tail_save=False,
         use_kvpp=False,
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],
         layer_load_tasks=[[], [], [], [object()] if has_load else []],
@@ -56,7 +59,8 @@ def make_pool(has_load):
         "is_kv_save_role": lambda *_: True,
         "logger": Mock(),
     }
-    worker.wait_for_layer_load = MethodType(load(POOL, "wait_for_layer_load", scope, "LayerwiseKVPoolWorker"), worker)
+    for name in ("_get_num_local_layers", "wait_for_layer_load"):
+        setattr(worker, name, MethodType(load(POOL, name, scope, "LayerwiseKVPoolWorker"), worker))
     return worker, event, tracked_event
 
 
@@ -69,7 +73,7 @@ def make_forward(path, batch, wait):
         num_decode_tokens=decode_tokens,
         num_decodes=int(decode_tokens > 0),
         num_prefills=int(prefill_tokens > 0),
-        uses_pcp_sharded_layout=False,
+        pcp_partitioned=False,
         external_flashmla=None,
         slot_mapping=torch.arange(tokens),
         decode=SimpleNamespace(cos=torch.zeros(tokens, 2), sin=torch.zeros(tokens, 2)),
@@ -122,11 +126,13 @@ def make_forward(path, batch, wait):
         execution_order.append("cache_access")
         writes.append(kind)
 
-    def decode(*_args):
+    def decode(*_args, projected_q=None):
+        assert projected_q is None
         record_write("decode")
         return decode_result(None, None, *cache)
 
-    def prefill(*_args):
+    def prefill(*_args, projected_q=None):
+        assert projected_q is None
         record_write("prefill")
         return prefill_result(None, None, *cache, None)
 
@@ -135,8 +141,12 @@ def make_forward(path, batch, wait):
         q = torch.zeros(hidden.shape[0], 1, 2)
         return q, q.clone(), None
 
+    class BaseLayerWithLoRA:
+        pass
+
     scope = {
         "torch": torch,
+        "BaseLayerWithLoRA": BaseLayerWithLoRA,
         "_EXTRA_CTX": SimpleNamespace(num_tokens=tokens),
         "MLAPO_MAX_SUPPORTED_TOKENS": 16,
         "wait_for_kv_layer_from_connector": connector_wait,
@@ -160,10 +170,8 @@ def make_forward(path, batch, wait):
         fa_quant_layer=False,
         enable_mlapo=path == "fused",
         use_mla_rope=True,
-        enable_kv_nz=False,
         use_pcp=False,
         use_dcp=False,
-        pcp_enabled=False,
         dcp_enabled=False,
         is_pcp_decode_sharded=False,
         layerwise_kv_cache_hook=None,
@@ -308,11 +316,12 @@ def test_ascend_store_saves_only_at_layer_end(block_key_hybrid, can_put, use_lay
         _finish_attention_window=lambda: order.append("finish"),
     )
     worker_scope = {"cast": lambda _, value: value, "KVCacheStoreLayerSendingThreadBase": object}
-    for name in ("_submit_layer_save", "save_kv_layer"):
+    for name in ("_get_num_local_layers", "_submit_layer_save", "save_kv_layer"):
         setattr(worker, name, MethodType(load(POOL, name, worker_scope, "LayerwiseKVPoolWorker"), worker))
     connector = SimpleNamespace(
         use_layerwise=use_layerwise,
         can_put=can_put,
+        shared_pool_enabled=False,
         connector_worker=worker,
         _get_connector_metadata=lambda: object(),
     )
@@ -387,7 +396,6 @@ def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
     }
     impl = SimpleNamespace(
         fa_quant_layer=False,
-        enable_kv_nz=False,
         kv_lora_rank=2,
         qk_rope_head_dim=2,
         num_heads=1,

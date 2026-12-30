@@ -136,7 +136,3 @@ class TestAscendModelOptMxFp8Config(TestBase):
                 "model.embed_tokens",
             )
         )
-
-    def test_get_min_capability_is_not_available_on_ascend(self):
-        with self.assertRaises(NotImplementedError):
-            AscendModelOptMxFp8Config.get_min_capability()

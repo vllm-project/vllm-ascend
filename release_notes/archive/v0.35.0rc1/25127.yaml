@@ -1,0 +1,5 @@
+pr: 25127
+entries:
+  - category: feature
+    text: Enable prefill context parallelism for supported A3 FA3 attention layers with unquantized KV.
+    hardware: [A3]

@@ -11,9 +11,13 @@ metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 Draft configuration and quantization metadata use upstream normalization.
 """
 
+from copy import copy
+
 import torch.nn.functional as F
 from torch import nn
+from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
+from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase
 from vllm.model_executor.models.qwen3_dflash import (
     DFlashQwen3Attention,
     DFlashQwen3DecoderLayer,
@@ -25,6 +29,7 @@ from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.utils import maybe_trans_nz
 
 PREFIX = "language_model.model.dspark."
 MXFP8_GROUP_SIZE = 32
@@ -135,22 +140,28 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
         nn.Module.__init__(self)
         self.hidden_size = config.hidden_size
         sliding_window, causal = _resolve_layer_attention(config, layer_idx)
-        self.self_attn = DFlashQwen3Attention(
-            hidden_size=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            num_kv_heads=config.num_key_value_heads,
-            rope_parameters=dict(config.rope_parameters),
-            max_position=config.max_position_embeddings,
-            head_dim=config.head_dim,
-            rms_norm_eps=config.rms_norm_eps,
-            attention_bias=False,
-            sliding_window=sliding_window,
-            causal=causal,
-            is_neox_style=True,
-            cache_config=cache_config,
-            quant_config=quant_config,
-            prefix=f"{prefix}.self_attn",
-        )
+        # DSpark retains the target ModelConfig for layer offsets and vocabulary.
+        # Expose the actual draft only while constructing its attention layers,
+        # so backend selection does not depend on the loader's model tag.
+        attn_config = copy(vllm_config)
+        attn_config.model_config = vllm_config.speculative_config.draft_model_config
+        with set_current_vllm_config(attn_config, prefix=prefix):
+            self.self_attn = DFlashQwen3Attention(
+                hidden_size=config.hidden_size,
+                num_heads=config.num_attention_heads,
+                num_kv_heads=config.num_key_value_heads,
+                rope_parameters=dict(config.rope_parameters),
+                max_position=config.max_position_embeddings,
+                head_dim=config.head_dim,
+                rms_norm_eps=config.rms_norm_eps,
+                attention_bias=False,
+                sliding_window=sliding_window,
+                causal=causal,
+                is_neox_style=True,
+                cache_config=cache_config,
+                quant_config=quant_config,
+                prefix=f"{prefix}.self_attn",
+            )
         self.self_attn.q_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.self_attn.k_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.mlp = MiniMaxM3MLP(
@@ -170,6 +181,18 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         config = self.config
+        if self.use_aux_hidden_state:
+            # Keep DFlash's input width and checkpoint prefix, but shard the FC output across TP.
+            self.fc: LinearBase = ColumnParallelLinear(
+                self.fc.input_size,
+                self.fc.output_size,
+                bias=False,
+                return_bias=False,
+                params_dtype=self.fc.params_dtype,
+                quant_config=self.quant_config,
+                prefix=self.fc.prefix,
+                gather_output=True,
+            )
         for name, choice in (
             ("hidden_norm", getattr(config, "dspark_hidden_norm_type", "gemma")),
             ("norm", getattr(config, "dspark_final_norm_type", "gemma")),
@@ -183,6 +206,12 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         # Native MXFP8 projections retain their packed weights and scales.
         if self.quant_config is None:
             super()._build_fused_kv_buffers()
+
+    def context_kv_modules(self) -> list[nn.Module]:
+        # The quantized writer reads packed per-layer weights without fused buffers.
+        if self.quant_config is not None:
+            return [self]
+        return super().context_kv_modules()
 
     def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mapping=None):
         # Use the actual norm modules (including Gemma's +1) and assign RoPE's
@@ -227,6 +256,11 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        weight = self.model.markov_head.markov_w2.weight
+        weight.data = maybe_trans_nz(weight.data)
 
     def load_weights(self, weights):
         normalized = iter_draft_weights(weights, self.config.to_dict())

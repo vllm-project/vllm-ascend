@@ -1,0 +1,6 @@
+pr: 24348
+entries:
+  - category: bugfix
+    text: EPLB rebalancing no longer treats idle DP replicas as empty on MoE models served through MC2-based paths; the expert load their experts execute for the busy ranks now reaches the load window, so rearrangement decisions reflect the whole group.
+  - category: config
+    text: With data_parallel_size > 1, an eplb_config.load_collection_phase value other than "all" is forced back to "all" with a startup warning; phase-filtered load collection is not supported on data-parallel deployments yet.

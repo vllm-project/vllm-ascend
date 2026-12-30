@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4Exp QSA has one fused Ascend execution path."""
+"""Qwen4Exp QSA capability-gated execution paths."""
 
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.qwen4_exp import capabilities
 from vllm_ascend.models.qwen4_exp import qsa as ascend_qsa
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_a2_qsa_requires_the_full_bundle(monkeypatch, available) -> None:
+    monkeypatch.setattr(capabilities, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    monkeypatch.setattr(capabilities, "_QSA_KERNEL_BUNDLE_AVAILABLE", available)
+    assert capabilities.use_qsa_hotpath.__wrapped__() is available
 
 
 def _make_indexer() -> ascend_qsa.AscendQSAIndexer:
@@ -29,6 +39,24 @@ def _select_metadata() -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize(("enabled", "expected"), [(True, 515), (False, 2051)])
+def test_indexer_output_width_follows_hotpath_capability(monkeypatch, enabled, expected) -> None:
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: enabled)
+    assert _make_indexer().output_width == expected
+
+
+def test_main_kv_store_falls_back_without_hotpath(monkeypatch) -> None:
+    key = torch.zeros(2, 1, 4)
+    cache = torch.zeros(1, 2, 1, 4)
+    check = ascend_qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store
+
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: False)
+    assert not check(key, key, cache, 2, False)
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: True)
+    assert check(key, key, cache, 2, False)
+    assert check(key[:, 0], key[:, 0], cache, 2, False)
+
+
 def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
     sentinel = torch.zeros(1, 2051, dtype=torch.int32)
     calls: list[tuple] = []
@@ -41,6 +69,7 @@ def test_select_always_uses_cann_lightning_v2(monkeypatch) -> None:
         return sentinel
 
     monkeypatch.setattr(ascend_qsa, "qsa_select_paged_tokens_lightning_v2", lightning)
+    monkeypatch.setattr(ascend_qsa, "use_qsa_hotpath", lambda: False)
     result = _make_indexer()._select(torch.zeros(1, 4, 128), metadata, None)
 
     assert result is sentinel

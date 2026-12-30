@@ -86,7 +86,7 @@ def _qli(
         qs,
         ks,
         topk,
-        1,
+        5,  # CANN MXFP4 mode
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
@@ -325,8 +325,11 @@ def write_index_cache(
     cache: tuple[torch.Tensor, torch.Tensor] | list[torch.Tensor],
     coordinates: torch.Tensor,
     values: torch.Tensor,
-) -> None:
-    write_mxfp4_indexer_cache(values, coordinates, cache[0], cache[1])
+    *,
+    dense_query: tuple[torch.Tensor, torch.Tensor] | None = None,
+    folded: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    return write_mxfp4_indexer_cache(values, coordinates, cache[0], cache[1], dense_query=dense_query, folded=folded)
 
 
 class MixedQuantPackedCacheOps:

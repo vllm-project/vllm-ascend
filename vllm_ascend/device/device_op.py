@@ -55,12 +55,77 @@ else:
     triton_q_rms = None  # type: ignore
 
 
+# Per-step log positions and per-head SSMax slope and bias.
+SSMaxInputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _mistral_ssmax(query: torch.Tensor, ssmax: SSMaxInputs) -> torch.Tensor:
+    """Match upstream SSMaxScaling.forward, including rounding in the query dtype."""
+    log_positions, weight, bias = ssmax
+    scale = (
+        log_positions.to(query.dtype)[:, None, None] * weight.to(query.dtype)[:, None] + bias.to(query.dtype)[:, None]
+    )
+    return query * scale
+
+
+def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre):
+    residual = hc_post(x, residual, mixes.post, mixes.comb)
+    if hc_pre is None:
+        # Keep the original FFN Post / next-layer Attention Pre execution order.
+        return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
+    hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
+    return (residual, norm(hidden), post, comb, pre), None, None
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
+    _hc_post_pre_norm = None
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # FIXME: Implement Mistral Large 4 support for other Ascend devices.
+        raise NotImplementedError("ONLY Ascend 950 (A5) is currently supported for Mistral Large 4.")
 
     @staticmethod
     def get_indexer_metadata_op():
@@ -191,6 +256,72 @@ class BaseDeviceAdaptor:
             qli_metadata,
             topk,
         )
+
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Return mHC outputs, optional FP32 router input and optional packed QKV."""
+        # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
+        if (
+            # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
+            is_disaggregated
+            or x.shape[0] == 0
+            or residual.shape[1:] != (4, 5120)
+            or iterations < 1
+            or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16)
+        ):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        op = cls._hc_post_pre_norm
+        if op is None:
+            # Resolve lazily after device setup. Do not cache a missing registration.
+            from vllm_ascend.utils import enable_custom_op
+
+            if not enable_custom_op() or (op := getattr(torch.ops._C_ascend, "npu_hc_post_pre_norm", None)) is None:
+                return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+            cls._hc_post_pre_norm = op
+
+        bias_loaded = getattr(norm, "bias_loaded", False)
+        hidden, fp32, residual, post, comb, pre = op(
+            x,
+            residual,
+            mixes.post,
+            mixes.comb,
+            mixes.pre,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            hc_sinkhorn_iters=iterations,
+            hc_eps=hc_eps,
+            hc_norm_eps=norm_eps,
+            ffn_norm_eps=norm.variance_epsilon,
+            return_fp32=return_fp32 and not bias_loaded,
+        )
+        if bias_loaded:
+            # Match AscendRMSNorm: add the bias in BF16 before widening for routing.
+            hidden.add_(norm.bias)
+            if return_fp32:
+                fp32 = hidden.float()
+        return (residual, hidden, post, comb, pre), fp32, None
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"] | None:
@@ -779,7 +910,8 @@ class BaseDeviceAdaptor:
             rope_head_dim=rope_head_dim,
         )
         use_kimi_path = sfa_impl.is_kimi_k31 or packed_query is not None
-        if use_kimi_path or return_lse or rope_head_dim == 0:
+        use_glm_path = getattr(sfa_impl, "use_glm_int8_qsfa", False) is True
+        if use_kimi_path or return_lse or rope_head_dim == 0 or use_glm_path:
             # Kimi requires the LSE path to trim trailing invalid candidates.
             return torch.ops._C_ascend.npu_kv_quant_sparse_flash_attention_vllm(
                 **kwargs, return_softmax_lse=use_kimi_path or return_lse
@@ -1024,6 +1156,8 @@ class BaseDeviceAdaptor:
         scale: float,
         prebuilt_meta,
         fused_fwd,
+        *,
+        disable_recompute: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
@@ -1066,7 +1200,7 @@ class BaseDeviceAdaptor:
             use_qk_l2norm_in_kernel=True,
             use_beta_sigmoid_in_kernel=False,
             allow_neg_eigval=False,
-            disable_recompute=False,
+            disable_recompute=disable_recompute,
             state_v_first=True,
         )
         if keep_meta is not None:
@@ -1076,8 +1210,20 @@ class BaseDeviceAdaptor:
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -1156,6 +1302,190 @@ class BaseDeviceAdaptor:
 
 class A5DeviceAdaptor(BaseDeviceAdaptor):
     native_dcp_indexer = True
+    _mega_mhc_ops = None
+
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        return_fp32: bool = False,
+        is_disaggregated: bool = False,
+        deepgemm_enabled: bool = False,
+        can_pack_qkv=None,
+    ):
+        """Use DeepGEMM on A5, with optional packed QKV output."""
+        if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
+            return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
+        if cls._mega_mhc_ops is None:
+            from vllm_ascend.models.deepseek_v41.mega_mhc import mega_mhc, mega_mhc_qkv
+
+            cls._mega_mhc_ops = (mega_mhc, mega_mhc_qkv)
+        mega_mhc, mega_mhc_qkv = cls._mega_mhc_ops
+        args = (
+            x,
+            residual,
+            mixes.pre,
+            mixes.post,
+            mixes.comb,
+            projection,
+            scale,
+            base,
+            norm.weight,
+            norm_eps,
+            hc_eps,
+            iterations,
+        )
+        if can_pack_qkv is not None and can_pack_qkv(x):
+            residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
+            return (residual, hidden, post, comb, pre), None, (activation, qkv_scale)
+        return mega_mhc(*args), None, None
+
+    @staticmethod
+    def mistral_mla_query(
+        query: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        ssmax: SSMaxInputs | None,
+        *,
+        qk_nope_head_dim: int,
+        qk_rope_head_dim: int,
+        use_rope: bool,
+        decode_only: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens, heads, _ = query.shape
+        # TODO: Benchmark tokens * local heads as a decode limit for larger batches at high TP.
+        if (
+            decode_only
+            and use_rope
+            and ssmax is not None
+            and cos is not None
+            and sin is not None
+            and qk_nope_head_dim == qk_rope_head_dim == 64
+            and 0 < tokens <= 16
+            and 0 < heads <= 64
+            and query.is_contiguous()
+            and query.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] == sin.shape[-1] == qk_rope_head_dim
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_q import ssmax_split_rope
+
+            return ssmax_split_rope(query, *ssmax, cos, sin)
+        # TODO: Generalize the fused query kernel beyond the 64 + 64 NoPE/RoPE split.
+        # Fall back for prefill, mixed or empty batches, disabled RoPE or SSMax, or other splits.
+        # Fusion requires contiguous BF16 Q with 1 to 16 tokens and 1 to 64 local heads, plus both
+        # BF16 RoPE tables with one 64-wide row per token and unit last stride.
+        else:
+            rotated = False
+            # Rotate or pad before SSMax to preserve the upstream intermediate rounding.
+            if not use_rope:
+                query = F.pad(query, (0, qk_rope_head_dim))
+            elif cos is not None and sin is not None:
+                from vllm_ascend.ops.rotary_embedding import apply_mla_rope
+
+                rope = query[..., qk_nope_head_dim:]
+                query[..., qk_nope_head_dim:] = apply_mla_rope(rope, cos, sin)
+                rotated = True
+
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+
+            q_nope, q_pe = query.split([qk_nope_head_dim, qk_rope_head_dim], dim=-1)
+            return q_nope, q_pe.contiguous() if rotated else q_pe
+
+    @staticmethod
+    def mistral_mla_key_rope(
+        kv: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        kv_lora_rank: int,
+        cache_dtype: torch.dtype | int,
+        full_decode: bool,
+    ) -> torch.Tensor:
+        qk_rope_head_dim = kv.shape[-1] - kv_lora_rank
+        tokens = kv.shape[0]
+        # TODO: Benchmark FULL graph replay above 128 decode tokens before raising the limit.
+        if (
+            full_decode
+            and cache_dtype == torch.float8_e4m3fn
+            and kv_lora_rank == 512
+            and qk_rope_head_dim == 64
+            and 0 < tokens <= 128
+            and kv.is_contiguous()
+            and kv.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and cos.shape[0] == sin.shape[0] == tokens
+        ):
+            from vllm_ascend.ops.triton.mistral.mla_k_rope import slice_k_rope
+
+            return slice_k_rope(kv, cos, sin)
+        # TODO: Generalize fused key RoPE beyond the 512 + 64 KV split.
+        # Fall back for eager or PIECEWISE execution, prefill, mixed or empty batches,
+        # non-E4M3 caches or other KV splits. Fusion requires contiguous BF16 KV with
+        # 1 to 128 tokens and BF16 cos/sin with one row per token.
+        else:
+            rope_in = kv[..., kv_lora_rank:]
+            return torch_npu.npu_interleave_rope(rope_in, cos, sin)
+
+    @staticmethod
+    def mistral_indexer_query(
+        query: torch.Tensor,
+        weights: torch.Tensor | None,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        ssmax: SSMaxInputs | None,
+        *,
+        rope_dim: int,
+        allow_fusion: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Preserve absent score weights on the query-only path."""
+        tokens, heads, head_dim = query.shape
+        # TODO: Check JIT costs for more score weight row strides with unit last stride.
+        if (
+            allow_fusion
+            and weights is not None
+            and ssmax is not None
+            and tokens > 0
+            and (heads, head_dim) == (32, 128)
+            and query.is_contiguous()
+            and query.dtype == weights.dtype == cos.dtype == sin.dtype == torch.bfloat16
+            and weights.shape == (tokens, heads)
+            and (weights.is_contiguous() or weights.stride() == (head_dim + heads, 1))
+            and cos.shape[0] == sin.shape[0] == tokens
+            and cos.shape[-1] in (32, 64)
+            and sin.shape[-1] in (32, 64)
+            and cos.stride(-1) == sin.stride(-1) == 1
+        ):
+            from vllm_ascend.ops.triton.mistral.indexer_q import fused_indexer_query
+
+            return fused_indexer_query(query, weights, *ssmax, cos, sin)
+        # TODO: Adapt head tiling and score weight packing to other indexer head counts.
+        # Query-only calls fall back. Fusion requires sparse C8, an FP8 E4M3 cache,
+        # 64-wide RoPE, unfused SSMax, PCP = DCP = 1 and a nonempty batch.
+        # Fusion also requires contiguous BF16 Q [T, 32, 128], BF16 weights [T, 32] with
+        # contiguous layout or strides (160, 1), and BF16 cos/sin with T rows, width 32 or 64
+        # and unit last stride.
+        else:
+            from vllm_ascend.ops.rotary_embedding import apply_indexer_rope
+
+            # The indexer scales before RoPE and keeps its interleaved layout.
+            if ssmax is not None:
+                query = _mistral_ssmax(query, ssmax)
+            return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
@@ -1353,7 +1683,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             hidden_states, dynamic_scale = torch_npu.npu_dynamic_mx_quant(
                 hidden_states,
                 dst_type=act_quant_type,
-                scale_alg=get_dynamic_mx_quant_scale_alg(),
+                scale_alg=get_dynamic_mx_quant_scale_alg(dst_type=act_quant_type),
             )
 
         return hidden_states, A5DeviceAdaptor.maybe_normalize_mxfp_scale_layout(dynamic_scale)
@@ -2081,6 +2411,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         scale: float,
         prebuilt_meta,
         fused_fwd,
+        *,
+        disable_recompute: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
@@ -2143,8 +2475,20 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return output, final_state
 
     @staticmethod
-    def fused_gdn_gating(A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor):
-        return fused_gdn_gating_patch(A_log, a, b, dt_bias)
+    def fused_gdn_gating(
+        A_log: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        dt_bias: torch.Tensor,
+        output_raw_beta: bool = False,
+    ):
+        return fused_gdn_gating_patch(
+            A_log,
+            a,
+            b,
+            dt_bias,
+            output_raw_beta=output_raw_beta,
+        )
 
     @staticmethod
     def split_qkv_rmsnorm_rope(
@@ -2183,6 +2527,26 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
 
 class Ascend310PDeviceAdaptor(BaseDeviceAdaptor):
+    @classmethod
+    def megamhc(
+        cls,
+        x,
+        residual,
+        mixes,
+        projection,
+        scale,
+        base,
+        norm,
+        norm_eps,
+        hc_eps,
+        iterations,
+        *,
+        hc_post,
+        hc_pre=None,
+        **kwargs,
+    ):
+        return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
+
     @classmethod
     def reshape_and_cache(
         cls,

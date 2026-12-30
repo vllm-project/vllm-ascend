@@ -8,10 +8,10 @@
 
     The official [CANN Installation Resources](https://www.hiascend.com/cann/download) are the authoritative installation reference.
 
-    ???+ important "The example commands are for A2 only"
+    ???+ important "The example commands are for Atlas A2 products only"
 
-        The commands below are for reference and install 910B Ops, which applies
-        only to A2. For other hardware, including 950DT Products, use the matching
+        The commands below are for reference and install the Ops package for Atlas A2 products, which applies
+        only to Atlas A2 products. For other hardware, including 950DT Products, use the matching
         Ops package according to the official guide.
 
     The commands below use the default CANN and NNAL installation paths. If you install either component in a non-default directory, source the corresponding `set_env.sh` from the actual installation directory.
@@ -28,19 +28,19 @@
         pip3 install attrs numpy decorator sympy cffi pyyaml pathlib2 psutil protobuf scipy requests absl-py wheel typing_extensions
 
         # Download and install the CANN package.
-        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_cann_version }}/Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -i)".run
-        chmod +x ./Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -i)".run
-        ./Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -i)".run --full
+        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_cann_version }}/Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -m)".run
+        chmod +x ./Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -m)".run
+        ./Ascend-cann-toolkit_{{ release_cann_version }}_linux-"$(uname -m)".run --full
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
         export ASCEND_TOOLKIT_HOME="${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}"
 
-        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_cann_version }}/Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -i)".run
-        chmod +x ./Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -i)".run
-        ./Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -i)".run --install
+        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_cann_version }}/Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -m)".run
+        chmod +x ./Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -m)".run
+        ./Ascend-cann-910b-ops_{{ release_cann_version }}_linux-"$(uname -m)".run --install
 
-        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_nnal_version }}/Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -i)".run
-        chmod +x ./Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -i)".run
-        ./Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -i)".run --install
+        wget --header="Referer: https://www.hiascend.com/" https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%20{{ release_nnal_version }}/Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -m)".run
+        chmod +x ./Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -m)".run
+        ./Ascend-cann-nnal_{{ release_nnal_version }}_linux-"$(uname -m)".run --install
 
         source /usr/local/Ascend/nnal/atb/set_env.sh
         ```

@@ -27,7 +27,7 @@ You can get the default [fusion pass list](https://www.hiascend.com/document/det
 
 ## Custom fusion pass
 
-Users can register a custom graph fusion pass in npugraph_ex to modify PyTorch FX graphs. The registration relies on the register_replacement API.
+Users can register a custom graph fusion pass in npugraph_ex to modify PyTorch FX graphs. The registration relies on the `register_replacement` API.
 
 Below is the declaration of this API and a demo of its usage.
 

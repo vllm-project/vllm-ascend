@@ -33,10 +33,10 @@ model:
     OMP_PROC_BIND: "false"
     OMP_NUM_THREADS: "1"
     PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
-    VLLM_USE_MODELSCOPE: "True"
 
 variants:
   default:
+    hub: modelscope
     model_id: "Eco-Tech/Qwen3-Coder-30B-A3B-Instruct-w8a8"
     precision: int8
     label: "W8A8 (Ascend A3)"
@@ -51,6 +51,7 @@ variants:
       - "ascend"
     description: "W8A8 checkpoint published by Eco-Tech on ModelScope; served with the Ascend quantization method."
   bf16:
+    hub: modelscope
     precision: bf16
     vram_minimum_gb: 74
     supported_hardware: [ascend_910c]

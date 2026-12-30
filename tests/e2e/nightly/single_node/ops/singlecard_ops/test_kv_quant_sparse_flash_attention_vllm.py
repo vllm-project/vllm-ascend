@@ -740,7 +740,28 @@ def _check_a5_packed_qsfa_address_precompute(
 @pytest.mark.parametrize("return_lse", (False, True))
 @torch.inference_mode()
 def test_rope_graph_capture_replay(dtype, rope_dim, return_lse):
-    case = CASES[1]
+    _check_rope_graph_capture_replay(CASES[1], dtype, rope_dim, return_lse)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="The packed INT8 KV workspace is used on A2/A3.",
+)
+@pytest.mark.parametrize(
+    "case",
+    (
+        RopeCase("tnd_prepared_kv", "TND", "PA_BSND", 64, 1, 512, (64, 64), (1024, 1024)),
+        RopeCase("tnd_prepared_kv_causal_first_row", "TND", "PA_BSND", 64, 1, 512, (512,), (512,)),
+    ),
+    ids=lambda case: case.name,
+)
+@pytest.mark.parametrize("rope_dim", (0, ROPE_DIM))
+@torch.inference_mode()
+def test_rope_prepared_kv_workspace_graph_replay(case, rope_dim):
+    _check_rope_graph_capture_replay(case, torch.bfloat16, rope_dim, return_lse=True)
+
+
+def _check_rope_graph_capture_replay(case, dtype, rope_dim, return_lse):
     inputs = _to_npu(_make_cpu_case(case, dtype, rope_dim, uniform=True))
     _run_custom_op(inputs, return_lse)
     torch.npu.synchronize()
@@ -821,7 +842,7 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
 
     impl = SimpleNamespace(
         is_kimi_k31=False,
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,
         uses_packed_sfa_main_cache=True,
@@ -830,7 +851,9 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
         sfa_qsfa_tile_size=QUANT_TILE_SIZE,
         scale=SCALE_VALUE,
     )
-    metadata = SimpleNamespace(block_size=PAGE_SIZE, block_table=torch.tensor([[0]], dtype=torch.int32).npu())
+    metadata = SimpleNamespace(
+        pcp_partitioned=False, block_size=PAGE_SIZE, block_table=torch.tensor([[0]], dtype=torch.int32).npu()
+    )
     cache = torch.full((1, PAGE_SIZE, 1, packed_dim), 17, dtype=torch.int8).npu()
     expected_cache = cache.cpu()
     packed = torch.cat((quantized.flatten(0, -2), scale_bytes.cpu().flatten(0, -2)), dim=-1)

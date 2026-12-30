@@ -18,7 +18,7 @@ from tests.e2e.common.multi_node.utils import (
 setup_logger()
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_BASE_PATH = "tests/SIT/cases/models/configs/DeepSeek/"
+DEFAULT_CONFIG_BASE_PATH = "tests/SIT/cases/models/configs/GLM/"
 DEFAULT_SERVER_PORT = 8080
 
 
@@ -197,7 +197,9 @@ class MultiNodeConfig:
         master_ip = (
             self.disagg_cfg.master_ip_for_node(self.cur_index, self.nodes) if self.disagg_cfg else self.nodes[0].ip
         )
-        self.proxy_port = get_available_port()
+        # The proxy binds this node's IP (--host), so probe availability on
+        # the same address instead of loopback only.
+        self.proxy_port = get_available_port(host=self.cur_node.ip)
 
         self.envs = DistEnvBuilder(
             cur_node=self.cur_node,
@@ -250,7 +252,7 @@ class MultiNodeConfig:
 class MultiNodeConfigLoader:
     """Load MultiNodeConfig from yaml file."""
 
-    DEFAULT_CONFIG_NAME = "DeepSeek-V3.yaml"
+    DEFAULT_CONFIG_NAME = "GLM5_3-W8A8-A3-dual-nodes.yaml"
 
     @classmethod
     def from_yaml(cls, yaml_path: str | None = None) -> MultiNodeConfig:

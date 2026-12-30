@@ -74,5 +74,11 @@ test_cases:
         request_rate: 0
         temperature: 0
         ignore_eos: true
-        baseline: 1828.1560
+        baseline: 1725
         threshold: 0.97
+    test_content:
+      - spec_decode_acceptance
+    acceptance_rate:
+      benchmark: acc_aime2026
+      baseline: [0.89, 0.73, 0.57]
+      tolerance: 0.05

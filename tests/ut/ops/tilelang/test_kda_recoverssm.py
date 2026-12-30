@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU contracts that do not require compiling the Verify operator."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+import torch
+from vllm.v1.worker import workspace
+
+from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as verify
+
+
+@pytest.fixture
+def case(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _device: SimpleNamespace(cube_core_num=4))
+    workspace.reset_workspace_manager()
+    workspace.init_workspace_manager(torch.device("cpu"))
+    owner = verify.KDAParallelVerify(3, 3, 4, torch.device("cpu"))
+    q, k, v = torch.empty(1, 7, 9, 128, dtype=torch.bfloat16).split(3, dim=2)
+    shape = (3, 3, 4, 128)
+    values = dict(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=torch.empty_like(q),
+        raw_beta=torch.empty(1, 7, 3, dtype=q.dtype),
+        A_log=torch.zeros(3),
+        dt_bias=torch.zeros(384),
+        lower_bound=-5.0,
+        checkpoint_state=torch.empty(5, 3, 128, 128),
+        correction_cache=torch.empty(shape),
+        kg_cache=torch.empty(3, 3, 4, 256, dtype=q.dtype),
+        query_start_loc=torch.tensor([0, 4, 7], dtype=torch.int32),
+        state_indices=torch.ones(2, 4, dtype=torch.int32)[:, 0],
+        spec_query_len=4,
+        out=torch.empty_like(v),
+        decay_cache=torch.empty(shape, dtype=q.dtype),
+        normalized_key_cache=torch.empty(shape, dtype=q.dtype),
+    )
+    setattr(values["correction_cache"], verify.VERIFY_OWNER_ATTRIBUTE, owner)
+    owner.kernel = Mock(layout=owner.layout(values["checkpoint_state"]))
+    yield owner, values
+    workspace.reset_workspace_manager()
+
+
+def test_mixed_projection_strided_beta_launches_without_copy(case):
+    owner, values = case
+    bfg = torch.empty(1, 7, owner.heads * (1 + 2 * verify.HEAD_DIM), dtype=torch.bfloat16)
+    beta = bfg[..., : owner.heads]
+    assert not beta.is_contiguous()
+    values["raw_beta"] = beta
+
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    launch = owner.kernel.executor.return_value
+    launch.assert_called_once()
+    assert launch.call_args.args[4] is beta
+
+
+@pytest.mark.parametrize("record_dtype", [torch.bfloat16, torch.float32])
+def test_verify_reuses_warmup_key_across_batches(case, record_dtype):
+    owner, values = case
+    for name in ("decay_cache", "normalized_key_cache"):
+        values[name] = torch.empty_like(values[name], dtype=record_dtype)
+    owner.register_warmup(bounded=False, record_dtype=record_dtype)
+    keys = tuple(
+        verify.VerifyCompileKey(True, stride, owner.heads * verify.HEAD_DIM, False, record_dtype)
+        for stride in (1, owner.window)
+    )
+    owner.kernel.register_warmup.assert_called_once_with(keys)
+
+    # Split the same seven tokens into two and three requests.
+    values["lower_bound"] = None
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    values["query_start_loc"] = torch.tensor([0, 4, 6, 7], dtype=torch.int32)
+    values["state_indices"] = torch.ones(3, owner.window, dtype=torch.int32)[:, 0]
+    assert verify.kda_recoverssm_verify(**values) is values["out"]
+    assert owner.kernel.executor.call_args_list == [call(keys[1])] * 2
+
+
+@pytest.mark.parametrize("batch", [0, 4])
+def test_dynamic_batch_outside_capacity_skips_executor(case, batch):
+    owner, values = case
+    values["state_indices"] = torch.ones(batch, dtype=torch.int32)
+    values["query_start_loc"] = torch.arange(batch + 1, dtype=torch.int32)
+    assert verify._launch_kda_recoverssm_verify(**values, owner=owner) is None

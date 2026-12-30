@@ -171,6 +171,13 @@ class DeviceMetadataExecutor:
         self._submission_in_flight = False
         self._batch_descriptor = None
 
+    def reset_after_recovery(self) -> None:
+        """Retire failed fences after coordinated device restart and sync."""
+        self._submission_in_flight = False
+        self._has_reuse_fence = False
+        self._batch_descriptor = None
+        self._waited_stages.clear()
+
 
 def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
     if not is_forward_context_available():
@@ -212,6 +219,8 @@ class TargetDeviceMetadata:
 
     @contextmanager
     def build(self, attn_groups, full_graph: bool):
+        from vllm.v1.worker.utils import groups_with_metadata_builders
+
         if self._failed:
             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
         if self.executor.submission_in_flight or self._tasks:
@@ -219,7 +228,7 @@ class TargetDeviceMetadata:
         providers = {
             id(builder): builder
             for groups in attn_groups
-            for group in groups
+            for group in groups_with_metadata_builders(groups)
             for builder in (group.get_metadata_builder(0),)
             if hasattr(builder, "defer_device_metadata")
         }
@@ -252,12 +261,16 @@ class TargetDeviceMetadata:
             self._tasks = ()
             raise
 
-    def finish(self):
+    def wait_for_pending_metadata(self) -> None:
+        """Join submitted producers without releasing the current forward's events."""
         if self.executor.submission_in_flight:
-            # Capture the join too, including any producer without a consumer
-            # in a dummy path. Never globally synchronize the device/host.
             for task in self._tasks:
                 self.executor.wait(task.stage, task.group_id)
+
+    def finish(self):
+        if self.executor.submission_in_flight:
+            # Join any producer without a consumer in a dummy path.
+            self.wait_for_pending_metadata()
             self.executor.release()
         self._tasks = ()
 
@@ -267,3 +280,9 @@ class TargetDeviceMetadata:
         if self.executor.submission_in_flight:
             raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
         self._tasks = ()
+
+    def reset_after_recovery(self) -> None:
+        """Retain persistent buffers/events while retiring failed submissions."""
+        self.executor.reset_after_recovery()
+        self._tasks = ()
+        self._failed = False

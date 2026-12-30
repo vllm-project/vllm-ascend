@@ -1,0 +1,5 @@
+pr: 23727
+entries:
+  - category: bugfix
+    text: Report a Python import error if CANN cannot determine the SoC while loading the Ascend native extension.
+    hardware: [A2, A3]

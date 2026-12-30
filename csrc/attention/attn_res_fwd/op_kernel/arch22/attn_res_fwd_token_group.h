@@ -11,13 +11,13 @@ namespace AttnResFwd {
 
 // Whole-H token groups retain the output owner's original BF16 rows.
 // Host dispatch admits only groups with multiple score workers.
-template <typename D_IN>
-class AttnResFwdTokenGroup {
+template <typename D_IN, typename PrefixLoader = DefaultPrefixLoader>
+class AttnResFwdTokenGroup : private PrefixLoader {
  public:
   __aicore__ inline AttnResFwdTokenGroup(TPipe* pipe, const AttnResFwdTilingData* tiling)
       : pipe_(pipe), tiling_(tiling) {}
 
-  __aicore__ inline void Init(const AttnResFwdInitParams& params, GM_ADDR workspace) {
+  __aicore__ inline void Init(const AttnResFwdInitParams& params, GM_ADDR workspace, GM_ADDR prefixOperand = nullptr) {
     core_ = GetBlockIdx();
     hidden_ = tiling_->hiddenSize;
     rows_ = tiling_->blockCount;
@@ -37,6 +37,9 @@ class AttnResFwdTokenGroup {
     materialized_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.materialized));
     if (tiling_->fusedAdd != 0) {
       addend_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.addend));
+    }
+    if constexpr (PrefixLoader::kEnabled) {
+      this->InitPrefixLoader(prefixOperand);
     }
     if (tiling_->outputNormEps > 0.0f) {
       outputNorm_.SetGlobalBuffer(reinterpret_cast<__gm__ D_IN*>(params.outputNorm));
@@ -232,23 +235,28 @@ class AttnResFwdTokenGroup {
 
   __aicore__ inline void PreparePrefix(uint32_t token, uint32_t start, uint32_t count) {
     const uint64_t offset = static_cast<uint64_t>(token) * hidden_ + start;
-    auto in = ReadRow(prefix_, offset, count);
-    if (tiling_->fusedAdd != 0) {
-      // The dequeued prefix owns one physical buffer. Prefetch addend into
-      // the other while casting prefix, and avoid the redundant BF16 copy.
-      EnqueueRow(addend_, offset, count);
-      CastToFloat(row_, in, count);
-      inQue_.FreeTensor(in);
-      in = inQue_.template DeQue<D_IN>();
-      CastToFloat(acc_, in, count);
-      inQue_.FreeTensor(in);
-      Add(row_, row_, acc_, count);
-      PipeBarrier<PIPE_V>();
-      CastToBf16(rowBf16_, row_, count);
+    if constexpr (PrefixLoader::kEnabled) {
+      this->LoadPrefix(inQue_, prefix_, addend_, offset, count, rowBf16_, row_, acc_);
       WritePrefixRow(prefixOut_, offset, count);
     } else {
-      CopyBf16(rowBf16_, in, count);
-      inQue_.FreeTensor(in);
+      auto in = ReadRow(prefix_, offset, count);
+      if (tiling_->fusedAdd != 0) {
+        // The dequeued prefix owns one physical buffer. Prefetch addend into
+        // the other while casting prefix, and avoid the redundant BF16 copy.
+        EnqueueRow(addend_, offset, count);
+        CastToFloat(row_, in, count);
+        inQue_.FreeTensor(in);
+        in = inQue_.template DeQue<D_IN>();
+        CastToFloat(acc_, in, count);
+        inQue_.FreeTensor(in);
+        Add(row_, row_, acc_, count);
+        PipeBarrier<PIPE_V>();
+        CastToBf16(rowBf16_, row_, count);
+        WritePrefixRow(prefixOut_, offset, count);
+      } else {
+        CopyBf16(rowBf16_, in, count);
+        inQue_.FreeTensor(in);
+      }
     }
     if (tiling_->blockWriteIdx >= 0) {
       const uint64_t bankOffset = static_cast<uint64_t>(token) * tiling_->blockTokenStride +

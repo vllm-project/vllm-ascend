@@ -1,0 +1,4 @@
+pr: 23980
+entries:
+  - category: feature
+    text: Added opt-in HiSparse KV offloading for single-node Qwen3.8-Flash-Next serving with BF16 KV, full decode graphs, and MTP.

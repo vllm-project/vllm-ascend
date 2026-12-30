@@ -57,7 +57,8 @@ class MooncakeSFAHostKV:
         self.registry = MooncakeKVRegistry()
         self.transfer_caches = dict(kv_caches)
         self.hot_caches = {}
-        self.block_size = manager.kv_cache_config.kv_cache_groups[self.main_group_id].kv_cache_spec.block_size
+        main_group = manager.kv_cache_config.kv_cache_groups[self.main_group_id]
+        self.block_size = main_group.block_size
         self.hot_tokens = manager.topk_buffer_size
         for name, layer_id in zip(names, layer_ids):
             if len(kv_caches[name]) != OFFLOAD_KV_CACHE_TUPLE_LEN:
