@@ -1,0 +1,5 @@
+pr: 24649
+entries:
+  - category: bugfix
+    text: Use the CANN RMSNormDynamicQuant operator for DeepSeek V4 W8A8 queries and Kimi K3 W8A8 latent MoE, and remove the conflicting custom registration.
+    hardware: [A2, A3]

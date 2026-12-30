@@ -55,7 +55,6 @@ def runtime(monkeypatch):
     fused_kernel = Mock()
     monkeypatch.setattr(torch.ops.npu, "npu_rms_norm_dynamic_mx_quant", fused_kernel, raising=False)
     int8_kernel = Mock()
-    monkeypatch.setattr(torch.ops._C_ascend, "npu_rms_norm_dynamic_quant", int8_kernel, raising=False)
     config = SimpleNamespace(quant_config=SimpleNamespace(quant_description={}), lora_config=None)
     profile = SimpleNamespace(supports=Mock(return_value=True))
     scheme_cls = type("MXFP8Linear", (), {})
@@ -63,6 +62,7 @@ def runtime(monkeypatch):
         torch=torch,
         nn=nn,
         RMSNorm=NormBase,
+        DeviceOperator=SimpleNamespace(rms_norm_dynamic_quant=int8_kernel),
         KimiRoutedOutputTransform=TransformBase,
         AscendW8A8MXFP8DynamicLinearMethod=scheme_cls,
         _NORM_BIAS_IN_QUANT_DESCRIPTION={},
