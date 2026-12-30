@@ -533,7 +533,7 @@ class AscendEplbState(_eplb_state.EplbState):
         if getattr(eplb_config, "enable_migration_batching", False) is True:
             # TODO: remove this rejection once the sparse worker cycle schedules
             # per-layer migration batches for explicit source slots.
-            raise NotImplementedError("migration_batching_enabled is not supported for Ascend EPLB")
+            raise ValueError("Ascend EPLB does not support eplb_config.enable_migration_batching.")
         self._configured_policy = policy
         super().__init__(parallel_config, device)
         if policy is not None:
@@ -891,23 +891,38 @@ class AscendEplbState(_eplb_state.EplbState):
         if worker is not None and not was_stopping and not getattr(worker, "is_alive", lambda: True)():
             # A dead worker is fail-closed unless its stop path already joined it.
             _raise_if_async_worker_stopped(self)
+
+        close_errors: list[Exception] = []
         policy_process = getattr(self, "policy_process", None)
         if policy_process is not None:
-            policy_process.close()
-            self.policy_process = None
+            try:
+                policy_process.close()
+            except Exception as error:
+                close_errors.append(error)
         policy = getattr(self, "policy", None)
         close_policy = getattr(policy, "close", None)
         if callable(close_policy):
-            close_policy()
-        if worker is None:
-            return
-        worker.join(timeout=timeout)
-        if worker.is_alive():
-            raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
-        for model_state in self.model_states.values():
-            model_state.rebalanced = False
-            model_state.pending_result = None
-        self.async_worker = None
+            try:
+                close_policy()
+            except Exception as error:
+                close_errors.append(error)
+
+        try:
+            if worker is not None:
+                worker.join(timeout=timeout)
+                if worker.is_alive():
+                    raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
+                for model_state in self.model_states.values():
+                    model_state.rebalanced = False
+                    model_state.pending_result = None
+                self.async_worker = None
+        finally:
+            # Drop the closed policy process only after join so a still-running
+            # worker cannot fall back to the shared policy mid-stop.
+            self.policy_process = None
+
+        if close_errors:
+            raise close_errors[0]
 
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""

@@ -1093,6 +1093,58 @@ def test_stop_async_loop_closes_policy_and_accepts_timeout():
     assert model_state.pending_result is None
 
 
+def test_stop_async_loop_joins_even_if_policy_close_fails():
+    state = _shutdown_state()
+    policy_process = MagicMock()
+    policy_process.close.side_effect = RuntimeError("process close failed")
+    policy = MagicMock()
+    observed_policy_process = []
+    alive = {"value": True}
+
+    def join(timeout=None):
+        observed_policy_process.append(state.policy_process)
+        alive["value"] = False
+
+    state.async_worker = SimpleNamespace(is_alive=lambda: alive["value"], join=join)
+    state.policy_process = policy_process
+    state.policy = policy
+    model_state = SimpleNamespace(rebalanced=True, pending_result=object())
+    state.model_states = {"model": model_state}
+
+    with pytest.raises(RuntimeError, match="process close failed"):
+        AscendEplbState.stop_async_loop(state, timeout=0.25)
+
+    policy_process.close.assert_called_once_with()
+    policy.close.assert_called_once_with()
+    assert observed_policy_process == [policy_process]
+    assert state.policy_process is None
+    assert state.async_worker is None
+    assert not model_state.rebalanced
+    assert model_state.pending_result is None
+
+
+def test_stop_async_loop_raises_timeout_when_worker_stays_alive():
+    state = _shutdown_state()
+    worker = SimpleNamespace(is_alive=lambda: True, join=MagicMock())
+    state.async_worker = worker
+    policy_process = MagicMock()
+    policy = MagicMock()
+    state.policy_process = policy_process
+    state.policy = policy
+    model_state = SimpleNamespace(rebalanced=True, pending_result=object())
+    state.model_states = {"model": model_state}
+
+    with pytest.raises(TimeoutError, match="could not be stopped"):
+        AscendEplbState.stop_async_loop(state, timeout=0.25)
+
+    worker.join.assert_called_once_with(timeout=0.25)
+    policy_process.close.assert_called_once_with()
+    policy.close.assert_called_once_with()
+    assert state.policy_process is None
+    assert state.async_worker is worker
+    assert model_state.rebalanced
+
+
 def test_rearrange_passes_saved_load_to_upstream_without_custom_stats(monkeypatch):
     sentinel = object()
     calls = []
@@ -1179,5 +1231,5 @@ def test_profile_rearrange_does_not_touch_async_publication(monkeypatch):
 def test_migration_batching_is_rejected_at_startup():
     parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(enable_migration_batching=True))
 
-    with pytest.raises(NotImplementedError, match="migration_batching_enabled"):
+    with pytest.raises(ValueError, match="enable_migration_batching"):
         AscendEplbState(parallel_config, torch.device("cpu"))
