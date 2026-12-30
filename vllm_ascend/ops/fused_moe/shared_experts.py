@@ -146,6 +146,7 @@ class PreparedSharedExpertExecution:
     hidden_states: torch.Tensor
     gate_up_input: LinearInput
     local_dp_metadata: tuple[int, int] | None
+    quant_ready_evt: torch.npu.Event | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,7 @@ class SubmittedSharedExpertGateUp:
     local_dp_metadata: tuple[int, int] | None
     path: SharedExpertMLPPath
     routed_output: PendingRoutedOutput | None = None
+    pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None
 
 
 class AscendSharedExperts:
@@ -1120,6 +1122,7 @@ class AscendSharedExperts:
 
         mode = self.parallel_mode()
         milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
+        quant_ready_evt = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
             hidden_states, local_dp_metadata = self._prepare_execution_input(
                 prepared_input,
@@ -1127,10 +1130,18 @@ class AscendSharedExperts:
                 mode,
             )
             gate_up_input = self._prepare_gate_up_input(hidden_states)
+            if (
+                isinstance(gate_up_input, tuple)
+                and len(gate_up_input) == 2
+                and isinstance(gate_up_input[0], torch.Tensor)
+                and gate_up_input[0].dtype == torch.int8
+            ):
+                quant_ready_evt = shared_experts_calculation_stream().record_event()
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
             local_dp_metadata=local_dp_metadata,
+            quant_ready_evt=quant_ready_evt,
         )
 
     def _prepare_gate_up_input(self, hidden_states: torch.Tensor) -> LinearInput:
@@ -1180,12 +1191,19 @@ class AscendSharedExperts:
         """
         path = self._select_mlp_path()
         gate_up_input_scale = None
+        pre_quantized_w8a8 = None
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
             self._wait_for_milestone(router_output_ready, "router_output_ready")
             if path is SharedExpertMLPPath.A8_INT_FUSED:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)
                 quantized_x, gate_up_input_scale = prepared_execution.gate_up_input
+                if quantized_x.dtype == torch.int8 and gate_up_input_scale is not None:
+                    pre_quantized_w8a8 = (
+                        quantized_x,
+                        gate_up_input_scale,
+                        prepared_execution.quant_ready_evt,
+                    )
                 gate_up = torch_npu.npu_quant_matmul(
                     quantized_x,
                     self.layer.gate_up_proj.weight,
@@ -1209,6 +1227,7 @@ class AscendSharedExperts:
             gate_up_input_scale=gate_up_input_scale,
             local_dp_metadata=prepared_execution.local_dp_metadata,
             path=path,
+            pre_quantized_w8a8=pre_quantized_w8a8,
         )
 
     def _run_a8_int_mlp(

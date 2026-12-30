@@ -685,6 +685,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         topk_after: torch.npu.Event | None = None,
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
@@ -785,6 +786,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 # The SP model wrapper already shards and gathers the MoE sequence.
                 replace_allreduce=self.moe_config.is_sequence_parallel,
                 quant_type=prepare_quant_type,
+                pre_quantized_w8a8=pre_quantized_w8a8,
             )
             if prepare_output.hidden_states is not hidden_states:
                 # A changed token order or padded shape needs its own quantization.
