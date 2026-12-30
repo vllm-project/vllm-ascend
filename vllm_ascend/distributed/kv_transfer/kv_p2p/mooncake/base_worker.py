@@ -37,6 +37,7 @@ from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.core.ml4_flashmla_pool import ml4_pool_requested, uses_ml4_pool_flashmla
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -641,6 +642,21 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self._validate_kv_sharing_layers(kv_caches)
         # Push and Pull must use the same descriptors as the published addresses.
         # Keep the runner's full cache views and physical registration intact.
+        ml4_flashmla_layers: tuple[str, ...] = ()
+        if ml4_pool_requested(self.vllm_config):
+            context = self.vllm_config.compilation_config.static_forward_context
+            # The outer ML4 wrapper also exposes .impl. Only the inner
+            # .attn entry owns KV and belongs in the wire protocol.
+            ml4_flashmla_layers = tuple(
+                sorted(
+                    name
+                    for name in self.layer_name_to_spec_index
+                    if uses_ml4_pool_flashmla(getattr(context.get(name), "impl", None))
+                )
+            )
+            draft_config = self.vllm_config.speculative_config.draft_model_config
+            if not ml4_flashmla_layers or len(ml4_flashmla_layers) != draft_config.hf_config.num_hidden_layers:
+                raise ValueError("ML4 FlashMLA pool requires registered DSpARK cache owners")
         transfer_specs = self.kv_cache_specs.copy()
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
@@ -699,6 +715,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                if layer_name in ml4_flashmla_layers:
+                    if (
+                        getattr(spec, "mla_cache_layout", None) != "token_interleaved"
+                        or spec.block_size != 128
+                        or len(caches) != 1
+                        or caches[0].dtype != torch.bfloat16
+                        or tuple(caches[0].shape) != (self.num_blocks, 128, 1, 576)
+                        or not caches[0][0].is_contiguous()
+                        or caches[0].stride(0) < 128 * 576
+                    ):
+                        raise ValueError(f"Invalid ML4 FlashMLA physical binding for {layer_name}")
                 if isinstance(spec, MambaSpec):
                     wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
                     if len(wire_spec.shapes) != len(spec.shapes):
@@ -773,6 +800,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
                 )
 
+        if ml4_flashmla_layers and not set(ml4_flashmla_layers).issubset(layer_names):
+            raise ValueError("ML4 FlashMLA draft layers are missing from the transfer descriptors")
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
@@ -794,6 +823,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             block_size_scales=block_size_scales_per_layer,
             indexer_replication_sizes=indexer_replication_sizes,
             dcp_sharded=layer_dcp_sharded,
+            ml4_flashmla_layers=ml4_flashmla_layers,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),

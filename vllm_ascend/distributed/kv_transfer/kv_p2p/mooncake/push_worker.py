@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
     PushSendReqMeta,
+    validate_ml4_flashmla,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -488,6 +489,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             raise ValueError("Push requires matching D engine metadata")
         if metadata.use_kv_pp:
             raise ValueError("Push requires KVPP to be disabled on the decode node")
+        validate_ml4_flashmla(self.transfer_metadata, metadata)
         return metadata
 
     def _send_done(self, params: dict[str, Any], error: str | None) -> bool:

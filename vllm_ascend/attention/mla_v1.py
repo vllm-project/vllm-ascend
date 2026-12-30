@@ -82,6 +82,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.ml4_flashmla_pool import ml4_pool_draft
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1326,6 +1327,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         draft_config = getattr(self.speculative_config, "draft_model_config", None)
         # V2 can construct the draft under the target config. Preserve the
         # loader's model tag for post-load processing and later weight reloads.
+        self._ml4_pool_flashmla = ml4_pool_draft(
+            self.vllm_config, is_draft=self.is_draft_model or backends.model_tag == "dspark_head"
+        )
         self._is_k3_dspark_draft = (
             (self.is_draft_model or backends.model_tag == "dspark_head")
             and getattr(self.speculative_config, "method", None) == "dspark"
@@ -1370,6 +1374,8 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
             dflash_draft_window=dflash_draft_window
         )
+        if self._ml4_pool_flashmla and (not self.use_flashmla or self.dtype != torch.bfloat16):
+            raise ValueError("ML4 pool requires BF16 FlashMLA with band-mask support on every draft layer")
         self.a3_mla_adapter = None
         if supports_a3_mla(
             self,
@@ -1402,7 +1408,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.kv_lora_rank == FLASHMLA_V_DIM
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.use_pcp
-            and use_component_major_mla_pd_layout(self.vllm_config)
+            and (
+                use_component_major_mla_pd_layout(self.vllm_config)
+                or getattr(self, "_ml4_pool_flashmla", False) is True
+            )
         )
 
     def _can_use_quant_flashmla(self) -> bool:
@@ -1425,7 +1434,11 @@ class AscendMLAImpl(MLAAttentionImpl):
             # DSpARK can keep the target model config while building its draft.
             and (self.is_draft_model or backends.model_tag == "dspark_head")
             and getattr(self.speculative_config, "method", None) == "dspark"
-            and self.vllm_config.model_config.architecture in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
+            and (
+                getattr(self, "_ml4_pool_flashmla", False) is True
+                or self.vllm_config.model_config.architecture
+                in ("MistralLarge4ForCausalLM", "MistralLarge4DSparkModel")
+            )
             and self.dtype == torch.bfloat16
             and not (self.use_pcp or self.use_dcp)
             and self.kv_a_layernorm is not None

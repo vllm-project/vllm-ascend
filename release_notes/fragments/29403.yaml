@@ -1,0 +1,9 @@
+pr: 29403
+entries:
+  - category: feature
+    text: >-
+      Mistral Large 4 deployments on Ascend 950 can now use FlashMLA for DSpARK
+      with Mooncake PD transfer and layerwise Memcache on prefill.
+      Set `enable_ml4_dspark_flashmla_pool` to `true` in `--additional-config`
+      on both prefill and decode and restart them together.
+      The option defaults to `false` and enabling it starts a separate cache namespace.
