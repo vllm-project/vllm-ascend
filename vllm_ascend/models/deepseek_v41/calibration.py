@@ -37,24 +37,26 @@ class C2Calibration:
         return cls(ring_groups, runner.kv_cache_config.num_blocks)
 
     def fits(self, num_reqs: int) -> bool:
-        # Block zero is reserved for padding.
-        return 0 < num_reqs < self.num_blocks
+        # Every ring group needs its own scratch pages; block zero is padding.
+        return num_reqs > 0 and num_reqs * len(self.ring_groups) < self.num_blocks
 
     def prepare(self, tables: tuple[torch.Tensor, ...], num_reqs: int) -> None:
-        """Reserve the last N pages for writes. Page zero stays read-only."""
-        if len(tables) <= max(self.ring_groups):
+        """Reserve disjoint last pages for writes. Page zero stays read-only."""
+        if not self.ring_groups or len(tables) <= max(self.ring_groups):
             return
         for i in self.ring_groups:
             tables[i].zero_()
         if not self.fits(num_reqs):
             return
-        first = self.num_blocks - num_reqs
-        ring = tables[self.ring_groups[0]]
-        pages = torch.arange(first, self.num_blocks, dtype=ring.dtype, device=ring.device)
+        group_count = len(self.ring_groups)
+        first = self.num_blocks - num_reqs * group_count
+        for position, i in enumerate(self.ring_groups):
+            table = tables[i]
+            start = first + position * num_reqs
+            pages = torch.arange(start, start + num_reqs, dtype=table.dtype, device=table.device)
+            table[:num_reqs, 0].copy_(pages)
         for i, table in enumerate(tables):
-            if i in self.ring_groups:
-                table[:num_reqs, 0].copy_(pages)
-            else:
+            if i not in self.ring_groups:
                 # Core permits synthetic reads to wrap, but a shared physical
                 # page must not be read as KV while a compressor writes to it.
                 table[:num_reqs].remainder_(first)

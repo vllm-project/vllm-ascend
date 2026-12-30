@@ -636,9 +636,21 @@ def test_hybrid_hisparse_considers_stride_from_later_unequal_units():
     assert [len(group.layer_names) for group in groups[2:-1]] == [8, 9, 8, 9]
 
 
+@pytest.mark.parametrize(
+    "runtime_factory, specs_factory, reason",
+    [(make_hisparse_runtime, sparse_attention_specs, "HiSparse"), (make_runtime, generic_specs, "DeepSeek V4.1")],
+)
+def test_rejects_incompatible_compact_circular_kv_before_dispatch(runtime_factory, specs_factory, reason):
+    runtime = runtime_factory()
+    runtime.additional_config = {"compact_circular_kv": True}
+    with pytest.raises(ValueError, match=f"compact_circular_kv.*{reason}"):
+        AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs_factory()))
+
+
 @pytest.mark.parametrize("model_type", ["kimi_k31", "mixed_sparse_model"])
 def test_hisparse_without_recurrent_state_preserves_upstream_grouping(model_type):
     runtime = make_hisparse_runtime(model_type)
+    runtime.additional_config = {"compact_circular_kv": False}
     specs = sparse_attention_specs()
     expected = DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs))
     assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, builder_inputs(specs)) == expected
@@ -924,8 +936,9 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
     monkeypatch.setattr(builder_module, "group_layer_configs", ascend_mock)
     monkeypatch.setattr(builder_module, "_get_kimi_k3_dspark_mixed_kv_cache_groups", kimi_mock)
     inputs = builder_inputs(generic_specs())
-    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(make_runtime(), inputs) is sentinel
-    ascend_mock.assert_called_once_with(inputs)
+    runtime = make_runtime()
+    assert AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs) is sentinel
+    ascend_mock.assert_called_once_with(inputs, vllm_config=runtime)
     kimi_mock.assert_not_called()
 
 

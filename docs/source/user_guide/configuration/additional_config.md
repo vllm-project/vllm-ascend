@@ -57,6 +57,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | **Deprecated (no-op)**; planned for removal in 27Q1 (2027 Q1). Internal MLA KV-cache NZ layout support has been removed, so setting this option emits a startup deprecation warning and has no effect. Remove `enable_kv_nz` from `additional_config`. |
+| `compact_circular_kv`               | bool | `False` | Reduce padding in the DeepSeek V4.1 circular KV cache on Ascend 950. See [compact_circular_kv](#compact_circular_kv) for requirements. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
 | `mc2_comm_alg`                      | str  | `""`    | Set dispatch/combine op's `comm_alg` param, only supports `""/"fullmesh"/"hierarchy"/"fullmesh_v2"`. `"hierarchy"` is supported by A2/A3/A5, and `"fullmesh_v2"` is only supported by A3 now. For `"hierarchy"`, keep fused MC2 disabled (the default). |
 | `enable_prefill_mc2`                | bool | `False` | Whether to reserve mc2_token_capacity for prefill batches. When enabled, `max_num_batched_tokens` is used to calculate the mc2_token_capacity instead of the decode-only capacity. In this scenario, the recommended maximum value of `max_num_batched_tokens` is `tp_size * 512`. This is a temporary switch; once MC2 operators are complete for all scenarios, this switch will be removed and MC2 will be enabled by default. |
@@ -507,6 +508,16 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
+
+<span id="compact_circular_kv"></span>**compact_circular_kv**
+
+Set `compact_circular_kv` to `true` to let the three DeepSeek V4.1 C2 rings share one physical slot with distinct block IDs. The first ring stays in group 1. The other two occupy groups 13 and 14 with a draft model or groups 12 and 13 without one. Prefix-cacheable groups retain their IDs and layer mappings. Leave the option disabled to keep the original layout.
+
+Use the packed FlashMLA cache on Ascend 950 with 128-token blocks and `pipeline_parallel_size=1`. Cache planning rejects this option with INT8 long KV or HiSparse.
+
+Adaptive calibration needs three distinct scratch blocks per request in addition to reserved block zero. For example, two requests require at least seven blocks. Keep capacity consistent across data-parallel ranks so they can profile the same batch sizes. Each replica fits its own timing curve.
+
+Use the same layout on prefill and decode workers. Mooncake V2 Pull cannot map three separate producer ring IDs to a single consumer ring group. Use trusted peers with matching page shapes and valid, nonzero block IDs. External KV pools and offloading still require end-to-end validation. Shared-pool PD and UCM are outside the supported scope.
 
 ### Example
 

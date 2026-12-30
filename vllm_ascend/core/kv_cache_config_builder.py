@@ -76,6 +76,7 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     is_deepseek_v4_groups as _is_deepseek_v4_groups,
 )
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    compact_circular_kv_enabled,
     get_deepseek_v41_kv_cache_config,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
@@ -277,6 +278,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
+        # HiSparse and shared backing can bypass the packed cache builder.
+        if compact_circular_kv_enabled(vllm_config):
+            if is_hisparse_enabled(vllm_config):
+                raise ValueError("compact_circular_kv is not supported with HiSparse")
+            if not is_deepseek_v41_cache([layer.spec for layer in kv_cache_spec.values()]):
+                raise ValueError("compact_circular_kv requires a DeepSeek V4.1 cache")
         shared_groups = _get_shared_backing_groups(vllm_config, kv_cache_spec)
         if shared_groups is not None:
             groups = shared_groups
@@ -302,7 +309,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
-            return group_layer_configs(configs)
+            return group_layer_configs(configs, vllm_config=vllm_config)
 
         def default_groups(config, layouts):
             native = super(AscendKVCacheConfigBuilder, self).get_kv_cache_groups(
@@ -443,7 +450,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(kv_cache_groups):
-            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
+            return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups, vllm_config=vllm_config)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:
             return get_glm5_next_pool_bytes_per_block(kv_cache_groups)
         if tq_cache.uses_turboquant_groups(kv_cache_groups):

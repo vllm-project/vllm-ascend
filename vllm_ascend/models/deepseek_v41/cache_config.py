@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import validate_additional_config_bool
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     KVCacheGroupSpec,
@@ -227,7 +228,17 @@ def _draft_layer_number(name):
     return int(("." + name).rsplit(".mtp.", 1)[1].split(".", 1)[0])
 
 
-def get_layer_tuples(specs):
+def compact_circular_kv_enabled(vllm_config) -> bool:
+    additional_config = getattr(vllm_config, "additional_config", None) or {}
+    if "compact_circular_kv" not in additional_config:
+        return False
+    return validate_additional_config_bool(
+        additional_config["compact_circular_kv"],
+        "additional_config.compact_circular_kv",
+    )
+
+
+def get_layer_tuples(specs, *, compact_circular_kv: bool = False):
     """Return DSV4-style ordered layer tuples and their physical page sizes."""
     mla = {name for name, spec in specs.items() if isinstance(spec, AscendMLAAttentionSpec)}
     state = sorted((name for name, spec in specs.items() if isinstance(spec, CircularBufferSpec)), key=_layer_number)
@@ -236,6 +247,50 @@ def get_layer_tuples(specs):
     full = sorted((name for name in mla if name.endswith(".long_kv_cache")), key=_layer_number)
     target_swa = sorted((name for name in swa if ".mtp." not in f".{name}"), key=_layer_number)
     draft_swa = sorted((name for name in swa if ".mtp." in f".{name}"), key=_draft_layer_number)
+
+    if compact_circular_kv:
+        if not uses_a5_packed_cache() or not 2 <= len(state) <= len(full):
+            raise ValueError("compact_circular_kv requires A5 packed cache and multiple C2 rings")
+        if len(draft_swa) > len(full) or len(target_swa) < len(full):
+            raise ValueError("compact_circular_kv requires a valid SWA slot for every layer")
+        if any(
+            specs[n].block_size != 128
+            or specs[n].cache_dtype_str != "dsv41_flashmla_swa_fp8_e8m0"
+            or specs[n].unpadded_page_size_bytes != specs[n].block_size * FLASHMLA_SWA_BYTES
+            for n in swa
+        ):
+            raise ValueError("compact_circular_kv requires FlashMLA SWA pages")
+        if any(
+            specs[n].block_size != STATE_RING_ROWS
+            or specs[n].unpadded_page_size_bytes != specs[state[0]].unpadded_page_size_bytes
+            for n in state
+        ):
+            raise ValueError("compact_circular_kv requires identical circular page geometry")
+        prefixes = {n.removesuffix(".long_kv_cache") for n in full}
+        ring_prefixes = {n.removesuffix(".compressor.state_cache") for n in state}
+        if not ring_prefixes <= prefixes:
+            raise ValueError("compact_circular_kv found a ring without a KV source")
+        for prefix in prefixes:
+            index = prefix + ".indexer.k_cache"
+            if index not in mla or (prefix in ring_prefixes) == (index + "_folded" in mla):
+                raise ValueError("compact_circular_kv requires a paired index and a C2 ring or folded index")
+            rows = 64 if prefix in ring_prefixes else 128
+            kv = specs[prefix + ".long_kv_cache"]
+            index_bytes = INDEX_HEAD_DIM // 2 + INDEX_HEAD_DIM // 32
+            if (
+                kv.block_size != 128
+                or specs[index].block_size != kv.block_size
+                or kv.unpadded_page_size_bytes != rows * FLASHMLA_LONG_BYTES
+                or specs[index].unpadded_page_size_bytes != rows * index_bytes
+                or (
+                    prefix not in ring_prefixes
+                    and (
+                        specs[index + "_folded"].block_size != kv.block_size
+                        or specs[index + "_folded"].unpadded_page_size_bytes != rows * index_bytes
+                    )
+                )
+            ):
+                raise ValueError("compact_circular_kv requires matching FlashMLA source pages")
 
     # A reduced backbone may contain only the initial SWA layers. Without
     # full-context source slots, each SWA layer needs its own physical slot.
@@ -252,7 +307,10 @@ def get_layer_tuples(specs):
         folded_spec = specs.get(folded_name)
         index_spec = specs[index_name]
         kv_spec = specs[kv_name]
-        aliases = ([state[slot_idx]] if slot_idx < len(state) else []) + target_swa[slot_idx :: len(full)]
+        rings = state[slot_idx : slot_idx + 1]
+        if compact_circular_kv:
+            rings = state if slot_idx == 0 else []
+        aliases = rings + target_swa[slot_idx :: len(full)]
         kv_bytes = kv_spec.unpadded_page_size_bytes
         index_bytes = index_spec.unpadded_page_size_bytes
         folded_bytes = folded_spec.unpadded_page_size_bytes if folded_spec is not None else 0
@@ -262,8 +320,17 @@ def get_layer_tuples(specs):
             kv_bytes + index_bytes + folded_bytes,
             *(specs[name].unpadded_page_size_bytes for name in aliases),
         )
+        if compact_circular_kv and any(specs[n].unpadded_page_size_bytes != capacity for n in rings):
+            raise ValueError("compact_circular_kv ring storage must remain contiguous")
         layer_tuples.append((kv_name, index_name, *((folded_name,) if folded_spec is not None else ()), *aliases))
         page_sizes.append(capacity)
+    if compact_circular_kv:
+        placed = [name for names in layer_tuples for name in names]
+        if len(placed) != len(specs) or set(placed) != set(specs):
+            raise ValueError("compact_circular_kv requires exact layer coverage")
+        original, _ = get_layer_tuples(specs)
+        if sum(page_sizes) >= sum(original):
+            raise ValueError("compact_circular_kv would not reduce backing bytes")
     return page_sizes, layer_tuples
 
 
@@ -314,13 +381,19 @@ def _int8_long_kv_slots(specs, groups):
     return [size for size in sizes if size], [slot for slot in slots if slot]
 
 
-def _group_layer_specs(specs):
+def _group_layer_specs(specs, *, compact_circular_kv: bool = False):
     """Merge full-context resources and pad layer tuples without mutating inputs."""
     if _has_int8_long_kv(specs):
+        if compact_circular_kv:
+            raise ValueError("compact_circular_kv is not supported with INT8 long KV")
         return _int8_long_kv_groups(specs)
-    if specs and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values()):
+    if (
+        not compact_circular_kv
+        and specs
+        and all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs.values())
+    ):
         return [{name: spec} for name, spec in specs.items()]
-    page_sizes, layer_tuples = get_layer_tuples(specs)
+    page_sizes, layer_tuples = get_layer_tuples(specs, compact_circular_kv=compact_circular_kv)
     padded = {}
     for page_size, layer_tuple in zip(page_sizes, layer_tuples):
         kv_name, index_name, *rest = layer_tuple
@@ -340,7 +413,12 @@ def _group_layer_specs(specs):
     mla_names = [name for name, spec in padded.items() if isinstance(spec, AscendMLAAttentionSpec)]
     state_names = [name for name, spec in padded.items() if isinstance(spec, CircularBufferSpec)]
     # A decoder-only PP stage has no compression state buffers.
-    groups = [{name: padded[name] for name in names} for names in (mla_names, state_names) if names]
+    groups = [{name: padded[name] for name in mla_names}] if mla_names else []
+    if compact_circular_kv:
+        if state_names:
+            groups.append({state_names[0]: padded[state_names[0]]})
+    elif state_names:
+        groups.append({name: padded[name] for name in state_names})
 
     # Transpose the physical tuples. Each scheduler SWA group takes one layer
     # from every tuple, so its members use distinct slots at the same block ID.
@@ -364,19 +442,30 @@ def _group_layer_specs(specs):
     ]
     if draft_names:
         groups.append({name: padded[name] for name in draft_names})
+    if compact_circular_kv:
+        groups.extend({name: padded[name]} for name in state_names[1:])
     return groups
 
 
-def group_cache_specs(specs):
-    return [UniformTypeKVCacheSpecs.from_specs(group) for group in _group_layer_specs(specs)]
+def group_cache_specs(specs, *, compact_circular_kv: bool = False):
+    return [
+        UniformTypeKVCacheSpecs.from_specs(group)
+        for group in _group_layer_specs(specs, compact_circular_kv=compact_circular_kv)
+    ]
 
 
-def group_layer_configs(layer_configs):
+def group_layer_configs(layer_configs, *, vllm_config=None, compact_circular_kv: bool | None = None):
     """Reuse the V4.1 slot topology with native block-table groups."""
+    if compact_circular_kv is None:
+        compact_circular_kv = compact_circular_kv_enabled(vllm_config)
+    if compact_circular_kv and vllm_config is not None:
+        parallel = getattr(vllm_config, "parallel_config", None)
+        if parallel is not None and getattr(parallel, "pipeline_parallel_size", 1) != 1:
+            raise ValueError("compact_circular_kv requires pipeline_parallel_size == 1")
     specs = {name: config.spec for name, config in layer_configs.items()}
     return [
         KVCacheGroup.from_layers({name: replace(layer_configs[name], spec=spec) for name, spec in group.items()})
-        for group in _group_layer_specs(specs)
+        for group in _group_layer_specs(specs, compact_circular_kv=compact_circular_kv)
         if group
     ]
 
@@ -428,7 +517,22 @@ def _get_worker_layer_tuples(groups):
     return page_sizes, slots
 
 
-def get_deepseek_v41_pool_bytes_per_block(groups):
+def validate_compact_groups(groups):
+    """Reject stale or externally supplied groups before budgeting or placement."""
+    specs = _specs_from_groups(groups)
+    if not is_deepseek_v41_cache(specs):
+        raise ValueError("compact_circular_kv requires DeepSeek V4.1 groups")
+    expected = _group_layer_specs(specs, compact_circular_kv=True)
+    if len(expected) != len(groups):
+        raise ValueError("compact_circular_kv group count mismatch")
+    for actual, planned in zip(groups, expected):
+        if list(actual.layer_names) != list(planned) or any(specs[name] != spec for name, spec in planned.items()):
+            raise ValueError("compact_circular_kv group order or page geometry mismatch")
+
+
+def get_deepseek_v41_pool_bytes_per_block(groups, *, vllm_config=None):
+    if vllm_config is not None and compact_circular_kv_enabled(vllm_config):
+        validate_compact_groups(groups)
     page_sizes, _ = _get_worker_layer_tuples(groups)
     return sum(page_sizes)
 
@@ -443,6 +547,8 @@ def get_deepseek_v41_kv_cache_config(
 
 def place_deepseek_v41_cache(vllm_config: VllmConfig, groups, num_blocks: int) -> KVCacheConfig:
     """Place stage-local resource pages within one shared backing pool."""
+    if compact_circular_kv_enabled(vllm_config):
+        validate_compact_groups(groups)
     specs = _specs_from_groups(groups)
     int8_long_kv = _has_int8_long_kv(specs)
     page_sizes, layer_tuples = _get_worker_layer_tuples(groups)
