@@ -15,7 +15,6 @@
 # limitations under the License.
 #
 
-from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -111,6 +110,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
     """
 
     quant_type: QuantType = QuantType.W8A8MXFP
+    enable_mxfp8_qbmm_nk_layout: bool = False
     model_dtype = None
     weight_switch_gather_specs = (
         WeightSwitchGatherSpec("weight"),
@@ -130,7 +130,7 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         self.group_size = quant_description.get("group_size", 32)
         self.dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
         additional_config = getattr(vllm_config, "additional_config", None)
-        nk_layout_enabled = isinstance(additional_config, Mapping) and validate_additional_config_bool(
+        nk_layout_enabled = isinstance(additional_config, dict) and validate_additional_config_bool(
             additional_config.get(_MXFP8_NK_LAYOUT_CONFIG_KEY, False),
             f"additional_config.{_MXFP8_NK_LAYOUT_CONFIG_KEY}",
         )
