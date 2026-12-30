@@ -609,6 +609,38 @@ Validate correctness, quality and performance on the deployment hardware before 
 
 ## Experimental MegaTree decoding
 
+### Qwen4 MTP terminal trees
+
+Experimental BF16 Qwen4 targets on Model Runner V2 can reuse their MTP weights
+to propose a terminal-fork tree without a separate draft checkpoint:
+
+```bash
+--enforce-eager \
+--speculative-config '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true,"use_local_argmax_reduction":false,"draft_sample_method":"greedy"}' \
+--additional-config '{"tree_spec_config":{"budget":2}}'
+```
+
+The example runs one sequential MTP step and verifies the root plus two distinct
+terminal children. The retained greedy child and the additional terminal child
+share the same MTP forward. GDN, PLE and QSA state is committed along the accepted
+ancestry rather than the flattened candidate order.
+
+`tree_spec_config.budget` is an integer from 1 to 128 and must be at least the
+MTP depth. Its default `null` uses the MTP depth. Omitting the entire
+`tree_spec_config` key retains ordinary chain MTP.
+
+This initial support requires fixed-depth greedy MTP proposals, full vocabulary
+logits, eager BF16 execution and a target with explicit MTP tree state support.
+Target PP, PCP and DCP must be one. Prefix caching additionally requires the
+target's explicit tree APC capability. KV transfer, including disaggregated PD,
+is rejected until its separate state-transfer contract is supported.
+
+This PR does not establish complete-answer quality or a serving speedup.
+Short fixed-output smoke and isolated state tests do not replace a matched
+model-quality evaluation or complete workload benchmarks on the intended NPU.
+
+### DFlash2 trees
+
 For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
 add the following options to the target server command. Replace the draft path
 with the DFlash2 checkpoint that includes the transition codebooks.
@@ -628,134 +660,6 @@ requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
 
-For experimental MTP tree GDN preprocessing, set
-`tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.
-It retains Q/K normalization, sigmoid beta and decay-gate intermediates in FP32
-inside the tree recurrence. It requires BF16 QKV, FP32 recurrent state/constants,
-128-wide heads and the existing eager MTP tree capability checks. DFlash trees
-are rejected for this experimental option. Ordinary MTP native fusion is unchanged.
-`tree_spec_config.gdn_norm_epsilon` is a positive finite float (default `1e-6`)
-passed explicitly to the candidate normalization. This value is an experimental
-assumption; the native fused Python ABI does not expose its epsilon. Numerical
-agreement on a bounded operator matrix does not establish exact native parity or
-whole-model correctness. Leave the option disabled to retain prior tree behavior.
-
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
-
-### Qwen4 MTP terminal trees
-
-Experimental BF16 Qwen4 targets can reuse their own MTP weights to propose a
-terminal-fork tree on Model Runner V2. No separate DFlash checkpoint is required.
-The MTP depth is the number of sequential draft steps; the tree budget is the
-number of non-root candidates verified by the target. They are independent.
-
-For one MTP step and two terminal candidates, add:
-
-```bash
---enforce-eager \
---speculative-config '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true,"use_local_argmax_reduction":false,"draft_sample_method":"greedy"}' \
---additional-config '{"tree_spec_config":{"budget":2}}'
-```
-
-The target verifies the root and two distinct children in this example. The
-retained greedy child and additional terminal candidates share the same MTP
-forward. Accepted GDN, PLE and QSA state follows the selected ancestry rather
-than the flattened candidate order. Omitting `tree_spec_config` retains
-ordinary chain MTP.
-
-| Setting | Type and default | Constraint |
-| --- | --- | --- |
-| `tree_spec_config.budget` | Integer or `null`; default `null` uses the MTP depth | From 1 to 128 and at least the MTP depth |
-| `tree_spec_config.gdn_fused_preprocessing` | Boolean; default `false` | Experimental FP32 GDN preprocessing described above |
-| `tree_spec_config.gdn_norm_epsilon` | Float; default `1e-6` | Positive and finite; relevant when GDN preprocessing is enabled |
-| `tree_spec_config.ple_fused_convolution` | Boolean; default `false` | Experimental fused PLE path described below |
-
-The target must explicitly support MTP tree state, BF16 and eager execution.
-The draft must use fixed-depth greedy proposals and full vocabulary logits.
-Target PP, PCP and DCP must be one; graph capture and early-exit or adaptive
-draft depths are rejected. Prefix caching requires the target's explicit tree
-APC capability. Asymmetric Mooncake PD additionally needs matching raw-ring
-capacities and the
-[canonical convolution-history contract](../feature_guide/qwen4_canonical_conv_history.md).
-Keep the producer's ordinary MTP configuration independent of the decoder tree.
-
-This feature remains experimental. Short fixed-output smoke tests do not
-establish complete-answer quality, and acceptance statistics alone do not
-establish a throughput or TPOT improvement. Validate quality and the complete
-workload on the intended hardware before deployment.
-
-## Qwen4 raw indexer rings in asymmetric PD
-
-Qwen4's raw QSA indexer is a request-local circular cache. Its native capacity
-is a power of two large enough for the compression group plus all target
-verification rows. A target-only prefill producer and a speculative decode
-consumer can therefore require different capacities even with the same
-`--block-size`. Whole-page PD transfer requires both peers to use the same
-physical capacity and layout; removing the connector's size guard is unsafe.
-
-On verified native QSA versions, set an explicit typed capacity contract on
-**both** peers without enabling speculation on the producer:
-
-```json
-{
-  "qsa_raw_cache_config": {
-    "capacities_by_ratio": {"4": 16, "128": 256}
-  }
-}
-```
-
-The mapping keys are compression ratios. Values are strict positive integer
-powers of two and must be at least the native capacity required by the current
-verification budget. Boolean, floating-point, and string capacity values are
-rejected. The example covers compression ratios 4 and 128 with verification
-budgets up to 7; a larger tree budget may require larger values.
-
-For a conservative common floor, use
-`"qsa_raw_cache_config": {"minimum_capacity": 256}`. The actual capacity is
-`max(native_required, minimum_capacity)` for ratios without an explicit entry.
-A floor does not shrink larger native requirements; operators must still choose
-a sufficient common contract on both peers. Explicit entries below the floor
-or below the native requirement fail validation. Missing configuration preserves
-the native behavior.
-
-The setting changes real ring allocation, block alignment, metadata and modulo
-slot mapping together. It does not change draft depth, enable a proposer on P,
-or reinterpret a smaller remote page as a larger local page. The existing PD
-size guard remains active for all transfers. Native QSA block-alignment support
-is required; older QSA implementations reject an explicit override.
-
-Changing capacity changes cache layout. Restart both peers with the matching
-contract and rebuild caches; do not reuse cached pages or persisted APC objects
-created with a different ring capacity. The reservation increases raw-ring memory
-and can affect attention block-size alignment; measure these effects separately
-from speculative decoding benefits.
-
-
-## Experimental fused MTP-tree PLE convolution
-
-`tree_spec_config.ple_fused_convolution` is a strict boolean, default `false`.
-For supported eager BF16 MTP trees, opting in replaces only the PLE tree output
-calculation with the separate single-launch candidate. Existing history gathering
-and APC/accepted-path commit remain unchanged. With an outer residual, the
-operator includes both residual additions; callers do not add them a second time.
-Without an outer residual it returns activated convolution, preserving prior
-transaction semantics. Other rows continue through the existing dispatcher.
-
-The candidate supports positive BNC, BF16 inputs/history/weights, integer parents,
-kernel sizes2..4 and dilation1..3. Unsupported static kernel/dilation settings
-are rejected at tree initialization, and the operator rejects unsupported runtime
-shape/dtype/device combinations. No silent Torch fallback is used when enabled.
-This caller option is preparation for validation: the kernel's complete planned
-validation and whole-model lifecycle/performance checks must finish before use.
-Default-off requests keep the existing Torch tree path.
-
-
-The MTP-only check is a temporary caller-validation scope, not a limitation of
-this tree kernel's arbitrary-parent topology. Future Qwen4 DFlash tree execution
-also needs this PLE operator; extending the option requires explicit DFlash
-capability/metadata, lifecycle and acceptance-commit validation before relaxing
-the configuration guard. Existing `tree_spec_config` fields, including any
-`gdn_fused_preprocessing` and normalization parameters, must be retained when
-integrating this independent patch.

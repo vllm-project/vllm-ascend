@@ -27,7 +27,6 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.canonical_conv import validate_canonical_producer_request
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -39,7 +38,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     get_global_kv_cache_groups,
     get_group_distinct_specs,
     get_spec_dcp_size,
-    is_kv_transfer_group,
     truncate_request_for_prefill,
     zmq_ctx,
 )
@@ -253,7 +251,6 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
                             layer_name in worker_metadata.nhd_layers,
-                            layer_name in worker_metadata.canonical_conv_layers,
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -268,7 +265,6 @@ class MooncakeMetadataThread(threading.Thread):
                                 "block_size_scales",
                                 "indexer_replication_sizes",
                                 "nhd_layers",
-                                "canonical_conv_layers",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -332,9 +328,6 @@ class MooncakeMetadataThread(threading.Thread):
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
                 nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
-                canonical_conv_layers=tuple(
-                    name for name in layer_names if name in layer_source_by_name[name][0].canonical_conv_layers
-                ),
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -452,7 +445,6 @@ class MooncakeBaseConnectorScheduler:
         if self.ascend_config.kvpp_config.size > 1 and any(
             get_spec_dcp_size(spec, self.dcp_size, is_circular=issubclass(group.manager_cls, CircularBufferManager)) > 1
             for group in self.kv_cache_groups
-            if is_kv_transfer_group(group)
             for spec in get_group_distinct_specs(group)
         ):
             raise ValueError("Mooncake KVPP cannot be combined with per-layer sequence sharding")
@@ -494,9 +486,8 @@ class MooncakeBaseConnectorScheduler:
         hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
         compress_ratios = getattr(hf_config, "compress_ratios", None)
         uses_compressed_cache = isinstance(compress_ratios, (list, tuple, dict))
-        transfer_groups = [group for group in self.kv_cache_groups if is_kv_transfer_group(group)]
-        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in transfer_groups)
-        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in transfer_groups)
+        has_state_group = any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_groups)
+        has_sliding_window_group = any(group.sliding_window_reach > 0 for group in self.kv_cache_groups)
         # D replays the final prompt token. P must retain SWA pages for that
         # same position rather than retire them for the next token's window.
         return uses_compressed_cache or has_state_group or has_sliding_window_group
@@ -507,8 +498,7 @@ class MooncakeBaseConnectorScheduler:
         SWA groups retain only their window suffix, including null slots and an
         unaligned boundary page. Circular groups keep their single state page.
         Checkpoint-enabled Mamba groups publish only the terminal state.
-        Other Mamba groups remove speculative tail blocks. Disabled groups
-        retain an empty tuple position so published group IDs never shift.
+        Other Mamba groups remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -517,11 +507,6 @@ class MooncakeBaseConnectorScheduler:
 
         transfer_block_ids: list[list[int]] = []
         for blocks, group in zip(block_ids, self.kv_cache_groups):
-            if not is_kv_transfer_group(group):
-                # Wire metadata carries each peer's original group IDs. Keep
-                # empty slots instead of shifting later target group ordinals.
-                transfer_block_ids.append([])
-                continue
             params = group.manager_config.params
             if issubclass(group.manager_cls, CircularBufferManager):
                 # Circular caches own one request-lifetime ring block. It is
@@ -560,7 +545,6 @@ class MooncakeBaseConnectorScheduler:
         return num_prompt_tokens
 
     def on_new_request(self, request: "Request") -> None:
-        validate_canonical_producer_request(self.vllm_config, request)
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
@@ -569,10 +553,6 @@ class MooncakeBaseConnectorScheduler:
                 request,
                 hash_block_size=self.kv_cache_config.hash_block_size,
                 lookahead=self.vllm_config.num_hash_lookahead_tokens,
-                preserve_mtp=(
-                    self.vllm_config.speculative_config is not None
-                    and self.vllm_config.speculative_config.method == "mtp"
-                ),
             )
 
     def shutdown(self) -> None:

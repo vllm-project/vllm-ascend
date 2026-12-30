@@ -4,12 +4,7 @@ entries:
     text: >-
       Users can opt into experimental eager BF16 Qwen4 MTP terminal-tree
       speculation with tree_spec_config, reusing the model's MTP weights
-      without a separate draft checkpoint. Omitting tree_spec_config retains
-      ordinary chain MTP.
-    model: Qwen4
-  - category: bugfix
-    text: >-
-      BF16 Qwen4 PLE residual addition now rounds the first sum before the
-      outer residual, matching the two-add model definition. Generated token
-      sequences can differ from earlier versions, including ordinary MTP.
+      without a separate draft checkpoint. This initial support requires
+      colocated serving without KV transfer; omitting tree_spec_config
+      retains ordinary chain MTP.
     model: Qwen4

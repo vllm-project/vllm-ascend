@@ -27,9 +27,6 @@ class TreeSpecConfig:
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
-    gdn_fused_preprocessing: bool = Field(default=False, strict=True)
-    gdn_norm_epsilon: float = Field(default=1e-6, gt=0, allow_inf_nan=False)
-    ple_fused_convolution: bool = Field(default=False, strict=True)
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
@@ -50,10 +47,6 @@ class TreeSpecConfig:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
         is_mtp = spec is not None and spec.method == "mtp"
-        if self.gdn_fused_preprocessing and not is_mtp:
-            raise ValueError("Fused tree GDN preprocessing currently requires MTP tree verification")
-        if self.ple_fused_convolution and not is_mtp:
-            raise ValueError("Fused tree PLE convolution currently requires MTP tree verification")
         if is_mtp:
             self._validate_mtp_runtime(vllm_config)
         elif (
@@ -98,6 +91,10 @@ class TreeSpecConfig:
         assert spec is not None
         if spec.draft_model_config is None:
             raise ValueError("MTP terminal trees require a configured MTP draft model")
+        if vllm_config.kv_transfer_config is not None:
+            # TODO: enable PD after the separate accepted-state and producer
+            # continuation transfer contract is integrated and validated.
+            raise ValueError("MTP terminal trees currently require colocated serving without KV transfer")
         if spec.draft_sample_method != "greedy" or getattr(spec, "draft_early_exit", False):
             raise ValueError("MTP terminal trees require fixed-depth greedy draft sampling")
         if spec.use_local_argmax_reduction:

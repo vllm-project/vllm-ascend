@@ -26,8 +26,9 @@ class TestMTPPrefixCapability(unittest.TestCase):
         cls.config_class = namespace["TreeSpecConfig"]
 
     @staticmethod
-    def runtime(method="mtp", prefix=True, eager=True):
+    def runtime(method="mtp", prefix=True, eager=True, kv_transfer=False):
         return SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(kv_role="kv_consumer") if kv_transfer else None,
             speculative_config=SimpleNamespace(
                 method=method,
                 draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"]),
@@ -70,6 +71,10 @@ class TestMTPPrefixCapability(unittest.TestCase):
             self.validate(self.runtime(method="dflash"), {"supports_mtp_tree_prefix_caching": True})
         with self.assertRaisesRegex(ValueError, "eager target and draft"):
             self.validate(self.runtime(eager=False), {"supports_mtp_tree_prefix_caching": True})
+
+    def test_mtp_rejects_pd_until_its_transfer_contract_is_supported(self):
+        with self.assertRaisesRegex(ValueError, "colocated serving without KV transfer"):
+            self.validate(self.runtime(kv_transfer=True), {"supports_mtp_tree_prefix_caching": True})
 
 
 if __name__ == "__main__":
