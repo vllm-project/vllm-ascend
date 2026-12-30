@@ -158,12 +158,9 @@ def test_worker_uses_core_load_lifecycle_with_npu_adapter():
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
     from vllm.distributed.ec_transfer.ec_connector.mooncake import worker as core_worker
 
-    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import worker as ascend_worker
-
     config = _producer_config()
     with (
         patch.object(core_worker, "ensure_mooncake_available"),
-        patch.object(ascend_worker, "ensure_mooncake_available"),
         patch.object(torch.npu, "current_device", return_value=0),
     ):
         connector = AscendECMooncakeConnector(config, ECConnectorRole.WORKER)

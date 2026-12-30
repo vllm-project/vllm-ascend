@@ -266,10 +266,6 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
         """Stage payloads immediately or return None when space is unavailable."""
         return self.stage_with_headers(tensors, [None] * len(tensors), wait=False)
 
-    def stage_wait(self, tensors: list[torch.Tensor]) -> AscendStagedSources | None:
-        """Wait for enough staging space to copy the complete payload batch."""
-        return self.stage_with_headers(tensors, [None] * len(tensors), wait=True)
-
     def retain(self, staged: AscendStagedSources, indices: list[int] | None = None) -> AscendStagedSources:
         """Use core reader accounting and keep matching NPU header views."""
         selected = list(range(len(staged.tensors))) if indices is None else list(dict.fromkeys(indices))

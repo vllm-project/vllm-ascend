@@ -281,7 +281,6 @@ def test_loaded_pool_payloads_share_one_p2p_write():
         [1000, 1100],
         [payload.nbytes for payload in payloads.values()],
     )
-    worker._producer_memory.stage_wait.assert_not_called()
     worker._producer_memory.stage_with_headers.assert_not_called()
     worker._notify_completions.assert_called_once()
     assert all(record.source_tensor is None for record in records)

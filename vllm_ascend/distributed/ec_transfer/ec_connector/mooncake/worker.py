@@ -29,9 +29,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.reservation import (
     ConsumerReservationManager,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
-    ensure_mooncake_available,
-)
 from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import (
     _MAX_CANCELLED_TRANSFER_IDS,
     _RESERVATION_REFRESH_SECONDS,
@@ -142,11 +139,11 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
 
     _shutdown: bool
     _store_loader: AscendStoreLoadWorker | None
+    _output_store: AscendMooncakeEmbeddingStoreBackend | None
 
     def __init__(self, vllm_config: VllmConfig) -> None:
         """Install Ascend pools, transport, and GET executors around upstream control."""
         config = _resolve_ascend_config(vllm_config)
-        ensure_mooncake_available()
         device_index = torch.npu.current_device()
         self._device_index = device_index
 
@@ -155,7 +152,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         # this constructor returns. Reuse control/lifecycle initialization and
         # replace device objects before services, registration or native I/O.
         super().__init__(vllm_config)
-        self._output_store: AscendMooncakeEmbeddingStoreBackend | None = None
         self._buffer_device = config.buffer_device
         self._transfer = AscendMooncakeTransfer(get_ip(), device_index)
         self._consumer_memory = AscendConsumerMemoryPool(

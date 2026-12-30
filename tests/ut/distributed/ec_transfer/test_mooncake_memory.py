@@ -59,9 +59,9 @@ def test_headers_and_payload_are_one_atomic_allocation():
 def test_poison_wakes_waiters_without_recycling_live_memory():
     pool = _make_pool(256)
     source = torch.zeros(256, dtype=torch.uint8)
-    first = pool.stage_wait([source])
+    first = pool.stage_with_headers([source], [None])
     with ThreadPoolExecutor(1) as executor:
-        waiting = executor.submit(pool.stage_wait, [source])
+        waiting = executor.submit(pool.stage_with_headers, [source], [None])
         pool.poison()
         with pytest.raises(RuntimeError, match="poisoned"):
             waiting.result(timeout=2)
@@ -71,7 +71,7 @@ def test_poison_wakes_waiters_without_recycling_live_memory():
 
 def test_selective_put_lease_releases_unrelated_p2p_regions():
     pool = _make_pool(512)
-    staged = pool.stage_wait([torch.ones(16), torch.ones(16)])
+    staged = pool.stage_with_headers([torch.ones(16), torch.ones(16)], [None, None])
     put = pool.retain(staged, [1])
     pool.release(staged)
     assert pool._allocator._free == [(0, 256)]
