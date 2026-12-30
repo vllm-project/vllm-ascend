@@ -6,6 +6,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.standalone_ar.config import StandaloneARSpeculatorConfig
 
 _installed_stub_names: tuple[str, ...] = ()
 try:
@@ -114,6 +118,10 @@ def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
         ("eagle_head", {4: 10}, 32, [1, 2, 3, 4, 5, 6, 8, 10, 16, 32]),
         ("eagle_head", {4: 12}, 32, [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 32]),
         ("eagle_head", {4: 8}, 7, [1, 2, 3, 4, 5, 6, 7]),
+        ("dflash_head", {4: 8}, 32, [4, 8, 16, 32]),
+        ("dspark_head", {4: 8}, 10, [3, 6, 9]),
+        ("dspark_head", {4: 8}, 2, []),
+        ("draft_model", {4: 8}, 32, [1, 2, 3, 4, 5, 6, 8, 10, 20, 30]),
         ("other", {4: 8}, 32, [4, 5, 6, 8, 16, 32]),
         ("backbone", {4: 12}, 32, [4, 8, 16, 32]),
         ("backbone", {4: 8}, 13, [4, 8, 12]),
@@ -126,6 +134,18 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
 
     max_num_seqs = max(query_lens.values())
     draft_sizes = [n for n in (1, 2, 3, 4, 5, 6, 8, 10, 12) if n <= max_num_seqs]
+    spec = SimpleNamespace(
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        enforce_eager=False,
+        prefill_context_kv_only=False,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
+    spec.speculator_config = {
+        "dflash_head": DFlashSpeculatorConfig,
+        "dspark_head": DSparkSpeculatorConfig,
+        "draft_model": StandaloneARSpeculatorConfig,
+    }.get(prefix, MTPSpeculatorConfig)(spec)
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
@@ -135,11 +155,9 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
             max_decode_cudagraph_capture_tokens=budget,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
-        speculative_config=SimpleNamespace(
-            num_speculative_tokens=3, enable_adaptive_verification=False, enforce_eager=False
-        ),
+        speculative_config=spec,
         uniform_decode_query_len=4,
-        get_decode_cudagraph_query_lens=lambda q: query_lens,
+        get_decode_cudagraph_query_lens=lambda q: query_lens if q == 4 else {q: max_num_seqs},
         get_draft_decode_cudagraph_request_sizes=lambda: draft_sizes,
     )
     ascend = SimpleNamespace(enable_npugraph_ex=True, enable_static_kernel=True, enable_super_kernel=False)
@@ -168,6 +186,16 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
     assert options["_vllm_aclnn_static_kernel_sym_range"] == expected
 
 
+def test_initialize_cache_before_compile_factors():
+    compiler = AscendCompiler()
+    with patch("vllm_ascend.compilation.compiler_interface.initialize_static_kernel_runtime") as init_runtime:
+        compiler.initialize_cache("cache", disable_cache=True, prefix="dspark_head")
+        init_runtime.assert_not_called()
+    assert compiler.cache_dir == "cache"
+    assert compiler.disable_cache
+    assert compiler._token_sizes is None
+
+
 def test_mtp5_uses_resolved_token_sizes():
     """vLLM already resolved the legacy 56-token slot to 60. Keep it without rounding 16 to 18."""
     config = SimpleNamespace(
@@ -190,7 +218,9 @@ def test_adaptive_target_with_eager_draft():
             max_decode_cudagraph_capture_tokens=8,
         ),
         speculative_config=SimpleNamespace(enable_adaptive_verification=True, enforce_eager=True),
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
         uniform_decode_query_len=4,
+        get_decode_cudagraph_query_lens=lambda q: {q: 2},
         get_varlen_decode_cudagraph_token_sizes=MagicMock(return_value=[1, 3, 6, 8]),
     )
     # A legacy unified grid has no separate target override.

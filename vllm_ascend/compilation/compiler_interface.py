@@ -93,25 +93,38 @@ def _decode_token_sizes_by_prefix(vllm_config: VllmConfig) -> dict[str, list[int
 
     # These helpers are available in vLLM versions with split capture grids.
     from vllm.config.compilation import decode_cudagraph_capture_max_tokens, decode_cudagraph_capture_shapes
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.standalone_ar.config import StandaloneARSpeculatorConfig
 
     max_tokens = decode_cudagraph_capture_max_tokens(config)
-    query_len = vllm_config.uniform_decode_query_len
-    if spec.enable_adaptive_verification:
-        target = vllm_config.get_varlen_decode_cudagraph_token_sizes(query_len)
-    else:
-        query_lens = vllm_config.get_decode_cudagraph_query_lens(query_len)
-        shapes = decode_cudagraph_capture_shapes(requests, query_lens, max_tokens)
-        target = sorted({n * q for n, q in shapes})
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
 
-    sizes = {"backbone": target}
-    if not spec.enforce_eager:
-        # EAGLE/MTP shares the target grid on its first pass, then decodes one token per request.
-        draft_shapes = decode_cudagraph_capture_shapes(
-            vllm_config.get_draft_decode_cudagraph_request_sizes(),
-            {1: vllm_config.scheduler_config.max_num_seqs},
-            max_tokens,
-        )
-        sizes["eagle_head"] = sorted(set(target).union(n for n, _ in draft_shapes))
+    def uniform_sizes(request_sizes: list[int], query_lens: dict[int, int]) -> set[int]:
+        return {n * q for n, q in decode_cudagraph_capture_shapes(request_sizes, query_lens, max_tokens)}
+
+    def first_pass_sizes(query_len: int) -> set[int]:
+        query_lens = vllm_config.get_decode_cudagraph_query_lens(query_len)
+        if spec.enable_adaptive_verification:
+            return set(vllm_config.get_varlen_decode_cudagraph_token_sizes(max(query_lens)))
+        return uniform_sizes(requests, query_lens)
+
+    query_len = vllm_config.uniform_decode_query_len
+    target = first_pass_sizes(query_len)
+    sizes = {"backbone": sorted(target)}
+    if spec.enforce_eager or spec.prefill_context_kv_only:
+        return sizes
+
+    draft = spec.speculator_config
+    if isinstance(draft, DFlashSpeculatorConfig):
+        # DFlash and DSpark each capture a single, checkpoint-dependent query width.
+        sizes[f"{draft.base_method}_head"] = sorted(uniform_sizes(requests, {draft.num_query_tokens: max_reqs}))
+    elif isinstance(draft, (EagleSpeculatorConfig, StandaloneARSpeculatorConfig)):
+        # Only a standalone draft adds a correction token to the target's first pass.
+        standalone = isinstance(draft, StandaloneARSpeculatorConfig)
+        first = first_pass_sizes(query_len + 1) if standalone else target
+        later = uniform_sizes(vllm_config.get_draft_decode_cudagraph_request_sizes(), {1: max_reqs})
+        sizes["draft_model" if standalone else "eagle_head"] = sorted(first | later)
     return sizes
 
 
@@ -280,10 +293,16 @@ class AscendCompiler(CompilerInterface):
     """
 
     name = "AscendCompiler"
-    _token_sizes: list[int] | None = None
+
+    def __init__(self) -> None:
+        self.vllm_config: VllmConfig | None = None
+        self._sizes_by_prefix: dict[str, list[int]] = {}
+        self._token_sizes: list[int] | None = None
 
     def compile_factors(self, vllm_config: VllmConfig) -> dict[str, Any]:
         self.vllm_config = vllm_config
+        self._sizes_by_prefix = {}
+        self._token_sizes = None
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
 
         factors = {
@@ -292,7 +311,6 @@ class AscendCompiler(CompilerInterface):
             "enable_static_kernel": ascend_compilation_config.enable_static_kernel,
             "enable_super_kernel": ascend_compilation_config.enable_super_kernel,
         }
-        self._sizes_by_prefix: dict[str, list[int]] = {}
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             # vLLM supplies the model prefix after hashing, so hash all possible ranges.
             if not vllm_config.compilation_config.cudagraph_mode.requires_piecewise_compilation():
@@ -308,6 +326,8 @@ class AscendCompiler(CompilerInterface):
         self.cache_dir = cache_dir
         self.disable_cache = disable_cache
         self._token_sizes = self._sizes_by_prefix.get(prefix)
+        if self.vllm_config is None:
+            return
         ascend_compilation_config = get_ascend_config().ascend_compilation_config
         if ascend_compilation_config.enable_npugraph_ex and ascend_compilation_config.enable_static_kernel:
             initialize_static_kernel_runtime(self.vllm_config)
@@ -346,7 +366,7 @@ class AscendCompiler(CompilerInterface):
                 "enable_npugraph_ex is enabled, which will bring graph compilation optimization.",
                 scope="global",
             )
-            assert hasattr(self, "vllm_config")
+            assert self.vllm_config is not None
             return npugraph_ex_compile(
                 graph,
                 example_inputs,
@@ -392,7 +412,7 @@ class AscendCompiler(CompilerInterface):
                     for inp in example_inputs
                 ]
             ascend_compilation_config = get_ascend_config().ascend_compilation_config
-            assert hasattr(self, "vllm_config")
+            assert self.vllm_config is not None
             compiled_fn, _ = npugraph_ex_compile(
                 graph,
                 example_inputs,
