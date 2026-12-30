@@ -569,7 +569,7 @@ def _hc_combine_final_row_segment(
         tl.store(output_ptr + group_offsets, combined, mask=active)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _hc_combine_final_rowpair_kernel(
     residual_ptr,
     block_output_ptr,
@@ -585,31 +585,50 @@ def _hc_combine_final_rowpair_kernel(
     HAS_INJECTION: tl.constexpr,
     FULL_BLOCK: tl.constexpr,
     TAIL_BLOCK: tl.constexpr,
+    DENSE_TILE: tl.constexpr = False,
 ) -> None:
     # Widen before stride multiplication: valid HC batches can span >2^31 elements.
     first = tl.program_id(0).to(tl.int64) * 2
+    if DENSE_TILE:
+        offsets = tl.arange(0, GROUP_DIM)
+        streams = tl.arange(0, HC_COUNT)
+        base_index = streams[:, None] * GROUP_DIM + offsets[None, :]
     for lane in tl.static_range(2):
         row = first + lane
         if row < rows:
-            residual = residual_ptr + row * stride_residual_row
-            block_output = block_output_ptr + row * stride_block_row
-            injection = injection_ptr + row * stride_injection_row
-            output = output_ptr + row * stride_output_row
-            _hc_combine_final_row_segment(
-                residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
-            )
-            if TAIL_BLOCK:
+            if DENSE_TILE:
+                block = tl.load(block_output_ptr + row * GROUP_DIM + offsets).to(tl.float32)
+                index = row * (HC_COUNT * GROUP_DIM) + base_index
+                residual = tl.load(residual_ptr + index).to(tl.float32)
+                if HAS_INJECTION:
+                    weight = tl.load(injection_ptr + row * HC_COUNT + streams).to(tl.float32)
+                    result = residual + block[None, :] * weight[:, None]
+                else:
+                    result = residual + block[None, :]
+                tl.store(output_ptr + index, result)
+            else:
+                residual = residual_ptr + row * stride_residual_row
+                block_output = block_output_ptr + row * stride_block_row
+                injection = injection_ptr + row * stride_injection_row
+                output = output_ptr + row * stride_output_row
                 _hc_combine_final_row_segment(
-                    residual,
-                    block_output,
-                    injection,
-                    output,
-                    FULL_BLOCK,
-                    TAIL_BLOCK,
-                    GROUP_DIM,
-                    HC_COUNT,
-                    HAS_INJECTION,
+                    residual, block_output, injection, output, 0, FULL_BLOCK, GROUP_DIM, HC_COUNT, HAS_INJECTION
                 )
+                if TAIL_BLOCK:
+                    _hc_combine_final_row_segment(
+                        residual,
+                        block_output,
+                        injection,
+                        output,
+                        FULL_BLOCK,
+                        TAIL_BLOCK,
+                        GROUP_DIM,
+                        HC_COUNT,
+                        HAS_INJECTION,
+                    )
+
+
+_HC_COMBINE_DENSE_MIN_ROWS = 2048
 
 
 def _hc_combine_final_rowpair(
@@ -624,6 +643,18 @@ def _hc_combine_final_rowpair(
     if group_dim == 0:
         return residual.new_empty(residual.shape)
     output = residual.new_empty(residual.shape)
+    dense_tile = (
+        rows >= _HC_COMBINE_DENSE_MIN_ROWS
+        and group_dim == 2048
+        and hc_count == 4
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and (injection is None or injection.dtype == torch.bfloat16)
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and (injection is None or injection.is_contiguous())
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_COMBINE_DENSE)
+    )
     if rows:
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
@@ -642,6 +673,7 @@ def _hc_combine_final_rowpair(
             HAS_INJECTION=injection is not None,
             FULL_BLOCK=full,
             TAIL_BLOCK=triton.next_power_of_2(remainder) if remainder else 0,
+            DENSE_TILE=dense_tile,
             enable_fp_fusion=False,
         )
     return output
