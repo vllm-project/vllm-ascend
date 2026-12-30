@@ -64,6 +64,10 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     sfa_dcp_replicated_indexer_size = 1
 
 
+class AscendIndexerKPoolSpec(MLAAttentionSpec):
+    dcp_pool_storage_format = "glm-kpool-dcp-sharded"
+
+
 class MambaSpec(SimpleNamespace):
     pass
 
@@ -167,7 +171,12 @@ def worker():
             "_select_remote_tp_rank",
         },
         dependencies={
+            "AscendIndexerKPoolSpec": AscendIndexerKPoolSpec,
             "worker_rank_to_dcp_rank": single_pcp_dcp_rank,
+            "get_indexer_replication_size": lambda spec: (
+                1 if isinstance(spec, AscendIndexerKPoolSpec) else getattr(spec, "sfa_dcp_replicated_indexer_size", 0)
+            ),
+            "uses_dcp_pool_storage_format": lambda spec: bool(getattr(spec, "dcp_pool_storage_format", None)),
             "get_spec_dcp_size": load_helper("utils.py", "get_spec_dcp_size"),
             "get_spec_dcp_rank": load_helper("utils.py", "get_spec_dcp_rank"),
         },
@@ -186,6 +195,24 @@ def worker():
     worker.dcp_rank = 0
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     return worker
+
+
+@pytest.mark.parametrize("decode_dcp,prefill_dcp", [(2, 4), (1, 8)])
+def test_glm_kpool_pull_rejects_old_replicated_layout(worker, decode_dcp, prefill_dcp):
+    worker.dcp_size = decode_dcp
+    spec = AscendIndexerKPoolSpec(dcp_sharded=True)
+    remote = SimpleNamespace(layer_dcp_sizes=[prefill_dcp], indexer_replication_sizes=[1])
+    assert worker._get_attention_dcp_sizes(spec, 0, remote) == (decode_dcp, prefill_dcp)
+    remote.indexer_replication_sizes[0] = prefill_dcp
+    with pytest.raises(ValueError, match="same GLM KPool cache layout"):
+        worker._get_attention_dcp_sizes(spec, 0, remote)
+
+
+def test_glm_kpool_pull_rejects_legacy_zero_replication_layout(worker):
+    spec = AscendIndexerKPoolSpec(dcp_sharded=True)
+    remote = SimpleNamespace(layer_dcp_sizes=[4], indexer_replication_sizes=[0])
+    with pytest.raises(ValueError, match="same GLM KPool cache layout"):
+        worker._get_attention_dcp_sizes(spec, 0, remote)
 
 
 @pytest.mark.parametrize("spec_type", [FullAttentionSpec, MLAAttentionSpec, SlidingWindowSpec, SlidingWindowMLASpec])

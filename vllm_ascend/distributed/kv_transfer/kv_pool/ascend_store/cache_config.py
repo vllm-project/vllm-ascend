@@ -10,9 +10,39 @@ from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
-from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
+
+from vllm_ascend.core.kv_cache_compat import get_group_physical_specs
+
+
+def _get_group_physical_specs(group: Any) -> tuple[Any, ...]:
+    """Return all physical specs represented by a native or legacy group."""
+    specs = getattr(group, "kv_cache_specs", None)
+    if isinstance(specs, Mapping):
+        return tuple(specs.values())
+    layout = getattr(group, "kv_cache_spec", None)
+    specs = getattr(layout, "kv_cache_specs", None)
+    if isinstance(specs, Mapping):
+        return tuple(specs.values())
+    return (layout,) if layout is not None else ()
+
+
+def get_dcp_pool_storage_formats(config: KVCacheConfig | None) -> tuple[str, ...]:
+    """Return pool storage IDs from the unprojected cache layout."""
+    if config is None:
+        return ()
+    snapshot = getattr(config, "dcp_pool_storage_formats", None)
+    if isinstance(snapshot, tuple):
+        return snapshot
+    groups = getattr(config, "global_kv_cache_groups", None) or config.kv_cache_groups
+    formats = {
+        version
+        for group in groups
+        for spec in _get_group_physical_specs(group)
+        if isinstance(version := getattr(spec, "dcp_pool_storage_format", None), str)
+    }
+    return tuple(sorted(formats))
 
 
 def is_kv_save_role(kv_role: str, save_decode_cache: bool) -> bool:
@@ -291,7 +321,18 @@ def infer_group_block_sizes(
     if not kv_cache_groups:
         return [cache_block_size * dcp_size]
 
-    return [resolve_dcp_kv_block_size(group, dcp_size) for group in kv_cache_groups]
+    block_sizes: list[int] = []
+    for group in kv_cache_groups:
+        if isinstance(group, KVCacheGroup) and not group.kv_cache_specs:
+            # A PP stage may own no layers of this group, but still builds its lookup keys.
+            block_sizes.append(group.block_size * (dcp_size if group.dcp_sharded else 1))
+            continue
+        spec = next(iter(get_group_physical_specs(group)))
+        # Mamba is head-sharded, not token-sharded. Older vLLM specs do not
+        # declare dcp_sharded; preserve their attention behavior explicitly.
+        token_sharded = not isinstance(spec, MambaSpec) and getattr(spec, "dcp_sharded", True)
+        block_sizes.append(spec.block_size * (dcp_size if token_sharded else 1))
+    return block_sizes
 
 
 def get_sharded_mamba_group_ids(kv_cache_config: KVCacheConfig) -> set[int]:

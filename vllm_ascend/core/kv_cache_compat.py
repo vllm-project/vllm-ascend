@@ -465,6 +465,19 @@ def get_group_layout(group) -> kvi.KVCacheSpec:
     )
 
 
+def get_group_physical_specs(group) -> Collection[kvi.KVCacheSpec]:
+    """Return physical specs represented by one cache group.
+
+    Native groups contain the layers owned by the current PP stage. Callers
+    that need the unprojected model-wide layout must iterate
+    ``KVCacheConfig.global_kv_cache_groups`` explicitly.
+    """
+    if isinstance(group, kvi.KVCacheGroup):
+        return group.kv_cache_specs.values()
+    layout = group.kv_cache_spec
+    return layout.kv_cache_specs.values() if isinstance(layout, UniformTypeKVCacheSpecs) else (layout,)
+
+
 def legacy_group_view(group) -> KVCacheGroupSpec:
     """Keep the native group intact while an Ascend layout planner reads it."""
     if not isinstance(group, kvi.KVCacheGroup):

@@ -23,6 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 if TYPE_CHECKING:
@@ -118,22 +119,25 @@ def build_pool_key_namespace(
 ) -> str:
     """Fingerprint the model and transferable pages, including cache group sharding under PCP."""
     model = vllm_config.model_config
+    storage_formats = get_dcp_pool_storage_formats(config) if dcp_size > 1 else ()
     if not has_hisparse_cache_layout(config):
         name = model.model.rstrip("/").split("/")[-1]
-        groups = config.kv_cache_groups
+        groups = config.kv_cache_groups if config is not None else None
         raw_sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups)
         sizes = infer_group_block_sizes(vllm_config.cache_config.block_size, groups, dcp_size=dcp_size)
+        suffix = list(storage_formats)
         if sizes != [size * dcp_size for size in raw_sizes]:
             # Bulk objects can also contain state written at the old wrong
             # token boundary. Layerwise backends bind their own namespace.
-            return f"{name}@{_CP_SPAN_POOL_KEY_NAMESPACE}"
-        return name
+            suffix.insert(0, _CP_SPAN_POOL_KEY_NAMESPACE)
+        return "@".join((name, *suffix)) if suffix else name
     speculative = vllm_config.speculative_config
     draft = speculative.draft_model_config if speculative is not None else None
     identity: tuple[Any, ...] = (
         _model_cache_identity(model, vllm_config.load_config),
         _model_cache_identity(draft, get_draft_load_config(vllm_config)) if draft is not None else None,
         _hisparse_page_geometry(config, dcp_size, granularity),
+        *storage_formats,
     )
     parallel = vllm_config.parallel_config
     pcp_size = parallel.prefill_context_parallel_size

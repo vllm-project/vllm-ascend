@@ -54,10 +54,12 @@ def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any]
     store_connectors = ("AscendStoreConnector", "MooncakeConnectorStoreV1")
     connector_name = getattr(kv_transfer_config, "kv_connector", None)
     extra_config = getattr(kv_transfer_config, "kv_connector_extra_config", None) or {}
+    matched_child_role = None
     if connector_name == "MultiConnector":
         for child_config in extra_config.get("connectors", ()):
             if isinstance(child_config, dict) and child_config.get("kv_connector") in store_connectors:
                 extra_config = child_config.get("kv_connector_extra_config") or {}
+                matched_child_role = child_config.get("kv_role")
                 break
         else:
             return None
@@ -67,9 +69,19 @@ def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any]
     if not extra_config.get("use_layerwise", False):
         return None
     if extra_config.get("layerwise_num_shared_buffers") is not None:
-        assert getattr(kv_transfer_config, "kv_role", None) == "kv_producer", (
-            "Layerwise shared-buffer KV reuse requires kv_role=kv_producer"
+        outer_role = getattr(kv_transfer_config, "kv_role", None)
+        # MultiConnector may describe a producer child while its parent is
+        # deliberately ``kv_both``.  Validate the matched store child first,
+        # then fall back to the single-connector role flags.
+        outer_is_producer_only = (
+            getattr(kv_transfer_config, "is_kv_producer", outer_role == "kv_producer")
+            and not getattr(kv_transfer_config, "is_kv_consumer", outer_role == "kv_consumer")
         )
+        role_is_valid = (
+            matched_child_role == "kv_producer" if matched_child_role is not None else outer_is_producer_only
+        )
+        if not role_is_valid:
+            raise ValueError("Layerwise shared-buffer KV reuse requires the store connector to be a KV producer")
     return extra_config
 
 

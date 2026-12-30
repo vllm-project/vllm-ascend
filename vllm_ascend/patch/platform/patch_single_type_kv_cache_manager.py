@@ -13,6 +13,10 @@ from vllm.v1.core.kv_cache_utils import BlockHashList, KVCacheBlock, is_mamba_gr
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import ManagerConfig
 
+from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_layerwise_offload_config,
+)
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -66,6 +70,42 @@ class _FineGrainedDFlashManager(DFlashSlidingWindowManager):
         return tables, min(limit, first * block_size + hit)
 
 
+class _KPoolFullAttentionManager(FullAttentionManager):
+    """Use scheduler-block-aligned lookup for sharded GLM KPool pages.
+
+    A sharded KPool page cannot be restored from an arbitrary hash-granularity
+    prefix when layerwise shared buffers are active.  Keep this policy on the
+    manager that owns the group instead of changing the global coordinator's
+    alignment or the scheduler's cache configuration.
+    """
+
+    supports_fine_grained_hash_lookup = False
+
+
+def _disable_kpool_fine_grained_lookup(groups, vllm_config):
+    """Bind the non-fine-grained manager only to GLM's pooled DCP group."""
+
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    store = get_layerwise_offload_config(transfer)
+    if store is None or store.get("backend") != "memcache":
+        return groups
+
+    updated = []
+    for group in groups:
+        is_kpool_group = (
+            getattr(group, "dcp_sharded", False)
+            and getattr(group, "manager_cls", None) is FullAttentionManager
+            and any(isinstance(spec, AscendIndexerKPoolSpec) for spec in group.kv_cache_specs.values())
+        )
+        if is_kpool_group:
+            group = replace(
+                group,
+                manager_config=replace(group.manager_config, manager_cls=_KPoolFullAttentionManager),
+            )
+        updated.append(group)
+    return updated
+
+
 def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
     """Backport vLLM #66132 for fine-grained DFlash hits on v0.35.0 and v0.36.0."""
     coordinator = self.coordinator
@@ -87,24 +127,29 @@ def _get_computed_blocks_for_connector(self, request, max_cache_hit_length=None)
     return self.create_kv_cache_blocks(blocks), local, 0, min(hits) < local
 
 
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder  # noqa: E402
+
+_native_get_groups = AscendKVCacheConfigBuilder.get_kv_cache_groups
+
+
+@wraps(_native_get_groups)
+def _get_kv_cache_groups(self, vllm_config, *args, **kwargs):
+    groups = _native_get_groups(self, vllm_config, *args, **kwargs)
+    # An inferred GCD can equal an explicit unit. Only opt in for this engine's explicit setting.
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if (
+        not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup
+        and getattr(cache_config, "prefix_match_unit", None) is not None
+    ):
+        for group in groups:
+            if group.manager_cls is DFlashSlidingWindowManager:
+                group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
+    return _disable_kpool_fine_grained_lookup(groups, vllm_config)
+
+
+AscendKVCacheConfigBuilder.get_kv_cache_groups = _get_kv_cache_groups  # type: ignore[method-assign]
+
 if not DFlashSlidingWindowManager.supports_fine_grained_hash_lookup:
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    _native_get_groups = AscendKVCacheConfigBuilder.get_kv_cache_groups
-
-    @wraps(_native_get_groups)
-    def _get_kv_cache_groups(self, vllm_config, *args, **kwargs):
-        groups = _native_get_groups(self, vllm_config, *args, **kwargs)
-        # An inferred GCD can equal an explicit unit. Only opt in for this engine's explicit setting.
-        cache_config = getattr(vllm_config, "cache_config", None)
-        if getattr(cache_config, "prefix_match_unit", None) is not None:
-            for group in groups:
-                if group.manager_cls is DFlashSlidingWindowManager:
-                    group.manager_config = replace(group.manager_config, manager_cls=_FineGrainedDFlashManager)
-        return groups
-
-    AscendKVCacheConfigBuilder.get_kv_cache_groups = _get_kv_cache_groups  # type: ignore[method-assign]
-
     if vllm_version_is("0.35.0") or vllm_version_is("0.36.0"):
         _native_connector_lookup = KVCacheManager.get_computed_blocks_for_connector
         KVCacheManager.get_computed_blocks_for_connector = _get_computed_blocks_for_connector

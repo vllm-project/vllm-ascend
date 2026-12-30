@@ -314,6 +314,13 @@ def make_worker(
     config.parallel_config.prefill_context_parallel_size = pcp_size
     config.parallel_config.decode_context_parallel_size = dcp_size
     config.parallel_config.max_dcp_size = dcp_size
+    config.model_config.compute_hash.return_value = "test-model-config"
+    config.cache_config.compute_hash.return_value = "test-cache-config"
+    config.model_config.compile_factors.side_effect = lambda: {"identity": config.model_config.compute_hash()}
+    config.cache_config.compile_factors.side_effect = lambda: {"identity": config.cache_config.compute_hash()}
+    config.cache_config.cache_dtype = "auto"
+    config.attention_config.indexer_kv_dtype = "auto"
+    config.speculative_config = None
     if pp_partition is not None:
         pcp_stride = tp_size * pcp_size
         config.parallel_config.pipeline_parallel_size = len(pp_partition)

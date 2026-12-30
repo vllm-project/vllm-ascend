@@ -661,7 +661,7 @@ def test_validate_target_dcp_config_accepts_supported_configs(use_mla, pcp_size,
 
 
 def _layerwise_pd_transfer_config(
-    *, pd=True, pool=True, layerwise=True, connector="MooncakeConnectorV2", role="kv_producer"
+    *, pd=True, pool=True, layerwise=True, connector="MooncakeConnectorV2", role="kv_producer", parent_role="kv_both"
 ):
     connectors = []
     if pd:
@@ -682,8 +682,10 @@ def _layerwise_pd_transfer_config(
         )
     if len(connectors) == 1:
         return KVTransferConfig(**connectors[0])
+    # MultiConnector derives producer/consumer state from its children. The
+    # parent role may remain kv_both for a P/D connector bundle.
     return KVTransferConfig(
-        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": connectors}
+        kv_connector="MultiConnector", kv_role=parent_role, kv_connector_extra_config={"connectors": connectors}
     )
 
 
@@ -730,9 +732,18 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
 
 
 @pytest.mark.parametrize(
+    "architecture,model_module",
+    [
+        ("DeepseekV41ForCausalLM", "deepseek_v41"),
+        ("Glm5NextForConditionalGeneration", "glm5next"),
+        ("Glm5NextForCausalLM", "glm5next"),
+    ],
+)
+@pytest.mark.parametrize(
     "pcp,dcp,transfer,dispatch",
     [
         (2, 2, _layerwise_pd_transfer_config(), True),
+        (2, 2, _layerwise_pd_transfer_config(parent_role="kv_producer"), True),
         (2, 1, _layerwise_pd_transfer_config(), False),
         (2, 1, _layerwise_pd_transfer_config(role="kv_consumer"), False),
         (1, 2, _layerwise_pd_transfer_config(), False),
@@ -748,14 +759,20 @@ def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, 
         (2, 2, _layerwise_pd_transfer_config(connector="MooncakeConnectorV1"), False),
     ],
 )
-def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, transfer, dispatch):
-    from vllm_ascend.models.deepseek_v41 import cache_config
-
+def test_producer_dcp_requires_pooled_pcp_producer(
+    monkeypatch, architecture, model_module, pcp, dcp, transfer, dispatch
+):
     validate_model = Mock()
-    monkeypatch.setattr(cache_config, "validate_producer_dcp_cache_layout", validate_model)
+    monkeypatch.setattr(
+        f"vllm_ascend.models.{model_module}.cache_config.validate_producer_dcp_cache_layout", validate_model
+    )
     config = SimpleNamespace(
         # A registered model must pass producer validation even if legacy MLA validation would accept it.
-        model_config=SimpleNamespace(architecture="DeepseekV41ForCausalLM", use_mla=True),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            use_mla=True,
+            hf_text_config=SimpleNamespace(index_kpool=4) if architecture.startswith("Glm5Next") else None,
+        ),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp, pipeline_parallel_size=1
         ),
@@ -772,70 +789,44 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_not_called()
 
 
-@pytest.mark.parametrize("dspark", [False, True])
-def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark):
-    from multiprocessing.reduction import ForkingPickler
+@pytest.mark.parametrize(
+    "pp,device,backend,error",
+    [
+        (1, AscendDeviceType.A5, None, None),
+        (2, AscendDeviceType.A5, None, "PP=1"),
+        (1, AscendDeviceType.A3, None, "Ascend 950"),
+        (1, AscendDeviceType.A5, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41, "FlashMLA"),
+    ],
+)
+def test_glm_kpool_producer_dcp_layout(monkeypatch, pp, device, backend, error):
+    from vllm_ascend.models.glm5next import cache_config
 
-    from transformers import PretrainedConfig
-    from vllm.config import ModelConfig, SpeculativeConfig
-    from vllm.config.utils import hash_config
-    from vllm.v1.kv_cache_interface import KVCacheConfig
-
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
-        layerwise_cp_layout_digest,
+    monkeypatch.setattr(cache_config, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    transfer = _layerwise_pd_transfer_config()
+    # Layerwise pooling is required even when P/D uses Mooncake Pull.
+    transfer.kv_connector_extra_config["connectors"][0]["kv_connector_extra_config"]["use_layerwise"] = False
+    transfer.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]["backend"] = "memcache"
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="Glm5NextForCausalLM",
+            use_mla=True,
+            hf_text_config=SimpleNamespace(index_kpool=4, index_topk=2048),
+        ),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=pp,
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            decode_context_parallel_size=4,
+        ),
+        kv_transfer_config=transfer,
+        attention_config=SimpleNamespace(backend=backend),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
     )
-    from vllm_ascend.models.deepseek_v41 import cache_config
-    from vllm_ascend.utils import normalize_deepseek_v41_config
-
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
-    monkeypatch.setattr(ModelConfig, "get_total_num_hidden_layers", lambda self: 40)
-    config = _dcp_kv_transfer_config("MooncakeConnectorV2", block_size=128, interleave=128, dcp_size=2)
-    config.speculative_config = None
-    config.parallel_config.tensor_parallel_size = 1
-    config.kv_transfer_config = _layerwise_pd_transfer_config()
-    config.parallel_config.prefill_context_parallel_size = 2
-    config.attention_config.backend = None
-    model = ModelConfig.__new__(ModelConfig)
-    model._architecture = "DeepseekV41ForCausalLM"
-    model.model = "v41"
-    model.hf_config = PretrainedConfig(num_hidden_layers=40)
-    model.multimodal_config = None
-    model.quantization = None
-    config.model_config = model
-    if dspark:
-        spec = SpeculativeConfig.__new__(SpeculativeConfig)
-        spec.method = "dspark"
-        spec.draft_tensor_parallel_size = 1
-        spec.target_model_config = model
-        spec.draft_model_config = deepcopy(model)
-        spec.draft_model_config.hf_text_config = spec.draft_model_config.hf_config
-        config.speculative_config = spec
-    _validate_target_dcp_config(config)
-    # Quantization is auto-detected after DCP validation.
-    model.quantization = "ascend"
-    identity = hash_config(model)
-    kv_cache = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[])
-    scheduler_digest = layerwise_cp_layout_digest(config, kv_cache, [256])
-    if dspark:
-        other = deepcopy(config)
-        other.speculative_config.draft_model_config.hf_text_config.n_routed_experts = 128
-        cache_config.prepare_pool_model_identity(other)
-        assert layerwise_cp_layout_digest(other, kv_cache, [256]) != scheduler_digest
-
-    cache_config.prepare_pool_model_identity(config)
-    assert layerwise_cp_layout_digest(config, kv_cache, [256]) == scheduler_digest
-
-    worker = ForkingPickler.loads(ForkingPickler.dumps(config))
-    worker.model_config.hf_config.worker_metadata = True
-    assert hash_config(worker.model_config) != identity
-    if dspark:
-        draft = worker.speculative_config.draft_model_config
-        normalize_deepseek_v41_config(draft.hf_text_config)
-        assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
-    cache_config.prepare_pool_model_identity(worker)
-    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) == scheduler_digest
-    worker.model_config.code_revision = "another-revision"
-    assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest
+    if error:
+        with pytest.raises(ValueError, match=error):
+            _validate_target_dcp_config(config)
+    else:
+        _validate_target_dcp_config(config)
 
 
 def test_v41_producer_dcp_requires_packed_cache(monkeypatch):

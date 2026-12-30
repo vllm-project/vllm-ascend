@@ -12,9 +12,10 @@ compressed-indexer/tail pages.
 from dataclasses import dataclass, replace
 from math import lcm
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.kv_cache_interface import (
@@ -28,15 +29,42 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
+    get_group_physical_specs,
 )
 from vllm_ascend.core.kv_cache_compat import (
     create_legacy_cache_groups as create_kv_cache_group_specs,
 )
 from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+    get_layerwise_ascend_store_config,
+)
+
+
+def validate_topology(parallel: ParallelConfig) -> None:
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.3-Flash producer DCP requires PP=1.")
+
+
+def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
+    """The platform checks whole-block interleave after resolving the hybrid page size."""
+
+
+def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
+    if not get_current_hardware_profile().supports(HardwareCapability.GLM_KPOOL_PRODUCER_DCP):
+        raise ValueError("GLM-5.3-Flash producer DCP requires Ascend 950.")
+    if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+        raise ValueError("GLM-5.3-Flash producer DCP is incompatible with the V4.1 FlashMLA backend.")
+    store_config = get_layerwise_ascend_store_config(getattr(config, "kv_transfer_config", None))
+    if store_config is None or store_config.get("backend") != "memcache":
+        raise ValueError("GLM-5.3-Flash producer DCP requires layerwise MemCache pooling.")
+    if not getattr(getattr(config, "cache_config", None), "enable_prefix_caching", False):
+        raise ValueError("GLM-5.3-Flash producer DCP requires prefix caching to be enabled.")
 
 
 @dataclass(frozen=True)
@@ -524,9 +552,15 @@ def get_glm5_next_kv_cache_config(
     offset += layout.small_slot_count * small_slot_bytes
 
     assert offset == backing_size
-    return KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+    # KDA state must be restorable at the same boundary as the sharded indexer page.
+    config.requires_full_dcp_page_checkpoints = bool(layout.mamba_groups) and any(
+        isinstance(spec, AscendIndexerKPoolSpec) and spec.dcp_sharded
+        for spec in get_group_physical_specs(layout.full_group)
+    )
+    return config

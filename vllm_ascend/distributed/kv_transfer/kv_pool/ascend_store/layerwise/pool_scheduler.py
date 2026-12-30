@@ -72,7 +72,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         self.load_async = False
         self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -332,12 +331,10 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
     def _lookup_external_hit_tokens(
         self, request: Request, num_computed_tokens: int, reuse_limit: int | None = None
     ) -> StoreLookupResult | None:
-        if self.layerwise_offload:
-            prefetched = self._prefetched_external_hit
-            self._prefetched_external_hit = None
-            if prefetched is not None and prefetched[0] is request:
-                return prefetched[1]
-            if getattr(request, "skip_reading_external_kv", False):
+        num_prompt_tokens = len(request.prompt_token_ids)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
+        if self.use_block_key_layerwise:
+            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)

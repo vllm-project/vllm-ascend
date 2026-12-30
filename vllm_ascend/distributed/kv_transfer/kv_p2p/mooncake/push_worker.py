@@ -34,8 +34,13 @@ from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowMLASpec,
+)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
+    MooncakeBaseConnectorWorker,
+    uses_dcp_pool_storage_format,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
@@ -583,9 +588,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         pp = remote.metadata_by_pp_rank[rank[0]]
         index = pp.layer_name_to_index[layer_name]
-        group = self._get_layer_group(self._layer_indices[layer_name])
-        is_circular = issubclass(group.manager_cls, CircularBufferManager)
-        return get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular), pp.layer_dcp_sizes[index]
+        if uses_dcp_pool_storage_format(spec) and pp.indexer_replication_sizes[index] != 1:
+            raise ValueError("Mooncake P/D requires the same GLM KPool cache layout on both endpoints.")
+        return get_spec_dcp_size(spec, self.dcp_size), pp.layer_dcp_sizes[index]
 
     def _get_transfer_partitions(
         self, remote: MooncakeTransferMetadataGroups, rank: WorkerRank

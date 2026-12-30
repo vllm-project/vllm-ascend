@@ -15,7 +15,7 @@ import json
 import logging
 import unittest
 from collections.abc import Mapping
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +32,11 @@ class _MambaSpec:
     tp_replicated = False
     block_size = 32
     dcp_sharded = False
+
+
+class _UniformSpecs:
+    def __init__(self, spec: object):
+        self.kv_cache_specs = {"layer": spec}
 
 
 @dataclass
@@ -66,10 +71,12 @@ def _load_production():
         "vllm_version_is": lambda version: version == "0.36.0",
         "hashlib": hashlib,
         "json": json,
+        "Mapping": Mapping,
         "copy": copy,
         "dataclass": dataclass,
         "field": field,
         "hash_config": _config_hash,
+        "plan_layerwise_cache_reuse": lambda *_: None,
         "get_pp_indices": lambda total, rank, size: (rank * total // size, (rank + 1) * total // size),
     }
 
@@ -89,7 +96,12 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load(
+        str(_ROOT / "vllm_ascend/core/kv_cache_compat.py"),
+        {"get_group_layer_layouts", "get_group_layout", "get_group_physical_specs"},
+    )
+    load(str(_ROOT / "vllm_ascend/core/kv_cache_config_builder.py"), {"_attach_transfer_and_speculation_metadata"})
+    load("cache_config.py", {"get_dcp_pool_storage_formats", "get_sharded_mamba_group_ids", "infer_group_block_sizes"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [
@@ -99,10 +111,7 @@ def _load_production():
         and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
-    load(
-        "backend/layerwise_keys.py",
-        {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
-    )
+    load("backend/layerwise_keys.py", {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest"})
     load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
@@ -388,6 +397,45 @@ class TestMemcachePCPDCP(unittest.TestCase):
         config.model_config.revision = "different-revision"
         self.assertNotEqual(namespace(config, SimpleNamespace(kv_cache_groups=groups), sizes), expected)
 
+    def test_projected_mamba_checkpoint_size_matches_all_pp_dcp_writer_keys(self):
+        config = self.config(pcp=4, dcp=4, pp=2, interleave=2176)
+        attention = SimpleNamespace(block_size=2176, dcp_sharded=True)
+        tail = SimpleNamespace(block_size=4, dcp_sharded=False)
+        state = _MambaSpec()
+        state.block_size = 2176
+        specs = [attention, tail, state, state, state]
+        bind = self.production["MemcacheBackend"].bind_layerwise_keys
+
+        def keys(specs, *, projected):
+            groups = [
+                SimpleNamespace(layer_names=["layer"], kv_cache_spec=_UniformSpecs(spec) if projected else spec)
+                for spec in specs
+            ]
+            return bind(
+                vllm_config=config,
+                kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+                model_name="glm",
+                use_hybrid=True,
+                grouped_block_size=self.production["infer_group_block_sizes"](2176, groups, dcp_size=4),
+            )
+
+        config.cache_config.mamba_block_size = 133120  # scheduler's max_model_len default with local APC disabled
+        reader = keys(specs, projected=False)
+        self.assertEqual(config.cache_config.mamba_block_size, 133120)
+        config.cache_config.mamba_block_size = 2176
+        writer = keys(specs, projected=True)
+        for group in (0, 2, 3, 4):
+            written = {
+                writer.make_full_key(group, "common-prefix-8704", 0, pp, rank, rank)
+                for pp in range(2)
+                for rank in range(4)
+            }
+            self.assertEqual(set(reader.make_hit_check_keys(group, "common-prefix-8704", 1)), written)
+        # A different later group must invalidate keys even if the first state span is unchanged.
+        other_state = _MambaSpec()
+        other_state.block_size = 4352
+        self.assertNotEqual(keys([*specs[:-1], other_state], projected=True).namespace, reader.namespace)
+
     def test_attention_only_layout_ignores_stale_mamba_block_size(self):
         scheduler, worker = self.config(), self.config()
         scheduler.cache_config.mamba_block_size = None
@@ -470,6 +518,29 @@ class TestMemcachePCPDCP(unittest.TestCase):
         self.assertEqual(namespace(config, groups, 1, 32), "model")
         attention = SimpleNamespace(kv_cache_groups=self.groups(mamba=False))
         self.assertEqual(namespace(config, attention, 8, 128), "model")
+
+    def test_glm_sharded_indexer_objects_use_a_new_layout_namespace(self):
+        config = self.config(pcp=1, tp=8)
+        config.kv_transfer_config = object()
+        replicated = SimpleNamespace(kv_cache_groups=self.groups())
+        sharded = deepcopy(replicated)
+        main = sharded.kv_cache_groups[0].kv_cache_spec
+        full = _UniformSpecs(main)
+        full.kv_cache_specs["indexer"] = SimpleNamespace(dcp_pool_storage_format="glm-kpool-dcp-sharded")
+        sharded.kv_cache_groups[0].kv_cache_spec = full
+        bulk_namespace = self.production["build_pool_key_namespace"]
+        layerwise_namespace = self.production["_cp_layout_namespace"]
+        self.assertEqual(bulk_namespace(config, replicated, 8, 128), "model@cp-span-v2")
+        self.assertEqual(bulk_namespace(config, sharded, 1, 128), "model")
+        old = layerwise_namespace(config, replicated, [128, 32])
+        writer = layerwise_namespace(config, sharded, [128, 32])
+        self.assertNotEqual(writer, old)
+        # v0.34 deep-copies a worker plan and drops all but the first nested spec.
+        scheduler = deepcopy(self.production["_attach_transfer_and_speculation_metadata"](config, sharded))
+        scheduler.kv_cache_groups[0].kv_cache_spec = main
+        for view in (sharded, scheduler):
+            self.assertEqual(bulk_namespace(config, view, 8, 128), "model@glm-kpool-dcp-sharded")
+            self.assertEqual(layerwise_namespace(config, view, [128, 32]), writer)
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(

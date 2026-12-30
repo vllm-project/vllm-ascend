@@ -16,6 +16,8 @@ from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import get_group_physical_specs
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import get_dcp_pool_storage_formats
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
@@ -26,18 +28,14 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
     cache = copy(vllm_config.cache_config)
     # Core can rewrite CacheConfig.block_size after workers are spawned.
     # Use the resolved group specs, never worker-local layer membership.
-    cache.block_size = min(infer_group_block_sizes(cache.block_size, kv_cache_config.kv_cache_groups))
-    # A projected PP group may have no local state layers. Use only the
-    # global layout to preserve existing single-span keys on every stage.
-    # Without a unique global span, the ordered block_sizes identify spans.
-    global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ()) or ()
-    mamba_sizes = {
-        spec.block_size
-        for group in global_groups
-        for spec in group.kv_cache_specs.values()
-        if isinstance(spec, MambaSpec)
-    }
-    cache.mamba_block_size = next(iter(mamba_sizes)) if len(mamba_sizes) == 1 else None
+    cache.block_size = min(infer_group_block_sizes(cache.block_size, getattr(kv_cache_config, "kv_cache_groups", None)))
+    # With local APC off, scheduler and worker defaults can disagree. Hash
+    # the resolved recurrent checkpoint span shared by the pool clients.
+    for group in getattr(kv_cache_config, "kv_cache_groups", None) or ():
+        spec = next(iter(get_group_physical_specs(group)), None)
+        if isinstance(spec, MambaSpec):
+            cache.mamba_block_size = spec.block_size
+            break
     partitions = [
         get_pp_indices(model.get_total_num_hidden_layers(), stage, parallel.pipeline_parallel_size)
         for stage in range(parallel.pipeline_parallel_size)
@@ -64,6 +62,8 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
         partitions,
         block_sizes,
     )
+    if parallel.decode_context_parallel_size > 1:
+        identity = (*identity, *get_dcp_pool_storage_formats(kv_cache_config))
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 

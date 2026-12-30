@@ -34,8 +34,13 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowMLASpec,
+)
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -65,6 +70,20 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+def get_indexer_replication_size(spec: KVCacheSpec) -> int:
+    """Number of DCP pieces packed in each indexer page, or zero for other caches."""
+    if isinstance(spec, AscendIndexerKPoolSpec):
+        return 1
+    if isinstance(spec, AscendSFAIndexerCacheSpec):
+        return spec.sfa_dcp_replicated_indexer_size
+    return 0
+
+
+def uses_dcp_pool_storage_format(spec: KVCacheSpec) -> bool:
+    """Whether a cache spec declares a peer-visible DCP pool layout."""
+    return bool(getattr(spec, "dcp_pool_storage_format", None))
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
@@ -721,14 +740,16 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         conv, checkpoint, _replay = caches
                         caches = (conv, checkpoint)
                         transfer_specs[spec_index] = wire_spec
-                # KVPP and layerwise reuse can store indexer K and scales in
-                # separate buffers on the peer. Always advertise per-component
-                # indexer addresses even when packed into one local page.
+                # Peers may store indexer K and scales separately or use different
+                # page padding. Publish one descriptor per component in both cases.
+                separate_indexer_components = isinstance(spec, AscendSFAIndexerCacheSpec) or (
+                    isinstance(spec, AscendIndexerKPoolSpec) and spec.scale_dim > 0
+                )
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
                     if not transformed
                     and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-                    and not isinstance(spec, AscendSFAIndexerCacheSpec)
+                    and not separate_indexer_components
                     else None
                 )
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):
@@ -768,15 +789,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         block_size_scales.append(tensor_num_blocks // self.num_blocks)
 
                 layer_names.append(layer_name)
-                # The first component is K. TP grouping uses its head axis;
-                # equal-TP1 NHD transfers preserve every component as a whole page.
-                if shared_page_metadata is None and component_layouts[0]:
-                    nhd_layers.append(layer_name)
-                layer_block_size = group.block_size
+                replication_size = get_indexer_replication_size(spec)
+                layer_block_size = spec.block_size
                 if isinstance(spec, AscendSFAIndexerCacheSpec):
                     # Convert the logical group span to the tokens stored on this rank.
                     layer_block_size //= spec.indexer_cp_size
-                    layer_block_size *= spec.sfa_dcp_replicated_indexer_size
+                layer_block_size *= max(1, replication_size)
                 layer_block_sizes.append(layer_block_size)
                 layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular))
                 layer_dcp_sharded.append(not is_circular and spec.dcp_sharded)
@@ -786,9 +804,7 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_lens_per_layer.append(block_lens)
                 block_shapes_per_layer.append(block_shapes)
                 block_size_scales_per_layer.append(block_size_scales)
-                indexer_replication_sizes.append(
-                    spec.sfa_dcp_replicated_indexer_size if isinstance(spec, AscendSFAIndexerCacheSpec) else 0
-                )
+                indexer_replication_sizes.append(replication_size)
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
         kv_transforms: dict[str, str] = {}
