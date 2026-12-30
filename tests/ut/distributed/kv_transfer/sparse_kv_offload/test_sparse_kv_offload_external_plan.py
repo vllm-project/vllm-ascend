@@ -39,12 +39,12 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
         (False, CUDAGraphMode.FULL, True),
     ],
 )
-def test_v2_offload_graph_detection_uses_extra_context(capturing, runtime_mode, expected):
+def test_v2_offload_graph_detection_uses_capture_and_runtime_mode(capturing, runtime_mode, expected):
     forward_context = SimpleNamespace(cudagraph_runtime_mode=runtime_mode)
     with (
         patch("vllm_ascend.attention.sfa_kv_offload.is_forward_context_available", return_value=True),
         patch("vllm_ascend.attention.sfa_kv_offload.get_forward_context", return_value=forward_context),
-        patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=capturing)),
+        patch("vllm_ascend.attention.sfa_kv_offload.is_full_graph_capturing", return_value=capturing),
     ):
         assert AscendSFAKVOffloadImpl._in_graph_runtime() is expected
 
@@ -122,7 +122,7 @@ def test_fallback_owner_change_invalidates_colliding_and_reincarnated_requests(c
             cum_query_lens=torch.tensor([query_len], dtype=torch.int32),
         )
 
-    with patch("vllm_ascend.attention.sfa_kv_offload._EXTRA_CTX", SimpleNamespace(capturing=capturing)):
+    with patch("vllm_ascend.attention.sfa_kv_offload.is_full_graph_capturing", return_value=capturing):
         # Same-owner decode preserves resident history and its membership data.
         invalidate(seq_len=64, query_len=1)
         assert status.tolist() == [[[0, 1, 2, 3, 64]]]

@@ -118,7 +118,6 @@ def test_lora_is_capturing_v1_forward_context() -> None:
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
         patch.object(lora_ops, "get_forward_context", return_value=SimpleNamespace(capturing=True)),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
         patch.object(torch, "npu", fake_npu, create=True),
     ):
         assert lora_ops._lora_is_capturing() is True
@@ -126,7 +125,6 @@ def test_lora_is_capturing_v1_forward_context() -> None:
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
         patch.object(lora_ops, "get_forward_context", return_value=SimpleNamespace(capturing=False)),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
         patch.object(torch, "npu", fake_npu, create=True),
     ):
         assert lora_ops._lora_is_capturing() is False
@@ -134,7 +132,7 @@ def test_lora_is_capturing_v1_forward_context() -> None:
 
 def test_lora_is_capturing_v2_forward_context_without_capturing_attr() -> None:
     # V2 ForwardContext does not define a `.capturing` attribute; `_lora_is_capturing()`
-    # must not short-circuit on AttributeError before checking `_EXTRA_CTX` or stream capture.
+    # must not short-circuit on AttributeError before checking stream capture.
     v2_fc = SimpleNamespace(additional_kwargs={})
     fake_npu_idle = SimpleNamespace(is_current_stream_capturing=lambda: False)
     fake_npu_capturing = SimpleNamespace(is_current_stream_capturing=lambda: True)
@@ -142,15 +140,6 @@ def test_lora_is_capturing_v2_forward_context_without_capturing_attr() -> None:
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
         patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=True)),
-        patch.object(torch, "npu", fake_npu_idle, create=True),
-    ):
-        assert lora_ops._lora_is_capturing() is True
-
-    with (
-        patch.object(lora_ops, "is_forward_context_available", return_value=True),
-        patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
         patch.object(torch, "npu", fake_npu_capturing, create=True),
     ):
         assert lora_ops._lora_is_capturing() is True
@@ -158,7 +147,6 @@ def test_lora_is_capturing_v2_forward_context_without_capturing_attr() -> None:
     with (
         patch.object(lora_ops, "is_forward_context_available", return_value=True),
         patch.object(lora_ops, "get_forward_context", return_value=v2_fc),
-        patch.object(lora_ops, "_EXTRA_CTX", SimpleNamespace(capturing=None)),
         patch.object(torch, "npu", fake_npu_idle, create=True),
     ):
         assert lora_ops._lora_is_capturing() is False

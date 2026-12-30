@@ -470,10 +470,7 @@ class AscendC8MXFPMetadataBuilder(AscendAttentionMetadataBuilder):
         # through the same builder.build() (field passthrough) and whose
         # per-step lengths live in the proposer's persistent buffers,
         # refreshed in place before each draft replay -- the same
-        # stable-address contract as the main-model graphs. During draft
-        # capture _EXTRA_CTX.capturing is set by the ACLGraphWrapper
-        # (shared forward-context object), so the QFA metadata op is
-        # still executed inline inside the captured region.
+        # stable-address contract as the main-model graphs.
         return AttentionCGSupport.ALWAYS
 
 
