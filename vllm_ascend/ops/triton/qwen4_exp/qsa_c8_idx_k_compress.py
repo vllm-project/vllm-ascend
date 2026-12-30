@@ -6,11 +6,7 @@ from __future__ import annotations
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.models.qwen4_exp.c8_formats import (
-    INT8_C8_SCALE_BYTES,
-    INT8_C8_SCALE_MIN,
-    qsa_int8_c8_indexer_cache_views,
-)
+from vllm_ascend.models.qwen4_exp.c8_formats import INT8_C8_SCALE_MIN, qsa_int8_c8_indexer_cache_views
 from vllm_ascend.ops.triton.qwen4_exp.c8_utils import (
     QSA_COMPRESS_RATIO,
     QSA_INDEX_HEAD_DIM,
@@ -21,11 +17,7 @@ from vllm_ascend.ops.triton.qwen4_exp.c8_utils import (
     get_qsa_c8_vector_cores,
     round_c8_symmetric,
 )
-from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import (
-    QLI_V2_MAX_QUERY_HEADS,
-    launch_qsa_qli_query,
-    qli_padded_query_heads,
-)
+from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import launch_qsa_qli_query, qli_padded_query_heads
 from vllm_ascend.ops.triton.qwen4_exp.qsa import _qsa_indexer_div
 from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
 
@@ -127,8 +119,8 @@ def _store_compressed_idx_k_scale(
 
 
 @triton.jit
-def _compress_and_commit_idx_k_work_item(
-    wid64,
+def _compress_and_commit_idx_k_row(
+    row,
     raw_ptr,
     idx_k_w,
     cos_sin_ptr,
@@ -140,7 +132,7 @@ def _compress_and_commit_idx_k_work_item(
     qstart_ptr,
     lpos_ptr,
     cslots_ptr,
-    kwork_ptr,
+    tok_req_ptr,
     ccache_ptr,
     cscale_ptr,
     num_live,
@@ -174,33 +166,28 @@ def _compress_and_commit_idx_k_work_item(
     QUANT_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
 ) -> None:
-    """Pool, normalize, rotate, quantize one Indexer K work item and commit ring-tail state on wir == 0."""
+    """Pool, normalize, rotate, quantize one group-end row and commit ring-tail state on each request's commit row."""
     ZERO_DTYPE: tl.constexpr = tl.uint8 if FP8_INDEX else tl.int8
     ZERO_SCALE: tl.constexpr = 1.0 if FP8_INDEX else SCALE_MIN
     dims_k = tl.arange(0, HEAD_DIM)
-    req = tl.load(kwork_ptr + wid64 * 2).to(tl.int64)
-    wir = tl.load(kwork_ptr + wid64 * 2 + 1).to(tl.int64)
-    req_ok = (req >= 0) & (req < num_reqs) & (wir >= 0)
+    req = tl.load(tok_req_ptr + row).to(tl.int64)
+    req_ok = (req >= 0) & (req < num_reqs)
     qs = tl.load(qstart_ptr + req, mask=req_ok, other=0).to(tl.int64)
     qe = tl.load(qstart_ptr + req + 1, mask=req_ok, other=0).to(tl.int64)
     qlen = qe - qs
-    q_ok = req_ok & (qlen > 0) & (qs >= 0) & (qe <= num_live)
-    cend = tl.load(lpos_ptr + qe - 1, mask=q_ok, other=-1).to(tl.int64)
-    valid = q_ok & (cend >= 0)
-    cstart = cend - qlen + 1
-    in_work = valid & (wir < (cend + 1) // RATIO - cstart // RATIO)
-    row = qs + (((cstart + RATIO) // RATIO) * RATIO - 1 + wir * RATIO) - cstart
-    row_ok = in_work & (row >= qs) & (row < qe) & (row < num_live)
-    cslot = tl.load(cslots_ptr + row, mask=row_ok, other=-1).to(tl.int64)
-    if row_ok & (cslot >= 0) & (cslot < comp_slots_cap):
+    q_ok = req_ok & (qlen > 0) & (qs >= 0) & (qe <= num_live) & (row >= qs) & (row < qe)
+    cstart = tl.load(lpos_ptr + qs, mask=q_ok, other=-1).to(tl.int64)
+    valid = q_ok & (cstart >= 0)
+    cslot = tl.load(cslots_ptr + row, mask=valid, other=-1).to(tl.int64)
+    if valid & (cslot >= 0) & (cslot < comp_slots_cap):
         epos = tl.load(lpos_ptr + row).to(tl.int64)
         qc1 = tl.zeros((1, HEAD_DIM), dtype=ZERO_DTYPE)
         sc1 = tl.full((1,), ZERO_SCALE, dtype=tl.float32)
         if epos >= RATIO - 1:
             first = epos - RATIO + 1
             rcs = epos - (row - qs)
-            sblk = tl.load(state_tbl_ptr + req * s_tbl_req, mask=(wir == 0) & (first < rcs), other=-1).to(tl.int64)
-            sok = (wir == 0) & (sblk >= 0) & (sblk < num_state_blks)
+            sblk = tl.load(state_tbl_ptr + req * s_tbl_req, mask=first < rcs, other=-1).to(tl.int64)
+            sok = (first < rcs) & (sblk >= 0) & (sblk < num_state_blks)
             acc1 = tl.zeros((HEAD_DIM,), dtype=tl.float32)
             for tap in range(RATIO):
                 pos = first + tap
@@ -251,7 +238,9 @@ def _compress_and_commit_idx_k_work_item(
         sb1 = cscale_ptr + cb1 * s_cscale_blk + ct1 * s_cscale_tok
         _store_compressed_idx_k_scale(sb1, sc1, 1, s_cscale_tok, COMP_PAGE, FP8_INDEX)
 
-    if valid & (wir == 0):
+    first_erow = qs + (RATIO - 1) - (cstart % RATIO)
+    commit_row = tl.minimum(first_erow, qe - 1)
+    if valid & (row == commit_row):
         tl.debug_barrier()
         n_st = tl.minimum(qlen, STATE_SIZE)
         for s_off in range(n_st):
@@ -279,7 +268,6 @@ def _compress_and_commit_idx_k_work_item(
 @triton.jit(
     do_not_specialize=(
         "num_live",
-        "num_k_work",
         "num_reqs",
         "num_state_blks",
         "comp_slots_cap",
@@ -310,11 +298,10 @@ def _qsa_idx_k_compress_kernel(
     qstart_ptr,
     lpos_ptr,
     cslots_ptr,
-    kwork_ptr,
+    tok_req_ptr,
     ccache_ptr,
     cscale_ptr,
     num_live,
-    num_k_work,
     num_reqs,
     num_state_blks,
     comp_slots_cap,
@@ -347,6 +334,7 @@ def _qsa_idx_k_compress_kernel(
 ) -> None:
     """BG=8 vectorized Indexer K 4:1 group compression, INT8/FP8 page store, and ring-tail commit kernel."""
     HALF_ROPE: tl.constexpr = ROPE_DIM // 2
+    TILE_TOKS: tl.constexpr = BG_K * RATIO if BG_K > 1 else 1
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     zero64 = tl.full((), 0, tl.int64)
@@ -357,93 +345,83 @@ def _qsa_idx_k_compress_kernel(
     bg_offs = tl.arange(0, BG_K)
     raw_slots_cap = num_state_blks.to(tl.int64) * STATE_SIZE
 
-    for g_tile in range(pid, tl.cdiv(num_k_work, BG_K), nprog):
-        w_base = (g_tile + zero64) * BG_K
+    for g_tile in range(pid, tl.cdiv(num_live, TILE_TOKS), nprog):
+        t0 = (g_tile + zero64) * TILE_TOKS
         fast_g = False
-        if COMP_DENSE_TOK and ((BG_K > 1) & (w_base + BG_K <= num_k_work)):
-            w_ids = w_base + bg_offs
-            reqs = tl.load(kwork_ptr + w_ids * 2).to(tl.int64)
-            works = tl.load(kwork_ptr + w_ids * 2 + 1).to(tl.int64)
-            req0 = tl.load(kwork_ptr + w_base * 2).to(tl.int64)
-            work0 = tl.load(kwork_ptr + w_base * 2 + 1).to(tl.int64)
-            same_req = (
-                (req0 >= 0)
-                & (req0 < num_reqs)
-                & (work0 >= 1)
-                & (tl.sum(((reqs != req0) | (works != (work0 + bg_offs))).to(tl.int32), axis=0) == 0)
-            )
-            qs = tl.load(qstart_ptr + req0, mask=same_req, other=0).to(tl.int64)
-            qe = tl.load(qstart_ptr + req0 + 1, mask=same_req, other=0).to(tl.int64)
-            qlen = qe - qs
-            q_ok = same_req & (qlen > 0) & (qs >= 0) & (qe <= num_live)
-            cend = tl.load(lpos_ptr + qe - 1, mask=q_ok, other=-1).to(tl.int64)
-            cstart = cend - qlen + 1
-            work_ok = q_ok & (cend >= 0) & (work0 + BG_K <= (cend + 1) // RATIO - cstart // RATIO)
-            erow0 = qs + (((cstart + RATIO) // RATIO) * RATIO - 1 + work0 * RATIO) - cstart
-            fraw0 = erow0 - (RATIO - 1)
-            erows = erow0 + bg_offs * RATIO
-            fraws = fraw0 + bg_offs * RATIO
-            if work_ok & (fraw0 >= qs) & (erow0 + (BG_K - 1) * RATIO < qe):
-                slot0 = tl.load(cslots_ptr + erow0).to(tl.int64)
-                slots_bg = tl.load(cslots_ptr + erows).to(tl.int64)
-                contig_cp = (
-                    (slot0 >= 0)
-                    & (slot0 + BG_K <= comp_slots_cap)
-                    & ((slot0 // COMP_PAGE) == ((slot0 + BG_K - 1) // COMP_PAGE))
-                    & (tl.sum((slots_bg != (slot0 + bg_offs)).to(tl.int32), axis=0) == 0)
-                )
-                if LOAD_ROPE:
-                    kp0_0 = _clamp_pos(tl.load(pos_ptr + fraw0), rotary_rows)
-                    kp0 = _clamp_pos(tl.load(pos_ptr + fraws), rotary_rows)
-                    kunif = (kp0_0 + BG_K * RATIO <= rotary_rows) & (
-                        tl.sum((kp0 != (kp0_0 + bg_offs * RATIO)).to(tl.int32), axis=0) == 0
+        if COMP_DENSE_TOK and (BG_K > 1):
+            has_tile = t0 + TILE_TOKS <= num_live
+            if has_tile:
+                req0 = tl.load(tok_req_ptr + t0).to(tl.int64)
+                req_ok = (req0 >= 0) & (req0 < num_reqs)
+                qs = tl.load(qstart_ptr + req0, mask=req_ok, other=0).to(tl.int64)
+                qe = tl.load(qstart_ptr + req0 + 1, mask=req_ok, other=0).to(tl.int64)
+                tile_ok = req_ok & (qs >= 0) & (qe <= num_live) & (t0 >= qs + RATIO) & (t0 + TILE_TOKS <= qe)
+                lpos0 = tl.load(lpos_ptr + t0, mask=tile_ok, other=-1).to(tl.int64)
+                if tile_ok & (lpos0 >= RATIO):
+                    erow0 = t0 + (RATIO - 1) - (lpos0 % RATIO)
+                    fraw0 = erow0 - (RATIO - 1)
+                    erows = erow0 + bg_offs * RATIO
+                    fraws = fraw0 + bg_offs * RATIO
+                    slot0 = tl.load(cslots_ptr + erow0).to(tl.int64)
+                    slots_bg = tl.load(cslots_ptr + erows).to(tl.int64)
+                    contig_cp = (
+                        (slot0 >= 0)
+                        & (slot0 + BG_K <= comp_slots_cap)
+                        & ((slot0 // COMP_PAGE) == ((slot0 + BG_K - 1) // COMP_PAGE))
+                        & (tl.sum((slots_bg != (slot0 + bg_offs)).to(tl.int32), axis=0) == 0)
                     )
-                    if not SINGLE_AXIS:
-                        kp1 = _clamp_pos(tl.load(pos_ptr + pos_stride_axis + fraws), rotary_rows)
-                        kp2 = _clamp_pos(tl.load(pos_ptr + 2 * pos_stride_axis + fraws), rotary_rows)
-                        kunif = kunif & (tl.sum(((kp0 != kp1) | (kp0 != kp2)).to(tl.int32), axis=0) == 0)
-                else:
-                    kp0_0 = _clamp_pos(tl.load(lpos_ptr + erow0).to(tl.int64) - RATIO + 1, rotary_rows)
-                    kp0 = _clamp_pos(tl.load(lpos_ptr + erows).to(tl.int64) - RATIO + 1, rotary_rows)
-                    kunif = (kp0_0 + BG_K * RATIO <= rotary_rows) & (
-                        tl.sum((kp0 != (kp0_0 + bg_offs * RATIO)).to(tl.int64), axis=0) == 0
-                    )
-                if contig_cp & kunif:
-                    acc2 = tl.zeros((BG_K, HEAD_DIM), dtype=tl.float32)
-                    for tap in range(RATIO):
-                        acc2 += tl.load(
-                            raw_ptr + (fraw0 + tap) * s_raw + bg_offs[:, None] * (RATIO * s_raw) + dims_k[None, :]
+                    if LOAD_ROPE:
+                        kp0_0 = _clamp_pos(tl.load(pos_ptr + fraw0), rotary_rows)
+                        kp0 = _clamp_pos(tl.load(pos_ptr + fraws), rotary_rows)
+                        kunif = (kp0_0 + BG_K * RATIO <= rotary_rows) & (
+                            tl.sum((kp0 != (kp0_0 + bg_offs * RATIO)).to(tl.int32), axis=0) == 0
+                        )
+                        if not SINGLE_AXIS:
+                            kp1 = _clamp_pos(tl.load(pos_ptr + pos_stride_axis + fraws), rotary_rows)
+                            kp2 = _clamp_pos(tl.load(pos_ptr + 2 * pos_stride_axis + fraws), rotary_rows)
+                            kunif = kunif & (tl.sum(((kp0 != kp1) | (kp0 != kp2)).to(tl.int32), axis=0) == 0)
+                    else:
+                        kp0_0 = _clamp_pos(tl.load(lpos_ptr + erow0).to(tl.int64) - RATIO + 1, rotary_rows)
+                        kp0 = _clamp_pos(tl.load(lpos_ptr + erows).to(tl.int64) - RATIO + 1, rotary_rows)
+                        kunif = (kp0_0 + BG_K * RATIO <= rotary_rows) & (
+                            tl.sum((kp0 != (kp0_0 + bg_offs * RATIO)).to(tl.int32), axis=0) == 0
+                        )
+                    if contig_cp & kunif:
+                        acc2 = tl.zeros((BG_K, HEAD_DIM), dtype=tl.float32)
+                        for tap in range(RATIO):
+                            acc2 += tl.load(
+                                raw_ptr + (fraw0 + tap) * s_raw + bg_offs[:, None] * (RATIO * s_raw) + dims_k[None, :]
+                            ).to(tl.float32)
+                        kcs = tl.load(
+                            cos_sin_ptr + (kp0_0 + bg_offs * RATIO)[:, None] * rotary_stride + rope_offs[None, :]
                         ).to(tl.float32)
-                    kcs = tl.load(
-                        cos_sin_ptr + (kp0_0 + bg_offs * RATIO)[:, None] * rotary_stride + rope_offs[None, :]
-                    ).to(tl.float32)
-                    kcos = extract_slice(kcs, (0, 0), (BG_K, HALF_ROPE), (1, 1))
-                    ksin = extract_slice(kcs, (0, HALF_ROPE), (BG_K, HALF_ROPE), (1, 1))
-                    kcd, ksc = _pool_norm_mrope_quantize_idx_k(
-                        acc2,
-                        idx_k_w,
-                        kcos,
-                        ksin,
-                        BG_K,
-                        HEAD_DIM,
-                        HALF_ROPE,
-                        RATIO,
-                        INDEX_K_EPS,
-                        QUANT_MAX,
-                        SCALE_MIN,
-                        FP8_INDEX,
-                    )
-                    cblk = slot0 // COMP_PAGE
-                    ctoks = (slot0 % COMP_PAGE) + bg_offs
-                    tl.store(ccache_ptr + cblk * s_comp_blk + ctoks[:, None] * HEAD_DIM + dims_k[None, :], kcd)
-                    sb = cscale_ptr + cblk * s_cscale_blk + (slot0 % COMP_PAGE) * s_cscale_tok
-                    _store_compressed_idx_k_scale(sb, ksc, BG_K, s_cscale_tok, COMP_PAGE, FP8_INDEX)
-                    fast_g = True
+                        kcos = extract_slice(kcs, (0, 0), (BG_K, HALF_ROPE), (1, 1))
+                        ksin = extract_slice(kcs, (0, HALF_ROPE), (BG_K, HALF_ROPE), (1, 1))
+                        kcd, ksc = _pool_norm_mrope_quantize_idx_k(
+                            acc2,
+                            idx_k_w,
+                            kcos,
+                            ksin,
+                            BG_K,
+                            HEAD_DIM,
+                            HALF_ROPE,
+                            RATIO,
+                            INDEX_K_EPS,
+                            QUANT_MAX,
+                            SCALE_MIN,
+                            FP8_INDEX,
+                        )
+                        cblk = slot0 // COMP_PAGE
+                        ctoks = (slot0 % COMP_PAGE) + bg_offs
+                        tl.store(ccache_ptr + cblk * s_comp_blk + ctoks[:, None] * HEAD_DIM + dims_k[None, :], kcd)
+                        sb = cscale_ptr + cblk * s_cscale_blk + (slot0 % COMP_PAGE) * s_cscale_tok
+                        _store_compressed_idx_k_scale(sb, ksc, BG_K, s_cscale_tok, COMP_PAGE, FP8_INDEX)
+                        fast_g = True
 
         if not fast_g:
-            for work_id in range(w_base, tl.minimum(w_base + BG_K, num_k_work.to(tl.int64))):
-                _compress_and_commit_idx_k_work_item(
-                    work_id,
+            for row in range(t0, tl.minimum(t0 + TILE_TOKS, num_live.to(tl.int64))):
+                _compress_and_commit_idx_k_row(
+                    row,
                     raw_ptr,
                     idx_k_w,
                     cos_sin_ptr,
@@ -455,7 +433,7 @@ def _qsa_idx_k_compress_kernel(
                     qstart_ptr,
                     lpos_ptr,
                     cslots_ptr,
-                    kwork_ptr,
+                    tok_req_ptr,
                     ccache_ptr,
                     cscale_ptr,
                     num_live,
@@ -503,7 +481,7 @@ def launch_qsa_idx_k_compress(
     query_start_loc: torch.Tensor,
     logical_positions: torch.Tensor,
     compressed_slots: torch.Tensor,
-    k_work_contig: torch.Tensor,
+    token_to_req_contig: torch.Tensor,
     comp_key_cache: torch.Tensor,
     comp_scale_cache: torch.Tensor,
     num_live_tokens: int,
@@ -515,12 +493,18 @@ def launch_qsa_idx_k_compress(
     core_num: int,
 ) -> None:
     """Launch ``_qsa_idx_k_compress_kernel`` for Indexer K 4:1 group compression and ring-tail commits."""
-    num_work = k_work_contig.shape[0]
     dense_tok = comp_key_cache.shape[1] == 1 or comp_key_cache.stride(1) == QSA_INDEX_HEAD_DIM
     bg_k = (
-        _IDX_K_TILE_GROUPS if (dense_tok and num_work >= _IDX_K_VECTOR_MIN_WORK and num_work >= 2 * num_requests) else 1
+        _IDX_K_TILE_GROUPS
+        if (
+            dense_tok
+            and num_live_tokens >= QSA_COMPRESS_RATIO * _IDX_K_VECTOR_MIN_WORK
+            and num_live_tokens >= 2 * QSA_COMPRESS_RATIO * num_requests
+        )
+        else 1
     )
-    grid = (min(core_num, max(triton.cdiv(num_work, bg_k), 1)),)
+    tile_toks = bg_k * QSA_COMPRESS_RATIO if bg_k > 1 else 1
+    grid = (min(core_num, max(triton.cdiv(num_live_tokens, tile_toks), 1)),)
     _qsa_idx_k_compress_kernel[grid](
         raw_keys_view,
         index_k_weight,
@@ -533,11 +517,10 @@ def launch_qsa_idx_k_compress(
         query_start_loc,
         logical_positions,
         compressed_slots,
-        k_work_contig,
+        token_to_req_contig,
         comp_key_cache,
         comp_scale_cache,
         num_live_tokens,
-        num_work,
         num_requests,
         state_cache.shape[0],
         comp_key_cache.shape[0] * comp_key_cache.shape[1],
@@ -567,6 +550,10 @@ def launch_qsa_idx_k_compress(
     )
 
 
+def _ensure_contig(t: torch.Tensor) -> torch.Tensor:
+    return t if t.is_contiguous() else t.contiguous()
+
+
 def qsa_indexer_prepare(
     index_qk: torch.Tensor,
     *,
@@ -581,7 +568,7 @@ def qsa_indexer_prepare(
     query_start_loc: torch.Tensor,
     logical_positions: torch.Tensor,
     compressed_slots: torch.Tensor,
-    k_work_metadata: torch.Tensor | None,
+    token_to_req: torch.Tensor,
     compressed_cache: torch.Tensor,
     num_live_tokens: int,
     index_num_q_heads: int,
@@ -593,83 +580,16 @@ def qsa_indexer_prepare(
     fuse_qli_query: bool = True,
     fp8_scale_cache: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Validate and launch UB-double-buffered Indexer QLIv2 query preparation and 4:1 key group compression."""
+    """Launch UB-double-buffered Indexer QLIv2 query preparation and 4:1 key group compression."""
     dev = index_qk.device
     iq_size = index_num_q_heads * index_head_size
     num_reqs = query_start_loc.numel() - 1
     fp8_index = fp8_scale_cache is not None
-    int_dtypes = (torch.int32, torch.int64)
-    pos_ok = (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] in (1, 3))) and (
-        positions.shape[-1] >= num_live_tokens and positions.dtype in int_dtypes
-    )
-    if fp8_scale_cache is not None and (
-        fp8_scale_cache.shape != compressed_cache.shape[:3]
-        or fp8_scale_cache.dtype != torch.float32
-        or fp8_scale_cache.device != dev
-        or not fuse_qli_query
-    ):
-        raise ValueError("Invalid QSA FP8 Indexer scale cache contract")
-    comp_w = index_head_size + (0 if fp8_index else INT8_C8_SCALE_BYTES)
-    comp_dtype = torch.float8_e4m3fn if fp8_index else torch.int8
-    rope_ok = rope_position_cache is None or (
-        rope_position_cache.shape == (*compressor_state_cache.shape[:3], 3)
-        and (rope_position_cache.dtype, rope_position_cache.device, rope_position_cache.stride(-1))
-        == (torch.int64, dev, 1)
-    )
-    vec_inputs = (
-        (query_start_loc, num_reqs + 1),
-        (logical_positions, num_live_tokens),
-        (compressed_slots, num_live_tokens),
-        (raw_slots, num_live_tokens),
-    )
-    dev_tensors = (
-        positions,
-        cos_sin,
-        index_q_weight,
-        index_k_weight,
-        k_work_metadata,
-        compressed_cache,
-        compressor_state_cache,
-        compressor_state_table,
-    )
-    if (
-        dev.type != "npu"
-        or index_qk.ndim != 2
-        or not (0 < num_live_tokens <= index_qk.shape[0])
-        or (index_head_size, rope_dim, compress_ratio) != (QSA_INDEX_HEAD_DIM, QSA_ROPE_DIM, QSA_COMPRESS_RATIO)
-        or num_reqs <= 0
-        or not (0 < index_num_q_heads <= QLI_V2_MAX_QUERY_HEADS)
-        or (index_qk.dtype, index_qk.shape[1]) != (torch.bfloat16, iq_size + index_head_size)
-        or not pos_ok
-        or cos_sin.ndim != 2
-        or (cos_sin.shape[0] == 0 or (cos_sin.dtype, cos_sin.shape[1]) != (torch.bfloat16, rope_dim))
-        or any(w.shape != (index_head_size,) or w.dtype != torch.bfloat16 for w in (index_q_weight, index_k_weight))
-        or (k_work_metadata is None or k_work_metadata.ndim != 2 or k_work_metadata.shape[1] != 2)
-        or (k_work_metadata.shape[0] == 0 or k_work_metadata.dtype not in int_dtypes)
-        or (compressed_cache.ndim != 4 or not all(compressed_cache.shape[:2]))
-        or (compressed_cache.dtype, compressed_cache.shape[2:], compressed_cache.stride(-1))
-        != (comp_dtype, (1, comp_w), 1)
-        or (not fp8_index and compressed_cache.shape[1] > 1 and compressed_cache.stride(1) != comp_w)
-        or (compressor_state_cache.ndim != 4 or compressor_state_cache.shape[0] == 0)
-        or compressor_state_cache.shape[1] < compress_ratio - 1
-        or (compressor_state_cache.dtype, compressor_state_cache.shape[2:], compressor_state_cache.stride(-1))
-        != (torch.bfloat16, (1, index_head_size), 1)
-        or not rope_ok
-        or (compressor_state_table.ndim != 2 or compressor_state_table.shape[0] < num_reqs)
-        or (compressor_state_table.shape[1] == 0 or compressor_state_table.dtype not in int_dtypes)
-        # The None guard above narrows k_work_metadata, but mypy cannot narrow its entry in dev_tensors.
-        or any(t.device != dev for t in dev_tensors)  # type: ignore[union-attr]
-        or any(v.ndim != 1 or v.shape[0] < n or v.dtype not in int_dtypes or v.device != dev for v, n in vec_inputs)
-    ):
-        raise ValueError("Invalid QSA Indexer prepare tensor shape, dtype, layout, or device contract")
 
     qk_in = index_qk if index_qk.stride(-1) == 1 else index_qk.contiguous()
     pos_in = positions if positions.stride(-1) == 1 else positions.contiguous()
     cs_in = cos_sin if cos_sin.stride(1) == 1 else cos_sin.contiguous()
-    iq_w, ik_w = index_q_weight.contiguous(), index_k_weight.contiguous()
-    qstart_c, lpos_c = query_start_loc.contiguous(), logical_positions.contiguous()
-    cslots_c, rslots_c = compressed_slots.contiguous(), raw_slots.contiguous()
-    k_work_c = k_work_metadata.contiguous()
+    iq_w, ik_w = _ensure_contig(index_q_weight), _ensure_contig(index_k_weight)
     comp_k, comp_s = (
         (compressed_cache.view(torch.uint8), fp8_scale_cache)
         if fp8_scale_cache is not None
@@ -719,11 +639,11 @@ def qsa_indexer_prepare(
         compressor_state_cache,
         rope_position_cache if rope_position_cache is not None else compressor_state_cache,
         compressor_state_table,
-        rslots_c,
-        qstart_c,
-        lpos_c,
-        cslots_c,
-        k_work_c,
+        _ensure_contig(raw_slots),
+        _ensure_contig(query_start_loc),
+        _ensure_contig(logical_positions),
+        _ensure_contig(compressed_slots),
+        _ensure_contig(token_to_req),
         comp_k,
         comp_s,
         num_live_tokens,
