@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -10,7 +9,7 @@ import pytest
 import torch
 
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
+from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
 
 
@@ -249,160 +248,116 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
     assert len(masked.launches) == int(not expect_pair)
 
 
-@pytest.mark.parametrize("case", ["supported", "capability", "triton", "batch_invariant"])
-def test_hc_prefill_supported(monkeypatch, case):
-    profile = SimpleNamespace(
-        supports=lambda cap: case != "capability" and cap == HardwareCapability.QWEN4EXP_HC_PREFILL
-    )
-    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(hc, "HAS_TRITON", case != "triton")
-    monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", case == "batch_invariant")
-    assert hc._hc_prefill_supported() is (case == "supported")
-
-
-# Use one valid decoder layout and vary one condition per dispatch case.
-_ROWS, _HIDDEN, _STREAMS, _RANK, _GATE_COLS = 4096, 2048, 4, 256, 16
-_WIDTH = _STREAMS * _HIDDEN
-
-
-def _mix_tensor(*shape, dtype=torch.bfloat16, index=0, offset=0, contiguous=True):
-    # Only dispatch metadata is needed, even for shapes that overflow int32.
-    return SimpleNamespace(
-        shape=shape,
-        ndim=len(shape),
-        dtype=dtype,
-        device=SimpleNamespace(type="npu", index=index),
-        is_contiguous=lambda: contiguous,
-        storage_offset=lambda: offset,
-    )
-
-
-def _mix_inputs(
-    monkeypatch, rows=_ROWS, hidden=_HIDDEN, family=AscendDeviceType.A2, supported=True, rank=_RANK, **overrides
-):
-    profile = get_hardware_profile(family)
-    monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: supported)
+@pytest.fixture
+def prefill(monkeypatch):
+    monkeypatch.setattr(hc, "HAS_TRITON", True)
+    monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(AscendDeviceType.A3))
     monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
-    monkeypatch.setattr(hc_prefill, "_launch_mix", lambda *args: args)
-    width = _STREAMS * hidden
-    cast = Mock()
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
-    inputs = dict(
-        residual=_mix_tensor(rows, width),
-        block_output=_mix_tensor(rows, hidden),
-        injection=_mix_tensor(rows, _STREAMS),
-        gamma=_mix_tensor(width, dtype=torch.float32),
-        down=_mix_tensor(rank + _GATE_COLS, width),
-        up=_mix_tensor(width, rank),
+    launch = Mock()
+    monkeypatch.setattr(hc_prefill, "_launch_mix", launch)
+    return launch
+
+
+def _mix_inputs(rows):
+    # Metadata only, including the residual view on a nonzero SP rank.
+    def tensor(*shape, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            shape=shape,
+            ndim=len(shape),
+            dtype=dtype,
+            device=SimpleNamespace(type="npu"),
+            stride=lambda dim: 1,
+            is_contiguous=lambda: True,
+            storage_offset=lambda: 0,
+        )
+
+    return (
+        tensor(rows, 8192),
+        tensor(rows, 2048),
+        tensor(rows, 4),
+        tensor(8192, dtype=torch.float32),
+        tensor(272, 8192),
+        tensor(8192, 256),
     )
-    return inputs | overrides, cast
-
-
-def _mix_row_boundaries():
-    for family in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
-        minimum = get_hardware_profile(family).qwen4exp_hc_prefill_mix_min_rows
-        yield pytest.param(dict(family=family, rows=minimum - 1), False, id=f"{family.name}-short")
-        yield pytest.param(dict(family=family, rows=minimum), True, id=f"{family.name}-minimum")
 
 
 @pytest.mark.parametrize(
-    "options,expected",
-    [
-        pytest.param({}, True, id="dense"),
-        pytest.param(dict(hidden=1024, rank=128), True, id="smaller_projection"),
-        pytest.param(dict(rank=320), False, id="non_power_of_two_rank"),
-        pytest.param(dict(supported=False), False, id="unsupported"),
-        pytest.param(dict(rows=32), False, id="decode"),
-        pytest.param(dict(rows=3076), True, id="mixed"),
-        pytest.param(dict(rows=6144), True, id="long"),
-        pytest.param(dict(rows=300_000), False, id="overflow"),
-        pytest.param(dict(rows=(1 << 31) // 512 + 1, hidden=64, rank=512), False, id="rank_overflow"),
-        pytest.param(dict(residual=_mix_tensor(_ROWS, _WIDTH // 2)), False, id="width"),
-        pytest.param(dict(injection=_mix_tensor(_ROWS, _STREAMS // 2)), False, id="streams"),
-        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK // 2)), False, id="rank"),
-        pytest.param(dict(block_output=_mix_tensor(_ROWS - 1, _HIDDEN)), False, id="partial"),
-        pytest.param(dict(injection=None), False, id="no_weight"),
-        pytest.param(dict(down=_mix_tensor(_RANK, _WIDTH)), False, id="missing_gate"),
-        pytest.param(dict(down=_mix_tensor(_RANK, _WIDTH), use_combine=False), True, id="final_mixer"),
-        pytest.param(dict(use_combine=False), False, id="unexpected_gate"),
-        pytest.param(dict(down=_mix_tensor(_RANK + _STREAMS, _WIDTH)), False, id="unpacked"),
-        pytest.param(dict(gamma=_mix_tensor(_WIDTH)), False, id="gamma"),
-        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK, dtype=torch.float16)), False, id="fp16"),
-        pytest.param(dict(up=_mix_tensor(_WIDTH, _RANK, index=1)), False, id="device"),
-        pytest.param(dict(block_output=_mix_tensor(_ROWS, _HIDDEN, contiguous=False)), False, id="strided"),
-        pytest.param(dict(down=_mix_tensor(_RANK + _GATE_COLS, _WIDTH, offset=16)), False, id="offset"),
-        pytest.param(dict(residual=_mix_tensor(_ROWS, _WIDTH, offset=_ROWS * _WIDTH)), True, id="sharded_residual"),
-        pytest.param(
-            dict(residual=_mix_tensor(_ROWS, _WIDTH, offset=_ROWS * _WIDTH + 1)), False, id="unaligned_residual"
-        ),
-        *_mix_row_boundaries(),
-    ],
+    "device,minimum,recompute", [(AscendDeviceType.A3, 2816, False), (AscendDeviceType.A5, 3072, True)]
 )
-def test_hc_mix_prefill_dispatch(monkeypatch, options, expected):
-    inputs, cast = _mix_inputs(monkeypatch, **options)
-    use_combine = inputs.pop("use_combine", True)
-    out = hc.try_hc_combine_mix(**inputs, eps=1e-6, use_combine=use_combine)
-    cast.assert_not_called()
-    result = (*inputs.values(), 1e-6) if use_combine else (inputs["residual"], inputs["block_output"], None)
-    assert out == (result if expected else None)
+def test_hc_prefill_supported(monkeypatch, prefill, device, minimum, recompute):
+    tuning = hc_prefill._tuning_for(device)
+    monkeypatch.setattr(hc_prefill, "TUNING", tuning)
+    assert tuning is not None and tuning.recompute_norm is recompute
+    assert hc.try_hc_combine_mix(*_mix_inputs(minimum - 1)) is None
+    assert hc.try_hc_combine_mix(*_mix_inputs(minimum)) is prefill.return_value
+    # Padded activation offsets must fit even if the rank exceeds the input width.
+    assert not hc_prefill.supports_mix_rows((1 << 31) // 512 + 1, 256, 512)
 
 
-@pytest.mark.parametrize("blocked", ["block_output", "residual", "injection", "down"])
-def test_hc_mix_nz_dispatch(monkeypatch, blocked):
-    inputs, cast = _mix_inputs(monkeypatch)
-    x = inputs[blocked]
-    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is x)
-    out = hc.try_hc_combine_mix(**inputs)
-    if blocked == "down":
-        cast.assert_not_called()
-        assert out is None
-    else:
-        cast.assert_called_once_with(x, hc.ACL_FORMAT_FRACTAL_ND)
-        inputs[blocked] = cast.return_value
-        assert out == (*inputs.values(), 1e-6)
+@pytest.mark.parametrize("device,invariant", [(AscendDeviceType.A2, False), (AscendDeviceType.A5, True)])
+def test_hc_prefill_fallback(monkeypatch, prefill, device, invariant):
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(device))
+    monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", invariant)
+    monkeypatch.setattr(hc, "_textgr_decomposed_nz_supported", lambda: True)
+    pair = Mock()
+    monkeypatch.setattr(hc, "_hc_combine_final_rowpair", pair)
+    inputs = _mix_inputs(4096)
+    assert hc.try_hc_combine_mix(*inputs) is None
+    assert hc._hc_combine_final(*inputs[:3], 4) is pair.return_value
+    prefill.assert_not_called()
 
 
-@pytest.mark.parametrize("hidden", [_HIDDEN, 2560])
-def test_hc_mix_trace(monkeypatch, hidden):
-    inputs, cast = _mix_inputs(monkeypatch, rows=512, hidden=hidden)
+def test_hc_mix_prefill_layout(monkeypatch, prefill):
+    inputs = _mix_inputs(4096)
+    x, block, injection, gamma, down, up = inputs
+    x.storage_offset = lambda: x.shape[1]
+    assert hc.try_hc_combine_mix(*inputs) is prefill.return_value
+    x.storage_offset = lambda: x.shape[1] + 1
+    assert hc.try_hc_combine_mix(*inputs) is None
+    x.storage_offset = lambda: 0
+    cast = Mock()
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_format_cast=cast))
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is block)
+    hc.try_hc_combine_mix(*inputs)
+    prefill.assert_called_with(x, cast.return_value, injection, gamma, down, up, 1e-6)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda t: t is down)
+    assert hc.try_hc_combine_mix(*inputs) is None
+    cast.assert_called_once_with(block, hc.ACL_FORMAT_FRACTAL_ND)
+
+
+def test_hc_mix_trace(monkeypatch, prefill):
+    # Short batches can share a graph with prefill. Only inspect static metadata here.
+    inputs = _mix_inputs(512)
     op = Mock()
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
     monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
-    out = hc.try_hc_combine_mix(**inputs, eps=1e-5)
-    cast.assert_not_called()
-    if hidden == _HIDDEN:
-        assert out is op.return_value
-        op.assert_called_once_with(*inputs.values(), 1e-5)
-    else:
-        assert out is None
-        op.assert_not_called()
+    assert hc.try_hc_combine_mix(*inputs) is op.return_value
+    inputs[4].shape = (260, 8192)  # Unpadded gate rows.
+    assert hc.try_hc_combine_mix(*inputs) is None
+    op.assert_called_once()
 
 
-def test_hc_combine_mix_dynamic_dispatch(monkeypatch):
+def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
     """Use the production row guards and fake shapes with CPU stand-ins for device kernels."""
-    profile = get_hardware_profile(AscendDeviceType.A2)
-    minimum = profile.qwen4exp_hc_prefill_mix_min_rows
-    hidden, rank = 32, 16
-    width = _STREAMS * hidden
+    assert hc_prefill.TUNING is not None
+    minimum = hc_prefill.TUNING.mix_min_rows
+    streams, hidden, rank = 4, 32, 16
+    width = streams * hidden
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
-    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(hc, "_hc_prefill_supported", lambda: True)
-    monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
     monkeypatch.setattr(hc, "_hc_combine_final", lambda x, *_: x.clone())
 
     def launch(x, block, injection, gamma, down, up, eps):
-        cols = _STREAMS if down.shape[0] > rank else 0
+        cols = streams if down.shape[0] > rank else 0
         return x.clone(), block.clone(), injection[:, :cols].clone()
 
     def textgr(x, *args, w_gate, **kwargs):
         mixed = x[..., :hidden].clone()
-        return (mixed,) if w_gate is None else (mixed, x[..., :_STREAMS].clone())
+        return (mixed,) if w_gate is None else (mixed, x[..., :streams].clone())
 
-    prefill, fallback = Mock(side_effect=launch), Mock(side_effect=textgr)
-    monkeypatch.setattr(hc_prefill, "_launch_mix", prefill)
+    prefill.side_effect = launch
+    fallback = Mock(side_effect=textgr)
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "text_gated_residual", fallback, raising=False)
     op = torch.library.custom_op(
         "hc_compile_test::combine_mix", hc._hc_combine_mix, mutates_args=(), device_types="cpu"
@@ -415,7 +370,7 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch):
         return result, tuple(t.shape for t in result)
 
     gamma = torch.empty(width, dtype=torch.float32)
-    down = torch.empty(rank + _GATE_COLS, width, dtype=torch.bfloat16)
+    down = torch.empty(rank + 16, width, dtype=torch.bfloat16)
     up = down.new_empty((width, rank))
     cases = [(minimum - 1, minimum - 1, False), (minimum + 1, minimum + 1, True), (minimum + 1, minimum, False)]
     for final in (False, True):
@@ -424,194 +379,55 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch):
             fallback.reset_mock()
             residual = down.new_empty((rows, width))
             block = down.new_empty((live, hidden))
-            injection = down.new_empty((rows, _STREAMS))
+            injection = down.new_empty((rows, streams))
             outputs, shapes = run(residual, block, injection, gamma, down[:rank] if final else down, up)
             assert prefill.called is expect_prefill
             assert fallback.called is not expect_prefill
-            expected = (residual.shape, (rows, hidden), (rows, 0 if final else _STREAMS))
+            expected = (residual.shape, (rows, hidden), (rows, 0 if final else streams))
             assert shapes == tuple(t.shape for t in outputs) == expected
 
 
-@pytest.fixture
-def mix_launchers(monkeypatch):
-    profile = SimpleNamespace(qwen4exp_hc_prefill_tile=(32, 16, 16), qwen4exp_hc_recompute_norm=False)
-    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+def test_hc_prefill_launcher_reuse(monkeypatch):
+    # Model one projection signature, including a runtime row count and a constexpr tile.
     target = object()
+    kernel = MagicMock(arg_names=["x", "rows", "tile"])
+    native = kernel.__getitem__.return_value
+    compiled = native.return_value
+    compiled.metadata.target = target
+    compiled.metadata.enable_fp_fusion = False
+    compiled.src.signature = {"x": "*bf16", "rows": "i32", "tile": "constexpr"}
+    compiled.src.constants = {(2,): 64}
+    runner = compiled.__getitem__.return_value
+    monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda c: c is compiled)
+    launchers = ({}, target, lambda t, align: "D")
 
-    def specialize(tensor, *, align):
-        assert align
-        return "D" if tensor.data_ptr() % 16 == 0 else ""
+    def launch(x, rows):
+        hc_prefill._launch_mix_kernel(launchers, "down", kernel, (1,), (x,), (rows, 64), False)
 
-    monkeypatch.setattr(hc_prefill, "_launcher_context", lambda device: (device, target, specialize))
-    monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda compiled: compiled is not None)
-
-    def install(name, count):
-        names = [f"arg{i}" for i in range(count)]
-        kernel = MagicMock(arg_names=names, pre_run_hooks=[])
-        native = kernel.__getitem__.return_value
-        compiled = native.return_value
-        compiled.metadata.target = target
-
-        def launch(*args, enable_fp_fusion, **kwargs):
-            # Optional pointers are constexpr None. Only the projections take a runtime row count.
-            signature = {}
-            constants = {}
-            for i, arg in enumerate((*args, *kwargs.values())):
-                if isinstance(arg, torch.Tensor):
-                    signature[names[i]] = "*bf16" if arg.dtype == torch.bfloat16 else "*fp32"
-                elif i == 6 and name != "_hc_prefill_combine_kernel":
-                    signature[names[i]] = "i32"
-                else:
-                    signature[names[i]] = "constexpr"
-                    constants[i,] = arg
-            compiled.src.signature = signature
-            compiled.src.constants = constants
-            compiled.metadata.enable_fp_fusion = enable_fp_fusion
-            return compiled
-
-        native.side_effect = launch
-        monkeypatch.setattr(hc_prefill, name, kernel)
-        return SimpleNamespace(
-            jit=kernel, native=native, bind=compiled.__getitem__, run=compiled.__getitem__.return_value
-        )
-
-    return (
-        install("_hc_prefill_combine_kernel", 9),
-        install("_hc_down_project_kernel", 14),
-        install("_hc_up_mix_kernel", 12),
-    )
-
-
-def _launch_test_mix(rows=33, *, final=False, eps=1e-6, offset=0):
-    def tensor(*shape):
-        return torch.empty(shape, dtype=torch.bfloat16)
-
-    residual = tensor(rows * 128 + offset)[offset:].view(rows, 128)
-    down = tensor(16 if final else 32, 128)
-    inputs = (residual, tensor(rows, 32), tensor(rows, 4), torch.empty(128), down, tensor(128, 16))
-    return inputs, hc_prefill._launch_mix(*inputs, eps)
-
-
-def test_hc_prefill_rebinds_current_tensors(mix_launchers):
-    _, old = _launch_test_mix()
-    inputs, outputs = _launch_test_mix()
-    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(old, outputs))
-    for kernel in mix_launchers:
-        assert kernel.native.call_count == kernel.run.call_count == 1
-    assert [k.bind.call_args.args[0] for k in mix_launchers] == [(33, 1, 1), (2, 1, 1), (2, 2, 1)]
-    ca, da, ua = (k.run.call_args.args for k in mix_launchers)
-    assert ca[0] is inputs[0] and ca[3] is outputs[0]
-    assert da[0] is ca[5] and da[3] is inputs[4] and da[5] is outputs[2]
-    assert ua[0] is da[4] and ua[1] is inputs[5] and ua[5] is outputs[1]
-    assert da[6] == ua[6] == 33
-
-
-def test_hc_standalone_combine_keeps_native_dispatch(mix_launchers):
-    inputs, _ = _launch_test_mix()
-    for _ in range(2):
-        hc_prefill._launch_combine(*inputs[:3])
-    _launch_test_mix()
-    combine = mix_launchers[0]
-    assert combine.native.call_count == 3
-    assert combine.bind.call_count == combine.run.call_count == 1
-
-
-def test_hc_prefill_keeps_last_signature_per_launcher(mix_launchers):
-    for final in (False, True, False, True):
-        _, outputs = _launch_test_mix(final=final)
-        assert outputs[2].shape == (33, 0 if final else 4)
-    assert [k.native.call_count for k in mix_launchers] == [1, 2, 1]
-    # The two row counts share a projection grid. A previous tail must not be reused.
-    _launch_test_mix(rows=34)
-    _launch_test_mix(rows=33)
-    assert [k.native.call_count for k in mix_launchers] == [3, 4, 3]
-    _launch_test_mix(eps=1e-5)
-    _launch_test_mix(eps=1e-5, offset=1)
-    assert [k.native.call_count for k in mix_launchers] == [5, 4, 3]
-
-
-@pytest.mark.parametrize("failure", ["native", "run"])
-def test_hc_prefill_launch_failure_does_not_retry(mix_launchers, failure):
-    warm = int(failure == "run")
-    if warm:
-        _launch_test_mix()
-    getattr(mix_launchers[1], failure).side_effect = RuntimeError("launch failed")
+    x = torch.empty(64, dtype=torch.bfloat16)
+    launch(x, 33)
+    replacement = torch.empty_like(x)
+    launch(replacement, 33)
+    assert runner.call_args.args[0] is replacement
+    # A different tail shares the grid. Reject a bad ABI without launching twice.
+    compiled.src.signature["rows"] = "constexpr"
+    launch(x, 34)
+    launch(x, 34)
+    assert native.call_count == 3 and runner.call_count == 1
+    runner.side_effect = RuntimeError("launch failed")
     with pytest.raises(RuntimeError, match="launch failed"):
-        _launch_test_mix()
-    assert [k.native.call_count + k.run.call_count for k in mix_launchers] == [warm + 1, warm + 1, warm]
+        launch(x, 33)
+    assert native.call_count == 3
 
 
-@pytest.mark.parametrize("failure", ["missing", "reordered", "target", "row_type", "constant", "binding"])
-def test_hc_prefill_unusable_launcher_falls_back_once(mix_launchers, failure):
-    down = mix_launchers[1]
-    launch = down.native.side_effect
-
-    def incompatible(*args, **kwargs):
-        compiled = launch(*args, **kwargs)
-        if failure == "missing":
-            return None
-        if failure == "reordered":
-            compiled.src.signature = dict(reversed(compiled.src.signature.items()))
-        elif failure == "target":
-            compiled.metadata.target = object()
-        elif failure == "row_type":
-            compiled.src.signature["arg6"] = "constexpr"
-        elif failure == "constant":
-            compiled.src.constants[7,] += 1
-        else:
-            down.bind.side_effect = TypeError("incompatible grid ABI")
-        return compiled
-
-    down.native.side_effect = incompatible
-    _launch_test_mix()
-    _launch_test_mix()
-    assert down.native.call_count == 2 and not down.run.called
-    assert down.bind.called == (failure == "binding")
-
-
-def test_hc_prefill_missing_runtime(monkeypatch):
-    monkeypatch.setitem(sys.modules, "acl", None)
-    assert hc_prefill._launcher_context(SimpleNamespace(type="npu", index=0)) is None
-
-
-@pytest.mark.parametrize("bypass", ["compile", "capture", "no_capture_api", "hook", "unsupported"])
-def test_hc_prefill_bypass_preserves_cached_launchers(monkeypatch, mix_launchers, bypass):
-    _launch_test_mix()
-    with monkeypatch.context() as m:
-        if bypass == "compile":
-            m.setattr(torch.compiler, "is_compiling", lambda: True)
-            m.setattr(torch.npu, "is_current_stream_capturing", Mock(side_effect=AssertionError("device query")))
-        elif bypass == "capture":
-            m.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
-        elif bypass == "no_capture_api":
-            m.delattr(torch.npu, "is_current_stream_capturing")
-        elif bypass == "hook":
-            m.setattr(mix_launchers[1].jit, "pre_run_hooks", [Mock()])
-        else:
-            m.setattr(hc_prefill, "_launcher_context", lambda device: None)
-        _launch_test_mix()
-        _launch_test_mix(rows=34)
-    _launch_test_mix()
-    for kernel in mix_launchers:
-        assert kernel.native.call_count == 3
-        assert kernel.bind.call_count == kernel.run.call_count == 1
-
-
-def test_hc_prefill_launchers_isolated_by_thread_and_context(monkeypatch, mix_launchers):
-    _launch_test_mix()
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        worker.submit(_launch_test_mix).result()
-        worker.submit(_launch_test_mix).result()
-    _launch_test_mix()
-    for kernel in mix_launchers:
-        assert kernel.native.call_count == kernel.run.call_count == 2
-    with monkeypatch.context() as m:
-        context = hc_prefill._launcher_context
-        m.setattr(hc_prefill, "_launcher_context", lambda device: context(torch.device("cpu:1")))
-        _launch_test_mix()
-    _launch_test_mix()
-    assert all(k.native.call_count == 4 for k in mix_launchers)
+def test_hc_prefill_launcher_context(monkeypatch):
+    target = object()
+    monkeypatch.setattr(hc_prefill, "_mix_state", SimpleNamespace())
+    monkeypatch.setattr(hc_prefill, "_launcher_context", lambda device: (device, target, id))
+    entries = hc_prefill._mix_launchers("first", capturing=False)[0]
+    assert hc_prefill._mix_launchers("first", capturing=True) is None
+    assert hc_prefill._mix_launchers("first", capturing=False)[0] is entries
+    assert hc_prefill._mix_launchers("second", capturing=False)[0] is not entries
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

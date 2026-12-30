@@ -6,14 +6,21 @@ from __future__ import annotations
 
 import os
 import threading
+from typing import NamedTuple
 
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.device.hardware_profile import get_current_hardware_profile
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 
 # GatedResidual maps injection logits to (0, 2) via 2 * sigmoid(logit / streams).
 INJECTION_SIGMOID_SCALE = 2.0
+
+# Measured local row counts after sequence sharding. Both devices use the
+# same M/N/K projection tile, independent of the number of physical cores.
+COMBINE_MIN_ROWS = 2048
+PROJECTION_TILE = (64, 128, 256)
 
 # Cube matrix-multiply fractal alignment and bounded on-chip SRAM tile regime.
 _CUBE_ALIGN = 16
@@ -22,6 +29,24 @@ _MAX_HIDDEN = 4096
 _MAX_RANK = 512
 _MAX_GATE_COLS = 64
 _INT32_MAX = torch.iinfo(torch.int32).max
+
+
+class _Tuning(NamedTuple):
+    mix_min_rows: int
+    recompute_norm: bool
+
+
+def _tuning_for(device: AscendDeviceType) -> _Tuning | None:
+    # On A3 replay regressed at 2048 rows and materializing BF16 was faster.
+    if device == AscendDeviceType.A3:
+        return _Tuning(2816, recompute_norm=False)
+    if device == AscendDeviceType.A5:
+        return _Tuning(3072, recompute_norm=True)
+    return None
+
+
+# Read the installation's device type once, outside graph tracing.
+TUNING = _tuning_for(get_ascend_device_type())
 
 
 def _valid_tile_dim(n: int, minimum: int, maximum: int) -> bool:
@@ -200,17 +225,16 @@ def _hc_up_mix_kernel(
 
 def supports_combine_shape(rows: int, streams: int, hidden: int) -> bool:
     """Check structural invariants for the single-row prefill residual combine kernel."""
-    profile = get_current_hardware_profile()
     return (
-        rows >= profile.qwen4exp_hc_prefill_combine_min_rows
+        rows >= COMBINE_MIN_ROWS
         and 0 < streams <= _MAX_STREAMS
         and _valid_tile_dim(hidden, 1, _MAX_HIDDEN)
         and _fits_int32_rows(rows, streams * hidden)
     )
 
 
-def _projection_tile(hidden: int, tile: tuple[int, int, int]) -> tuple[int, int, int]:
-    block_m, block_n, block_k = tile
+def _projection_tile(hidden: int) -> tuple[int, int, int]:
+    block_m, block_n, block_k = PROJECTION_TILE
     return block_m, min(block_n, hidden), min(block_k, hidden)
 
 
@@ -226,7 +250,7 @@ def supports_mix_columns(
     down_cols, down_width = down_shape
     up_width, rank = up_shape
     gate_cols = down_cols - rank
-    _, block_n, block_k = _projection_tile(hidden, get_current_hardware_profile().qwen4exp_hc_prefill_tile)
+    _, block_n, block_k = _projection_tile(hidden)
     return (
         0 < streams <= _MAX_STREAMS
         and _valid_tile_dim(hidden, _CUBE_ALIGN, _MAX_HIDDEN)
@@ -242,10 +266,9 @@ def supports_mix_columns(
 
 def supports_mix_rows(rows: int, width: int, rank: int) -> bool:
     """Check runtime row threshold and int32 pointer range including tile padding."""
-    profile = get_current_hardware_profile()
-    if rows < profile.qwen4exp_hc_prefill_mix_min_rows:
+    if TUNING is None or rows < TUNING.mix_min_rows:
         return False
-    block_m = profile.qwen4exp_hc_prefill_tile[0]
+    block_m = PROJECTION_TILE[0]
     padded_rows = triton.cdiv(rows, block_m) * block_m
     # Both projections index activated[m, :] with stride rank, which can exceed width.
     return _fits_int32_rows(padded_rows, max(width, rank))
@@ -403,9 +426,9 @@ def _launch_mix(
     rank = up.shape[1]
     gate_cols = down.shape[0] - rank
 
-    profile = get_current_hardware_profile()
-    recompute = profile.qwen4exp_hc_recompute_norm
-    block_m, block_n, block_k = _projection_tile(hidden, profile.qwen4exp_hc_prefill_tile)
+    assert TUNING is not None
+    recompute = TUNING.recompute_norm
+    block_m, block_n, block_k = _projection_tile(hidden)
     capturing = False
     launchers = None
     if not torch.compiler.is_compiling():

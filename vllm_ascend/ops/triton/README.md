@@ -183,7 +183,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
 | [qwen4_exp/broadcast_union_inputs.py](qwen4_exp/broadcast_union_inputs.py) | [QSA Union sparse input replication across KV heads](docs/broadcast_union_inputs.md) |
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
-| [qwen4_exp/hc_prefill.py](qwen4_exp/hc_prefill.py) | Atlas A2/A3/A5 HC [residual update](docs/qwen4_exp_hc_combine_final.md) and [prefill projections and mixing](docs/qwen4_exp_hc_mix.md) |
+| [qwen4_exp/hc_prefill.py](qwen4_exp/hc_prefill.py) | Atlas A3/A5 HC [residual update](docs/qwen4_exp_hc_combine_final.md) and [prefill projections and mixing](docs/qwen4_exp_hc_mix.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |

@@ -669,11 +669,7 @@ def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
 
 def _hc_prefill_supported() -> bool:
     # Switching between CANN and Triton at a row threshold can change BF16 rounding.
-    return (
-        HAS_TRITON
-        and not envs.VLLM_BATCH_INVARIANT
-        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_PREFILL)
-    )
+    return HAS_TRITON and not envs.VLLM_BATCH_INVARIANT and hc_prefill.TUNING is not None
 
 
 def _has_prefill_layout(residual: torch.Tensor, *others: torch.Tensor) -> bool:

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise measured Qwen HC/MoE tiling and fallback contracts."""
 
-from dataclasses import replace
 from threading import local
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,7 +12,6 @@ from vllm.utils.math_utils import round_up
 
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.device.device_config import check_ascend_device_type
-from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
 
@@ -23,15 +21,16 @@ _RANK = 256
 _WIDTH = _STREAMS * _HIDDEN_SIZE
 _DOWN_COLS = round_up(_RANK + _STREAMS, 16)
 _EPS = 1e-6
-_COMBINE_MIN_ROWS = get_current_hardware_profile().qwen4exp_hc_prefill_combine_min_rows
-_MIX_MIN_ROWS = get_current_hardware_profile().qwen4exp_hc_prefill_mix_min_rows
+_COMBINE_MIN_ROWS = hc_prefill.COMBINE_MIN_ROWS
 _MIX_ROWS = (3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)
 
 
 @pytest.fixture(scope="module")
-def hc_prefill_enabled():
+def hc_prefill_tuning():
     check_ascend_device_type()
-    return hc._hc_prefill_supported()
+    if not hc._hc_prefill_supported():
+        pytest.skip("Requires HC prefill support on A3 or A5")
+    return hc_prefill.TUNING
 
 
 @pytest.mark.parametrize(
@@ -56,10 +55,7 @@ def test_hc_channels_and_fallback(rows, dtype):
 
 @pytest.mark.parametrize("rows", [_COMBINE_MIN_ROWS - 1, _COMBINE_MIN_ROWS, _COMBINE_MIN_ROWS + 1])
 @torch.inference_mode()
-def test_hc_prefill_combine_final(rows, hc_prefill_enabled):
-    if not hc_prefill_enabled:
-        pytest.skip("Requires HC prefill support")
-
+def test_hc_prefill_combine_final(rows, hc_prefill_tuning):
     torch.manual_seed(rows)
     opts = dict(device="npu", dtype=torch.bfloat16)
     residual = torch.randn(rows, _WIDTH, **opts)
@@ -85,7 +81,7 @@ def _mix_inputs(rows, use_combine):
     gamma = torch.randn(_WIDTH, device="npu") * 0.1
     down = torch.randn(_DOWN_COLS if use_combine else _RANK, _WIDTH, **opts) * 0.01
     up = torch.randn(_WIDTH, _RANK, **opts) * 0.04
-    tile_rows = get_current_hardware_profile().qwen4exp_hc_prefill_tile[0]
+    tile_rows = hc_prefill.PROJECTION_TILE[0]
     x[:tile_rows].zero_()
     block[:tile_rows].zero_()
     weights[-1] = torch.tensor([0, 0.5, -1, 2], **opts)
@@ -94,14 +90,11 @@ def _mix_inputs(rows, use_combine):
 
 @pytest.mark.parametrize("use_combine", [True, False])
 @torch.inference_mode()
-def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_enabled, monkeypatch):
-    if not hc_prefill_enabled:
-        pytest.skip("Requires HC prefill support")
-
+def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_tuning, monkeypatch):
     monkeypatch.setattr(hc_prefill, "_mix_state", local())
     stream_a, stream_b = torch.npu.Stream(), torch.npu.Stream()
     with torch.npu.stream(stream_a):
-        inputs = _mix_inputs(_MIX_MIN_ROWS + 1, use_combine)
+        inputs = _mix_inputs(hc_prefill_tuning.mix_min_rows + 1, use_combine)
         warm = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
         assert warm is not None
         ready = stream_a.record_event()
@@ -135,18 +128,18 @@ def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_enab
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
-@pytest.mark.parametrize(
-    "rows,use_combine",
-    [(n, True) for n in dict.fromkeys((_MIX_MIN_ROWS, *_MIX_ROWS))] + [(_MIX_MIN_ROWS, False), (3073, False)],
-)
-@torch.inference_mode()
-def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_enabled):
-    if not hc_prefill_enabled:
-        pytest.skip("Requires HC prefill support")
+def _mix_cases():
+    if hc_prefill.TUNING is None:
+        return []
+    minimum = hc_prefill.TUNING.mix_min_rows
+    return [(n, True) for n in dict.fromkeys((minimum, *_MIX_ROWS))] + [(minimum, False), (3073, False)]
 
+
+@pytest.mark.parametrize("rows,use_combine", _mix_cases())
+@torch.inference_mode()
+def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_tuning):
     x, block, weights, gamma, down, up = _mix_inputs(rows, use_combine)
-    profile = get_current_hardware_profile()
-    tile_rows = profile.qwen4exp_hc_prefill_tile[0]
+    tile_rows = hc_prefill.PROJECTION_TILE[0]
     # Bind the test tensors directly, without distributed Linear initialization.
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     torch.nn.Module.__init__(module)
@@ -194,10 +187,9 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         result = module.combine_and_mix(x, block, weights)
-    if profile.qwen4exp_hc_recompute_norm:
+    if hc_prefill_tuning.recompute_norm:
         # Compare the same projection tiles with and without recomputation.
-        materialized = replace(profile, qwen4exp_hc_recompute_norm=False)
-        with patch.object(hc_prefill, "get_current_hardware_profile", return_value=materialized):
+        with patch.object(hc_prefill, "TUNING", hc_prefill_tuning._replace(recompute_norm=False)):
             reference = module.combine_and_mix(x, block, weights)
         graph.replay()
         for name, actual, expected in zip(names, live_outputs(result), live_outputs(reference), strict=True):

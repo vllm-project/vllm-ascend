@@ -8,15 +8,15 @@
   When `injection` is `None`, its scale is one. `injection` contains final weights; this operator does not apply sigmoid or divide by the HC count.
 - **Algorithm flow** (processed row by row, independently):
   1. On NPU, the wrapper checks the residual width, block-output and injection shapes, inner strides, and common device; it allocates an output matching the residual.
-  2. Eligible A2/A3/A5 prefill rows use one Triton program per row. Other inputs use the row-pair path or a general grid over token rows, HC streams and 1024-element tiles.
+  2. Eligible A3/A5 prefill rows use one Triton program per row. Other inputs use the row-pair path or a general grid over token rows, HC streams and 1024-element tiles.
   3. Each program loads residual and block values, promotes them to FP32, optionally multiplies the block by its final stream weight, adds the residual, and stores in the residual dtype.
   4. Empty row batches return the empty output without launching a kernel. CPU callers use the Torch reference fallback; the NPU path uses the registered `PrivateUse1` custom op.
 
-### A2/A3/A5 prefill
+### A3/A5 prefill
 
 `combine_final` converts internally blocked activations to ND before
-dispatch. The [hardware profile](../../../device/hardware_profile.py)
-selects a single-row Triton kernel on Atlas A2, A3 and A5 from 2048 rows
+dispatch. The [HC operator](../qwen4_exp/hc_prefill.py)
+selects a single-row Triton kernel on Atlas A3 and A5 from 2048 local rows
 upward (within 32-bit pointer range), including odd counts. The kernel
 requires dense BF16 inputs, 1 to 8 streams with a
 power-of-two stream width up to 4096, a block output for every row, and final
@@ -29,9 +29,9 @@ and adds in FP32, rounds the result to BF16 and returns the updated
 residual without normalization. The grid contains one program per input row,
 so the last row needs no padding.
 
-For batches in the hardware profile's mix window, the model's
+For eligible batches, the model's
 `combine_and_mix` uses the [three-stage Triton path](qwen4_exp_hc_mix.md)
-on A2, A3 and A5, including grouped RMSNorm.
+on A3 and A5, including grouped RMSNorm. A2 keeps its existing dispatch.
 
 ### Row-pair and fused-norm variants
 
@@ -79,14 +79,14 @@ decode-sized and prefill-sized batches, strided rows and multiple dtypes.
 ## Test Cases
 
 `test_hc_prefill_combine_final` calls standalone `combine_final` at one row
-below, at and one row above the hardware profile threshold (currently 2047,
+below, at and one row above the operator threshold (currently 2047,
 2048 and 2049 rows). It checks which calls launch the prefill kernel and
 compares all BF16 bits, including the odd last row, with a Torch FP32
 reference rounded to BF16.
 
 On CPU, `test_final_combine_dispatch` checks row-pair and masked dispatch
-for short, strided and partial blocks. `test_hc_prefill_supported` covers
-device capability, Triton availability and batch-invariant mode.
+for short, strided and partial blocks. `test_hc_prefill_fallback` verifies that
+A2 and batch-invariant mode retain row-pair dispatch for eligible inputs.
 
 The integration test uses Qwen4Exp's production dimensions (`C=4`, `H=2560`, BF16) and representative token counts. It compares the integration and final-weight combine against Torch references, and covers empty rows, absent/present injection, invalid shapes and strides, and the CPU reference fallback. Deterministic final-weight cases retain exact comparisons. The fused HC mix comparisons use the repository's dtype-specific `assert_dcp_close` criterion: at least 99% of elements must meet its absolute/relative tolerance, and the maximum absolute error must satisfy its dtype-specific cap.
 

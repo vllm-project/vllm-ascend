@@ -3,16 +3,15 @@
 ## Description
 
 `AscendTextGatedResidual.combine_and_mix` calls `try_hc_combine_mix`
-for eligible prefill and mixed batches. The [hardware profile](../../../device/hardware_profile.py)
-selects the minimum row threshold, projection tile, and normalization storage mode.
+for eligible prefill and mixed batches. The [HC operator](../qwen4_exp/hc_prefill.py)
+selects the minimum local row count, projection tile and normalization strategy.
 
 | Device | Minimum mix rows | M | N | K | Normalization |
 | --- | ---: | ---: | ---: | ---: | --- |
-| A2 | 3072 | 32 | 64 | 128 | Materialized |
 | A3 | 2816 | 64 | 128 | 256 | Materialized |
 | A5 | 3072 | 64 | 128 | 256 | Recomputed on-chip |
 
-On A2, A3 and A5, three [Triton kernels](../qwen4_exp/hc_prefill.py) per row group
+On A3 and A5, three Triton kernels per row group
 compute the updated residual, the mixed block input and, for intermediate
 mixers, the next injection weights. Stream count, hidden
 width, low-rank projection width, padded gate rows and `eps` are derived from
@@ -22,7 +21,7 @@ BF16 inputs and FP32 accumulation.
 Count local rows after HC sequence parallel sharding. For example, a
 4096-token step with HC SP across two ranks has 2048 rows per rank, below
 every mix threshold. The standalone residual update can still qualify.
-Batch-invariant mode bypasses both new prefill paths.
+A2 and batch-invariant mode bypass both new prefill paths.
 
 In MTP, the attention input uses `mix` alone. The mixer before MoE uses
 `combine_and_mix` with a packed down projection. The final mixer after MoE
@@ -103,12 +102,12 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
    normalized stream tile immediately on-chip without materializing a full-width
    `M × (C·H)` gate tensor to HBM.
 
-A2/A3 materialize BF16 normalized rows. A5 stores FP32 inverse RMS scales
+A3 materializes BF16 normalized rows. A5 stores FP32 inverse RMS scales
 and reconstructs each BF16 normalized tile in `_load_norm` at both projection
 consumers. At 4096 local rows, four streams and width 2048 per stream,
 the normalization workspace shrinks from 64 MiB to 64 KiB. Both projections
 still read the combined residual on A5. The low-rank activation crosses
-kernel boundaries on all three devices.
+kernel boundaries on both devices.
 
 Eager execution processes the entire batch in one group to limit host
 launch overhead. During NPU graph capture, the recompute path with four
