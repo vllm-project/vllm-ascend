@@ -2,7 +2,7 @@
 
 ## 1 Introduction
 
-!!! note
+!!! note "PD deployment guidance"
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
@@ -46,7 +46,7 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 ## 4 Installation {: #4-installation }
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
@@ -142,7 +142,7 @@ docker exec minimax_m31_flash bash -lc 'npu-smi info'
 
 Expected result: the container status is `Up`; `npu-smi info` lists 8 NPUs on A2 and 950DT products, and 16 NPUs on A3.
 
-### 4.2 Source Code Installation
+### 4.2 Source Code Installation {: #42-source-code-installation }
 
 If you prefer not to use the Docker image, build both packages from source. MiniMax-M3.1-Flash support is available on the vLLM Ascend `main` branch, so install that branch rather than an older release.
 
@@ -189,12 +189,12 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 
 | Deployment | MAX_MODEL_LEN |
 | --- | --- |
-| Single-node, A3 or 950DT products | 133000 |
-| PD colocation, A2 | 133000 |
-| PD disaggregation, A2 | 133000 |
-| Three-host PD with or without KV cache pooling, A3 | 133000 |
-| Three-host PD with or without KV cache pooling, 950DT products | 1048576 |
-| 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1048576 |
+| Single-node, A3 or 950DT products | `133000` |
+| PD colocation, A2 | `133000` |
+| PD disaggregation, A2 | `133000` |
+| Three-host PD with or without KV cache pooling, A3 | `133000` |
+| Three-host PD with or without KV cache pooling, 950DT products | `1048576` |
+| 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | `1048576` |
 
 These values belong to different deployment profiles. Weights, communication buffers, parallelism, and KV caches share device memory, so a context budget that fits one profile may not fit another. Select a value that covers the prompt and generated tokens together, and check available KV cache capacity at the intended concurrency. The `1M` model limit in the support matrix does not mean every example configuration reserves enough memory for 1M-token requests. To use the `263000` setting reported in [Text Evaluation](#72-text-evaluation), update `MAX_MODEL_LEN` in the serving scripts, including both roles for PD deployment, and recheck memory capacity before evaluation.
 
@@ -341,7 +341,7 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
     Expected result: `200`. Send requests to port `11223` with model name `minimax-m3.1-flash`. If startup is still in progress or fails, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails).
 
-### 5.2 Multi-Node Deployment
+### 5.2 Multi-Node Deployment {: #52-multi-node-deployment }
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.
 
@@ -353,8 +353,8 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 | --- | --- | --- |
 | Role | API server | Headless worker |
 | DP × TP | 2 × 4 | 2 × 4 |
-| Data-parallel rank | 0, 1 | 2, 3 |
-| Tool-call parsing | Enabled | — |
+| Data-parallel rank | `0, 1` | `2, 3` |
+| Tool-call parsing | Enabled | Not applicable |
 | max-num-seqs | 32 | 32 |
 
 === "A2 series (W4A8)"
@@ -560,15 +560,15 @@ The following values match the scripts below and summarize the host-specific set
 | --- | --- | --- |
 | Hosts | P1, P2 | D1–D4 |
 | DP × TP × PP | 1 × 4 × 4 across two hosts | 8 × 4 × 1 across four hosts |
-| Global DP ranks | 0 | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
+| Global DP ranks | `0` | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
 | API port | 8000 on P1 only (`--headless` on P2) | 8000 and 8001 on every host |
-| DP RPC port | — | 12321, D1 is the DP master |
-| KV port | 24000 | 36200 |
-| PP layer partition | 17,15,15,13 | — |
+| DP RPC port | Not set | `12321` (D1 is the DP master) |
+| KV port | `24000` | `36200` |
+| PP layer partition | `17,15,15,13` | No partition (PP1) |
 | max-num-seqs | 16 | 64 |
 | max-num-batched-tokens | 16384 | 1024 |
-| max-num-scheduled-tokens | 16384 | vLLM default |
-| long-prefill-token-threshold | 16384 | vLLM default |
+| max-num-scheduled-tokens | `16384` | vLLM default |
+| long-prefill-token-threshold | `16384` | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.94 |
 | Execution mode | Eager (target and draft) | FULL_DECODE_ONLY with a 512-token capture cap; draft graphs |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
@@ -588,8 +588,8 @@ Set `finegrained_tp_config` only on Decode, where PP is 1. Prefill uses PP4, whi
 
 | Host | `PREFILL_NODE_RANK` | `PREFILL_HEAD_IP` | API port |
 | --- | --- | --- | --- |
-| P1 | 0 | P1 business IP | 8000 |
-| P2 | 1 | P1 business IP | — (`--headless`) |
+| P1 | `0` | P1 business IP | `8000` |
+| P2 | `1` | P1 business IP | — (`--headless`) |
 
 **Decode host values**
 
@@ -611,24 +611,24 @@ Use these defaults for direct PD and three-tier caching. For isolated stage meas
 | Parameter | Prefill | Decode |
 | --- | --- | --- |
 | DP × TP × PP | 1 × 4 × 4 | 8 × 4 × 1 across two nodes |
-| Global DP ranks | 0 | D1: 0–3; D2: 4–7 |
-| API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
-| DP RPC port | Not set (DP size 1) | 16920, D1 is the DP master |
-| KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
-| PP layer partition | 17,15,15,13 | — |
+| Global DP ranks | `0` | D1: 0–3; D2: 4–7 |
+| API port | `19100` | D1: 19200–19203; D2: 19300–19303 |
+| DP RPC port | Not set (DP size 1) | `16920` (D1 is the DP master) |
+| KV port | `24000` | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
+| PP layer partition | `17,15,15,13` | No partition (PP1) |
 | max-model-len | 133000 | 133000 |
 | LM head and embedding TP | Standard TP4 | Fine-grained TP4 for both |
-| max-num-seqs | 16 | 64 per replica |
+| max-num-seqs | `16` | 64 per replica |
 | max-num-batched-tokens | 16384 | 1024 |
-| max-num-scheduled-tokens | 16384 | vLLM default |
-| long-prefill-token-threshold | 16384 | vLLM default |
+| max-num-scheduled-tokens | `16384` | vLLM default |
+| long-prefill-token-threshold | `16384` | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.94 |
 | Execution mode | Eager | FULL_DECODE_ONLY with a 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 512 | 256 |
 | Target `--kv-cache-dtype` | `int8` | `int8` |
 | DSpark draft `kv_cache_dtype` | `bfloat16` | `bfloat16` |
 | Indexer DCP | Disabled | Enabled, interleave size `128` |
-| Dynamic EPLB redundant experts | 4 | 32 |
+| Dynamic EPLB redundant experts | `4` | `32` |
 | `enable_fused_mc2` | `3` | `3` |
 
 Use the W4A8 checkpoint with `fa_v.scale` tensors for INT8 KV caching (C8). Keep layers `0 1 2 57 58 59` in BF16 on all three hosts. For Indexer DCP, the `cann_ops_transformer` package on each Decode host must support `return_choice=2` in both `msa_index_score` and `msa_index_score_v2`.
@@ -657,15 +657,15 @@ The 950DT scripts target low latency with 128K input tokens and 1K output tokens
 | Parameter | Prefill | Decode (128K input) |
 | --- | --- | --- |
 | DP × TP × PP | 1 × 4 × 2 | 4 × 4 × 1 across two nodes |
-| Global DP ranks | 0 | 0–1 on D1 and 2–3 on D2 |
-| API port | 31050 | 31060 and 31061 on each host |
-| DP RPC port | 6884 | 6885, D1 is the DP master |
-| KV base port | 30000 | 25000 on each host |
-| PP layer partition | `31,29` | — |
+| Global DP ranks | `0` | 0–1 on D1 and 2–3 on D2 |
+| API port | `31050` | `31060` and `31061` on each host |
+| DP RPC port | `6884` | `6885` (D1 is the DP master) |
+| KV base port | `30000` | `25000` on each host |
+| PP layer partition | `31,29` | No partition (PP1) |
 | MAX_MODEL_LEN | 1048576 | 1048576 |
-| max-num-seqs | 128 | 128 per DP engine |
+| max-num-seqs | `128` | 128 per DP engine |
 | max-num-batched-tokens | 16384 | 8192 |
-| long-prefill-token-threshold | 2048 | vLLM default |
+| long-prefill-token-threshold | `2048` | vLLM default |
 | gpu-memory-utilization | 0.92 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 1024 | 1024 |
 | Main-model execution | Eager | `FULL_DECODE_ONLY` with the default capture limit |
@@ -2517,9 +2517,9 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
-    | Prefill host | 1 / 8 / 2 | 0 | 31050 | 8192 |
-    | Decode host 1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
-    | Decode host 2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
+    | P | 1 / 8 / 2 | 0 | 31050 | 8192 |
+    | D1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
+    | D2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
 
     The scripts configure one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
 
@@ -2540,9 +2540,9 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
     | Host | Global DP / TP / PP | Local DP ranks | API port | Batched-token budget |
     | --- | --- | --- | --- | --- |
-    | Prefill host | 1 / 4 / 2 | 0 | 31050 | 8192 |
-    | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
-    | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
+    | P | 1 / 4 / 2 | 0 | 31050 | 8192 |
+    | D1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
+    | D2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
     All roles use Model Runner V2, `--kv-cache-dtype fp8`, `MAX_MODEL_LEN=1048576`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
 
@@ -3198,11 +3198,11 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
     | Host / DP rank | Local logical NPUs | API port |
     | --- | --- | --- |
-    | Prefill / 0 | 0–15 | 31050 |
-    | First D / 0 | 0–7 | 31260 |
-    | First D / 1 | 8–15 | 31261 |
-    | Second D / 2 | 0–7 | 31260 |
-    | Second D / 3 | 8–15 | 31261 |
+    | P / 0 | 0–15 | 31050 |
+    | D1 / 0 | 0–7 | 31260 |
+    | D1 / 1 | 8–15 | 31261 |
+    | D2 / 2 | 0–7 | 31260 |
+    | D2 / 3 | 8–15 | 31261 |
 
     Wait for all five APIs to report `Application startup complete` and return HTTP 200 from `/health`. Run the two D launch commands concurrently until their shared initialization completes.
 
