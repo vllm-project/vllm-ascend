@@ -39,6 +39,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     require_aligned_batch_results,
+    start_layerwise_session,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
@@ -253,6 +254,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # same physical layer are treated as entries of one layer.
         self.physical_layer_to_group_layers: dict[int, list[tuple[int, int]]] = {}
         self._global_to_local_layer: dict[int, int] = {}
+        self._offload_group_plans = None
         self._reused_layers_by_group: dict[int, set[int]] = {}
         self._recurrent_layers: set[int] = set()
         stage_num_layers = self.num_layers
@@ -457,6 +459,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         }
 
     def _build_group_layer_builders(self) -> list[LayerBatchBuilder]:
+        # The cache registration may have changed page lengths or stage ownership.
+        self._offload_group_plans = None
         builders = []
         # Sync layerwise_key_layers with the (possibly updated) num_layers.
         # When num_kv_cache_groups == 1 and extra layers (e.g. MTP or
@@ -1090,7 +1094,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _start_layerwise_get_keys(self, keys: list[str]) -> list[int]:
         if not keys:
             return []
-        return require_aligned_batch_results("batch_get_start", keys, self.m_store.batch_get_start(keys))
+        return start_layerwise_session(self.m_store, "batch_get_start", keys)
 
     def _layerwise_object_size_bytes(self) -> int:
         group_block_len = getattr(self, "group_block_len", {}).get(0, [])
@@ -1137,10 +1141,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def _open_layerwise_get_sessions(self, request_key_slots: list[tuple[ReqMeta, str, int, int | None]]) -> None:
         if not request_key_slots:
             return
-        keys = list(dict.fromkeys(key for _, key, _, _ in request_key_slots))
+        # Multiple group views may have the same req_id. Deduplicate GETs
+        # globally, but preserve the order of keys in each distinct view.
         request_ids_by_key: dict[str, set[str]] = {}
+        view_keys: dict[int, tuple[ReqMeta, dict[str, None]]] = {}
         for request, key, _, _ in request_key_slots:
-            request_ids_by_key.setdefault(key, set()).add(request.req_id)
+            owners = request_ids_by_key.get(key)
+            if owners is None:
+                request_ids_by_key[key] = {request.req_id}
+            else:
+                owners.add(request.req_id)
+            identity = id(request)
+            item = view_keys.get(identity)
+            if item is None:
+                view_keys[identity] = (request, {key: None})
+            else:
+                item[1][key] = None
+        keys = list(request_ids_by_key)
         try:
             results = self._start_layerwise_get_keys(keys)
         except Exception as exc:
@@ -1154,29 +1171,25 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     request.transfer.load_block_keys[slot] = None
             return
 
-        results_by_key = dict(zip(keys, results, strict=True))
-        for key, result in results_by_key.items():
-            self._layerwise_session_tracker.record_get_result(key, request_ids_by_key[key], succeeded=result == 0)
-        request_load_keys: dict[int, list[str]] = {}
-        request_seen_keys: dict[int, set[str]] = {}
-        requests_by_id: dict[int, ReqMeta] = {}
+        self._layerwise_session_tracker.record_get_results(request_ids_by_key, results)
+        if not any(results):
+            for request, ordered in view_keys.values():
+                request.transfer.load_keys = list(ordered)
+            return
+
+        # Every failed slot still needs an invalid block report, including
+        # duplicate owners. Only successful keys survive in each view.
+        failed = {key for key, code in zip(keys, results, strict=True) if code != 0}
         for request, key, block_id, slot in request_key_slots:
-            request_identity = id(request)
-            requests_by_id[request_identity] = request
-            request_load_keys.setdefault(request_identity, [])
-            request_seen_keys.setdefault(request_identity, set())
-            if results_by_key[key] == 0:
-                if key not in request_seen_keys[request_identity]:
-                    request_load_keys[request_identity].append(key)
-                    request_seen_keys[request_identity].add(key)
+            if key not in failed:
                 continue
             self._record_invalid_blocks_ids([block_id])
             if slot is None:
                 request.transfer.load_last_block_key = None
             else:
                 request.transfer.load_block_keys[slot] = None
-        for request_identity, request in requests_by_id.items():
-            request.transfer.load_keys = request_load_keys[request_identity]
+        for request, ordered in view_keys.values():
+            request.transfer.load_keys = [key for key in ordered if key not in failed]
 
     def _process_save_for_layer_batch(
         self,

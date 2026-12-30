@@ -17,7 +17,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     BatchResultShapeError,
-    require_aligned_batch_results,
+    start_layerwise_session,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     get_partial_block_index,
@@ -56,8 +56,37 @@ def _num_retained_tokens(worker: LayerwiseKVPoolWorker, group: int) -> int | Non
     return reach if reach > 0 else None
 
 
-def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice | None:
-    retained_tokens = _num_retained_tokens(worker, group)
+class _GroupPlan(NamedTuple):
+    group: int
+    block_size: int
+    object_size: int
+    retained_tokens: int | None
+    recurrent: bool
+    reuses_buffer: bool
+
+
+def _group_plans(worker) -> tuple[_GroupPlan, ...]:
+    # Cache only layout properties. Masks, endpoint snapshots and ownership
+    # of each physical block are recomputed from the new schedule every step.
+    plans = getattr(worker, "_offload_group_plans", None)
+    if plans is None:
+        plans = tuple(
+            _GroupPlan(
+                group,
+                worker.grouped_block_size[group],
+                sum(worker.group_block_len[group]),
+                _num_retained_tokens(worker, group),
+                worker.group_uses_align_state[group],
+                group in worker._reused_layers_by_group,
+            )
+            for group in _local_cache_groups(worker)
+        )
+        worker._offload_group_plans = plans
+    return plans
+
+
+def _continuation_window(worker, group, endpoint, page_tokens, request, plan: _GroupPlan | None = None) -> slice | None:
+    retained_tokens = plan.retained_tokens if plan is not None else _num_retained_tokens(worker, group)
     if retained_tokens is None:
         return None
     prompt_end = getattr(request, "num_prompt_tokens", None)
@@ -68,30 +97,42 @@ def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice
     return sliding_window_pages(endpoint, retained_tokens, page_tokens)
 
 
-def _load_entries(worker, request, group, hashes, mask):
+def _load_entries(worker, request, group, hashes, mask, *, plan: _GroupPlan | None = None, view=None, get_slots=None):
+    """Collect entries, or fill a step's sparse slots directly when a view is supplied."""
     spec = request.load_spec
     if spec is None or not spec.can_load:
         return []
     running = spec.layerwise_previous_step
-    if running and group not in worker._reused_layers_by_group:
+    reused = plan.reuses_buffer if plan is not None else group in worker._reused_layers_by_group
+    if running and not reused:
         return []
     tokens = spec.kvpool_cached_tokens
-    size = worker.grouped_block_size[group]
+    size = plan.block_size if plan is not None else worker.grouped_block_size[group]
     end = (tokens + size - 1) // size
     ids = request.block_ids_by_group[group]
     if end > len(ids):
         raise ValueError("Mooncake offload restore exceeds the allocated block table")
     snapshots = worker._block_key_snapshots.get(request.req_id, {}).get(group, {}) if running else {}
-    if running and worker.group_uses_align_state[group] and end:
+    recurrent = plan.recurrent if plan is not None else worker.group_uses_align_state[group]
+    if running and recurrent and end:
         index = end - 1
         snapshot = snapshots.get(index)
         if ids[index] == NULL_BLOCK_ID or snapshot is None or snapshot.endpoint != tokens:
             raise ValueError("Mooncake recurrent restore requires its exact saved snapshot endpoint")
-        return [(snapshot.key, index)]
+        if view is None:
+            return [(snapshot.key, index)]
+        view.transfer.load_block_keys = [None] * end
+        view.transfer.load_block_keys[index] = snapshot.key
+        get_slots.append((view, snapshot.key, ids[index], index))
+        return []
 
-    live_window = running and _num_retained_tokens(worker, group) is not None
-    window = _continuation_window(worker, group, tokens, size, request) if live_window else None
+    retained = plan.retained_tokens if plan is not None else _num_retained_tokens(worker, group)
+    live_window = running and retained is not None
+    window = _continuation_window(worker, group, tokens, size, request, plan) if live_window else None
     entries = []
+    keys: list[str | None] = [None] * end if view is not None else []
+    used = 0
+    full_blocks = min(tokens // size, len(hashes))
     for index in range(window.start if window is not None else 0, end):
         if live_window:
             if mask is not None and index < len(mask) and not mask[index] and index not in snapshots:
@@ -104,21 +145,31 @@ def _load_entries(worker, request, group, hashes, mask):
             raise ValueError("Mooncake offload restore selected a null block")
         snapshot = snapshots.get(index)
         if snapshot is None:
-            if index >= min(tokens // size, len(hashes)):
+            if index >= full_blocks:
                 raise ValueError("Mooncake offload restore has no exact snapshot identity")
             key = worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
         else:
             key = snapshot.key
-        entries.append((key, index))
+        if view is None:
+            entries.append((key, index))
+        else:
+            keys[index] = key
+            get_slots.append((view, key, ids[index], index))
+            used = index + 1
+    if view is not None:
+        # Preserve holes before the last selected block, including sliding windows.
+        if used < end:
+            del keys[used:]
+        view.transfer.load_block_keys = keys
     return entries
 
 
-def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scope):
+def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scope, *, plan: _GroupPlan | None = None):
     if not request.can_save:
         return []
-    size = worker.grouped_block_size[group]
-    recurrent = worker.group_uses_align_state[group]
-    reuses_buffer = group in worker._reused_layers_by_group
+    size = plan.block_size if plan is not None else worker.grouped_block_size[group]
+    recurrent = plan.recurrent if plan is not None else worker.group_uses_align_state[group]
+    reuses_buffer = plan.reuses_buffer if plan is not None else group in worker._reused_layers_by_group
     reused_state = recurrent and reuses_buffer
     if (
         reused_state
@@ -155,7 +206,9 @@ def _save_entries(worker, request, view, group, hashes, snapshots, snapshot_scop
         # A transfer unit can contain several complete pages of this group.
         public_tokens = min(tokens, len(hashes) * size) // transfer_size * transfer_size
         snapshot_start = public_tokens // size
-    window = _continuation_window(worker, group, tokens, size, request) if reuses_buffer and not recurrent else None
+    window = (
+        _continuation_window(worker, group, tokens, size, request, plan) if reuses_buffer and not recurrent else None
+    )
 
     entries = []
     for index in range(start, end):
@@ -201,9 +254,7 @@ def _open_puts(worker, slots):
         return
     started = set()
     try:
-        codes = require_aligned_batch_results(
-            "batch_put_start", missing, worker.m_store.batch_put_start(missing, [sizes[key] for key in missing])
-        )
+        codes = start_layerwise_session(worker.m_store, "batch_put_start", missing, [sizes[key] for key in missing])
         started = {key for key, code in zip(missing, codes, strict=True) if code == 0}
         with worker._put_started_keys_lock:
             worker._put_started_keys.update(started)
@@ -245,7 +296,8 @@ def prepare_offload_sessions(
     worker._layer_load_aborted.clear()
     worker._current_layerwise_request_ids = {request.req_id for request in requests}
     worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
-    groups: dict[int, list[ReqMeta]] = {group: [] for group in _local_cache_groups(worker)}
+    plans = _group_plans(worker)
+    groups: dict[int, list[ReqMeta]] = {plan.group: [] for plan in plans}
     get_slots = []
     put_slots: list[tuple[ReqMeta, str, int | None, int]] = []
     next_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
@@ -261,7 +313,8 @@ def prepare_offload_sessions(
         # window for its full pages and let private snapshots cover the tail.
         aligned = cached // worker.cache_transfer_granularity * worker.cache_transfer_granularity
         masks = worker._compute_reachable_load_masks(request, aligned)
-        for group in groups:
+        for plan in plans:
+            group = plan.group
             view = copy(request)
             view.transfer.load_block_keys = []
             view.transfer.load_keys = []
@@ -269,19 +322,14 @@ def prepare_offload_sessions(
             view.partial_block_index = None
             view.transfer.save_last_block_key = view.transfer.load_last_block_key = None
             view.transfer.load_key_block_offset = 0
-            hashes = get_block_hashes(request.block_hashes, worker.grouped_block_size[group], worker.hash_block_size)
+            hashes = get_block_hashes(request.block_hashes, plan.block_size, worker.hash_block_size)
             mask = masks[group] if masks is not None else None
-            has_live_window = _num_retained_tokens(worker, group) is not None
-            if cached != aligned and running and not has_live_window:
+            if cached != aligned and running and plan.retained_tokens is None:
                 mask = None
-            entries = _load_entries(worker, request, group, hashes, mask)
-            view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
-            for key, index in entries:
-                view.transfer.load_block_keys[index] = key
-                get_slots.append((view, key, request.block_ids_by_group[group][index], index))
+            _load_entries(worker, request, group, hashes, mask, plan=plan, view=view, get_slots=get_slots)
             group_snapshots = snapshots.setdefault(group, previous.get(group, {}).copy())
-            saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope)
-            put_slots.extend((view, key, slot, sum(worker.group_block_len[group])) for key, slot in saves)
+            saves = _save_entries(worker, request, view, group, hashes, group_snapshots, snapshot_scope, plan=plan)
+            put_slots.extend((view, key, slot, plan.object_size) for key, slot in saves)
             groups[group].append(view)
     try:
         worker._open_layerwise_get_sessions(get_slots)
