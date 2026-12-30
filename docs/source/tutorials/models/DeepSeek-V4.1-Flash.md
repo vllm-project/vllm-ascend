@@ -4258,7 +4258,9 @@ docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
 ```
 
 Pass `-v engram-shm:/dev/shm` to `docker run`. Check coverage on each rank
-because the kernel can fall back to smaller pages under memory pressure.
+because the kernel can fall back to smaller pages under memory pressure. To
+eliminate THP compaction stalls and base-page fallback altogether, pre-allocate
+HugeTLB pages as described in [Section 10.5](#engram-hugetlb-faq).
 
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
@@ -4273,6 +4275,97 @@ An `unrecognized arguments` error can occur when the installed vLLM version
 predates these flags. Run `vllm serve --help=all` in the same environment.
 If neither flag is listed, use the launch commands from the documentation
 for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
+
+### 10.5 How do I configure HugeTLB to avoid slow Engram startup under memory fragmentation or tight host RAM? {: #engram-hugetlb-faq }
+
+When DeepSeek-V4.1-Flash offloads its Engram tables (~184–189 GiB) to host
+memory on Ascend 950DT&950PR servers (especially x86_64 hosts with IOMMU
+enabled), every backing page must be pinned via `aclrtHostRegisterV2`. On
+fragmented hosts or hosts where safetensors checkpoint loading fills the OS
+page cache, transparent huge pages (THP) can trigger direct memory compaction
+and silently fall back to 4 KiB base pages, extending cold startup from seconds
+to over 20 minutes.
+
+Both vLLM Ascend (`HostUvaBuffer` / `SharedUvaBuffer`) and `deep-ep-ascend`
+(`p5+`, `EngramBuffer` CPU storage) automatically select backing pages in
+priority order:
+
+```text
+1 GiB HugeTLB -> 2 MiB HugeTLB -> THP -> /dev/shm (SharedMemory)
+```
+
+During allocation, the leader rank temporarily applies `MPOL_INTERLEAVE` across
+all allowed NUMA nodes so HugeTLB pools split across sockets are used evenly,
+and then restores the original process memory policy.
+
+#### Choosing between 1 GiB HugeTLB, 2 MiB HugeTLB, and THP
+
+| Backing option | Reboot needed? | Best suited for | Sizing & trade-offs |
+| :--- | :--- | :--- | :--- |
+| **1 GiB HugeTLB** | Usually yes on x86_64 (`GRUB_CMDLINE_LINUX`); runtime allocation may work on fresh aarch64 hosts | Ascend 950 hosts with >= 1 TiB RAM and ample headroom | Best runtime SMMU L1 PUD TLB coverage and fastest registration; rounds each table up to a 1 GiB multiple |
+| **2 MiB HugeTLB** | No (takes effect immediately) | Fragmented hosts or tight-RAM hosts (e.g., 768 GiB–1 TiB) | Eliminates compaction and 4 KiB fallback with negligible rounding waste; recommended default when rebooting is impractical |
+| **THP fallback** | No | Multi-tenant hosts that cannot reserve fixed HugeTLB pools | Keeps all host RAM flexible, but remains vulnerable to fragmentation under heavy page-cache pressure |
+
+!!! warning "Sizing HugeTLB on tight host RAM (e.g., 768 GiB–1 TiB)"
+    Pre-allocating HugeTLB protects the Engram tables from being fragmented by
+    hundreds of GiB of checkpoint page cache during model loading. However,
+    reserved HugeTLB pages are permanently deducted from ordinary
+    `MemAvailable` and cannot be used by worker processes, weight-loading
+    buffers, page cache, or DRAM KV cache. Size the pool closely to your Engram
+    tables (plus ~4–8 GiB headroom) and avoid over-reserving. If ordinary RAM
+    headroom is too tight to carve out the pool safely, leave HugeTLB at `0`
+    and rely on THP fallback.
+
+#### Option A: Reserve 2 MiB HugeTLB pages (no reboot, recommended baseline)
+
+```bash
+# Example: reserve 196 GiB (100352 x 2 MiB) for ~184-189 GiB Engram tables + headroom
+echo 100352 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+grep -E 'HugePages_Total|HugePages_Free|Hugepagesize' /proc/meminfo
+```
+
+#### Option B: Reserve 1 GiB HugeTLB pages (best Ascend 950 performance)
+
+On hosts with sufficient contiguous free memory (commonly fresh aarch64 nodes),
+you can allocate 1 GiB pages dynamically:
+
+```bash
+# Example: reserve 200 GiB (200 x 1 GiB)
+echo 200 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages \
+    /sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages
+```
+
+On x86_64 or long-running servers where runtime 1 GiB allocation returns `0`
+due to fragmentation, reserve the pool at boot by adding
+`hugepagesz=1G hugepages=200` to `GRUB_CMDLINE_LINUX`, regenerating the GRUB
+config, and rebooting.
+
+#### Container and Kubernetes notes
+
+- HugeTLB tables use `memfd_create(MFD_HUGETLB)`, so **no `hugetlbfs` mount**
+  is required inside the container.
+- If Docker or Kubernetes enforces hugetlb cgroup limits, configure
+  `hugepages-1Gi` or `hugepages-2Mi` limits to at least the Engram table size
+  (for example, `200Gi`).
+- Startup still benefits from parallel checkpoint reading when host page cache
+  is cold; HugeTLB accelerates host allocation, page faulting, and
+  `aclrtHostRegisterV2` registration.
+
+#### Verify HugeTLB usage
+
+1. Check worker startup logs:
+    - `SharedUvaBuffer`: look for `shm=memfd:huge1g:...` or `shm=memfd:huge2m:...`
+      in the `Shared Engram registration` lines.
+    - `deep-ep-ascend` (`p5+`): look for
+      `Engram shared CPU table ready: backing=huge1g` (or `backing=huge2m`) with
+      `hugepage_coverage=100.0%`.
+2. Confirm host pool deduction while serving and full return after shutdown:
+
+```bash
+cat /sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages \
+    /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages
+```
 
 ## 11 Limitations
 
