@@ -141,6 +141,10 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
             bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
             layer._recurrent_dt_bias_fp32 = bias
         bias.copy_(layer.dt_bias)
+    if getattr(layer, "_megagdn_flat_weights", None) is not None:
+        from vllm_ascend.attention.megagdn_prefill import refresh_megagdn_layer_weights
+
+        refresh_megagdn_layer_weights(layer)
 
 
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
@@ -593,7 +597,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         3. Output projection
         """
         pcp_group = getattr(self.out_proj, "pcp_group", None)
-        metadata = (get_forward_context().attn_metadata or {}).get(self.prefix)
+        fwd_ctx = get_forward_context()
+        metadata = (fwd_ctx.attn_metadata or {}).get(self.prefix)
+        if (
+            pcp_group is None
+            and getattr(metadata, "megagdn_meta", None) is not None
+            and not torch.compiler.is_compiling()
+            and not getattr(metadata, "_megagdn_in_native_decode", False)
+        ):
+            from vllm_ascend.attention.megagdn_prefill import prefill as megagdn_prefill
+
+            fused = megagdn_prefill(self, hidden_states, output, metadata, fwd_ctx, self.forward)
+            if fused is not None:
+                return fused
         # Qwen4Exp sets reduce_results=False when the decoder expects HC sequence shards.
         use_combined_scatter = (
             pcp_group is not None
@@ -1471,7 +1487,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z[:num_actual_tokens],
                 out=core_attn_out[:num_actual_tokens],
             )
-        maybe_save_kv_layer_to_connector(self.prefix, [])
+        if not getattr(attn_metadata, "_megagdn_defer_connector_save", False):
+            maybe_save_kv_layer_to_connector(self.prefix, [])
 
 
 @eager_break_during_capture

@@ -114,3 +114,13 @@ initial = gather_ssm_states(
 )
 scatter_ssm_states_(state, indices, initial)
 ```
+
+## Fused Conv + SSM Workspace Helpers
+
+`fused_gather_conv_ssm` and `fused_scatter_conv_ssm_` extend this module for
+the Ascend A3 MegaGDN prefill fast path by combining convolution (`[M, >=3, C]`,
+BF16) and SSM (`[M, V, 128, 128]`, BF16/FP32) slot transfers into one launch
+each (`FUSED_CONV_SSM_BLOCK_SIZE = 4096`). Both kernels enforce
+`0 < slot < min(len(conv_cache), len(ssm_cache))` so `NULL_BLOCK_ID == 0` is
+never read or overwritten, zero-filling cold or invalid gather slots in the
+dense workspace (`conv_ws` BF16, `ssm_ws` FP32).

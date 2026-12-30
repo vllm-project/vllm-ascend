@@ -6,9 +6,11 @@ from __future__ import annotations
 import math
 
 import torch
+from torch import Tensor
 from vllm.triton_utils import tl, triton
 
 STATE_IO_BLOCK_SIZE = 1024
+FUSED_CONV_SSM_BLOCK_SIZE = 4096
 
 
 @triton.jit
@@ -196,3 +198,104 @@ def scatter_ssm_states_(
         BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )
+
+
+@triton.jit
+def _fused_gather_conv_ssm_kernel(
+    conv_cache_ptr,
+    ssm_cache_ptr,
+    conv_ws_ptr,
+    ssm_ws_ptr,
+    slots_ptr,
+    warm_ptr,
+    conv_stride0,
+    ssm_stride0,
+    conv_elems,
+    ssm_elems,
+    cache_cap,
+    conv_blocks,
+    BLOCK_SIZE: tl.constexpr,
+):
+    r = tl.program_id(0)
+    blk = tl.program_id(1)
+    slot = tl.load(slots_ptr + r).to(tl.int64)
+    is_warm = tl.load(warm_ptr + r) != 0
+    # Slot 0 is NULL_BLOCK_ID and must never be read from paged caches.
+    valid_slot = (slot > 0) & (slot < cache_cap)
+    do_load = is_warm & valid_slot
+    if blk < conv_blocks:
+        offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < conv_elems
+        conv_vals = tl.load(conv_cache_ptr + slot * conv_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.bfloat16)
+        tl.store(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, conv_vals, mask=mask)
+    else:
+        offs = (blk - conv_blocks) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < ssm_elems
+        ssm_vals = tl.load(ssm_cache_ptr + slot * ssm_stride0 + offs, mask=mask & do_load, other=0.0).to(tl.float32)
+        tl.store(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, ssm_vals, mask=mask)
+
+
+@triton.jit
+def _fused_scatter_conv_ssm_kernel(
+    conv_cache_ptr,
+    ssm_cache_ptr,
+    conv_ws_ptr,
+    ssm_ws_ptr,
+    slots_ptr,
+    conv_stride0,
+    ssm_stride0,
+    conv_elems,
+    ssm_elems,
+    cache_cap,
+    conv_blocks,
+    BLOCK_SIZE: tl.constexpr,
+):
+    r = tl.program_id(0)
+    blk = tl.program_id(1)
+    slot = tl.load(slots_ptr + r).to(tl.int64)
+    # Slot 0 is NULL_BLOCK_ID and must never be written through.
+    valid_slot = (slot > 0) & (slot < cache_cap)
+    if not valid_slot:
+        return
+    if blk < conv_blocks:
+        offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < conv_elems
+        conv_vals = tl.load(conv_ws_ptr + r.to(tl.int64) * conv_elems + offs, mask=mask, other=0.0)
+        tl.store(conv_cache_ptr + slot * conv_stride0 + offs, conv_vals, mask=mask)
+    else:
+        offs = (blk - conv_blocks) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < ssm_elems
+        ssm_vals = tl.load(ssm_ws_ptr + r.to(tl.int64) * ssm_elems + offs, mask=mask, other=0.0)
+        tl.store(ssm_cache_ptr + slot * ssm_stride0 + offs, ssm_vals.to(ssm_cache_ptr.dtype.element_ty), mask=mask)
+
+
+def _launch_fused_conv_ssm(
+    kernel,
+    conv_cache: Tensor,
+    ssm_cache: Tensor,
+    conv_ws: Tensor,
+    ssm_ws: Tensor,
+    slots: Tensor,
+    warm: Tensor | None = None,
+) -> None:
+    conv_elems, ssm_elems = 3 * conv_cache.shape[2], math.prod(ssm_cache.shape[1:])
+    conv_blocks = triton.cdiv(conv_elems, FUSED_CONV_SSM_BLOCK_SIZE)
+    grid = (slots.numel(), conv_blocks + triton.cdiv(ssm_elems, FUSED_CONV_SSM_BLOCK_SIZE))
+    cap = min(conv_cache.shape[0], ssm_cache.shape[0])
+    extra = (warm,) if warm is not None else ()
+    tail = (conv_cache.stride(0), ssm_cache.stride(0), conv_elems, ssm_elems, cap, conv_blocks)
+    kernel[grid](conv_cache, ssm_cache, conv_ws, ssm_ws, slots, *extra, *tail, BLOCK_SIZE=FUSED_CONV_SSM_BLOCK_SIZE)
+
+
+def fused_gather_conv_ssm(
+    conv_cache: Tensor, ssm_cache: Tensor, conv_ws: Tensor, ssm_ws: Tensor, slots: Tensor, warm: Tensor
+) -> None:
+    """Gather conv (BF16) and SSM (FP32) slots into dense workspaces, skipping slot 0."""
+    _launch_fused_conv_ssm(_fused_gather_conv_ssm_kernel, conv_cache, ssm_cache, conv_ws, ssm_ws, slots, warm)
+
+
+def fused_scatter_conv_ssm_(
+    conv_cache: Tensor, ssm_cache: Tensor, conv_ws: Tensor, ssm_ws: Tensor, slots: Tensor
+) -> None:
+    """Scatter dense conv and SSM workspaces back to paged caches, skipping slot 0."""
+    _launch_fused_conv_ssm(_fused_scatter_conv_ssm_kernel, conv_cache, ssm_cache, conv_ws, ssm_ws, slots)
