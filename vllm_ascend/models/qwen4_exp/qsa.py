@@ -3232,7 +3232,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         union_only = (
             select_rows is None  # MTP scatters packed indices back to the selected rows.
             and plan is not None
-            and pcp_context is None
             and not self.is_mtp_qsa
             and num_tokens > 0
             and plan.covered_rows == num_tokens

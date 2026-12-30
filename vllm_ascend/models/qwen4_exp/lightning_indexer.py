@@ -582,8 +582,14 @@ def qsa_select_paged_tokens_lightning_v2(
         if main_key is not None:
             assert main_value is not None and main_slot_mapping is not None
             assert main_key_cache is not None and main_value_cache is not None
-            assert main_source_row_map is None
-            qsa_store_kv_rows(main_key_cache, main_value_cache, main_slot_mapping, main_key, main_value)
+            qsa_store_kv_rows(
+                main_key_cache,
+                main_value_cache,
+                main_slot_mapping,
+                main_key,
+                main_value,
+                source_row_map=main_source_row_map,
+            )
         return groups
 
     pack_args = (

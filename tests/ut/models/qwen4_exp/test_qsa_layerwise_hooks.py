@@ -565,6 +565,107 @@ def test_idle_pcp_rank_writes_gathered_global_kv(monkeypatch):
     assert indexer.call_args.kwargs["main_key"] is None
 
 
+def test_qsa_store_kv_rows_remaps_source_rows_beyond_update_count(monkeypatch):
+    def fake_kernel(
+        key_cache,
+        value_cache,
+        slots,
+        key_rows,
+        value_rows,
+        source_map,
+        *_strides,
+        PAGE_SIZE,
+        KEY_WIDTH,
+        POSITION_WIDTH,
+        BLOCK_D,
+        USE_SOURCE_ROW_MAP,
+        POSITION_OFFSET,
+        num_warps,
+    ):
+        num_rows, num_source_rows, _num_blocks = _strides[-3:]
+        assert (PAGE_SIZE, KEY_WIDTH, POSITION_WIDTH, POSITION_OFFSET) == (128, 4, 4, 0)
+        assert key_rows.shape[0] == value_rows.shape[0] == num_source_rows
+        for row in range(num_rows):
+            src = int(source_map[row]) if USE_SOURCE_ROW_MAP else row
+            assert 0 <= src < num_source_rows
+            slot = int(slots[row])
+            key_cache[slot // PAGE_SIZE, slot % PAGE_SIZE, 0] = key_rows[src]
+            value_cache[slot // PAGE_SIZE, slot % PAGE_SIZE, 0] = value_rows[src]
+
+    monkeypatch.setattr(qsa._qsa_kernels, "_store_qsa_key_position_rows_kernel", {(3,): fake_kernel})
+    key_cache = torch.zeros(1, 128, 1, 4, dtype=torch.bfloat16)
+    value_cache = torch.zeros_like(key_cache)
+    slots = torch.tensor([3, 7, 11], dtype=torch.int64)
+    keys = torch.arange(16, dtype=torch.bfloat16).view(4, 1, 4) + 1
+    values = keys + 100
+    source_row_map = torch.tensor([3, 0, 2], dtype=torch.int64)
+
+    qsa._qsa_kernels.qsa_store_kv_rows(key_cache, value_cache, slots, keys, values, source_row_map=source_row_map)
+
+    torch.testing.assert_close(key_cache[0, slots, 0], keys[source_row_map, 0])
+    torch.testing.assert_close(value_cache[0, slots, 0], values[source_row_map, 0])
+
+
+@pytest.mark.parametrize("kv_format", [qsa.QSAKVCacheFormat.BF16, qsa.QSAKVCacheFormat.INT8_C8])
+def test_pcp_union_prefill_bypasses_packed_topk_buffer(monkeypatch, kv_format):
+    is_bf16 = kv_format is qsa.QSAKVCacheFormat.BF16
+    monkeypatch.setattr(qsa, "use_qsa_hotpath", lambda: True)
+    monkeypatch.setattr(qsa, "_allow_qsa_source_row_map", lambda _: True)
+    slots = torch.tensor([1, 5, 9], dtype=torch.int64)
+    restore = torch.tensor([2, 0, 3], dtype=torch.int64)
+    context = SimpleNamespace(local_num_tokens=2, hidden_restore_idx=restore)
+    plan = qsa.build_qsa_request_plan(torch.tensor([0, 2]), 2, torch.tensor([True]))
+    main = SimpleNamespace(num_actual_tokens=2, slot_mapping=slots, qsa_request_plan=plan)
+    raw = SimpleNamespace(
+        num_actual_tokens=2,
+        pcp_context=context,
+        token_to_req=torch.zeros(2, dtype=torch.int32),
+        logical_positions=torch.arange(2),
+        seq_lens=torch.tensor([4]),
+    )
+    monkeypatch.setattr(qsa, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"main": main, "raw": raw}))
+    gathered = torch.arange(16, dtype=torch.bfloat16).view(4, 2, 1, 2) + 1
+    monkeypatch.setattr(qsa, "get_pcp_group", lambda: object())
+    monkeypatch.setattr(qsa, "all_gather_async", lambda *_a, **_kw: (gathered, None))
+    monkeypatch.setattr(qsa, "wait_for_kv_layer_from_connector", lambda _: None)
+    monkeypatch.setattr(qsa, "maybe_save_kv_layer_to_connector", lambda *_: None)
+
+    blocks = torch.full((2, 8), 4, dtype=torch.int32)
+    indexer = Mock(return_value=(blocks, None))
+    indexer.raw_key_cache = SimpleNamespace(prefix="raw")
+    indexer.token_topk, indexer.compress_ratio, indexer.output_width, indexer.skip_topk = 32, 4, 11, False
+    dtype = torch.bfloat16 if is_bf16 else torch.int8
+    cache = torch.zeros(1, 128, 1, 2, dtype=dtype)
+    caches = (cache, cache.clone()) if is_bf16 else (cache, cache.clone(), torch.ones(1, 1, 128, 1))
+    impl = SimpleNamespace(do_kv_cache_update=Mock(), forward=Mock())
+    owner = SimpleNamespace(
+        layer_name="main",
+        qsa_kv_format=kv_format,
+        is_mtp_qsa=False,
+        hisparse_cache=None,
+        indexer=indexer,
+        kv_cache=caches,
+        topk_indices_buffer=torch.full((2, 11), 99, dtype=torch.int32),
+        _can_fuse_main_kv_store=qsa.AscendQwen4ExpQSAAttention._can_fuse_main_kv_store,
+        impl=impl,
+    )
+    sample = torch.ones(2, 1, 2, dtype=torch.bfloat16)
+    qsa.AscendQwen4ExpQSAAttention._run_qsa(owner, sample, torch.arange(2), sample, sample, sample, sample.clone())
+
+    kwargs = indexer.call_args.kwargs
+    assert kwargs["union_only"] is True
+    assert impl.forward.call_args.kwargs["union_blocks"] is blocks
+    assert (owner.topk_indices_buffer == 99).all()
+    if is_bf16:
+        assert torch.equal(kwargs["main_source_row_map"], restore)
+        assert kwargs["main_key"].shape == (4, 2)
+        impl.do_kv_cache_update.assert_not_called()
+    else:
+        assert kwargs["main_key"] is None
+        impl.do_kv_cache_update.assert_called_once()
+        torch.testing.assert_close(impl.do_kv_cache_update.call_args.args[1], gathered[restore, 0])
+
+
 @pytest.mark.parametrize(
     ("position_dims", "cache_dtype", "pcp"),
     [
