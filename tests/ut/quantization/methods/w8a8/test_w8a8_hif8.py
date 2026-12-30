@@ -1,4 +1,5 @@
-from unittest.mock import MagicMock, Mock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch_npu
@@ -6,402 +7,209 @@ import torch_npu
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import (
-    DEFAULT_HIF8_ACT_QUANT_MODE,
-    DEFAULT_HIF8_DST_TYPE_MAX,
-    HIF8_ACT_QUANT_MODES,
-    AscendW8A8HIF8FusedMoEMethod,
-    AscendW8A8HIF8LinearMethod,
-)
-
-MODULE = "vllm_ascend.quantization.methods.w8a8.w8a8_hif8"
+from vllm_ascend.quantization.methods.registry import get_scheme_class
+from vllm_ascend.quantization.methods.w8a8 import w8a8_hif8
 
 
-def _mock_quant_config(quant_description=None):
-    vllm_config = Mock()
-    vllm_config.quant_config = Mock()
-    vllm_config.quant_config.quant_description = quant_description or {}
-    return vllm_config
-
-
-def _build_method(quant_description=None):
-    """Build the scheme with the A5 gate satisfied and a chosen recipe."""
+def _build_method(**description):
     with (
-        patch(f"{MODULE}.require_hif8_weight_format"),
-        patch(f"{MODULE}.get_current_vllm_config", return_value=_mock_quant_config(quant_description)),
+        patch.object(w8a8_hif8, "get_current_hardware_profile") as profile,
+        patch.object(w8a8_hif8, "get_current_vllm_config") as config,
     ):
-        return AscendW8A8HIF8LinearMethod()
+        profile.return_value.supports_weight_format.return_value = True
+        config.return_value.quant_config.quant_description = description
+        return w8a8_hif8.AscendW8A8HIF8LinearMethod()
 
 
-class TestHIF8Gate(TestBase):
-    """T1: the scheme must refuse to construct off A5."""
+class TestHIF8Config(TestBase):
+    def test_modelslim_dispatch(self):
+        for kind, expected in (
+            ("linear", w8a8_hif8.AscendW8A8HIF8LinearMethod),
+            ("moe", w8a8_hif8.AscendW8A8HIF8FusedMoEMethod),
+        ):
+            with self.subTest(kind=kind):
+                self.assertIs(get_scheme_class("W8A8_HIF8", kind), expected)
 
     def test_rejects_hardware_without_hif8(self):
-        profile = Mock()
-        profile.supports_weight_format.return_value = False
-        with (
-            patch(
-                f"{MODULE}.get_current_hardware_profile",
-                return_value=profile,
-            ),
-            self.assertRaises(NotImplementedError) as ctx,
+        with patch.object(w8a8_hif8, "get_current_hardware_profile") as profile:
+            profile.return_value.supports_weight_format.return_value = False
+            with self.assertRaisesRegex(NotImplementedError, "950"):
+                w8a8_hif8.AscendW8A8HIF8LinearMethod()
+            profile.return_value.supports_weight_format.assert_called_once_with(WeightFormat.HIF8)
+
+    def test_invalid_activation_recipe(self):
+        for key, values in (
+            ("hif8_act_quant_mode", ("per_group", "dynamic_pertoken", "static_pertensor")),
+            ("hif8_dst_type_max", ("wide", -1, 40000)),
         ):
-            AscendW8A8HIF8LinearMethod()
-        self.assertIn("950", str(ctx.exception))
-        profile.supports_weight_format.assert_called_once_with(WeightFormat.HIF8)
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    _build_method(**{key: value})
 
-    def test_accepts_hardware_with_hif8(self):
-        profile = Mock()
-        profile.supports_weight_format.return_value = True
-        with (
-            patch(
-                f"{MODULE}.get_current_hardware_profile",
-                return_value=profile,
-            ),
-            patch(f"{MODULE}.get_current_vllm_config", return_value=_mock_quant_config()),
-        ):
-            method = AscendW8A8HIF8LinearMethod()
-        self.assertEqual(method.act_quant_mode, DEFAULT_HIF8_ACT_QUANT_MODE)
-
-
-class TestHIF8Options(TestBase):
-    """T3: the activation recipe comes from the checkpoint metadata."""
-
-    def test_defaults(self):
+    def test_checkpoint_parameters(self):
         method = _build_method()
-        self.assertEqual(method.act_quant_mode, "dynamic_pertensor")
-        self.assertEqual(method.dst_type_max, DEFAULT_HIF8_DST_TYPE_MAX)
-        self.assertEqual(method.act_quant_type, torch_npu.hifloat8)
-
-    def test_every_supported_mode_is_accepted(self):
-        for mode in HIF8_ACT_QUANT_MODES:
-            method = _build_method({"hif8_act_quant_mode": mode})
-            self.assertEqual(method.act_quant_mode, mode)
-
-    def test_only_per_tensor_recipes_exist(self):
-        self.assertEqual(HIF8_ACT_QUANT_MODES, ("dynamic_pertensor", "cast"))
-
-    def test_custom_dst_type_max(self):
-        method = _build_method({"hif8_dst_type_max": 0})
-        self.assertEqual(method.dst_type_max, 0.0)
-
-    def test_illegal_mode_raises(self):
-        with self.assertRaises(ValueError) as ctx:
-            _build_method({"hif8_act_quant_mode": "per_group"})
-        self.assertIn("hif8_act_quant_mode", str(ctx.exception))
-
-    def test_removed_modes_are_rejected(self):
-        for mode in ("dynamic_pertoken", "static_pertensor"):
-            with self.assertRaises(ValueError):
-                _build_method({"hif8_act_quant_mode": mode})
-
-    def test_dst_type_max_out_of_range_raises(self):
-        with self.assertRaises(ValueError):
-            _build_method({"hif8_dst_type_max": 40000})
-
-    def test_dst_type_max_not_a_number_raises(self):
-        with self.assertRaises(ValueError):
-            _build_method({"hif8_dst_type_max": "wide"})
-
-
-class TestHIF8Params(TestBase):
-    """T2: parameter shapes and dtypes."""
-
-    def setUp(self):
-        self.method = _build_method()
-
-    def test_get_weight_is_uint8(self):
-        for input_size, output_size in [(64, 128), (256, 512), (1024, 2048)]:
-            weight = self.method.get_weight(input_size, output_size, torch.bfloat16)
-            self.assertEqual(len(weight), 1)
-            # torch has no HiFloat8 dtype; the payload travels as uint8.
-            self.assertEqual(weight["weight"].dtype, torch.uint8)
-            self.assertEqual(weight["weight"].shape, (output_size, input_size))
-
-    def test_get_perchannel_param(self):
         for dtype in (torch.bfloat16, torch.float16):
-            params = self.method.get_perchannel_param(128, dtype)
-            self.assertEqual(params["weight_scale"].dtype, torch.float32)
-            self.assertEqual(params["weight_scale"].shape, (128, 1))
-            self.assertNotIn("weight_offset", params)
-
-    def test_no_pertensor_param(self):
-        # Nothing is calibrated offline, so there is no input_scale to load.
-        self.assertEqual(self.method.get_pertensor_param(torch.bfloat16), {})
-
-    def test_weight_switch_is_off(self):
-        self.assertFalse(self.method.supports_weight_switch)
+            with self.subTest(dtype=dtype):
+                weight = method.get_weight(64, 128, dtype)["weight"]
+                self.assertEqual(weight.shape, (128, 64))
+                self.assertEqual(weight.dtype, torch.uint8)
+                params = method.get_perchannel_param(128, dtype)
+                self.assertEqual(set(params), {"weight_scale"})
+                self.assertEqual(params["weight_scale"].shape, (128, 1))
+                self.assertEqual(params["weight_scale"].dtype, torch.float32)
+                self.assertEqual(method.get_pertensor_param(dtype), {})
 
 
 class TestHIF8Apply(TestBase):
-    """Check the scale arguments for dynamic quantization and plain casts."""
-
-    out_features = 256
-    in_features = 128
-    num_tokens = 32
-
-    def _layer(self):
-        layer = MagicMock()
-        layer.weight = torch.zeros(self.in_features, self.out_features, dtype=torch.uint8)
-        layer.weight_scale = torch.full((self.out_features,), 2.0, dtype=torch.float32)
-        return layer
-
-    def test_dynamic_pertensor_passes_separate_scales(self):
-        method = _build_method({"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 16})
-        x = torch.randn(self.num_tokens, self.in_features)
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        scale = torch.tensor([0.25], dtype=torch.float32)
-        layer = self._layer()
-
-        with (
-            patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)) as mock_quant,
-            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)),
-        ):
-            method.apply(layer, x)
-            matmul_args = torch_npu.npu_quant_matmul.call_args.args
-            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
-
-        mock_quant.assert_called_once()
-        quant_kwargs = mock_quant.call_args.kwargs
-        self.assertEqual(quant_kwargs["quant_mode"], "pertensor")
-        self.assertEqual(quant_kwargs["dst_type"], torch_npu.hifloat8)
-        self.assertEqual(quant_kwargs["dst_type_max"], 16.0)
-        self.assertIs(matmul_args[2], layer.weight_scale)
-        torch.testing.assert_close(layer.weight_scale, torch.full((self.out_features,), 2.0, dtype=torch.float32))
-        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], scale)
-        self.assertEqual(matmul_kwargs["x1_dtype"], torch_npu.hifloat8)
-        self.assertEqual(matmul_kwargs["x2_dtype"], torch_npu.hifloat8)
-        self.assertIsNone(matmul_kwargs["bias"])
-
-    def test_cast_passes_the_weight_scale_untouched(self):
-        method = _build_method({"hif8_act_quant_mode": "cast"})
-        x = torch.randn(self.num_tokens, self.in_features)
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        layer = self._layer()
-
-        with (
-            patch("torch_npu.npu_dtype_cast", return_value=quantized, create=True) as mock_cast,
-            patch("torch_npu.npu_dynamic_quant") as mock_quant,
-            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)),
-        ):
-            method.apply(layer, x)
-            matmul_args = torch_npu.npu_quant_matmul.call_args.args
-            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
-
-        mock_quant.assert_not_called()
-        mock_cast.assert_called_once_with(x, torch_npu.hifloat8)
-        self.assertIsNone(matmul_kwargs.get("pertoken_scale"))
-        self.assertIs(matmul_args[2], layer.weight_scale)
-
-    def test_per_row_activation_scale_is_refused(self):
-        # The quantizer must return a single scale for either weight layout.
-        method = _build_method()
-        x = torch.randn(self.num_tokens, self.in_features)
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        scale = torch.rand(self.num_tokens, dtype=torch.float32)
-
-        with (
-            patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)),
-            patch("torch_npu.npu_quant_matmul"),
-            self.assertRaises(ValueError) as ctx,
-        ):
-            method.apply(self._layer(), x)
-        self.assertIn("per-tensor activation scale", str(ctx.exception))
-
-    def test_bias_is_added_outside_the_matmul(self):
-        method = _build_method()
-        x = torch.randn(self.num_tokens, self.in_features)
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        scale = torch.tensor([0.5], dtype=torch.float32)
-        matmul_out = torch.ones(self.num_tokens, self.out_features)
-        bias = torch.full((self.out_features,), 2.0)
-
-        with (
-            patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)),
-            patch("torch_npu.npu_quant_matmul", return_value=matmul_out),
-        ):
-            output = method.apply(self._layer(), x, bias=bias)
-            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
-
-        self.assertIsNone(matmul_kwargs["bias"])
-        self.assertTrue(torch.allclose(output, matmul_out + bias))
-
-    def test_three_dim_input_is_flattened_and_restored(self):
-        method = _build_method()
-        x = torch.randn(2, self.num_tokens, self.in_features)
-        rows = 2 * self.num_tokens
-        quantized = torch.zeros(rows, self.in_features, dtype=torch.uint8)
-        scale = torch.tensor([0.25], dtype=torch.float32)
-        layer = self._layer()
-
-        with (
-            patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)) as mock_quant,
-            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(rows, self.out_features)),
-        ):
-            output = method.apply(layer, x)
-            matmul_args = torch_npu.npu_quant_matmul.call_args.args
-            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
-
-        # The kernel only takes 2-D operands here, so the leading dimensions
-        # are collapsed for the call and restored on the output.
-        self.assertEqual(mock_quant.call_args.args[0].shape, (rows, self.in_features))
-        self.assertEqual(matmul_args[0].shape, (rows, self.in_features))
-        self.assertIs(matmul_args[1], layer.weight)
-        self.assertIs(matmul_args[2], layer.weight_scale)
-        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], scale)
-        self.assertEqual(output.shape, (2, self.num_tokens, self.out_features))
-
-    def test_prepare_input_for_overlap(self):
-        method = _build_method()
-        x = torch.randn(self.num_tokens, self.in_features)
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        scale = torch.tensor([0.5], dtype=torch.float32)
-        with patch("torch_npu.npu_dynamic_quant", return_value=(quantized, scale)):
-            prepared = method.prepare_input_for_overlap(self._layer(), x)
-        self.assertIs(prepared.quantized, quantized)
-        self.assertIs(prepared.scale, scale)
-        self.assertEqual(prepared.output_dtype, x.dtype)
-
-    def test_prepared_input_reuses_quantized_data_and_expands_scale_for_nz(self):
-        method = _build_method()
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        prepared = PreparedLinearInput(quantized, torch.tensor(0.5, dtype=torch.bfloat16), torch.bfloat16)
-        layer = self._layer()
-        layer.weight = layer.weight.T.contiguous()
-        layer.skip_weight_nz_conversion = False
-        with (
-            patch(f"{MODULE}.maybe_trans_nz", side_effect=lambda weight: weight),
-            patch(f"{MODULE}.is_internal_npu_format", return_value=True),
-        ):
-            method.process_weights_after_loading(layer)
-
-        with (
-            patch("torch_npu.npu_dynamic_quant") as mock_quant,
-            patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(self.num_tokens, self.out_features)),
-        ):
-            method.apply(layer, prepared)
-            matmul_args = torch_npu.npu_quant_matmul.call_args.args
-            matmul_kwargs = torch_npu.npu_quant_matmul.call_args.kwargs
-
-        mock_quant.assert_not_called()
-        self.assertIs(matmul_args[0], quantized)
-        self.assertIs(matmul_args[2], layer.weight_scale)
-        self.assertEqual(matmul_kwargs["output_dtype"], torch.bfloat16)
-        self.assertTrue(matmul_kwargs["pertoken_scale"].is_contiguous())
-        torch.testing.assert_close(
-            matmul_kwargs["pertoken_scale"], torch.full((self.num_tokens,), 0.5, dtype=torch.float32)
+    def setUp(self):
+        self.layer = SimpleNamespace(
+            weight=torch.zeros(8, 16, dtype=torch.uint8),
+            weight_scale=torch.full((16,), 2.0),
         )
 
-    def test_prepared_input_rejects_per_row_scale(self):
-        method = _build_method()
-        quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
-        prepared = PreparedLinearInput(quantized, torch.ones(self.num_tokens), torch.bfloat16)
-        with patch("torch_npu.npu_quant_matmul") as matmul:
-            with self.assertRaisesRegex(ValueError, "per-tensor activation scale"):
-                method.apply(self._layer(), prepared)
-            matmul.assert_not_called()
+    def test_activation_and_weight_scales(self):
+        x = torch.randn(4, 8)
+        codes = torch.zeros_like(x, dtype=torch.uint8)
+        scale = torch.tensor([0.25])
+        for recipe, expected_max in (
+            ({}, 16.0),
+            ({"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 0}, 0.0),
+            ({"hif8_act_quant_mode": "cast"}, None),
+        ):
+            with (
+                self.subTest(recipe=recipe),
+                patch("torch_npu.npu_dynamic_quant", return_value=(codes, scale)) as dynamic,
+                patch("torch_npu.npu_dtype_cast", return_value=codes, create=True) as cast,
+                patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(4, 16)) as matmul,
+            ):
+                _build_method(**recipe).apply(self.layer, x)
+                args, kwargs = matmul.call_args
+                self.assertIs(args[0], codes)
+                self.assertIs(args[1], self.layer.weight)
+                self.assertIs(args[2], self.layer.weight_scale)
+                torch.testing.assert_close(args[2], torch.full((16,), 2.0))
+                self.assertEqual(kwargs["x1_dtype"], torch_npu.hifloat8)
+                self.assertEqual(kwargs["x2_dtype"], torch_npu.hifloat8)
+                if expected_max is None:
+                    dynamic.assert_not_called()
+                    cast.assert_called_once_with(x, torch_npu.hifloat8)
+                    self.assertIsNone(kwargs["pertoken_scale"])
+                else:
+                    cast.assert_not_called()
+                    dynamic.assert_called_once_with(
+                        x, dst_type=torch_npu.hifloat8, quant_mode="pertensor", dst_type_max=expected_max
+                    )
+                    torch.testing.assert_close(kwargs["pertoken_scale"], scale)
 
-    def test_prepare_input_for_overlap_skips_3d(self):
+    def test_graph_padding_is_excluded_only_in_dynamic_mode(self):
+        # A NaN or a large value in a padded row must not affect the shared scale.
+        pad = torch.tensor([False, True, False, True])
+        x = torch.tensor([[1, -2], [float("nan"), 0], [-4, 3], [65536, 0]], dtype=torch.bfloat16).repeat(1, 4)
+        original = x.clone()
+        for mode in ("dynamic_pertensor", "cast"):
+            with (
+                self.subTest(mode=mode),
+                patch.object(w8a8_hif8, "is_forward_context_available", return_value=True),
+                patch.object(w8a8_hif8, "get_forward_context", return_value=SimpleNamespace(is_padding=pad)),
+                patch("torch_npu.npu_dynamic_quant", side_effect=lambda t, **kw: (t, t.abs().amax())),
+                patch("torch_npu.npu_dtype_cast", side_effect=lambda t, dtype: t, create=True),
+            ):
+                method = _build_method(hif8_act_quant_mode=mode)
+                prepared = method.prepare_input_for_overlap(self.layer, x)
+                self.assertEqual(prepared.output_dtype, x.dtype)
+                torch.testing.assert_close(x, original, equal_nan=True)
+                if mode == "cast":
+                    self.assertIs(prepared.quantized, x)
+                    self.assertIsNone(prepared.scale)
+                else:
+                    torch.testing.assert_close(prepared.scale, x[~pad].abs().amax())
+                    torch.testing.assert_close(prepared.quantized[~pad], x[~pad])
+                    torch.testing.assert_close(prepared.quantized[pad], torch.zeros_like(x[pad]))
+
+    def test_per_row_scale_is_refused(self):
         method = _build_method()
-        self.assertIsNone(
-            method.prepare_input_for_overlap(self._layer(), torch.randn(2, self.num_tokens, self.in_features))
-        )
+        x = torch.randn(4, 8)
+        codes = torch.zeros_like(x, dtype=torch.uint8)
+        scale = torch.ones(4)
+        for value in (x, PreparedLinearInput(codes, scale, x.dtype)):
+            with (
+                self.subTest(input_type=type(value)),
+                patch("torch_npu.npu_dynamic_quant", return_value=(codes, scale)),
+                patch("torch_npu.npu_quant_matmul") as matmul,
+            ):
+                with self.assertRaisesRegex(ValueError, "per-tensor activation scale"):
+                    method.apply(self.layer, value)
+                matmul.assert_not_called()
+
+    def test_batched_input_and_bias(self):
+        method = _build_method()
+        x = torch.randn(2, 3, 8)
+        self.assertIsNone(method.prepare_input_for_overlap(self.layer, x))
+        codes = torch.zeros(6, 8, dtype=torch.uint8)
+        result = torch.arange(6 * 16, dtype=x.dtype).reshape(6, 16)
+        bias = torch.arange(16, dtype=x.dtype)
+        with (
+            patch("torch_npu.npu_dynamic_quant", return_value=(codes, torch.tensor([0.25]))) as dynamic,
+            patch("torch_npu.npu_quant_matmul", return_value=result) as matmul,
+        ):
+            output = method.apply(self.layer, x, bias=bias)
+        torch.testing.assert_close(dynamic.call_args.args[0], x.flatten(0, 1))
+        self.assertIs(matmul.call_args.args[0], codes)
+        self.assertIsNone(matmul.call_args.kwargs["bias"])
+        torch.testing.assert_close(output, result.view(2, 3, 16) + bias)
 
 
 class TestHIF8ProcessWeights(TestBase):
-    """T2: weights are cast to FRACTAL_NZ before the transpose, not after."""
-
-    out_features = 256
-    in_features = 128
-
     def _layer(self):
-        layer = torch.nn.Module()
-        layer.weight = torch.nn.Parameter(
-            torch.zeros(self.out_features, self.in_features, dtype=torch.uint8), requires_grad=False
+        return SimpleNamespace(
+            weight=torch.nn.Parameter(torch.zeros(16, 8, dtype=torch.uint8), requires_grad=False),
+            weight_scale=torch.nn.Parameter(torch.arange(16, dtype=torch.float32).view(-1, 1), requires_grad=False),
         )
-        layer.weight_scale = torch.nn.Parameter(torch.rand(self.out_features, 1), requires_grad=False)
-        layer.skip_weight_nz_conversion = False
-        return layer
 
-    def test_nz_cast_runs_before_the_transpose(self):
-        # The order is the invariant: the DeepSeek-V4.1 prototype validated the
-        # cast on the [out, in] codes, and swapping the two changes the buffer
-        # npu_quant_matmul receives.
-        method = _build_method()
-        layer = self._layer()
-        codes = layer.weight.data
-        nz = torch.ones(self.out_features, self.in_features, dtype=torch.uint8)
+    def test_loaded_layout_and_prepared_scale(self):
+        codes = torch.zeros(4, 8, dtype=torch.uint8)
+        prepared = PreparedLinearInput(codes, torch.tensor(0.5, dtype=torch.bfloat16), torch.bfloat16)
+        for nz, skip in ((True, False), (False, False), (False, True)):
+            with self.subTest(nz=nz, skip=skip):
+                method = _build_method()
+                layer = self._layer()
+                layer.skip_weight_nz_conversion = skip
+                weight = layer.weight.data
+                converted = torch.ones_like(weight) if nz else weight
+                with (
+                    patch.object(w8a8_hif8, "maybe_trans_nz", return_value=converted) as convert,
+                    patch.object(w8a8_hif8, "is_internal_npu_format", return_value=nz),
+                ):
+                    method.process_weights_after_loading(layer)
+                if skip:
+                    convert.assert_not_called()
+                else:
+                    # Convert the original [out, in] codes before transposing.
+                    self.assertEqual(convert.call_args.args[0].shape, weight.shape)
+                    self.assertEqual(convert.call_args.args[0].data_ptr(), weight.data_ptr())
+                torch.testing.assert_close(layer.weight, converted.T)
+                self.assertEqual(layer.weight.is_contiguous(), not nz)
+                torch.testing.assert_close(layer.weight_scale, torch.arange(16, dtype=torch.float32))
+                torch.testing.assert_close(layer.weight_scale_fp32, layer.weight_scale)
 
-        with (
-            patch(f"{MODULE}.maybe_trans_nz", return_value=nz) as mock_nz,
-            patch(f"{MODULE}.is_internal_npu_format", return_value=True),
-        ):
-            method.process_weights_after_loading(layer)
-
-        cast_input = mock_nz.call_args.args[0]
-        # Parameter.data hands out a fresh wrapper on every access, so the
-        # storage is what identifies it, not the Python object.
-        self.assertEqual(cast_input.data_ptr(), codes.data_ptr())
-        self.assertEqual(cast_input.shape, (self.out_features, self.in_features))
-        # A transposed view over the NZ buffer, never re-materialized.
-        self.assertEqual(layer.weight.data.shape, (self.in_features, self.out_features))
-        self.assertFalse(layer.weight.data.is_contiguous())
-        self.assertEqual(layer.weight_scale.data.shape, (self.out_features,))
-        self.assertEqual(layer.weight_scale_fp32.dtype, torch.float32)
-
-    def test_nd_fallback_stays_contiguous(self):
-        method = _build_method()
-        layer = self._layer()
-
-        with (
-            patch(f"{MODULE}.maybe_trans_nz", side_effect=lambda weight: weight),
-            patch(f"{MODULE}.is_internal_npu_format", return_value=False),
-        ):
-            method.process_weights_after_loading(layer)
-
-        # maybe_trans_nz declined, so the weight is the plain contiguous ND
-        # buffer op-plugin's HiF8 tests use.
-        self.assertEqual(layer.weight.data.shape, (self.in_features, self.out_features))
-        self.assertEqual(layer.weight.data.dtype, torch.uint8)
-        self.assertTrue(layer.weight.data.is_contiguous())
-
-    def test_skip_weight_nz_conversion_is_honoured(self):
-        method = _build_method()
-        layer = self._layer()
-        layer.skip_weight_nz_conversion = True
-
-        with (
-            patch(f"{MODULE}.maybe_trans_nz") as mock_nz,
-            patch(f"{MODULE}.is_internal_npu_format", return_value=False),
-        ):
-            method.process_weights_after_loading(layer)
-
-        mock_nz.assert_not_called()
-        self.assertTrue(layer.weight.data.is_contiguous())
+                with (
+                    patch("torch_npu.npu_dynamic_quant") as dynamic,
+                    patch("torch_npu.npu_quant_matmul", return_value=torch.zeros(4, 16)) as matmul,
+                ):
+                    method.apply(layer, prepared)
+                dynamic.assert_not_called()
+                args, kwargs = matmul.call_args
+                self.assertIs(args[0], codes)
+                self.assertIs(args[2], layer.weight_scale)
+                self.assertEqual(kwargs["output_dtype"], torch.bfloat16)
+                scale = kwargs["pertoken_scale"]
+                self.assertTrue(scale.is_contiguous())
+                torch.testing.assert_close(scale, torch.full((4 if nz else 1,), 0.5))
 
     def test_a_shape_changing_cast_is_rejected(self):
-        method = _build_method()
-        layer = self._layer()
-        padded = torch.ones(self.out_features, self.in_features + 16, dtype=torch.uint8)
-
         with (
-            patch(f"{MODULE}.maybe_trans_nz", return_value=padded),
-            patch(f"{MODULE}.is_internal_npu_format", return_value=True),
-            self.assertRaises(ValueError) as ctx,
+            patch.object(w8a8_hif8, "maybe_trans_nz", return_value=torch.ones(16, 24, dtype=torch.uint8)),
+            patch.object(w8a8_hif8, "is_internal_npu_format", return_value=True),
+            self.assertRaisesRegex(ValueError, "logical shape"),
         ):
-            method.process_weights_after_loading(layer)
-        self.assertIn("logical shape", str(ctx.exception))
-
-
-class TestHIF8Registration(TestBase):
-    """T2: ModelSlim dispatches the W8A8_HIF8 string to this scheme."""
-
-    def test_registered_for_linear(self):
-        from vllm_ascend.quantization.methods.registry import get_scheme_class
-
-        self.assertIs(get_scheme_class("W8A8_HIF8", "linear"), AscendW8A8HIF8LinearMethod)
-
-    def test_registered_for_moe(self):
-        from vllm_ascend.quantization.methods.registry import get_scheme_class
-
-        self.assertIs(get_scheme_class("W8A8_HIF8", "moe"), AscendW8A8HIF8FusedMoEMethod)
+            _build_method().process_weights_after_loading(self._layer())
