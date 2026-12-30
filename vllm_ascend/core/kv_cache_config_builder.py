@@ -24,7 +24,6 @@ from vllm.v1.core.kv_cache_planning import (
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -46,6 +45,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     legacy_group_view,
 )
+from vllm_ascend.core.kv_cache_draft import compact_draft_pages, get_native_draft_pools
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
@@ -326,7 +326,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     if native_groups is not None:
                         return native_groups
         if groups is None:
-            return super().get_kv_cache_groups(vllm_config, configs)
+            native = super().get_kv_cache_groups(vllm_config, configs)
+            return compact_draft_pages(vllm_config, native)
         return [
             KVCacheGroup.from_layers(
                 {name: replace(configs[name], spec=layout) for name, layout in get_group_layer_layouts(group).items()},
@@ -377,8 +378,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
                 elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
                     config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
-                elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
-                    config = self._place_native_replicated_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
+                elif (pools := get_native_draft_pools(vllm_config, kv_cache_groups)) is not None:
+                    config = self._place_native_draft_pools(vllm_config, kv_cache_groups, pools, num_blocks)
                 elif tq_cache.uses_turboquant_groups(legacy_groups) or _has_deepseek_v4_layout(legacy_groups):
                     config = _place_deepseek_v4_cache(vllm_config, kv_cache_groups, legacy_groups, num_blocks)
             if config is None:
@@ -386,7 +387,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             config.kv_cache_groups = kv_cache_groups
             return _attach_transfer_and_speculation_metadata(vllm_config, config)
 
-    def _place_native_replicated_draft_pools(self, vllm_config, groups, pools, num_blocks):
+    def _place_native_draft_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups
         configs = [build_pool(vllm_config, pool, num_blocks) for pool in pools]
         assert all(config.num_blocks == num_blocks for config in configs)
@@ -439,7 +440,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
-        if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
+        if (pools := get_native_draft_pools(vllm_config, native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(native_groups):
             return get_deepseek_v41_pool_bytes_per_block(native_groups)
@@ -521,27 +522,6 @@ def _annotate_dspark_groups(groups, layer_configs):
         )
         for i, group in enumerate(groups)
     ]
-
-
-def _get_native_replicated_draft_pools(groups):
-    """Reserve a disjoint backing region for each replicated dense draft group."""
-    if not any(issubclass(group.manager_cls, MambaManager) for group in groups):
-        return None
-    target_groups = []
-    draft_pools = []
-    for group in groups:
-        if (
-            not group.dcp_sharded
-            and issubclass(group.manager_cls, FullAttentionManager)
-            and all(not isinstance(spec, MLAAttentionSpec) for spec in group.kv_cache_specs.values())
-            and group.layer_names
-        ):
-            draft_pools.append([group])
-        else:
-            target_groups.append(group)
-    if draft_pools and any(group.layer_names for group in target_groups):
-        return [target_groups, *draft_pools]
-    return None
 
 
 def _get_replicated_draft_pools(
