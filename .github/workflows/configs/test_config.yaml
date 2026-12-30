@@ -224,6 +224,10 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
     default: a5-4
+  # Keep generic EPLB copy coverage on A2 and exercise packed MXFP4 weights on A5.
+  tests/e2e/pull_request/one_card/test_eplb_copy_rows\.py$:
+    default: a2-1
+    also: a5-1
   tests/e2e/pull_request/one_card:
     default: a2-1
     310p: 310p-1

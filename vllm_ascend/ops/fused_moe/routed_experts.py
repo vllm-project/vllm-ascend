@@ -340,20 +340,20 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         return hidden_states
 
 
-class EplbExpertTensorList(list[torch.Tensor]):
-    """Per-expert tensors exposed through the upstream EPLB weight contract."""
+class EplbExpertTensorList(tuple[torch.Tensor, ...]):
+    """EPLB can overwrite a slot's contents, but registered slots cannot be reordered or replaced."""
 
-    def __init__(
-        self,
+    nz_cast_spec: NzCastSpec | None
+
+    def __new__(
+        cls,
         tensors: Iterable[torch.Tensor] = (),
         nz_cast_spec: NzCastSpec | None = None,
-    ) -> None:
-        super().__init__(tensors)
-        # The cast these tensors were built with, when it was parameterized. A
-        # cast with customize_dtype/input_dtype lands on a C0 variant of
-        # FRACTAL_NZ, and whatever rebuilds these weights elsewhere has to
-        # reproduce it. The receive buffers inherit it through empty_like.
-        self.nz_cast_spec: NzCastSpec | None = nz_cast_spec
+    ) -> "EplbExpertTensorList":
+        view = super().__new__(cls, tensors)
+        # A parameterized NZ cast selects a C0 variant that empty_like must reproduce.
+        view.nz_cast_spec = nz_cast_spec
+        return view
 
     @property
     def is_cuda(self) -> bool:
