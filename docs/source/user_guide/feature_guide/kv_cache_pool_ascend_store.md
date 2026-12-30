@@ -297,6 +297,10 @@ mooncake_client --host=192.0.2.11 --port=50052 \
 
 === "PD Disaggregation Scenario"
 
+    !!! note
+
+        On A3 with HDK earlier than 26.1.0, disable pooling on Decode only. In `run_decode.sh`, set `KV_CONFIG` to the `MooncakeConnectorV1` object alone, without `AscendStoreConnector`. Keep `run_prefill.sh` unchanged and skip the `save_decode_cache` step below.
+
     Use `MultiConnector` to combine `MooncakeConnectorV1` for P-to-D KV transfer with `AscendStoreConnector` for external prefix caching.
 
     1. For A3 and 950PR&950DT Products Store/PD traffic separation, set `ASCEND_GLOBAL_RESOURCE_CONFIG` on both the prefill and decode nodes. The top-level resource configuration controls `MooncakeConnectorV1` PD traffic, and the `store` section controls `AscendStoreConnector` Mooncake Store traffic, so the two traffic classes do not compete on the same physical link.
@@ -982,17 +986,11 @@ Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher f
 
 In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before launching vLLM.
 
-**A3 with HDK earlier than 26.1.0 (PD disaggregation)**
-
-The example below enables pooling on both Prefill (P) and Decode (D). Check `Version` in `/usr/local/Ascend/driver/version.info` on each A3 Decode host. With HDK 26.1.0 or later, keep both connectors on both sides. With earlier HDK versions, `AscendStoreConnector` prevents Decode startup even with `dram.size=0GB`. Make the following adjustment:
-
-- **Prefill (P)** — Keep both connectors in `run_prefill.sh`. P uses `AscendStoreConnector` to read cached prefixes (`get`) and write new KV blocks (`put`).
-- **Decode (D)** — In `run_decode.sh`, use only the `MooncakeConnectorV1` object from the `connectors` list as `KV_CONFIG`. Keep `kv_role=kv_consumer`, the port and the parallelism settings so D can still receive KV from P.
-- **Standalone providers** — Keep them running, including any on D hosts. Count only providers and workers that join Memcache in `world_size`.
-
-With the default Decode settings (`enable_lookup=false` and `save_decode_cache=false`), D workers would only contribute memory to the pool. In standalone mode they contribute `0GB` because the providers supply the memory. Omitting the D pool connector therefore preserves pool capacity and the P-side read/write path. Prefix reuse is unchanged and no pooling performance loss is expected. If you need D-side lookups or Decode KV saves on A3, upgrade HDK to 26.1.0 or later.
-
 === "PD Disaggregation Scenario"
+
+    !!! note
+
+        On A3 with HDK earlier than 26.1.0, disable pooling on Decode only. In `run_decode.sh`, set `KV_CONFIG` to the `MooncakeConnectorV1` object alone, without `AscendStoreConnector`. Keep `run_prefill.sh` unchanged and leave standalone providers running. Count only Memcache participants in `world_size`.
 
     ##### run_prefill.sh / run_decode.sh
 
