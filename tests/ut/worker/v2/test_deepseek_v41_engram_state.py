@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
+from vllm.forward_context import override_forward_context
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.models.deepseek_v41.engram import model_state as deepseek_v41
@@ -48,7 +49,8 @@ def state(monkeypatch, request):
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
     monkeypatch.setattr(DefaultModelState, "prepare_dummy_inputs", lambda *args: {})
     config = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1))
+        compilation_config=SimpleNamespace(use_breakable_cudagraph=True),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=getattr(request, "param", 1)),
     )
     return deepseek_v41.EngramModelState(config, EngramModel(), None, torch.device("cpu"))
 
@@ -66,7 +68,8 @@ def batch():
     )
 
 
-def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypatch):
+@pytest.fixture
+def request_history(monkeypatch):
     # CPU-only CI uses a Triton stub without numeric helpers.
     monkeypatch.setattr(deepseek_v41, "triton", SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()))
     launch = Mock()
@@ -77,6 +80,11 @@ def test_history_preparation_defers_lookup_and_excludes_padding(state, monkeypat
         all_token_ids=SimpleNamespace(gpu=torch.arange(32).reshape(4, 8)),
         num_computed_tokens=SimpleNamespace(gpu=torch.tensor([5, 0, 2, 0])),
     )
+    return reqs, launch
+
+
+def test_history_preparation_defers_lookup_and_excludes_padding(state, request_history):
+    reqs, launch = request_history
     inputs = state.prepare_inputs(batch(), reqs)
     state.model.prepare_engram_inputs.assert_not_called()
     assert inputs["lookback_token_ids"] is state.lookback_token_ids
@@ -147,6 +155,38 @@ def test_capture_discards_pending_lookup_and_resets_history(state):
     state.model.prepare_engram_inputs.assert_not_called()
     assert torch.all(state.lookback_token_ids == -1)
     assert result["lookback_token_ids"] is state.lookback_token_ids
+
+
+def test_shared_lookup_binds_only_piecewise_capture_and_reuses_coordinates(state, request_history, monkeypatch):
+    model = EngramModel()
+    model.supports_piecewise_engram_lookup = True
+    state = deepseek_v41.EngramModelState(state.vllm_config, model, None, torch.device("cpu"))
+    monkeypatch.setattr(deepseek_v41.BreakableCUDAGraphCapture, "is_active", lambda: True)
+    inputs = state.prepare_dummy_inputs(2, 8)
+    with override_forward_context(SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)):
+        assert model(**inputs)["engram_mask"] is model.buffers_for_graph["engram_mask"]
+        assert "engram_query_start_loc" not in model(**inputs)
+    with override_forward_context(SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE)):
+        captured = model(**inputs)
+    query = captured["engram_query_start_loc"]
+    valid = captured["engram_valid_token_count"]
+    assert valid.item() == 0
+
+    state._cg_mode = CUDAGraphMode.PIECEWISE
+    step = batch()
+    current = state.prepare_engram_inputs(step, request_history[0])
+    assert current["engram_mask"] is inputs["engram_mask"]
+    assert not state.has_pending_engram
+    assert query.tolist() == [0, 1, 3, 3, 3] and valid.item() == 3
+    step.is_dummy = True
+    state.prepare_engram_inputs(step, None)
+    assert not state.has_pending_engram
+    assert query.tolist() == [0] * 5 and valid.item() == 0
+
+    state._cg_mode = CUDAGraphMode.FULL
+    full = state.prepare_engram_inputs(step, None)
+    assert state.has_pending_engram
+    assert "engram_query_start_loc" not in full
 
 
 def test_model_selects_ascend_state():
