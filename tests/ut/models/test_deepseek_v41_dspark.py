@@ -637,33 +637,73 @@ def test_draft_main_proj_keeps_modelslim_quant_contract(monkeypatch, checkpoint_
     assert linear.call_args.kwargs["prefix"] == "mtp.0.main_proj"
 
 
-def test_draft_loads_local_redundant_down_proj(monkeypatch):
-    """The primary is remote, so only the local replica can load the checkpoint weight."""
+@pytest.mark.parametrize(
+    ("logical", "replicas", "rank", "expected"),
+    [
+        (4, 0, 1, [2, 3]),
+        (4, 2, 0, [0, 1, 2]),
+        (4, 2, 1, [2, 3, 0]),
+        (2, 6, 1, [1, 0, 1, 0]),  # Loader stress case. Static and STAIR reject rank-local duplicates.
+    ],
+)
+def test_draft_loads_all_local_expert_shards(monkeypatch, logical, replicas, rank, expected):
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+    from vllm_ascend.patch.platform import patch_eplb
+
+    patch_eplb._patch_initial_expert_layout()
     draft = DSparkDeepseekV41ForCausalLM.__new__(DSparkDeepseekV41ForCausalLM)
     torch.nn.Module.__init__(draft)
     draft.model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)
     torch.nn.Module.__init__(draft.model)
-    draft.model.config = draft.config = SimpleNamespace(n_routed_experts=1, num_hidden_layers=3, num_attention_heads=1)
+    draft.model.config = draft.config = SimpleNamespace(
+        n_routed_experts=logical, num_hidden_layers=3, num_attention_heads=1
+    )
     draft.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
     draft.model.num_dspark_layers = 1
-    draft.num_redundant_experts = 1
 
-    def load_on_replica_rank(param, value, name, *, expert_id, **kwargs):
-        if expert_id != 1:
+    # The Ascend mapping discovers EP size from the model's RoutedExperts.
+    layer = torch.nn.Module()
+    moe = deepseek_v41_module.DeepseekV41MoE
+    layer.mlp = moe.__new__(moe)
+    torch.nn.Module.__init__(layer.mlp)
+    layer.mlp.n_redundant_experts = replicas
+    layer.mlp.experts = torch.nn.Module()
+    routed = RoutedExperts.__new__(RoutedExperts)
+    torch.nn.Module.__init__(routed)
+    routed.moe_config = SimpleNamespace(ep_size=2)
+    routed.shared_expert_online_loader = None
+    layer.mlp.experts.routed_experts = routed
+    draft.model.layers = torch.nn.ModuleDict({"3": layer})
+    slots = len(expected)
+
+    def load_local(param, value, name, *, shard_id, expert_id, return_success):
+        slot = expert_id - rank * slots
+        if not 0 <= slot < slots:
             return False
-        param.copy_(value)
+        param[slot, int(shard_id == "w3")].copy_(value)
         return True
 
-    name = "model.layers.3.mlp.experts.routed_experts.w2_weight"
-    weight = torch.nn.Parameter(torch.tensor(-1.0), requires_grad=False)
-    weight.weight_loader = load_on_replica_rank
-    monkeypatch.setattr(draft, "named_parameters", lambda: [(name, weight)])
+    for name, width in (("w13_weight", 2), ("w2_weight", 1), ("w13_weight_scale", 2), ("w2_weight_scale", 1)):
+        param = torch.nn.Parameter(torch.full((slots, width), -1.0), requires_grad=False)
+        param.weight_loader = load_local
+        routed.register_parameter(name, param)
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(deepseek_v41_dspark_module, "get_tensor_model_parallel_rank", lambda: 0)
 
-    loaded = draft.load_weights([("mtp.0.ffn.experts.0.w2.weight", torch.tensor(5.0))])
-    assert loaded == {name}
-    assert weight.item() == 5.0
+    weights = []
+    for expert in range(logical):
+        for shard in (1, 2, 3):
+            key = f"mtp.0.ffn.experts.{expert}.w{shard}"
+            value = torch.tensor(10.0 * expert + shard)
+            weights.extend([(f"{key}.weight", value), (f"{key}.scale", value + 100)])
+
+    assert draft.load_weights(weights) == set(dict(draft.named_parameters()))
+    base = torch.tensor(expected)[:, None] * 10.0
+    torch.testing.assert_close(routed.w13_weight, base + torch.tensor([1, 3]))
+    torch.testing.assert_close(routed.w2_weight, base + 2)
+    torch.testing.assert_close(routed.w13_weight_scale, base + torch.tensor([101, 103]))
+    torch.testing.assert_close(routed.w2_weight_scale, base + 102)
 
 
 @pytest.mark.parametrize("native_flashmla", [True, False])
@@ -691,11 +731,10 @@ def test_context_wkv_weights_load_into_the_matching_merged_shard(monkeypatch, na
     model = SimpleNamespace(
         model=SimpleNamespace(
             num_dspark_layers=1,
-            get_expert_mapping=lambda *, num_redundant_experts: [],
+            get_expert_mapping=lambda: [],
             layers=layers,
             vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=backend)),
         ),
-        num_redundant_experts=0,
         config=SimpleNamespace(num_attention_heads=1),
         rotation_path=None,
         named_parameters=lambda: params.items(),

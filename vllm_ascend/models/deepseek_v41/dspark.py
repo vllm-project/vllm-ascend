@@ -425,7 +425,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
     ) -> torch.Tensor:
         return logits_processor(lm_head, self.norm(hidden_states))
 
-    def get_expert_mapping(self, *, num_redundant_experts: int = 0) -> list[tuple[str, str, int, str]]:
+    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+        # The draft layers can use a different replica count from the target.
+        num_redundant_experts = next(
+            (moe.n_redundant_experts for moe in self.modules() if isinstance(moe, DeepseekV41MoE)), 0
+        )
         return fused_moe_make_expert_params_mapping(
             self,
             ckpt_gate_proj_name="gate_proj",
@@ -568,7 +572,7 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
         Non-MTP weights belong to the target model and are skipped, except for
         standalone embedding/head weights used by the Ascend draft loader.
         """
-        expert_mapping = self.model.get_expert_mapping(num_redundant_experts=self.num_redundant_experts)
+        expert_mapping = self.model.get_expert_mapping()
 
         # (param_name, checkpoint shard name, shard_id) for non-expert
         # stacked parameters. Ascend keeps wq_a and wkv as separate parameters.
@@ -646,8 +650,8 @@ class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts,
                         return_success=True,
                     )
                     if success:
+                        # One checkpoint shard can populate multiple slots on this rank.
                         loaded_params.add(name_mapped)
-                        break
                 continue
 
             # Stacked rules only apply to decoder-layer weights. Head-stack
