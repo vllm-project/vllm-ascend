@@ -10,6 +10,7 @@ from vllm_ascend.hisparse.c8 import (
     map_c8_physical_indices,
     physical_slot_tables,
 )
+from vllm_ascend.models.glm54 import qsmla
 from vllm_ascend.models.glm54.attention import _merge_banks, _window_indices
 from vllm_ascend.models.glm54.catlass import try_qsmla_csa
 
@@ -20,6 +21,20 @@ def make_two_bank_attention(source, kv_cache, metadata, table, window):
 
     def attend(q_latent, q_rope, indices):
         if impl.c8_cache_dtype == torch.int8:
+            op = getattr(impl, "_int8_qsmla_op", None)
+            if op is not None and window == impl.sfa_qsfa_tile_size == 128:
+                result = qsmla.try_decode(
+                    op,
+                    q_latent,
+                    q_rope,
+                    impl._loop_decode_kv,
+                    impl.scale,
+                    metadata=metadata,
+                    window=kv_cache[0],
+                    table=table,
+                )
+                if result is not None:
+                    return result
             return two_bank_mla_hisparse(
                 q_latent,
                 q_rope,

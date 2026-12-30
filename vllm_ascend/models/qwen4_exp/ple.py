@@ -36,7 +36,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
+from vllm_ascend.attention.utils import iter_pcp_segment_ranges, wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
@@ -414,23 +414,24 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
 
         # Rank 0 owns all its replicated rows. If it sends every row without
         # padding, the all-gather cannot shrink on any rank.
-        first_rank = segments[0]
-        if first_rank[-1].rank_local_batch_slice.stop == context.local_num_tokens and all(
-            s.num_tokens <= width for s in first_rank
-        ):
-            return super()._attach_pcp(metadata, context)
+        starts = context.global_batch.query_start_loc_np
+        for _, _, local_start, length in iter_pcp_segment_ranges(segments[0], starts):
+            if length > width:
+                break
+            if local_start + length == context.local_num_tokens:
+                return super()._attach_pcp(metadata, context)
 
         # Only a segment's last W inputs can occur in a later window. Keep
         # the first copy of replicated tokens, just like hidden_restore_idx.
         send_rows: list[list[int]] = [[] for _ in segments]
         owners: dict[int, tuple[int, int]] = {}
         for rank, chunks in enumerate(segments):
-            for chunk in chunks:
-                start, end = chunk.global_batch_slice.start, chunk.global_batch_slice.stop
+            for _, start, local_start, length in iter_pcp_segment_ranges(chunks, starts):
+                end = start + length
                 for row in range(max(start, end - width), end):
                     if row not in owners:
                         owners[row] = (rank, len(send_rows[rank]))
-                        send_rows[rank].append(chunk.rank_local_batch_slice.start + row - start)
+                        send_rows[rank].append(local_start + row - start)
 
         stride = max(map(len, send_rows))
         if not stride or stride >= context.local_num_tokens:
@@ -438,8 +439,6 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
 
         # Index [old request windows, rank-major gathered tails]. A window
         # can span several short chunks, but never crosses a request boundary.
-        starts = context.global_batch.query_start_loc_np
-
         def window(req, end):
             start = int(starts[req])
             rows = []
@@ -454,12 +453,17 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
         local = segments[self.pcp_rank]
         send = send_rows[self.pcp_rank]
         windows = [window(req, int(starts[req + 1])) for req in range(num_reqs)]
-        windows.extend(window(s.global_batch_req_idx, s.global_batch_slice.start) for s in local)
+        request_indices = []
+        local_offsets = [0]
+        for req, start, local_start, length in iter_pcp_segment_ranges(local, starts):
+            windows.append(window(req, start))
+            request_indices.append(req)
+            local_offsets.append(local_start + length)
         metadata.pcp_send_rows = async_tensor_h2d(send + [0] * (stride - len(send)), device=self.device)
         metadata.pcp_window_rows = async_tensor_h2d(windows, device=self.device)
 
         # Segment history follows the final request windows, leaving slot 0 for nulls.
-        requests = async_tensor_h2d([s.global_batch_req_idx for s in local], device=self.device)
+        requests = async_tensor_h2d(request_indices, device=self.device)
         valid = metadata.state_indices_tensor.index_select(0, requests) != NULL_BLOCK_ID
         slots = torch.arange(num_reqs, len(windows), device=self.device, dtype=torch.int32)
         metadata.pcp_local = replace(
@@ -469,9 +473,7 @@ class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMet
             num_prefill_tokens=context.local_num_tokens,
             state_indices_tensor=torch.where(valid, slots, NULL_BLOCK_ID),
             has_initial_states_p=valid,
-            query_start_loc_p=async_tensor_h2d(
-                [0] + [s.rank_local_batch_slice.stop for s in local], device=self.device, dtype=torch.int32
-            ),
+            query_start_loc_p=async_tensor_h2d(local_offsets, device=self.device, dtype=torch.int32),
         )
         return metadata
 

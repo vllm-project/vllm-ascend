@@ -187,10 +187,11 @@ _COMPACT_C8_REQUEST_TILE = 8
 
 
 # Validated paged QLI width, independent of the compact attention verification shape.
-PAGED_C8_MAX_QUERIES = 7
+PAGED_C8_MAX_QUERIES = 8
 
 
 def _compact_request_tiles(batch):
+    """Slice the request axis; each request keeps all of its query positions."""
     for first in range(0, batch, _COMPACT_C8_REQUEST_TILE):
         yield slice(first, min(first + _COMPACT_C8_REQUEST_TILE, batch))
 
@@ -1361,7 +1362,7 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and 1 < num_queries <= BATCH_VERIFY_MAX_QUERIES
         and window == 512
         and layer.local_heads == 64
         and query.dtype == torch.bfloat16
@@ -1379,19 +1380,18 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         context = _compact_c8_context(
             layer, query, cache, meta.block_table[:batch_size], block_size, selected, metadata
         )
-        selected = selected.flatten(0, 1)
         value = _head_bmm(context, wv)
         out[:num_tokens].copy_(value.reshape_as(out[:num_tokens]))
         out[:num_tokens].masked_fill_(~live.reshape(-1, 1), 0)
         if snapshot is not None:
-            snapshot[:num_tokens, :window].copy_(selected)
+            snapshot[:num_tokens, :window].copy_(selected.flatten(0, 1))
         logger.info_once("HYV4 Flash uses compact CANN C8 attention for sliding-window Decode.")
         return
     shared_positions = None
     if (
         layer.share_swa_c8_reads
         and layer.indexer is None
-        and num_queries == BATCH_VERIFY_MAX_QUERIES
+        and 1 < num_queries <= BATCH_VERIFY_MAX_QUERIES
         and window == BATCH_VERIFY_SWA_SHAPE[1]
         and (layer.use_pd_decode or layer.local_heads == BATCH_VERIFY_SWA_SHAPE[0])
         and cache.shape[-1] % torch.int32.itemsize == 0
@@ -1482,14 +1482,18 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
             and index_weight.is_contiguous()
         )
     single_query_compact = num_queries == 1 and _can_use_single_query_compact_c8(layer, query)
+    sparse_query_supported = (
+        (1 < num_queries <= BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+        and query.dtype == torch.bfloat16
+        and query.shape[-1] == 576
+    )
     batched_pool = use_paged_pool and layer.use_pd_decode and layer.ops is triton_ops
     batch_sparse = (
         batched_pool
         and layer.use_fp8_cache
         and cache.shape[-1] % torch.int32.itemsize == 0
         and layer.local_heads == 32
-        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
-        and query.shape[-1] == 576
+        and sparse_query_supported
         and (layer.indexer.budget + 1) * layer.indexer.ratio == 2048
     )
     if batch_sparse:
@@ -1718,9 +1722,8 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
         and layer.native_decode_attention
         and layer.use_fp8_cache
         and layer.indexer is not None
-        and query.dtype == torch.bfloat16
         and layer.local_heads == 32
-        and (num_queries == BATCH_VERIFY_MAX_QUERIES or single_query_compact)
+        and sparse_query_supported
     )
     for request in range(seq_lens.shape[0]):
         start = request * num_queries

@@ -67,6 +67,9 @@ from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 if TYPE_CHECKING:
     from vllm.config import ParallelGroup
 
+if not vllm_version_is("0.36.0"):
+    from vllm.distributed import get_tp_group_override
+
 
 def unquantized_gemm(
     x: torch.Tensor,
@@ -235,8 +238,6 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         parallel_group: "ParallelGroup | None" = None,
     ):
         if not vllm_version_is("0.36.0") and parallel_group is not None and not disable_tp:
-            from vllm.distributed import get_tp_group_override
-
             # Llama and Qwen3 pass Q_PROJ even for regular TP. A smaller QKV
             # group requires upstream FlashAttention's replicated-query layout.
             if get_tp_group_override(parallel_group) is not None:

@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.feature_validation import (
     _validate_full_graph_ep_lora,
+    _validate_hisparse_graph_mode,
     _validate_sequence_parallelism,
     validate_features,
 )
@@ -218,6 +219,10 @@ class NPUPlatform(Platform):
 
     def is_sleep_mode_available(self) -> bool:
         return True
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.npu.is_current_stream_capturing()
 
     def is_cumem_allocator_available(self) -> bool:
         # vLLM main gates sleep mode on the platform reporting a
@@ -559,6 +564,22 @@ class NPUPlatform(Platform):
         return 24  # safe default (24 Cube Cores)
 
     @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        """SFA packed TQ4 does not apply the checkpoint skip-layer list.
+
+        Upstream would bump the primary block_size and set skip_page_size_padded
+        for the generic padded page. SFA builds its packed TQ4 and indexer specs
+        independently, so that bump changes the worker block size without
+        changing those specs and breaks the P/D logical-to-physical mapping.
+        """
+        if vllm_config.cache_config.cache_dtype == "turboquant_4bit_nc" and backend_cls.get_name() in (
+            "ASCEND_SFA",
+            "ASCEND_SFA_INDEXER",
+        ):
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
+
+    @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
         if (
             vllm_config.model_config.use_mla
@@ -712,6 +733,7 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
+        _validate_hisparse_graph_mode(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
@@ -1119,6 +1141,11 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
     # ==================== 9. Parallel Config ====================
     if vllm_config.parallel_config:
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.patch.platform.patch_parallel_config import resolve_legacy_dcp_q_replicate
+
+            resolve_legacy_dcp_q_replicate(vllm_config)
+
         # ray_workers_use_nsight requires NVIDIA Nsight which is not
         # available on Ascend NPU
         if getattr(vllm_config.parallel_config, "ray_workers_use_nsight", False):
