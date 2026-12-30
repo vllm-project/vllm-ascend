@@ -4,12 +4,13 @@ entries:
     model: DeepSeek-V4.1-Flash
     hardware: [A5]
     text: >-
-      Added peer DeepEP MegaMoE backends (`deepep_mega_moe` and
-      `deepep_mega_moe_opt`) and FlashInfer-Ascend MegaMHC backend resolution
-      for DeepSeek V4.1 across 28/32/36-core Ascend 950 devices via
-      `--kernel-config '{"moe_backend": "deepep_mega_moe" | "deepep_mega_moe_opt"}'`.
-      Existing `deep_gemm_mega_moe*` and W8A8MXFP deployments on 32/36-core
-      Ascend 950 remain unchanged.
+      Added independent DeepEP MegaMoE backends (`deepep_mega_moe` and
+      `deepep_mega_moe_opt`) and configuration-driven FlashInfer-Ascend
+      MegaMHC routing for DeepSeek V4.1 on 28/32/36-core Ascend 950 devices
+      via `--kernel-config '{"moe_backend": "deepep_mega_moe" | "deepep_mega_moe_opt"}'`.
+      DeepEP and DeepGEMM capabilities, switches, weight packing, and comm
+      paths are fully decoupled so existing `deep_gemm_mega_moe*` and
+      W8A8MXFP deployments on 28/32/36-core Ascend 950 remain unchanged.
   - category: bugfix
     model: DeepSeek-V4.1-Flash
     hardware: [A5]

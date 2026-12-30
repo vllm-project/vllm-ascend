@@ -14,7 +14,6 @@ from vllm.logger import logger
 from vllm.utils.math_utils import round_up
 
 from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
-from vllm_ascend.device.device_config import get_npu_cube_core_num
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.third_party.deepgemm import load_deepgemm, supports_deepgemm_mega_mhc
 
@@ -46,20 +45,11 @@ def load_flashinfer_mega_mhc() -> Callable:
 
 @cache
 def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", "deepgemm"] | None:
-    if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
-        return None
-    cube_cores = get_npu_cube_core_num()
-    if cube_cores not in (28, 32, 36):
-        return None
-    if cube_cores == 28:
-        return "flashinfer" if has_flashinfer_mega_mhc() else None
     if prefer_flashinfer:
-        if has_flashinfer_mega_mhc():
-            return "flashinfer"
-        return "deepgemm" if supports_deepgemm_mega_mhc() else None
-    if supports_deepgemm_mega_mhc():
-        return "deepgemm"
-    return "flashinfer" if has_flashinfer_mega_mhc() else None
+        if not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_MHC):
+            return None
+        return "flashinfer" if has_flashinfer_mega_mhc() else None
+    return "deepgemm" if supports_deepgemm_mega_mhc() else None
 
 
 def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:

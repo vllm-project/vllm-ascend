@@ -28,6 +28,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpPackedWeights
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.fused_moe.routed_experts import (
@@ -180,11 +181,14 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.group_size = vllm_config.quant_config.quant_description.get("group_size", 32)
         self.use_expert_weight_list = vllm_config.parallel_config.enable_eplb is True
         text = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        num_shared_experts = getattr(text, "n_shared_experts", None) or 0
+        is_v41_mxfp4 = self.group_size == 32 and is_deepseek_v41(text)
         # This adapter owns the checkpoint layout used by V4.1 target and DSpark.
         self.deepgemm_packed_weights = (
-            DeepGemmPackedWeights(num_shared_experts=getattr(text, "n_shared_experts", None) or 0)
-            if self.group_size == 32 and is_deepseek_v41(text)
-            else None
+            DeepGemmPackedWeights(num_shared_experts=num_shared_experts) if is_v41_mxfp4 else None
+        )
+        self.deepep_packed_weights = (
+            DeepEpPackedWeights(num_shared_experts=num_shared_experts) if is_v41_mxfp4 else None
         )
 
     def validate_weight_shapes(self, layer: torch.nn.Module, intermediate_size_per_partition: int) -> None:
@@ -323,7 +327,10 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     @classmethod
     def get_eplb_weight_views(cls, layer: torch.nn.Module) -> list:
-        if getattr(layer, "_deepgemm_mega_moe", None) is not None:
+        if (
+            getattr(layer, "_deepgemm_mega_moe", None) is not None
+            or getattr(layer, "_deepep_mega_moe", None) is not None
+        ):
             return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "w13_weight_list"):
             # The expert weights are cast with parameters, so EPLB cannot
@@ -351,18 +358,18 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_mxfp4_transformed", False):
             return
         moe_config = getattr(layer, "moe_config", None)
-        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
-            from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
+        if getattr(moe_config, "deepep_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 
             # The native packer consumes the original checkpoint weights and scales.
-            if is_deepep_mega_moe_requested():
-                from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
+            layer._deepep_mega_moe = DeepEpMegaMoEExperts(layer)
+            layer._mxfp4_transformed = True
+            return
+        if getattr(moe_config, "deepgemm_mega_moe", False) is True:
+            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 
-                layer._deepgemm_mega_moe = DeepEpMegaMoEExperts(layer)
-            else:
-                from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
-
-                layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            # The native packer consumes the original checkpoint weights and scales.
+            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
             layer._mxfp4_transformed = True
             return
         # MegaMoe and EPLB share one canonical, non-transposed NZ list.
@@ -443,6 +450,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             return
         if hasattr(layer, "_deepgemm_mega_moe"):
             raise RuntimeError("RL weight reload cannot restore packed DeepGEMM MXFP4 weights.")
+        if hasattr(layer, "_deepep_mega_moe"):
+            raise RuntimeError("RL weight reload cannot restore packed DeepEP MXFP4 weights.")
         if self.use_expert_weight_list:
             raise RuntimeError("RL weight reload is not supported with W4A8-MXFP expert lists (EPLB or MegaMoe).")
         layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)

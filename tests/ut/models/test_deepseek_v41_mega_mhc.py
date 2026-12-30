@@ -199,21 +199,17 @@ def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_
 
 
 @pytest.mark.parametrize(
-    ("cores", "deepep", "has_fi", "has_dg", "expected"),
+    ("deepep", "has_fi", "has_dg", "expected"),
     [
-        (28, False, True, True, "flashinfer"),
-        (28, False, False, True, None),
-        (32, True, True, True, "flashinfer"),
-        (32, True, False, True, "deepgemm"),
-        (36, False, True, True, "deepgemm"),
-        (36, False, True, False, "flashinfer"),
-        (36, False, False, False, None),
+        (True, True, True, "flashinfer"),
+        (True, True, False, "flashinfer"),
+        (True, False, True, None),
+        (False, True, True, "deepgemm"),
+        (False, True, False, None),
+        (False, False, False, None),
     ],
 )
-def test_resolve_mega_mhc_backend_across_ascend950_variants(
-    clear_deepgemm_cache, a5_npu, cores, deepep, has_fi, has_dg, expected
-):
-    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores)
+def test_resolve_mega_mhc_backend_by_moe_backend(clear_deepgemm_cache, a5_npu, deepep, has_fi, has_dg, expected):
     with (
         patch.object(adapter, "is_deepep_mega_moe_requested", return_value=deepep),
         patch.object(adapter, "has_flashinfer_mega_mhc", return_value=has_fi),
@@ -222,10 +218,32 @@ def test_resolve_mega_mhc_backend_across_ascend950_variants(
         assert adapter.resolve_mega_mhc_backend() == expected
         assert adapter.supports_mega_mhc() is (expected is not None)
         assert adapter.use_flashinfer_mega_mhc() is (expected == "flashinfer")
+    a5_npu.get_device_properties.assert_not_called()
+
+
+@pytest.mark.parametrize("supports_flashinfer_cap", [True, False])
+def test_resolve_mega_mhc_flashinfer_uses_dedicated_capability(clear_deepgemm_cache, supports_flashinfer_cap):
+    profile = MagicMock()
+    profile.supports.side_effect = lambda cap: (
+        supports_flashinfer_cap if cap is adapter.HardwareCapability.FLASHINFER_MEGA_MHC else True
+    )
+    with (
+        patch.object(adapter, "get_current_hardware_profile", return_value=profile),
+        patch.object(adapter, "is_deepep_mega_moe_requested", return_value=True),
+        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=True) as has_fi,
+        patch.object(adapter, "supports_deepgemm_mega_mhc") as has_dg,
+    ):
+        expected = "flashinfer" if supports_flashinfer_cap else None
+        assert adapter.resolve_mega_mhc_backend() == expected
+    profile.supports.assert_called_once_with(adapter.HardwareCapability.FLASHINFER_MEGA_MHC)
+    has_dg.assert_not_called()
+    if supports_flashinfer_cap:
+        has_fi.assert_called_once_with()
+    else:
+        has_fi.assert_not_called()
 
 
 def test_resolve_mega_mhc_backend_tracks_deepep_config_changes(clear_deepgemm_cache, a5_npu):
-    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=32)
     requested = [False]
     with (
         patch.object(adapter, "is_deepep_mega_moe_requested", side_effect=lambda: requested[0]),

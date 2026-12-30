@@ -132,9 +132,6 @@ DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 DEEPEP_MEGA_MOE_BACKEND = "deepep_mega_moe"
 DEEPEP_MEGA_MOE_OPT_BACKEND = "deepep_mega_moe_opt"
 
-_DEEPEP_MEGA_MOE_BACKENDS = (DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
-_A4_MEGA_MOE_BACKENDS = (DEEPGEMM_MEGA_MOE_OPT_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
-
 
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
@@ -154,25 +151,27 @@ def _is_registered_moe_backend(moe_backend: str | None) -> bool:
     return callable(get_moe_backends) and moe_backend in get_moe_backends()
 
 
-def is_deepep_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    moe_backend = _get_requested_moe_backend(vllm_config)
-    return moe_backend in _DEEPEP_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
-
-
 def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
     moe_backend = _get_requested_moe_backend(vllm_config)
     return moe_backend == DEEPGEMM_MEGA_MOE_OPT_BACKEND and _is_registered_moe_backend(moe_backend)
-
-
-def is_activation_4bit_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    moe_backend = _get_requested_moe_backend(vllm_config)
-    return moe_backend in _A4_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
 
 
 def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
     return _get_requested_moe_backend(
         vllm_config
     ) == DEEPGEMM_MEGA_MOE_BACKEND or is_optimized_deepgemm_mega_moe_requested(vllm_config)
+
+
+def is_optimized_deepep_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend == DEEPEP_MEGA_MOE_OPT_BACKEND and _is_registered_moe_backend(moe_backend)
+
+
+def is_deepep_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return (
+        moe_backend == DEEPEP_MEGA_MOE_BACKEND and _is_registered_moe_backend(moe_backend)
+    ) or is_optimized_deepep_mega_moe_requested(vllm_config)
 
 
 def is_fused_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:

@@ -78,6 +78,8 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
+    is_deepep_mega_moe_requested,
+    is_deepgemm_mega_moe_requested,
     is_fused_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
@@ -396,13 +398,17 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if not is_fused_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
+        if config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
+        has_deepgemm = getattr(routed, "_deepgemm_mega_moe", None) is not None
+        has_deepep = getattr(routed, "_deepep_mega_moe", None) is not None
         if (
             routed is None
-            or getattr(routed, "_deepgemm_mega_moe", None) is None
+            or not (
+                (has_deepgemm and is_deepgemm_mega_moe_requested()) or (has_deepep and is_deepep_mega_moe_requested())
+            )
             or not runner.is_internal_router
             or routed.enable_npugraph_ex_static_kernel
         ):
@@ -1207,7 +1213,11 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
     from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 
-    if not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs() or moe_config.deepgemm_mega_moe:
+    if (
+        not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+        or getattr(moe_config, "deepgemm_mega_moe", False) is True
+        or getattr(moe_config, "deepep_mega_moe", False) is True
+    ):
         return False
     # A5 MegaMoE writes every row. Draft quantization can still fall back to
     # plain MC2 after weight loading, so only exempt the target here.
