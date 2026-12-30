@@ -121,12 +121,15 @@ def quantize_indexer_query(query: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     block_rows = 16
     num_blocks = triton.cdiv(num_rows, block_rows)
     grid = min(num_blocks, get_vectorcore_num())
+    blocks_per_core = triton.cdiv(num_blocks, grid)
+    # Drop trailing programs whose first block is outside the query.
+    grid = triton.cdiv(num_blocks, blocks_per_core)
     _QUANTIZE_INDEXER_QUERY_KERNEL(
         query=query,
         quantized=quantized,
         scale=scale,
         num_rows=num_rows,
-        blocks_per_core=triton.cdiv(num_blocks, grid),
+        blocks_per_core=blocks_per_core,
         grid_size=grid,
     )
     return quantized, scale
