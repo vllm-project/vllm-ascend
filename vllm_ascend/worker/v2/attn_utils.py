@@ -388,6 +388,19 @@ def build_attn_metadata(
                 ).unsqueeze(1)
                 dsa_builder.tq_group_block_sizes = block_sizes
             plan = get_dsa_attn_kv_plan(dsa_builder.vllm_config, dsa_builder.compressor_ratio)
+            # PIECEWISE dummy batches (idle DP ranks) pad the model inputs but the
+            # slot-mapping buffer keeps the logical token count (model_states/default.py
+            # prepare_attn). Pad with PAD_SLOT_ID (-1) so the DSA formatted slot mapping
+            # keeps the padded token shape; otherwise dsa_v1._build_swa_cache copies
+            # [num_input_tokens] from a [num_tokens] tensor and aclnnInplaceCopy fails.
+            slot_tokens = slot_mappings.shape[-1] if slot_mappings.dim() > 1 else slot_mappings.shape[0]
+            if slot_tokens < num_input_tokens:
+                pad_shape = list(slot_mappings.shape)
+                pad_shape[-1] = num_input_tokens - slot_tokens
+                slot_mappings = torch.cat(
+                    [slot_mappings, torch.full(pad_shape, -1, dtype=slot_mappings.dtype, device=slot_mappings.device)],
+                    dim=-1,
+                )
             formatted_slot_mappings = plan.format_dsa_slot_mapping(slot_mappings[:, :num_input_tokens], block_sizes)
     for i, kv_cache_spec in enumerate(kv_cache_groups):
         # Resident/hot storage groups have no Attention metadata consumer.

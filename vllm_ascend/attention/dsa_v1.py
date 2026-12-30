@@ -2014,10 +2014,39 @@ class AscendDSASWAMetadataBuilder(AscendDSAAttentionMetadataBuilder):
     ) -> None:
         # Only SWA writes use the common metadata's raw-token slots.
         num_input_tokens = common.num_input_tokens
-        req.raw_slot_mapping = common.slot_mapping[:num_input_tokens]
+        # PIECEWISE dummy batches (idle DP ranks) pad num_input_tokens to the graph
+        # size while the slot-mapping rows keep the logical token count. Pad with
+        # PAD_SLOT_ID (-1) instead of slicing past the buffer; otherwise
+        # aclnnInplaceCopy fails with "size of tensor self [96] must match src [6]".
+        raw_slot_mapping = common.slot_mapping
+        if raw_slot_mapping.shape[0] < num_input_tokens:
+            raw_slot_mapping = torch.cat(
+                [
+                    raw_slot_mapping[: num_input_tokens],
+                    torch.full(
+                        (num_input_tokens - raw_slot_mapping.shape[0],),
+                        -1,
+                        dtype=raw_slot_mapping.dtype,
+                        device=raw_slot_mapping.device,
+                    ),
+                ]
+            )
+        req.raw_slot_mapping = raw_slot_mapping[:num_input_tokens]
         if formatted_slot_mapping is None:
             formatted_slot_mapping = get_dsa_attn_kv_plan(self.vllm_config).format_dsa_slot_mapping(
                 req.raw_slot_mapping, self.storage_block_size
+            )
+        elif formatted_slot_mapping.shape[0] < num_input_tokens:
+            formatted_slot_mapping = torch.cat(
+                [
+                    formatted_slot_mapping,
+                    torch.full(
+                        (num_input_tokens - formatted_slot_mapping.shape[0],) + tuple(formatted_slot_mapping.shape[1:]),
+                        -1,
+                        dtype=formatted_slot_mapping.dtype,
+                        device=formatted_slot_mapping.device,
+                    ),
+                ]
             )
         self.slot_mapping[:num_input_tokens].copy_(formatted_slot_mapping[:num_input_tokens])
         req.num_compressed_tokens = self.num_actual_tokens
