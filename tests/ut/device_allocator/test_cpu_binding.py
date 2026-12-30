@@ -390,7 +390,7 @@ class TestCpuAlloc(unittest.TestCase):
         self.assertEqual(cpu_alloc._borrow_cpus([8, 9], [8, 9], 4, set(), {}, {}), [0, 1])
         # Already-taken or non-allowed CPUs are never borrowed.
         self.assertEqual(cpu_alloc._borrow_cpus([2, 3], [2, 3], 4, {8}, {}, {}), [9, 0])
-        # A pool spanning several nodes is never extended.
+        # A pool spanning several nodes has no single own node, so it is not extended.
         self.assertEqual(cpu_alloc._borrow_cpus([0, 2], [0, 2], 4, set(), {}, {}), [])
         # Partial borrow: the deficit exceeds what other nodes can supply.
         self.assertEqual(cpu_alloc._borrow_cpus([2, 3], [2, 3], 9, set(), {}, {}), [8, 9, 0, 1])

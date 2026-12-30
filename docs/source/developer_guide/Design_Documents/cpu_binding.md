@@ -38,7 +38,7 @@ The allocator derives its plan from runtime host state:
 | Logical NPU map | `npu-smi info -m` | Maps card/chip IDs to global logical NPU IDs and gives `total_logic_npus`. On 950PR&950DT Products, `Chip Logic ID` is not reported, so `NPU ID` is used as the logical ID. |
 | Running NPUs | `npu-smi info` process table, filtered by `ASCEND_RT_VISIBLE_DEVICES` | Identifies the logical NPUs used by this worker process. A2/A3 process rows use `NPU Chip`; 950PR&950DT Products process rows use `NPU ID`. |
 | Topology affinity | `npu-smi info -t topo` | Provides NPU-to-CPU affinity for `topo_affinity` mode. |
-| CPU NUMA map | `lscpu -e=CPU,NODE` | Used to extend single-NUMA affinity pools to the next NUMA node. |
+| CPU NUMA map | `lscpu -e=CPU,NODE` | Identifies each affinity pool's own NUMA node and the remote nodes a deficient pool borrows from. |
 | Thread topology | `lscpu` `Thread(s) per core` | Determines 950PR&950DT Products cluster size: 8 CPUs for 1 thread per core, 16 CPUs for 2 threads per core. |
 | UVB polling threads | `ps -Te` | Finds host `uvb_poll_window_thread` threads for 950PR&950DT Products UVB CPU binding. Docker containers must use `--pid=host` to see these host threads. |
 
@@ -222,15 +222,15 @@ Inputs from an A2 topology:
 - Both processes have `allowed_cpus = [144..191]`
 
 The allocator includes the hidden same-affinity NPU as a candidate in each
-process, splits the shared extended pool, and then keeps only the visible NPU in
+process, splits the shared affinity pool, and then keeps only the visible NPU in
 the final pool.
 
 Final pools:
 
 | Process | Visible NPU | Final CPU pool |
 | --- | --- | --- |
-| A | 0 | 144-167 |
-| B | 2 | 168-191 |
+| A | 0 | 144-155 |
+| B | 2 | 156-167 |
 
 This avoids overlapping CPU pools even when the two workers are launched as independent single-card services.
 
