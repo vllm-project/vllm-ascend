@@ -284,6 +284,7 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     pod.SymmBuffer.side_effect = pod_buffer
     with patch.dict(sys.modules, {"deep_gemm_pod": pod}):
         adapter = backend.DeepGemmExperts(item)
+    pod.set_num_sms.assert_called_once_with(32)
     original.SymmBuffer.assert_not_called()
     original.transform_weights_for_mega_moe.assert_not_called()
     adapter.buffer.transform_weights.assert_called_once()
@@ -302,6 +303,38 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     assert fp4.data_ptr() == adapter.buffer.x_A4.data_ptr()
     assert fp4_scale.shape == (2, adapter.hidden // 64)
     assert adapter.mega_gate is original.bf16_mega_gate
+
+
+@pytest.mark.parametrize("cube_core_num, expected_sms", [(28, 28), (32, 32), (36, 32)])
+def test_pod_a4w4_sets_num_sms_from_cube_core_count(context, layer, cube_core_num, expected_sms):
+    backend, config, group, original = context
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
+    item = layer(ep_size=8)
+    pod = MagicMock()
+    pod._C.get_dry_run.return_value = False
+    allocate = original.SymmBuffer.side_effect
+
+    def pod_buffer(*args, input_dtype, **kwargs):
+        assert input_dtype is torch.int8
+        buffer = allocate(*args, **kwargs)
+        capacity, hidden = buffer.x.shape
+        buffer.x_A4 = torch.empty((capacity, hidden // 2), dtype=torch.int8)
+        buffer.transform_weights = MagicMock(side_effect=lambda a, b: (a, b))
+        return buffer
+
+    pod.SymmBuffer.side_effect = pod_buffer
+    with (
+        patch.dict(sys.modules, {"deep_gemm_pod": pod}),
+        patch.object(torch.npu, "current_device", return_value=0, create=True),
+        patch.object(
+            torch.npu,
+            "get_device_properties",
+            return_value=SimpleNamespace(cube_core_num=cube_core_num),
+            create=True,
+        ),
+    ):
+        backend.DeepGemmExperts(item)
+    pod.set_num_sms.assert_called_once_with(expected_sms)
 
 
 def test_npu_platform_registers_optimized_deepgemm_moe_backend():
@@ -427,6 +460,7 @@ def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group
 @pytest.mark.parametrize(
     ("counts", "rank", "fallback", "warning_prefix"),
     [
+        ([28, 28], 0, False, None),
         ([32, 36], 0, False, None),
         ([32, None], 0, False, "Could not verify"),
         ([32, None], 1, False, None),

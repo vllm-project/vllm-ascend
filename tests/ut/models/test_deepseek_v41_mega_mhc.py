@@ -126,7 +126,7 @@ def a5_npu():
         yield npu
 
 
-@pytest.mark.parametrize("cube_core_num", [32, 36])
+@pytest.mark.parametrize("cube_core_num", [28, 32, 36])
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
     module = SimpleNamespace(mega_mhc=MagicMock())
