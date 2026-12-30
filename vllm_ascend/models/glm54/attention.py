@@ -85,6 +85,41 @@ def _sfa_indices(indices: torch.Tensor) -> torch.Tensor:
     return indices.unsqueeze(1)
 
 
+def _build_unified_tq4_pool(
+    main_kv: torch.Tensor,
+    win_kv: torch.Tensor,
+) -> tuple[torch.Tensor, int, int]:
+    """Return a single PA_BSND KV view covering both banks plus per-bank block offsets.
+
+    Under GLM-5.4's LBNHC/LBHNC layer-compact allocator, main_cache and window_cache
+    are slices of the same contiguous backing storage, so this builds a zero-copy
+    as_strided view with zero extra HBM. Falls back to concat if storages differ.
+    """
+    block_bytes = main_kv.stride(0) * main_kv.element_size()
+    same_storage = (
+        main_kv.untyped_storage().data_ptr() == win_kv.untyped_storage().data_ptr()
+        and main_kv.stride() == win_kv.stride()
+        and main_kv.shape[1:] == win_kv.shape[1:]
+    )
+    if same_storage:
+        main_ptr = main_kv.data_ptr()
+        win_ptr = win_kv.data_ptr()
+        delta_bytes = abs(win_ptr - main_ptr)
+        if delta_bytes % block_bytes == 0:
+            delta_blocks = delta_bytes // block_bytes
+            if main_ptr <= win_ptr:
+                low_kv, high_kv = main_kv, win_kv
+                main_offset, win_offset = 0, delta_blocks
+            else:
+                low_kv, high_kv = win_kv, main_kv
+                main_offset, win_offset = delta_blocks, 0
+            total_blocks = delta_blocks + high_kv.shape[0]
+            unified_kv = low_kv.as_strided((total_blocks, *low_kv.shape[1:]), low_kv.stride())
+            return unified_kv, main_offset, win_offset
+
+    return torch.cat((main_kv, win_kv), dim=0), 0, main_kv.shape[0]
+
+
 def _window_indices(positions, window_size):
     start = (positions + 1 - window_size).clamp_min(0)
     local = start[:, None] + torch.arange(window_size, device=positions.device, dtype=torch.int32)
@@ -264,6 +299,9 @@ class Glm54SFAImpl(_Glm54SFAMixin):
     def _preprocess_window(
         self, hidden_states: torch.Tensor, cache: tuple[torch.Tensor, ...], metadata: AscendSFAMetadata
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.enable_sparse_sfa_turboquant:
+            assert self.turboquant is not None
+            self.turboquant._initialize(hidden_states.device)
         count = hidden_states.shape[0]
         assert metadata.cos is not None and metadata.sin is not None
         cos, sin = metadata.cos[:count], metadata.sin[:count]
@@ -325,9 +363,47 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         output[rows:].zero_()
         return output
 
+    def _attend_window_turboquant(
+        self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, selected, local
+    ) -> torch.Tensor:
+        assert self.turboquant is not None
+        # CANN's npu_kv_quant_sparse_flash_attention (key_quant_mode=3) does not
+        # expose return_softmax_lse. Because both banks share the same 386B TQ4
+        # layout and signed-Hadamard basis H, unify them into one zero-copy pool
+        # view and run ONE fused TQ4 SFA call (1 rotate, 1 kernel, 1 inverse).
+        main_kv, win_kv = main_cache[0], window_cache[0]
+        unified_kv, main_block_offset, win_block_offset = _build_unified_tq4_pool(main_kv, win_kv)
+        main_bt = main_metadata.block_table
+        win_bt = window_metadata.block_table
+        unified_bt = torch.cat((main_bt + main_block_offset, win_bt + win_block_offset), dim=1).contiguous()
+        main_table_slots = main_bt.shape[1] * main_kv.shape[1]
+        local_2d = local.squeeze(1)
+        local_offset = torch.where(local_2d >= 0, local_2d + main_table_slots, local_2d)
+        merged_indices = torch.cat((selected.squeeze(1), local_offset), dim=-1)
+        # SFA stops at the first -1; compact holes across both banks.
+        unified_indices = _sfa_indices(compact_c8_indices(merged_indices.to(torch.int32)))
+        seq_kv_unified = (window_metadata.seq_lens + main_table_slots).to(main_metadata.seq_lens.dtype)
+
+        tq_query = self._tq_rotate_query(q_latent, q_rope)
+        attn_out, _, _ = self._turboquant_sfa(
+            tq_query,
+            unified_kv,
+            unified_indices,
+            unified_bt,
+            window_metadata.cum_query_lens,
+            seq_kv_unified,
+            sparse_mode=0,
+            return_softmax_lse=False,
+        )
+        return self.turboquant.inverse(attn_out)
+
     def _attend_window(self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size):
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
+        if self.enable_sparse_sfa_turboquant:
+            return self._attend_window_turboquant(
+                q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, selected, local
+            )
         packed_query = torch.cat((q_latent, q_rope), dim=-1) if self.uses_packed_sfa_main_cache else None
 
         first = self._attend_history(q_latent, q_rope, main_cache, main_metadata, selected, packed_query)
