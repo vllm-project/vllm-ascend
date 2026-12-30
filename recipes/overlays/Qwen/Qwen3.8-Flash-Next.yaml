@@ -1,6 +1,6 @@
 # Overlay for Qwen/Qwen3.8-Flash-Next on Huawei Ascend.
 # Aligned with docs/source/tutorials/models/Qwen3.8-Flash-Next.md (v0.35.0rc1 / main):
-# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (colocated TP8, two-node 1P1D TP4xPP2 + TP2xDP4)
+# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (two-node 1P1D TP4xPP2 + TP2xDP4)
 # - A3 (ascend_910c): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 default (colocated TP8, single-host 1P1D TP2xPP4 + TP2xDP4)
 # - 950DT (ascend_950dt): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp default (colocated TP4, single-host 1P1D TP2xDP2 + TP2xDP2)
 meta:
@@ -12,11 +12,15 @@ meta:
     ascend_910b: ascend_w4a8
     ascend_910c: ascend_w4a8c8
     ascend_950dt: ascend_a5_w4a8c8_mxfp
+  supported_variants:
+    ascend_910b: [ascend_w4a8]
+    ascend_910c: [ascend_w4a8c8]
+    ascend_950dt: [ascend_a5_w4a8c8_mxfp]
 
 strategy_hardware:
   single_node_tp:
     npu: unsupported
-    ascend_910b: supported
+    ascend_910b: unsupported
     ascend_910c: supported
     ascend_950dt: supported
   single_node_tep:
@@ -110,7 +114,7 @@ variants:
           - 'ascend'
           - '--enable-expert-parallel'
           - '--max-model-len'
-          - '131072'
+          - '143360'
           - '--max-num-seqs'
           - '8'
           - '--max-num-batched-tokens'
@@ -188,8 +192,8 @@ variants:
       ascend_950dt:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
-        docker_ub: true
         docker_shm_size: 500g
+        docker_volumes: [/usr/local/Ascend/firmware, /var/log/npu, /etc/hccl_rootinfo.json, /etc/hixlep]
         install:
           pip: false
 
@@ -264,6 +268,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
   fp8:
@@ -284,6 +290,8 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
   bf16:
@@ -304,49 +312,12 @@ variants:
         docker_image: quay.io/ascend/vllm-ascend:nightly-main-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
+        docker_volumes: [/etc/hixlep, /usr/local/Ascend/firmware, /var/log/npu]
+        docker_pd_volumes: [/etc/hccl_rootinfo.json]
         install:
           pip: false
 
 presets:
-  a2_single_node:
-    label: A2 single service, TP8 (W4A8)
-    hardware: ascend_910b
-    strategy: single_node_tp
-    tp: 8
-    variants: [ascend_w4a8]
-    default: true
-    select:
-      frontend: python
-      features:
-        reasoning: true
-        tool_calling: true
-        spec_decoding: true
-    args:
-      - '--port'
-      - '8088'
-      - '--served-model-name'
-      - 'qwen3.8-flash-next'
-      - '--data-parallel-size'
-      - '1'
-      - '--enable-expert-parallel'
-      - '--max-model-len'
-      - '131072'
-      - '--max-num-seqs'
-      - '8'
-      - '--max-num-batched-tokens'
-      - '4096'
-      - '--gpu-memory-utilization'
-      - '0.93'
-      - '--engram-config'
-      - '{"cpu_offload":true,"dp_shared_memory":false}'
-      - '--compilation-config'
-      - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      - '--additional-config'
-      - '{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
-    env:
-      ASCEND_RT_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
-      HCCL_OP_EXPANSION_MODE: AIV
-
   ascend_a2_w4a8_pd:
     label: A2 W4A8 PD Separation (two-node 1P1D)
     hardware: ascend_910b
@@ -818,14 +789,14 @@ presets:
       Use NPUs 0-3 for Prefill (`TP2 x DP2`, HTTP ports `28088, 28089`) and
       NPUs 4-7 for Decode (`TP2 x DP2`, HTTP ports `28092, 28093`).
 
-      1. Start the 950DT container (`--shm-size=500g`, `/dev/ummu` and `/dev/uburma` mapped) and prepare Mooncake.
+      1. Start the 950DT container and prepare Mooncake. Add `-v /lib/route.conf:/lib/route.conf:ro` only when required by the CANN version and transport, as described in Section 4.1.
       2. Initialize CANN, AscendNPU IR, and ATB in each serving shell, unset proxy variables, and prepend the Mooncake library path:
 
          ```bash
          export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
          ```
 
-         Both roles set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If per-rank device isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, prepare the host HIXL endpoint files, mount `/etc/hixlep`, and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config` (or launch each DP rank separately with `/etc/hccl/prefill.json` and `/etc/hccl/decode.json` as shown in Section 5.2 of the tutorial).
+         Both roles set `ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'`. If per-rank device isolation causes HIXL automatic discovery to fail with `No endpoint edges generated`, check the host endpoint files in `/etc/hixlep` and add `"ascend_local_comm_res_path":"/etc/hixlep"` to `kv_connector_extra_config` (or launch each DP rank separately with `/etc/hccl/prefill.json` and `/etc/hccl/decode.json` as shown in Section 5.2 of the tutorial).
 
       3. Start Prefill (ports `28088, 28089`) and Decode (ports `28092, 28093`) in separate shells, then verify all four endpoints list `qwen38-flash-next-a5`:
 
@@ -855,8 +826,8 @@ hardware_notes:
     title: Atlas A2 setup (nightly-main and 128g shm)
     body: >-
       Use quay.io/ascend/vllm-ascend:nightly-main with `--shm-size=128g` (Engram keeps
-      ~95 GiB in `/dev/shm` on the decode node for two-node 1P1D). Supports single-node TP8
-      and two-node 1P1D W4A8 disaggregation; mount `/etc/hccn.conf` read-only for PD.
+      ~95 GiB in `/dev/shm` on the decode node for two-node 1P1D). Supports
+      two-node 1P1D W4A8 disaggregation; mount `/etc/hccn.conf` read-only for PD.
     link:
       label: Ascend deployment
       href: '#ascend-deployment'
@@ -896,8 +867,8 @@ guide_sections:
       ports `28092, 28093`) on NPUs `4-7`, fronted by the Ascend Router or MindIE Coordinator on
       port `28087`.
     - **Atlas A2 (`ascend_910b`, default `W4A8`)**: `Eco-Tech/Qwen3.8-Flash-Next-w4a8` on
-      `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting single-node `TP8`
-      and two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
+      `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting
+      two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
 
     `enable_static_kernel` is set to `false` across all presets by default to avoid multi-hour
     cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services
@@ -906,8 +877,8 @@ guide_sections:
     #### Two-node A2 1P1D prerequisites and placeholders
 
     - **`--shm-size 128g` and `/etc/hccn.conf`**: the decode pool's Engram table (51B rows)
-      consumes ~95.4 GiB in `/dev/shm` across two TP shards; mount `-v /etc/hccn.conf:/etc/hccn.conf:ro`
-      on both nodes for Mooncake RoCE P2P transfer.
+      consumes ~95.4 GiB in `/dev/shm` across two TP shards. The PD commands mount
+      `/etc/hccn.conf` read-only on both hosts for Mooncake RoCE P2P transfer.
     - **Communication environment** (set explicitly on multi-homed hosts if auto-detection mismatches):
 
       ```bash

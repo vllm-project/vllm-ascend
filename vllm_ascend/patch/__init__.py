@@ -28,6 +28,21 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * worker/patch_encoder_budget.py:
+#   Target: vllm.multimodal.encoder_budget.MultiModalBudget.__init__.
+#   Why: Upstream constructs `tower_modalities` as an unordered set, so
+#        `mm_max_toks_per_item` inherits a per-process PYTHONHASHSEED order.
+#        On TP > 1 multi-modality models, workers can encode modalities in
+#        different orders during `measure_encoder_output_widths()` (EC
+#        producer / `ec_both`) or extra-modality profiling, causing HCCL
+#        AllReduce size mismatch (`EI0005`).
+#   How: Wrap `MultiModalBudget.__init__` in place to sort
+#        `mm_max_toks_per_item`, `mm_max_items_per_prompt`, and
+#        `mm_max_items_per_batch` by modality name after initialization.
+#   Related PR: https://github.com/vllm-project/vllm/pull/77194
+#   Future plan: Remove once both the release and verified-main vLLM pins
+#                include upstream PR #77194.
+# --------------------------------
 # * vllm_ascend/hisparse/host_pool.py (HiSparse backend initialization):
 #   Target: vllm.v1.hisparse.runtime.allocate_pinned_host_pool.
 #   Why: AIV mapping alone does not enable DMA to pageable Host storage.
@@ -84,6 +99,7 @@
 #       requests simultaneously in a single scheduling session. This can impact the overall system throughput
 #       and performance in some scenarios.
 #    How：
+#       Use the scheduler's native local prefix lookup before connector loads.
 #       Set --additional-config '{"enable_balance_scheduling": true}' or
 #       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
 #    Related PR (if no, explain why):
@@ -250,6 +266,8 @@
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes
 #       a routing-result contract for IDs already mapped by the backend.
+#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
+#       Remove that override when the release supports the platform hook in vLLM #78471.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend-specific MoE runner integration.
 #    Future Plan:
@@ -280,6 +298,14 @@
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
+#
+# ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
+#   Why: Partial draft hits need window-aware lookup and a common attention boundary.
+#   How: Wrap grouping to select the DFlash window backport only for explicit --prefix-match-unit.
+#   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
+#   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
 # ** 10a. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -333,10 +359,11 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper).
+#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
+#       with checkpoint layer numbers instead of expanded loop slots.
 #    How：
-#       Call upstream `hf_config_override` first, then apply the remaining
-#       legacy checkpoint normalizations.
+#       Build the GLM Loop draft from the text config before architecture
+#       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
 #       DSpark recognition and default checkpoint selection. The remaining
@@ -344,6 +371,9 @@
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
 #       configs and upstream handles glm5_next_text MTP remapping.
+#       Remove the GLM Loop branch and get_glm54_mtp_config once all supported
+#       vLLM versions convert both glm_loop and glm_loop_text to text-only MTP
+#       drafts with physical layer offsets and matching quantization exclusions.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -365,8 +395,9 @@
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:
-#       vLLM 0.35.0 rejects every Qwen4Exp speculative method except native MTP
-#       and n-gram, before the Ascend DFlash2 drafter can be initialized.
+#       vLLM rejects every Qwen4Exp speculative method except native MTP and
+#       n-gram on the v0.36.0 lane, before the Ascend DFlash2 drafter can be
+#       initialized.
 #    How:
 #       Suppress only that exact rejection for a DFlash2DraftModel draft using
 #       the dflash method. Other drafts and all other validation errors retain
@@ -374,24 +405,22 @@
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
-#       Remove this wrapper when support for vLLM 0.35.0 ends. Upstream main
+#       Remove this wrapper when support for vLLM 0.36.0 ends. Upstream main
 #       already accepts DFlash on out-of-tree platforms.
 #
-# ** 22. File: platform/patch_torch_utils.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.utils.torch_utils.get_accelerator_view_from_cpu_tensor`
+#   4. `vllm.config.speculative.SpeculativeConfig._select_draft_hf_overrides`
 #    Why:
-#       The upstream UVA helper supports CUDA, ROCm, and XPU, but not NPU.
-#       Qwen4Exp Engram imports that common helper for its host-resident table.
+#       v0.36.0 forwards only RoPE keys to the draft config, so a DFlash2 draft
+#       that receives `--hf-overrides '{"aux_hidden_state": "hc_mix"}'` never
+#       sees the selection even though main forwards it (vLLM #72364).
 #    How:
-#       Replace the common helper during the Ascend platform patch phase with
-#       an NPU implementation backed by `_C_ascend.get_npu_view_from_cpu_tensor`.
-#       Model code then uses the normal upstream import without a model-local
-#       rebinding.
+#       On v0.36.0, wrap the selector to also forward `aux_hidden_state` from
+#       the top level and nested VL text wrappers. Other keys and validation
+#       stay upstream-owned.
 #    Related PR (if no, explain why):
-#       Pending upstream vLLM support; requested in review of vllm-ascend #20311.
+#       https://github.com/vllm-project/vllm/pull/72364
 #    Future Plan:
-#       Remove this patch after the NPU branch is available upstream.
+#       Remove this wrapper when support for vLLM 0.36.0 ends.
 #
 # * Worker Patch:
 # ========#
@@ -663,6 +692,19 @@
 #       grows a dense sequence-parallelism config; until then the patch is
 #       gated on the FlashComm switch and the `qwen3_5_text` model type.
 #
+#   3. `vllm.model_executor.models.qwen3_next.Qwen3NextAttention.forward`
+#    Why:
+#       Qwen3.5 target attention launches separate operations for MRoPE lookup
+#       and the RMSNorm weight offsets before splitting QKV.
+#    How:
+#       For contiguous BF16 QKV and a BF16 rotary cache on the same device as
+#       positions, the Triton split kernel looks up rotary values and adds the
+#       unit offsets. MTP and incompatible inputs keep the pre-gathered path.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/25878
+#    Future Plan:
+#       Remove the override when upstream supports the fused Ascend attention preparation.
+#
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
@@ -698,16 +740,13 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
-#   1. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_prefill_inputs`
-#   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_decode_inputs`
-#   3. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.update_draft_inputs`
-#      (on vLLM >= the #60335 rename these resolve to
-#      `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.*`)
+#   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.prepare_prefill_inputs`
+#   2. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.update_draft_inputs`
 #    Why:
 #       The upstream AR speculator builds draft inputs with GPU/tensor ops that
 #       310P cannot run; 310P moves that work to CPU helpers.
 #    How：
-#       Rebind the three module-level functions onto
+#       Rebind the two module-level functions onto
 #       `vllm_ascend._310p.worker.v2.spec_utils.*_cpu`.
 #    Related PR (if no, explain why):
 #       No, 310P-only hardware constraint.
@@ -715,17 +754,7 @@
 #       Remove when the upstream AR speculator builds these inputs on CPU or
 #       behind a device-agnostic path.
 #
-#   4. `vllm_ascend.worker.v2.aclgraph_utils.ModelWithContext.embed_input_ids`
-#    Why:
-#       The draft `ModelWithContext` wrapper does not forward `embed_input_ids`,
-#       which Qwen MTP needs.
-#    How：
-#       Add an `embed_input_ids` method that delegates to
-#       `self.original_model.embed_input_ids` when not already present.
-#    Future Plan:
-#       Remove when upstream forwards `embed_input_ids` from ModelWithContext.
-#
-#   5. The plain MTP entry in the MRv2 speculator map
+#   3. The plain MTP entry in the MRv2 speculator map
 #    Why:
 #       Plain MTP on 310P needs host slot mappings and the 310P draft loop.
 #    How:
@@ -962,17 +991,6 @@
 #    Future Plan:
 #       remove this when vllm-ascend's attention metadata is align with vllm.
 #
-#   2. `vllm.v1.worker.gpu.model_states.interface.ModelState.gather_mm_embeddings`
-#    Why:
-#       An idle PCP rank can retain a zero-token request inside an image span.
-#    How:
-#       Return empty media embeddings and a mask for an idle PCP rank so it
-#       can continue to the shared padded token embedding exchange.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/64435
-#    Future Plan:
-#       Remove the wrapper once the paired vLLM includes the upstream guard.
-#
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
@@ -1081,23 +1099,6 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** 34. File: worker/patch_worker_profiler.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
-#      `vllm.v1.worker.gpu_worker.validate_worker_profiler_config`
-#    Why:
-#       The upstream profiler support table has no NPU entry, so enabled
-#       profiling prevents NPUWorker from using the parent constructor.
-#    How:
-#       Rebind the validator and its GPUWorker import before parent construction.
-#       Accept disabled/torch profiling on NPU and preserve upstream validation
-#       for other platforms. Elastic EP initialization remains upstream-owned.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65565
-#    Future Plan:
-#       Once #65565 is included in all supported vLLM versions, remove this
-#       patch and implement the NPUWorker profiler-validation hook instead.
-#
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
@@ -1154,10 +1155,11 @@
 #      cleared only after a successful copy so failed flushes are retried.
 #    Related PR (if no, explain why):
 #      Upstream vllm#62748 already guarded the Sampler staged-write flush
-#      (removed here per review; arrives via main2main). No upstream PR yet
-#      for the num_blocks flush; follow https://github.com/vllm-project/vllm/pull/65880.
+#      (removed here per review; arrives via main2main). Upstream
+#      https://github.com/vllm-project/vllm/pull/65880 added equivalent dirty
+#      tracking to BlockTables on main; this patch is now release-only.
 #    Future Plan:
-#      Remove when upstream adds dirty tracking to UvaBackedTensor flushes.
+#      Remove when the 0.36.0 release lane is dropped.
 #
 
 # ** 37. File: worker/patch_external_weight_filter.py**
@@ -1196,16 +1198,37 @@
 #    Why:
 #       #66037 defaults Kimi DSA and MLA drafts to GPU cache/backend formats.
 #       In DSpark reconstruction its fp8 draft default fails A2/A3 validation.
+#       The Kimi model hook also rewrites packed MXFP4 checkpoints from
+#       compressed-tensors to mxfp4, which fails NPU quantization validation.
 #    How:
-#       On main register an Ascend verifier that retains native model-level
-#       quantization resolution and delegates generic config verification to
-#       the base hook; NPUPlatform and Ascend layers own attention selection.
-#       Release registration and explicit cache/backend settings are unchanged.
+#       Use the base verifier to preserve compressed-tensors metadata and
+#       leave attention and cache selection to Ascend.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/66037
+#       https://github.com/vllm-project/vllm-ascend/pull/22426
 #    Future Plan:
-#       Remove the verifier override once native Kimi defaults dispatch through
-#       the platform's attention/cache configuration interface.
+#       Remove the override when upstream Kimi respects platform support
+#       for quantization, attention and cache defaults.
+#
+# ** File: platform/patch_glm54_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,
+#      `vllm.transformers_utils.model_arch_config_convertor`,
+#      `vllm.model_executor.models.config`
+#    Why:
+#       The pinned vLLM revision does not register GLM Loop checkpoint configs.
+#    How:
+#       Register config types, MLA architecture metadata and model validation.
+#       For glm_loop_mtp, report the predictor count as the draft depth while
+#       keeping the physical layer count for checkpoint loading.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77220
+#    Future Plan:
+#       Reuse native GLM Loop config registration once supported vLLM versions
+#       provide it and the Ascend attention, cache and quantization hooks are preserved.
+#       Remove the glm_loop_mtp registration and Glm54MTPArchitecture when
+#       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
+#       as its depth on all supported versions.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1306,6 +1329,29 @@
 #    Future Plan:
 #       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
 #       PR #71659 natively.
+#
+# ** File: platform/patch_deepseek_v41_encoding.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.tokenizers.deepseek_v41_encoding.render_message`
+#    Why:
+#       Upstream `deepseek_v41_encoding.render_message` only appends the
+#       `<｜Assistant｜>` transition header for `system` messages at `index > 0`.
+#       As a result, system-only requests and leading `system` messages followed
+#       directly by an `assistant` turn omit `<｜Assistant｜></think>` (or
+#       `<think>`), causing DeepSeek-V4.1 models to continue raw system text and
+#       return garbled or empty output.
+#    How:
+#       Probe whether `render_message` omits `<｜Assistant｜></think>` for a
+#       single `system` message; when it does, wrap `render_message` to append
+#       the assistant transition header for `index == 0` `system` messages that
+#       are trailing (with `add_generation_prompt=True`) or precede an
+#       `assistant` turn, matching vLLM PR #77451 and the Rust renderer (#75493).
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/77451
+#       https://github.com/vllm-project/vllm/issues/77450
+#    Future Plan:
+#       Remove `patch_deepseek_v41_encoding.py` once all supported vLLM versions
+#       include upstream PR #77451.
 #
 
 # platform/patch_engine_core.py selects the Ascend FT sentinel in EngineCoreProc

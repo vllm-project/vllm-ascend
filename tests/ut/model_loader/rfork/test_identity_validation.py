@@ -197,10 +197,33 @@ def _fingerprint(identity_module, *, dtype=torch.float32, quantization=None, rev
     )
 
 
+def _planner_config(**overrides):
+    values = {
+        "request_timeout_sec": 1.0,
+        "planner_url": "http://planner",
+        "model_url": "model",
+        "model_deploy_strategy_name": "strategy",
+        "send_model_identity_headers": False,
+        "seed_removal_supported": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _planner_identity():
+    return SimpleNamespace(
+        tp_rank=0,
+        pp_rank=None,
+        ep_rank=None,
+        is_draft_model=False,
+        compatibility_fingerprint="fp",
+        sharded_dp_rank=None,
+    )
+
+
 def _ascend_config(**overrides):
     values = {
         "weight_nz_mode": 1,
-        "enable_kv_nz": False,
         "enable_transpose_kv_cache_by_block": True,
         "enable_fused_mc2": 0,
         "enable_mlapo": True,
@@ -482,10 +505,7 @@ def test_runtime_sizing_does_not_partition_weight_seeds(identity_module):
 
 
 def test_kv_cache_layout_does_not_partition_weight_seeds(identity_module, monkeypatch):
-    changes = (
-        ("enable_kv_nz", True),
-        ("enable_transpose_kv_cache_by_block", False),
-    )
+    changes = (("enable_transpose_kv_cache_by_block", False),)
     for field, changed_value in changes:
         monkeypatch.setattr(identity_module, "get_ascend_config", lambda: _ascend_config())
         base = _fingerprint(identity_module)
@@ -1089,19 +1109,12 @@ def test_seed_metadata_request_disables_redirects(seed_module, monkeypatch):
 def test_planner_rejects_invalid_lease_headers_with_error(
     planner_module, monkeypatch, caplog, seed_port, seed_rank, message
 ):
-    config = SimpleNamespace(
-        request_timeout_sec=1.0,
-        planner_url="http://planner",
-        model_url="model",
-        model_deploy_strategy_name="strategy",
-        send_model_identity_headers=False,
+    config = _planner_config(
         lease_release_max_attempts=1,
         lease_release_retry_interval_sec=1.0,
         heartbeat_interval_sec=1.0,
     )
-    identity = SimpleNamespace(
-        tp_rank=0, pp_rank=None, ep_rank=None, is_draft_model=False, compatibility_fingerprint="fp"
-    )
+    identity = _planner_identity()
     client = planner_module.RForkPlannerClient(config, identity)
     client.bind_structural_digest("digest")
     response = SimpleNamespace(
@@ -1122,16 +1135,8 @@ def test_planner_rejects_invalid_lease_headers_with_error(
 
 
 def test_planner_seed_key_requires_bound_structural_digest(planner_module, monkeypatch):
-    config = SimpleNamespace(
-        request_timeout_sec=1.0,
-        planner_url="http://planner",
-        model_url="model",
-        model_deploy_strategy_name="strategy",
-        send_model_identity_headers=False,
-    )
-    identity = SimpleNamespace(
-        tp_rank=0, pp_rank=None, ep_rank=None, is_draft_model=False, compatibility_fingerprint="fp"
-    )
+    config = _planner_config()
+    identity = _planner_identity()
     client = planner_module.RForkPlannerClient(config, identity)
 
     with pytest.raises(RuntimeError, match="requires a bound structural digest"):
@@ -1157,16 +1162,8 @@ def test_planner_seed_key_requires_bound_structural_digest(planner_module, monke
 
 
 def test_planner_verify_structural_digest_binds_and_reports_drift(planner_module, caplog):
-    config = SimpleNamespace(
-        request_timeout_sec=1.0,
-        planner_url="http://planner",
-        model_url="model",
-        model_deploy_strategy_name="strategy",
-        send_model_identity_headers=False,
-    )
-    identity = SimpleNamespace(
-        tp_rank=0, pp_rank=None, ep_rank=None, is_draft_model=False, compatibility_fingerprint="fp"
-    )
+    config = _planner_config()
+    identity = _planner_identity()
     client = planner_module.RForkPlannerClient(config, identity)
 
     # First use binds without an error; repeated verification is a no-op.
@@ -1181,16 +1178,8 @@ def test_planner_verify_structural_digest_binds_and_reports_drift(planner_module
 
 
 def test_planner_acquires_and_renews_a_ttl_lease(planner_module, monkeypatch):
-    config = SimpleNamespace(
-        request_timeout_sec=1.0,
-        planner_url="http://planner",
-        model_url="model",
-        model_deploy_strategy_name="strategy",
-        send_model_identity_headers=False,
-    )
-    identity = SimpleNamespace(
-        tp_rank=0, pp_rank=None, ep_rank=None, is_draft_model=False, compatibility_fingerprint="fp"
-    )
+    config = _planner_config()
+    identity = _planner_identity()
     get_response = SimpleNamespace(
         status_code=200,
         headers={

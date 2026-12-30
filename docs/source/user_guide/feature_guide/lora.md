@@ -16,8 +16,10 @@ LoRA applies to both dense models and mixture-of-experts (MoE) models. The base 
 
 | MoE mode | Tensor parallel (AllGather) | Expert parallelism (AlltoAllV or AllGather) |
 | --- | --- | --- |
-| Non-quantized | Supported | Supported |
-| W8A8 dynamic quantization | Supported | Supported |
+| Non-quantized | Supported with DP size 1 | Supported with DP size 1 or the [fixed-adapter configuration](#cross-dp-expert-lora-with-a-fixed-adapter) |
+| W8A8 dynamic quantization | Supported with DP size 1 | Supported with DP size 1 |
+
+Without EP, MoE gathers hidden states across DP ranks but uses a local LoRA mapping. This can apply the wrong adapter to remote tokens. For routed expert LoRA, use `--data-parallel-size 1` or enable EP for the supported BF16 configuration below.
 
 Other MoE quantization methods, Fused MC2, and EPLB are not supported with LoRA.
 
@@ -31,16 +33,38 @@ For full-graph expert LoRA, use the following settings.
 - Set the prefill context parallelism (PCP) size to 1 with `--prefill-context-parallel-size 1`.
 - Disable MoE sequence parallelism by leaving `additional_config.enable_flashcomm1` unset. If your environment sets `VLLM_ASCEND_ENABLE_FLASHCOMM1`, unset it as well.
 - Leave `--fully-sharded-loras` off.
-- Set `--data-parallel-size 1`. With one data parallel (DP) rank, tensor parallel (TP) ranks share the same token rows and combine expert contributions with AllReduce.
+- For a single data parallel (DP) rank, use e.g. `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks.
 
-For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-expert-parallel` for two EP ranks. Full-graph expert LoRA currently rejects multiple DP ranks because each rank knows only its own token-to-adapter mapping. Applying a local adapter slot to a remote token could select the wrong adapter.
+### Cross-DP expert LoRA with a fixed adapter
+
+For cross-DP EP decode graph replay, use `FULL_DECODE_ONLY` with an unquantized BF16 model, internal DP load balancing and one fixed adapter. Leave runtime LoRA updates disabled. For an eager comparison, replace the compilation option with `--enforce-eager` and keep the same adapter and deployment settings.
+
+```bash
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=0 vllm serve "$MODEL" \
+  --dtype bfloat16 --data-parallel-size 2 --enable-expert-parallel \
+  --enable-lora --max-loras 1 --lora-modules "A=$ADAPTER" \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
+
+To verify the deployment, check that `GET /v1/models` lists both the base model and `A`. Send two concurrent requests to `POST /v1/completions` with the same prompt, one using the base model ID and the other using `"model": "A"`. Both should return HTTP 200 and generated text.
+
+If startup fails with a `ValueError`, check that `--enable-expert-parallel` is set. For full graph replay, the error identifies the unmet requirement, such as `FULL_DECODE_ONLY`, an unquantized BF16 model, `--max-loras 1` or static DP coordination on main.
+
+- On vLLM main, the upstream static DP manager coordinates adapter loading. Keep `--max-cpu-loras` equal to `--max-loras` (the default).
+- On vLLM v0.35.0, use `vllm serve` with exactly one adapter in `--lora-modules`. The serving frontend preloads it on all internal DP ranks. The worker cannot inspect the frontend adapter list or verify checkpoint contents. Ensure the same immutable checkpoint is accessible on every worker before serving. Starting without a preload or loading an adapter on only some ranks is unsupported and can produce incorrect outputs.
+
+Base and adapter requests can run together. During graph replay, expert owners gather the token slots in the same order as the hidden states. Even an idle owner can receive a peer's LoRA tokens, so slot 0 must keep the same weights throughout serving. External or hybrid load balancing, changing adapters at runtime and using multiple adapters are unsupported for this configuration.
+
+Cross-DP expert LoRA with EP rejects quantized models and quantized experts in every execution mode, including eager prefill. With W8A8, a rank serving only base requests can receive LoRA tokens from a peer. The ranks can then disagree on whether to exchange quantization scales or apply the LoRA delta. Use `--data-parallel-size 1` for W8A8 expert LoRA with or without EP.
+
+For unquantized models, eager, `NONE` and `PIECEWISE` retain their existing AllToAllV behavior and upstream restrictions. The additional AllGather checks apply only to modes with full graph replay.
 
 ## LoRA Parameters
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--enable-lora` | flag | off | Enables LoRA and loads the adapters given by `--lora-modules`. |
-| `--lora-modules` | JSON | none | Registers an adapter. Fields are `name`, `path`, and `base_model_name`. A MoE adapter may also set `is_3d_lora_weight`. |
+| `--lora-modules` | `name=path` or JSON | none | Registers an adapter. JSON fields are `name`, `path`, and `base_model_name`. A MoE adapter may also set `is_3d_lora_weight`. |
 | `--max-loras` | int | 1 | Maximum number of adapters active in one batch. |
 | `--max-lora-rank` | int | 16 | Upper bound on the adapter rank `r`. Must be one of 8, 16, 32, 64, and must be greater than or equal to `r`. |
 | `--fully-sharded-loras` | flag | off | Shards the full LoRA computation across tensor-parallel ranks. By default only part of that computation is sharded. |
@@ -50,6 +74,8 @@ For example, use `--tensor-parallel-size 2 --data-parallel-size 1 --enable-exper
 `--enable-lora` turns LoRA serving on. Adapters listed in `--lora-modules` are loaded only when this flag is set. Runtime load and unload also require it.
 
 ### --lora-modules
+
+Use `--lora-modules "A=$ADAPTER"` to register the adapter directory in `$ADAPTER` under the name `A`. Use JSON to specify additional fields such as `base_model_name` or `is_3d_lora_weight`.
 
 `name` is the value the client sends as `model`. `path` is the PEFT adapter directory, which contains `adapter_config.json` and the weight file. `base_model_name` records the base checkpoint the adapter was trained on. The client does not send `base_model_name`.
 

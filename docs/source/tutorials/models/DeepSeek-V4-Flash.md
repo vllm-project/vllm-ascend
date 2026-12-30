@@ -94,7 +94,7 @@ Select an image based on your machine type and start the Docker image on your no
 
 === "A2 series"
 
-    Start the docker image on each node.
+    Start the Docker image on each node.
 
     ```bash
     # Use the DSpark image for the A2 example in Section 5.1.
@@ -115,7 +115,7 @@ After a successful docker run, you can verify the running container service by e
 
 ### 4.2 Source Code Installation
 
-If you don't want to use the docker image as above, you can also build all from source:
+If you don't want to use the Docker image as above, you can also build all from source:
 
 - Install `vllm-ascend` from source, refer to [installation](../../getting_started/installation.md).
 
@@ -204,7 +204,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --quantization ascend \
         --port 8000 \
         --block-size 32 \
-        --attention_config.indexer_kv_dtype int8 \
+        --attention_config.indexer_kv_dtype auto \
         --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --additional-config '{
@@ -249,7 +249,7 @@ Single-node deployment completes both Prefill and Decode within the same node. T
         --quantization ascend \
         --port 8000 \
         --block-size 128 \
-        --attention_config.indexer_kv_dtype int8 \
+        --attention_config.indexer_kv_dtype auto \
         --speculative-config '{"method": "dspark", "num_speculative_tokens": 7, "enforce_eager": true}'  \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
     ```
@@ -804,7 +804,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --speculative-config '{"num_speculative_tokens": 5,"method": "dspark","enforce_eager": true}' \
                 --trust-remote-code \
                 --block-size 32 \
-                --attention_config.indexer_kv_dtype int8 \
+                --attention_config.indexer_kv_dtype auto \
                 --tokenizer-mode deepseek_v4 \
                 --tool-call-parser deepseek_v4 \
                 --enable-auto-tool-choice \
@@ -868,7 +868,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
                 --max-num-seqs 60 \
                 --async-scheduling \
                 --block-size 32 \
-                --attention_config.indexer_kv_dtype int8 \
+                --attention_config.indexer_kv_dtype auto \
                 --no-disable-hybrid-kv-cache-manager \
                 --no-enable-prefix-caching \
                 --trust-remote-code \
@@ -1047,7 +1047,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
       --enforce-eager \
       --quantization ascend \
       --tokenizer-mode deepseek_v4 \
-      --attention_config.indexer_kv_dtype int8 \
+      --attention_config.indexer_kv_dtype auto \
       --tool-call-parser deepseek_v4 \
       --enable-auto-tool-choice \
       --reasoning-parser deepseek_v4 \
@@ -1122,7 +1122,7 @@ The following sections describe multi-node PD separation deployment on Atlas 800
         --async-scheduling \
         --block-size 32 \
         --served-model-name dsv4 \
-        --attention_config.indexer_kv_dtype int8 \
+        --attention_config.indexer_kv_dtype auto \
         --no-enable-prefix-caching \
         --no-disable-hybrid-kv-cache-manager \
         --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
@@ -1223,7 +1223,14 @@ This section provides PD separation deployment examples with a KV Cache Pool for
         ock.mmc.local_service.max.dram.size = 2048GB
         ```
 
-        Use `device_urma` for 950DT products Device UB. For UBOE, replace it with `device_uboe`. Both roles must connect to the same MetaService and ConfigStore. `world_size` is the maximum number of LocalServices supported by the pool; it is not the number of NPUs used by this example.
+        Use `device_urma` for Device UB. For UBoE, check the
+        [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+        for your server model. On supported UBoE systems, use `device_uboe` with
+        MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+        `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+        starting both Prefill and Decode processes on the same node.
+
+        Both roles must connect to the same MetaService and ConfigStore. `world_size` is the maximum number of LocalServices supported by the pool; it is not the number of NPUs used by this example.
 
         This example uses the embedded LocalService mode. Each vLLM process initializes a LocalService by loading `mmc-local.conf` from `MMC_LOCAL_CONFIG_PATH`. Therefore, `ock.mmc.local_service.dram.size` must be greater than `0GB`. Do not start a separate standalone LocalService when using this configuration.
 
@@ -1693,7 +1700,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --speculative-config '{"num_speculative_tokens": 5,"method": "dspark","enforce_eager": true}' \
             --trust-remote-code \
             --block-size 32 \
-            --attention_config.indexer_kv_dtype int8 \
+            --attention_config.indexer_kv_dtype auto \
             --tokenizer-mode deepseek_v4 \
             --tool-call-parser deepseek_v4 \
             --enable-auto-tool-choice \
@@ -1795,7 +1802,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --max-num-seqs 60 \
             --async-scheduling \
             --block-size 32 \
-            --attention_config.indexer_kv_dtype int8 \
+            --attention_config.indexer_kv_dtype auto \
             --no-disable-hybrid-kv-cache-manager \
             --no-enable-prefix-caching \
             --trust-remote-code \
@@ -2122,7 +2129,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           --enforce-eager \
           --quantization ascend \
           --tokenizer-mode deepseek_v4 \
-          --attention_config.indexer_kv_dtype int8 \
+          --attention_config.indexer_kv_dtype auto \
           --tool-call-parser deepseek_v4 \
           --enable-auto-tool-choice \
           --reasoning-parser deepseek_v4 \
@@ -2231,7 +2238,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
           --enforce-eager \
           --quantization ascend \
           --tokenizer-mode deepseek_v4 \
-          --attention_config.indexer_kv_dtype int8 \
+          --attention_config.indexer_kv_dtype auto \
           --tool-call-parser deepseek_v4 \
           --enable-auto-tool-choice \
           --reasoning-parser deepseek_v4 \
@@ -2343,7 +2350,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --async-scheduling \
             --block-size 32 \
             --served-model-name dsv4 \
-            --attention_config.indexer_kv_dtype int8 \
+            --attention_config.indexer_kv_dtype auto \
             --enable-prefix-caching \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
@@ -2458,7 +2465,7 @@ This section provides PD separation deployment examples with a KV Cache Pool for
             --async-scheduling \
             --block-size 32 \
             --served-model-name dsv4 \
-            --attention_config.indexer_kv_dtype int8 \
+            --attention_config.indexer_kv_dtype auto \
             --enable-prefix-caching \
             --no-disable-hybrid-kv-cache-manager \
             --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":128}' \
@@ -2587,6 +2594,7 @@ A: For 950PR&950DT products, the W4A4C8 weights of `DeepSeek-V4-Flash-0731` are 
 - **C8 (FP8 KV cache)**: C8 is a dynamic quantization applied to the KV cache during inference. On 950PR&950DT products, the KV cache is quantized to FP8 (not INT8). It is unrelated to the parameters stored in the weight checkpoint and is controlled only by the serving configuration. DeepSeek-V4-Flash and DeepSeek-V4-Pro share exactly the same C8 scheme:
     - **Attention KV cache** (FP8 by default on 950PR&950DT products; switch back to BF16 with `--kv-cache-dtype bfloat16`): the compressed KV latent, which serves as both K and V, is dynamically quantized per 64-element tile to FP8 (E4M3) with a shared E8M0 scale per tile; the RoPE part of the KV cache stays in BF16, and Q is not quantized.
     - **Indexer cache** (enabled with `--attention_config.indexer_kv_dtype fp8`): both indexer Q and K are first rotated by a Hadamard matrix to spread outliers, and then dynamically quantized per token to FP8 (E4M3) with per-token FP32 scales.
+    - **MXFP4 indexer cache** (optional on 950PR&950DT products, enabled with `--attention_config.indexer_kv_dtype mxfp4`): the same rotated indexer Q and K use the microscaling FP4 format instead — packed E2M1 values with one E8M0 scale per 32 elements. Each row shrinks from 132 to 68 bytes, while the page keeps the compressed-state size so the cache stays in the same KV cache group and the total KV capacity is unchanged; top-k selection follows the same TND/PA_BBND contract as the FP8 path. `auto` still selects FP8, A2/A3 do not support this option, and both PD roles must use the same value.
 
 For W4A4C8 accuracy scores, see [Accuracy Evaluation](#7-accuracy-evaluation).
 

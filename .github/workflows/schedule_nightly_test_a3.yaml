@@ -244,12 +244,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_branch }}
+          sparse-checkout: .github
 
       - name: Checkout PR code
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           sparse-checkout: .github/workflows/configs/
           path: ./pr
@@ -257,6 +260,7 @@ jobs:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
           sparse-checkout: tools/profiling
@@ -383,7 +387,7 @@ jobs:
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
       aop_multi_enabled: ${{ inputs.aop_enabled && !(needs.setup-vars.outputs.run_on_recipe == 'true' && matrix.test_config['run-on-recipe'] == true) }}
-      testcase_timeout: 120
+      testcase_timeout: ${{ matrix.test_config.testcase_timeout || 120 }}
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
       bisect_good_commit: ${{ fromJSON(inputs.bisect_args_json || '{}').good_commit || '' }}

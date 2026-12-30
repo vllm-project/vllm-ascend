@@ -207,8 +207,8 @@ def test_bf16_candidates_pack_and_global_topk_match_reference():
     [
         (8, 7, (1,)),
         (16, 15, (1,)),
-        (24, 1, (0, 23)),  # Both ends of the 24-bit mask.
-        (25, 1, (0, 24)),  # Extending the FP32 mask would lose bit 0.
+        (24, 1, (0, 23)),
+        (25, 1, (0, 24)),  # Padded lanes alias the last peer but must not count it twice.
     ],
 )
 def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, peers):
@@ -283,6 +283,16 @@ def test_owner_prefix_replay_uses_peer_activated_after_capture(world, owner, pee
         device_scores.copy_(scores)
         graph.replay()
         check(0)
+
+        # Move each peer's last winner across the first 64-entry segment
+        # boundary without changing the captured inputs' shapes.
+        for count in (63, 64, 65):
+            for peer in peers:
+                scores[peer, 0, 0, :count] = 2.0
+                scores[peer, 0, 0, count:candidates_per_peer] = 0.0
+            device_scores.copy_(scores)
+            graph.replay()
+            check(topk - count * len(peers))
 
         for peer in peers:
             ids[peer].fill_(-1)

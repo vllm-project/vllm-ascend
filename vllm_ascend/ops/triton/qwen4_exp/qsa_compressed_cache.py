@@ -52,7 +52,7 @@ def _quantize_compressed_segments(lo, hi, tail):
     return lo, hi, tail, scale
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("num_requests",))
 def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -64,6 +64,8 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
     logical_positions_ptr,
     compressed_slots_ptr,
     source_row_map_ptr,
+    raw_slots_ptr,
+    COMMIT_STATE: tl.constexpr,
     stride_raw_row,
     stride_raw_dim,
     stride_raw_positions_row,
@@ -246,6 +248,35 @@ def _compress_qsa_groups_norm_mrope_store_segments_kernel(
         tl.store(destination + (half + HALF_ROPE) * compressed_stride_dim, hi)
         tl.store(destination + (tl.arange(0, TAIL_DIM) + ROPE_DIM) * compressed_stride_dim, tail)
 
+    if COMMIT_STATE:
+        req = tl.load(token_to_req_ptr + row)
+        req_ok = (req >= 0) & (req < num_requests)
+        start = tl.load(query_start_loc_ptr + req, mask=req_ok, other=0)
+        end = tl.load(query_start_loc_ptr + req + 1, mask=req_ok, other=0)
+        span_ok = req_ok & (row >= start) & (row < end) & (end <= num_rows)
+        chunk_pos = tl.load(logical_positions_ptr + row, mask=span_ok, other=-1) - (row - start)
+        owner = tl.minimum(start + COMPRESS_RATIO - 1 - chunk_pos % COMPRESS_RATIO, end - 1)
+        if span_ok & (chunk_pos >= 0) & (row == owner):
+            tl.debug_barrier()
+            dims = tl.arange(0, HEAD_DIM)
+            state_cap = num_compressor_state_blocks * COMPRESSOR_STATE_SIZE
+            for off in range(tl.minimum(end - start, COMPRESSOR_STATE_SIZE)):
+                tok = end - 1 - off
+                dest = tl.load(raw_slots_ptr + tok).to(tl.int64)
+                if (dest >= 0) & (dest < state_cap):
+                    blk = dest // COMPRESSOR_STATE_SIZE
+                    idx = dest % COMPRESSOR_STATE_SIZE
+                    key_dst = compressor_state_cache_ptr + blk * stride_compressor_state_block
+                    key_src = raw_keys_ptr + tok * stride_raw_row
+                    tl.store(
+                        key_dst + idx * stride_compressor_state_token + dims * stride_compressor_state_dim,
+                        tl.load(key_src + dims * stride_raw_dim),
+                    )
+                    pos_dst = rope_cache_ptr + blk * stride_rope_block + idx * stride_rope_token
+                    pos_src = raw_positions_ptr + tok * stride_raw_positions_row
+                    for axis in tl.static_range(3):
+                        tl.store(pos_dst + axis * stride_rope_dim, tl.load(pos_src + axis * stride_raw_positions_dim))
+
 
 def try_qsa_compress_groups_norm_rope_store(
     raw_keys: torch.Tensor,
@@ -265,6 +296,7 @@ def try_qsa_compress_groups_norm_rope_store(
     source_row_map: torch.Tensor | None = None,
     packed_payload: torch.Tensor | None = None,
     compressed_scale_cache: torch.Tensor | None = None,
+    raw_slots: torch.Tensor | None = None,
 ) -> bool:
     """Launch ratio-four compression with BF16 or FP8 cache storage, returning False for fallback."""
     rows = token_to_req.numel()
@@ -375,6 +407,18 @@ def try_qsa_compress_groups_norm_rope_store(
     else:
         rope_cache = compressor_state_cache
 
+    if raw_slots is not None and (
+        not quantized
+        or not load_rope_positions
+        or packed_payload is not None
+        or source_row_map is not None
+        or raw_slots.shape != (rows,)
+        or raw_slots.stride(0) != 1
+        or raw_slots.device != raw_keys.device
+        or raw_slots.dtype not in (torch.int32, torch.int64)
+        or source_rows < rows
+    ):
+        return False
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
     raw_position_dim_stride = raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)
     _compress_qsa_groups_norm_mrope_store_segments_kernel[(rows,)](
@@ -388,6 +432,8 @@ def try_qsa_compress_groups_norm_rope_store(
         logical_positions,
         compressed_slots,
         source_row_map_arg,
+        raw_slots if raw_slots is not None else token_to_req,
+        raw_slots is not None,
         raw_keys.stride(0),
         raw_keys.stride(2),
         raw_positions.stride(0),

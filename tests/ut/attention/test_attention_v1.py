@@ -253,7 +253,7 @@ class TestAscendAttentionMetadataBuilder(TestBase):
         self.assertIs(unpadded_metadata.pcp_context, common_attn_metadata.pcp_context)
         self.assertEqual(unpadded_metadata.pcp_cache_group_idx, 3)
         self.assertTrue(unpadded_metadata.pcp_partitioned)
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             draft = common_attn_metadata.replace(pcp_context=None)
             self.assertFalse(draft.pcp_partitioned)
             dummy = draft.replace(pcp_partitioned=True)

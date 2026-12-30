@@ -36,15 +36,11 @@ class TestBatchInvariant:
         x.dtype = dtype
         expected = MagicMock(spec=torch.Tensor)
 
-        with patch.object(
-            batch_invariant.torch.ops.batch_invariant_ops,
-            "npu_reduce_sum_batch_invariant",
-            return_value=expected,
-            create=True,
-        ) as mock_reduce:
+        with patch.object(batch_invariant, "batch_invariant_ops", create=True) as ops:
+            ops.npu_reduce_sum_batch_invariant.return_value = expected
             result = batch_invariant.reduce_sum(x, dim=-1, keepdim=True)
 
-        mock_reduce.assert_called_once_with(x, -1, True)
+        ops.npu_reduce_sum_batch_invariant.assert_called_once_with(x, -1, True)
         assert result is expected
 
     @patch("vllm_ascend.batch_invariant.HAS_TRITON", False)
@@ -73,16 +69,12 @@ class TestBatchInvariant:
 
         with (
             patch("vllm_ascend.batch_invariant.torch_sum", return_value=expected) as native_sum,
-            patch.object(
-                batch_invariant.torch.ops.batch_invariant_ops,
-                "npu_reduce_sum_batch_invariant",
-                create=True,
-            ) as custom_sum,
+            patch.object(batch_invariant, "batch_invariant_ops", create=True) as ops,
         ):
             result = batch_invariant.reduce_sum(x, dim=dim, keepdim=keepdim)
 
         native_sum.assert_called_once_with(x, dim, keepdim)
-        custom_sum.assert_not_called()
+        ops.npu_reduce_sum_batch_invariant.assert_not_called()
         assert result is expected
 
     def test_override_envs_for_invariance(self):

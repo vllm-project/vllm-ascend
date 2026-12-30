@@ -79,24 +79,22 @@ GBSA decode uses logical head dimension 192 or 256 for metadata, attention scali
 Its mode 4 takes E8M0 scales for every group of 32 Q/K channels and a calibrated scale for each V channel.
 The V scale is constant across tokens and repeated in each page's scale storage.
 
-`quantize_qsa_mxfp4` packs Q/K for GBSA and LightningIndexerV2 at head widths 128, 192, and 256.
-It computes one E8M0 exponent per 32 values using ModelSlim FA3's
-`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, including rounding intermediate results to the input dtype.
-It writes contiguous E2M1 bytes and E8M0 scales shaped `[..., D/64, 2]`.
-For every nonempty `[T, 4, 128]` indexer query, one iteration packs the four contiguous heads of a
-token with `DIM=512`. Each head contains four complete 32-channel groups, so this preserves the
-per-head byte order and scales. Other shapes use the individual head width. The packing kernel
-specializes on the tile width. The packer and both cache writers keep the row count dynamic,
-including single-token decode.
-The three MXFP4 kernels cap their one-dimensional grids at
-the vector core count and process remaining rows in grid strides. This also works on backends without
-automatic grid mapping. Finite FP16 maxima that overflow during division use the exponent of 2^16.
+`quantize_qsa_mxfp4` packs GBSA and LightningIndexerV2 queries at head widths 128, 192, and 256.
+It calls CANN DynamicMxQuantV3 with `scale_alg=2`, `dst_type_max=7.0`, and `round_mode="round"`.
+Each group of 32 values shares an exponent. The outputs are E2M1 bytes and E8M0 scales
+shaped `[..., D/64, 2]`. Empty queries skip the operator.
+
+Both Triton cache writers retain ModelSlim FA3 key scales. They compute
+`floor(log2(amax * 8/7 + 9.6e-7)) - 2`, rounding intermediate results to the input dtype.
+This can select a different scale from the CANN query path at a group boundary.
+Both writers keep the row count dynamic and use grid strides capped at the vector core count.
+Finite FP16 maxima that overflow during division use the exponent of 2^16.
 
 `store_qsa_mxfp4_kv` quantizes K and V directly into the cache in one launch. Each iteration handles one
 token and KV head, skips invalid slots, and writes packed K, packed V and E8M0 key scales using each
 destination's strides. V uses the checkpoint's per-channel inverse scale and rounds E2M1 midpoint ties
 away from zero. The original floating-point rows remain available to Union prefill.
-`store_mxfp4_indexer_keys` uses the same Q/K rounding to write compressed D128 keys and four E8M0
+`store_mxfp4_indexer_keys` uses the same key rounding to write compressed D128 keys and four E8M0
 scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
 
 Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
