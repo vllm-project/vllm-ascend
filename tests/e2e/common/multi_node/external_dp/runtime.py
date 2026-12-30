@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +77,7 @@ RankProcess = tuple[subprocess.Popen, RankInfo, Path]
 
 
 class ExternalDPKVPoolManager:
-    """Common lifecycle for a KV pool service running on node 0."""
+    """Common lifecycle for a KV pool service on one cluster node."""
 
     def __init__(
         self,
@@ -91,6 +91,7 @@ class ExternalDPKVPoolManager:
         self.current_node_index = current_node_index
         self.log_root = log_root
         self.kill_process_group = kill_process_group
+        self.service_node = PRIMARY_NODE_INDEX
         self.process: subprocess.Popen | None = None
         self.server_envs: dict[str, str] = {}
 
@@ -108,11 +109,11 @@ class ExternalDPKVPoolManager:
 
     @property
     def service_host(self) -> str:
-        return self.config.cluster_ips[PRIMARY_NODE_INDEX]
+        return self.config.cluster_ips[self.service_node]
 
     def start(self) -> None:
         self._write_config()
-        if self.current_node_index == PRIMARY_NODE_INDEX:
+        if self.current_node_index == self.service_node:
             self._start_service()
         self._wait_ready()
 
@@ -140,7 +141,7 @@ class ExternalDPKVPoolManager:
                 except OSError:
                     pass
             if not pending_ports:
-                logger.info("%s KV pool ready on node 0", self.pool_type)
+                logger.info("%s KV pool ready on node %d", self.pool_type, self.service_node)
                 return
             time.sleep(1)
         raise TimeoutError(
@@ -291,10 +292,14 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         runtime_dir = self.log_root / f"node-{self.current_node_index}" / "runtime"
         self.meta_config_path = (runtime_dir / "mmc-meta.conf").resolve()
         self.local_config_path = (runtime_dir / "mmc-local.conf").resolve()
+        provider_node = self.memcache_config.standalone_node_index
+        if provider_node is not None:
+            self.service_node = provider_node
+            run_provider = provider_node == self.current_node_index
+        else:
+            run_provider = get_current_hardware_profile().memcache_requires_standalone
         self.standalone_config_path = (
-            self.local_config_path.with_name("mmc-local-standalone.conf")
-            if get_current_hardware_profile().memcache_requires_standalone
-            else None
+            self.local_config_path.with_name("mmc-local-standalone.conf") if run_provider else None
         )
         self._provider_stack = ExitStack()
 
@@ -309,7 +314,11 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         super().start()
         if self.standalone_config_path is not None:
             self._provider_stack.enter_context(
-                utils.run_standalone_memcache(self.standalone_config_path, KV_POOL_READY_TIMEOUT_SECONDS)
+                utils.run_standalone_memcache(
+                    self.standalone_config_path,
+                    KV_POOL_READY_TIMEOUT_SECONDS,
+                    self.memcache_config.config.get("provider_env"),
+                )
             )
 
     def cleanup(self) -> None:
@@ -422,7 +431,7 @@ class ServerCommandBuilder:
             )
             for arg in template.server_cmd_template
         ]
-        cmd = ["vllm", "serve", self.config.model, *rendered_args]
+        cmd = ["vllm", "serve", template.model or self.config.model, *rendered_args]
         spec = ProfileSpec.from_env()
         if spec.enabled:
             cmd = configure_profiler_command(cmd, profile_instance_for_rank(rank), spec)
@@ -582,10 +591,7 @@ class ExternalDPServerManager:
         try:
             for rank in launch_ranks:
                 template = self.config.launch_templates[rank.node_index]
-                template = type(template)(
-                    envs={**template.envs, **self.dist_envs, **self.extra_envs},
-                    server_cmd_template=template.server_cmd_template,
-                )
+                template = replace(template, envs={**template.envs, **self.dist_envs, **self.extra_envs})
                 server_cmd = self.command_builder.build(rank, template)
                 log_file = self._rank_log_file(rank)
                 logger.info(

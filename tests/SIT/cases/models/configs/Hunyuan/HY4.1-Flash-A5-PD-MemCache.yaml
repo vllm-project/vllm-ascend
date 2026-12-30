@@ -1,0 +1,357 @@
+# /nightly HY4.1-Flash-A5-PD-MemCache --vllm-ref main
+test_name: HY4.1-Flash-A5-PD-MemCache
+model: Eco-Tech/Hy4.1-flash-w4a8c8-mxfp
+num_nodes: 2
+npu_per_node: 8
+dp_load_balancing: external
+routing:
+  type: disaggregated_prefill
+  backend: motor
+  groups:
+    prefiller: [1]
+    decoder: [0]
+
+config:
+  # Motor runs on node 0 alongside Decode.
+  - node_index: 0
+    port_start: 19200
+    dp_rpc_port: 25645
+    dp_size: 8
+    dp_size_local: 8
+    dp_rank_start: 0
+    tp_size: 1
+    dp_address: 127.0.0.1
+  - node_index: 1
+    port_start: 19100
+    dp_rpc_port: 25644
+    dp_size: 4
+    dp_size_local: 4
+    dp_rank_start: 0
+    tp_size: 1
+    dp_address: 127.0.0.1
+
+# Only Prefill hosts the metadata service and the 32 GiB DRAM provider.
+kv_pool:
+  type: memcache
+  standalone_node_index: 1
+  standalone_dram_size: 32GB
+  meta_service_port: 50381
+  config_store_port: 50382
+  config:
+    meta:
+      ock.mmc.meta_service.metrics_url: http://${NODE_1_IP}:50383
+      ock.mmc.log_level: info
+      ock.mmc.log_output_target: screen
+    local:
+      ock.mmc.local_service.protocol: device_urma
+      ock.mmc.local_service.world_size: 64
+      ock.mmc.local_service.max.dram.size: 32GB
+      ock.mmc.local_service.hbm.size: 0GB
+      ock.mmc.local_service.dram.size: 0GB
+      ock.mmc.local_service.storage.enabled: false
+    provider_env:
+      ASCEND_RT_VISIBLE_DEVICES: '0'
+      ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+      ACL_OP_INIT_MODE: '2'
+      MF_CONFIG_STORE_PORT_START: '42000'
+      MF_CONFIG_STORE_PORT_END: '43000'
+      MF_DEVICE_URMA_ENABLE_UBOE: '1'
+
+env_common: &env_common
+  VLLM_USE_MODELSCOPE: 'true'
+  VLLM_HOST_IP: ${LOCAL_IP}
+  HCCL_IF_IP: ${LOCAL_IP}
+  ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+  MF_CONFIG_STORE_PORT_START: '42000'
+  MF_CONFIG_STORE_PORT_END: '43000'
+  MF_DEVICE_URMA_ENABLE_UBOE: '1'
+  HCCL_BUFFSIZE: '1024'
+  HCCL_CONNECT_TIMEOUT: '180'
+  HCCL_OP_EXPANSION_MODE: CCU_MS
+  HCCL_USE_NET_LAYER: '0'
+  ACL_OP_INIT_MODE: '2'
+  VLLM_USE_RUST_FRONTEND: '0'
+  VLLM_USE_FASTOKENS: '1'
+  PYTHONHASHSEED: '0'
+  PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+  ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+
+templates:
+  - node_index: 0
+    envs:
+      <<: *env_common
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
+      HCCL_IF_BASE_PORT: '47${DP_RANK}00'
+    server_cmd_template:
+      - --host
+      - ${LOCAL_IP}
+      - --port
+      - ${PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --pipeline-parallel-size
+      - ${PP_SIZE}
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-size-local
+      - '1'
+      - --data-parallel-external-lb
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --api-server-count
+      - '1'
+      - --device-ids
+      - ${VISIBLE_DEVICES}
+      - --served-model-name
+      - ${MODEL}
+      - --tool-call-parser
+      - hy_v4
+      - --reasoning-parser
+      - hy_v4
+      - --enable-auto-tool-choice
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --max-num-seqs
+      - '128'
+      - --max-model-len
+      - '1048576'
+      - --max-num-batched-tokens
+      - '4096'
+      - --enable-expert-parallel
+      - --trust-remote-code
+      - --limit-mm-per-prompt
+      - '{"image":1,"video":0}'
+      - --quantization
+      - ascend
+      - --dtype
+      - bfloat16
+      - --kv-cache-dtype
+      - fp8
+      - --attention_config.indexer_kv_dtype
+      - fp8
+      - --gpu-memory-utilization
+      - '0.85'
+      - --enable-prefix-caching
+      - --no-disable-hybrid-kv-cache-manager
+      - --seed
+      - '1024'
+      - --cudagraph-metrics
+      - --compilation-config
+      - '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      - --speculative-config
+      - '{"method":"dfly","num_speculative_tokens":5}'
+      - --kv-transfer-config
+      - >-
+        {
+          "kv_connector": "MultiConnector",
+          "kv_role": "kv_consumer",
+          "engine_id": "hy41-decode",
+          "kv_load_failure_policy": "fail",
+          "kv_connector_extra_config": {
+            "connectors": [
+              {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_consumer",
+                "kv_port": 32100,
+                "kv_connector_extra_config": {
+                  "prefill": {
+                    "tp_size": 1,
+                    "dp_size": 4,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
+                  },
+                  "decode": {
+                    "tp_size": 1,
+                    "dp_size": 8,
+                    "pcp_size": 1,
+                    "dcp_size": 1
+                  },
+                  "transfer_backend": "memfabric",
+                  "memfabric_transfer_protocol": "device_urma"
+                },
+                "kv_buffer_device": "npu"
+              },
+              {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_consumer",
+                "kv_connector_extra_config": {
+                  "backend": "memcache",
+                  "use_layerwise": false,
+                  "enable_lookup": false,
+                  "save_decode_cache": false
+                }
+              }
+            ]
+          }
+        }
+      - --additional-config
+      - '{"enable_mlapo":false,"enable_fused_mc2":0,"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":false},"scheduler_config":{"recompute_scheduler_enable":true}}'
+  - node_index: 1
+    model: Eco-Tech/Hy4.1-flash-w4a4c8-mxfp4
+    envs:
+      <<: *env_common
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3'
+      HCCL_IF_BASE_PORT: '48${DP_RANK}00'
+    server_cmd_template:
+      - --host
+      - ${LOCAL_IP}
+      - --port
+      - ${PORT}
+      - --tensor-parallel-size
+      - ${TP_SIZE}
+      - --prefill-context-parallel-size
+      - ${CP_SIZE}
+      - --pipeline-parallel-size
+      - ${PP_SIZE}
+      - --data-parallel-size
+      - ${DP_SIZE}
+      - --data-parallel-size-local
+      - '1'
+      - --data-parallel-external-lb
+      - --data-parallel-rank
+      - ${DP_RANK}
+      - --data-parallel-address
+      - ${DP_ADDRESS}
+      - --data-parallel-rpc-port
+      - ${DP_RPC_PORT}
+      - --api-server-count
+      - '1'
+      - --device-ids
+      - ${VISIBLE_DEVICES}
+      - --served-model-name
+      - ${MODEL}
+      - --tool-call-parser
+      - hy_v4
+      - --reasoning-parser
+      - hy_v4
+      - --enable-auto-tool-choice
+      - --engram-config
+      - '{"cpu_offload":true,"dp_shared_memory":true}'
+      - --max-num-seqs
+      - '128'
+      - --max-model-len
+      - '1048576'
+      - --max-num-batched-tokens
+      - '4096'
+      - --enable-expert-parallel
+      - --trust-remote-code
+      - --limit-mm-per-prompt
+      - '{"image":1,"video":0}'
+      - --quantization
+      - ascend
+      - --dtype
+      - bfloat16
+      - --kv-cache-dtype
+      - fp8
+      - --attention_config.indexer_kv_dtype
+      - fp8
+      - --gpu-memory-utilization
+      - '0.85'
+      - --enable-prefix-caching
+      - --no-disable-hybrid-kv-cache-manager
+      - --enforce-eager
+      - --compilation-config
+      - '{"mode":0,"cudagraph_mode":"NONE"}'
+      - --seed
+      - '1024'
+      - --kv-transfer-config
+      - >-
+        {
+          "kv_connector": "MultiConnector",
+          "kv_role": "kv_producer",
+          "engine_id": "hy41-prefill",
+          "kv_load_failure_policy": "fail",
+          "kv_connector_extra_config": {
+            "connectors": [
+              {
+                "kv_connector": "MooncakeConnectorV2",
+                "kv_role": "kv_producer",
+                "kv_port": 32000,
+                "kv_connector_extra_config": {
+                  "prefill": {
+                    "tp_size": 1,
+                    "dp_size": 4,
+                    "pp_size": 1,
+                    "pcp_size": 1,
+                    "dcp_size": 1
+                  },
+                  "decode": {
+                    "tp_size": 1,
+                    "dp_size": 8,
+                    "pcp_size": 1,
+                    "dcp_size": 1
+                  },
+                  "transfer_backend": "memfabric",
+                  "memfabric_transfer_protocol": "device_urma"
+                },
+                "kv_buffer_device": "npu"
+              },
+              {
+                "kv_connector": "AscendStoreConnector",
+                "kv_role": "kv_producer",
+                "kv_connector_extra_config": {
+                  "backend": "memcache",
+                  "use_layerwise": true,
+                  "enable_lookup": true,
+                  "save_decode_cache": false
+                }
+              }
+            ]
+          }
+        }
+      - --additional-config
+      - '{"enable_mlapo":false,"enable_fused_mc2":0,"multistream_overlap_shared_expert":true,"enable_flashcomm1":false,"ascend_compilation_config":{"enable_npugraph_ex":false},"enable_shared_expert_dp":true}'
+
+# Reset the worker caches directly. Motor does not own the rank caches.
+benchmarks:
+  reset_before_perf: &reset
+    case_type: curl_cmd
+    cmds:
+      - |
+        python3 - <<'PY'
+        from urllib.request import Request, urlopen
+        from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
+        for rank in RankResolver(ExternalDPConfigLoader.from_yaml()).resolve():
+            with urlopen(Request(f"http://{rank.host}:{rank.port}/reset_prefix_cache", method="POST"), timeout=60) as response:
+                assert response.status == 200
+        PY
+  perf_4k_200:
+    case_type: performance
+    dataset_conf: synthetic/synthetic_gen_tokenid
+    request_conf: vllm_api_stream_chat
+    num_prompts: 32
+    max_out_len: 200
+    batch_size: 8
+    request_rate: 0
+    temperature: 0
+    seed: 42
+    ignore_eos: true
+    synthetic_config:
+      input_len: 4096
+      prefix_len: 2048
+    # Collect throughput before setting a hardware regression baseline.
+    baseline: 1
+    threshold: 0.95
+  reset_before_accuracy: *reset
+  gsm8k_first100:
+    case_type: accuracy
+    dataset_path: vllm-ascend/gsm8k
+    dataset_path_local: /root/.cache/modelscope/hub/datasets/vllm-ascend/gsm8k
+    request_conf: vllm_api_general_chat
+    dataset_conf: gsm8k/gsm8k_gen_4_shot_cot_str
+    num_prompts: 100
+    max_out_len: 4096
+    batch_size: 16
+    temperature: 0
+    seed: 42
+    # Smoke gate only. Require at least one correct answer before calibration.
+    verify_mode: ge
+    baseline: 1.0
+    threshold: 0.0

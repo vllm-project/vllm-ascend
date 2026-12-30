@@ -7,6 +7,7 @@ import regex as re
 
 from tests.e2e.common.kv_pool.config import (
     KVPoolConfig,
+    MemcacheKVPoolConfig,
     parse_kv_pool_config,
     validate_kv_pool_config,
 )
@@ -93,6 +94,8 @@ class NodeTemplate:
 
     envs: dict[str, Any]
     server_cmd_template: list[str]
+    # Optional node checkpoint. The top-level model remains the shared API name.
+    model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -410,6 +413,7 @@ class ExternalDPConfigLoader:
                 raise TypeError(f"templates[{index}].server_cmd_template must be a list")
             templates.append(
                 NodeTemplate(
+                    model=raw_template.get("model"),
                     envs=dict(envs),
                     server_cmd_template=[str(arg) for arg in server_cmd_template],
                 )
@@ -511,6 +515,12 @@ class ExternalDPConfigLoader:
         if kv_pool is None:
             return
         validate_kv_pool_config(kv_pool)
+        if isinstance(kv_pool, MemcacheKVPoolConfig) and kv_pool.standalone_node_index is not None:
+            index = kv_pool.standalone_node_index
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < config.num_nodes:
+                raise ValueError("kv_pool.standalone_node_index must identify a cluster node")
+            if not kv_pool.standalone_dram_size:
+                raise ValueError("A dedicated MemCache provider requires kv_pool.standalone_dram_size")
 
 
 class RankResolver:
