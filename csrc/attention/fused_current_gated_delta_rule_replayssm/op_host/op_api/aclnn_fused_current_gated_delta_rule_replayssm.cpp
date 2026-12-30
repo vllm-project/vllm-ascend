@@ -87,16 +87,24 @@ static bool CheckFusedTensorShape(const aclTensor *t, const char *name,
 
 static const aclTensor *PreserveInner3D(const aclTensor *t, aclOpExecutor *exec)
 {
-    if (IsContiguous(t)) {
-        const auto &stShape = (t->GetViewOffset() == 0) ? t->GetViewShape() : t->GetStorageShape();
-        return exec->CreateView(t, t->GetViewShape(), stShape, t->GetViewStrides(), t->GetViewOffset());
-    }
     const auto &sh = t->GetViewShape();
+    if (IsContiguous(t)) {
+        const auto &stShape = (t->GetViewOffset() == 0) ? sh : t->GetStorageShape();
+        auto canonStrides = t->GetViewStrides();
+        if (canonStrides.size() == 3) {
+            canonStrides[0] = sh.GetDim(1) * sh.GetDim(2);
+            canonStrides[1] = sh.GetDim(2);
+            canonStrides[2] = 1;
+        }
+        return exec->CreateView(t, sh, stShape, canonStrides, t->GetViewOffset());
+    }
     const auto &st = t->GetViewStrides();
     constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
-    if (sh.GetDimNum() == 3 && st.size() == 3 && st[2] == 1 && st[1] == sh.GetDim(2) &&
-        st[0] >= sh.GetDim(1) * sh.GetDim(2) &&
-        (static_cast<uint64_t>(st[0] - sh.GetDim(2)) * sizeof(uint16_t)) <= kMaxU32) {
+    const int64_t minS0 = sh.GetDim(1) * sh.GetDim(2);
+    const int64_t effS0 = (sh.GetDim(0) == 1) ? minS0 : st[0];
+    if (sh.GetDimNum() == 3 && st.size() == 3 && (sh.GetDim(2) == 1 || st[2] == 1) &&
+        (sh.GetDim(1) == 1 || st[1] == sh.GetDim(2)) && effS0 >= minS0 &&
+        (static_cast<uint64_t>(effS0 - 1) * sizeof(uint16_t)) <= kMaxU32) {
         return exec->CreateView(t, sh, t->GetStorageShape(), st, t->GetViewOffset());
     }
     return l0op::Contiguous(t, exec);
@@ -104,15 +112,21 @@ static const aclTensor *PreserveInner3D(const aclTensor *t, aclOpExecutor *exec)
 
 static const aclTensor *PreserveInner2D(const aclTensor *t, aclOpExecutor *exec)
 {
-    if (IsContiguous(t)) {
-        const auto &stShape = (t->GetViewOffset() == 0) ? t->GetViewShape() : t->GetStorageShape();
-        return exec->CreateView(t, t->GetViewShape(), stShape, t->GetViewStrides(), t->GetViewOffset());
-    }
     const auto &sh = t->GetViewShape();
+    if (IsContiguous(t)) {
+        const auto &stShape = (t->GetViewOffset() == 0) ? sh : t->GetStorageShape();
+        auto canonStrides = t->GetViewStrides();
+        if (canonStrides.size() == 2) {
+            canonStrides[0] = sh.GetDim(1);
+            canonStrides[1] = 1;
+        }
+        return exec->CreateView(t, sh, stShape, canonStrides, t->GetViewOffset());
+    }
     const auto &st = t->GetViewStrides();
     constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
-    if (sh.GetDimNum() == 2 && st.size() == 2 && st[1] == 1 && st[0] >= sh.GetDim(1) &&
-        (static_cast<uint64_t>(st[0] - 1) * sizeof(uint16_t)) <= kMaxU32) {
+    const int64_t effS0 = (sh.GetDim(0) == 1) ? sh.GetDim(1) : st[0];
+    if (sh.GetDimNum() == 2 && st.size() == 2 && (sh.GetDim(1) == 1 || st[1] == 1) && effS0 >= sh.GetDim(1) &&
+        (static_cast<uint64_t>(effS0 - 1) * sizeof(uint16_t)) <= kMaxU32) {
         return exec->CreateView(t, sh, t->GetStorageShape(), st, t->GetViewOffset());
     }
     return l0op::Contiguous(t, exec);
@@ -248,7 +262,10 @@ static aclnnStatus CheckFusedParams(const FusedParams &p)
     const auto &stStrides = p.stateRef->GetViewStrides();
     if (stStrides.size() == 4) {
         const int64_t minS1 = dv * dk;
-        if (stStrides[3] != 1 || stStrides[2] != dk || stStrides[1] < minS1 || stStrides[0] < nv * stStrides[1]) {
+        const int64_t effS1 = (nv == 1) ? minS1 : stStrides[1];
+        const int64_t effS0 = (blockNum == 1) ? (nv * effS1) : stStrides[0];
+        if ((dk > 1 && stStrides[3] != 1) || (dv > 1 && stStrides[2] != dk) || effS1 < minS1 ||
+            effS0 < nv * effS1) {
             OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                     "state_ref strides invalid: [%ld, %ld, %ld, %ld] for nv=%ld dv=%ld dk=%ld.", stStrides[0],
                     stStrides[1], stStrides[2], stStrides[3], nv, dv, dk);

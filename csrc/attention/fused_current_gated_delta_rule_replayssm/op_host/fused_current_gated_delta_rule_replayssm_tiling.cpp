@@ -94,7 +94,10 @@ uint32_t ComputeFusedWorkMatElems(uint32_t dk, uint32_t vStep, uint32_t dotRowCh
     const uint32_t dotRows = std::min(alignVStep, dotRowChunk);
     const uint32_t dotElems = 2U * dotRows * compactK + REPEAT_LEN;
     const uint32_t brcbElems = alignVStep * FP32_PER_BLOCK;
-    return std::max(dotElems, brcbElems);
+    // FAST_GDN_FUSED RunInterleavedPreprocess batches up to 24 Gram+L2Norm rows (h0+h1 = 2 * 24 * 64 = 3072 floats).
+    constexpr uint32_t kFastGramMinElems = 2U * (TOKEN_CHUNK * (TOKEN_CHUNK + 2U)) * REPEAT_LEN;
+    const uint32_t minFastElems = (dk == 128U) ? kFastGramMinElems : 0U;
+    return std::max(std::max(dotElems, brcbElems), minFastElems);
 }
 
 uint64_t AlignPhase512(uint64_t offset, uint64_t phase256)
@@ -283,7 +286,7 @@ uint32_t SelectFusedVStep(uint32_t b, uint32_t nv, uint32_t dk, uint32_t dv, boo
     return bestV;
 }
 
-bool ExtractInner3DStride0(const gert::TilingContext *context, size_t idx, int64_t heads, int64_t dim,
+bool ExtractInner3DStride0(const gert::TilingContext *context, size_t idx, int64_t t, int64_t heads, int64_t dim,
                            const char *name, uint64_t &outStride0)
 {
     const uint64_t minStride0 = static_cast<uint64_t>(heads) * static_cast<uint64_t>(dim);
@@ -296,16 +299,18 @@ bool ExtractInner3DStride0(const gert::TilingContext *context, size_t idx, int64
     const int64_t s1 = stride->GetStride(1);
     const int64_t s2 = stride->GetStride(2);
     constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
-    if (s2 != 1 || s1 != dim || s0 < 0 || static_cast<uint64_t>(s0) < minStride0 ||
-        (static_cast<uint64_t>(s0 - dim) * sizeof(uint16_t)) > kMaxU32) {
+    const bool innerOk = (dim == 1 || s2 == 1) && (heads == 1 || s1 == dim);
+    const int64_t effS0 = (t == 1) ? static_cast<int64_t>(minStride0) : s0;
+    if (!innerOk || effS0 < 0 || static_cast<uint64_t>(effS0) < minStride0 ||
+        (static_cast<uint64_t>(effS0 - 1) * sizeof(uint16_t)) > kMaxU32) {
         OP_LOGE("FusedCurrentGatedDeltaRuleReplayssm", "Invalid %s strides: [%ld, %ld, %ld].", name, s0, s1, s2);
         return false;
     }
-    outStride0 = static_cast<uint64_t>(s0);
+    outStride0 = static_cast<uint64_t>(effS0);
     return true;
 }
 
-bool ExtractInner2DStride0(const gert::TilingContext *context, size_t idx, int64_t cols, const char *name,
+bool ExtractInner2DStride0(const gert::TilingContext *context, size_t idx, int64_t t, int64_t cols, const char *name,
                            uint64_t &outStride0, bool isOptional = false)
 {
     const uint64_t minStride0 = static_cast<uint64_t>(cols);
@@ -317,12 +322,13 @@ bool ExtractInner2DStride0(const gert::TilingContext *context, size_t idx, int64
     const int64_t s0 = stride->GetStride(0);
     const int64_t s1 = stride->GetStride(1);
     constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
-    if (s1 != 1 || s0 < 0 || static_cast<uint64_t>(s0) < minStride0 ||
-        (static_cast<uint64_t>(s0 - 1) * sizeof(uint16_t)) > kMaxU32) {
+    const int64_t effS0 = (t == 1) ? static_cast<int64_t>(minStride0) : s0;
+    if ((cols > 1 && s1 != 1) || effS0 < 0 || static_cast<uint64_t>(effS0) < minStride0 ||
+        (static_cast<uint64_t>(effS0 - 1) * sizeof(uint16_t)) > kMaxU32) {
         OP_LOGE("FusedCurrentGatedDeltaRuleReplayssm", "Invalid %s strides: [%ld, %ld].", name, s0, s1);
         return false;
     }
-    outStride0 = static_cast<uint64_t>(s0);
+    outStride0 = static_cast<uint64_t>(effS0);
     return true;
 }
 
@@ -542,7 +548,7 @@ ge::graphStatus FusedCurrentGatedDeltaRuleReplayssmTilingFunc(gert::TilingContex
             OP_LOGE("FusedCurrentGatedDeltaRuleReplayssm", "Shape mismatch for a, A_log, or dt_bias.");
             return ge::GRAPH_FAILED;
         }
-        if (!ExtractInner2DStride0(context, A_INDEX, nv, "a", aStride0, true)) {
+        if (!ExtractInner2DStride0(context, A_INDEX, t, nv, "a", aStride0, true)) {
             return ge::GRAPH_FAILED;
         }
     }
@@ -563,25 +569,28 @@ ge::graphStatus FusedCurrentGatedDeltaRuleReplayssmTilingFunc(gert::TilingContex
         const int64_t s1 = strideState->GetStride(1);
         const int64_t s2 = strideState->GetStride(2);
         const int64_t s3 = strideState->GetStride(3);
-        if (s2 != dk || s3 != 1 || s1 < 0 || s0 < 0 || static_cast<uint64_t>(s1) < minStateStride1 ||
-            static_cast<uint64_t>(s0) < static_cast<uint64_t>(nv) * static_cast<uint64_t>(s1)) {
+        const int64_t effS1 = (nv == 1) ? static_cast<int64_t>(minStateStride1) : s1;
+        const int64_t effS0 = (sBlockNum == 1) ? (nv * effS1) : s0;
+        if ((dv > 1 && s2 != dk) || (dk > 1 && s3 != 1) || effS1 < 0 || effS0 < 0 ||
+            static_cast<uint64_t>(effS1) < minStateStride1 ||
+            static_cast<uint64_t>(effS0) < static_cast<uint64_t>(nv) * static_cast<uint64_t>(effS1)) {
             OP_LOGE("FusedCurrentGatedDeltaRuleReplayssm",
                     "Invalid state strides: [%ld, %ld, %ld, %ld] for nv=%ld dv=%ld dk=%ld.", s0, s1, s2, s3, nv, dv,
                     dk);
             return ge::GRAPH_FAILED;
         }
-        stateStride0 = static_cast<uint64_t>(s0);
-        stateStride1 = static_cast<uint64_t>(s1);
+        stateStride0 = static_cast<uint64_t>(effS0);
+        stateStride1 = static_cast<uint64_t>(effS1);
     }
 
     uint64_t qStride0 = static_cast<uint64_t>(nk) * static_cast<uint64_t>(dk);
     uint64_t kStride0 = qStride0;
     uint64_t vStride0 = static_cast<uint64_t>(nv) * static_cast<uint64_t>(dv);
     uint64_t betaStride0 = static_cast<uint64_t>(nv);
-    if (!ExtractInner3DStride0(context, QUERY_INDEX, nk, dk, "query", qStride0) ||
-        !ExtractInner3DStride0(context, KEY_INDEX, nk, dk, "key", kStride0) ||
-        !ExtractInner3DStride0(context, VALUE_INDEX, nv, dv, "value", vStride0) ||
-        !ExtractInner2DStride0(context, BETA_INDEX, nv, "beta", betaStride0)) {
+    if (!ExtractInner3DStride0(context, QUERY_INDEX, t, nk, dk, "query", qStride0) ||
+        !ExtractInner3DStride0(context, KEY_INDEX, t, nk, dk, "key", kStride0) ||
+        !ExtractInner3DStride0(context, VALUE_INDEX, t, nv, dv, "value", vStride0) ||
+        !ExtractInner2DStride0(context, BETA_INDEX, t, nv, "beta", betaStride0)) {
         return ge::GRAPH_FAILED;
     }
 

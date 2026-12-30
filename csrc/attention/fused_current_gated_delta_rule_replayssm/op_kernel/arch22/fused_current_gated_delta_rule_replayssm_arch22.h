@@ -1051,10 +1051,14 @@ private:
     {
         if constexpr (FAST_GDN_FUSED) {
             constexpr uint8_t dstRepStride = static_cast<uint8_t>(128U / FP32_PER_BLOCK);
-            const uint8_t repeatTime = static_cast<uint8_t>(rows);
-            MulAddDst(dst, vec, rowScalars, REPEAT_LEN, repeatTime, {1, 1, 0, dstRepStride, 0, 1});
-            MulAddDst(dst[REPEAT_LEN], vec[REPEAT_LEN], rowScalars, REPEAT_LEN, repeatTime,
-                      {1, 1, 0, dstRepStride, 0, 1});
+            for (uint32_t j = 0U; j < rows; j += MAX_REPEAT_TIME) {
+                const uint8_t repeatTime = static_cast<uint8_t>(MinU32(MAX_REPEAT_TIME, rows - j));
+                const uint32_t dstOff = j * 128U;
+                const uint32_t scalarOff = j * FP32_PER_BLOCK;
+                MulAddDst(dst[dstOff], vec, rowScalars[scalarOff], REPEAT_LEN, repeatTime, {1, 1, 0, dstRepStride, 0, 1});
+                MulAddDst(dst[dstOff + REPEAT_LEN], vec[REPEAT_LEN], rowScalars[scalarOff], REPEAT_LEN, repeatTime,
+                          {1, 1, 0, dstRepStride, 0, 1});
+            }
         } else {
             const uint8_t dstRepStride = static_cast<uint8_t>(alignK_ / FP32_PER_BLOCK);
             for (uint32_t i = 0U; i < alignK_; i += REPEAT_LEN) {
@@ -1428,7 +1432,7 @@ private:
                     }
                     PipeBarrier<PIPE_V>();
                     const uint32_t brcbFloats = static_cast<uint32_t>(brcbRepeats) * REPEAT_LEN;
-                    if (FAST_GDN_FUSED || curTok * brcbFloats <= workMatElems_) {
+                    if (curTok * brcbFloats <= workMatElems_) {
                         // Batch all curTok Brcb broadcasts upfront with a single PipeBarrier!
                         for (uint32_t s = 0U; s < curTok; ++s) {
                             Brcb(workMatUb_[s * brcbFloats], vUb_[s * alignCurV], brcbRepeats, {1, FP32_PER_BLOCK});
@@ -1574,8 +1578,9 @@ private:
                         PipeBarrier<PIPE_V>();
                     }
                 }
-            } else if constexpr (!FAST_GDN_FUSED) {
-                if (needLoadCurK && hasGk_) {
+            }
+            if constexpr (!FAST_GDN_FUSED) {
+                if (needLoadCurK && hasGk_ && !doL2Norm && scale_ != 1.0f) {
                     Muls(qUb_, qUb_, scale_, curTok * ak);
                     PipeBarrier<PIPE_V>();
                 }

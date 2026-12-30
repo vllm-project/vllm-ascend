@@ -288,6 +288,9 @@ inline at::Tensor npu_fused_current_gated_delta_rule_replayssm_out_meta(
         use_qk_l2norm_in_kernel,
         use_gate_in_kernel,
         use_beta_sigmoid_in_kernel);
+    TORCH_CHECK(
+        out.sizes() == value.sizes() && out.scalar_type() == at::ScalarType::BFloat16,
+        "out must have the same shape as value and dtype bfloat16");
     return out;
 }
 
