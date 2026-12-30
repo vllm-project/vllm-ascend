@@ -75,13 +75,12 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
         if self._block_fused_kernel:
-            logger.info_once(
-                "Layer MMRS fused kernel blocked for %s: %s",
-                self.prefix,
+            block_reason = (
                 "disabled by enable_mmrs_fusion=false"
                 if not get_ascend_config().enable_mmrs_fusion
-                else "MegaMoe owns the AI CPU communication resources",
+                else "MegaMoe owns the AI CPU communication resources"
             )
+            logger.info_once("Layer MMRS fused kernel blocked for %s: %s", self.prefix, block_reason)
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
