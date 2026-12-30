@@ -20,6 +20,7 @@ from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41IndexerBackend,
     scatter_cache_sk,
 )
+from vllm_ascend.device.device_config import is_28_cube_core_device
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     make_folded_index_cache_spec,
@@ -100,6 +101,7 @@ class DeepseekV41Indexer(nn.Module):
             return_bias=False,
         )
         self.fused_prologue_qw = None
+        self.shared_q_projection = None
         shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
         # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
         if (
@@ -108,9 +110,16 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            if is_28_cube_core_device():
+                # FlashInfer already produced QR and its per-group scales. Keep
+                # the native linear weight layout and the existing RoPE/MXFP4 path.
+                from vllm_ascend.ops.cv_linear import CVLinearWrapper
 
-            self.fused_prologue_qw = indexer_prologue_qw
+                self.shared_q_projection = CVLinearWrapper(self.wq_b)
+            else:
+                from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+
+                self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
             self.wk = nn.Linear(
                 config.head_dim,
@@ -232,6 +241,8 @@ class DeepseekV41Indexer(nn.Module):
         )
 
     def project_query(self, qr):
+        if self.shared_q_projection is not None and isinstance(qr, tuple):
+            return self.shared_q_projection.matmul(*qr).unflatten(-1, (self.n_heads, self.width))
         return self._output(self.wq_b, qr).unflatten(-1, (self.n_heads, self.width))
 
     def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):
@@ -313,6 +324,8 @@ class DeepseekV41Indexer(nn.Module):
             return selected, candidates
 
         if self.packed_cache_ops is not None:
+            if self.shared_q_projection is not None:
+                raise RuntimeError("28-core FlashInfer MLA requires the MQA + DeepSelect indexer")
             return self.packed_cache_ops.run_a5_indexer(
                 query,
                 weights,

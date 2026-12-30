@@ -87,3 +87,9 @@ def get_npu_cube_core_num() -> int | None:
         return getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
     except (AttributeError, RuntimeError):
         return None
+
+
+def is_28_cube_core_device(cube_core_num: int | None = None) -> bool:
+    if cube_core_num is None:
+        cube_core_num = get_npu_cube_core_num()
+    return cube_core_num == 28

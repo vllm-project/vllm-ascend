@@ -319,8 +319,10 @@ class BaseDeviceAdaptor:
         is_disaggregated: bool = False,
         deepgemm_enabled: bool = False,
         can_pack_qkv=None,
+        qkv_row_scale: bool = False,
     ):
         """Return mHC outputs, optional FP32 router input and optional packed QKV."""
+        del qkv_row_scale
         # The A2/A3 kernel specializes the post-mix layout for DeepSeek V4.1 Flash.
         if (
             # TODO(#28480): Optimize HcPostPreNorm for disaggregated PD before enabling fusion here.
@@ -1345,8 +1347,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         is_disaggregated: bool = False,
         deepgemm_enabled: bool = False,
         can_pack_qkv=None,
+        qkv_row_scale: bool = False,
     ):
-        """Use DeepGEMM on A5, with optional packed QKV output."""
+        """Use DeepGEMM or FlashInfer MegaMHC on A5, with optional packed QKV output."""
         if not deepgemm_enabled or not (x.dtype == residual.dtype == norm.weight.dtype == torch.bfloat16):
             return _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pre)
 
@@ -1370,7 +1373,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             iterations,
         )
         if can_pack_qkv is not None and can_pack_qkv(x):
-            residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
+            if qkv_row_scale:
+                residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args, row_scale=True)
+            else:
+                residual, hidden, post, comb, pre, activation, qkv_scale = mega_mhc_qkv(*args)
             return (residual, hidden, post, comb, pre), None, (activation, qkv_scale)
         return mega_mhc(*args), None, None
 

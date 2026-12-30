@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     max_decode_query_len,
 )
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -53,6 +54,7 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.device_config import is_28_cube_core_device
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
@@ -1039,6 +1041,16 @@ class DecodeReplayPrefixViews:
 
 class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]):
     supports_idle_dp_metadata = True
+
+    def _flashinfer_mqa_only(self) -> bool:
+        attention_config = getattr(self.vllm_config, "attention_config", None)
+        if getattr(attention_config, "backend", None) is not AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+            return False
+        if not is_28_cube_core_device():
+            return False
+        if not use_deepselect_indexer(self.vllm_config):
+            raise RuntimeError("28-core FlashInfer MLA requires the MQA + DeepSelect indexer")
+        return True
 
     _packed_slot_pointer_record: (
         tuple[tuple[tuple[int, ...], ...], torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None
@@ -2114,6 +2126,10 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
+                # The 28-core FlashInfer indexer never consumes QLI, even on
+                # eager prefill. Publishing a candidate task would load its DSL.
+                if self._flashinfer_mqa_only():
+                    return
                 candidate_source = int(get_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = get_config_value(text_config, "compress_ratios")
                 emits_candidates = (

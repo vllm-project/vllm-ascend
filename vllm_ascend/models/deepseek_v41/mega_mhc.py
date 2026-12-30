@@ -259,8 +259,10 @@ def mega_mhc_qkv(
     norm_eps: float,
     hc_eps: float,
     iterations: int,
+    row_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    activation, gemm_scale = _new_qkv_inputs(x)
+    activation, scale_out = _new_qkv_inputs(x, row_scale=row_scale)
+    scale_kwargs = {"out_scale": scale_out} if row_scale else {"out_gemm_scale": scale_out}
     outputs = mega_mhc_into(
         x,
         residual,
@@ -275,19 +277,36 @@ def mega_mhc_qkv(
         hc_eps,
         iterations,
         out_fp8=activation,
-        out_gemm_scale=gemm_scale,
+        **scale_kwargs,
     )
-    return (*outputs, activation, gemm_scale)
+    return (*outputs, activation, scale_out)
 
 
 @mega_mhc_qkv.register_fake
-def _fake_mega_mhc_qkv(x, residual, pre, post, comb, projection, scale, base, gamma, norm_eps, hc_eps, iterations):
-    return (*_new_outputs(residual, x, post, comb, pre), *_new_qkv_inputs(x))
+def _fake_mega_mhc_qkv(
+    x,
+    residual,
+    pre,
+    post,
+    comb,
+    projection,
+    scale,
+    base,
+    gamma,
+    norm_eps,
+    hc_eps,
+    iterations,
+    row_scale: bool = False,
+):
+    return (*_new_outputs(residual, x, post, comb, pre), *_new_qkv_inputs(x, row_scale=row_scale))
 
 
-def _new_qkv_inputs(x):
+def _new_qkv_inputs(x, *, row_scale: bool = False):
     rows, hidden = x.shape
     activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+    if row_scale:
+        scale = torch.empty((rows, hidden // 64), dtype=torch.int16, device=x.device)
+        return activation, scale
     if use_flashinfer_mega_mhc():
         padded = round_up(rows, 4)
         storage = torch.empty((padded, hidden // 64), dtype=torch.int16, device=x.device)

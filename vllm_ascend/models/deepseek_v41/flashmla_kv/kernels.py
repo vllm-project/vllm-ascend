@@ -10,10 +10,10 @@ from types import ModuleType, SimpleNamespace
 
 import torch
 
-from vllm_ascend.third_party.flashmla._load import external_flashmla_root
+from vllm_ascend.third_party.flashmla_assets import find_flashmla_asset
 
-_assets = external_flashmla_root()
-if _assets is None or not (_ROOT := _assets / "flashmla_kv").is_dir():
+_ROOT = find_flashmla_asset("flashmla_kv")
+if _ROOT is None or not _ROOT.is_dir():
     raise ImportError("Install the external Ascend FlashMLA wheel with the pinned TileLang KV sources.")
 _PACKAGE = __name__ + "._kernels"
 _UPSTREAM = "deepinfer.model_executor.layers.tilelang_ops"
@@ -40,6 +40,7 @@ def _imports(name, globals=None, locals=None, fromlist=(), level=0):
 
 
 def _leaf(relative):
+    assert _ROOT is not None
     leaf_name = _PACKAGE + "." + relative
     file = _ROOT.joinpath(*relative.split(".")).with_suffix(".py")
     data = file.read_bytes()

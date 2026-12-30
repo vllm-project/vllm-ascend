@@ -1,0 +1,10 @@
+pr: 28551
+entries:
+  - category: hardware
+    text: >-
+      On 28-core Ascend 950 devices, DeepSeek V4.1 uses FlashInfer Ascend
+      attention for prefill, decode and DSpark drafts, native MegaMHC
+      quantized outputs, and DeepEP MegaMoE for routed experts.
+      This path requires compatible FlashInfer Ascend and DeepEP builds.
+    model: DeepSeek-V4.1
+    hardware: [A5]

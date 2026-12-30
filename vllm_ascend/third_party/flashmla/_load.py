@@ -2,24 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Load the Ascend FlashMLA dispatcher from an external operator wheel."""
 
-from importlib.util import find_spec
 from pathlib import Path
 
 import torch
 
+from vllm_ascend.third_party.flashmla_assets import find_flashmla_asset
+
 
 def external_flashmla_root() -> Path | None:
-    for package in ("flash_mla_ascend", "vllm_ascend_kernels"):
-        spec = find_spec(package)
-        if spec is not None and spec.origin is not None:
-            root = Path(spec.origin).parent
-            if (root / "_flashmla_C.so").is_file():
-                return root
-    return None
+    asset = find_flashmla_asset("_flashmla_C.so")
+    return None if asset is None else asset.parent
 
 
-_ROOT = external_flashmla_root()
-LIBRARY_PATH = None if _ROOT is None else _ROOT / "_flashmla_C.so"
+LIBRARY_PATH = find_flashmla_asset("_flashmla_C.so")
 
 # Dispatcher schemas called by the V4.1 FlashMLA backend.
 OPERATOR_NAMES = (

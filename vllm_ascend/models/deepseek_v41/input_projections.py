@@ -29,6 +29,15 @@ def _fake_c2_project(x, weight):
     return x.new_empty((x.shape[0], weight.shape[0]), dtype=torch.float32)
 
 
+def e8m0_bytes(scale: torch.Tensor) -> torch.Tensor:
+    """The checkpoint loader can expand E8M0 exponents into FP32 parameters."""
+    if scale.dtype == torch.float32:
+        return ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+    if scale.dtype in (torch.float8_e8m0fnu, torch.uint8):
+        return scale.view(torch.uint8)
+    raise ValueError(f"Unsupported scale dtype {scale.dtype}")
+
+
 def pack_qkv_weights(qa, kv):
     """Preserve the K32 E8M0 bytes from the framework's loaded weights."""
     matrices, scales = [], []
@@ -45,12 +54,7 @@ def pack_qkv_weights(qa, kv):
         ):
             raise ValueError("DeepSeek V4.1 combined Q-A/KV requires unsharded bias-free FP8 checkpoint weights")
         matrices.append(weight.view(torch.uint8))
-        scale = scale.detach()
-        if scale.dtype == torch.float32:
-            # The official checkpoint loader places E8M0 block scales in an FP32 parameter.
-            scale = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
-        else:
-            scale = scale.view(torch.uint8)
+        scale = e8m0_bytes(scale.detach())
         scales.append(scale.repeat_interleave(MX_GROUP_SIZE, dim=0))
     packed_weight = torch.cat(matrices).view(torch.float8_e4m3fn)
     packed_scale = torch.cat(scales).view(torch.int16).T.contiguous().T
@@ -80,6 +84,11 @@ def prepare_flashmla_input_projections(layers):
         scheme = q_b._mxfp8_quant_method
         if q_b._has_communication or scheme is None or scheme.group_size != MX_GROUP_SIZE:
             raise ValueError("Combined DeepSeek V4.1 Decode Q-A/KV requires an unsharded K32 MXFP8 Q-B")
+        if getattr(projections, "_use_flashinfer_3op", False):
+            from vllm_ascend.models.deepseek_v41 import flashinfer_mla_3op
+
+            flashinfer_mla_3op.prepare_qkv_weights(attn)
+            continue
         packed_weight, packed_scale = pack_qkv_weights(attn.wq_a, attn.wkv)
         if hasattr(attn, "packed_qkv_weight"):
             attn.packed_qkv_weight.copy_(packed_weight)
