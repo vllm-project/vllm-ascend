@@ -269,19 +269,22 @@ class DeepGemmExperts:
         dry_run = deep_gemm._C.get_dry_run()
         try:
             deep_gemm._C.set_dry_run(True)
-            out = torch.empty((0, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
-            self.kernel(
-                out,
-                w13,
-                w2,
-                buffer,
-                shared_l1_weights=shared_l1,
-                shared_l2_weights=shared_l2,
-                cumulative_local_expert_recv_stats=self.expert_tokens,
-                activation_clamp=self.activation_clamp,
-                **self._mode_kwargs,
-                **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
-            )
+            # POD low-latency dispatch specializes across the 32-token boundary.
+            sizes = (0, 33) if self.use_activation_4bit and self.max_tokens >= 33 else (0,)
+            for n in sizes:
+                out = torch.empty((n, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
+                self.kernel(
+                    out,
+                    w13,
+                    w2,
+                    buffer,
+                    shared_l1_weights=shared_l1,
+                    shared_l2_weights=shared_l2,
+                    cumulative_local_expert_recv_stats=self.expert_tokens,
+                    activation_clamp=self.activation_clamp,
+                    **self._mode_kwargs,
+                    **({"y_fp4": buffer.x_A4[:n]} if self.use_activation_4bit else {}),
+                )
         finally:
             deep_gemm._C.set_dry_run(dry_run)
         torch.npu.synchronize()
@@ -434,7 +437,8 @@ class DeepGemmExperts:
             if count and prequantized_mx is None:
                 # Hash/owner routing and other standalone MoE callers have no fused mHC producer.
                 dst = torch_npu.float4_e2m1fn_x2
-                a4, a4_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dst)
+                # Match the MXFP4 scale selection used by the fused POD mHC kernel.
+                a4, a4_scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dst, scale_alg=2, dst_type_max=7.25)
                 packed.view(torch.uint8).copy_(a4.view(torch.uint8).reshape(count, self.hidden // 2))
                 packed_scale.view(torch.uint8).copy_(a4_scale.view(torch.uint8).reshape(count, self.hidden // 32))
         if count and (

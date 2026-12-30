@@ -287,13 +287,17 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     original.SymmBuffer.assert_not_called()
     original.transform_weights_for_mega_moe.assert_not_called()
     adapter.buffer.transform_weights.assert_called_once()
-    call_args = pod.fp8_fp4_mega_moe.call_args
-    assert call_args.args[3] is adapter.buffer
-    if kv_role == "kv_consumer":
-        assert call_args.kwargs["low_latency"] is True
-    else:
-        assert "low_latency" not in call_args.kwargs
-    assert call_args.kwargs["y_fp4"].shape == (0, adapter.hidden // 2)
+    assert pod.fp8_fp4_mega_moe.call_count == 2
+    assert [c.kwargs["y_fp4"].shape for c in pod.fp8_fp4_mega_moe.call_args_list] == [
+        (0, adapter.hidden // 2),
+        (33, adapter.hidden // 2),
+    ]
+    for call_args in pod.fp8_fp4_mega_moe.call_args_list:
+        assert call_args.args[3] is adapter.buffer
+        if kv_role == "kv_consumer":
+            assert call_args.kwargs["low_latency"] is True
+        else:
+            assert "low_latency" not in call_args.kwargs
 
     x = torch.empty((2, adapter.hidden), dtype=torch.bfloat16)
     fp8, fp8_scale, fp4, fp4_scale = adapter.mx_activation_output(x)
@@ -302,6 +306,85 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
     assert fp4.data_ptr() == adapter.buffer.x_A4.data_ptr()
     assert fp4_scale.shape == (2, adapter.hidden // 64)
     assert adapter.mega_gate is original.bf16_mega_gate
+
+
+def test_optimized_deep_gemm_skips_33_token_warmup_when_capacity_below_33(context, layer):
+    backend, config, _, original = context
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
+    config.scheduler_config.max_num_batched_tokens = 32
+    pod = MagicMock()
+    pod._C.get_dry_run.return_value = False
+    allocate = original.SymmBuffer.side_effect
+
+    def pod_buffer(*args, input_dtype, **kwargs):
+        buffer = allocate(*args, **kwargs)
+        capacity, hidden = buffer.x.shape
+        buffer.x_A4 = torch.empty((capacity, hidden // 2), dtype=torch.int8)
+        buffer.transform_weights = MagicMock(side_effect=lambda a, b: (a, b))
+        return buffer
+
+    pod.SymmBuffer.side_effect = pod_buffer
+    with patch.dict(sys.modules, {"deep_gemm_pod": pod}):
+        adapter = backend.DeepGemmExperts(layer())
+    assert pod.fp8_fp4_mega_moe.call_count == 1
+    assert pod.fp8_fp4_mega_moe.call_args.kwargs["y_fp4"].shape == (0, adapter.hidden // 2)
+
+
+def test_optimized_deep_gemm_standalone_mx4_quant_matches_pod_mhc_scale(context, layer):
+    backend, config, _, original = context
+    config.kernel_config.moe_backend = "deep_gemm_mega_moe_opt"
+    item = layer()
+    pod = MagicMock()
+    pod._C.get_dry_run.return_value = False
+    allocate = original.SymmBuffer.side_effect
+
+    def pod_buffer(*args, input_dtype, **kwargs):
+        buffer = allocate(*args, **kwargs)
+        capacity, hidden = buffer.x.shape
+        buffer.x_A4 = torch.empty((capacity, hidden // 2), dtype=torch.int8)
+        scales = torch.empty_like(buffer.x_sf)
+        buffer.transform_weights = MagicMock(side_effect=lambda a, b: (a, b))
+        buffer.mhc_outputs = lambda n, use_a4: {
+            "y_fp8": buffer.x[:n],
+            "y_fp8_routed_sf": buffer.x_sf[:n],
+            "y_fp4": buffer.x_A4[:n],
+            "y_routed_sf": scales[:n],
+        }
+        return buffer
+
+    pod.SymmBuffer.side_effect = pod_buffer
+    with patch.dict(sys.modules, {"deep_gemm_pod": pod}):
+        adapter = backend.DeepGemmExperts(item)
+    pod.fp8_fp4_mega_moe.reset_mock()
+
+    fp4_dtype = object()
+    quant_calls = []
+
+    def fake_mx_quant(x, *, dst_type, **kwargs):
+        quant_calls.append((dst_type, kwargs))
+        if dst_type is fp4_dtype:
+            return (
+                torch.zeros((x.shape[0], x.shape[1] // 2), dtype=torch.uint8),
+                torch.full((x.shape[0], x.shape[1] // 64, 2), 127, dtype=torch.uint8),
+            )
+        return _quantize_on_cpu(x, dst_type=dst_type)
+
+    x = torch.ones((2, adapter.hidden), dtype=torch.bfloat16)
+    weights = torch.full((2, 6), 1 / 6)
+    indices = torch.zeros((2, 6), dtype=torch.int64)
+    result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
+    with (
+        patch.object(backend.torch_npu, "float4_e2m1fn_x2", fp4_dtype, create=True),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=fake_mx_quant),
+        patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
+    ):
+        adapter.apply(item, x, weights, indices)
+
+    assert quant_calls == [
+        (fp4_dtype, {"scale_alg": 2, "dst_type_max": 7.25}),
+        (torch.float8_e4m3fn, {}),
+    ]
+    assert pod.fp8_fp4_mega_moe.call_args.kwargs["y_fp4"].shape == (2, adapter.hidden // 2)
 
 
 def test_npu_platform_registers_optimized_deepgemm_moe_backend():
