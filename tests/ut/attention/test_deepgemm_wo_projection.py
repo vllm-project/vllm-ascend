@@ -46,6 +46,19 @@ def test_fused_wo_keeps_one_weight_storage(name, rows, cols, shape, scale_stride
     assert layer.weight_scale.reshape(-1)[0].item() == 0x8080 - 65536
 
 
+@pytest.mark.parametrize("shape", [(8, 4, 128), (4, 128)])
+def test_prefill_recovers_native_wo_layout_without_repacking_decode_weights(shape):
+    weight = torch.arange(torch.Size(shape).numel()).reshape(shape).to(torch.uint8)
+    scale = torch.arange(weight.numel() // 32).to(torch.uint8).reshape(*shape[:-1], 4)
+    packed = scale.view(torch.int16).transpose(-1, -2).contiguous().transpose(-1, -2)
+    layer = SimpleNamespace(weight=weight, weight_scale=packed)
+    native = wo._unpack_wo_for_prefill(layer)
+    torch.testing.assert_close(native.weight, weight.transpose(-1, -2), check_stride=False)
+    torch.testing.assert_close(native.weight_scale, scale.unflatten(-1, (2, 2)).transpose(-2, -3))
+    assert native.weight.is_contiguous() and native.weight_scale.is_contiguous()
+    assert layer.weight is weight and layer.weight_scale is packed
+
+
 def test_fused_wo_submits_all_rows_in_one_call(monkeypatch):
     rows = 257
     dg = Mock()

@@ -3,6 +3,7 @@
 """Own the complete native FlashMLA attention forward for Ascend 950."""
 
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import torch
@@ -102,10 +103,21 @@ class _FlashMLAWoLinearMethod(AscendLinearMethod):
         prepare_wo_weight(layer, self.block_size)
 
 
+def _unpack_wo_for_prefill(layer):
+    """Recover native MXFP8 operands from the decode layout without changing graph-bound weights."""
+    return SimpleNamespace(
+        weight=layer.weight.transpose(-1, -2).contiguous(),
+        weight_scale=layer.weight_scale.transpose(-1, -2).contiguous().view(torch.uint8).unflatten(-1, (-1, 2)),
+    )
+
+
 def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     if scale.dtype == torch.int16:
         scale = scale.contiguous().view(torch.uint8).unflatten(-1, (-1, 2))
     wo_a = projector.wo_a
+    packed = getattr(wo_a, "_flashmla_fused_wo", False)
+    if packed:
+        wo_a = _unpack_wo_for_prefill(wo_a)
     projected = torch_npu.npu_transpose_quant_batchmatmul(
         values,
         wo_a.weight,
@@ -118,6 +130,10 @@ def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) ->
         perm_x2=(0, 1, 2),
         perm_y=(1, 0, 2),
     )
+    if packed:
+        # FlashMLA enforces TP=1 and bias-free Wo. Use the same quantization scheme as native WoB.
+        wo_b = projector.wo_b
+        return wo_b.quant_method.apply(_unpack_wo_for_prefill(wo_b), projected.flatten(1))
     return projector.wo_b(projected.flatten(1))
 
 
@@ -771,7 +787,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         context = get_forward_context()
         if context.attn_metadata is None:
             workspace = getattr(attn, "flashmla_prefill_workspace", None)
-            if workspace is not None and not getattr(attn.dsa_attn.dsa_attn.impl.wo_a, "_flashmla_fused_wo", False):
+            if workspace is not None:
                 workspace.reserve(attn.head_dim)
             return output.zero_()
 
@@ -783,8 +799,8 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
         use_fused_wo = getattr(projector.wo_a, "_flashmla_fused_wo", False)
         decode = native_draft or context.cudagraph_runtime_mode is CUDAGraphMode.FULL or self._pure_decode(swa)
         run_attention = num_tokens and not getattr(swa, "is_runtime_idle_dp", False)
-        if use_fused_wo and run_attention and not native_draft and (swa.num_prefills or not decode):
-            raise RuntimeError("FlashMLA fused Wo requires decode-only batches on the PD recompute worker")
+        if not native_draft and swa.num_prefills:
+            decode = False
 
         wait_for_kv_layer_from_connector(attn.v41_layer_name)
         if packed_input is None:
