@@ -175,7 +175,7 @@ class _Glm54IndexerMixin(AscendSFAIndexerBackend):
         dtype = vllm_config.attention_config.indexer_kv_dtype
         c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
         if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
-            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
+            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
         c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
         return c8, c4
 

@@ -1654,7 +1654,9 @@ class AscendConfig:
     @staticmethod
     def _sparse_li_c8_quant_types(indexer_kv_dtype: str) -> tuple[str, ...]:
         types = ("INT8_DYNAMIC", "W8A8_MXFP8")
-        if indexer_kv_dtype == "int8" and get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8):
+        if indexer_kv_dtype == "int8" and get_current_hardware_profile().supports(
+            HardwareCapability.NATIVE_INT8_SPARSE
+        ):
             return (*types, "W8A8_DYNAMIC")
         return types
 
@@ -1685,7 +1687,7 @@ class AscendConfig:
             # A projection's quantization does not override an explicit
             # indexer cache rollback, such as quant_type="FLOAT".
             if (
-                get_current_hardware_profile().supports(HardwareCapability.SPARSE_LI_C8)
+                get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
                 and matched_suffix == ".indexer.wq_b.weight"
                 and f"{layer_name}.indexer.quant_type" in quant_description
             ):
