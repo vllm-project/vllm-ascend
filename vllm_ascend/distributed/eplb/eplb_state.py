@@ -763,17 +763,26 @@ class AscendEplbState(_eplb_state.EplbState):
             log_stats=log_stats,
         )
 
-    def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
-        """Observability hook point; upstream owns the behaviour.
+    @staticmethod
+    def _allreduce_load_tensors(loads: list[torch.Tensor], group: torch.distributed.ProcessGroup) -> list[torch.Tensor]:
+        """Return disjoint views of one shared reduction buffer, leaving local loads intact."""
+        sizes = [load.numel() for load in loads]
+        reduced = loads[0].new_empty((sum(sizes),))
+        views = []
+        for chunk, load in zip(reduced.split(sizes), loads, strict=True):
+            # Dropping the sentinel column leaves logical stats strided. Copy
+            # directly into the shaped view to avoid a temporary flatten copy.
+            view = chunk.view_as(load)
+            view.copy_(load)
+            views.append(view)
+        all_reduce(reduced, group=group)
+        return views
 
-        Upstream ``EplbState.step`` calls this only on balancedness logging
-        steps and uses the returned, already reduced load pass. The metric
-        provider can only hook ``vllm_ascend`` symbols, so this pass-through
-        override exists solely to expose that call point to it.
-        """
-        widths = {ms.expert_load_pass.shape[1] for ms in self.model_states.values()}
-        if len(widths) > 1:
-            return [self._allreduce_list([ms.expert_load_pass.clone()])[0] for ms in self.model_states.values()]
+    def _sync_load_pass(self, *args: Any, **kwargs: Any) -> list[torch.Tensor]:
+        """Expose the balancedness logging hook and batch mixed-width loads on the EP group."""
+        loads = [ms.expert_load_pass for ms in self.model_states.values()]
+        if len({load.shape[1] for load in loads}) > 1:
+            return self._allreduce_load_tensors(loads, get_ep_group().device_group)
         return super()._sync_load_pass(*args, **kwargs)
 
     def _resolve_included_load_steps(self) -> torch.Tensor | None:
@@ -826,20 +835,10 @@ class AscendEplbState(_eplb_state.EplbState):
             physical_stats = prepare_load_stats(physical_samples)
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
-        # Keep strided rows as views until cat. Only different expert counts require flattening.
-        flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
-        if len({values.shape[-1] for values in flat_values}) > 1:
-            flat_values = [values.flatten() for values in flat_values]
-        split_sizes = [values.shape[0] for values in flat_values]
-        reduced = torch.cat(flat_values)
-        all_reduce(reduced, group=group.device_group)
-        split_values = reduced.split(split_sizes)
+        reduced = self._allreduce_load_tensors([stats.values for stats in local_stats.values()], group.device_group)
         return {
-            model_key: PreparedLoadStats(
-                split_values[index].reshape(stats.values.shape),
-                stats.sample_counts,
-            )
-            for index, (model_key, stats) in enumerate(local_stats.items())
+            model_key: PreparedLoadStats(values, stats.sample_counts)
+            for (model_key, stats), values in zip(local_stats.items(), reduced, strict=True)
         }
 
     def publish_async_load_stats(self, global_load_stats: dict[str, PreparedLoadStats]) -> None:

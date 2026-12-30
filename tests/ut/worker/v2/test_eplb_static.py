@@ -165,7 +165,7 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         patch("vllm_ascend.distributed.eplb.eplb_state.get_ep_group", return_value=ep_group),
         patch.object(upstream_eplb_state, "get_ep_group", return_value=ep_group),
         patch.object(upstream_eplb_state, "CpuGpuEvent", MagicMock),
-        patch.object(upstream_eplb_state, "all_reduce") as mock_all_reduce,
+        patch("vllm_ascend.distributed.eplb.eplb_state.all_reduce") as mock_all_reduce,
         patch.object(upstream_eplb_state.logger, "info") as mock_log_info,
         patch("torch.Event", side_effect=lambda *_, **__: SimpleNamespace(record=lambda *_: None, query=lambda: True)),
         patch("torch.ops.vllm.ascend_eplb_record_expert_tokens", side_effect=record_expert_tokens, create=True),
@@ -267,7 +267,8 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         )
         log_ctrl.step()
         assert log_ctrl.state.expert_load_window_step == 0
-        assert mock_all_reduce.call_count == 2 and bool(log_ctrl.state.should_record_tensor.item()) is False
+        mock_all_reduce.assert_called_once()
+        assert bool(log_ctrl.state.should_record_tensor.item()) is False
 
         # Step 1 (1 % 2 != 0): skips recording, flushes step 0 balancedness log
         log_ctrl.prepare_forward(target_cfg, 8)
@@ -277,7 +278,7 @@ def test_static_controller_modes_pp_and_log_balancedness(tmp_path):
         )
         assert all(int(ms.expert_load_pass.sum().item()) == 0 for ms in log_ctrl.state.model_states.values())
         log_ctrl.step()
-        assert mock_all_reduce.call_count == 2
+        mock_all_reduce.assert_called_once()
         logged = [call.args[0] % call.args[1:] for call in mock_log_info.call_args_list]
         assert any("for model t:" in m for m in logged) and any("for model d (draft):" in m for m in logged)
 
