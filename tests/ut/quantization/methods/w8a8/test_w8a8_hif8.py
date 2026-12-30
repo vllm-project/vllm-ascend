@@ -168,9 +168,7 @@ class TestHIF8Apply(TestBase):
         self.assertEqual(quant_kwargs["dst_type_max"], 16.0)
         self.assertIs(matmul_args[2], layer.weight_scale)
         torch.testing.assert_close(layer.weight_scale, torch.full((self.out_features,), 2.0, dtype=torch.float32))
-        pertoken_scale = matmul_kwargs["pertoken_scale"]
-        self.assertTrue(pertoken_scale.is_contiguous())
-        torch.testing.assert_close(pertoken_scale, torch.full((self.num_tokens,), 0.25, dtype=torch.float32))
+        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], scale)
         self.assertEqual(matmul_kwargs["x1_dtype"], torch_npu.hifloat8)
         self.assertEqual(matmul_kwargs["x2_dtype"], torch_npu.hifloat8)
         self.assertIsNone(matmul_kwargs["bias"])
@@ -196,7 +194,7 @@ class TestHIF8Apply(TestBase):
         self.assertIs(matmul_args[2], layer.weight_scale)
 
     def test_per_row_activation_scale_is_refused(self):
-        # Only the matmul argument has one entry per row. The quantizer must return a single scale.
+        # The quantizer must return a single scale for either weight layout.
         method = _build_method()
         x = torch.randn(self.num_tokens, self.in_features)
         quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
@@ -250,7 +248,7 @@ class TestHIF8Apply(TestBase):
         self.assertEqual(matmul_args[0].shape, (rows, self.in_features))
         self.assertIs(matmul_args[1], layer.weight)
         self.assertIs(matmul_args[2], layer.weight_scale)
-        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], torch.full((rows,), 0.25, dtype=torch.float32))
+        torch.testing.assert_close(matmul_kwargs["pertoken_scale"], scale)
         self.assertEqual(output.shape, (2, self.num_tokens, self.out_features))
 
     def test_prepare_input_for_overlap(self):
@@ -264,11 +262,18 @@ class TestHIF8Apply(TestBase):
         self.assertIs(prepared.scale, scale)
         self.assertEqual(prepared.output_dtype, x.dtype)
 
-    def test_prepared_input_reuses_quantized_data_and_expands_scale(self):
+    def test_prepared_input_reuses_quantized_data_and_expands_scale_for_nz(self):
         method = _build_method()
         quantized = torch.zeros(self.num_tokens, self.in_features, dtype=torch.uint8)
         prepared = PreparedLinearInput(quantized, torch.tensor(0.5, dtype=torch.bfloat16), torch.bfloat16)
         layer = self._layer()
+        layer.weight = layer.weight.T.contiguous()
+        layer.skip_weight_nz_conversion = False
+        with (
+            patch(f"{MODULE}.maybe_trans_nz", side_effect=lambda weight: weight),
+            patch(f"{MODULE}.is_internal_npu_format", return_value=True),
+        ):
+            method.process_weights_after_loading(layer)
 
         with (
             patch("torch_npu.npu_dynamic_quant") as mock_quant,
@@ -282,6 +287,7 @@ class TestHIF8Apply(TestBase):
         self.assertIs(matmul_args[0], quantized)
         self.assertIs(matmul_args[2], layer.weight_scale)
         self.assertEqual(matmul_kwargs["output_dtype"], torch.bfloat16)
+        self.assertTrue(matmul_kwargs["pertoken_scale"].is_contiguous())
         torch.testing.assert_close(
             matmul_kwargs["pertoken_scale"], torch.full((self.num_tokens,), 0.5, dtype=torch.float32)
         )

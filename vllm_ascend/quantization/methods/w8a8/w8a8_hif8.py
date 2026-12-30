@@ -32,8 +32,8 @@ the plain INT8 ``npu_dynamic_quant``; a subclass would be silently routed into
 those INT8 paths.
 
 Linear passes the FP32 per-channel weight scale directly to the matmul.
-For dynamic quantization, ``pertoken_scale`` repeats the same activation
-scale for each input row. The quantizer still computes one scale per tensor.
+Dynamic quantization produces one activation scale per tensor. ND weights
+use it directly. FRACTAL_NZ weights require the same scale in every row.
 Routed experts fold the activation scale into the weight scale for each GMM.
 """
 
@@ -174,6 +174,7 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
     def __init__(self) -> None:
         require_hif8_weight_format()
         self.act_quant_mode, self.dst_type_max = _resolve_hif8_options()
+        self._weight_is_nz = False
 
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Exclude graph padding from the per-tensor reduction. Padded rows may contain NaNs.
@@ -234,17 +235,19 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
                 x = x.reshape(-1, x.shape[-1])
             quantized_x, act_scale = self._quantize_activation(x)
 
-        # Separate scales avoid a TransQuantParamV2 conversion on every A5 linear call.
-        # The kernel expects a contiguous FP32 vector with one entry per input row.
-        pertoken_scale = None
+        x1_scale = None
         if act_scale is not None:
-            pertoken_scale = self._per_tensor_scale(act_scale).float().expand(quantized_x.shape[0]).contiguous()
+            x1_scale = self._per_tensor_scale(act_scale).float()
+            if self._weight_is_nz:
+                # A5 QuantMatmulWeightNz rejects dynamic T-C. Supply the same
+                # per-tensor scale for every row via the per-token interface.
+                x1_scale = x1_scale.expand(quantized_x.shape[0]).contiguous()
 
         output = torch_npu.npu_quant_matmul(
             quantized_x,
             layer.weight,
             layer.weight_scale,
-            pertoken_scale=pertoken_scale,
+            pertoken_scale=x1_scale,
             bias=None,
             output_dtype=output_dtype,
             x1_dtype=self.act_quant_type,
@@ -272,7 +275,8 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
         logical_shape = tuple(codes.shape)
         skip_nz = getattr(layer, "skip_weight_nz_conversion", False)
         weight = codes if skip_nz else maybe_trans_nz(codes)
-        if is_internal_npu_format(weight):
+        self._weight_is_nz = is_internal_npu_format(weight)
+        if self._weight_is_nz:
             if tuple(weight.shape) != logical_shape:
                 raise ValueError(
                     f"W8A8_HIF8: the FRACTAL_NZ cast changed the logical shape, {logical_shape} -> "
