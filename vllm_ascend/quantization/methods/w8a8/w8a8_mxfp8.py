@@ -26,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.utils.math_utils import cdiv
 
@@ -1054,53 +1055,24 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 weight = weight.contiguous()
                 scale = scale.contiguous()
 
-        if original_shapes is None:
-            # No captured storage to preserve on the first load. Use the packed tensors directly.
+        # Direct reload writes into checkpoint views of the captured storage.
+        # Layerwise reload owns the final copy from temporary parameters into that storage.
+        if original_shapes is not None and get_layerwise_info(layer).kernel_tensors is None:
+            replace_parameter(layer, "weight", weight)
+            replace_parameter(layer, "weight_scale", scale)
+        else:
             layer.weight.data = weight
             layer.weight_scale.data = scale
-            if modelslim_wo:
-                layer._mxfp8_original_shapes = checkpoint_shapes
-                layer._already_called_process_weights_after_loading = True
-            return
 
-        # Direct reload already points at the captured storage. Manual restore
-        # temporarily replaces it with checkpoint tensors, including unpadded scales.
-        buffers = getattr(layer, "_mxfp8_restore_buffers", None)
-        if buffers is not None:
-            weight_buf, scale_buf = buffers
-            if (weight.device, scale.device) != (weight_buf.device, scale_buf.device):
-                raise RuntimeError(f"ModelSlim MXFP8 {layer.prefix} tensors and buffers must be on the same device")
-            layer.weight.data = weight_buf
-            layer.weight_scale.data = scale_buf
-
-        replace_parameter(layer, "weight", weight)
-        replace_parameter(layer, "weight_scale", scale)
-        if buffers is not None:
-            del layer._mxfp8_restore_buffers
-        layer._already_called_process_weights_after_loading = True
+        if modelslim_wo:
+            layer._mxfp8_original_shapes = checkpoint_shapes
+            # vLLM clears this guard before post-processing each new reload.
+            layer._already_called_process_weights_after_loading = True
 
     def restore_weights_for_rl_loading(self, layer):
-        if self.quant_method != ASCEND_QUANTIZATION_METHOD or not layer.prefix.endswith(("wo_a", "wo_b")):
-            return super().restore_weights_for_rl_loading(layer)
-        if not getattr(layer, "_already_called_process_weights_after_loading", False):
-            return
-
-        shapes = getattr(layer, "_mxfp8_original_shapes", None)
-        if shapes is None:
-            raise RuntimeError(f"Cannot restore ModelSlim MXFP8 {layer.prefix}: missing original checkpoint shapes")
-
-        # A singleton axis (e.g. one scale pair) can leave a transpose contiguous.
-        # Clone before loading so a rejected checkpoint cannot overwrite captured storage.
-        dims = (1, 2) if layer.prefix.endswith("wo_a") else (0, 1)
-        weight = layer.weight.data.transpose(*dims).clone(memory_format=torch.contiguous_format).view(shapes["weight"])
-        scale = layer.weight_scale.data.transpose(*dims).clone(memory_format=torch.contiguous_format)
-
-        # Unpack each row before removing its optional E8M0 padding byte.
-        rows, groups = shapes["weight_scale"]
-        scale = scale.view(rows, -1)[:, :groups].contiguous()
-
-        # Only manual reload needs to retain the old views across .data rebinding.
-        layer._mxfp8_restore_buffers = (layer.weight.data, layer.weight_scale.data)
-        layer.weight.data = weight
-        layer.weight_scale.data = scale
-        layer._already_called_process_weights_after_loading = False
+        # The parent assumes a 2-D weight and cannot unpack grouped wo_a.
+        if self.quant_method == ASCEND_QUANTIZATION_METHOD and layer.prefix.endswith(("wo_a", "wo_b")):
+            raise NotImplementedError(
+                "Use vLLM start_reload() and finish_reload() for ModelSlim MXFP8 output projections"
+            )
+        return super().restore_weights_for_rl_loading(layer)

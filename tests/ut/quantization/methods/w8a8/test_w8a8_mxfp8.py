@@ -8,8 +8,13 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.model_loader.reload.direct import begin_direct_reload, record_checkpoint_layout
+from vllm.model_executor.model_loader.reload.layerwise import (
+    finalize_layerwise_reload,
+    initialize_layerwise_reload,
+    record_metadata_for_reloading,
+)
 from vllm.model_executor.model_loader.utils import device_loading_context
-from vllm.model_executor.utils import get_live_param, kernel_parameters
+from vllm.model_executor.utils import get_live_param, kernel_parameters, replace_parameter
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import (
@@ -652,6 +657,8 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
 
                 self.scheme.process_weights_after_loading(layer)
 
+                # A repeated call in the same load cycle must not repack the tensors.
+                self.scheme.process_weights_after_loading(layer)
                 # Both transposes require contiguous copies for these shapes.
                 self.assertNotEqual(layer.weight.data_ptr(), weight.data_ptr())
                 self.assertNotEqual(layer.weight_scale.data_ptr(), scale.data_ptr())
@@ -753,100 +760,80 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
             temporary_storage = StorageWeakRef(layer.weight.untyped_storage())
         self.assertTrue(temporary_storage.expired())
 
-    def _make_manual_wo_layer(self, name, groups, rows=8):
-        self.scheme.o_lora_rank = min(4, rows)
+    def _wo_checkpoint_layer(self, name, groups):
+        self.scheme.o_lora_rank = 4
         layer = nn.Module()
         layer.prefix = f"model.layers.0.self_attn.{name}"
+        layer.quant_method = AscendLinearMethod(self.scheme)
         hidden = groups * self.scheme.group_size
-        weight = torch.arange(rows * hidden).reshape(rows, hidden).remainder(31).to(torch.float8_e4m3fn)
-        scale = torch.arange(rows * groups, dtype=torch.uint8).reshape(rows, groups)
-        layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
-        layer.weight_scale = nn.Parameter(scale.clone(), requires_grad=False)
-        self.scheme.process_weights_after_loading(layer)
-        return layer, weight, scale
+        layer.weight = nn.Parameter(torch.zeros(8, hidden, dtype=torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(8, groups, dtype=torch.uint8), requires_grad=False)
+        return layer
 
-    def test_wo_manual_reload_round_trip(self):
+    def test_wo_layerwise_reload_leaves_writeback_to_vllm(self):
         for name in ("wo_a", "wo_b"):
-            # A single scale pair or output row can leave the transpose contiguous.
-            for groups, rows in ((2, 8), (3, 8), (4, 8), (2, 1)):
-                with self.subTest(name=name, groups=groups, rows=rows):
-                    self._check_wo_manual_reload(name, groups, rows)
+            with self.subTest(name=name):
+                layer = self._wo_checkpoint_layer(name, 4)
+                record_metadata_for_reloading(layer)
+                self.scheme.process_weights_after_loading(layer)
+                captured_weight, captured_scale = layer.weight.detach(), layer.weight_scale.detach()
+                config = SimpleNamespace(dtype=torch.bfloat16)
+                for offset in (1, 0):
+                    weight = (torch.arange(8 * 128).reshape(8, 128) % 16 + offset).to(torch.float8_e4m3fn)
+                    scale = torch.arange(32, dtype=torch.uint8).reshape(8, 4) + offset
+                    # Run the upstream loaders and final copy into the captured storage.
+                    with patch(
+                        "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.replace_parameter", wraps=replace_parameter
+                    ) as writeback:
+                        initialize_layerwise_reload(layer)
+                        layer.weight.weight_loader(layer.weight, weight)
+                        layer.weight_scale.weight_loader(layer.weight_scale, scale)
+                        finalize_layerwise_reload(layer, config)
+                    writeback.assert_not_called()
+                    self.assertEqual(layer.weight.data_ptr(), captured_weight.data_ptr())
+                    self.assertEqual(layer.weight_scale.data_ptr(), captured_scale.data_ptr())
+                    if name == "wo_a":
+                        expected_weight = weight.reshape(2, 4, 128).transpose(1, 2)
+                        expected_scale = scale.reshape(2, 4, 2, 2).transpose(1, 2)
+                    else:
+                        expected_weight = weight.T
+                        expected_scale = scale.reshape(8, 2, 2).transpose(0, 1)
+                    torch.testing.assert_close(captured_weight.float(), expected_weight.float())
+                    torch.testing.assert_close(captured_scale, expected_scale)
 
-    def _check_wo_manual_reload(self, name, groups, rows):
-        layer, weight, scale = self._make_manual_wo_layer(name, groups, rows)
-        captured_weight, captured_scale = layer.weight.detach(), layer.weight_scale.detach()
-        old_weight, old_scale = captured_weight.float(), captured_scale.clone()
-        self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
+    def test_wo_rejects_manual_restore_without_changing_layout(self):
+        for name in ("wo_a", "wo_b"):
+            with self.subTest(name=name):
+                layer = self._wo_checkpoint_layer(name, 4)
+                self.scheme.process_weights_after_loading(layer)
+                weight, scale = layer.weight.detach(), layer.weight_scale.detach()
+                with self.assertRaisesRegex(NotImplementedError, "start_reload"):
+                    self.scheme.restore_weights_for_rl_loading(layer)
+                self.assertEqual(layer.weight.shape, weight.shape)
+                self.assertEqual(layer.weight_scale.shape, scale.shape)
 
-        self.scheme.restore_weights_for_rl_loading(layer)
-        self.scheme.restore_weights_for_rl_loading(layer)
-        torch.testing.assert_close(layer.weight.float(), weight.float())
-        torch.testing.assert_close(layer.weight_scale, scale)
-        self.assertFalse(layer._already_called_process_weights_after_loading)
-
-        new_weight = (-weight.float()).to(weight.dtype)
-        new_scale = scale + 1
-        layer.weight.data.copy_(new_weight)
-        layer.weight_scale.data.copy_(new_scale)
-        # Loading a checkpoint must not change the captured tensors before writeback.
-        torch.testing.assert_close(captured_weight.float(), old_weight, rtol=0, atol=0)
-        torch.testing.assert_close(captured_scale, old_scale)
-
-        self.scheme.process_weights_after_loading(layer)
-        self.scheme.process_weights_after_loading(layer)
-        self.assertTrue(layer._already_called_process_weights_after_loading)
-        self.assertFalse(hasattr(layer, "_mxfp8_restore_buffers"))
-        self.assertEqual(layer.weight.data_ptr(), captured_weight.data_ptr())
-        self.assertEqual(layer.weight_scale.data_ptr(), captured_scale.data_ptr())
-        self.assertTrue(layer.weight.is_contiguous())
-        self.assertTrue(layer.weight_scale.is_contiguous())
-        padded = torch.nn.functional.pad(new_scale, (0, groups % 2))
-        if name == "wo_a":
-            rank = self.scheme.o_lora_rank
-            expected_weight = new_weight.float().reshape(rows // rank, rank, -1).transpose(1, 2)
-            expected_scale = padded.reshape(rows // rank, rank, -1, 2).transpose(1, 2)
-        else:
-            expected_weight = new_weight.T.float()
-            expected_scale = padded.reshape(rows, -1, 2).transpose(0, 1)
-        torch.testing.assert_close(captured_weight.float(), expected_weight)
-        torch.testing.assert_close(captured_scale, expected_scale)
-
-    def test_wo_manual_reload_preserves_captured_buffers_on_error(self):
+    @patch.dict("os.environ", {"VLLM_RELOAD_MODE": "direct"})
+    def test_wo_direct_reload_rejects_invalid_checkpoint_before_writeback(self):
         for name in ("wo_a", "wo_b"):
             for groups in (2, 3):
                 with self.subTest(name=name, groups=groups):
-                    layer, weight, _ = self._make_manual_wo_layer(name, groups)
-                    captured_weight, captured_scale = layer.weight.detach(), layer.weight_scale.detach()
-                    old_weight, old_scale = captured_weight.float(), captured_scale.clone()
-                    self.scheme.restore_weights_for_rl_loading(layer)
-                    layer.weight.data.zero_()
-                    layer.weight_scale.data.zero_()
-                    error: type[Exception]
+                    layer = self._wo_checkpoint_layer(name, groups)
+                    record_checkpoint_layout(layer)
+                    self.scheme.process_weights_after_loading(layer)
+                    begin_direct_reload(layer)
+                    del layer._already_called_process_weights_after_loading
                     if groups == 2:
                         layer.weight_scale = nn.Parameter(
-                            torch.empty_like(layer.weight_scale, device="meta"), requires_grad=False
+                            torch.empty(8, 2, dtype=torch.uint8, device="meta"), requires_grad=False
                         )
-                        error, message = RuntimeError, "must be on the same device"
+                        with self.assertRaisesRegex(RuntimeError, "must be on the same device"):
+                            self.scheme.process_weights_after_loading(layer)
                     else:
-                        # Three and four raw scale groups both pack into two pairs.
+                        # Three and four raw groups pack into the same number of pairs.
                         layer.weight_scale.data = torch.zeros(8, 4, dtype=torch.uint8)
-                        error, message = ValueError, "checkpoint shapes changed"
-                    with self.assertRaisesRegex(error, message):
-                        self.scheme.process_weights_after_loading(layer)
-                    self.assertEqual(layer.weight.shape, weight.shape)
-                    self.assertEqual(layer.weight_scale.shape, (8, 2 if groups == 2 else 4))
-                    weight_buf, scale_buf = layer._mxfp8_restore_buffers
-                    self.assertEqual(weight_buf.data_ptr(), captured_weight.data_ptr())
-                    self.assertEqual(scale_buf.data_ptr(), captured_scale.data_ptr())
-                    torch.testing.assert_close(captured_weight.float(), old_weight, rtol=0, atol=0)
-                    torch.testing.assert_close(captured_scale, old_scale)
-
-    def test_wo_a_manual_restore_rejects_missing_checkpoint_shapes(self):
-        layer, _, _ = self._make_manual_wo_layer("wo_a", 3)
-        del layer._mxfp8_original_shapes
-
-        with self.assertRaisesRegex(RuntimeError, "missing original checkpoint shapes"):
-            self.scheme.restore_weights_for_rl_loading(layer)
+                        with self.assertRaisesRegex(ValueError, "checkpoint shapes changed"):
+                            self.scheme.process_weights_after_loading(layer)
+                    self.assertEqual(layer.weight.shape, (8, groups * self.scheme.group_size))
 
     def test_output_sharded_full_weight_prefill_gather(self):
         # Two PCP ranks. 3D wo_a groups live on dim 0 after post-processing, so
