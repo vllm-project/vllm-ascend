@@ -2,10 +2,10 @@ pr: 28160
 entries:
   - category: bugfix
     text: >-
-      Fixed the engine crashing with an `AssertionError` when
+      Fixed an engine crash with `AssertionError` when
       `--long-prefill-token-threshold` is set below the speculative decoding
-      step width (for example a threshold of 2 or 3 with MTP and three draft
-      tokens). Speculative decoding steps now keep their full width: a newly
-      scheduled decode step is no longer shortened, and a running step no
-      longer loses draft tokens, while long prefill chunks are still capped.
-      No configuration change is required.
+      step width: a spec-decode step now keeps its full draft width while long
+      prefill chunks are still capped. The fix covers the Ascend recompute
+      (`scheduler_config.recompute_scheduler_enable`) and DyntraLB
+      (`scheduler_config.dyntra_lb_config.enabled`) deployments; other
+      deployments still run the upstream scheduler and are not affected.
