@@ -44,7 +44,8 @@ from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
@@ -355,16 +356,36 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
     @staticmethod
     def _get_draft_prefill_metadata(attn_metadata: dict[str, Any]) -> dict[str, Any]:
-        """Keep eager draft MLA queries within the target's real decode rows.
+        """Keep draft MLA and DSA queries within the target's real decode rows.
 
-        FULL target graphs include query offsets for padded requests. The
-        draft prefill runs outside FULL graphs and MLA slices its query to
-        num_decode_tokens, so padding requests must have zero query length.
+        FULL target graphs include query offsets for padded requests. Outside
+        FULL graphs, draft attention slices its query to the real token count,
+        so padding requests must have zero query length.
         Copy only the changed metadata: target graph updates still need the
         original padded offsets, while KV slots and sequence lengths stay shared.
         """
         draft_metadata = attn_metadata.copy()
         for name, metadata in attn_metadata.items():
+            if isinstance(metadata, AscendDSAMetadata):
+                # FULL target padding can give an empty PCP rank nonzero offsets and valid req_metadata.
+                if metadata.num_prefills or metadata.num_actual_tokens == 0:
+                    continue
+                # A local decode shard can still belong to a global prefill.
+                if isinstance(metadata, AscendDSAPCPMetadata) and metadata.pcp_has_global_prefill:
+                    continue
+                req = metadata.req_metadata
+                # In decode-only batches, num_decodes includes padding. Compare host counts to avoid an NPU sync.
+                if req is None or req.num_actual_reqs == metadata.num_decodes:
+                    continue
+                # DSA MTP uses SWA only. Padded requests have zero KV length, so
+                # keep the SAS tiling and prevent zeroing beyond the real Q rows.
+                draft_metadata[name] = copy(metadata)
+                draft_metadata[name].req_metadata = copy(req)
+                draft_metadata[name].req_metadata.query_start_loc = req.query_start_loc.clamp(
+                    max=metadata.num_actual_tokens
+                )
+                continue
+
             if not isinstance(metadata, AscendMLAMetadata) or metadata.decode is None:
                 continue
             query_ends = metadata.decode.actual_seq_lengths_q
@@ -569,14 +590,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         attn_metadata, slot_mappings = super()._build_drafter_attn_metadata(
             input_batch, attn_metadata, slot_mappings, cg_mode, for_capture
         )
+        # Avoid clamping offsets for target-only DSA layers.
+        draft_metadata = {
+            name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
+        }
         if cg_mode == CUDAGraphMode.FULL:
             # Preserve the target's padded query offsets for FULL replay.
-            # Only the non-FULL forward applies the MLA query-tail adjustment.
-            self.draft_graph_replay_metadata = {
-                name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
-            }
+            self.draft_graph_replay_metadata = draft_metadata
         else:
-            attn_metadata = self._get_draft_prefill_metadata(attn_metadata)
+            attn_metadata = self._get_draft_prefill_metadata(draft_metadata)
         return attn_metadata, slot_mappings
 
     def _prefill(

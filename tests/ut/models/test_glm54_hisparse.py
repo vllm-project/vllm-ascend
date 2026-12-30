@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock
 
@@ -23,6 +24,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSF
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import _bind_packed_window_views, align_hisparse_indexer_specs
+from vllm_ascend.hisparse.layout import get_hisparse_layout
 from vllm_ascend.models.glm54 import hisparse as sparse
 from vllm_ascend.models.glm54 import loop
 from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl
@@ -364,8 +366,11 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     assert window_tensor.block_stride % (128 * 656) == 0
 
 
-@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
-def test_window_device_budget_against_independent_hisparse_plan(dtype):
+@pytest.mark.parametrize(
+    "dtype,manager_size,stride_pages,other_blocks",
+    [(torch.int8, 1920, 65, 12), (torch.float8_e4m3fn, 896, 33, 16)],
+)
+def test_window_device_budget_against_independent_hisparse_plan(dtype, manager_size, stride_pages, other_blocks):
     value, _ = _cache_configs(pool_connector=None, block_size=128)
     value.model_config.hf_config.model_type = "glm_loop_text"
     value.model_config.max_model_len = 1 << 20
@@ -419,7 +424,8 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
     builder = make_builder(value)
 
     def plan(inputs):
-        layers = builder_inputs(align_hisparse_indexer_specs(inputs, packed_row_bytes=656))
+        aligned = align_hisparse_indexer_specs(inputs, packed_row_bytes=656)
+        layers = builder_inputs(aligned)
         for name, spec in inputs.items():
             if name.endswith(".window"):
                 layers[name] = Glm54WindowLayerConfig(
@@ -427,7 +433,11 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
                     manager_config=SlidingWindowManager.config(sliding_window=128),
                     source_layer_name=name.removesuffix(".window") + ".main",
                 )
-        return builder.get_kv_cache_groups(value, layers)
+        layout = get_hisparse_layout(aligned.values(), layers)
+        final = layout.finalize_specs(value, aligned)
+        return builder.get_kv_cache_groups(
+            value, {name: replace(layer, spec=final[name]) for name, layer in layers.items()}
+        )
 
     others = plan({name: spec for name, spec in specs.items() if not name.endswith(".window")})
     groups = plan(specs)
@@ -445,19 +455,19 @@ def test_window_device_budget_against_independent_hisparse_plan(dtype):
     stride = _pool_bytes_per_block(value, groups)
     assert stride <= 2 * _pool_bytes_per_block(value, same_grouping)
 
-    # Independently planned C8 baselines for this 1M fixture. With native
-    # 128-token Indexer blocks the 28-layer window sets the shared stride.
+    # Without windows this fixture keeps native Indexer pages. With windows,
+    # the pool stride grows but each Indexer block covers more tokens.
     base_stride = _pool_bytes_per_block(value, others)
     base_bytes = _max_memory_usage_bytes_from_groups(builder, value, others)
     window_bytes = _max_memory_usage_bytes_from_groups(builder, value, groups)
-    indexer_blocks = value.model_config.max_model_len // 128
+    indexer = next(group for group in groups if "layers.0.indexer" in group.layer_names)
     assert base_stride == 356_864
-    assert stride == 28 * 128 * 656
-    # Resident, Hot and Window share the same pool. Their combined block
-    # count changes with grouping, even though Indexer still needs 8192 blocks.
-    assert base_bytes == base_stride * (indexer_blocks + 80)
-    assert window_bytes == stride * (indexer_blocks + 16)
-    assert window_bytes / base_bytes == pytest.approx(6.53726)
+    assert base_bytes == base_stride * (value.model_config.max_model_len // 128 + 80)
+    assert indexer.block_size == manager_size
+    assert stride == stride_pages * 128 * 656
+    indexer_blocks = (value.model_config.max_model_len + manager_size - 1) // manager_size
+    assert window_bytes == stride * (indexer_blocks + other_blocks)
+    assert window_bytes < 28 * 128 * 656 * (value.model_config.max_model_len // 128 + 16)
     cache = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
     tensors = [tensor for tensor in cache.kv_cache_tensors if set(tensor.layers) & set(names)]
     assert sum(len(tensor.layers) for tensor in tensors) == 28
