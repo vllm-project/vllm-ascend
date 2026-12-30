@@ -198,7 +198,8 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
         write_c8_rows(cache, slots, payload, rope, scales)
         return flashmla.attend_window(layer, meta, q)
 
-    def check(actual):
+    def check(heads):
+        actual = heads.transpose(0, 1)  # Match the token-major C8 reference and live mask.
         logical = lengths[:, None].long() - queries + torch.arange(queries, device=device)
         logical.masked_fill_(~live, -1)
         expected = []

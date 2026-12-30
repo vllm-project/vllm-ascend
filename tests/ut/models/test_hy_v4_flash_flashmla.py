@@ -255,7 +255,7 @@ class TestHY4FlashMLA(unittest.TestCase):
                     scores = q[token].float() @ kv.T * layer.scale
                     probabilities = torch.cat((scores, layer.learnable_sink_param[:, None]), -1).softmax(-1)[:, :-1]
                     expected = (probabilities @ kv[:, :512]).bfloat16()
-                    torch.testing.assert_close(actual[token], expected, rtol=0, atol=0)
+                    torch.testing.assert_close(actual[:, token], expected, rtol=0, atol=0)
         self.assertEqual(self.public.metadata_op.call_count, 1)
         plan = next(iter(layers[0].flashmla_plans.values()))
         self.assertIs(plan, next(iter(layers[1].flashmla_plans.values())))
@@ -464,10 +464,18 @@ class TestHY4FlashMLA(unittest.TestCase):
         query = torch.zeros(12, 64, 576, dtype=torch.bfloat16)
         live = torch.tensor([[True] * 6, [False] * 6])
         meta = self.metadata([615, 0], 6, [0, -1], live)
+
+        def project(heads, weight, *, perm_x1, perm_y):
+            self.assertEqual(heads.shape, (64, 12, 512))
+            self.assertTrue(heads.is_contiguous())
+            self.assertEqual(perm_x1, (0, 1, 2))
+            self.assertEqual(perm_y, (1, 0, 2))
+            return torch.bmm(heads, weight).transpose(0, 1).contiguous()
+
         scope = {
             "torch": torch,
+            "torch_npu": SimpleNamespace(npu_transpose_batchmatmul=project),
             "get_forward_context": lambda: self.forward,
-            "_head_bmm": self.numeric.head_bmm,
             "BATCH_VERIFY_MAX_QUERIES": 6,
             "__package__": "vllm_ascend.models.hy_v4_flash",
             "logger": Mock(),
@@ -477,8 +485,115 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         weights = torch.ones(64, 512, 1, dtype=torch.bfloat16)
         output = torch.full((12, 64), float("nan"), dtype=torch.bfloat16)
-        forward(layer, meta, layer.kv_cache, 64, None, None, None, query, weights, output)
-        self.assertTrue(torch.isfinite(output).all())
-        self.assertEqual(output[6:].count_nonzero(), 0)
+        result = forward(layer, meta, layer.kv_cache, 64, None, None, None, query, weights, output)
+        self.assertTrue(torch.isnan(output).all())
+        self.assertTrue(torch.isfinite(result).all())
+        self.assertEqual(result[6:].count_nonzero(), 0)
         self.assertEqual(self.public.attention_op.call_count, 1)
         self.assertNotIn("hy4_decode_geometry", self.forward.additional_kwargs)
+
+        padded = torch.full((16, 64), float("nan"), dtype=output.dtype)
+        self.assertIs(forward(layer, meta, layer.kv_cache, 64, None, None, None, query, weights, padded), padded)
+        self.assertTrue(torch.equal(padded[:12], result))
+        self.assertEqual(padded[12:].count_nonzero(), 0)
+
+    def test_split_query_projects_only_non_rotary_channels(self):
+        mixin = _class_methods(
+            "vllm_ascend/models/hy_v4_flash/attention_utils.py",
+            "HY4MLACacheMixin",
+            object,
+            {"_absorb_query"},
+            {"torch": torch, "head_bmm": self.numeric.head_bmm},
+        )
+        layer = mixin()
+        layer._decode_key_projection = torch.randn(2, 192, 512)
+        layer._decode_value_projection = torch.randn(2, 512, 4)
+        plain, rotary = torch.randn(3, 2, 192), torch.randn(3, 2, 64)
+        query, weight = layer._absorb_query(plain, rotary)
+        expected = torch.bmm(plain.transpose(0, 1).contiguous(), layer._decode_key_projection).transpose(0, 1)
+        self.assertTrue(torch.equal(query, torch.cat((expected, rotary), dim=-1)))
+        self.assertIs(weight, layer._decode_value_projection)
+
+    def test_quant_swa_does_not_absorb_query_twice(self):
+        decode = Mock(return_value=torch.randn(6, 8))
+        backend = _class_methods(
+            "vllm_ascend/models/hy_v4_flash/attention_backend.py",
+            "FlashAttentionImpl",
+            object,
+            {"forward_paged"},
+            {"_forward_decode_graph": decode},
+        )
+        layer = SimpleNamespace(
+            kv_cache=torch.empty(1, 1, 64, 656),
+            cache_width=656,
+            topk_snapshot=None,
+            latent_dim=512,
+            _decode_value_projection=torch.randn(2, 512, 4),
+            _write_cache_rows=Mock(),
+        )
+        meta = self.metadata([610], 6, [0])
+        query = torch.randn(6, 2, 576)
+        kv = torch.randn(6, 576)
+        original_q, original_kv = query.clone(), kv.clone()
+        path = "vllm_ascend/models/hy_v4_flash/quant_mla_prolog.py"
+        hidden = torch.randn(6, 64)
+        activation, scales = torch.randn_like(hidden), torch.ones(6, 2, dtype=torch.uint8)
+        quant = Mock(return_value=(activation, scales))
+        project = _top_level_function(
+            path, "project", {"torch": torch, "torch_npu": SimpleNamespace(npu_dynamic_mx_quant=quant)}
+        )
+        layer._mrope_channel_bits = (2, 4)
+        layer._decode_key_projection = torch.empty(2, 192, 512)
+        layer._hy4_quant_prolog = dict(
+            op=Mock(return_value=(query, None, None, None)),
+            weights=(),
+            scales=(),
+            gamma=None,
+            gamma_k=None,
+            cache=kv,
+            slots=torch.arange(6),
+            eps=1e-6,
+        )
+        layer.rope_dim, layer.kv_width = 64, 576
+        cache = torch.randn(32, 64)
+        layer.rotary_emb = SimpleNamespace(_match_cos_sin_cache_dtype=lambda _: cache)
+        positions = torch.arange(6).expand(3, -1)
+        factors = torch.arange(1, 7).view(1, 6, 1, 1).expand(1, 6, 1, 64).contiguous().float()
+        gather = Mock(return_value=(factors, -factors))
+        _module(self.patch, "vllm_ascend.ops.triton.hy_v4_flash.mrope_factors", gather_mrope_factors=gather)
+
+        def apply(value, cos, sin, *, start, end):
+            self.assertEqual(cos.shape, (6, 1, 1, 64))
+            self.assertTrue(torch.equal(sin, -cos))
+            value[..., start:end].add_(cos.view_as(value[..., start:end]) if value.ndim == 2 else cos[:, 0])
+
+        adaptor = SimpleNamespace(apply_partial_rotary_inplace=apply)
+        _module(self.patch, "vllm_ascend.device.device_op", DeviceOperator=adaptor)
+        q, rotated_kv, gate_x, gate_scale = project(layer, hidden, positions)
+        quant.assert_called_once_with(hidden, dst_type=torch.float8_e4m3fn, scale_alg=0)
+        self.assertIs(gate_x, activation)
+        self.assertIs(gate_scale, scales)
+        self.assertIs(q, query)
+        self.assertEqual(rotated_kv.data_ptr(), kv.data_ptr())
+        gather.assert_called_once_with(cache, positions, (2, 4))
+        expected = original_q.clone()
+        expected[..., 512:] += factors[0]
+        original_kv[..., 512:] += factors[0, :, 0]
+        self.assertTrue(torch.equal(kv, original_kv))
+        out = backend.forward_paged(
+            layer,
+            meta,
+            None,
+            None,
+            q,
+            None,
+            kv[..., :512],
+            kv[..., 512:],
+            positions,
+            torch.empty(6, 8),
+        )
+        self.assertIs(out, decode.return_value)
+        used = decode.call_args.args[7]
+        self.assertEqual(used.data_ptr(), query.data_ptr())
+        self.assertTrue(torch.equal(used, expected))
+        self.assertIs(decode.call_args.args[8], layer._decode_value_projection)

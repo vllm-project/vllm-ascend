@@ -233,7 +233,7 @@ def seed_cache(layer, cache, meta, block_size):
 
 
 def attend_window(layer, meta, query, *, plan=None):
-    """Invoke the public BAND adapter with the persistent request rings."""
+    """Return the BAND adapter output in its native [heads, tokens, latent] layout."""
     if plan is None:
         plan = window_plan(layer, meta, query.shape[0], query.device)
     if plan.schedule is None:
@@ -248,4 +248,4 @@ def attend_window(layer, meta, query, *, plan=None):
         metadata=plan.schedule,
         attn_mask=layer.flashmla_mask,
     )
-    return output.transpose(0, 1)
+    return output
