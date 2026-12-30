@@ -10,6 +10,7 @@ import json
 from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from typing import Any
 
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
@@ -81,8 +82,8 @@ def group_dtype_signature(group: Any) -> tuple[tuple[Any, ...], ...]:
 
 
 def resolved_kv_cache_dtype_signatures(
-    vllm_config: Any,
-    kv_cache_config: Any,
+    vllm_config: VllmConfig | None,
+    kv_cache_config: KVCacheConfig | None,
     *,
     pp_size: int | None = None,
 ) -> tuple[Any, ...] | None:
