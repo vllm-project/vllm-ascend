@@ -166,16 +166,15 @@ class AscendTextGatedResidual(GatedResidual):
         self._textgr_up = self.input_mix_weight_up.weight.detach().contiguous()
 
     def _merged_textgr_down(self) -> torch.Tensor:
-        if self.use_combine:
-            return self.input_mix_weight_down_block_inject.weight.detach()
-        return self.input_mix_weight_down.weight.detach()
+        down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+        return down.weight
 
     def prepare_textgr_nz_weights(self) -> bool:
         """Build the BF16 NZ weight pair used by small decode graphs."""
         if not self._textgr_enabled or self._textgr_up is None:
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
-        down, up = self._merged_textgr_down(), self._textgr_up
+        down, up = self._merged_textgr_down().detach(), self._textgr_up
         if (
             any(
                 weight.dtype != torch.bfloat16
@@ -242,7 +241,7 @@ class AscendTextGatedResidual(GatedResidual):
             if down is None or up is None:
                 return self.mix(hidden_states)
         else:
-            down, up = self._merged_textgr_down(), self._textgr_up
+            down, up = self._merged_textgr_down().detach(), self._textgr_up
         if normalized is None:
             norm_fn = (
                 _grouped_gemma_rmsnorm

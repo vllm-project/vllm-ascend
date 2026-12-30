@@ -55,7 +55,7 @@ def _valid_tile_dim(n: int, minimum: int, maximum: int) -> bool:
 
 
 def _fits_int32_rows(rows: int, width: int) -> bool:
-    return rows <= 0 or width <= 0 or rows * width - 1 <= _INT32_MAX
+    return rows * width - 1 <= _INT32_MAX
 
 
 @triton.jit
@@ -234,6 +234,7 @@ def supports_combine_shape(rows: int, streams: int, hidden: int) -> bool:
 
 
 def _projection_tile(hidden: int) -> tuple[int, int, int]:
+    # The validated hidden size and both tile widths are powers of two.
     block_m, block_n, block_k = PROJECTION_TILE
     return block_m, min(block_n, hidden), min(block_k, hidden)
 
@@ -250,17 +251,12 @@ def supports_mix_columns(
     down_cols, down_width = down_shape
     up_width, rank = up_shape
     gate_cols = down_cols - rank
-    _, block_n, block_k = _projection_tile(hidden)
     return (
         0 < streams <= _MAX_STREAMS
         and _valid_tile_dim(hidden, _CUBE_ALIGN, _MAX_HIDDEN)
         and width == streams * hidden == gamma_width == down_width == up_width
         and _valid_tile_dim(rank, _CUBE_ALIGN, _MAX_RANK)
         and (gate_cols == 0 or _valid_tile_dim(gate_cols, _CUBE_ALIGN, _MAX_GATE_COLS))
-        and block_n > 0
-        and hidden % block_n == 0
-        and block_k > 0
-        and hidden % block_k == 0
     )
 
 
@@ -358,22 +354,24 @@ def _bind_launcher(kernel, compiled, grid, tensors, params, target, fusion):
 
 def _launch_mix_kernel(launchers, slot, kernel, grid, tensors, params, fusion):
     """Dispatch once, binding the returned executable only after a successful native launch."""
-    if launchers is None:
-        kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
-        return
-    entries, target, specialize = launchers
-    try:
-        layouts = tuple(None if t is None else (t.dtype, specialize(t, align=True)) for t in tensors)
-    except (AttributeError, TypeError, RuntimeError, ValueError):
-        kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
-        return
-    key = kernel, grid, layouts, params, fusion
-    entry = entries.get(slot)
-    if entry is not None and entry[0] == key:
-        entry[1](*tensors, *params)
-        return
+    key = None
+    if launchers is not None:
+        entries, target, specialize = launchers
+        try:
+            layouts = tuple(None if t is None else (t.dtype, specialize(t, align=True)) for t in tensors)
+        except (AttributeError, TypeError, RuntimeError, ValueError):
+            # Leave specialization to Triton and skip binding for this call.
+            pass
+        else:
+            key = kernel, grid, layouts, params, fusion
+            entry = entries.get(slot)
+            if entry is not None and entry[0] == key:
+                entry[1](*tensors, *params)
+                return
 
     compiled = kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
+    if key is None:
+        return
     try:
         runner = _bind_launcher(kernel, compiled, grid, tensors, params, target, fusion)
     except (ImportError, AttributeError, KeyError, TypeError, ValueError, RuntimeError, IndexError):
@@ -383,28 +381,19 @@ def _launch_mix_kernel(launchers, slot, kernel, grid, tensors, params, fusion):
         entries[slot] = key, runner
 
 
-def _launch_combine(
-    residual: torch.Tensor,
-    block_output: torch.Tensor,
-    injection: torch.Tensor,
-    *,
-    gamma: torch.Tensor | None = None,
-    norm: torch.Tensor | None = None,
-    out: torch.Tensor | None = None,
-    eps: float = 1e-6,
-) -> torch.Tensor:
-    """Write the per-row update to out (or a new tensor) and optionally compute RMSNorm."""
-    combined = residual.new_empty(residual.shape) if out is None else out
+def _launch_combine(residual: torch.Tensor, block_output: torch.Tensor, injection: torch.Tensor) -> torch.Tensor:
+    """Update the residual without computing RMSNorm."""
+    combined = residual.new_empty(residual.shape)
     _hc_prefill_combine_kernel[(residual.shape[0],)](
         residual,
         block_output,
         injection,
         combined,
-        gamma,
-        norm,
+        None,
+        None,
         STREAMS=injection.shape[1],
         HIDDEN=block_output.shape[1],
-        EPS=float(eps),
+        EPS=1e-6,
         enable_fp_fusion=False,
     )
     return combined
