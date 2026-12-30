@@ -601,12 +601,13 @@ class TestHY4FlashMLA(unittest.TestCase):
         assert torch.equal(out[:10], query[:10])
         assert (out[10:] == -1).all()
 
-    def test_q1_compact_result_follows_device_length_at_2048(self):
+    def test_q1_dispatch_uses_host_bound_and_masks_rejected_slots(self):
         q = torch.zeros(1, 32, 576, dtype=torch.bfloat16)
         out = torch.empty(1, 32, 512, dtype=q.dtype)
         compact = Mock(return_value=torch.full_like(out, 2))
         dense = Mock(return_value=torch.full_like(out, 1))
         ops = self._eager_ops(
+            "prepare_eager_lengths",
             "_attend_decode_request",
             "_can_use_single_query_compact_c8",
             "_dense_decode_candidates",
@@ -626,19 +627,27 @@ class TestHY4FlashMLA(unittest.TestCase):
             _gather_attention_rows=Mock(),
             topk_snapshot=torch.empty(1, 2048, dtype=torch.long),
         )
-        meta = self.metadata([2048], 1, [0])
-        meta.precise_decode_reqs = (True,)
-        for bound, end, prefix in ((2047, 2047, 100), (2048, 2043, 100), (2048, 2048, 100), (2048, 2048, 2047)):
-            with self.subTest(bound=bound, end=end, prefix=prefix):
-                meta.eager_prompt_tokens_cpu = (prefix,)
+        # Device lengths are already bound to metadata. Preparation needs only CPU fields.
+        batch = SimpleNamespace(num_reqs=1, req_ids=["a"], has_prefill=False, num_computed_prefill_tokens_np=[100])
+        for bound, end in ((2047, 2047), (2048, 2043), (2048, 2048)):
+            with self.subTest(bound=bound, end=end):
+                compact.reset_mock()
+                dense.reset_mock()
+                meta = self.metadata([bound], 1, [0])
+                meta.precise_decode_reqs = (True,)
                 meta.device_seq_lens.fill_(end)
-                layer.topk_snapshot.fill_(-1)
                 with _no_host_reads():
-                    ops._attend_decode_request(layer, meta, 0, bound, None, 64, q, None, out, None, None, 1)
-                self.assertTrue(torch.all(out == (2 if end >= 2048 else 1)))
-                self.assertEqual(layer.topk_snapshot.max().item(), end - 1)
-        self.assertEqual(dense.call_count, 3)
-        self.assertEqual(compact.call_count, 3)
+                    ops.prepare_eager_lengths({"layer": meta}, batch, set())
+                    ops._attend_decode_request(layer, meta, 0, meta.seq_lens[0], None, 64, q, None, out, None, None, 1)
+                self.assertEqual(meta.seq_lens, (bound,))
+                use_compact = bound == 2048
+                self.assertEqual(compact.call_count, int(use_compact))
+                self.assertEqual(dense.call_count, int(not use_compact))
+                selected = compact.call_args.args[5] if use_compact else dense.call_args.args[1]
+                expected = torch.arange(bound)
+                expected[end:] = -1
+                self.assertTrue(torch.equal(selected.flatten(), expected))
+                self.assertTrue(torch.all(out == (2 if use_compact else 1)))
 
     def test_cold_eager_c8_uses_only_completed_history_and_live_queries(self):
         seed, copy, select = Mock(), Mock(), Mock()

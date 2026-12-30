@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HY4 native iHC operators against independent CPU references on real model shapes."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -75,22 +73,6 @@ def test_precise_decode_mean_matches_single_row_reductions(rows, contiguous):
     assert torch.equal(result[selected].cpu(), expected.cpu())
     _check(result[selected], squares.cpu().double().mean(-1, keepdim=True)[selected].float())
     assert result[omitted].eq(-17).all()
-
-
-@pytest.mark.parametrize("rows", [2, 6, 18, 24, 36, 63, 64, 96, 127])
-@torch.inference_mode()
-def test_eager_ihc_rms_matches_single_row_reductions(monkeypatch, rows):
-    torch.manual_seed(29075)
-    x = torch.randn(rows, 12288, device="npu", dtype=torch.float32)
-    batch = SimpleNamespace(
-        query_start_loc=(0, rows),
-        precise_decode_reqs=(True,),
-        prefill_reqs=(False,),
-        eager_prompt_tokens_cpu=(1,),
-    )
-    monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
-    expected = torch.cat([row.mean(-1, keepdim=True) for row in x.square().split(1)])
-    assert torch.equal(ihc._inverse_rms(x, 1e-6), (expected + 1e-6).rsqrt())
 
 
 @torch.inference_mode()

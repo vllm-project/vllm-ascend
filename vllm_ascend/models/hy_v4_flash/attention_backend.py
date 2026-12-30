@@ -90,7 +90,6 @@ class FlashAttentionMetadata:
     eager_geometry: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     eager_window: torch.Tensor | None = None
     eager_flags: torch.Tensor | None = None
-    eager_width_hint: tuple[torch.Tensor, torch.npu.Event] | None = None
 
 
 def prepare_eager_lengths(metadata, input_batch, seeded_requests):
@@ -114,22 +113,6 @@ def prepare_eager_lengths(metadata, input_batch, seeded_requests):
             # any neighboring request's rows at those indices.
             rows.append((token.remainder(input_batch.num_tokens), token >= starts[i : i + 1]))
         query_rows = tuple(rows)
-    # A padded dense reduction can change rounding and hence draft acceptance.
-    # Stage one scalar per step, shared by cache groups. Never wait for it.
-    hint = None
-    if (
-        count == 1
-        and not query_rows
-        and getattr(input_batch, "has_prefill", True) is False
-        and input_batch.seq_lens.device.type == "npu"
-        and progress[0] < BATCH_VERIFY_SPARSE_SHAPE[1]
-    ):
-        lengths = input_batch.seq_lens
-        host = torch.empty(1, dtype=lengths.dtype, device="cpu", pin_memory=True)
-        host.copy_(lengths[:1], non_blocking=True)
-        ready = torch.npu.Event()
-        ready.record()
-        hint = host, ready
     for meta in {id(m): m for m in metadata.values()}.values():
         if not hasattr(meta, "device_seq_lens"):
             continue
@@ -146,7 +129,6 @@ def prepare_eager_lengths(metadata, input_batch, seeded_requests):
         meta.eager_geometry = None
         meta.eager_window = None
         meta.eager_flags = None
-        meta.eager_width_hint = hint if batch == 1 and not any(prefill) else None
         if any(prefill):
             loc = meta.query_start_loc
             meta.seq_lens = tuple(
@@ -600,15 +582,6 @@ class _SparsePrefillAttention:
         return selected, context
 
 
-def _resolve_eager_width(meta):
-    # Decide once per metadata object, before the first indexed layer.
-    # A pending copy leaves the masked upper-bound path intact.
-    host, ready = meta.eager_width_hint
-    meta.eager_width_hint = None
-    if ready.query():
-        meta.seq_lens = (int(host[0]),)
-
-
 def _attend_eager(
     layer,
     meta,
@@ -639,8 +612,6 @@ def _attend_eager(
 
     snapshot = layer.topk_snapshot
     all_prefill = layer.use_cann_prefill and is_prefill_batch(meta)
-    if layer.indexer is not None and getattr(meta, "eager_width_hint", None) is not None:
-        _resolve_eager_width(meta)
     index_query, index_weight, can_store_bf16 = _encode_eager_index_queries(
         layer, meta, cache, hidden, q_c, positions, query, all_prefill, projected=index_projections
     )
@@ -1297,16 +1268,13 @@ def _attend_decode_request(
         selected = _dense_decode_candidates(visible, width)
     if layer.topk_snapshot is not None:
         store(layer.topk_snapshot[:, : selected.shape[-1]], selected)
-    compact = None
     if count == 1 and selected.shape[-1] == 2048 and _can_use_single_query_compact_c8(layer, query):
-        compact = _compact_c8_context(
+        # Compact C8 masks rejected slots in selected, even when only the host bound reaches 2048.
+        context = _compact_c8_context(
             layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
         )
-        if prompt_cpu is None or not meta.precise_decode_reqs or prompt_cpu[request] >= 2047:
-            store(out, _head_bmm(compact, wv))
-            return
-        # The host bound may cross 2048 after a rejection. Only the device
-        # knows whether the short-query or compact result is authoritative.
+        store(out, _head_bmm(context, wv))
+        return
     if plan is not None and plan.rows is not None:
         packed = plan.rows
         rows = type(packed)(packed[0][start:stop], packed[1][start:stop])
@@ -1321,8 +1289,6 @@ def _attend_decode_request(
         layer.learnable_sink_param,
         layer.scale,
     )
-    if compact is not None:
-        context = torch.where(visible[:, None, None] >= 2047, compact, context)
     store(out, _head_bmm(context, wv))
 
 

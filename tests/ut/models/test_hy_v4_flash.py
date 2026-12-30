@@ -1501,16 +1501,6 @@ def test_async_dfly_rejections_do_not_expose_future_kv(monkeypatch, decode_optim
     assert runner._sync_num_computed_tokens.call_count == (0 if skip else 2)
 
 
-@pytest.mark.parametrize("ready", [False, True])
-def test_eager_width_never_waits_for_pending_copy(ready):
-    host = torch.tensor([107]) if ready else None  # A pending buffer must never be read.
-    event = SimpleNamespace(query=lambda: ready)
-    meta = SimpleNamespace(seq_lens=(112,), eager_width_hint=(host, event))
-    attention_backend._resolve_eager_width(meta)
-    assert meta.seq_lens == ((107,) if ready else (112,))
-    assert meta.eager_width_hint is None
-
-
 @pytest.mark.parametrize(
     "operator,invalid",
     [
