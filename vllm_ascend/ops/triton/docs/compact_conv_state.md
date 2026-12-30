@@ -54,14 +54,14 @@ uses explicit per-layer page and inner strides.
 
 ## Test Cases
 
-[`test_compact_conv_state_npu.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py) compares full
+[`test_compact_conv_state_npu.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_compact_conv_state_npu.py) compares full
 backing storage against a PyTorch slice-copy reference with zero tolerance.
 The four cases cover 127 channels and Qwen-derived channel counts
 2048/2560/5120, both physical orientations, align on/off, out-of-place and
 in-place copies, null and zero-acceptance rows, and untouched page padding.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compact_conv_state_npu.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compact_conv_state_npu.py
 ```
 
 ## Example

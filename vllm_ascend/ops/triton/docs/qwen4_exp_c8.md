@@ -87,7 +87,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 | Kernel | `tl.constexpr` specialization axes | Expected variants for the indicated geometry |
 | --- | --- | --- |
 | `_quantize_c8_query` | `DIM`, `BLOCK_ROWS`, `QUANT_MAX`, `SCALE_MIN` | `1` (`DIM=256, BLOCK_ROWS=16`) |
-| `_quantize_and_pad_qli_query` | `HEADS`, `DIM`, `PADDED_HEADS`, `HEAD_BLOCK`, `HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `HEADS=4, PADDED_HEADS=4, DIM=128`) |
+| `_qsa_qli_query_kernel` (`APPLY_NORM_ROPE=False` via `prepare_qli_query`) | `NUM_INDEX_Q_HEADS`, `INDEX_HEAD_SIZE`, `PADDED_HEADS`, `BM_IQ`, `QLI_HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `NUM_INDEX_Q_HEADS=4, PADDED_HEADS=4, INDEX_HEAD_SIZE=128`) |
 | `_store_c8_kv_rows` | `PAGE`, `HEADS`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `1` (`PAGE=128, HEADS=1, DIM=256`) |
 | `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | Up to 3 variants per pool geometry for `num_rows` (1, multiples of 16, other). `num_requests` stays dynamic. Skipped MTP layers may use a separate BF16 variant. |
@@ -128,5 +128,5 @@ The cache tests cover both main layouts and compare complete fused and
 standalone indexer pages byte for byte.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```

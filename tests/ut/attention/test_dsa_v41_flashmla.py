@@ -334,7 +334,7 @@ def test_v41_attention_config_selects_backend_and_cache_layout(
             cache_config=vllm_config.cache_config,
             prefix="draft.layers.0.self_attn",
         )
-        assert draft.dsa_attn.swa_cache_layer.get_kv_cache_spec(vllm_config).dtype == torch.bfloat16
+        assert draft.dsa_attn.swa_cache_layer.get_kv_cache_config(vllm_config).spec.dtype == torch.bfloat16
         assert vllm_config.cache_config.cache_dtype == cache_dtype
     if pcp > 1 and dcp > 1 and role == "kv_producer":
         assert f"{prefix}.attn" not in context
@@ -480,7 +480,7 @@ def test_flashmla_cache_specs_keep_storage_rows(monkeypatch, ratio, rows):
         288,
         rows * 288,
     )
-    assert (swa.dtype, swa.head_size, swa.sliding_window) == (torch.uint8, 528, 128)
+    assert (swa.spec.dtype, swa.spec.head_size, swa.manager_config.params.sliding_window) == (torch.uint8, 528, 128)
 
 
 @pytest.fixture

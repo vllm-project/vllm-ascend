@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config import ParallelConfig
+from vllm.config import CompilationMode, ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport
 from vllm.v1.attention.ops import metadata as upstream_metadata_ops
@@ -1054,6 +1054,7 @@ def test_target_topk_sharing_respects_parallel_modes(
     parallel_config.decode_context_parallel_size = dcp_size
     parallel_config.tensor_parallel_size = 1
     config = SimpleNamespace(
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         attention_config=SimpleNamespace(hisparse_config=None),
         lora_config=object(),  # Isolate Top-K lifetime from projection fusion.
         parallel_config=parallel_config,

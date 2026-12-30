@@ -269,6 +269,28 @@ Before starting:
     - TP2 × PP1 × DP1 uses two dies (`0,1`) with `--block-size 2048`, Model Runner V2, chunked prefill, prefix caching, Engram CPU offload (`dp_shared_memory=false`), shared expert DP, and shared expert multistream overlap (`enable_fused_mc2=0`).
     - Uses `FULL_DECODE_ONLY` with three-token MTP; static kernels and super kernels are disabled.
 
+    **Switch from MTP to DFlash2 on A3**
+
+    With vLLM 0.36.0 or the verified vLLM main revision, keep the A3
+    `Eco-Tech/Qwen4-35B-A3B-w4a8c8` target, Model Runner V2 and TP2 × PP1 × DP1.
+    This example sets `VLLM_USE_MODELSCOPE=True`, so download the
+    [RadixArk draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+    in advance and replace the example path below with its local directory.
+
+    Replace the MTP `--speculative-config` line in the command above with
+    both lines below. Keep the trailing backslash to continue the command.
+
+    ```bash
+    --hf-overrides '{"aux_hidden_state":"hc_mix"}' \
+    --speculative-config '{"method":"dflash","model":"/path/to/Qwen4-35B-A3B-Dflash2","num_speculative_tokens":7}' \
+    ```
+
+    The draft uses seven speculative tokens per eight-token block. See
+    [DFlash2](../../user_guide/feature_guide/speculative_decoding.md#dflash2)
+    for the auxiliary state requirements. The A3 validation above covers MTP.
+    Check memory usage and supported context length with DFlash2 before
+    reusing the 1M context limit.
+
 === "950DT products"
 
     This W4A8C8-MXFP deployment uses TP1 × DP1 on a single device (`2`), MXFP8 KV cache (`LBHNC`), a maximum context length of 131072 tokens, and up to 8 active sequences.

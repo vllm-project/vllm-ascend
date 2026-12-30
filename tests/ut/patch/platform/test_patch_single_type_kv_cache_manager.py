@@ -22,7 +22,7 @@ class TestDFlashPrefixCache(TestCase):
     def _init_cache(self, length, *, unit=64, draft_block=4608, shared_checkpoint=False):
         config = SimpleNamespace(
             cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_match_unit=unit),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
             kv_transfer_config=None,
         )
         spec = AttentionSpec(block_size=4608, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
