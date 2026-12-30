@@ -469,6 +469,36 @@ KIMI_K3_CASE = WeightUpdateModelCase(
 )
 
 
+KIMI_K3_MXFP8_CASE = replace(
+    KIMI_K3_CASE,
+    id="kimi-k3-mxfp8",
+    weight_source_factory=_mxfp8_weight_source,
+    # Keep the inline ModelSlim config generated for both startup paths.
+    hf_overrides={k: v for k, v in KIMI_K3_CASE.hf_overrides.items() if k != "quantization_config"},
+    extra_server_args=(*KIMI_K3_CASE.extra_server_args, "--quantization", "ascend"),
+    # KDA and MLA keep their gates in BF16. Quantize both shared and routed experts.
+    quantized_modules=(
+        "model.layers.*.self_attn.q_proj",
+        "model.layers.*.self_attn.k_proj",
+        "model.layers.*.self_attn.v_proj",
+        "model.layers.*.self_attn.q_a_proj",
+        "model.layers.*.self_attn.kv_a_proj_with_mqa",
+        "model.layers.*.self_attn.q_b_proj",
+        "model.layers.*.mlp.gate_proj",
+        "model.layers.*.mlp.up_proj",
+        "model.layers.*.mlp.down_proj",
+        "model.layers.*.block_sparse_moe.shared_experts.gate_proj",
+        "model.layers.*.block_sparse_moe.shared_experts.up_proj",
+        "model.layers.*.block_sparse_moe.shared_experts.down_proj",
+        "model.layers.*.block_sparse_moe.routed_expert_down_proj",
+        "model.layers.*.block_sparse_moe.routed_expert_up_proj",
+        "model.layers.*.block_sparse_moe.experts.*.w1",
+        "model.layers.*.block_sparse_moe.experts.*.w2",
+        "model.layers.*.block_sparse_moe.experts.*.w3",
+    ),
+)
+
+
 _KIMI_K31_MODEL = "moonshotai/Kimi-K3.1-Pro"
 _KIMI_K31_INDEX_TOPK = 512
 KIMI_K31_CASE = replace(
