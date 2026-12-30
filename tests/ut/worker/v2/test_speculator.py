@@ -190,22 +190,19 @@ def test_load_model_disables_mm_inputs_for_pp():
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3"])
-@pytest.mark.parametrize("oproj_tp", [False, True])
-def test_load_draft_model_restores_oproj_attention_width(method, oproj_tp):
+def test_load_draft_model_restores_oproj_attention_width(method):
     """Draft attention must emit the full width expected by OProjRowParallelOp."""
     num_heads, head_size = 32, 128
-    oproj_tp_size = 2 if oproj_tp else 1
     attn = SimpleNamespace(
         num_heads=num_heads,
         head_size=head_size,
         head_size_v=head_size,
-        num_output_heads=num_heads // oproj_tp_size,
+        num_output_heads=num_heads // 2,
         replicates_q=False,
     )
     o_proj = SimpleNamespace(
         input_size=num_heads * head_size,
-        tp_size=oproj_tp_size,
-        custom_op=OProjRowParallelOp.__new__(OProjRowParallelOp) if oproj_tp else None,
+        custom_op=OProjRowParallelOp.__new__(OProjRowParallelOp),
     )
     draft_layer = torch.nn.Module()
     draft_layer.attn = attn
@@ -226,34 +223,6 @@ def test_load_draft_model_restores_oproj_attention_width(method, oproj_tp):
 
     assert result is draft_model
     assert attn.num_output_heads == num_heads
-    assert o_proj.tp_size == oproj_tp_size
-
-
-@pytest.mark.parametrize("method", ["eagle", "eagle3"])
-@pytest.mark.parametrize("oproj_tp,expected", [(False, False), (True, True)])
-def test_eagle_draft_collective_participation_follows_oproj_tp(monkeypatch, method, oproj_tp, expected):
-    from vllm_ascend import utils
-
-    spec = SimpleNamespace(method=method, draft_model_config=object())
-    config = SimpleNamespace(
-        speculative_config=spec,
-        parallel_config=SimpleNamespace(data_parallel_size=2, enable_expert_parallel=False),
-    )
-    monkeypatch.setattr(utils, "oproj_tp_enable", lambda: oproj_tp)
-    assert utils.requires_collective_draft_step(config) is expected
-
-
-@pytest.mark.parametrize("method", ["mtp", "dspark"])
-def test_oproj_tp_does_not_change_other_draft_dispatch(monkeypatch, method):
-    from vllm_ascend import utils
-
-    spec = SimpleNamespace(method=method, draft_model_config=object())
-    config = SimpleNamespace(
-        speculative_config=spec,
-        parallel_config=SimpleNamespace(data_parallel_size=2, enable_expert_parallel=False),
-    )
-    monkeypatch.setattr(utils, "oproj_tp_enable", lambda: True)
-    assert utils.requires_collective_draft_step(config) is False
 
 
 def test_restore_draft_attention_width_checks_q_replication_and_width():

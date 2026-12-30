@@ -40,13 +40,13 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         q_tp = parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ)
         if q_tp is not None:
             requested = q_tp < parallel.tensor_parallel_size
+            if requested:
+                # Resolving the configured group records its consumer for model-load validation.
+                get_tp_group(ParallelGroup.Q_PROJ)
 
     if requested and unsupported is not None:
         logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", unsupported)
         return False
-    if requested and not vllm_version_is("0.36.0"):
-        # Resolving the supported group records its consumer for model-load validation.
-        get_tp_group(ParallelGroup.Q_PROJ)
     return requested
 
 

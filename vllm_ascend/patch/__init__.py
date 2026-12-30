@@ -1141,6 +1141,7 @@
 #    Related PR: https://github.com/vllm-project/vllm/pull/71466
 #    Future plan: Remove the wrapper and cleanup when upstream retires the
 #       legacy options or checks platform support before converting them.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29479
 #
 
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.

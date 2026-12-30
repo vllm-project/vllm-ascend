@@ -39,9 +39,10 @@ _LEGACY_Q_TP = "_ascend_legacy_q_tp"
 if hasattr(ParallelConfig, "apply_deprecated_dcp_q_replicate"):
     from vllm.config import ModelConfig, ParallelGroup
 
-    # TODO(vllm-project/vllm#71466): Drop this wrapper and the platform cleanup
-    # when upstream removes the legacy options or checks platform support before
-    # translating them. Only the full VllmConfig tells us whether LoRA is enabled.
+    # TODO(vllm-project/vllm#71466, vllm-project/vllm-ascend#29479): Drop this
+    # wrapper and the platform cleanup when upstream removes the legacy options
+    # or checks platform support before translating them. Only the full
+    # VllmConfig tells us whether LoRA is enabled.
     _apply_deprecated_dcp_q_replicate = ParallelConfig.apply_deprecated_dcp_q_replicate
 
     @wraps(_apply_deprecated_dcp_q_replicate)
