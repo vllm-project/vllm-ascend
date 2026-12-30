@@ -141,6 +141,52 @@ def test_deep_ep_engram_host_offload_auto_selection(
 
 
 @pytest.mark.parametrize(
+    ("supports_l0_mesh", "domain", "expected"),
+    [
+        (False, (1, 2), False),
+        (True, (1, 2), True),
+        (True, (2, 1), False),
+    ],
+)
+def test_deep_ep_host_offload_l0_mesh_support(monkeypatch, supports_l0_mesh, domain, expected):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.engram import edp_buffer
+
+    group = SimpleNamespace(world_size=2, device_group=object(), cpu_group=object())
+    monkeypatch.setattr(edp_buffer, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _group: [True, True])
+    clos_checked = []
+
+    def fake_has_clos(_group):
+        clos_checked.append(True)
+        return False
+
+    monkeypatch.setattr(edp_buffer, "_engram_group_has_clos", fake_has_clos)
+    deep_ep = SimpleNamespace(
+        EngramBuffer=SimpleNamespace(SUPPORTS_CPU_RDMA_STORAGE=True, SUPPORTS_L0_MESH=supports_l0_mesh),
+        get_physical_domain_size=lambda _dg: domain,
+    )
+    monkeypatch.setitem(sys.modules, "deep_ep", deep_ep)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, prefill_context_parallel_size=1, data_parallel_size=2),
+    )
+    assert (
+        edp_buffer.should_use_deep_ep_host_offload(
+            vc,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            storage_dtypes=(torch.float8_e4m3fn,),
+            has_shared_pool=False,
+        )
+        is expected
+    )
+    assert bool(clos_checked) is (not supports_l0_mesh)
+
+
+@pytest.mark.parametrize(
     ("topology", "expected"),
     [
         ("clos", True),

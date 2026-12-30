@@ -21,8 +21,8 @@ from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
 DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
-# The pinned kernel keeps its 32-block launch grid on both device variants.
-_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
+# Supported Ascend 950DT Cube counts: 28 uses native 28-core kernels; 32/36 share the 32-block grid.
+_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (28, 32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
 
 
@@ -65,7 +65,9 @@ def deepgemm_device_supported(group):
     # does not expose the Cube count. Query only the device bound to this worker.
     counts = [None] * group.world_size
     torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
-    supported = not any(n and n > 0 and n not in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in counts)
+    known = [n for n in counts if n and n > 0]
+    # 32-core and 36-core share the 32-block launch grid, but 28-core cannot mix with them in one EP group.
+    supported = all(n in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in known) and len({min(n, 32) for n in known}) <= 1
     if not supported:
         logger.warning_once(
             "Disabling deepgemm_mega_moe: supported Cube counts are %s, EP ranks report %s. "
@@ -181,9 +183,6 @@ class DeepGemmExperts:
         new_buffer = key not in buffers
         if new_buffer:
             base = next(iter(buffers.values()), None)
-            if self.use_activation_4bit and base is None:
-                # Match the existing 32-block DeepGEMM launch grid.
-                moe_runtime.set_num_sms(32)
             options: dict[str, object] = {}
             if self.use_activation_4bit and base is None:
                 options["input_dtype"] = torch.int8
@@ -269,19 +268,26 @@ class DeepGemmExperts:
         dry_run = deep_gemm._C.get_dry_run()
         try:
             deep_gemm._C.set_dry_run(True)
-            out = torch.empty((0, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
-            self.kernel(
-                out,
-                w13,
-                w2,
-                buffer,
-                shared_l1_weights=shared_l1,
-                shared_l2_weights=shared_l2,
-                cumulative_local_expert_recv_stats=self.expert_tokens,
-                activation_clamp=self.activation_clamp,
-                **self._mode_kwargs,
-                **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
-            )
+            compile_rows: list[int] = [0]
+            if self.use_activation_4bit:
+                if self.max_tokens >= 33:
+                    compile_rows.append(min(64, self.max_tokens))
+                if self.max_tokens >= 128:
+                    compile_rows.append(128)
+            for rows in compile_rows:
+                out = torch.empty((rows, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
+                self.kernel(
+                    out,
+                    w13,
+                    w2,
+                    buffer,
+                    shared_l1_weights=shared_l1,
+                    shared_l2_weights=shared_l2,
+                    cumulative_local_expert_recv_stats=self.expert_tokens,
+                    activation_clamp=self.activation_clamp,
+                    **self._mode_kwargs,
+                    **({"y_fp4": buffer.x_A4[:rows]} if self.use_activation_4bit else {}),
+                )
         finally:
             deep_gemm._C.set_dry_run(dry_run)
         torch.npu.synchronize()

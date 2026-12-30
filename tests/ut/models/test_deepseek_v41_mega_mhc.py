@@ -137,6 +137,26 @@ def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, c
     a5_npu.get_device_properties.assert_called_once_with(3)
 
 
+@pytest.mark.parametrize(
+    ("supported_cores", "expected"),
+    [
+        ((28, 32, 36), True),
+        ((32, 36), False),
+        (None, False),
+    ],
+)
+def test_external_megamhc_28core_checks_wheel_capability(clear_deepgemm_cache, a5_npu, supported_cores, expected):
+    a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=28)
+    c_mod = (
+        SimpleNamespace(_mega_mhc_supported_ai_cores=supported_cores)
+        if supported_cores is not None
+        else SimpleNamespace()
+    )
+    module = SimpleNamespace(mega_mhc=MagicMock(), _C=c_mod)
+    with patch.object(deepgemm, "import_module", return_value=module):
+        assert deepgemm.supports_deepgemm_mega_mhc() is expected
+
+
 def test_megamhc_skips_non_a5_before_query_or_import():
     with (
         patch.object(deepgemm, "get_current_hardware_profile") as profile,

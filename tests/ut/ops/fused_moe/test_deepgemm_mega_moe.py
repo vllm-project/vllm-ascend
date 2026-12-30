@@ -286,14 +286,16 @@ def test_optimized_deep_gemm_uses_the_pod_activation_and_weight_buffers(context,
         adapter = backend.DeepGemmExperts(item)
     original.SymmBuffer.assert_not_called()
     original.transform_weights_for_mega_moe.assert_not_called()
+    pod.set_num_sms.assert_not_called()
     adapter.buffer.transform_weights.assert_called_once()
-    call_args = pod.fp8_fp4_mega_moe.call_args
-    assert call_args.args[3] is adapter.buffer
-    if kv_role == "kv_consumer":
-        assert call_args.kwargs["low_latency"] is True
-    else:
-        assert "low_latency" not in call_args.kwargs
-    assert call_args.kwargs["y_fp4"].shape == (0, adapter.hidden // 2)
+    calls = pod.fp8_fp4_mega_moe.call_args_list
+    assert [c.kwargs["y_fp4"].shape for c in calls] == [(rows, adapter.hidden // 2) for rows in (0, 64, 128)]
+    for call_args in calls:
+        assert call_args.args[3] is adapter.buffer
+        if kv_role == "kv_consumer":
+            assert call_args.kwargs["low_latency"] is True
+        else:
+            assert "low_latency" not in call_args.kwargs
 
     x = torch.empty((2, adapter.hidden), dtype=torch.bfloat16)
     fp8, fp8_scale, fp4, fp4_scale = adapter.mx_activation_output(x)
@@ -427,7 +429,10 @@ def test_v41_quantization_declares_packed_weights(monkeypatch, model_type, group
 @pytest.mark.parametrize(
     ("counts", "rank", "fallback", "warning_prefix"),
     [
+        ([28, 28], 0, False, None),
         ([32, 36], 0, False, None),
+        ([28, 32], 0, True, "Disabling"),
+        ([28, 36], 0, True, "Disabling"),
         ([32, None], 0, False, "Could not verify"),
         ([32, None], 1, False, None),
         ([None, None], 0, False, "Could not verify"),
