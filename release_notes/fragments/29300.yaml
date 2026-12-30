@@ -1,0 +1,10 @@
+pr: 29300
+entries:
+  - category: bugfix
+    text: >-
+      Fixed premature KV cache hits, partial-failure corruption, and redundant
+      memory allocation on unsharded Mamba/KDA groups when using MemCache
+      layerwise pooling with standalone decode-context parallel (`DCP > 1`).
+      Existing pooled entries for DCP deployments are automatically invalidated
+      under a new cache namespace (`memcache-cp-v4`) on upgrade and will be
+      repopulated on demand.

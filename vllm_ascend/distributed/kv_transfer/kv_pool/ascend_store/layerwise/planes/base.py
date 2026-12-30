@@ -24,10 +24,6 @@ class LayerwiseDataPlane(ABC):
     """
 
     @abstractmethod
-    def group_object_layout(self, group_id: int) -> tuple[int, int]:
-        """Return ``(page_size_bytes, layer_byte_offset)`` for one KV cache group."""
-
-    @abstractmethod
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """Prepare the step's transfers before the per-layer save loop.
 

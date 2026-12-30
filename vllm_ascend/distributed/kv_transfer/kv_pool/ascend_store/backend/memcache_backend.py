@@ -35,7 +35,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     get_sharded_mamba_group_ids,
-    infer_group_block_sizes,
+    infer_kv_head_put_step,
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
@@ -44,25 +44,33 @@ _MEMCACHE_HBM_SIZE = "ock.mmc.local_service.hbm.size"
 _MEMCACHE_STORAGE_ENABLED = "ock.mmc.local_service.storage.enabled"
 _MEMCACHE_STORAGE_PREFETCH_ENABLED = "ock.mmc.storage.prefetch.enabled"
 _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE | re.ASCII)
-_PCP_DCP_KEY_NAMESPACE = "memcache-cp-v3"
+_CP_KEY_NAMESPACE = "memcache-cp-v4"
 
 
-def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
+def _cp_layout_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
-    return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
+    return f"{_CP_KEY_NAMESPACE}:{digest}"
 
 
-def _validate_stacked_pcp_dcp_topology(vllm_config: VllmConfig, tp_size: int, pcp_size: int, dcp_size: int) -> None:
-    if dcp_size not in (pcp_size, pcp_size * tp_size):
-        raise ValueError(f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}.")
-    if dcp_size == pcp_size * tp_size and tp_size > 1:
-        model_config = vllm_config.model_config
-        num_kv_heads = 1 if model_config.use_mla else model_config.get_total_num_kv_heads()
-        if num_kv_heads != 1:
+def _validate_dcp_topology(vllm_config: VllmConfig, tp_size: int, pcp_size: int, dcp_size: int) -> None:
+    num_kv_heads, put_step = infer_kv_head_put_step(vllm_config.model_config, tp_size)
+    if pcp_size > 1:
+        if dcp_size not in (pcp_size, pcp_size * tp_size):
+            raise ValueError(
+                f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
+            )
+        if dcp_size == pcp_size * tp_size and tp_size > 1 and num_kv_heads != 1:
             raise ValueError(
                 "MemCache layerwise DCP spanning PCP x TP requires a single TP-replicated KV head "
                 f"(MLA/MQA); got TP={tp_size}, PCP={pcp_size}, DCP={dcp_size}, num_kv_heads={num_kv_heads}."
             )
+        return
+    if put_step < dcp_size:
+        raise ValueError(
+            "MemCache layerwise DCP requires put_step >= decode_context_parallel_size; got "
+            f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
+            f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
+        )
 
 
 def _read_memcache_settings_from_path(
@@ -356,7 +364,7 @@ class MemcacheBackend(Backend):
     def bind_layerwise_keys(
         cls,
         *,
-        vllm_config: Any,
+        vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
@@ -366,33 +374,25 @@ class MemcacheBackend(Backend):
         parallel = vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
         tp_size = parallel.tensor_parallel_size
-        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
-        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
+        pcp_size = parallel.prefill_context_parallel_size
+        dcp_size = parallel.decode_context_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
 
-        # With PCP + DCP, each context shard commits independently. Give each
-        # shard its own object so an early commit cannot hide a missing shard.
-        # Sharded recurrent states already have separate PCP head-shard keys.
-        is_stacked_pcp_dcp = pcp_size > 1 and dcp_size > 1
-        kv_cache_groups = kv_cache_config.kv_cache_groups
+        # With DCP (standalone or stacked with PCP), each context shard commits
+        # independently. Give each shard its own object at offset 0 so an early
+        # commit cannot hide a missing shard and unsharded groups never
+        # over-allocate. Sharded recurrent states already have separate keys.
         dcp_sharded_group_ids: set[int] | None = None
-        if is_stacked_pcp_dcp:
-            _validate_stacked_pcp_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
+        namespace = ""
+        if dcp_size > 1:
+            _validate_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
             dcp_sharded_group_ids = {
                 group_id
-                for group_id, group in enumerate(kv_cache_groups)
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
                 # PCP-sharded groups must not also be DCP-sharded.
                 if group.dcp_sharded and group_id not in pcp_sharded_group_ids
             }
-        raw_block_sizes = infer_group_block_sizes(1, kv_cache_groups)
-        corrected_state_spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size) != [
-            size * dcp_size for size in raw_block_sizes
-        ]
-        namespace = (
-            _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if is_stacked_pcp_dcp or corrected_state_spans
-            else ""
-        )
+            namespace = _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
@@ -403,9 +403,9 @@ class MemcacheBackend(Backend):
             pp_size,
             pcp_size,
             pcp_sharded_group_ids,
-            dcp_size=dcp_size if is_stacked_pcp_dcp else 1,
+            dcp_size=dcp_size,
             dcp_sharded_group_ids=dcp_sharded_group_ids,
-            # Old objects may contain overwritten shards; never reuse them.
+            # Isolate topology/interleave and prevent reusing pre-upgrade packed objects.
             namespace=namespace,
         )
 

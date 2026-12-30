@@ -322,7 +322,7 @@ def make_worker(
             sum(pp_partition[: parallel.rank // pcp_stride + 1]),
         )
         config.model_config.get_total_num_hidden_layers.return_value = sum(pp_partition)
-    if pp_partition is not None or (pcp_size > 1 and dcp_size > 1):
+    if pp_partition is not None or dcp_size > 1:
         config.model_config.compute_hash.return_value = "test-model-config"
         config.cache_config.compute_hash.return_value = "test-cache-config"
         # Exercise main's native hash protocol while retaining the release
@@ -746,7 +746,7 @@ class TestPCPPoolWorker(unittest.TestCase):
                 kv_cache_tensors=[],
                 kv_cache_groups=[attn_group, KVCacheGroup.from_layers({aux_layer: aux_cfg})],
             )
-            for pcp_size, dcp_size in ((2, 2), (2, 4), (4, 4)):
+            for pcp_size, dcp_size in ((1, 2), (2, 2), (2, 4), (4, 4)):
                 with self.subTest(plan=plan_name, pcp_size=pcp_size, dcp_size=dcp_size):
                     workers = [
                         make_worker(
@@ -770,7 +770,7 @@ class TestPCPPoolWorker(unittest.TestCase):
                     with patch.object(first.layerwise_backend, "create_scheduler_client", return_value=MagicMock()):
                         scheduler = create_kv_pool_scheduler(first.vllm_config, True, first.kv_cache_config)
                     for group_id in (0, 1):
-                        uses_mask = group_id == 1 and plan_name != "sharded_mamba"
+                        uses_mask = pcp_size > 1 and group_id == 1 and plan_name != "sharded_mamba"
                         writer_keys: list[str] = []
                         for w in workers:
                             if not w._is_layerwise_save_owner(group_id):
@@ -5613,12 +5613,17 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         self.assertEqual(request.transfer.block_gvas_by_group_np[0].tolist(), [0, 101, 0, 103])
 
     def test_stacked_pcp_dcp_alloc_and_load_isolate_shards(self):
-        """Verify stacked PCP+DCP save leaders populate a shared pool and all ranks load their shard's exact GVA."""
-        for label, use_mla, num_kv_heads, put_step in (("mla", True, 1, 2), ("gqa", False, 8, 1)):
+        """Verify standalone and stacked DCP save leaders populate isolated single-shard GVAs."""
+        cases = (
+            ("mla_stacked", True, 1, 2, 4, 4, 2),
+            ("gqa_stacked", False, 8, 2, 4, 4, 1),
+            ("mla_standalone", True, 1, 4, 1, 2, 4),
+        )
+        for label, use_mla, num_kv_heads, tp_size, pcp_size, dcp_size, put_step in cases:
             with self.subTest(model=label):
                 pool: dict[str, tuple[int, int]] = {}
                 saved_by_shard: dict[tuple[int, int], tuple[str, int]] = {}
-                workers: list[tuple[int, int, LayerwiseKVPoolWorker]] = []
+                workers: list[tuple[int, int, int, LayerwiseKVPoolWorker]] = []
 
                 def fake_alloc(keys, sizes, _ttl, _sessions=None, *, pool=pool):
                     return [pool.setdefault(k, (s, 101 + len(pool)))[1] for k, s in zip(keys, sizes, strict=True)]
@@ -5631,16 +5636,17 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                         for k in keys
                     ]
 
-                for pcp_rank, tp_rank in product(range(4), range(2)):
+                for pcp_rank, tp_rank in product(range(pcp_size), range(tp_size)):
+                    dcp_rank = tp_rank % dcp_size if pcp_size == 1 else pcp_rank
                     worker = self._make_worker(
                         use_mla=use_mla,
                         num_kv_heads=num_kv_heads,
-                        tp_size=2,
+                        tp_size=tp_size,
                         tp_rank=tp_rank,
-                        pcp_size=4,
+                        pcp_size=pcp_size,
                         pcp_rank=pcp_rank,
-                        dcp_size=4,
-                        dcp_rank=pcp_rank,
+                        dcp_size=dcp_size,
+                        dcp_rank=dcp_rank,
                     )
                     worker.m_store.batch_is_exist.side_effect = lambda ks, p=pool: [int(k in p) for k in ks]
                     worker.m_store.batch_alloc.side_effect = fake_alloc
@@ -5653,25 +5659,28 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
                         save_end_token=16, target_token_len=16, block_hashes=["h0"], block_ids=[10]
                     )
                     worker._data_plane._alloc_gvas_for_save([save_req])
-                    if tp_rank % put_step == pcp_rank % put_step:
+                    is_leader = (
+                        tp_rank % put_step < dcp_size if pcp_size == 1 else tp_rank % put_step == dcp_rank % put_step
+                    )
+                    if is_leader:
                         worker.m_store.batch_alloc.assert_called_once()
                         keys, sizes = worker.m_store.batch_alloc.call_args.args[:2]
                         self.assertEqual(sizes, [64])
-                        self.assertTrue(keys[0].endswith(f"@dcp_size:4@dcp_rank:{pcp_rank}"))
-                        saved_by_shard[(tp_rank // put_step, pcp_rank)] = (keys[0], pool[keys[0]][1])
+                        self.assertTrue(keys[0].endswith(f"@dcp_size:{dcp_size}@dcp_rank:{dcp_rank}"))
+                        saved_by_shard[(tp_rank // put_step, dcp_rank)] = (keys[0], pool[keys[0]][1])
                     else:
                         worker.m_store.batch_alloc.assert_not_called()
                         self.assertEqual(save_req.transfer.save_keys, [])
-                    workers.append((pcp_rank, tp_rank, worker))
+                    workers.append((dcp_rank, tp_rank, pcp_rank, worker))
 
-                self.assertEqual(len(pool), 4 * (2 // put_step))
-                for pcp_rank, tp_rank, worker in workers:
+                self.assertEqual(len(pool), dcp_size * (tp_size // put_step))
+                for dcp_rank, tp_rank, _pcp_rank, worker in workers:
                     load_spec = LoadSpec(0, 16, True)
                     load_req = self._make_request(
                         can_save=False, target_token_len=16, block_hashes=["h0"], block_ids=[10], load_spec=load_spec
                     )
                     worker._data_plane._prepare_load_gvas([load_req])
-                    expected_key, expected_gva = saved_by_shard[(tp_rank // put_step, pcp_rank)]
+                    expected_key, expected_gva = saved_by_shard[(tp_rank // put_step, dcp_rank)]
                     self.assertTrue(load_spec.can_load)
                     self.assertEqual(load_req.transfer.load_keys, [expected_key])
                     self.assertEqual(load_req.transfer.load_block_gvas_by_group_np[0].tolist(), [expected_gva])

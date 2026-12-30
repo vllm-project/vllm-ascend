@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import numpy.typing as npt
 import torch
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
@@ -108,7 +108,6 @@ _FIRST_MERGED_GET_LAYER = 2
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     pcp_size: int = 1
-    dcp_replicated_group_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -164,11 +163,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
-        if self.use_layerwise_transfer and self.dcp_size > 1:
-            # Replicas share one payload even when other groups are DCP-sharded.
-            self.dcp_replicated_group_ids = frozenset(
-                i for i, group in enumerate(kv_cache_config.kv_cache_groups) if not group.dcp_sharded
-            )
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
             frozenset(getattr(kv_cache_config, "dflash_draft_layer_names", ()))
@@ -214,7 +208,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return self.layerwise_key_layers or self.num_layers
         return self.num_layers
 
-    def _init_key_head_config(self, model_config) -> None:
+    def _init_key_head_config(self, model_config: ModelConfig) -> None:
         super()._init_key_head_config(model_config)
         if self.tp_mismatch:
             raise ValueError(
@@ -230,7 +224,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     f"dcp_size={self.dcp_size} maps to dcp_rank={expected_dcp_rank}, "
                     f"but the DCP group reports {self.dcp_rank}."
                 )
-        # Both PD sides must derive the same GVA shard layout.
+        # Both PD sides must derive the same CP shard keys and block layout.
         if self.kv_role in ("kv_producer", "kv_consumer") and infer_dcp_mismatch_info(
             self.kv_role, self._extra_config, self.dcp_size, self.pcp_size
         ):
@@ -240,7 +234,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 f"(local dcp_size={self.dcp_size}, local pcp_size={self.pcp_size}, "
                 f"peer role={peer_role}) is not supported with layerwise KV "
                 f"transfer. Both the producer and consumer must use the same "
-                f"dcp_size/pcp_size so the layerwise GVA shard layout is consistent."
+                f"dcp_size/pcp_size so the layerwise CP shard layout is consistent."
             )
 
     def _init_layerwise_config(self) -> None:
@@ -472,14 +466,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layerwise_key_layers = self.num_layers
         for group_id in range(self.num_kv_cache_groups):
             group_num_layers = self.group_num_layers.get(group_id, self.num_layers)
-            group_page_size, layer_byte_offset = self._data_plane.group_object_layout(group_id)
+            group_page_size = self._group_object_size_bytes(group_id)
             builders.append(
                 LayerBatchBuilder(
                     self.token_database,
                     group_page_size,
                     group_num_layers,
                     group_id=group_id,
-                    layer_byte_offset=layer_byte_offset,
                 )
             )
         return builders
@@ -853,14 +846,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.next_layer_to_submit = 1
 
-    @property
-    def _is_stacked_pcp_dcp(self) -> bool:
-        return self.pcp_size > 1 and self.dcp_size > 1
-
     def _is_layerwise_save_leader(self) -> bool:
-        """Elect the writer for the backend's KV layout."""
+        """Elect one writer per (head_or_tp_rank, dcp_rank) shard."""
         # stacked PCP+DCP: one DCP shard, one KV pool key
-        if self._is_stacked_pcp_dcp:
+        if self.pcp_size > 1 and self.dcp_size > 1:
             if self.dcp_size == self.pcp_size:
                 # num_kvcache_replica = PCP * put_step / DCP = put_step, so "% put_step"
                 # tp_rank % put_step: Which TP replica am I among these identical KV copies?
@@ -868,19 +857,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
             # DCP = PCP x TP: no duplicated KV cache; each rank writes its own key.
             return True
-        if self.use_block_key_layerwise:
-            return self.tp_rank % self.put_step < self.dcp_size
-
-        if self.dcp_size <= 1:
-            return self.tp_rank % self.put_step == 0
-        # GVA writers share a region per head and keep the existing TP peer election.
-        head = self.tp_rank // self.put_step
-        peers = [
-            t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
-        ]
-        if not peers:
-            return True
-        return self.tp_rank == min(peers)
+        return self.tp_rank % self.put_step < self.dcp_size
 
     def _group_uses_dcp_keys(self, group_id: int) -> bool:
         layerwise_keys = getattr(self, "layerwise_keys", None)
@@ -892,8 +869,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
+        uses_dcp = self._group_uses_dcp_keys(group_id)
         # With PCP, the block mask selects a writer among replicas that share keys.
-        if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
+        if self.pcp_size > 1 and not uses_dcp:
             return True
 
         # KVPP owners persist disjoint layer shards; every owner saves.
@@ -904,12 +882,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
-        if group_id in self.dcp_replicated_group_ids:
-            # PCP replicas were handled above. Align-state keys are per TP rank,
-            # while replicated windows share a key across ranks of the same head.
-            return self.group_uses_align_state[group_id] or self.tp_rank % self.put_step == 0
-
-        return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
+        is_leader = self._is_layerwise_save_leader() if uses_dcp else self.tp_rank % self.put_step == 0
+        return is_leader or self.group_uses_align_state[group_id]
 
     def _uses_pcp_save_mask(self, group_id: int) -> bool:
         return (
@@ -1092,9 +1066,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return []
         return require_aligned_batch_results("batch_get_start", keys, self.m_store.batch_get_start(keys))
 
+    def _group_object_size_bytes(self, group_id: int = 0) -> int:
+        group_block_len = getattr(self, "group_block_len", {}).get(group_id) or []
+        return sum(group_block_len) if group_block_len else self.page_size_bytes
+
     def _layerwise_object_size_bytes(self) -> int:
-        group_block_len = getattr(self, "group_block_len", {}).get(0, [])
-        object_size = sum(group_block_len) if group_block_len else self.page_size_bytes
+        object_size = self._group_object_size_bytes(0)
         if object_size <= 0:
             raise RuntimeError(f"Layerwise object size must be positive, got {object_size}")
         return object_size

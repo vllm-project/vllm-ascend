@@ -183,13 +183,12 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
             ),
             page_size_bytes=28,
             num_layers=1,
-            layer_byte_offset=128,
         )
         transfer = builder.build_addrs(task.shared_block_data, task.layer_idx_in_group)
         assert transfer.gvas_array.tolist() == [2400, 2416, 2600, 2616]
         assert transfer.size_array.tolist() == [16, 4, 16, 4]
         assert builder.build_addrs(written, 0).gvas_array.tolist() == transfer.gvas_array.tolist()
-        assert builder.build_addrs(committed, 0).gvas_array.tolist() == [1128, 1144]
+        assert builder.build_addrs(committed, 0).gvas_array.tolist() == [1000, 1016]
     else:
         assert not w.layer_save_tasks[26]
         w.m_store.batch_alloc.assert_not_called()
@@ -210,7 +209,6 @@ def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages, deduplicated, 
     if dcp_size > 1:
         # A replicated group still shares keys across PCP ranks in a stacked layout.
         w.dcp_rank = rank
-        w.dcp_replicated_group_ids = frozenset({0})
         w.layerwise_keys = LayerwiseKeyBuilder(
             make_base_key=lambda group, key, head, stage: key,
             pp_size=1,

@@ -34,6 +34,11 @@ class _MambaSpec:
     dcp_sharded = False
 
 
+class _ModelConfig(SimpleNamespace):
+    # ModelConfig.use_mla is a property on the class, not an instance field in vars().
+    use_mla = False
+
+
 @dataclass
 class _NativeKVCacheGroup:
     """Native group metadata retained when a PP stage has no local layers."""
@@ -81,7 +86,7 @@ def _load_production():
         nodes: list[ast.stmt] = [
             node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names
         ]
-        if class_name in {"MemcacheBackend", "GvaDataPlane"}:
+        if class_name == "MemcacheBackend":
             wrapper = ast.parse(f"class {class_name}: pass").body[0]
             assert isinstance(wrapper, ast.ClassDef)
             wrapper.body = nodes
@@ -89,28 +94,28 @@ def _load_production():
         code = "from __future__ import annotations\n" + ast.unparse(ast.Module(body=nodes, type_ignores=[]))
         exec(compile(code, str(_STORE / path), "exec"), namespace)
 
-    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes"})
+    load("cache_config.py", {"get_sharded_mamba_group_ids", "infer_group_block_sizes", "infer_kv_head_put_step"})
     load("backend/memcache_backend.py", {"make_full_key"})
     tree = ast.parse((_STORE / "backend/memcache_backend.py").read_text(encoding="utf-8"))
     constants: list[ast.stmt] = [
         node
         for node in tree.body
         if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "_PCP_DCP_KEY_NAMESPACE" for target in node.targets)
+        and any(isinstance(target, ast.Name) and target.id == "_CP_KEY_NAMESPACE" for target in node.targets)
     ]
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
     load(
         "backend/layerwise_keys.py",
         {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
     )
-    load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
+    load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
-    load("layerwise/planes/gva.py", {"__init__", "group_object_layout"}, "GvaDataPlane")
     load(
         "layerwise/pool_worker.py",
         {
             "_build_group_layer_builders",
+            "_group_object_size_bytes",
             "_make_layerwise_partial_key",
             "_compute_reachable_store_masks",
             "_compute_reachable_load_masks",
@@ -151,12 +156,13 @@ class TestMemcachePCPDCP(unittest.TestCase):
                 pipeline_parallel_size=pp,
                 cp_kv_cache_interleave_size=interleave,
             ),
-            model_config=SimpleNamespace(
+            model_config=_ModelConfig(
                 model="/weights/model",
                 revision="revision",
                 code_revision=None,
                 dtype="bfloat16",
                 get_total_num_hidden_layers=lambda: 16,
+                get_total_num_kv_heads=lambda: 1,
             ),
             cache_config=SimpleNamespace(block_size=16, cache_dtype=dtype),
             speculative_config=None,
@@ -186,82 +192,101 @@ class TestMemcachePCPDCP(unittest.TestCase):
         )
 
     def test_all_eight_shards_survive_real_byte_round_trip(self):
-        keys = self.bind(mamba=False)
         guard = 16
         shard_bytes = 40
-        pool: dict[str, np.ndarray] = {}
-        sources = []
-        for stage in range(4):
-            for rank in range(8):
-                source: np.ndarray = np.arange(shard_bytes, dtype=np.uint8) + stage * 8 + rank
-                database = SimpleNamespace(
-                    group_block_len={0: [32, 8]},
-                    group_kv_caches_base_addr={0: [source.ctypes.data, source.ctypes.data + 32]},
-                    group_block_stride={0: [32, 8]},
-                    group_layer_cache_entry_offsets={0: [0, 2]},
-                )
-                worker = SimpleNamespace(
-                    use_block_key_layerwise=False,
-                    use_layerwise_transfer=True,
-                    num_kv_cache_groups=1,
-                    pp_size=4,
-                    tp_size=1,
-                    put_step=1,
-                    pcp_size=8,
-                    dcp_size=8,
-                    dcp_rank=rank,
-                    total_layers=1,
-                    num_layers=1,
-                    group_block_len=database.group_block_len,
-                    group_num_layers={0: 1},
-                    token_database=database,
-                )
-                worker._data_plane = self.production["GvaDataPlane"](worker)
-                builder = self.production["_build_group_layer_builders"](worker)[0]
-                self.assertEqual(builder.page_size_bytes, shard_bytes)
-                key = keys.make_full_key(0, "hash", 0, stage, rank, rank)
-                if key not in pool:
-                    pool[key] = np.full(shard_bytes + 2 * guard, 255, dtype=np.uint8)
-                address = pool[key].ctypes.data + guard
-                src, size, dst = builder._build_transfer_arrays(np.array([0]), np.array([address]), 0)
-                for start, count, end in zip(src, size, dst):
-                    ctypes.memmove(int(end), int(start), int(count))
-                sources.append((key, source))
+        for tp, pcp, put_step in ((1, 8, 1), (8, 1, 8)):
+            with self.subTest(tp=tp, pcp=pcp):
+                keys = self.bind(tp=tp, pcp=pcp, dcp=8, mamba=False)
+                pool: dict[str, np.ndarray] = {}
+                sources = []
+                for stage in range(4):
+                    for rank in range(8):
+                        source: np.ndarray = np.arange(shard_bytes, dtype=np.uint8) + stage * 8 + rank
+                        database = SimpleNamespace(
+                            group_block_len={0: [32, 8]},
+                            group_kv_caches_base_addr={0: [source.ctypes.data, source.ctypes.data + 32]},
+                            group_block_stride={0: [32, 8]},
+                            group_layer_cache_entry_offsets={0: [0, 2]},
+                        )
+                        worker = SimpleNamespace(
+                            use_block_key_layerwise=False,
+                            use_layerwise_transfer=True,
+                            num_kv_cache_groups=1,
+                            pp_size=4,
+                            tp_size=tp,
+                            put_step=put_step,
+                            pcp_size=pcp,
+                            dcp_size=8,
+                            dcp_rank=rank,
+                            total_layers=1,
+                            num_layers=1,
+                            group_block_len=database.group_block_len,
+                            group_num_layers={0: 1},
+                            token_database=database,
+                        )
+                        worker._group_object_size_bytes = lambda group_id=0, w=worker: self.production[
+                            "_group_object_size_bytes"
+                        ](w, group_id)
+                        builder = self.production["_build_group_layer_builders"](worker)[0]
+                        self.assertEqual(builder.page_size_bytes, shard_bytes)
+                        key = keys.make_full_key(0, "hash", 0, stage, rank if pcp > 1 else 0, rank)
+                        if key not in pool:
+                            pool[key] = np.full(shard_bytes + 2 * guard, 255, dtype=np.uint8)
+                        address = pool[key].ctypes.data + guard
+                        src, size, dst = builder._build_transfer_arrays(np.array([0]), np.array([address]), 0)
+                        for start, count, end in zip(src, size, dst):
+                            ctypes.memmove(int(end), int(start), int(count))
+                        sources.append((key, source))
 
-        # Read only after every rank has written: a shared key exposes overwrite.
-        for key, expected in sources:
-            restored = np.frombuffer(ctypes.string_at(pool[key].ctypes.data + guard, shard_bytes), dtype=np.uint8)
-            np.testing.assert_array_equal(restored, expected)
-            np.testing.assert_array_equal(pool[key][:guard], 255)
-            np.testing.assert_array_equal(pool[key][-guard:], 255)
-        self.assertEqual(len(pool), 32)
+                # Read only after every rank has written: a shared key exposes overwrite.
+                for key, expected in sources:
+                    restored = np.frombuffer(
+                        ctypes.string_at(pool[key].ctypes.data + guard, shard_bytes), dtype=np.uint8
+                    )
+                    np.testing.assert_array_equal(restored, expected)
+                    np.testing.assert_array_equal(pool[key][:guard], 255)
+                    np.testing.assert_array_equal(pool[key][-guard:], 255)
+                self.assertEqual(len(pool), 32)
 
     def test_scheduler_requires_every_shard_without_cartesian_state_keys(self):
-        builder = self.bind()
-        available = set()
-        scheduler = SimpleNamespace(
-            layerwise_keys=builder,
-            dspark_prefix_keys=None,
-            dspark_draft_only_group_ids=set(),
-            sharded_mamba_group_ids={1},
-            num_mamba_speculative_blocks_by_group={},
-            tp_size=1,
-            put_step=1,
-            store_scheduler=SimpleNamespace(exists=lambda keys: [int(key in available) for key in keys]),
-        )
-        for group in (0, 1):
-            expected = self.production["_make_layerwise_hit_check_keys"](scheduler, group, "hash")
-            written = {
-                builder.make_full_key(group, "hash", 0, stage, rank, rank) for stage in range(4) for rank in range(8)
-            }
-            self.assertEqual(len(expected), 32)
-            self.assertEqual(set(expected), written)
-            available.update(written)
-            self.assertEqual(self.production["_query_layerwise_block_hits"](scheduler, [expected]), [True])
-            for missing in written:
-                available.remove(missing)
-                self.assertEqual(self.production["_query_layerwise_block_hits"](scheduler, [expected]), [False])
-                available.add(missing)
+        for tp, pcp, put_step in ((1, 8, 1), (8, 1, 8)):
+            with self.subTest(tp=tp, pcp=pcp):
+                builder = self.bind(tp=tp, pcp=pcp, dcp=8)
+                available: set[str] = set()
+                scheduler = SimpleNamespace(
+                    layerwise_keys=builder,
+                    dspark_prefix_keys=None,
+                    dspark_draft_only_group_ids=set(),
+                    sharded_mamba_group_ids={1},
+                    num_mamba_speculative_blocks_by_group={},
+                    tp_size=tp,
+                    put_step=put_step,
+                    store_scheduler=SimpleNamespace(
+                        exists=lambda keys, avail=available: [int(key in avail) for key in keys]
+                    ),
+                )
+                for group in (0, 1):
+                    expected = self.production["_make_layerwise_hit_check_keys"](scheduler, group, "hash")
+                    written = {
+                        builder.make_full_key(
+                            group,
+                            "hash",
+                            rank if (group == 1 and tp > 1) else 0,
+                            stage,
+                            rank if pcp > 1 else 0,
+                            rank,
+                        )
+                        for stage in range(4)
+                        for rank in range(8)
+                    }
+                    self.assertEqual(len(expected), 32)
+                    self.assertEqual(set(expected), written)
+                    available.update(written)
+                    self.assertEqual(self.production["_query_layerwise_block_hits"](scheduler, [expected]), [True])
+                    for missing in written:
+                        available.remove(missing)
+                        self.assertEqual(self.production["_query_layerwise_block_hits"](scheduler, [expected]), [False])
+                        available.add(missing)
 
     def test_worker_partial_objects_keep_their_shard_coordinates(self):
         builder = self.bind()
@@ -296,12 +321,24 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     new.make_partial_key("model", "request", group, 1, 20, 0, 0, rank, rank),
                 )
 
-    def test_legacy_tp_and_standalone_dcp_wire_formats_are_unchanged(self):
-        for dcp in (1, 8):
-            builder = self.bind(tp=8, pcp=1, dcp=dcp, mamba=False)
-            self.assertEqual(builder.make_full_key(0, "hash", 0, 0), "model@pp0@hash@0")
-            self.assertEqual(builder.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
-            self.assertEqual(builder.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
+    def test_legacy_tp_wire_format_unchanged_and_standalone_dcp_isolates_shards(self):
+        legacy = self.bind(tp=8, pcp=1, dcp=1, mamba=False)
+        self.assertEqual(legacy.make_full_key(0, "hash", 0, 0), "model@pp0@hash@0")
+        self.assertEqual(legacy.make_hit_check_keys(0, "hash", 1), [f"model@pp{s}@hash@0" for s in range(4)])
+        self.assertEqual(legacy.make_partial_key("model", "r", 0, 1, 20, 0), "model@partial@r@0@1@20@pp0@0")
+
+        standalone = self.bind(tp=8, pcp=1, dcp=8, mamba=False)
+        self.assertTrue(standalone.namespace.startswith("memcache-cp-v4:"))
+        hit_keys = standalone.make_hit_check_keys(0, "hash", 1)
+        self.assertEqual(len(hit_keys), 32)
+        self.assertEqual(
+            set(hit_keys),
+            {standalone.make_full_key(0, "hash", 0, s, 0, r) for s in range(4) for r in range(8)},
+        )
+        self.assertEqual(
+            standalone.make_partial_key("model", "r", 0, 1, 20, 0, 0, 0, 3),
+            f"model@partial@r@0@1@20@pp0@0@layout:{standalone.namespace}@dcp_size:8@dcp_rank:3",
+        )
 
     def test_dcp_scales_only_sharded_groups_for_plain_and_uniform_layouts(self):
         groups = self.groups()
@@ -366,7 +403,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         ):
             different_partition = self.bind()
         self.assertNotEqual(original.namespace, different_partition.namespace)
-        self.assertTrue(original.namespace.startswith("memcache-cp-v3:"))
+        self.assertTrue(original.namespace.startswith("memcache-cp-v4:"))
 
     def test_projected_groups_and_normalized_cache_config_share_identity(self):
         config = self.config()
@@ -446,7 +483,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
         stage = SimpleNamespace(kv_cache_groups=[groups[0], empty], global_kv_cache_groups=global_groups)
         self.assertEqual(self.production["infer_group_block_sizes"](16, stage.kv_cache_groups, dcp_size=8), sizes)
         # Captured on 42858fd61 with this fixture's writer span of 32 and group sizes [128, 32].
-        expected = "memcache-cp-v3:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
+        expected = "memcache-cp-v4:1f1da5ea77463b5c1a7a2210b7ad77b5fc3e770f6585d7780fd8296470bf4b1f"
         self.assertEqual(namespace(worker, kv, sizes), expected)
         self.assertEqual(namespace(scheduler, kv, sizes), expected)
         self.assertEqual(namespace(worker, stage, sizes), expected)
@@ -459,7 +496,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_state_span_upgrade_also_invalidates_standalone_dcp_objects(self):
         builder = self.bind(tp=8, pcp=1, dcp=8)
-        self.assertTrue(builder.namespace.startswith("memcache-cp-v3:"))
+        self.assertTrue(builder.namespace.startswith("memcache-cp-v4:"))
+        self.assertIn("@dcp_size:8@dcp_rank:3", builder.make_full_key(0, "hash", 0, 0, 0, 3))
         self.assertNotIn("@dcp_rank:", builder.make_full_key(1, "hash", 0, 0))
 
     def test_bulk_state_objects_also_get_a_fresh_namespace(self):

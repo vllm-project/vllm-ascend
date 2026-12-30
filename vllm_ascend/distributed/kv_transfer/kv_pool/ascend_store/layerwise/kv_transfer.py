@@ -138,12 +138,10 @@ class LayerBatchBuilder:
         page_size_bytes: int,
         num_layers: int,
         group_id: int = 0,
-        layer_byte_offset: int = 0,
     ) -> None:
         self.page_size_bytes = page_size_bytes
         self.num_layers = num_layers
         self.group_id = group_id
-        self.layer_byte_offset = layer_byte_offset
         self._block_len_np = np.asarray(token_database.group_block_len[group_id], dtype=np.int64)
         self._kv_caches_base_addr_np = np.asarray(
             token_database.group_kv_caches_base_addr[group_id],
@@ -213,14 +211,14 @@ class LayerBatchBuilder:
         layer_inner_offsets = np.concatenate(
             (np.zeros(1, dtype=np.int64), np.cumsum(layer_block_len[:-1], dtype=np.int64))
         )
-        rank_layer_offset: int | np.ndarray = self.layer_byte_offset + int(self._block_len_np[:base_offset].sum())
+        layer_offset: int | np.ndarray = int(self._block_len_np[:base_offset].sum())
         if temporary_entry_offset is not None:
             # Temporary pages only contain this rank's entries. Save and restore
-            # use the same offset without adding the public page's rank offset.
+            # use the same offset without adding the public page's layer offset.
             if temporary_block_mask is None:
-                rank_layer_offset = temporary_entry_offset
+                layer_offset = temporary_entry_offset
             else:
-                rank_layer_offset = np.where(temporary_block_mask, temporary_entry_offset, rank_layer_offset)[:, None]
+                layer_offset = np.where(temporary_block_mask, temporary_entry_offset, layer_offset)[:, None]
         if base_gvas_arr.size > 0 and np.any(base_gvas_arr <= 0):
             # Zero GVAs here are expected: blocks already committed in the
             # pool or excluded by masks are intentionally not allocated.
@@ -235,12 +233,12 @@ class LayerBatchBuilder:
             )
         logger.debug(
             "[KVPOOL] build_transfer layer=%d page_size=%d caches_per_layer=%d "
-            "rank_layer_offset=%s layer_block_len=%s layer_inner_offsets=%s "
+            "layer_offset=%s layer_block_len=%s layer_inner_offsets=%s "
             "base_gvas=%s",
             layer_id,
             self.page_size_bytes,
             end_offset - base_offset,
-            rank_layer_offset,
+            layer_offset,
             layer_block_len.tolist(),
             layer_inner_offsets.tolist(),
             base_gvas_arr.tolist(),
@@ -248,7 +246,7 @@ class LayerBatchBuilder:
 
         addr_arr = layer_base_addrs[None, :] + block_ids_arr[:, None] * layer_block_stride[None, :]
         size_arr = np.broadcast_to(layer_block_len, addr_arr.shape)
-        gvas_arr = base_gvas_arr[:, None] + rank_layer_offset + layer_inner_offsets[None, :]
+        gvas_arr = base_gvas_arr[:, None] + layer_offset + layer_inner_offsets[None, :]
 
         return (
             addr_arr.ravel(),
