@@ -75,9 +75,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             max_workers=1,
             thread_name_prefix="ec-mooncake-get-completion",
         )
-        # Called after payload validation and before cache copies. Returned
-        # Futures retain the pool memory until direct P2P readers finish.
-        self.on_get_payloads: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None = None
 
     def batch_exists(self, keys: list[str]) -> list[bool]:
         """Check object presence under the shared GET I/O lock."""
@@ -106,7 +103,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             with self._get_io_lock:
                 copy_stream = self._copy_stream
                 if loaded and copy_stream is not None:
-                    torch.npu.set_device(device)
                     try:
                         copy_stream.synchronize()
                     except BaseException as error:
@@ -295,7 +291,7 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
                 targets.append(target)
                 payloads[key] = payload
                 loaded[key] = target
-            callback = getattr(self._get_local, "on_payloads", None) or self.on_get_payloads
+            callback = getattr(self._get_local, "on_payloads", None)
             if payloads and callback is not None:
                 copying = True
                 sends.extend(callback(payloads))

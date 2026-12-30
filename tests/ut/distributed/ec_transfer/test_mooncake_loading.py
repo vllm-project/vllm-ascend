@@ -60,7 +60,7 @@ def test_core_progress_publishes_only_after_copy_and_retains_direct_readers(pool
         sent.extend(payloads.values())
         return [send]
 
-    client.on_get_payloads = on_payloads
+    loader._on_payloads = lambda identifier: on_payloads
 
     def synchronize():
         copy_started.set()
@@ -133,7 +133,7 @@ def test_per_image_get_waits_for_pool_readers_without_holding_native_lock(pool_g
         waiting.set()
         return original_wait()
 
-    client.on_get_payloads = lambda _: [send]
+    loader._on_payloads = lambda identifier: lambda payloads: [send]
     with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(1) as publisher:
         for i, key in enumerate(("a", "b", "c")):
             loader.submit(str(i), StoreLoadSpec(key, spec, 0), "npu:0")
