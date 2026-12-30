@@ -179,7 +179,10 @@ pytest -q tests/e2e/vllm_interface/contract_incubation/
 this interface channel. Each adapter mirrors the original's `tests/ut` relative path (for example
 `adapters/patch/platform/test_initial_expert_layout.py` mirrors `tests/ut/patch/platform/test_initial_expert_layout.py`)
 and reuses the original test bodies via `pytest.importorskip`, which doubles as the skew guard: if the skewed vllm@main
-breaks the imports behind the original module, the adapter skips gracefully. The originals stay in `tests/ut`.
+breaks the imports behind the original module, the adapter skips gracefully. Reuse is a **snapshot-style explicit
+function list** (each `test_xxx = _orig.test_xxx`): new functions added to the original UT do not enter this channel
+automatically, and `importorskip` guards import failure but not a renamed module/function (that raises `AttributeError`,
+not a skip); keeping the list in sync is a manual/review step. The originals stay in `tests/ut`.
 
 `platform_ut/` (bucket 2) holds sentinels pinning the assumptions that vllm-ascend patches make about vLLM internals.
 Each sentinel mirrors the guarded patch's `vllm_ascend/patch/` relative path (for example
@@ -187,11 +190,17 @@ Each sentinel mirrors the guarded patch's `vllm_ascend/patch/` relative path (fo
 the torch_npu + vllm-ascend stack installed (they import `vllm_ascend` or the vLLM worker modules the patches target),
 but remain pure CPU and do not require an NPU card.
 
-Like `contract_incubation/`, these directories are not collected by the single-file pytest job yet; directory collection
-and the runtime installation they need will be proposed in the paired vLLM NPU job script PR.
+The paired vLLM NPU job script PR (vllm-project/vllm#78045) collects this directory in **two pytest processes** to
+isolate import-time patch pollution: `adapters/` import `vllm_ascend`, whose patch modules run module-level `_patch_*()`
+calls at import time and rewrite upstream classes process-wide, while `platform_ut/` and `contract_incubation/` import
+only upstream / pure-CPU symbols. Mixing them in one process would let the adapters' patches pollute the clean group
+during collection, so the job keeps them separate (both processes run even if the first is red).
 
-Run locally against an installed vLLM + vllm-ascend stack:
+Run locally against an installed vLLM + vllm-ascend stack, mirroring the job's two processes:
 
 ```bash
-pytest -q tests/e2e/vllm_interface/adapters/ tests/e2e/vllm_interface/platform_ut/
+# process 1: clean upstream group (no vllm_ascend.patch imports)
+pytest -q tests/e2e/vllm_interface/contract_incubation/ tests/e2e/vllm_interface/platform_ut/
+# process 2: platform-patch group (adapters import vllm_ascend)
+pytest -q tests/e2e/vllm_interface/adapters/
 ```
