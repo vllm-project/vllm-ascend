@@ -1045,13 +1045,17 @@ class AscendSharedExperts:
         self,
         event: torch.npu.Event | None,
         name: str,
+        *,
+        stream: torch.npu.Stream | None = None,
     ) -> None:
-        """Wait for a required routed milestone when multistream is enabled."""
+        """Wait on the known submission stream, or the current stream if omitted."""
         if not self.multistream_overlap:
             return
         if event is None:
             raise RuntimeError(f"Missing {name} event while shared-expert multistream is enabled.")
-        torch.npu.current_stream().wait_event(event)
+        if stream is None:
+            stream = torch.npu.current_stream()
+        stream.wait_event(event)
 
     def _wait_for_routed_stage(
         self,
@@ -1074,10 +1078,13 @@ class AscendSharedExperts:
         prepared_input: PreparedSharedExpertInput,
         milestones: RoutedMoEMilestones,
         mode: SharedExpertParallelMode,
+        *,
+        stream: torch.npu.Stream | None = None,
     ) -> tuple[torch.Tensor, tuple[int, int] | None]:
         self._wait_for_milestone(
             milestones.shared_input_ready,
             "shared_input_ready",
+            stream=stream,
         )
         hidden_states = prepared_input.hidden_states
         local_dp_metadata = None
@@ -1123,11 +1130,15 @@ class AscendSharedExperts:
         mode = self.parallel_mode()
         milestones = RoutedMoEMilestones(shared_input_ready=shared_input_ready)
         quant_ready_evt = None
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=True):
+        # Reuse the stream selected for submission to avoid a current_stream()
+        # query at each milestone during eager execution.
+        stream = shared_experts_calculation_stream()
+        with npu_stream_switch(stream, enabled=True):
             hidden_states, local_dp_metadata = self._prepare_execution_input(
                 prepared_input,
                 milestones,
                 mode,
+                stream=stream,
             )
             gate_up_input = self._prepare_gate_up_input(hidden_states)
             if (
@@ -1136,7 +1147,7 @@ class AscendSharedExperts:
                 and isinstance(gate_up_input[0], torch.Tensor)
                 and gate_up_input[0].dtype == torch.int8
             ):
-                quant_ready_evt = shared_experts_calculation_stream().record_event()
+                quant_ready_evt = stream.record_event()
         return PreparedSharedExpertExecution(
             hidden_states=hidden_states,
             gate_up_input=gate_up_input,
@@ -1192,8 +1203,9 @@ class AscendSharedExperts:
         path = self._select_mlp_path()
         gate_up_input_scale = None
         pre_quantized_w8a8 = None
-        with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            self._wait_for_milestone(router_output_ready, "router_output_ready")
+        stream = shared_experts_calculation_stream()
+        with npu_stream_switch(stream, enabled=self.multistream_overlap):
+            self._wait_for_milestone(router_output_ready, "router_output_ready", stream=stream)
             if path is SharedExpertMLPPath.A8_INT_FUSED:
                 # W8A8/W4A8: INT8 activations with INT8 or INT4 weights.
                 assert isinstance(prepared_execution.gate_up_input, tuple)

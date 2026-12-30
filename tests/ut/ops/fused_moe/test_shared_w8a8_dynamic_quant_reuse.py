@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import torch
 
 from vllm_ascend.ops.fused_moe import prepare_finalize as pf_mod
+from vllm_ascend.ops.fused_moe import shared_experts as shared_mod
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -87,3 +89,30 @@ def test_prepare_with_ep_group_falls_back_on_shape_mismatch(monkeypatch):
     dynamic_quant_mock.assert_called_once_with(hidden)
     assert out.hidden_states is fresh_xq
     assert out.pertoken_scale is fresh_scale
+
+
+def test_shared_w8a8_waits_on_submission_stream(monkeypatch):
+    shared = object.__new__(shared_mod.AscendSharedExperts)
+    shared.multistream_overlap = True
+    shared.parallel_mode = lambda: shared_mod.SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+    shared._select_mlp_path = lambda: shared_mod.SharedExpertMLPPath.A8_INT_FUSED
+    shared.layer = SimpleNamespace(gate_up_proj=SimpleNamespace(weight=object(), weight_scale=object()))
+    hidden = torch.randn(4, 16, dtype=torch.bfloat16)
+    xq = torch.ones_like(hidden, dtype=torch.int8)
+    scale = torch.ones(4)
+    stream = MagicMock()
+    input_ready, router_ready = object(), object()
+    current_stream = MagicMock(side_effect=AssertionError("submission stream is already known"))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=current_stream), raising=False)
+    monkeypatch.setattr(shared_mod, "shared_experts_calculation_stream", lambda: stream)
+    monkeypatch.setattr(shared_mod, "npu_stream_switch", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(shared_mod.torch_npu, "npu_dynamic_quant", lambda x: (xq, scale), raising=False)
+    monkeypatch.setattr(shared_mod.torch_npu, "npu_quant_matmul", MagicMock(), raising=False)
+
+    prepared = shared.prepare_for_router_overlap(shared_mod.PreparedSharedExpertInput(hidden), input_ready)
+    assert prepared is not None
+    submitted = shared.enqueue_gate_up_after_router(prepared, router_ready)
+
+    assert stream.method_calls == [call.wait_event(input_ready), call.record_event(), call.wait_event(router_ready)]
+    assert submitted.pre_quantized_w8a8 == (xq, scale, stream.record_event.return_value)
+    current_stream.assert_not_called()

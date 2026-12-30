@@ -149,8 +149,10 @@ class TestSharedMXFPActivation(unittest.TestCase):
             self.executor.layer.gate_up_proj, "input"
         )
         prepared_execution = SimpleNamespace(hidden_states="input", gate_up_input=result, local_dp_metadata=None)
+        stream = object()
+        self.namespace["shared_experts_calculation_stream"] = lambda: stream
         submitted = self.executor.enqueue_gate_up_after_router(prepared_execution, "router")
-        self.executor._wait_for_milestone.assert_called_once_with("router", "router_output_ready")
+        self.executor._wait_for_milestone.assert_called_once_with("router", "router_output_ready", stream=stream)
         self.executor.part1.assert_called_once_with(prepared_input)
         self.assertIs(submitted.path, self.paths.W8A8_MXFP_LINEAR)
         self.assertIs(submitted.gate_up, self.gate_up)
