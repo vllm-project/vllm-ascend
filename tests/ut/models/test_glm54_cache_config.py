@@ -786,7 +786,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     }
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
     config.model_config.max_model_len = 1048576 if push else 33792
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.parallel_config.prefill_context_parallel_size = 1
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
     config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)

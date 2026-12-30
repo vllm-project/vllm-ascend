@@ -1368,7 +1368,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -2490,7 +2490,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     - **950DT** — Check `meta.log` and the worker logs for LocalService registration and UBS IO initialization. Confirm that each host uses the dedicated device in its `mmc-local.conf`. Verify that the router lists four Decode endpoints, two per host.
 2. Send a request to the selected router on port `19080` with model name `minimax-m3.1-flash` as shown in [Section 6](#6-functional-verification). Check that Decode receives KV from Prefill through `MooncakeConnectorV2`.
 3. Repeat a long prefix after it leaves the local Prefill cache. Check the Prefill logs for a successful pool lookup and load. On 950DT, `--enable-prompt-tokens-details` lets the example proxy report `usage.prompt_tokens_details.cached_tokens`. This count alone cannot identify the cache tier.
-4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the MemCache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
+4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the Memcache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
 
 For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. For warmup, repeat the last token once so that each request has 117,761 input tokens. For replay, replace that extra token with a fresh 13,312-token suffix to reach 131,072 input tokens. Send the prefixes in the same order and keep their token IDs and cache salt unchanged. Increase the number of prefixes if they all fit in the local cache.
 
@@ -3278,7 +3278,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --max-retries 0 --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -3365,7 +3365,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert response["choices"][0]["finish_reason"] == "stop"
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
-    print("PASS — 1,047,552 input tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens and all three records retrieved")
     PYCODE
     ```
 
@@ -3449,7 +3449,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
     Path("response-1m.txt").write_text(text)
-    print("PASS — 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
     PYCODE
     ```
 
