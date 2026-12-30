@@ -11,7 +11,7 @@ meta:
   date_updated: 2026-12-29
   hardware:
     ascend_910b: verified
-    ascend_910c: supported
+    ascend_910c: verified
     ascend_950dt: verified
 
 # The A2 and A3 examples use only two devices with EP. TEP takes the full host.

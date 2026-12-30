@@ -6,8 +6,8 @@ meta:
     ascend_910b: [ascend_a2]
     ascend_310p3: [ascend_fp16]
   hardware:
-    ascend_910b: supported
-    ascend_310p3: supported
+    ascend_910b: verified
+    ascend_310p3: verified
 
 hardware_notes:
   ascend_910b:
