@@ -59,6 +59,7 @@ kv_pool:
 
 env_common: &env_common
   VLLM_USE_MODELSCOPE: 'true'
+  VLLM_SERVER_DEV_MODE: '1'  # Expose the per-rank cache reset endpoint in SIT.
   VLLM_HOST_IP: ${LOCAL_IP}
   HCCL_IF_IP: ${LOCAL_IP}
   ASCEND_ENABLE_USE_FABRIC_MEM: '1'
@@ -316,11 +317,18 @@ benchmarks:
     cmds:
       - |
         python3 - <<'PY'
+        import json, time
         from urllib.request import Request, urlopen
         from tests.e2e.common.multi_node.external_dp.external_dp_config import ExternalDPConfigLoader, RankResolver
         for rank in RankResolver(ExternalDPConfigLoader.from_yaml()).resolve():
-            with urlopen(Request(f"http://{rank.host}:{rank.port}/reset_prefix_cache", method="POST"), timeout=60) as response:
-                assert response.status == 200
+            url = f"http://{rank.host}:{rank.port}/reset_prefix_cache"
+            for attempt in range(10):
+                with urlopen(Request(url, method="POST"), timeout=30) as response:
+                    if json.load(response)["success"]:
+                        break
+                time.sleep(1)
+            else:
+                raise RuntimeError(f"Prefix cache still in use at {url}")
         PY
   perf_4k_200:
     case_type: performance

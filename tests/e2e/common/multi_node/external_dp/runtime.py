@@ -361,7 +361,7 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
         env = {"MMC_META_CONFIG_PATH": str(self.meta_config_path)}
         log_file = self.log_root / f"node-{self.current_node_index}" / "memcache-meta-service.log"
         self.process = start_logged_process(cmd, env, log_file)
-        logger.info("Memcache MetaService launched on node 0")
+        logger.info("Memcache MetaService launched on node %d", self.service_node)
 
     def _ready_ports(self) -> tuple[int, ...]:
         return (
