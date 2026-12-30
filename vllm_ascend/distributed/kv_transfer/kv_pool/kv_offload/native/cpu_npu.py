@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.logger import logger
-from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
@@ -25,8 +24,9 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.worker import TensorRows, compute_sub_block_ptrs
+from vllm.v1.kv_offload.cpu.worker import CopyPlanner
 
 from vllm_ascend.cpu_binding import register_pinned_host_memory
 from vllm_ascend.utils import vllm_version_is
@@ -151,7 +151,7 @@ def _get_worker_view_factory(
     return create_view
 
 
-class SingleDirectionNPUOffloadingHandler:
+class SingleDirectionNPUOffloadingHandler(CopyPlanner):
     """Transfer blocks in one direction using an ordered NPU DMA stream."""
 
     def __init__(
@@ -179,9 +179,12 @@ class SingleDirectionNPUOffloadingHandler:
         self.src_tensors = list(npu_tensors if npu_to_cpu else cpu_tensors)
         self.dst_tensors = list(cpu_tensors if npu_to_cpu else npu_tensors)
         self.npu_to_cpu = npu_to_cpu
-        self.kv_cache_groups_data_refs = kv_cache_groups_data_refs
-        self.src_blocks_per_chunk = 1 if npu_to_cpu else blocks_per_chunk
-        self.dst_blocks_per_chunk = blocks_per_chunk if npu_to_cpu else 1
+        rows = [TensorRows.of(tensor) for tensor in cpu_tensors]
+        if vllm_version_is("0.36.0"):
+            super().__init__(rows, blocks_per_chunk, kv_cache_groups_data_refs, npu_to_cpu)
+        else:
+            # Keep one DMA descriptor per block, including adjacent copies.
+            super().__init__(rows, blocks_per_chunk, kv_cache_groups_data_refs, npu_to_cpu, coalesce=False)
         self.direction = DIRECTION_D2H if npu_to_cpu else DIRECTION_H2D
 
         self._transfers_by_id: dict[int, Transfer] = {}
@@ -258,7 +261,10 @@ class SingleDirectionNPUOffloadingHandler:
         CPU chunks retain the original physical stride; copy sizes are unpadded.
         """
         assert isinstance(cpu_spec, BlockIDsLoadStoreSpec)
-        cpu_blocks = cpu_spec.block_ids
+        # Cached row addresses are valid only while the tensors are retained.
+        assert self.src_tensors and self.dst_tensors
+        assert len(device_ptrs.group_block_counts) == len(self.layer_refs_per_group)
+        assert device_ptrs.group_data_ref_counts == tuple(map(len, self.layer_refs_per_group))
         num_copy_ops = len(device_ptrs.ptrs)
         batch_src, batch_dst, batch_sizes = (
             self._buffer_pool.pop() if self._buffer_pool else _new_descriptor_buffers(num_copy_ops)
@@ -268,37 +274,9 @@ class SingleDirectionNPUOffloadingHandler:
         all_src = batch_src[:num_copy_ops].numpy()
         all_dst = batch_dst[:num_copy_ops].numpy()
         all_sizes = batch_sizes[:num_copy_ops].numpy()
-        npu_out, cpu_out = (all_src, all_dst) if self.npu_to_cpu else (all_dst, all_src)
-        npu_out[:] = device_ptrs.ptrs
-        all_sizes[:] = device_ptrs.sizes
-        blocks_per_chunk = self.dst_blocks_per_chunk if self.npu_to_cpu else self.src_blocks_per_chunk
-        cpu_offset = 0
-        op_offset = 0
-        assert len(device_ptrs.group_block_counts) == len(self.kv_cache_groups_data_refs)
-        for group_size, n_refs, block_idx, refs in zip(
-            device_ptrs.group_block_counts,
-            device_ptrs.group_data_ref_counts,
-            device_ptrs.block_indices,
-            self.kv_cache_groups_data_refs,
-        ):
-            assert n_refs == len(refs)
-            if group_size == 0:
-                continue
-            skip = block_idx % blocks_per_chunk
-            num_chunks = cdiv(group_size + skip, blocks_per_chunk)
-            group_blocks = cpu_blocks[cpu_offset : cpu_offset + num_chunks]
-            assert len(group_blocks) == num_chunks
-            for ref in refs:
-                end = op_offset + group_size
-                tensor = (self.dst_tensors if self.npu_to_cpu else self.src_tensors)[ref.tensor_idx]
-                compute_sub_block_ptrs(
-                    group_blocks, blocks_per_chunk, cpu_out[op_offset:end], TensorRows.of(tensor), skip_count=skip
-                )
-                op_offset = end
-            cpu_offset += num_chunks
-        assert cpu_offset == len(cpu_blocks)
-        assert op_offset == num_copy_ops
-        return batch_src, batch_dst, batch_sizes, num_copy_ops, int(device_ptrs.sizes.sum())
+        count, num_bytes = self._fill_ops(device_ptrs, cpu_spec, all_src, all_dst, all_sizes)
+        assert count == num_copy_ops
+        return batch_src, batch_dst, batch_sizes, count, num_bytes
 
     def get_finished(self) -> list[TransferResult]:
         results: list[TransferResult] = []

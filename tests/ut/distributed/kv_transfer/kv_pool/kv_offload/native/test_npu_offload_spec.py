@@ -4,7 +4,6 @@
 
 import ctypes
 import inspect
-from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
@@ -162,9 +161,6 @@ def test_npu_worker_expedited_load_does_not_serialize_behind_regular_load(
         handler.src_tensors = []
         handler.dst_tensors = []
         handler.npu_to_cpu = False
-        handler.kv_cache_groups_data_refs = []
-        handler.src_blocks_per_chunk = 1
-        handler.dst_blocks_per_chunk = 1
         handler.direction = cpu_npu_mod.DIRECTION_H2D
         handler._transfers_by_id = {}
         handler._transfers = cpu_npu_mod.deque()
@@ -622,16 +618,16 @@ def test_overlapping_groups_round_trip_with_real_transfer_descriptors(
             cpu_ids.extend(range(len(cpu_ids), len(cpu_ids) + chunks))
     cpu_spec = BlockIDsLoadStoreSpec(cpu_ids)
 
+    # The device pointers still address the real backing tensor above.
+    devices = [
+        SimpleNamespace(dtype=t.dtype, ndim=t.ndim, shape=t.shape, device=SimpleNamespace(type="npu"))
+        for t in npu_tensors
+    ]
+
     def handler(store):
-        obj = cpu_npu_mod.SingleDirectionNPUOffloadingHandler.__new__(cpu_npu_mod.SingleDirectionNPUOffloadingHandler)
-        obj.src_tensors, obj.dst_tensors = (npu_tensors, cpu_tensors) if store else (cpu_tensors, npu_tensors)
-        obj.npu_to_cpu = store
-        obj.src_blocks_per_chunk, obj.dst_blocks_per_chunk = (1, blocks_per_chunk) if store else (blocks_per_chunk, 1)
-        obj.direction = cpu_npu_mod.DIRECTION_D2H if store else cpu_npu_mod.DIRECTION_H2D
-        obj.kv_cache_groups_data_refs = canonical.group_data_refs
-        obj._buffer_pool, obj._stream_pool, obj._event_pool = [], [], []
-        obj._transfers, obj._transfers_by_id = deque(), {}
-        return obj
+        return cpu_npu_mod.SingleDirectionNPUOffloadingHandler(
+            devices, cpu_tensors, blocks_per_chunk, canonical.group_data_refs, npu_to_cpu=store
+        )
 
     assert handler(True).transfer_async(1, device_ptrs, cpu_spec)
     if group_sizes[0]:
