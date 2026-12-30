@@ -1381,17 +1381,26 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
 
-      Run Prefill and Decode on the same host. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
-
       Use one 910C host with LingQu Computing Network 1.5 or later. Check free
-      host memory and adjust the example 80 GB standalone pool before starting
-      LocalService. Keep both embedded clients at 0 GB.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.9.
+      host memory before allocating the 80 GB standalone pool.
+      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` in the prepared container.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
 
-      Prepare the MemCache pool on the participating host PD0 (both roles run on this host): write `mmc-meta.conf`, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (80GB DRAM provider) under `${MEMCACHE_CONFIG_DIR}`, export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on PD0 (`tcp://<HOST_PD0>:5000`, config store `:6000`).
+      For a new pool, prepare `mmc-meta.conf`, `mmc-local.conf` and
+      `mmc-local-standalone.conf` under `${MEMCACHE_CONFIG_DIR}`.
+      Set `MMC_META_CONFIG_PATH` for MetaService and `MMC_LOCAL_CONFIG_PATH`
+      separately in the provider and worker shells.
+      Start MetaService at `tcp://127.0.0.1:5000` with the config store
+      at `tcp://127.0.0.1:6000`. Start the standalone LocalService with
+      `mmc-local-standalone.conf` and wait for its 80 GB DRAM registration.
+      Both vLLM workers use `mmc-local.conf` with 0 GB each.
+      For an existing pool, verify the files and endpoints without restarting services.
+
+      Once the pool is ready, start Prefill and Decode on the same host.
+      Check Prefill on port 30060 and Decode on port 30050, then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify pool
+      hits as described in section 5.9.
 
       ## Config rationale
 

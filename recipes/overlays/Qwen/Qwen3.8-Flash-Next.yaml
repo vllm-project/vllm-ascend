@@ -824,8 +824,6 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:nightly-main-a5`.
 
-      Run Prefill and Decode on the same host. Prefill HTTP port: 28088. Decode HTTP port: 28092. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 28087.
-
       Run both workers on one 950DT host.
       In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the same
       reachable service IP and `IFACE_NAME` to its data network interface.

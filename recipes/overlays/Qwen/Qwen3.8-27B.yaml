@@ -437,7 +437,7 @@ presets:
       optional host tuning in section 5. For prefill-heavy
       workloads with long inputs, omit `HCCL_OP_EXPANSION_MODE=AIV` from the
       launch environment. Confirm the startup log reports
-      `910C QFA INT8 KV cache attention enabled`.
+      `A3 QFA INT8 KV cache attention enabled`.
 
       ## Config rationale
 
@@ -799,7 +799,7 @@ presets:
       Prefill: 4 instances, topo TP1; Decode on the same host. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 262144.
     default: true
   pd_measured:
-    label: 2 nodes PD 256K
+    label: 2 nodes PD (P 128K / D 256K)
     hardware: ascend_910b
     strategy: pd_cluster
     shared_node: false
@@ -813,8 +813,8 @@ presets:
         tool_calling: true
     router_port: 8080
     description: >-
-      Prefill: 1 host, topo TP2; Decode: 1 host, topo TP2. 910B hosts (64GB × 8 NPUs each); 4-token speculative
-      decoding.
+      Two 910B hosts (8 NPUs each), TP2 per role and four MTP draft tokens.
+      Prefill supports 128K tokens and Decode supports 256K tokens.
     env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '1024'
@@ -931,7 +931,10 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo TP2; Decode: 1 host, topo TP2. `--max-model-len` is 262144. `--speculative-config` uses 4 draft tokens.
+      Prefill runs TP2 on P0 with `--max-model-len 131072`.
+      Decode runs TP2 on D0 with `--max-model-len 262144`.
+      Both roles use four MTP draft tokens.
+      The 256K Decode limit does not imply 256K prompt support.
 guide_sections:
   ascend: |
     ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 (vLLM Ascend)
