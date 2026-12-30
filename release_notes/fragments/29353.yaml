@@ -6,6 +6,7 @@ entries:
       a rank larger than the vocabulary size when requesting log probabilities.
   - category: config
     text: >-
-      On vLLM main, NPU tiered KV offloading rejects shared canonical rows
-      with decode context parallelism. Disable `canonical_layout` in
-      `kv_connector_extra_config` for this combination.
+      On vLLM main, NPU tiered KV offloading rejects configurations where
+      multiple ranks share a canonical KV row, even without decode context
+      parallelism. Disable `canonical_layout` in `kv_connector_extra_config`
+      for these configurations.

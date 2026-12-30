@@ -73,16 +73,11 @@ class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     _manager: OffloadingManager | None
 
     def __init__(self, config: OffloadingConfig):
-        # TODO: Remove this guard when NPU DMA maps DCP writers to canonical
-        # rows (vLLM #74558). Raw rank offsets can exceed the compact region.
-        if (
-            not vllm_version_is("0.36.0")
-            and config.canonical_layout
-            and config.parallel.dcp_size > 1
-            and config.canonical_kv_replicas > 1
-        ):
+        # TODO: Remove this guard when NPU DMA maps ranks to shared canonical
+        # rows (vLLM #74558). Even with DCP=1, TP ranks can share a row.
+        if not vllm_version_is("0.36.0") and config.canonical_layout and config.canonical_kv_replicas > 1:
             raise ValueError(
-                "NPU tiered offloading cannot share canonical KV rows across DCP ranks. "
+                "NPU tiered offloading cannot share canonical KV rows across ranks. "
                 "Disable canonical_layout in kv_connector_extra_config."
             )
         super().__init__(config)
