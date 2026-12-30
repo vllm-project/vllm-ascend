@@ -90,6 +90,7 @@ env_prefill: &env_prefill
 env_decode: &env_decode
   <<: *env_common
   HCCL_BUFFSIZE: "1800"
+  HCCL_OP_EXPANSION_MODE: "AIV"
 
 templates:
   - node_index: 0
