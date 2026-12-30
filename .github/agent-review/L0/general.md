@@ -11,16 +11,22 @@ failure is reachable and its impact is established.
   parser, loader or dispatch branch, trace valid inputs, lookups, divisors,
   shapes, dtypes and devices to the modified operation. Report a supported
   input that reaches an unhandled exception or an operation incompatible
-  with its inputs.
+  with its inputs. Include a changed function that returns `None` for an
+  unsupported or failed operation when a caller does not handle `None` and
+  later raises on its result.
 - `general#logic-boundary` [Default: MUST-FIX]: For a changed condition,
   loop, slice or fallback, trace supported boundaries, including empty,
   single-element and padded cases where applicable. Report branches or
   indices that produce incorrect behavior, including an incomplete fix for
-  the PR's stated case or a missed sibling path sharing the same defect.
+  the PR's stated case or a missed sibling path sharing the same defect. Also
+  report a missing fallback that forces callers to add their own `None`
+  handling for an unsupported or failed operation.
 - `general#contract-break` [Default: MUST-FIX]: For a changed signature,
   return value, exception, default or shared configuration, compare live
   callers, subclasses and upstream interfaces at the relevant revision.
   Report a supported consumer that still relies on an incompatible contract.
+  This includes returning `None` where a caller or subclass expects a value
+  or an explicit failure.
 - `general#state-lifecycle` [Default: MUST-FIX]: For changes to caches,
   buffers, locks, handles, asynchronous tasks or request-scoped state,
   follow allocation, reuse, retirement and cleanup through consecutive
@@ -36,7 +42,8 @@ failure is reachable and its impact is established.
   exception catching (`except Exception`) that swallows real errors,
   unannounced fallback to a legacy/inferior/mock path that hides a failing
   setting or operation, logging an error and continuing with corrupt state,
-  or any reachable path returning incorrect data as a normal result.
+  returning `None` as a successful result for a failed operation, or any
+  reachable path returning incorrect data as a normal result.
 - `general#test-validity` [Default: SHOULD-FIX]: For an added or modified
   test, trace its selection, fixture wiring, executed branch and assertions
   against real production behavior. Report a test that mocks a non-production
