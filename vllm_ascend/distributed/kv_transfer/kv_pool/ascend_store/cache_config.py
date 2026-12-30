@@ -34,6 +34,23 @@ def is_capacity_only(vllm_config: VllmConfig) -> bool:
     )
 
 
+def validate_hisparse_decode_store(config: VllmConfig) -> None:
+    """Check the expanded AscendStore config before constructing any connector."""
+    if not is_capacity_only(config):
+        raise ValueError(
+            "HiSparse Decode requires capacity-only AscendStore: set enable_lookup=false, "
+            "save_decode_cache=false, omit store_tp_size and use --no-enable-prefix-caching on Decode"
+        )
+    transfer = config.kv_transfer_config
+    assert transfer is not None
+    store = transfer.kv_connector_extra_config
+    if (
+        str(store.get("backend", "mooncake")).lower() not in ("memcache", "mooncake")
+        or store.get("use_layerwise", False) is not False
+    ):
+        raise ValueError("HiSparse Decode requires backend=memcache or mooncake, use_layerwise=false")
+
+
 class PoolCachePolicy:
     """Shared transfer settings and block layout for the pool scheduler and worker."""
 
@@ -167,6 +184,16 @@ def infer_tp_mismatch_info(
         and num_kv_heads >= effective_tp_size
         and num_kv_heads % effective_tp_size == 0
     )
+    # Both peers must cover the same key ranks with whole sub-keys per local rank.
+    smaller_tp_size = min(local_tp_size, peer_tp_size)
+    if enabled and effective_tp_size % smaller_tp_size != 0:
+        raise ValueError(
+            f"AscendStore TP mismatch (local_tp={local_tp_size}, peer_tp={peer_tp_size}): "
+            f"each TP rank must own whole KV sub-keys, but {effective_tp_size} sub-keys cannot be "
+            f"split evenly across {smaller_tp_size} ranks. "
+            "AscendStore cannot assemble a sub-key from multiple ranks. "
+            "The larger TP size must be an integer multiple of the smaller TP size."
+        )
     local_heads_per_rank = num_kv_heads // local_tp_size if local_tp_size <= num_kv_heads else 1
     effective_heads_per_rank = num_kv_heads // effective_tp_size if enabled else local_heads_per_rank
     num_sub_keys = local_heads_per_rank // effective_heads_per_rank if enabled else 1

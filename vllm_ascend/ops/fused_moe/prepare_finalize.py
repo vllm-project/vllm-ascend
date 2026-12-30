@@ -149,7 +149,8 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
           2. If TP > 1, split along token dim and select current TP rank's slice.
           3. Save splits for later all-gather in finalize.
 
-        Skips if `replace_allreduce` is True.
+        With `replace_allreduce`, the model has already sharded the inputs.
+        Only the per-token LoRA mapping still needs to be sharded.
 
         Returns:
             MoEPrepareOutput where `mc2_mask` is None for All2All path.
@@ -157,7 +158,26 @@ class PrepareAndFinalizeWithAll2All(PrepareAndFinalize):
         self.replace_allreduce = replace_allreduce
 
         padded_hidden_states_shape = hidden_states.shape
-        if not self.replace_allreduce:
+        if self.replace_allreduce:
+            if self.lora_context is not None:
+                # Punica keeps the full pre-SP mapping for this DP rank. SP pads the
+                # token axis at the end and splits it into equal, contiguous TP shards.
+                num_tokens = self.lora_context.punica_wrapper.token_lora_indices.numel()
+                padded_tokens = hidden_states.shape[0] * self.tp_size
+                pad_size = padded_tokens - num_tokens
+                if pad_size < 0:
+                    raise ValueError(
+                        f"MoE LoRA mapping has {num_tokens} tokens, exceeding SP capacity {padded_tokens} "
+                        f"({hidden_states.shape[0]} rows per rank, TP={self.tp_size})."
+                    )
+                prepare_lora_indices(
+                    self.lora_context,
+                    num_tokens=num_tokens,
+                    pad_size=pad_size,
+                    tp_size=self.tp_size,
+                    tp_rank=self.tp_rank,
+                )
+        else:
             self.num_tokens, _ = hidden_states.shape
             pad_size = self.tp_size - self.num_tokens  # Pad to TP size (cyclic)
             if self.lora_context is not None:
@@ -466,6 +486,55 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
             and self.lora_context is None
         )
 
+    @staticmethod
+    def pack_owner_routes(
+        hidden_states: torch.Tensor,
+        weights: torch.Tensor,
+        ids: torch.Tensor,
+        zero_routing_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize local hidden states and pack routes with per-token scales."""
+        count = hidden_states.shape[0]
+        if zero_routing_idx is None:
+            zero_routing_idx = torch.zeros((count, 1), dtype=torch.int32, device=hidden_states.device)
+        # Reuse init-routing's quantizer to preserve its BF16 rounding.
+        quantized, _, _, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            zero_routing_idx,
+            active_num=count,
+            expert_num=1,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[0, 1],
+            quant_mode=1,
+        )
+        # The guarded logical IDs are below 2**24, so FP32 preserves them.
+        packed = torch.cat((weights, ids.to(torch.float32), pertoken_scale[:, None]), dim=-1)
+        return quantized, packed
+
+    @staticmethod
+    def unpack_owner_routes(packed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Unpack gathered owner routes into weights, int32 expert IDs, and scales."""
+        top_k = (packed.shape[-1] - 1) // 2
+        assert packed.shape[-1] == 2 * top_k + 1
+        return (
+            packed[:, :top_k].contiguous(),
+            packed[:, top_k:-1].to(torch.int32).contiguous(),
+            packed[:, -1].contiguous(),
+        )
+
+    def begin_owner_routes(self, num_tokens: int) -> int:
+        """Record flat-EP layout state for owner-routed collectives and return EP world size."""
+        self.flat_ep = True
+        self.num_tokens = num_tokens
+        return get_ep_group().world_size
+
+    def all_gather_ep_into(self, output: torch.Tensor, tensor: torch.Tensor) -> None:
+        dist.all_gather_into_tensor(output, tensor, group=get_ep_group().device_group)
+
+    def reduce_scatter_ep_into(self, output: torch.Tensor, tensor: torch.Tensor) -> None:
+        dist.reduce_scatter_tensor(output, tensor, group=get_ep_group().device_group)
+
     def prepare_owner_routes(
         self,
         hidden_states: torch.Tensor,
@@ -478,29 +547,11 @@ class PrepareAndFinalizeWithAllGather(PrepareAndFinalize):
         pad_size = _EXTRA_CTX.max_tokens_across_dp - self.num_tokens
         if pad_size > 0:
             hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, pad_size))
-        count = hidden_states.shape[0]
-        # Reuse init-routing's quantizer to preserve its BF16 rounding.
-        hidden_states, _, _, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
-            hidden_states,
-            torch.zeros((count, 1), dtype=torch.int32, device=hidden_states.device),
-            active_num=count,
-            expert_num=1,
-            expert_tokens_num_type=1,
-            expert_tokens_num_flag=True,
-            active_expert_range=[0, 1],
-            quant_mode=1,
-        )
-        top_k = weights.shape[-1]
-        # The guarded logical IDs are below 2**24, so FP32 preserves them.
-        packed = torch.cat((weights, ids.to(torch.float32), pertoken_scale[:, None]), dim=-1)
-        gathered_hidden = get_ep_group().all_gather(hidden_states, dim=0)
-        gathered_routes = get_ep_group().all_gather(packed, dim=0)
-        return (
-            gathered_hidden,
-            gathered_routes[:, :top_k].contiguous(),
-            gathered_routes[:, top_k:-1].to(torch.int32),
-            gathered_routes[:, -1].contiguous(),
-        )
+        quantized, packed = self.pack_owner_routes(hidden_states, weights, ids)
+        ep_group = get_ep_group()
+        gathered_hidden = ep_group.all_gather(quantized, dim=0)
+        gathered_routes = ep_group.all_gather(packed, dim=0)
+        return gathered_hidden, *self.unpack_owner_routes(gathered_routes)
 
     def _use_ep_sequence_parallel(self) -> bool:
         """Whether MoE itself must use the EP sequence-parallel path.

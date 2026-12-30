@@ -79,10 +79,13 @@ def _cache_configs(
             max_model_len=max_model_blocks * block_size,
             supports_kv_cache_grouping=False,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1, world_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1, world_size=1
+        ),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=device_blocks,
             prefix_cache_retention_interval=None,
+            kv_cache_layout=None,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

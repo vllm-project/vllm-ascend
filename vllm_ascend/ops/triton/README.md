@@ -58,11 +58,11 @@ examples and links together.
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
-| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/tree_spec_manager.py` | [Decode inputs](docs/prepare_tree_decode_inputs.md), [Positions and lengths](docs/prepare_tree_spec_pos_seq_lens.md) |
-| [spec_decode/tree/target_sample.py](spec_decode/tree/target_sample.py) | `worker/v2/spec_decode/tree/rejection_sampler.py` | [Tree target sampling](docs/tree_target_sample.md) |
+| [spec_decode/tree/target_sample.py](spec_decode/tree/target_sample.py) | `worker/v2/model_states/tree_dsa.py` | [Tree target sampling](docs/tree_target_sample.md) |
+| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/model_runner.py` | [Linear tree decode inputs and KV slots](docs/prepare_linear_decode_inputs.md) |
 | [spec_decode/tree/dsa_tree.py](spec_decode/tree/dsa_tree.py) | `worker/v2/model_states/tree_dsa.py` | [Branch index pages and sparse offsets](docs/dsa_tree.md) |
-| [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/speculator.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
-| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/tree_spec_manager.py`, `worker/v2/spec_decode/tree/rejection_sampler.py` | [Verification](docs/verify_tree_greedy.md), [Fused commit](docs/fused_tree_commit.md) |
+| [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/head.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
+| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/tree_spec_manager.py` | [Fused commit](docs/fused_tree_commit.md) |
 
 ## Shared runner support
 
@@ -186,14 +186,16 @@ calls shared normalization, activation and attention-gate operators directly.
 | [quantize_indexer_query.py](quantize_indexer_query.py) | Model/attention primitive or shared utility |
 | [quantize_mxfp4_indexer.py](quantize_mxfp4_indexer.py) | DeepSeek V4.1 [MXFP4 index cache writer](docs/quantize_mxfp4_indexer.md) |
 | [query_gather_prep.py](query_gather_prep.py) | Model/attention primitive or shared utility |
+| [qwen4_exp/broadcast_union_inputs.py](qwen4_exp/broadcast_union_inputs.py) | [QSA Union sparse input replication across KV heads](docs/broadcast_union_inputs.md) |
 | [qwen4_exp/gate.py](qwen4_exp/gate.py) | Qwen4Exp QSA output gate; [operator contract](docs/qsa_sigmoid_mul.md) |
 | [qwen4_exp/gbsa_input_preparation.py](qwen4_exp/gbsa_input_preparation.py) | [QSA group packing, visibility and GBSA inputs](docs/qwen4_exp_qsa_dispatch.md) for the [GBSA model wrapper](../../models/qwen4_exp/gbsa.py) |
 | [qwen4_exp/hc.py](qwen4_exp/hc.py) | HyperConnection glue operators; row-block `gate_mix`, final-injection `combine_final`, and row-wise `combine_norm` are documented in [qwen4_exp_hc_gate_mix.md](docs/qwen4_exp_hc_gate_mix.md), [qwen4_exp_hc_combine_final.md](docs/qwen4_exp_hc_combine_final.md), and [qwen4_exp_hc_combine_norm.md](docs/qwen4_exp_hc_combine_norm.md). |
 | [qwen4_exp/lightning_v2_prepare.py](qwen4_exp/lightning_v2_prepare.py) | Native QSA LightningIndexerV2 input preparation; [operator documentation](docs/prepare_qsa_lightning_v2_inputs.md) |
 | [qwen4_exp/ple_lookup.py](qwen4_exp/ple_lookup.py) | BF16 PLE host lookup with shard-local and shared-table row addressing; see [operator documentation](docs/ple_lookup.md). |
 | [qwen4_exp/prepare_qli_metadata_inputs.py](qwen4_exp/prepare_qli_metadata_inputs.py) | [A2/A3 INT8 QLI-v2 per-token TND metadata input preparation](docs/qwen4_exp_c8.md) |
-| [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3 INT8 QLI-v2 query quantization and head padding](docs/qwen4_exp_c8.md) |
+| [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3/A5 INT8 C8 and FP8 QLI-v2 query optional RMSNorm+MRoPE, quantization and head padding](docs/qsa_c8_indexer_prepare.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
+| [qwen4_exp/qsa_c8_idx_k_compress.py](qwen4_exp/qsa_c8_idx_k_compress.py) | [A2/A3/A5 INT8 C8 and FP8 QSA Indexer K 4:1 group compression and ring-tail commit](docs/qsa_c8_indexer_prepare.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |
 | [qwen4_exp/store_qsa_c8_kv_rows.py](qwen4_exp/store_qsa_c8_kv_rows.py) | [A2/A3 INT8 GBSA strided KV cache writes](docs/qwen4_exp_c8.md) |

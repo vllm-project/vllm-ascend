@@ -1016,6 +1016,45 @@ def _mock_zero_kernel(monkeypatch, raw):
     monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
 
 
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_hisparse_zero_expanded_indexer_preserves_slab_gaps(monkeypatch, dtype, scale_dtype):
+    from vllm_ascend.hisparse.binding import _bind_indexer_views
+
+    spec = AscendSFAIndexerCacheSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=dtype,
+        scale_dim=1,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=True,
+    )
+    # Two kernel pages per manager block, followed by three pages owned by other layers.
+    row = 128 + scale_dtype.itemsize
+    backing = torch.full((2, 5, 128, row), 165, dtype=torch.uint8)
+    caches = {"indexer": backing[:, :2].view(dtype).view(2, 1, 256, row)}
+    layer = SimpleNamespace()
+    context = {"indexer": layer}
+    _bind_indexer_views(caches, {"indexer": spec}, context)
+    layer.kv_cache = caches["indexer"]
+    group = AttentionGroup(AscendAttentionBackend, ["indexer"], spec, 0, kernel_block_stride=5)
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kernel_block_sizes = [128]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=2, hisparse_host_num_blocks=8)
+    runner.compilation_config = SimpleNamespace(static_forward_context=context)
+    runner.attn_groups = [[group]]
+    runner.speculator = None
+    _mock_zero_kernel(monkeypatch, backing.flatten())
+    runner._init_kv_zero_meta()
+    expected = backing.clone()
+    expected[1, :2].zero_()
+    runner.kv_block_zeroer.zero_block_ids([1])
+    assert torch.equal(backing, expected)
+    assert layer.kv_cache is caches["indexer"]
+    assert group.kernel_block_stride == 5
+
+
 @pytest.mark.parametrize("pages", [1, 9])
 @pytest.mark.parametrize("shared", [False, True])
 def test_null_block_and_recycled_blocks(monkeypatch, pages, shared):
@@ -1348,6 +1387,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             tensor_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
+            max_dcp_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
@@ -2660,6 +2700,8 @@ class _PrefillStateBuilder:
 
 
 class _CaptureStateBuilder(_PrefillStateBuilder):
+    batch_swa_slot_mapping = False
+
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         self.extra_kwargs = kwargs
         self.common_attn_metadata = common_attn_metadata
@@ -3359,14 +3401,25 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
 
 
 def test_mrv2_binds_v41_cache_views_directly():
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+    from vllm_ascend.attention.dsa_v41 import (
+        DeepseekV41AttentionBackend,
+        DeepseekV41CacheLayer,
+        DeepseekV41IndexerBackend,
+    )
 
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    v41_layer = DeepseekV41CacheLayer(vllm_config, "model.layers.0.self_attn.attn", object())
-    v41_indexer = DeepseekV41CacheLayer(vllm_config, "model.layers.2.self_attn.indexer.k_cache", object())
+    layer_config = FullAttentionManager.layer_config(
+        AttentionSpec(block_size=16, num_kv_heads=1, head_size=4, dtype=torch.float32)
+    )
+    v41_layer = DeepseekV41CacheLayer(
+        vllm_config, "model.layers.0.self_attn.attn", layer_config, DeepseekV41AttentionBackend
+    )
+    v41_indexer = DeepseekV41CacheLayer(
+        vllm_config, "model.layers.2.self_attn.indexer.k_cache", layer_config, DeepseekV41IndexerBackend
+    )
     other_layer = SimpleNamespace(kv_cache=None)
     other_layer.bind_kv_cache = lambda cache: setattr(other_layer, "kv_cache", cache)
     kv_caches = {

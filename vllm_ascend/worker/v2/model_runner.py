@@ -19,11 +19,13 @@
 
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import numpy as np
 import numpy.typing as npt
@@ -38,13 +40,14 @@ from vllm.distributed.utils import get_distributed_timeout_or_none
 from vllm.logger import logger
 from vllm.model_executor.offloader.base import set_offloader
 from vllm.sequence import IntermediateTensors
+from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
-from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.eplb_utils import step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
@@ -79,8 +82,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree_spec_config
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config, uses_dflash2
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     bind_dspark_context_receiver,
@@ -122,6 +124,11 @@ from vllm_ascend.observability.runtime_guard.hooks import (
 from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.triton.spec_decode.tree.input_prep import (
+    fused_linear_spec_prep,
+    prepare_linear_decode_inputs,
+    slot_layout,
+)
 from vllm_ascend.utils import (
     create_hccl_pg_options,
     enable_sfa_dcp_replicated_indexer,
@@ -142,22 +149,19 @@ from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
-    _get_layer_kv_cache_specs,
     build_attn_state,
     get_kv_cache_layer_configs,
     initialize_kernel_block_table_buffers,
 )
+from vllm_ascend.worker.v2.block_table import AscendBlockTables
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
-from vllm_ascend.worker.v2.input_batch import (
-    AscendInputBatch,
-    AscendInputBuffers,
-    mamba_prefill_checkpoint_fields,
-)
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -168,8 +172,6 @@ from vllm_ascend.worker.v2.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.utils import AttentionGroup
-
-    from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
@@ -210,6 +212,8 @@ class NPUModelRunner(GPUModelRunner):
 
     # The base runner initializes this using self.pcp_manager_cls.
     pcp_manager: AscendPCPManager | None
+    # patch_block_table replaces the upstream class for the standard Ascend worker.
+    block_tables: AscendBlockTables
 
     execute_model_state: ExecuteModelState | None
     attn_groups: list[list["AttentionGroup"]]
@@ -217,11 +221,16 @@ class NPUModelRunner(GPUModelRunner):
     kv_connector: KVConnector
     max_num_reqs: int
     max_num_tokens: int
-    tree_spec_manager: "AscendTreeSpecManager | None" = None
+    _tree_sampling: Callable[[ExecuteModelState], AbstractContextManager] | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        # MegaTree can verify more nodes than DFlash2 predicts positions.
+        # TODO(vllm-project/vllm): [PATCH] Keep both widths until GPUModelRunner supports a distinct tree budget.
+        draft_config = vllm_config
+        if self.ascend_config.tree_spec_config is not None:
+            vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -308,17 +317,15 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        tree_shape = TreeShape.from_config(self.vllm_config)
-        if tree_shape is not None:
-            from vllm_ascend.worker.v2.tree_spec_manager import AscendTreeSpecManager
-
-            self.tree_spec_manager = AscendTreeSpecManager(self, tree_shape)
-
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
+        self.spec_tree: AscendSpecTreeInputs | None = None
+        self._fuse_tree_slots = False
         self.speculator: Any
         if self.speculator is not None:
-            if tree_shape is not None or not can_reuse_speculator(self.vllm_config):
+            # vLLM already constructed the speculator with this request state.
+            if not can_reuse_speculator(draft_config):
                 del self.speculator
-                self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
+                self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
@@ -328,7 +335,6 @@ class NPUModelRunner(GPUModelRunner):
             max_num_tokens=self.max_num_tokens,
             device=self.device,
             use_upstream_inputs=getattr(state_cls, "use_upstream_inputs", False),
-            tree_enabled=self.tree_spec_manager is not None,
         )
 
         # Pinned D2H staging for corrected device state after spec rejection.
@@ -424,6 +430,20 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
+        # Non-tree speculators may also define spec_tree_parents with value None.
+        if getattr(self.speculator, "spec_tree_parents", None) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+            # Only sparse tree commits need branch visibility in addition to parents.
+            bind = getattr(self.model_state, "bind_tree_commit", None)
+            self._tree_sampling = bind(self) if bind is not None else None
+            self.spec_tree = AscendSpecTreeInputs(
+                self.speculator.spec_tree_parents, self.input_buffers, track_visibility=self._tree_sampling is not None
+            )
+            self.rejection_sampler = TreeRejectionSampler(
+                self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
+            )
         if HAS_TILELANG:
             layers = [
                 layer
@@ -438,8 +458,6 @@ class NPUModelRunner(GPUModelRunner):
                 before_verify = torch.npu.memory_allocated(self.device)
                 prepare_kda_verify(layers)
                 self.model_memory_usage += torch.npu.memory_allocated(self.device) - before_verify
-        if self.tree_spec_manager is not None:
-            self.tree_spec_manager.bind_model()
 
     @runtime_guard_sample_tokens
     def sample_tokens(self, grammar_output):
@@ -461,16 +479,13 @@ class NPUModelRunner(GPUModelRunner):
 
         state = self.execute_model_state
         self._lmhead_pad_size = self._get_lmhead_pad_size(state) if state is not None and lmhead_tp_enable() else None
-        tree_spec = self.tree_spec_manager
-        if tree_spec is not None and state is not None:
-            with self.model_state.tree_sampling(state):
+        if self._tree_sampling is not None and state is not None:
+            with self._tree_sampling(state):
                 output = super().sample_tokens(grammar_output)
         else:
             output = super().sample_tokens(grammar_output)
         d2h_record_source_ready(self)
         self._lmhead_pad_size = None
-        if tree_spec is not None:
-            tree_spec.publish_proposal(state)
         # Close the per-step msprobe dump cycle on the normal last-PP-rank
         # path (v1 parity: v1 finalizes at the end of sample_tokens).
         self._finalize_dump_data()
@@ -522,14 +537,19 @@ class NPUModelRunner(GPUModelRunner):
         all_groups = (*self.attn_groups, *(getattr(self.speculator, "attn_groups", None) or ()))
         layers = self.compilation_config.static_forward_context
         num_blocks = self.kv_cache_config.num_blocks
+        groups = [g for batch in all_groups for g in batch]
+        if getattr(self.kv_cache_config, "hisparse_host_num_blocks", None) is not None:
+            from vllm_ascend.hisparse.binding import prepare_hisparse_zero_views
+
+            groups, layers = prepare_hisparse_zero_views(groups, layers)
         config = getattr(self, "vllm_config", None)
-        tree = get_tree_spec_config(config) if config is not None else None
+        tree = get_glm_tree_spec_config(config) if config is not None else None
         tree_options = {}
         if tree is not None:
             tree_options["indexer_scratch_blocks"] = tree.indexer_scratch_blocks(config.scheduler_config.max_num_seqs)
         zeroer = AscendV2KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in all_groups for g in groups),
+            attn_groups_iter=groups,
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=layers,
             num_blocks=num_blocks,
@@ -612,7 +632,10 @@ class NPUModelRunner(GPUModelRunner):
         allocation_config = kv_cache_config
         if is_hisparse_ascendstore_enabled(self.vllm_config, kv_cache_config):
             allocation_config = aligned_hisparse_allocation_config(kv_cache_config)
-        with graph_manager_wrapper(self):
+        # TODO(vllm-project/vllm): Remove this scoped substitution once the upstream
+        # runner accepts a graph manager factory. Only the owning runner is extra.
+        manager = partial(ModelAclGraphManager, model_runner=self)
+        with patch.object(vllm_model_runner, "ModelCudaGraphManager", manager):
             self._initialize_kv_cache_upstream(allocation_config, kv_cache_allocation_context)
             # PCP owns the local-row capacity; FIA may append one padding
             # request for either target or draft metadata.
@@ -643,9 +666,7 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
-        shared_layers = get_shared_kv_cache_layers(self.vllm_config)
-        layer_specs = _get_layer_kv_cache_specs(self.kv_cache_config, shared_layers)
-        if any(is_circular_kv_cache_spec(spec) for spec in layer_specs.values()):
+        if any(issubclass(group.manager_cls, CircularBufferManager) for group in self.kv_cache_config.kv_cache_groups):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
             for module in self.model.modules():
@@ -674,6 +695,21 @@ class NPUModelRunner(GPUModelRunner):
 
         registry = getattr(self, "jit_warmup_registry", None)
         with registry.activate() if registry is not None else nullcontext():
+            # Group count and slot-buffer capacity are final only after KV allocation.
+            if self.spec_tree is not None and self.spec_tree.visibility is not None:
+                block_t = triton.next_power_of_2(self.decode_query_len)
+                self._fuse_tree_slots = (
+                    self.pcp_manager is None
+                    and isinstance(self.block_tables, AscendBlockTables)
+                    and self.block_tables.supports_tree_slot_fusion(block_t)
+                )
+                fused_linear_spec_prep.register_warmup(
+                    draft_tokens_stride=self.req_states.draft_tokens.stride(0),
+                    max_num_reqs=self.input_buffers.seq_lens.shape[0],
+                    num_new_sampled_tokens=self.model_state.num_new_sampled_tokens_per_step,
+                    block_t=block_t,
+                    slot_layout=slot_layout(self.block_tables if self._fuse_tree_slots else None),
+                )
             initialize_kda_state_copy(
                 self.vllm_config.compilation_config.static_forward_context,
                 self.vllm_config.scheduler_config.max_num_seqs,
@@ -1018,14 +1054,6 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
-    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
-        super().add_requests(scheduler_output)
-        if self.tree_spec_manager is not None:
-            # vLLM resets draft token IDs on (re)admission. Clear the branch
-            # links for the same slot, including preempted or streaming requests.
-            for request in scheduler_output.scheduled_new_reqs:
-                self.tree_spec_manager.tree_layout.reset(self.req_states.req_id_to_index[request.req_id])
-
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
@@ -1273,8 +1301,14 @@ class NPUModelRunner(GPUModelRunner):
             query_start_loc = self.input_buffers.query_start_loc
             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
 
-        tree_spec = self.tree_spec_manager
-        use_fused_spec_prep = tree_spec is not None and total_num_draft_tokens > 0 and not batch_req_state.has_prefill
+        # Only live sparse tree decode rows own request-state slots. Mixed
+        # prefill and dummy runs retain their existing preparation and padding.
+        use_fused_spec_prep = (
+            self.spec_tree is not None
+            and self.spec_tree.visibility is not None
+            and total_num_draft_tokens > 0
+            and not batch_req_state.has_prefill
+        )
         if num_draft_tokens_per_req is not None and not use_fused_spec_prep:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
@@ -1299,7 +1333,27 @@ class NPUModelRunner(GPUModelRunner):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        if tree_spec is None:
+        tree_slot_mappings = None
+        if use_fused_spec_prep:
+            expanded_idx_mapping, expanded_local_pos, logits_indices = prepare_linear_decode_inputs(
+                idx_mapping,
+                cu_num_logits,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.last_sampled_tokens,
+                self.req_states.draft_tokens,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+                self.input_buffers.input_ids,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+                triton.next_power_of_2(self.decode_query_len),
+                slot_tables=self.block_tables if self._fuse_tree_slots else None,
+            )
+            if self._fuse_tree_slots:
+                tree_slot_mappings = self.block_tables._get_slot_mapping_view(num_tokens_after_padding)
+        else:
             prepare_pos_seq_lens(
                 idx_mapping,
                 query_start_loc,
@@ -1307,12 +1361,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.input_buffers.positions,
                 self.input_buffers.seq_lens,
             )
-        elif use_fused_spec_prep:
-            expanded_idx_mapping, expanded_local_pos, logits_indices = tree_spec.prepare_decode_inputs(
-                idx_mapping, cu_num_logits, query_start_loc, total_num_logits
-            )
-        else:
-            tree_spec.prepare_positions(idx_mapping, query_start_loc, batch_req_state.is_prefilling_np)
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
@@ -1398,19 +1446,14 @@ class NPUModelRunner(GPUModelRunner):
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
             attn_state=attn_state,
+            tree_target_graph_desc=batch_desc,
+            tree_slot_mappings=tree_slot_mappings,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
-
-        if tree_spec is not None:
-            tree_spec.populate_batch(input_batch, batch_desc)
-
         # vLLM main (#57980) dropped the module-level maybe_partition_pcp_batch
         # helper; PCPManager.partition_batch now takes the batch descriptor.
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
-
-        # For mla/sfa, update cos/sin. Here is for execute_model.
-        update_cos_sin(input_batch.positions)
 
         return input_batch
 
@@ -1428,9 +1471,26 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch):
-        if self.tree_spec_manager is not None and input_batch.kv_cache_positions is not None:
-            return self.tree_spec_manager.prepare_attn(input_batch)
-        return super().prepare_attn(input_batch)
+        # Siblings share a RoPE position but need distinct KV slots. Apply any
+        # tree position remapping first, then update RoPE exactly once from the
+        # final positions for both tree and non-tree batches.
+        slots = getattr(input_batch, "tree_slot_mappings", None)
+        if slots is None:
+            result = super().prepare_attn(input_batch)
+        else:
+            # TODO(vllm-project/vllm#71940): Remove this split when prepare_attn
+            # accepts precomputed slots. The forward still needs gathered rows.
+            tables = self.block_tables.gather_block_tables(
+                input_batch.idx_mapping,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+                num_computed_tokens=self.req_states.num_computed_tokens.gpu,
+            )
+            result = tables, slots
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop apply once execute_model does it. Update RoPE after remapping.
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run=False)
+        update_cos_sin(input_batch.positions)
+        return result
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
@@ -1446,6 +1506,13 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        result = self._sample_impl(hidden_states, input_batch, grammar_output)
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this wrapper when sample_tokens calls commit_spec_tree directly.
+        if self.spec_tree is not None:
+            self.speculator.commit_spec_tree(input_batch, result[1])
+        return result
+
+    def _sample_impl(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
@@ -1453,7 +1520,7 @@ class NPUModelRunner(GPUModelRunner):
             # A tree step consumes target IDs only. Preserve vLLM's ordinary
             # projection for the initial token, masked logits and diagnostics.
             if (
-                getattr(self, "tree_spec_manager", None) is not None
+                self._tree_sampling is not None
                 and self.model_state.supports_sharded_verify
                 and input_batch.num_draft_tokens
                 and grammar_output is None
@@ -1618,13 +1685,10 @@ class NPUModelRunner(GPUModelRunner):
             return True
 
         spec = self.speculative_config
-        if (  # noqa: SIM103
-            spec is not None
+        if (
+            uses_dflash2(spec)
             and self.speculator is not None
-            and spec.method == "dflash"
             and self.model_config.hf_text_config.model_type in ("glm_moe_dsa", "glm5_next_text")
-            and spec.draft_model_config is not None
-            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or [])
         ):
             return True
 
@@ -1653,10 +1717,7 @@ class NPUModelRunner(GPUModelRunner):
                 # Only this Qwen hybrid has been validated without the runner's CPU length snapshot.
                 return (
                     architecture == "Qwen3_5ForConditionalGeneration"
-                    and spec is not None
-                    and spec.method == "dflash"
-                    and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and uses_dflash2(spec)
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )
@@ -1726,11 +1787,6 @@ class NPUModelRunner(GPUModelRunner):
             # Restore its rows before Mamba aligns the accepted recurrent state.
             # Postprocess skips -1 (freed/unsampled) rows; gather needs valid indices.
             self.block_tables.gather_block_tables(idx_mapping.clamp_min(0), idx_mapping.shape[0])
-        if self.tree_spec_manager is not None:
-            state = self.model_state.tree_sampling_step
-            if state is not None and (acceptance := state.input_batch.tree_acceptance) is not None:
-                self.tree_spec_manager.commit_accepted(state, acceptance)
-
         with early_num_computed_tokens_copy(self):
             super().postprocess_sampled(
                 idx_mapping,
@@ -1770,9 +1826,10 @@ class NPUModelRunner(GPUModelRunner):
         ``async_scheduling_d2h_sync_handler`` on this method by qualified
         name, so renaming or inlining it silently drops the
         ``async_scheduling:d2h_sync_ms`` metric. Keep the yaml entry in
-        sync when refactoring (``test_provider_yaml_symbols_exist_in_current_vllm_ascend_source``
-        fails first). Retire the method together with its yaml entry once
-        the v2 model runner pipeline is stable.
+        sync when refactoring (``test_symbols_resolve`` in
+        ``tests/ut/observability/test_ms_metrics_hook_specs.py`` fails
+        first). Retire the method together with its yaml entry once the v2
+        model runner pipeline is stable.
         """
         self.num_computed_tokens_event.synchronize()
 
@@ -1937,40 +1994,6 @@ class NPUModelRunner(GPUModelRunner):
         )
         query_start_loc_np[num_reqs + 1 : num_reqs_padded + 1] = last_loc + cumulative_padding
         return query_start_loc_np, num_reqs_padded
-
-
-@contextmanager
-def graph_manager_wrapper(model_runner):
-    """Context manager to override graph manager."""
-    original_graph_manager = vllm_model_runner.ModelCudaGraphManager
-
-    def factory(  # type: ignore[misc]
-        vllm_config: VllmConfig,
-        device: torch.device,
-        cudagraph_mode: CUDAGraphMode,
-        lora_capture_cases: list[int] | None = None,
-        varlen_decode: bool = False,
-        ubatch_runner: Any = None,
-        *,
-        decode_query_lens: Mapping[int, int] | None = None,
-    ):
-        assert decode_query_lens is not None
-        return ModelAclGraphManager(
-            vllm_config,
-            device,
-            cudagraph_mode,
-            decode_query_lens,
-            model_runner,
-            lora_capture_cases=lora_capture_cases,
-            varlen_decode=varlen_decode,
-            ubatch_runner=ubatch_runner,
-        )
-
-    try:
-        vllm_model_runner.ModelCudaGraphManager = factory
-        yield
-    finally:
-        vllm_model_runner.ModelCudaGraphManager = original_graph_manager
 
 
 @contextmanager

@@ -2,22 +2,21 @@
 
 ## Description
 
-- **Function**: [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows in place. [TreeCommitCoordinator.commit](../../../worker/v2/tree_spec_manager.py) binds the cache and query tables. The public wrapper validates the request shape, builds the grid and launches the kernel.
-- **Formula**: For accepted child `path[j]`, copy logical KV position `prefix+path[j]` to `prefix+j+1`. Query rows use the request start in place of the prefix.
-- **Algorithm flow**: Translate logical positions through the block table. Gather all accepted sources for each chunk before overwriting any destination.
-- **Supported modes**: Ascend NPU, FULL target replay, packed GLM eager and PIECEWISE outputs, separate query moves for other eager layouts, and deferred KV updates without a batch.
+- [`fused_tree_commit`](../spec_decode/tree/tree_commit.py) compacts accepted KV and query rows in place. [TreeCommitCoordinator.commit](../../../worker/v2/tree_spec_manager.py) reads the accepted path from the input batch and binds the cache and query tables. The public wrapper validates tensor metadata, builds the grid and launches the kernel.
+- For accepted child `child_path[j]`, copy logical KV position `prefix+child_path[j]` to `prefix+j+1`. Query rows use the request start in place of the prefix.
+- Translate logical positions through the block table. Gather all accepted sources for each chunk before overwriting any destination.
+- Supports FULL target replay, packed GLM eager and PIECEWISE outputs, and separate query moves for other eager layouts on Ascend.
 
 ## Parameters
 
-The coordinator accepts the following arguments. `R` counts requests, `D` is the draft depth, `T` the packed token count and `H` a hidden width.
+`R` counts requests, `D` is the maximum number of accepted draft nodes, `T` is the packed token count and `H` is a hidden width. The shared tree sampler records the accepted path as `input_batch.spec_tree_path`. The coordinator passes `spec_tree_path[:, 1:]` and `spec_tree_path[:, 0] >= 0` to the kernel as the child path and active mask.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
-| `idx_mapping` | Input | Batch to request slots | INT32 or INT64 | `[R]` |
-| `acceptance` | Input | Paths, counts, endpoints and live flags | `TreeAcceptance` | Path `[R,D]` and three `[R]` vectors |
-| `input_batch` | Input/Output | Optional offsets, target graph descriptor and positions | `AscendInputBatch` | INT32 `[R+1]` offsets and INT64 `[T]` positions |
-| `hidden_states` | Input/Output | Optional eager query rows | BF16 or FP32 | `[T,H]` |
-| `aux_hidden_states` | Input/Output | Additional eager query tensors | List of tensors | `[T,H]` per tensor |
+| `input_batch.idx_mapping` | Input | Batch to request slots | INT32 or INT64 | `[R]` |
+| `input_batch.spec_tree_path` | Input | Accepted node IDs, including root 0 for active rows and `-1` for unused entries | INT32 | `[R,D+1]` |
+| `input_batch` | Input/Output | Query offsets, target graph descriptor and query positions | `AscendInputBatch` | INT32 `[R+1]` offsets and INT64 `[T]` positions |
+| Step hidden states | Input/Output | Main and auxiliary query rows from the current execution state | BF16 or FP32 | `[T,H]` per tensor |
 | `KV caches`, `graph outputs` | Input/Output | Runner-owned pages and replay tensors | Shared element type for fused moves | Paged KV and dense token rows |
 
 ## Constraints
@@ -55,9 +54,9 @@ CPU snapshots. Exercise graph outputs and eager outputs with a reordered batch,
 an inactive request and overlapping moves across a 128-token page boundary.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fused_tree_commit.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_fused_tree_commit.py
 ```
 
 ## Example
 
-With prefix 7 and path `[2,3]`, the logical KV sources are positions 9 and 10 and the destinations are 8 and 9. The original contents of position 9 must reach position 8 before position 9 is replaced.
+With prefix 7 and batch path `[0,2,3,-1]`, the coordinator marks the request active and passes `[2,3,-1]` to the kernel. The logical KV sources are positions 9 and 10 and the destinations are 8 and 9. The original contents of position 9 must reach position 8 before position 9 is replaced.

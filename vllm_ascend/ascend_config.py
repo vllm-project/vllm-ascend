@@ -32,7 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config, uses_dflash2
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -2329,13 +2329,10 @@ def get_dflash2_draft_lm_head(vllm_config: VllmConfig) -> str | None:
 
 def validate_dflash2_draft_head(vllm_config: VllmConfig, tree: TreeSpecConfig | None) -> None:
     """Keep linear DFlash2 on its native path when it needs a separate projection."""
-    spec = vllm_config.speculative_config
-    draft = getattr(spec, "draft_model_config", None)
     if tree is not None:
         raise ValueError("Use tree_spec_config.draft_lm_head alone for MegaTree")
     if (
-        getattr(spec, "method", None) != "dflash"
-        or "DFlash2DraftModel" not in (getattr(draft, "architectures", None) or ())
+        not uses_dflash2(vllm_config.speculative_config)
         or "GlmMoeDsaForCausalLM" not in vllm_config.model_config.architectures
     ):
         raise ValueError("dflash2_draft_lm_head requires GLM DSA and a DFlash2 draft model")
@@ -2532,13 +2529,16 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
-    if new_config.tree_spec_config is not None:
-        if not is_950():
-            raise ValueError("GLM MegaTree requires Ascend 950")
-        new_config.tree_spec_config.validate_runtime(vllm_config)
+    # TODO(vllm-project/vllm#71940): [PATCH] Keep only MegaTree-specific checks once VllmConfig validates tree drafts.
+    tree = new_config.tree_spec_config
     if new_config.dflash2_draft_lm_head is not None:
-        validate_dflash2_draft_head(vllm_config, new_config.tree_spec_config)
-    if new_config.tree_spec_config is not None:
+        validate_dflash2_draft_head(vllm_config, tree)
+    if tree is not None:
+        if tree.is_glm and not is_950():
+            raise ValueError("GLM MegaTree requires Ascend 950")
+        tree.validate_runtime(vllm_config)
+        # TODO(vllm-project/vllm#71940): Remove this engine-local adapter when
+        # InputProcessor validates tree sampling with its own config.
         from vllm_ascend.attention.tree_attention.sampling import register_tree_sampling_guard
 
         register_tree_sampling_guard(vllm_config)

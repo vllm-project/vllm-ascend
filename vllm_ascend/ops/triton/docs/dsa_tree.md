@@ -5,13 +5,17 @@
 [`fill_index_plan`, `stage_index_keys_` and `restore_topk_`](../spec_decode/tree/dsa_tree.py)
 prepare independent causal inputs for the CANN FP8 lightning indexer (QLI).
 One plan per cache group serves every index-refresh layer in a target step.
-A tree of width 16 produces up to 16 separate queries. Prefills remain intact.
+A tree of width `W` produces up to `W` separate queries. Prefills remain intact.
 
-1. Pack the root and visible nodes by increasing node ID. Parents precede
-   children. Only complete prefix pages can be shared directly.
+1. [AscendSpecTreeInputs.apply](../../../worker/v2/spec_decode/tree_utils/tree.py)
+   derives visibility from the proposal parent table. Pack the root and
+   visible nodes in increasing node order, with parents before children.
+   Only complete prefix pages can be shared directly.
 2. For prefix length `L`, copy its final `L % 128` keys followed by the path.
    Each query owns two scratch pages outside the scheduler's allocation.
-   One program per QLI sequence copies the contiguous tail in one masked
+   The plan copies the page table in blocks of up to 128 page IDs so the
+   working tile stays bounded as contexts grow. One program per QLI
+   sequence copies the contiguous tail in one masked
    block, loads path scales as a vector, and moves one 128-byte key per
    visible path node. A negative prefix skips this program. Only the two
    pages assigned to the current row are writable. The original MLA
@@ -25,18 +29,21 @@ A tree of width 16 produces up to 16 separate queries. Prefills remain intact.
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
 | `rows` | Input | Owner, node, query end, original width | INT32 | `[N,4]` |
-| `visibility` | Input | Non-root ancestor and self visibility | BOOL | `[B,15,15]` |
+| `visibility` | Input | Non-root ancestor and self visibility | BOOL | `[B,W-1,W-1]` |
 | `seq_lens`, `table` | Input | Packed lengths and physical page IDs | INT32 | `[B]`, `[B,P]` |
 | `first_page` | Attribute | First private page | Integer | Scalar |
-| `plan` | Input/Output | End offsets, lengths, QLI table, source slots, prefixes, paths | INT32 | `[N]`, `[N]`, `[N,P]`, `[N,144]`, `[N]`, `[N,16]` |
+| `plan` | Input/Output | End offsets, lengths, QLI table, source slots, prefixes, paths | INT32 | `[N]`, `[N]`, `[N,P]`, `[N,128+W]`, `[N]`, `[N,W]` |
 | `cache` | Input/Output | Per-layer key and scale buffers | FP8 E4M3, FP32 | `[blocks,128,1,128]`, `[blocks,128,1,1]` |
 | `indices` | Input/Output | QLI positions translated to packed MLA slots | INT32 | `[tokens,1,2048]` |
 
 ## Constraints
 
 Use 128-token pages and branch-local QLI lengths on Ascend 950.
-`N` counts QLI sequences, including zero-length padding. Each sequence can use
-127 history positions and 16 tree positions. Slot zero is reserved.
+`W` is the root-inclusive verification width, one of 4, 8, 16, 32 or 64.
+`N` counts up to 512 QLI sequences, including zero-length padding. Each
+sequence can use up to 127 history positions and 64 tree positions. Slot
+zero is reserved. Source slots fit in signed INT32. The staging kernel uses
+INT64 word offsets to address the FP8 cache.
 Preserve plan addresses across ACL graph replay. Staging writes only private
 pages. Restoration changes tree rows in place and preserves ordinary prefill rows.
 
@@ -50,7 +57,7 @@ In a short context, the number of valid indices for a node is the prefix
 length plus its path length. This can be smaller than the linear causal
 length. Preserve the contiguous `-1` suffix when mapping slots back.
 
-On the Ascend 950 GLM W16 FP8 path, `TreeSFARows` reuses the query ends
+On the Ascend 950 GLM tree FP8 path, `TreeSFARows` reuses the query ends
 and visible counts from QLI. It gathers rows of the **original MLA** block
 table by request owner into a stable buffer refreshed before each replay.
 Only the QSFA call consumes the resulting view. Do not pass the private
@@ -81,7 +88,7 @@ the history tail and root. The next page holds nodes 2 and 15. QLI offsets
 The node has 130 valid slots, even though the last one points to position
 142. A linear causal length of 143 would include 13 invalid slots.
 
-### Exact short W16 tree indices
+### Exact short tree indices
 
 The A5 C8 QLI V2 mask-mode-3 path emits consecutive indices and a trailing
 `-1` suffix for requests **strictly below** K. At equality the kernel can
@@ -94,12 +101,12 @@ Use one int32 `[tokens, 1, 2048]` output. A program for token `i` locates
 its sequence using the cumulative ends, copies the conceptual linear
 positions, and substitutes packed ancestors for the visible path. For
 ordinary prefill rows, including chunks, the count is
-`length - (end - i - 1)`. Emit `-1` for inactive rows. Up to 128 sequences
+`length - (end - i - 1)`. Emit `-1` for inactive rows. Up to 512 sequences
 fit in a lookup. No query score is required in this case. The indexer
 still projects and writes each layer's K and scales; a future long
 context can read the history. Keep publishing to the normal IndexShare buffer.
 
-Only the synchronous TP8/DP1/PP1 GLM W16 FP8 configuration with at most
+Only the synchronous TP8/DP1/PP1 GLM tree FP8 configuration with at most
 8 requests, no CP or LoRA, and FULL_DECODE_ONLY captures a second variant
 per eligible bucket. Both variants consume the same current cache pages
 and reuse the persistent output buffers. Only one variant runs per step.
@@ -109,16 +116,16 @@ tree paths. Measure capture memory and end-to-end time independently.
 
 ### Ordered FP8 tree attention
 
-Short W16 steps use the plugin's Ascend 950 MIX kernel with the per-node
+Short tree steps use the plugin's Ascend 950 MIX kernel with the per-node
 TND view for both graph and eager verification. The scored Top-K path
 continues to use SDK QSFA on the same view. Rebuild the custom operator
 when installing the updated plugin.
 
 Each vector core checks the history indices against their exact positions
 using a vector XOR and OR reduction. The check excludes the last 16 slots
-and rounds the remaining length down to a multiple of 64. A mismatched
-interior slot invalidates the whole shortcut. A matching span uses a
-single padded copy for 32 consecutive 656-byte KV records within one
+and rounds the remaining length down to a multiple of 64. Any mismatch,
+including a branch slot from a wider tree, invalidates the shortcut.
+A matching span uses a single padded copy for 32 consecutive 656-byte KV records within one
 128-token page. The UB row stride is 672 bytes. The vector routine packs
 the BF16 RoPE columns alongside FP8 dequantization with a 33-row NZ pitch.
 The final tree slots, page crossings and permuted indices use ordinary

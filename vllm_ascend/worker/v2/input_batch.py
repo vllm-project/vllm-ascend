@@ -33,8 +33,6 @@ from vllm_ascend.utils import vllm_version_is
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-    from vllm_ascend.worker.v2.spec_decode.tree.layout import TreeAcceptance, TreeLayout
-
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None
@@ -56,8 +54,6 @@ class AscendInputBuffers(InputBuffers):
         max_num_tokens: int,
         device: torch.device,
         use_upstream_inputs: bool = False,
-        *,
-        tree_enabled: bool = False,
     ):
         super().__init__(
             max_num_reqs,
@@ -66,6 +62,8 @@ class AscendInputBuffers(InputBuffers):
         )
         # Input preparation must use the layout selected at allocation time.
         self.use_upstream_inputs = use_upstream_inputs
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this field when InputBuffers owns spec_tree_chain.
+        self.spec_tree_chain: torch.Tensor | None = None
         if not use_upstream_inputs:
             del self.query_start_loc
 
@@ -91,8 +89,6 @@ class AscendInputBuffers(InputBuffers):
         # Logical (request count, token count), scoped to PIECEWISE dummy execution.
         # None keeps the default layout for other dummy/capture paths.
         self.dummy_batch_shape: tuple[int, int] | None = None
-        # Siblings share RoPE positions but keep separate KV slots.
-        self.kv_cache_positions = torch.empty_like(self.positions) if tree_enabled else None
 
 
 @dataclass
@@ -104,13 +100,16 @@ class AscendInputBatch(InputBatch):
     # InputBatch gained max_query_len default field,
     # requiring the child's first field to also have a default.
     seq_lens_np: np.ndarray = None  # type: ignore[assignment, no-redef]
-    tree_layout: "TreeLayout | None" = None
-    kv_cache_positions: torch.Tensor | None = None
-    tree_acceptance: "TreeAcceptance | None" = None
-    tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit both tree fields from InputBatch once available.
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
+    spec_tree_visibility: torch.Tensor | None = None
+    # Set only when input preparation wrote this batch's physical KV slots.
+    tree_slot_mappings: torch.Tensor | None = None
+    tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
 
     @classmethod
     def make_dummy(
@@ -174,10 +173,15 @@ class AscendInputBatch(InputBatch):
             input_batch.is_prefilling_np = np.ones(input_batch.num_reqs, dtype=np.bool_)
             input_batch.has_prefill = True
             input_batch.decode_graph_eligible = False
+        # Capture bypasses the runner's prepare_attn hook.
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this lookup once make_dummy sets spec_tree_parents.
+        chain = getattr(input_buffers, "spec_tree_chain", None)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
             attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
+            # TODO(vllm-project/vllm#71940): [PATCH] Remove before base_fields supplies this same keyword.
+            spec_tree_parents=chain[: input_batch.num_reqs_after_padding] if chain is not None else None,
         )

@@ -32,10 +32,12 @@ The output is independent of input storage.
 
 ## Origin and Differences
 
-The [V2 verifier](../../../worker/v2/spec_decode/tree/rejection_sampler.py)
-gathers only the winning pairs across TP ranks. It reduces them to target
-token IDs and follows the matching branch. With full logits the verifier
-uses ordinary categorical sampling or greedy argmax.
+The [GLM DSA model state](../../../worker/v2/model_states/tree_dsa.py)
+gathers the winning pairs across TP ranks and reduces them to target token IDs.
+The [shared tree sampler](../../../worker/v2/spec_decode/tree/rejection_sampler.py)
+walks the matching branch and records the root-inclusive accepted path for
+[commit](fused_tree_commit.md). With full logits the same sampler obtains the
+target token IDs by categorical sampling or greedy argmax.
 
 ## Test Cases
 

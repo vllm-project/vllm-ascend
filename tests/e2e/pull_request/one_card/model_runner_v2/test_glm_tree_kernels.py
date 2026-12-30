@@ -1,18 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""W16 device checks with the Ascend 950 FP8 indexer. No model download."""
+"""Tree device checks with the Ascend 950 FP8 indexer. No model download."""
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from tests.glm_tree_utils import WIDTH, make_index_plan
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
-from vllm_ascend.attention.tree_attention.dsa_layout import PAGE, WIDTH, TreeSFARows, index_rows, make_index_plan
+from vllm_ascend.attention.tree_attention.dsa_layout import (
+    PAGE,
+    TREE_WIDTHS,
+    TreeSFARows,
+    index_rows,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.ops.triton.spec_decode.tree.dsa_tree import fill_index_plan, short_tree_topk_, stage_index_keys_
 from vllm_ascend.ops.triton.spec_decode.tree.target_sample import merge_vocab_winners, tree_target_sample
 from vllm_ascend.utils import enable_custom_op
 from vllm_ascend.worker.v2.model_states.tree_dsa import TreeTopKSelector
+
+_CACHE_CHUNK_PAGES = 64
+
+
+def _pages_per_request(cases):
+    longest = max(start + width for widths, starts in cases for width, start in zip(widths, starts, strict=True))
+    return (longest + PAGE - 1) // PAGE
+
+
+def _page_chunks(pages):
+    # The slot ID is int32. The paged kernels multiply it by the record
+    # stride in int64, so independent long sequences can span more than 2 GiB.
+    if pages * PAGE > 2**31:
+        raise ValueError("The test requires physical KV slot IDs to fit in int32")
+    return (slice(start, min(start + _CACHE_CHUNK_PAGES, pages)) for start in range(0, pages, _CACHE_CHUNK_PAGES))
+
+
+def _visibility(width, batch):
+    visible = torch.eye(width - 1, dtype=torch.bool).repeat(batch, 1, 1)
+    # Use both branches with a skipped sibling and full-depth chains.
+    visible[::2, -1, 1] = True
+    if batch == 1:
+        return torch.ones_like(visible).tril()
+    visible[1::2] = torch.ones_like(visible[1::2]).tril()
+    return visible
+
+
+def _expected_path(width, batch, owner, node):
+    if node <= 0:
+        return [0]
+    if owner % 2 or batch == 1:
+        return list(range(node + 1))
+    return [0, 2, node] if node == width - 1 else [0, node]
 
 
 @torch.inference_mode()
@@ -64,26 +104,49 @@ def test_tree_target_sample_probability():
     assert 0.71 < float(samples[:, 1].cpu().mean()) < 0.79
 
 
+@pytest.mark.parametrize(
+    ("width", "prefix_pairs"),
+    [
+        (4, ((127,) * 8, (128, 4095, 16380, 512, 255, 1919, 112, 4096))),
+        (8, ((127,) * 4, (128, 4095, 16376, 512))),
+        (16, None),
+        (32, ((127,), (16352,))),
+        (64, ((127, 2047), (8191, 16320))),
+    ],
+)
+def test_dsa_tree_path_isolation(width, prefix_pairs):
+    run_dsa_tree_path_isolation(width, prefix_pairs)
+
+
 @torch.inference_mode()
-def test_dsa_tree_path_isolation():
+def run_dsa_tree_path_isolation(width, prefix_pairs=None):
+    """Check QLI visibility and input bytes over fixed-batch graph replays."""
     torch.npu.set_device(0)
     torch.manual_seed(19)
     device = torch.device("npu")
+    if prefix_pairs is None:
+        prefix_pairs = ((127, 2047), (2048, 3070), (4095, 121), (8191, 16384 - width))
+    batch = len(prefix_pairs[0])
+    live_widths = (width,) * batch
+    tokens = batch * width
+    pages_per_request = _pages_per_request((live_widths, starts) for starts in prefix_pairs)
+    first_page = 1 + batch * pages_per_request
+    pages = first_page + 2 * tokens
     qli_config = QLIMetadataConfig(32, 128, 1)
-    buffers = QLIMetadataBuffers(qli_config, 2 * WIDTH)
+    buffers = QLIMetadataBuffers(qli_config, tokens)
     op = DeviceOperator.get_indexer_metadata_op()
-    first_page = 81
-    pages = first_page + 4 * WIDTH
-    # Deliberately discontiguous pages. Branches are siblings except for
-    # the last node which descends from node 2, skipping nodes 1 and 3..14.
-    table = (1 + torch.randperm(first_page - 1, dtype=torch.int32)).view(2, -1)
-    visibility = torch.eye(WIDTH - 1, dtype=torch.bool).repeat(2, 1, 1)
-    visibility[:, -1, 1] = True
-    rows = index_rows((WIDTH, WIDTH), (False, False), 0, device)
-    keys = torch.randn(pages, PAGE, 1, 128, device=device).mul_(4).to(torch.float8_e4m3fn)
-    scales = torch.rand(pages, PAGE, 1, 1, device=device).add_(1)
-    query = torch.randn(2 * WIDTH, 32, 128, device=device).mul_(4).to(torch.float8_e4m3fn)
-    weights = torch.rand(2 * WIDTH, 32, device=device)
+    table = (1 + torch.randperm(first_page - 1, dtype=torch.int32)).view(batch, -1)
+    visibility = _visibility(width, batch)
+    rows = index_rows(live_widths, (False,) * batch, 0, device, tree_width=width)
+    chunks = _page_chunks(pages)
+    keys = torch.empty((pages, PAGE, 1, 128), dtype=torch.float8_e4m3fn, device=device)
+    scales = torch.empty((pages, PAGE, 1, 1), dtype=torch.float32, device=device)
+    for chunk in chunks:
+        samples = torch.randn(keys[chunk].shape, device=device).mul_(4).to(keys.dtype)
+        keys[chunk].view(torch.int32).copy_(samples.view(torch.int32))
+        scales[chunk].uniform_(1, 2)
+    query = torch.randn(tokens, 32, 128, device=device).mul_(4).to(torch.float8_e4m3fn)
+    weights = torch.rand(tokens, 32, device=device)
     query_scale = torch.ones_like(weights)
     indexer = SimpleNamespace(
         enable_sparse_li_c8=True,
@@ -94,15 +157,16 @@ def test_dsa_tree_path_isolation():
         use_torch_npu_lightning_indexer=False,
         topk_tokens=2048,
     )
-    ref_keys = keys[:first_page].view(torch.int32).cpu().flatten(0, 1)
-    ref_scales = scales[:first_page].cpu().flatten(0, 1)
+    # Keep the exact pre-replay bytes on the NPU for large external probes.
+    ref_keys = keys[:first_page].view(torch.int32).clone()
+    ref_scales = scales[:first_page].clone()
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.default_stream())
     graph = torch.npu.NPUGraph()
     plan = None
     with torch.npu.stream(stream):
-        for trial, prefixes in enumerate(((127, 2047), (2048, 3070), (4095, 121))):
-            seq = torch.tensor(prefixes, device=device, dtype=torch.int32) + WIDTH
+        for trial, prefixes in enumerate(prefix_pairs):
+            seq = torch.tensor(prefixes, device=device, dtype=torch.int32) + width
             expected = make_index_plan(rows.cpu(), visibility, seq.cpu(), table, first_page)
             plan = fill_index_plan(rows, visibility.to(device), seq, table.to(device), first_page, plan)
             for field, reference in vars(expected).items():
@@ -118,24 +182,30 @@ def test_dsa_tree_path_isolation():
                 # The graph capture can consume metadata. Generate fresh values for replay.
                 buffers.build("verify", torch.nn.functional.pad(plan.ends, (1, 0)), plan.lengths, op)
             graph.replay()
-            actual = output.view(2 * WIDTH, -1).cpu()
+            actual = output.view(tokens, -1).cpu()
             staged = keys[first_page:].view(torch.int32).cpu().flatten(0, 1)
             staged_scales = scales[first_page:].cpu().flatten(0, 1)
+            safe_sources = expected.sources.flatten().clamp_min(0).to(device=device, dtype=torch.int64)
+            expected_keys = ref_keys.flatten(0, 1).index_select(0, safe_sources).view(tokens, PAGE + width, 1, 32)
+            expected_scales = ref_scales.flatten(0, 1).index_select(0, safe_sources).view(tokens, PAGE + width, 1, 1)
+            expected_keys, expected_scales = expected_keys.cpu(), expected_scales.cpu()
             for row, topk in enumerate(actual):
-                request, node = divmod(row, WIDTH)
+                request, node = divmod(row, width)
                 prefix = prefixes[request]
-                ancestry = [0, 2, node] if node == WIDTH - 1 else ([0, node] if node else [0])
+                ancestry = _expected_path(width, batch, request, node)
                 visible = [prefix + i for i in ancestry]
                 slots = list(range(prefix // PAGE * PAGE, prefix)) + visible
                 sources = [int(table[request, p // PAGE]) * PAGE + p % PAGE for p in slots]
                 region = slice(2 * row * PAGE, 2 * row * PAGE + len(slots))
-                assert torch.equal(staged[region], ref_keys[sources])
-                assert torch.equal(staged_scales[region], ref_scales[sources])
+                assert expected.sources[row, : len(slots)].tolist() == sources
+                assert torch.equal(staged[region], expected_keys[row, : len(slots)])
+                assert torch.equal(staged_scales[region], expected_scales[row, : len(slots)])
                 chosen = topk[topk >= 0].tolist()
                 assert len(chosen) == len(set(chosen)) == min(prefix + len(visible), 2048)
                 assert all(pos < prefix or pos in visible for pos in chosen)
-    assert torch.equal(keys[:first_page].view(torch.int32).cpu().flatten(0, 1), ref_keys)
-    assert torch.equal(scales[:first_page].cpu().flatten(0, 1), ref_scales)
+    for chunk in _page_chunks(first_page):
+        assert torch.equal(keys[chunk].view(torch.int32).cpu(), ref_keys[chunk].cpu())
+        assert torch.equal(scales[chunk].cpu(), ref_scales[chunk].cpu())
 
 
 @torch.inference_mode()
@@ -232,19 +302,56 @@ def test_dsa_tree_stage_partial_paths_and_pads():
         assert torch.equal(factors.cpu().flatten(0, 1), s)
 
 
+@pytest.mark.parametrize("width", TREE_WIDTHS)
+def test_dsa_tree_qsfa_replay_path_counts(width):
+    run_dsa_tree_qsfa_replay_path_counts(width)
+
+
+def make_qsfa_cache(pages, device):
+    """Fill independent MLA pages in small chunks to bound host memory."""
+    packed = torch.empty((pages, PAGE, 1, 656), dtype=torch.uint8, device=device)
+    for chunk in _page_chunks(pages):
+        shape = (chunk.stop - chunk.start, PAGE, 1)
+        key = torch.randn(*shape, 512).mul_(2).to(torch.float8_e4m3fn)
+        rope = torch.randn(*shape, 64).bfloat16()
+        scales = torch.rand(*shape, 4).mul_(0.1).add_(0.05)
+        packed[chunk].copy_(torch.cat([x.view(torch.uint8) for x in (key, rope, scales)], dim=-1))
+    return packed.view(torch.float8_e4m3fn)
+
+
 @torch.inference_mode()
-def test_dsa_tree_qsfa_replay_path_counts():
+def run_dsa_tree_qsfa_replay_path_counts(width, cases=None, *, cache=None):
     """Replay one captured TND layout after changing page owners, depth and active row count."""
     torch.npu.set_device(0)
+    assert enable_custom_op()
     torch.manual_seed(367)
-    fp8 = torch.float8_e4m3fn
+    ordered_trials = ()
+    if cases is None and width == WIDTH:
+        cases = (
+            ((16, 16), (127, 2047)),
+            ((12, 15), (2048, 1)),
+            ((1, 16), (127, 3967)),
+            ((16, 16), (2044, 120)),
+            ((16, 16), (1367, 1412)),
+            ((16, 16), (1392, 1250)),
+        )
+        ordered_trials = (4, 5)
+    elif cases is None:
+        cases = (
+            ((width, width), (127, 2047)),
+            ((width - 3, width - 1), (4095, 8191)),
+            ((1, width), (127, 16384 - width)),
+        )
+    batch = len(cases[0][0])
+    tokens = batch * width
+    assert tuple(cases[0][0]) == (width,) * batch, "Capture requires a full-width initial batch"
     # Distinct requests and physical pages, with 0 reserved as the null page.
-    pages = 65
-    query = torch.randn(2 * WIDTH, 8, 576).bfloat16().npu()
-    key = (torch.randn(pages, PAGE, 1, 512) * 2).to(fp8)
-    rope = torch.randn(pages, PAGE, 1, 64).bfloat16()
-    scales = torch.rand(pages, PAGE, 1, 4) * 0.1 + 0.05
-    cache = torch.cat([x.view(torch.uint8) for x in (key, rope, scales)], dim=-1).view(fp8).npu()
+    pages_per_request = _pages_per_request(cases)
+    pages = 1 + batch * pages_per_request
+    query = torch.randn(tokens, 8, 576).bfloat16().npu()
+    if cache is None:
+        cache = make_qsfa_cache(pages, query.device)
+    assert cache.shape == (pages, PAGE, 1, 656) and cache.dtype == torch.float8_e4m3fn
     impl = SimpleNamespace(
         qk_rope_head_dim=64, scale=256**-0.5, is_kimi_k31=False, use_glm_int8_qsfa=False, sfa_qsfa_tile_size=128
     )
@@ -265,31 +372,28 @@ def test_dsa_tree_qsfa_replay_path_counts():
     stream.wait_stream(torch.npu.default_stream())
     graph = torch.npu.NPUGraph()
     plan = view = None
+    visible = _visibility(width, batch)
+    visible_npu = visible.npu()
     with torch.npu.stream(stream):
-        static_ids = torch.empty(2 * WIDTH, 1, 2048, dtype=torch.int32, device="npu")
-        cases = (
-            ((16, 16), (127, 2047)),
-            ((12, 15), (2048, 1)),
-            ((1, 16), (127, 3967)),
-            ((16, 16), (2044, 120)),
-            ((16, 16), (1367, 1412)),
-            ((16, 16), (1392, 1250)),
-        )
+        static_ids = torch.empty(tokens, 1, 2048, dtype=torch.int32, device="npu")
         for trial, (widths, prefix) in enumerate(cases):
-            rows = index_rows(widths, (False, False), 2 * WIDTH, torch.device("cpu"))
-            orig = torch.randperm(pages - 1, dtype=torch.int32).view(2, -1) + 1
-            visible = torch.eye(15, dtype=torch.bool).repeat(2, 1, 1)
-            visible[1] = torch.ones(15, 15, dtype=torch.bool).tril()
+            rows = index_rows(widths, (False,) * batch, tokens, torch.device("cpu"), tree_width=width)
+            orig = torch.randperm(pages - 1, dtype=torch.int32).view(batch, -1) + 1
             lens = torch.tensor([n + p for n, p in zip(widths, prefix, strict=True)], dtype=torch.int32)
             host = make_index_plan(rows, visible, lens, orig, pages)
-            ids = torch.full((2 * WIDTH, 1, 2048), -1, dtype=torch.int32)
-            for i, (owner, node, _, _) in enumerate(rows[: sum(widths)].tolist()):
+            num_live = sum(widths)
+            ids = torch.full((tokens, 1, 2048), -1, dtype=torch.int32)
+            for i, (owner, node, _, _) in enumerate(rows[:num_live].tolist()):
                 start = prefix[owner]
-                path = [0] if node <= 0 else ([0, node] if not owner else list(range(node + 1)))
-                live = torch.tensor([*range(start), *(start + j for j in path)], dtype=torch.int32)
-                assert len(live) == host.lengths[i]
-                if trial < 4:
-                    subset = live[torch.randperm(len(live))[:2048]]
+                path = _expected_path(width, batch, owner, node)
+                assert start + len(path) == host.lengths[i]
+                # Include all ancestors and spread the selected history over the prefix.
+                # The intermediate multiply uses int64 even though the IDs fit in int32.
+                count = min(start, 2048 - len(path))
+                history = torch.arange(count, dtype=torch.int64) * max(0, start - 1) // max(1, count - 1)
+                live = torch.cat((history.int(), torch.tensor([start + j for j in path], dtype=torch.int32)))
+                if trial not in ordered_trials:
+                    subset = live[torch.randperm(len(live))]
                 else:
                     # Reuse the graph with a contiguous prefix, then with
                     # only two interior slots out of order. Both endpoints
@@ -300,34 +404,36 @@ def test_dsa_tree_qsfa_replay_path_counts():
                 ids[i, 0, : len(subset)] = subset
             static_ids.copy_(ids)
             table = orig.npu()
-            plan = fill_index_plan(rows.npu(), visible.npu(), lens.npu(), table, pages, plan)
-            view = TreeSFARows.build(rows.npu(), plan, table, None if view is None else view.block_table)
-            ends = torch.tensor([widths[0], sum(widths)], dtype=torch.int32, device="npu")
-            expected = run(sum(widths), static_ids, table, ends, lens.npu(), True)
+            rows_npu, lens_npu = rows.npu(), lens.npu()
+            plan = fill_index_plan(rows_npu, visible_npu, lens_npu, table, pages, plan)
+            view = TreeSFARows.build(rows_npu, plan, table, None if view is None else view.block_table)
+            ends = torch.tensor(widths, dtype=torch.int32).cumsum(0, dtype=torch.int32).npu()
+            expected = run(num_live, static_ids, table, ends, lens_npu, True)
             if trial == 0:
                 for _ in range(2):
-                    run(2 * WIDTH, static_ids, view.block_table, view.ends, view.lengths, False)
-                    run(2 * WIDTH, static_ids, view.block_table, view.ends, view.lengths, True)
+                    run(tokens, static_ids, view.block_table, view.ends, view.lengths, False)
+                    run(tokens, static_ids, view.block_table, view.ends, view.lengths, True)
                 stream.synchronize()
                 with torch.npu.graph(graph, stream=stream):
-                    output = run(2 * WIDTH, static_ids, view.block_table, view.ends, view.lengths, False)
-                    ordered = run(2 * WIDTH, static_ids, view.block_table, view.ends, view.lengths, True)
+                    output = run(tokens, static_ids, view.block_table, view.ends, view.lengths, False)
+                    ordered = run(tokens, static_ids, view.block_table, view.ends, view.lengths, True)
             graph.replay()
             assert torch.isfinite(expected).all()
             bits = expected.cpu().view(torch.int16)
-            assert torch.equal(output[: sum(widths)].cpu().view(torch.int16), bits)
-            assert torch.equal(ordered[: sum(widths)].cpu().view(torch.int16), bits)
+            assert torch.equal(output[:num_live].cpu().view(torch.int16), bits)
+            assert torch.equal(ordered[:num_live].cpu().view(torch.int16), bits)
 
 
+@pytest.mark.parametrize("tree_width", TREE_WIDTHS)
 @torch.inference_mode()
-def test_dsa_tree_short_slots_match_qli_before_threshold():
+def test_dsa_tree_short_slots_match_qli_before_threshold(tree_width):
     """Check the order (not just the set) on the actual A5 C8 indexer."""
     torch.npu.set_device(0)
     torch.manual_seed(2026)
     device = torch.device("npu")
     first = 8 * 128 + 1
-    pages = first + 2 * WIDTH * 8
-    buffers = QLIMetadataBuffers(QLIMetadataConfig(32, 128, 1), 128)
+    pages = first + 2 * tree_width * 8
+    buffers = QLIMetadataBuffers(QLIMetadataConfig(32, 128, 1), tree_width * 8)
     table = (1 + torch.randperm(first - 1, dtype=torch.int32)).view(8, -1).to(device)
     keys = (torch.randn(pages, PAGE, 1, 128) * 3).to(torch.float8_e4m3fn).to(device)
     scales = (torch.rand(pages, PAGE, 1, 1) + 1).to(device)
@@ -341,7 +447,7 @@ def test_dsa_tree_short_slots_match_qli_before_threshold():
         topk_tokens=2048,
     )
     op = DeviceOperator.get_indexer_metadata_op()
-    for widths, prefills, starts in [
+    cases = [
         ((16,), (False,), (2031,)),
         ((16, 16), (False, False), (127, 2031)),
         ((16,) * 4, (False,) * 4, (0, 128, 1361, 2030)),
@@ -350,15 +456,19 @@ def test_dsa_tree_short_slots_match_qli_before_threshold():
         ((16, 1350, 16, 16), (False, True, False, False), (1492, 0, 1623, 1900)),
         ((16,) * 7 + (1353,), (False,) * 7 + (True,), (1520, 127, 204, 980, 1582, 1347, 2031, 0)),
         ((413, 16, 177, 3), (True, False, True, False), (1632, 1378, 42, 130)),
-    ]:
+    ]
+    if tree_width != WIDTH:
+        # Exercise the last eligible length and a full 512-row lookup for W64.
+        cases = [((tree_width,) * 8, (False,) * 8, (0, 1, 33, 116, 512, 1021, 1431, 2047 - tree_width))]
+    for widths, prefills, starts in cases:
         n, tokens = len(widths), sum(widths)
-        rows = index_rows(widths, prefills, 0, device)
+        rows = index_rows(widths, prefills, 0, device, tree_width=tree_width)
         lengths = torch.tensor([s + w for s, w in zip(starts, widths, strict=True)], dtype=torch.int32, device=device)
         query = (torch.randn(tokens, 32, 128) * 2).to(torch.float8_e4m3fn).to(device)
         scale = torch.ones(tokens, 32, device=device)
         weights = torch.rand_like(scale)
         output = rows.new_full((tokens + 3, 1, 2048), 123)
-        path = torch.eye(WIDTH - 1, dtype=torch.bool).repeat(n, 1, 1)
+        path = torch.eye(tree_width - 1, dtype=torch.bool).repeat(n, 1, 1)
         path[:, -1, 1] = True
         plan = None
         for vis in (path, torch.ones_like(path).tril()):

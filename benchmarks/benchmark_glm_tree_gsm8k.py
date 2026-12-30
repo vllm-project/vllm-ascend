@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Run a closed-loop GLM W16 GSM8K sweep on a dedicated vLLM server.
+"""Run a closed-loop GLM MegaTree GSM8K sweep on a dedicated vLLM server.
 
 The input JSON must contain i, input_ids and ref for each original test item
 in question order. Pass --per-request-spec-decode-metrics summary to the server.
+Set --budget to tree_spec_config.budget and --draft-depth to the server's
+num_speculative_tokens when it differs from min(budget, 15).
 """
 
 import argparse
@@ -22,6 +24,9 @@ import regex as re
 import requests
 
 COUNTERS = ("num_drafts", "num_draft_tokens", "num_accepted_tokens")
+# Keep the HTTP client runnable without a local vLLM Ascend installation.
+GLM_TREE_BUDGETS = (3, 7, 15, 31, 63)
+GLM_CANDIDATE_SIZE = 16
 
 
 def client():
@@ -36,26 +41,40 @@ def get_number(text: str) -> str | None:
     return str(Decimal(values[-1])) if values else None
 
 
-def check_metrics(spec):
+def check_metrics(spec, *, budget=15, draft_depth=15):
     if not spec:
-        raise RuntimeError("Missing speculative metrics. Check --per-request-spec-decode-metrics and W16 routing.")
+        raise RuntimeError("Missing speculative metrics. Check --per-request-spec-decode-metrics and MegaTree routing.")
     hist = spec["acceptance_histogram"]
     steps = spec["num_spec_steps"]
     accepted = spec["num_accepted_draft_tokens"]
     drafts = spec["num_draft_tokens"]
     if (
-        spec["num_spec_tokens"] != 15
-        or len(hist) != 16
-        or not steps
+        spec["num_spec_tokens"] != draft_depth
+        or len(hist) != draft_depth + 1
+        or steps <= 0
         or sum(hist) != steps
         or sum(i * n for i, n in enumerate(hist)) != accepted
-        or not accepted <= drafts <= 15 * steps
+        or not 0 <= accepted <= drafts <= budget * steps
         or not math.isclose(spec["mean_acceptance_length"], 1 + accepted / steps, rel_tol=1e-5)
     ):
-        raise ValueError(f"Inconsistent W16 metrics: {spec}")
+        raise ValueError(f"Inconsistent MegaTree metrics for budget={budget}, draft_depth={draft_depth}: {spec}")
 
 
-def request(session, url, model, question, bs, *, cap=8192, warm=False, expect_tree=True, temperature=None):
+def request(
+    session,
+    url,
+    model,
+    question,
+    bs,
+    *,
+    cap=8192,
+    warm=False,
+    expect_tree=True,
+    temperature=None,
+    budget=15,
+    draft_depth=15,
+):
+    """Time one completion stream and validate token counts and optional tree metrics before scoring."""
     i = question["i"]
     ids = question["input_ids"]
     if temperature is None:
@@ -120,7 +139,7 @@ def request(session, url, model, question, bs, *, cap=8192, warm=False, expect_t
     if usage["completion_tokens"] != len(tokens) or usage["prompt_tokens"] != len(ids):
         raise ValueError(f"Token count mismatch at q={i}, got {len(ids)}+{len(tokens)} vs {usage}")
     if expect_tree:
-        check_metrics(spec)
+        check_metrics(spec, budget=budget, draft_depth=draft_depth)
     answer = "".join(text)
     pred = get_number(answer)
     ref = get_number(str(question["ref"]))
@@ -129,6 +148,8 @@ def request(session, url, model, question, bs, *, cap=8192, warm=False, expect_t
     return dict(
         idx=i,
         bs=bs,
+        budget=budget,
+        draft_depth=draft_depth,
         temperature=temperature,
         seed=42 + i,
         n_in=len(ids),
@@ -220,7 +241,17 @@ def run_batch(args, questions, bs, *, warm=False):
                         if not pool:
                             return
                         q = pool.popleft()
-                    row = request(session, args.url, args.model, q, bs, cap=48 if warm else args.cap, warm=warm)
+                    row = request(
+                        session,
+                        args.url,
+                        args.model,
+                        q,
+                        bs,
+                        cap=48 if warm else args.cap,
+                        warm=warm,
+                        budget=args.budget,
+                        draft_depth=args.draft_depth,
+                    )
                     row["lane"] = lane
                     with lock:
                         stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
@@ -239,6 +270,7 @@ def run_batch(args, questions, bs, *, warm=False):
     if sorted(r["idx"] for r in rows) != [q["i"] for q in items]:
         raise RuntimeError("Duplicate or missing GSM8K item")
     result = summarize(rows)
+    result.update(budget=args.budget, draft_depth=args.draft_depth)
     if result["verified_prompts"] != len(items) or result["peak_inflight"] != bs:
         raise RuntimeError(f"Could not verify the workload: {result}")
     for temp in (0.0, 0.5):
@@ -267,9 +299,19 @@ def main():
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--concurrency", type=int, nargs="+", choices=[1, 2, 4, 8], default=[1, 2, 4, 8])
+    parser.add_argument(
+        "--budget", type=int, choices=GLM_TREE_BUDGETS, default=15, help="Server tree budget (default 15)"
+    )
+    parser.add_argument("--draft-depth", type=int, help="Server draft depth (default min(budget, 15))")
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--cap", type=int, default=8192)
     args = parser.parse_args()
+    if args.draft_depth is None:
+        args.draft_depth = min(args.budget, 15)
+    if not 1 <= args.draft_depth <= args.budget:
+        parser.error("--draft-depth must be between 1 and --budget")
+    if args.draft_depth == 1 and args.budget > GLM_CANDIDATE_SIZE:
+        parser.error(f"--draft-depth must be at least 2 when --budget is above {GLM_CANDIDATE_SIZE}")
     args.output.mkdir(exist_ok=True, parents=True)
     questions = json.loads(args.inputs.read_bytes())[: args.limit]
     if [q["i"] for q in questions] != list(range(args.limit)) or args.limit < max(2, max(args.concurrency)):

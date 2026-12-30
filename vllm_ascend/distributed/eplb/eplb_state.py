@@ -35,6 +35,7 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
+from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
@@ -132,6 +133,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
     ) -> None:
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         if not self.load_recording_enabled:
+            return
+        if current_loop_pass() == 0:
+            # Keep a loop model's first replay out of the load window.
+            # Return before the source-mask gather and accumulation so the skip
+            # removes the work, not just the recorded counts.
             return
         local_load = None
         if all_gather_mask is not None:

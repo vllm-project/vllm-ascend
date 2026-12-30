@@ -281,7 +281,7 @@ The URMA test compares packet fields against a CPU reference on Ascend 950.
 The PR integration test replays a graph across the 65,536-entry boundary.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k urma
 pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
 ```
 
@@ -294,12 +294,12 @@ Native resolver/DMA and direct-mirror integration cases remain separately in
 operator tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/distributed/kv_transfer/test_hisparse_foundation_cpu.py -k invalidation_dispatch
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_representatives.py
 ```
 
 Warmup unit tests use CPU contract doubles for eligibility, the no-write sentinel,

@@ -677,8 +677,11 @@ def test_memcache_hisparse_get_fails_when_sdk_result_count_differs(memcache_back
 def test_hisparse_rejects_unsupported_store_mode(extra_config, kv_role):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
-        kv_transfer_config=SimpleNamespace(kv_role=kv_role, kv_connector_extra_config=extra_config),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="AscendStoreConnector", kv_role=kv_role, kv_connector_extra_config=extra_config
+        ),
     )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(role="hisparse_source", layer_names=[])])
     with pytest.raises(ValueError, match="requires whole-block transfers"):
@@ -841,8 +844,10 @@ def test_hisparse_reports_all_incompatible_bulk_store_options(monkeypatch, tmp_p
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(eager_host_mirror=True)),
         kv_transfer_config=SimpleNamespace(
+            kv_connector="AscendStoreConnector",
             kv_role="kv_consumer",
             kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "load_async": False},
         ),
@@ -913,8 +918,20 @@ def test_bulk_store_protocol_is_scoped_to_hisparse(monkeypatch, tmp_path, has_hi
             node_count.assert_not_called()
 
 
-@pytest.mark.parametrize(("first", "second"), [("device_sdma", "host_tcp"), ("host_tcp", "device_sdma")])
-def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monkeypatch, tmp_path, first, second):
+@pytest.mark.parametrize(
+    ("first", "second", "expect_lazy"),
+    [
+        ("device_sdma", "host_tcp", True),
+        ("device_sdma:device_rdma", "host_tcp", True),
+        ("device_rdma:device_sdma", "host_tcp", True),
+        ("host_tcp", "device_sdma", False),
+        ("device_rdma:host_tcp", "device_sdma", False),
+        ("device_sdma_extra", "host_tcp", False),
+    ],
+)
+def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(
+    monkeypatch, tmp_path, first, second, expect_lazy
+):
     path = tmp_path / "mmc-local.conf"
     path.write_text(
         f"ock.mmc.local_service.protocol={first}\nock.mmc.local_service.protocol={second}\n",
@@ -923,7 +940,7 @@ def test_memcache_lazy_initialization_uses_first_protocol_for_regular_store(monk
     monkeypatch.setenv("MMC_LOCAL_CONFIG_PATH", str(path))
     with patch.object(MemcacheBackend, "_setup_store") as setup_store:
         backend = MemcacheBackend(SimpleNamespace(), device_id=0, lazy_init=True)
-    if first == "device_sdma":
+    if expect_lazy:
         setup_store.assert_not_called()
         assert backend.store is None
     else:

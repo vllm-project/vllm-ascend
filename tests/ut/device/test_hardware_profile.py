@@ -335,6 +335,19 @@ def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
 
 
 @pytest.mark.parametrize(
+    "device_type,expected_min_tokens",
+    [
+        (AscendDeviceType.A2, 2048),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_moe_allgather_microbatch_min_tokens(device_type, expected_min_tokens):
+    assert get_hardware_profile(device_type).moe_allgather_microbatch_min_tokens == expected_min_tokens
+
+
+@pytest.mark.parametrize(
     "device_type,expected_precision",
     [
         (AscendDeviceType.A2, 0),
@@ -389,7 +402,14 @@ def test_every_device_type_has_a_profile() -> None:
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
         (
             AscendDeviceType.A3,
-            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+            frozenset(
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                }
+            ),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),

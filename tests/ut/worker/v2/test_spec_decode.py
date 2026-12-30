@@ -140,7 +140,7 @@ def test_init_speculator_requires_speculative_config():
 def _install_310p_spec_decode_patch(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode import target_dependent_ar
 
-    # Isolate the three CPU input helpers and the dispatch map between cases.
+    # Isolate the patched CPU input helpers and the dispatch map between cases.
     monkeypatch.setattr(target_dependent_ar, "speculator", SimpleNamespace(), raising=False)
     monkeypatch.setattr(
         v2_spec_decode, "_UPSTREAM_TO_ASCEND_SPECULATOR", v2_spec_decode._UPSTREAM_TO_ASCEND_SPECULATOR.copy()
@@ -379,6 +379,21 @@ def test_init_speculator_main_native_dflash_dispatch(monkeypatch):
     )
     assert init_speculator(config, device) is ctor.return_value
     ctor.assert_called_once_with(config, device)
+
+
+@pytest.mark.parametrize(
+    ("tree_config", "module", "name"),
+    [
+        ({"budget": 32}, "speculator", "AscendDFlash2TreeSpeculator"),
+        ({"budget": 15, "draft_lm_head": "head.safetensors"}, "glm_speculator", "AscendGlmDFlash2TreeSpeculator"),
+    ],
+)
+def test_init_speculator_dispatches_dflash2_tree_layout(monkeypatch, tree_config, module, name):
+    config = _make_config("dflash", "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator")
+    config.additional_config = {"tree_spec_config": tree_config}
+    constructor = _mock_speculator_module(monkeypatch, f"vllm_ascend.worker.v2.spec_decode.tree.{module}", name)
+    device = torch.device("cpu")
+    assert init_speculator(config, device) is constructor.return_value
 
 
 @pytest.fixture

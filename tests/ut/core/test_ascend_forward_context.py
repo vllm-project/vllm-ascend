@@ -318,7 +318,16 @@ def test_select_moe_comm_method_uses_deepgemm_across_mc2_threshold(monkeypatch, 
     )
     config = _make_vllm_config()
     config.kernel_config = SimpleNamespace(moe_backend="deep_gemm_mega_moe")
+    monkeypatch.setattr(afc, "get_current_vllm_config_or_none", lambda: config)
+    fallback = MoECommType.MC2 if tokens <= 128 else MoECommType.ALLTOALL
+    assert afc.select_moe_comm_method(tokens, config) is fallback
+    afc.record_deepgemm_moe_layer("packed", True)
     assert afc.select_moe_comm_method(tokens, config) == MoECommType.FUSED_MC2
+
+    afc.record_deepgemm_moe_layer("unpacked", False)
+    default, overrides = afc.select_target_moe_comm_routes(tokens, config)
+    assert default is fallback
+    assert overrides == {"packed": MoECommType.FUSED_MC2}
 
 
 @pytest.mark.parametrize(

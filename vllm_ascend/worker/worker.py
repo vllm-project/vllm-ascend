@@ -625,7 +625,8 @@ class NPUWorker(GPUWorker):
         if HAS_TRITON:
             import torch_npu._inductor  # noqa: F401
 
-        gc.collect()
+        # Skip startup objects in GC scans during weight loading and memory profiling.
+        freeze_gc_heap()
         torch.npu.empty_cache()
 
         if get_current_hardware_profile().supports(HardwareCapability.LOCAL_KV_COMM_RESOURCE):
@@ -849,8 +850,11 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
-            transfer = self.vllm_config.kv_transfer_config
-            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+                uses_hisparse_store_views,
+            )
+
+            if uses_hisparse_store_views(self.vllm_config.kv_transfer_config):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
         return available_memory
 
@@ -1219,7 +1223,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
-        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        # Collect cycles from startup before freezing the live objects for inference.
+        gc.unfreeze()
         freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
@@ -1385,6 +1390,10 @@ class NPUWorker(GPUWorker):
         from vllm_ascend.worker.v2.kv_connector import maybe_wrap_c8_v_scale_connector
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
+
+    def _validate_profiler_config(self) -> None:
+        if self.profiler_config is not None and self.profiler_config.profiler not in (None, "torch"):
+            raise ValueError("Ascend supports only the torch NPU profiler.")
 
     def profile(
         self,

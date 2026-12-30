@@ -68,7 +68,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config, get_tree_spec_config
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -268,6 +268,8 @@ def build_attn_metadata(
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
+    # TODO(vllm-project/vllm#71940): [PATCH] Match the pinned build_attn_metadata signature when it gains tree parents.
+    spec_tree_parents: torch.Tensor | None = None,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
@@ -435,6 +437,8 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
+            # TODO(vllm-project/vllm#71940): [PATCH] Retain parent forwarding until vLLM builds Ascend metadata.
+            spec_tree_parents=spec_tree_parents,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
@@ -500,6 +504,8 @@ def build_attn_metadata(
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
             elif is_v41_builder:
+                if attn_metadata_builder.batch_swa_slot_mapping:
+                    attn_metadata_extra_kwargs["v41_group_slots"] = (slot_mappings, i)
                 # Only query overrides affect SMLA; unrelated model-specific
                 # fields must not disable sharing of batch coordinates or RoPE.
                 smla_override = bool(
@@ -961,6 +967,9 @@ def _allocate_kv_cache(
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
+    tree = get_tree_spec_config(vllm_config)
+    # Hybrid tree commits use separate K and V cache views. GLM only extends its indexer cache.
+    hybrid_tree = tree is not None and not tree.is_glm
     aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
@@ -1038,12 +1047,11 @@ def _allocate_kv_cache(
             # kv_cache_config.num_blocks is the per-layer block count.
             num_blocks = kv_cache_config.num_blocks
 
-            tree = get_tree_spec_config(vllm_config)
-            if tree is not None:
+            if tree is not None and tree.is_glm:
                 # Reserve outside the scheduler's address space. A branch can
                 # touch the partial history page and one continuation page.
                 if example_spec.block_size != 128 or not example_spec.cache_sparse_li_c8:
-                    raise ValueError("GLM W16 requires 128-token C8 indexer pages")
+                    raise ValueError("GLM MegaTree requires 128-token C8 indexer pages")
                 num_blocks += tree.indexer_scratch_blocks(vllm_config.scheduler_config.max_num_seqs)
 
             k_tensor_size = (
@@ -1140,6 +1148,7 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    and not hybrid_tree
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1645,8 +1654,8 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
-    # A tree reserves private index pages outside the unified cache backing store.
-    if get_tree_spec_config(vllm_config) is None and _can_use_unified_kv_cache(
+    # GLM trees reserve private index pages outside the unified cache backing store.
+    if get_glm_tree_spec_config(vllm_config) is None and _can_use_unified_kv_cache(
         vllm_config, kv_cache_config, layout, attn_groups, kernel_block_sizes
     ):
         return unified_allocate_kv_cache(

@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bitwise index-key staging and QLI-to-SFA slot translation for GLM W16."""
+"""Bitwise index-key staging and QLI-to-SFA slot translation for GLM trees."""
 
 import torch
 from vllm.triton_utils import tl, triton
 
-from vllm_ascend.attention.tree_attention.dsa_layout import PAGE, WIDTH, TreeIndexPlan
+from vllm_ascend.attention.tree_attention.dsa_layout import (
+    MAX_PAGE_COUNT,
+    MAX_ROWS,
+    PAGE,
+    TREE_WIDTHS,
+    TreeIndexPlan,
+    index_plan_width,
+)
+
+PAGE_TABLE_TILE = 128
 
 
 @triton.jit(do_not_specialize=["first_page"])
@@ -28,9 +37,9 @@ def _index_plan_kernel(
     TABLE_TILE: tl.constexpr,
     KEY_TILE: tl.constexpr,
 ):
-    # One program per QLI sequence. Ancestor IDs are already in depth
-    # order, so a prefix sum packs the path without a host round trip.
+    # Tile long tables independently of the number of visible ancestors.
     row = tl.program_id(0)
+    tile = tl.program_id(1)
     request = tl.load(rows + 4 * row)
     node = tl.load(rows + 4 * row + 1)
     end = tl.load(rows + 4 * row + 2)
@@ -38,34 +47,43 @@ def _index_plan_kernel(
     seq = tl.load(seq_lens + request).to(tl.int32)
     base = tl.maximum(0, seq - width)
     live = node >= 0
-    lane = tl.arange(0, W)
-    start = (request * (W - 1) + tl.maximum(node - 1, 0)) * (W - 1)
-    ancestor = tl.load(visibility + start + tl.maximum(lane - 1, 0), (node > 0) & (lane > 0), other=0)
-    keep = (live & (lane == 0)) | (ancestor != 0)
-    order = tl.cumsum(keep.to(tl.int32), 0) - 1
-    size = tl.sum(keep.to(tl.int32), 0)
-    match = (lane[:, None] == order[None, :]) & keep[None, :]
-    path = tl.min(tl.where(match, lane[None, :], W), 1)
-    tl.store(paths + row * W + lane, path)
-    tl.store(ends + row, end)
-    tl.store(prefix + row, tl.where(live, base, -1))
-    tl.store(lengths + row, tl.where(live, base + size, tl.where(width > 0, seq, 0)))
-
-    page = tl.arange(0, TABLE_TILE)
-    original = tl.load(table + request * TABLE_STRIDE + page, page < COLUMNS, other=0).to(tl.int32)
+    source_table = table + request * TABLE_STRIDE
+    page = tile * TABLE_TILE + tl.arange(0, TABLE_TILE)
+    original = tl.load(source_table + page, page < COLUMNS, other=0).to(tl.int32)
     delta = page - base // PAGE_SIZE
     own = live & (delta >= 0) & (delta < 2)
     mapped = tl.where(own, first_page + row * 2 + delta, original)
     tl.store(block_table + row * COLUMNS + page, mapped, page < COLUMNS)
 
-    offset = tl.arange(0, KEY_TILE)
-    rank = offset - base % PAGE_SIZE
-    step = tl.gather(path, tl.minimum(tl.maximum(rank, 0), W - 1), 0)
-    logical = base + tl.where(rank < 0, rank, step)
-    physical = tl.gather(original, tl.minimum(logical // PAGE_SIZE, COLUMNS - 1), 0)
-    valid = live & (rank < size) & (physical > 0) & (physical < first_page)
-    src = tl.where(valid, physical * PAGE_SIZE + logical % PAGE_SIZE, -1)
-    tl.store(sources + row * (PAGE_SIZE + W) + offset, src, offset < PAGE_SIZE + W)
+    if (COLUMNS <= TABLE_TILE) | (tile == 0):
+        # The first tile alone emits the branch path and source addresses.
+        # Parents precede children, so a prefix sum packs them in depth order.
+        lane = tl.arange(0, W)
+        start = (request * (W - 1) + tl.maximum(node - 1, 0)) * (W - 1)
+        ancestor = tl.load(visibility + start + tl.maximum(lane - 1, 0), (node > 0) & (lane > 0), other=0)
+        keep = (live & (lane == 0)) | (ancestor != 0)
+        order = tl.cumsum(keep.to(tl.int32), 0) - 1
+        size = tl.sum(keep.to(tl.int32), 0)
+        match = (lane[:, None] == order[None, :]) & keep[None, :]
+        path = tl.min(tl.where(match, lane[None, :], W), 1)
+        tl.store(paths + row * W + lane, path)
+        tl.store(ends + row, end)
+        tl.store(prefix + row, tl.where(live, base, -1))
+        tl.store(lengths + row, tl.where(live, base + size, tl.where(width > 0, seq, 0)))
+
+        offset = tl.arange(0, KEY_TILE)
+        rank = offset - base % PAGE_SIZE
+        step = tl.gather(path, tl.minimum(tl.maximum(rank, 0), W - 1), 0)
+        logical = base + tl.where(rank < 0, rank, step)
+        source_page = tl.minimum(logical // PAGE_SIZE, COLUMNS - 1)
+        if COLUMNS <= TABLE_TILE:
+            physical = tl.gather(original, source_page, 0)
+        else:
+            # The path can start in any tile, including a partial final tile.
+            physical = tl.load(source_table + source_page, live & (rank < size), other=0).to(tl.int32)
+        valid = live & (rank < size) & (physical > 0) & (physical < first_page)
+        src = tl.where(valid, physical * PAGE_SIZE + logical % PAGE_SIZE, -1)
+        tl.store(sources + row * (PAGE_SIZE + W) + offset, src, offset < PAGE_SIZE + W)
 
 
 def fill_index_plan(
@@ -79,28 +97,40 @@ def fill_index_plan(
     """Produce all QLI inputs and copy addresses in a single dispatch per group."""
     n = rows.shape[0]
     columns = table.shape[1]
+    width = index_plan_width(visibility)
     if (
         not columns
-        or not n
+        or not 0 < n <= MAX_ROWS
+        or rows.ndim != 2
+        or rows.shape[1] != 4
+        or rows.dtype != torch.int32
         or table.stride(1) != 1
         or seq_lens.stride(0) != 1
-        or visibility.shape[1:] != (WIDTH - 1, WIDTH - 1)
+        or visibility.dtype != torch.bool
         or not visibility.is_contiguous()
         or not rows.is_contiguous()
     ):
-        raise ValueError("Expected row-contiguous W16 tree and page table")
+        raise ValueError("Expected a row-contiguous GLM tree and page table")
+    if not 0 < first_page <= MAX_PAGE_COUNT - 2 * n:
+        raise ValueError("GLM private index page addresses must fit in int32 slots")
     if plan is None:
         plan = TreeIndexPlan(
             rows.new_empty(n),
             rows.new_empty(n),
             rows.new_empty((n, columns)),
-            rows.new_empty((n, PAGE + WIDTH)),
+            rows.new_empty((n, PAGE + width)),
             rows.new_empty(n),
-            rows.new_empty((n, WIDTH)),
+            rows.new_empty((n, width)),
         )
-    elif plan.block_table.shape != (n, columns):
+    elif (
+        plan.block_table.shape != (n, columns)
+        or plan.path.shape != (n, width)
+        or plan.sources.shape != (n, PAGE + width)
+        or any(t.shape != (n,) for t in (plan.ends, plan.lengths, plan.prefix))
+    ):
         raise ValueError("GLM tree plan shape changed inside a capture bucket")
-    _index_plan_kernel[(n,)](
+    table_tile = min(PAGE_TABLE_TILE, triton.next_power_of_2(columns))
+    _index_plan_kernel[(n, triton.cdiv(columns, table_tile))](
         rows,
         visibility.view(torch.int8),
         seq_lens,
@@ -115,9 +145,9 @@ def fill_index_plan(
         table.stride(0),
         columns,
         PAGE,
-        WIDTH,
-        triton.next_power_of_2(columns),
-        triton.next_power_of_2(PAGE + WIDTH),
+        width,
+        table_tile,
+        triton.next_power_of_2(PAGE + width),
         enable_auto_bind_sub_block=False,
     )
     return plan
@@ -142,13 +172,14 @@ def _stage_keys_kernel(
         return  # Ordinary sequences and graph padding do not use private pages.
 
     base = sources + row * (PAGE_SIZE + W)
-    limit = first_page * PAGE_SIZE
-    dst = (first_page + row * 2) * PAGE_SIZE
+    limit = first_page.to(tl.int64) * PAGE_SIZE
+    dst = (first_page + row * 2).to(tl.int64) * PAGE_SIZE
     tail = start % PAGE_SIZE
 
     # _index_plan_kernel maps the entire suffix of the history to one
     # physical page, or marks all its slots invalid. Copy it as a span.
-    src = tl.load(base)
+    # Slot IDs fit in int32. The word offset into the FP8 tensor may not.
+    src = tl.load(base).to(tl.int64)
     if (tail > 0) & (src >= 0) & (src + tail <= limit):
         col = tl.arange(0, PAGE_SIZE * WORDS)
         data = tl.load(keys + src * WORDS + col, col < tail * WORDS, other=0)
@@ -166,7 +197,7 @@ def _stage_keys_kernel(
     count = tl.load(lengths + row) - start
     tl.store(scales + dst + tail + slot, path_scales, active)
     for j in tl.range(0, count):
-        origin = tl.load(base + tail + j)
+        origin = tl.load(base + tail + j).to(tl.int64)
         if (origin >= 0) & (origin < limit):
             word = tl.arange(0, WORDS)
             value = tl.load(keys + origin * WORDS + word)
@@ -176,7 +207,7 @@ def _stage_keys_kernel(
 def stage_index_keys_(cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, first_page: int) -> None:
     """Populate only the private suffix. Read no sibling and never overwrite the input pages."""
     keys, scales = cache
-    rows, width = plan.sources.shape
+    rows, width = plan.path.shape
     if (
         keys.shape[1:] != (PAGE, 1, 128)
         or keys.dtype != torch.float8_e4m3fn
@@ -184,14 +215,16 @@ def stage_index_keys_(cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, firs
         or not keys.is_contiguous()
         or not scales.is_contiguous()
         or keys.shape[0] < first_page + 2 * rows
-        or width != PAGE + WIDTH
+        or not 0 < rows <= MAX_ROWS
+        or width not in TREE_WIDTHS
+        or plan.sources.shape != (rows, PAGE + width)
         or plan.lengths.shape != (rows,)
         or plan.prefix.shape != (rows,)
         or not plan.sources.is_contiguous()
         or not plan.lengths.is_contiguous()
         or not plan.prefix.is_contiguous()
     ):
-        raise ValueError("GLM W16 needs dedicated 128-token FP8 index pages and one scale per key")
+        raise ValueError("GLM trees need dedicated 128-token FP8 index pages and one scale per key")
     _stage_keys_kernel[(rows,)](
         keys.view(torch.int32),
         scales,
@@ -200,7 +233,7 @@ def stage_index_keys_(cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, firs
         plan.lengths,
         first_page,
         PAGE,
-        WIDTH,
+        width,
         32,
         enable_auto_bind_sub_block=False,
     )
@@ -238,8 +271,9 @@ def restore_topk_(indices: torch.Tensor, plan: TreeIndexPlan) -> torch.Tensor:
     """Return [T,1,2048] packed positions in place, preserving selection order."""
     if indices.shape[-1] != 2048 or indices.dtype != torch.int32 or not indices.is_contiguous():
         raise ValueError("GLM tree expects contiguous int32 Top-2048 indices")
+    width = plan.path.shape[1]
     _restore_topk_kernel[(plan.ends.numel(),)](
-        indices, plan.ends, plan.lengths, plan.prefix, plan.path, WIDTH, 2048, enable_auto_bind_sub_block=False
+        indices, plan.ends, plan.lengths, plan.prefix, plan.path, width, 2048, enable_auto_bind_sub_block=False
     )
     return indices
 
@@ -281,22 +315,34 @@ def _short_tree_topk_kernel(
 def short_tree_topk_(out: torch.Tensor, plan: TreeIndexPlan) -> torch.Tensor:
     """Populate exact slots once when *all* packed sequence lengths are strictly below K."""
     rows = plan.ends.numel()
+    width = plan.path.shape[1]
     if (
-        not 0 < rows <= 128
+        not 0 < rows <= MAX_ROWS
+        or width not in TREE_WIDTHS
         or out.ndim != 3
         or out.shape[1:] != (1, 2048)
         or not out.shape[0]
         or out.dtype != torch.int32
         or not out.is_contiguous()
         or any(x.shape != (rows,) for x in (plan.ends, plan.lengths, plan.prefix))
-        or plan.path.shape != (rows, WIDTH)
+        or plan.path.shape[0] != rows
         or any(
             x.dtype != torch.int32 or not x.is_contiguous() or x.device != out.device
             for x in (plan.ends, plan.lengths, plan.prefix, plan.path)
         )
     ):
-        raise ValueError("Invalid GLM W16 short index view")
+        raise ValueError("Invalid GLM tree short index view")
+    row_tile = max(128, triton.next_power_of_2(rows))
     _short_tree_topk_kernel[(out.shape[0],)](
-        out, plan.ends, plan.lengths, plan.prefix, plan.path, rows, 128, WIDTH, 2048, enable_auto_bind_sub_block=False
+        out,
+        plan.ends,
+        plan.lengths,
+        plan.prefix,
+        plan.path,
+        rows,
+        row_tile,
+        width,
+        2048,
+        enable_auto_bind_sub_block=False,
     )
     return out

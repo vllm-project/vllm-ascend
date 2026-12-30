@@ -855,7 +855,7 @@ vLLM Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
 host, run them inside a vLLM Ascend container. For a source installation,
 replace that prefix with the actual checkout directory.
 
-Select the hardware tab below for the prefill and decode topology. Prefill and decode run on separate node groups and exchange KV cache through Mooncake.
+Select the hardware tab below for the Prefill and Decode topology. Prefill and Decode run on separate node groups and exchange KV cache through Mooncake.
 
 The ordinary PD examples use Mooncake for KV transfer between Prefill and
 Decode. KV pooling is configured separately in [Section 5.1.4](#514-memcache-kv-cache-pool-deployment): all three
@@ -1404,7 +1404,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2003,7 +2003,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2421,7 +2421,7 @@ layerwise setting and topology.
         10010 10011 10012 10013 10010 10011 10012 10013
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<PREFILL_NODE0_IP>"
@@ -3207,7 +3207,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     PROXY_IP="<REACHABLE_PROXY_IP>"
@@ -4312,7 +4312,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             10010 10011 10012 10013 10010 10011 10012 10013
         ```
 
-        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+        Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
         ```shell
         P0_IP="<PREFILL_NODE0_IP>"
@@ -4896,7 +4896,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8000
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -5955,7 +5955,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8001 8000 8001
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -6344,7 +6344,7 @@ Select the tab that matches your deployment hardware.
     If Mooncake reports a missing local DP rank on Prefill, see
     [Local DP Rank Compatibility and Troubleshooting](#glm53-a2-rc1-compatibility).
 
-### 5.3 GLM-5.3 DFlash2 MegaTree W16 {: #glm53-tree }
+### 5.3 GLM-5.3 DFlash2 MegaTree {: #glm53-tree }
 
 For GLM-5.3 W4A8C8 on one Ascend 950 TP8 node, use Model Runner V2
 with the [GLM tree configuration](../../user_guide/configuration/additional_config.md#glm-53-dsa).
@@ -6371,9 +6371,27 @@ vllm serve /models/GLM-5.3-W4A8C8-from-MXFP8 \
     --per-request-spec-decode-metrics summary
 ```
 
+The example uses a 16,384-token context. Set the verification budget once
+at startup. Keep 16 candidates per draft position and use capture sizes
+that cover the target width multiplied by the active request count.
+
+| Node budget | Example draft depth (`num_speculative_tokens`) | Target rows for one request | Target rows for eight requests |
+| --- | --- | --- | --- |
+| 3 | 3 | 4 | 32 |
+| 7 | 7 | 8 | 64 |
+| 15 | 15 | 16 | 128 |
+| 31 | 15 | 32 | 256 |
+| 63 | 15 | 64 | 512 |
+
+The model configuration and available KV cache determine the context limit.
+For a 1,048,576-token prompt and 128 generated tokens, the model must allow
+at least 1,048,704 tokens. Check both checkpoints and the engine's KV capacity
+before increasing concurrency. A single-card operator test cannot establish
+the supported context of a TP8 deployment. This path requires colocated
+prefill and decode without context parallelism or KV transfer.
+
 The 2,048-token step limit bounds the prefill communication size.
-Long prompts are processed in chunks and can still use the 16,384-token
-context. For BF16 activations with hidden size 6,144, a 2,048-row
+Long prompts are processed in chunks. For BF16 activations with hidden size 6,144, a 2,048-row
 all-reduce has a payload of 24 MiB per rank.
 
 Check the model list and generate a complete reply before benchmarking.
@@ -6395,6 +6413,12 @@ numeric reference `ref`. Each run needs a new output directory.
 ```bash
 python benchmarks/benchmark_glm_tree_gsm8k.py --inputs inputs.json --output results --concurrency 1 2 4 8
 ```
+
+The client defaults to a budget and draft depth of 15. For other deployments,
+pass the server's `--budget` and `--draft-depth` values to the client. For
+example, use `--budget 63 --draft-depth 15` for a 64-row verifier with
+15 draft levels. The acceptance histogram counts depth, while draft token
+totals count all proposed nodes.
 
 The client excludes warmup, checks streamed prompt IDs, and verifies
 per-request speculative histograms against the dedicated server's counters.

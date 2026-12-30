@@ -120,8 +120,8 @@ inline void resolve_residency(
         TORCH_CHECK(!arch22 && attention_capacity > 0 && attention_t.defined() && !miss_mask_t.defined() &&
                     resolved.is_contiguous() && resolved.scalar_type() == at::kInt &&
                     resolved.dim() == 2 && resolved.size(0) == logical.size(0) &&
-                    is_overlap_bitmap_width(topk, resolved.size(1)),
-                    "HiSparse overlap requires A5 compact attention and a contiguous K + 8 bitmap plan");
+                    (is_overlap_bitmap_width(topk, resolved.size(1)) || is_gather_plan_width(topk, resolved.size(1))),
+                    "HiSparse overlap requires A5 compact attention and a contiguous K + 8 bitmap plan or a gather plan");
     }
     const bool may_alloc_coop_workspace =
         hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&

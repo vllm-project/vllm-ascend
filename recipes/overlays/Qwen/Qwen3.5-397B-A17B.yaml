@@ -12,8 +12,8 @@ meta:
     ascend_950dt: [ascend_w4a4_mxfp4, ascend_w8a8_mtp, ascend_w8a8_mxfp8, ascend_w4a8c8_mxfp, default, fp8]
   hardware:
     ascend_910b: verified
-    ascend_910c: supported
-    ascend_950dt: supported
+    ascend_910c: verified
+    ascend_950dt: verified
 hardware_overrides:
   ascend_910b:
     remove_env: &ascend_remove_env
@@ -111,7 +111,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
     precision: int8
-    label: W8A8 MTP (Ascend)
+    label: W8A8 (Ascend)
+    description: >-
+      Quantized W8A8 checkpoint for 910B, 910C and 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp
     vram_minimum_gb: 477
     supported_hardware:
     - ascend_910b
@@ -221,7 +224,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
     precision: mxfp4
-    label: W4A4 MXFP4 (950DT)
+    label: W4A4 MXFP4 (Ascend)
+    description: >-
+      Quantized W4A4 MXFP4 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_950dt
@@ -280,7 +286,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8
     precision: mxfp8
-    label: W8A8 MXFP8 (950DT)
+    label: W8A8 MXFP8 (Ascend)
+    description: >-
+      Quantized W8A8 MXFP8 checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8
     vram_minimum_gb: 477
     supported_hardware:
     - ascend_950dt
@@ -346,7 +355,10 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     precision: int4
-    label: W4A8 MTP (Ascend)
+    label: W4A8 (Ascend)
+    description: >-
+      Quantized W4A8 checkpoint for 910B and 910C.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp
     vram_minimum_gb: 238
     supported_hardware:
     - ascend_910b
@@ -521,14 +533,19 @@ variants:
         docker_memlock: unlimited
         install:
           pip: false
-    description: 'ModelSlim INT4 W4A8C8 checkpoint measured on a 2-node Ascend 910B, prefill/decode cluster: prefill DP1 + TP8 across 1 nodes, decode DP4 + TP2 across 1 nodes. A3 PD reuses the same checkpoint with the fixed MTP3 args restored on ascend_910c. Requires --quantization ascend.'
+    description: >-
+      Quantized W4A8C8 checkpoint for 910C and 910B.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8
     tp:
       ascend_910b: 8
   ascend_w4a8c8_mxfp:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp
     precision: int4
-    label: W4A8C8 MXFP (950DT PD)
+    label: W4A8C8 MXFP (Ascend)
+    description: >-
+      Quantized W4A8C8 MXFP checkpoint for 950DT.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8c8-mxfp
     vram_minimum_gb: 239
     supported_hardware:
     - ascend_950dt
@@ -594,7 +611,9 @@ strategy_overrides:
         ascend_910b: 2
 presets:
   ascend_a3_w8a8_tp16:
-    label: A3 W8A8 TP16
+    label: 1 node Colocated 130K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode.
     hardware: ascend_910c
     strategy: single_node_tp
     variants:
@@ -609,8 +628,20 @@ presets:
         tool_calling: false
         reasoning: false
         encoder_parallel: false
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+
+      ## Config rationale
+
+      Prefill and decode share one node: TP16 x DP1. `--max-model-len` is 133000.
   ascend_a2_w4a8_mtp_pd:
-    label: A2 W4A8-MTP PD separation (1P1D)
+    label: 2 nodes PD 130K
+    description: >-
+      Prefill: 1 host; Decode: 1 host. 910B hosts (64GB × 8 NPUs each).
     hardware: ascend_910b
     strategy: pd_cluster
     variants:
@@ -678,8 +709,6 @@ presets:
         - '1'
         - --data-parallel-size-local
         - '1'
-        - --data-parallel-rank
-        - '0'
         - --data-parallel-address
         - $DECODE_NODE_1
         - --data-parallel-rpc-port
@@ -710,8 +739,20 @@ presets:
                 pp_size: null
               decode:
                 pp_size: null
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      Use separate hosts for Prefill and Decode. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+
+      ## Config rationale
+
+      Prefill: 1 host; Decode: 1 host. `--max-model-len` is 133120.
   ascend_a3_w4a8_mtp_pd:
-    label: A3 W4A8-MTP PD (one host)
+    label: 1 node PD 130K
+    description: >-
+      Prefill: 1 instance; Decode on the same host, topo TP4. 910C host (64GB × 16 NPUs).
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -802,13 +843,25 @@ presets:
               decode:
                 pp_size: null
     runbook: |
-      The A3 preset needs CANN MegaMoE support for `enable_fused_mc2=2`.
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Run Prefill and Decode on the same host. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+
+      The 910C preset needs CANN MegaMoE support for `enable_fused_mc2=2`.
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
-      `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
+      `ASCEND_LOCAL_COMM_RES` to the validated 910C values.
       Use the host's service IP for `PD_WORKER_HOST` and the owning NIC for
       `IFACE_NAME`. Prefill uses devices 0–7 and Decode uses devices 8–15.
+
+      ## Config rationale
+
+      Prefill: 1 instance; Decode on the same host, topo TP4. `--max-model-len` is 133120.
   ascend_950dt_w4a8c8_pd:
-    label: 950DT W4A8C8 PD (two hosts)
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 1 host; Decode: 1 host, topo TP2. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants:
@@ -914,14 +967,23 @@ presets:
               decode:
                 pp_size: null
     runbook: |
+      Prefill listens on port 30060 and Decode on port 30050 on separate hosts.
+      Start the proxy on port 8000 once both workers are ready.
       Prepare each host's own `/etc/hccl_rootinfo.json` and
       `/lib/route.conf` before launching the containers with read-only UB mounts.
       Use the same W4A8C8 checkpoint revision and tokenizer
       on both hosts. Confirm the runtime preserves MXFP8 KV scales during
       Mooncake V2 transfers. Check generated answers for repetition and
       accuracy with the procedure in section 5.5.4 before benchmarking.
+
+      ## Config rationale
+
+      Prefill: 1 host; Decode: 1 host, topo TP2. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 262144.
   ascend_a3_w4a8c8_pd:
-    label: A3 W4A8C8 PD (two hosts)
+    label: 2 nodes PD 256K
+    description: >-
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2 × DP8 (8 per host). 910C hosts (64GB × 16 NPUs each); int8
+      KV cache.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1037,12 +1099,21 @@ presets:
                 dp_size: 8
                 tp_size: 2
     runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Use separate hosts for Prefill and Decode. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+
       The preset sets `ASCEND_GLOBAL_RESOURCE_CONFIG` and
-      `ASCEND_LOCAL_COMM_RES` to the validated A3 values.
+      `ASCEND_LOCAL_COMM_RES` to the validated 910C values.
       Use each host's service IP for `PREFILL_NODE_1` / `DECODE_NODE_1` and the
       owning NIC for `IFACE_NAME`.
   ascend_a3_memcache_pd:
-    label: A3 W4A8 MTP 1P1D MemCache (validation only)
+    label: 1 node PD Memcache 130K
+    description: >-
+      Prefill: 1 instance, topo TP8; Decode on the same host, topo TP4. 910C host (64GB × 16 NPUs); KV offloaded to the
+      MemCache pool.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1306,15 +1377,39 @@ presets:
           local_dp: 2
           http_port: 30050
     runbook: |
-      Use one A3 host with LingQu Computing Network 1.5 or later. Check free
-      host memory and adjust the example 80 GB standalone pool before starting
-      LocalService. Keep both embedded clients at 0 GB.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.9.
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      Use one 910C host with LingQu Computing Network 1.5 or later. Check free
+      host memory before allocating the 80 GB standalone pool.
+      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` in the prepared container.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
+
+      For a new pool, prepare `mmc-meta.conf`, `mmc-local.conf` and
+      `mmc-local-standalone.conf` under `${MEMCACHE_CONFIG_DIR}`.
+      Set `MMC_META_CONFIG_PATH` for MetaService and `MMC_LOCAL_CONFIG_PATH`
+      separately in the provider and worker shells.
+      Start MetaService at `tcp://127.0.0.1:5000` with the config store
+      at `tcp://127.0.0.1:6000`. Start the standalone LocalService with
+      `mmc-local-standalone.conf` and wait for its 80 GB DRAM registration.
+      Both vLLM workers use `mmc-local.conf` with 0 GB each.
+      For an existing pool, verify the files and endpoints without restarting services.
+
+      Once the pool is ready, start Prefill and Decode on the same host.
+      Check Prefill on port 30060 and Decode on port 30050, then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify pool
+      hits as described in section 5.9.
+
+      ## Config rationale
+
+      Prefill: 1 instance, topo TP8; Decode on the same host, topo TP4. `--max-model-len` is 133120. `kv_offload` is `ascend_store_memcache` with a standalone 80GB DRAM provider on PD0, so KV is shared between the Prefill and Decode engines on the same host.
   ascend_a3_w4a8c8_memcache_pd:
-    label: A3 W4A8C8 1P1D MemCache (validation only)
+    label: 2 nodes PD Memcache 256K
+    description: >-
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2. 910C hosts (64GB × 16 NPUs each); int8 KV cache; KV
+      offloaded to the MemCache pool.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -1606,15 +1701,43 @@ presets:
           local_dp: 8
           http_port: 30050
     runbook: |
-      This validation-only preset can create an example MemCache pool or reuse
-      an existing pool described in section 5.9. Check free host memory and
-      adjust the example 80 GB standalone pool before starting LocalService.
-      Set `MEMCACHE_CONFIG_DIR` in the host environment before launch and
-      `IFACE_NAME` in each container. Load the Mooncake, MemCache and MemFabric
-      library paths in each shell. After startup, repeat a long prefix and
-      verify pool hits as described in section 5.9.
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
+
+      For this validation preset, check free memory on both hosts.
+      Set `MEMCACHE_CONFIG_DIR` before starting each container and
+      `IFACE_NAME` inside it.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
+
+      **Use existing pool** (default): verify the approved configuration
+      files on P and D and check the running endpoints on the Prefill host
+      (`HOST_P`). Do not restart MetaService or any existing LocalService.
+
+      **Prepare new pool**: create `mmc-meta.conf` under `${MEMCACHE_CONFIG_DIR}`
+      on P and set `MMC_META_CONFIG_PATH`. Start MetaService on P at
+      `tcp://<HOST_P>:5000` with the config store at `tcp://<HOST_P>:6000`.
+      Verify both TCP ports and the HTTP metrics endpoint on port 8001.
+      On both hosts, prepare `mmc-local.conf` for the embedded clients
+      (0 GB each) and `mmc-local-standalone.conf` for the providers.
+      Set `MMC_LOCAL_CONFIG_PATH` separately in provider and worker shells.
+      Start one standalone LocalService on each host and wait for both
+      80 GB providers to register. Keep both running.
+
+      Once the pool is ready, start Prefill on P and Decode on D.
+      Check Prefill on port 30060 and Decode on port 30050. Then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify
+      pool hits as described in section 5.9.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP16; Decode: 1 host, topo TP2. KV cache uses `--kv-cache-dtype int8`. `--max-model-len` is 262144. `kv_offload` is `ascend_store_memcache` with a standalone 80GB DRAM provider on P and D, so Prefill prefixes are reused across hosts.
   ascend_950dt_memcache_pd:
-    label: 950DT W4A8C8 1P1D MemCache
+    label: 2 nodes PD Memcache 256K
+    description: >-
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2. 950DT hosts (96GB × 8 NPUs each); mxfp8 KV cache; KV
+      offloaded to the MemCache pool.
     hardware: ascend_950dt
     strategy: pd_cluster
     variants:
@@ -1847,20 +1970,41 @@ presets:
           local_dp: 4
           http_port: 30050
     runbook: |
-      Prepare this host's `/lib/route.conf` before Docker
-      mounts it read-only. Check the UB devices and mounts
-      for `device_urma`. Reserve 1 GB per embedded LocalService and check
-      the total host memory budget before launch.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.8.
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
+
+      Prepare `/lib/route.conf` on each host before mounting it read-only.
+      Check the UB devices and mounts for `device_urma`. Reserve 1 GB
+      per embedded LocalService in addition to the serving process memory.
+      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` in each container.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
+
+      **Use existing pool** (default): verify the approved configuration
+      files on P and D and check the running endpoints on the Prefill host
+      (`HOST_P`). Do not restart MetaService or any existing LocalService.
+
+      **Prepare new pool**: create `mmc-meta.conf` under `${MEMCACHE_CONFIG_DIR}`
+      on P and set `MMC_META_CONFIG_PATH`. Start MetaService on P at
+      `tcp://<HOST_P>:5000` with the config store at `tcp://<HOST_P>:6000`.
+      Verify both TCP ports and the HTTP metrics endpoint on port 8001.
+      Prepare `mmc-local.conf` on both hosts and set `MMC_LOCAL_CONFIG_PATH`
+      in each worker shell. Each embedded LocalService contributes 1 GB.
+
+      Once the pool is ready, start Prefill on P and Decode on D.
+      Check Prefill on port 30060 and Decode on port 30050. Then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify
+      pool hits as described in section 5.8.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 262144. `kv_offload` is `ascend_store_memcache`: KV is offloaded to the DRAM pool on P and D, so Prefill prefixes are reused across hosts.
   ascend_a2_w4a8c8_pd:
-    label: A2 W4A8C8 PD (two hosts, measured)
+    label: 2 nodes PD 256K
     description: >-
-      Measured round: script collected 2026-12-18 11:09 on two A2 hosts.
-      Prefill TP8 x DP1 on one host, Decode DP4 x TP2 on the other;
-      MooncakeConnectorV2 with kv ports 55220 (producer) and 55320 (consumer).
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2 × DP4 (4 per host). 910B hosts (64GB × 8 NPUs each); int8 KV
+      cache.
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8c8]
@@ -1948,7 +2092,6 @@ presets:
           - '12321'
           - '--max-num-batched-tokens'
           - '4096'
-          - '--no-enable-prefix-caching'
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - '--additional-config'
@@ -1984,25 +2127,37 @@ presets:
                 dp_size: 4
                 tp_size: 2
     runbook: |
-      ## Topology (measured 2026-12-18 11:09)
+      ## Deployment
 
-      Two A2 hosts: Prefill TP8 x DP1 on one host (port 30050), Decode
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      Use separate hosts for Prefill and Decode. Prefill HTTP port: 30050. Decode HTTP port: 30060. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+
+      ### Topology (measured 2026-12-18 11:09)
+
+      Two 910B hosts: Prefill TP8 x DP1 on one host (port 30050), Decode
       DP4 x TP2 on the other (port 30060) — 8 NPUs per host, 64 GB HBM.
       MooncakeConnectorV2: kv_producer on Prefill (kv_port 55220,
       engine_id 0), kv_consumer on Decode (kv_port 55320, engine_id 100),
       pull topology prefill dp1/tp8 and decode dp4/tp2.
 
-      ## Environment
+      ### Environment
 
       Set $PREFILL_NODE_1 / $DECODE_NODE_1 / $IFACE_NAME per host. The
       variant env carries FASTOKENS, HCCL_BUFFSIZE 1024,
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS 30000, AIV, TASK_QUEUE, OMP and
       ASCEND_BUFFER_POOL. Ports are site-injected.
 
-      ## Health checks
+      ### Health checks
 
-      Check /health on Prefill 30050 and the four Decode engines (30060 and
-      peers), then verify KV transfer completes before routing traffic.
+      Check /health on the two HTTP services: Prefill (30050) and Decode
+      (30060). The four Decode DP ranks share the single Decode endpoint
+      (internal LB), so confirm every rank is healthy from the service logs.
+      Verify KV transfer completes before routing traffic.
+
+      ## Config rationale
+
+      Prefill: 1 host, topo TP8; Decode: 1 host, topo TP2 × DP4. KV cache uses `--kv-cache-dtype int8`. `--max-model-len` is 262144.
 
 notes:
 - title: Use Mooncake for the 950DT W4A8C8 KV cache
@@ -2022,10 +2177,10 @@ guide_sections:
 
     #### Prefill role — run on every prefill node
 
-    The prefill pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    The prefill pool runs 1 engine in total on one host; start the service
+    once with the command below — do not add per-engine `--data-parallel-rank`
+    flags by hand. Site-specific values are stripped from the published
+    command.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -2040,6 +2195,8 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8c8 \
+      --host "$PREFILL_NODE_1" \
+      --port 30050 \
       --data-parallel-size-local 1 \
       --data-parallel-size 1 \
       --tensor-parallel-size 8 \
@@ -2070,10 +2227,12 @@ guide_sections:
 
     #### Decode role — run on every decode node
 
-    The decode pool runs 4 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank 0), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    The decode pool runs 4 DP ranks behind one internal load-balanced HTTP
+    endpoint; start the service once on the decode host — the generated
+    command carries `--data-parallel-size-local`, `--data-parallel-address`
+    and `--data-parallel-rpc-port`. Do not add per-engine
+    `--data-parallel-rank` flags by hand; confirm all four ranks from the
+    service logs.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -2088,7 +2247,12 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     vllm serve Eco-Tech/Qwen3.5-397B-A17B-w4a8c8 \
+      --host "$DECODE_NODE_1" \
+      --port 30060 \
       --data-parallel-size 4 \
+      --data-parallel-size-local 4 \
+      --data-parallel-address "$DECODE_NODE_1" \
+      --data-parallel-rpc-port 12321 \
       --tensor-parallel-size 2 \
       --enable-expert-parallel \
       --served-model-name qwen3.5 \
@@ -2101,7 +2265,8 @@ guide_sections:
       --gpu-memory-utilization 0.90 \
       --quantization ascend \
       --kv-cache-dtype int8 \
-      --no-enable-prefix-caching \
+      --enable-prefix-caching \
+      --prefix-match-unit 64 \
       --async-scheduling \
       --all2all-backend allgather_reducescatter \
       --mm-processor-cache-gb 0 \
@@ -2114,19 +2279,18 @@ guide_sections:
       --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "55320", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "dp_size": 1, "tp_size": 8 }, "decode": { "dp_size": 4, "tp_size": 2 } } }'
     ```
 
-    #### Router — single client entry in front of the pools
+    #### Pull proxy — single client entry in front of the pools
 
-    Recommended defaults below (`round_robin`, per the vLLM PD guide). Add one `--prefill` / `--decode`
-    flag per engine endpoint — the measured topology implies 1 prefill and 4 decode endpoints;
-    replace `<...>` placeholders with the real host:port (vLLM default port 8000).
+    The PD preset (`pd_router: ascend`) generates the Ascend Pull proxy command —
+    copy it from the preset page instead of hand-writing flags. It starts one
+    proxy with the two HTTP entries as backends:
 
-    ```bash
-    vllm-router --policy round_robin --vllm-pd-disaggregation \
-      --prefill http://<prefill-host-1>:8000 \
-      --decode http://<decode-host-1>:8000 \
-      --decode http://<decode-host-2>:8000 \
-      --host 0.0.0.0 --port 8080
-    ```
+    - Prefill backend: `http://$PREFILL_NODE_1:30050`
+    - Decode backend: `http://$DECODE_NODE_1:30060` (the 4 DP ranks sit behind
+      this single endpoint, internal LB)
+    - client-facing proxy port: `8000` (preset `router_port`)
+
+    Start the proxy after both HTTP endpoints answer `/health`.
 
     ## Ascend deployment
 
