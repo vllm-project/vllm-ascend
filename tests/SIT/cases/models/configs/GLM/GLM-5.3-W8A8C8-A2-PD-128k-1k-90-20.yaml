@@ -1,0 +1,105 @@
+# GLM-5.3 W8A8C8 on Ascend 910B (A2): recipe-driven 8-node PD 195K nightly case.
+#
+# Recipe entry (the selection this case pins):
+#   https://recipes.vllm.ai/zai-org/GLM-5.3?hardware=ascend_910b&variant=ascend_w8a8c8
+#     &frontend=python&pd_router=ascend&pd_connector=mooncake_ascend&strategy=pd_cluster
+#   Rendered preset: https://recipes.vllm.ai/zai-org/GLM-5.3/presets/ascend_a2_w8a8c8_pcp.json
+#   preset: ascend_a2_w8a8c8_pcp  "8 nodes PD 195K" (default, kv_offload=off)
+#   point : standard  "200K with PCP8 Prefill and TP2 Decode"
+#   Prefill: 4 hosts, PCP8 x PP4 x TP1 (DP1), node_rank 0-3 (rank > 0 --headless)
+#   Decode : 4 hosts, DP16 x TP2 (4 ranks per host), start-rank 0/4/8/12, external LB
+#   KV     : MooncakeConnectorV2 (producer 30000 / consumer 30100)
+#
+# The launch commands, envs and node topology come from the published preset JSON;
+# this file only pins the selection and the benchmarks. Every routed node must be
+# covered by the renderer, so keep num_nodes == len(prefiller) + len(decoder) in
+# sync with the preset's node_count.
+#
+# Performance baseline: vLLM-Ascend 0.34 RP4 sheet A2 row 32/33 (8x910B, 1P1D,
+# 128K input + 1K output, 160 prompts at concurrency 40, closed loop):
+#   output throughput 1150.7894 tps, TTFT avg 10074.1 ms, TPOT avg 20.1 ms,
+#   HBM prefix-cache hit 89.90%.
+#
+# Nightly registration (.github/workflows/configs/nightly_config.yaml, a2.multi_node):
+#   - name: GLM-5.3-W8A8C8-A2-PD-128k-1k-90-20
+#     config_file_path: GLM-5.3-W8A8C8-A2-PD-128k-1k-90-20.yaml
+#     config_base_path: tests/SIT/cases/models/configs/GLM
+#     size: 8
+#     run-on-recipe: true
+
+test_name: "GLM-5.3-W8A8C8-A2-PD-128k-1k-90-20"
+model: "Eco-Tech/GLM-5.3-w8a8c8"
+num_nodes: 8
+npu_per_node: 8
+dp_load_balancing: external
+
+routing:
+  type: "disaggregated_prefill"
+  groups:
+    prefiller: [ 0, 1, 2, 3 ]
+    decoder: [ 4, 5, 6, 7 ]
+
+# Placeholders: nightly_recipe.py overwrites one entry per routed node from the
+# preset's node_commands (prefill -> nodes 0-3, decode -> nodes 4-7).
+config:
+  - node_index: 0
+  - node_index: 1
+  - node_index: 2
+  - node_index: 3
+  - node_index: 4
+  - node_index: 5
+  - node_index: 6
+  - node_index: 7
+
+# Only proxy/library-path envs survive the render; everything else is recipe-driven.
+templates:
+  - node_index: 0
+    envs: {}
+  - node_index: 1
+    envs: {}
+  - node_index: 2
+    envs: {}
+  - node_index: 3
+    envs: {}
+  - node_index: 4
+    envs: {}
+  - node_index: 5
+    envs: {}
+  - node_index: 6
+    envs: {}
+  - node_index: 7
+    envs: {}
+
+recipe:
+  hf_id: zai-org/GLM-5.3
+  hardware: ascend_910b
+  variant: ascend_w8a8c8
+  deploy_type: pd_cluster
+  preset: ascend_a2_w8a8c8_pcp
+  point: standard
+  smoke_benchmark: perf_warmup
+
+benchmarks:
+  perf_warmup:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 4
+    max_out_len: 1024
+    batch_size: 1
+    request_rate: 0
+    baseline: 0
+    threshold: 0.97
+  perf:
+    case_type: performance
+    dataset_path: vllm-ascend/GSM8K-in131072-bs500-prefix90-glm51
+    request_conf: vllm_api_stream_chat
+    dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+    num_prompts: 160
+    max_out_len: 1024
+    batch_size: 40
+    request_rate: 0
+    # Baseline: RP4 sheet A2 row 32/33 output throughput (tps).
+    baseline: 1150.7894
+    threshold: 0.97

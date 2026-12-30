@@ -305,7 +305,34 @@ def render_single_node_pd(config: dict[str, Any], render: dict[str, Any]) -> dic
     return {**config, "test_cases": cases}
 
 
+def strip_served_model_name(args: list[str]) -> list[str]:
+    """Drop --served-model-name (and its value) from a Recipe launch.
+
+    The external DP runtime client targets the SIT case checkpoint, while the
+    Recipe site pins a short serving alias; rewriting keeps both sides aligned.
+    """
+
+    result = []
+    remaining = iter(args)
+    for arg in remaining:
+        flag, equals, _ = arg.partition("=")
+        if flag.replace("_", "-") == "--served-model-name":
+            if not equals:
+                next(remaining, None)
+        else:
+            result.append(arg)
+    return result
+
+
 def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite the SIT skeleton with the published PD preset's per-node launches.
+
+    The preset publishes one node command per role (node_rank 0..N-1); every
+    routed SIT node gets a complete external DP entry, while role placement,
+    ports and env placeholders come from the published commands. Dual-node
+    presets are the N=1 special case of the same mapping.
+    """
+
     if "test_cases" in config:
         return render_single_node_pd(config, render)
     recipe = config["recipe"]
@@ -314,19 +341,33 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
     if render.get("strategy") != "pd_cluster":
         raise ValueError("Recipe selection is missing the pd_cluster strategy")
     routing = config["routing"]
+    prefiller = routing["groups"]["prefiller"]
+    decoder = routing["groups"]["decoder"]
+    num_nodes = int(config["num_nodes"])
     if (
         config.get("dp_load_balancing") != "external"
         or routing["type"] != "disaggregated_prefill"
-        or config["num_nodes"] != 2
-        or sorted(routing["groups"]["prefiller"] + routing["groups"]["decoder"]) != [0, 1]
-        or any(len(routing["groups"][role]) != 1 for role in ("prefiller", "decoder"))
+        or not prefiller
+        or not decoder
+        or set(prefiller) & set(decoder)
+        or sorted(prefiller + decoder) != list(range(num_nodes))
     ):
-        raise ValueError("PD Recipe Nightly requires external DP with one Prefill and one Decode node")
+        raise ValueError(
+            "PD Recipe Nightly requires external DP with disjoint non-empty Prefill and Decode node groups"
+        )
+    # A preset publishes its node count; a mismatch means the SIT skeleton and
+    # the published topology diverged, which would leave nodes without commands.
+    node_count = render.get("node_count")
+    if node_count is not None and int(node_count) != num_nodes:
+        raise ValueError(f"PD Recipe renders {node_count} nodes but the SIT case declares {num_nodes}")
 
-    role_indices = {
-        "prefill": routing["groups"]["prefiller"][0],
-        "decode": routing["groups"]["decoder"][0],
-    }
+    # The Recipe site publishes one command per node (node_rank 0..N-1) for each
+    # role; map them onto the SIT node indices declared by the routing groups.
+    role_groups = {"prefill": prefiller, "decode": decoder}
+    placeholders = {"$IFACE_NAME": "$NIC_NAME"}
+    for role, indices in role_groups.items():
+        for position, index in enumerate(indices):
+            placeholders[f"${role.upper()}_NODE_{position + 1}"] = f"${{NODE_{index}_IP}}"
     extra_env = recipe.get("extra_env", {})
     if not isinstance(extra_env, dict) or any(
         not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str)
@@ -334,61 +375,76 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
     ):
         raise ValueError("PD Recipe extra_env must map shell variable names to strings")
 
-    placeholders = {
-        "$PREFILL_NODE_1": f"${{NODE_{role_indices['prefill']}_IP}}",
-        "$DECODE_NODE_1": f"${{NODE_{role_indices['decode']}_IP}}",
-        "$IFACE_NAME": "$NIC_NAME",
-    }
     nodes = config["config"].copy()
     templates = config["templates"].copy()
-    for role, index in role_indices.items():
+    for role, indices in role_groups.items():
         pool = render[role]
-        if pool["nodes"] != 1 or len(pool["node_commands"]) != 1 or pool["node_commands"][0]["node_rank"] != 0:
-            raise ValueError(f"PD Recipe must contain one node command for {role}")
-        argv, env = serve_launch(pool["node_commands"][0])
-        expected_address = f"${role.upper()}_NODE_1"
+        commands = pool["node_commands"]
         if (
-            argv[2] != config["model"]
-            or pd_flag(argv, "--data-parallel-address") != expected_address
-            or "--data-parallel-multi-port-external-lb" not in argv
-            or any(arg == "--data-parallel-rank" or arg.startswith("--data-parallel-rank=") for arg in argv)
+            pool["nodes"] != len(indices)
+            or len(commands) != len(indices)
+            or sorted(command["node_rank"] for command in commands) != list(range(len(indices)))
         ):
-            raise ValueError(f"PD Recipe launch does not match the SIT checkpoint or multi-port mode for {role}")
-        nodes[index] = {
-            "node_index": index,
-            "port_start": int(pd_flag(argv, "--port")),
-            "dp_rpc_port": int(pd_flag(argv, "--data-parallel-rpc-port")),
-            "dp_size": int(pd_flag(argv, "--data-parallel-size")),
-            "dp_size_local": int(pd_flag(argv, "--data-parallel-size-local")),
-            "dp_rank_start": int(pd_flag(argv, "--data-parallel-start-rank", "0")),
-            "tp_size": int(pd_flag(argv, "--tensor-parallel-size", "1")),
-            "cp_size": int(pd_flag(argv, "--prefill-context-parallel-size", "1")),
-            "pp_size": int(pd_flag(argv, "--pipeline-parallel-size", "1")),
-            "dp_address": placeholders[expected_address],
-        }
-        sit_env = {
-            key: value
-            for key, value in templates[index]["envs"].items()
-            if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "ld_library_path"}
-        }
-        role_env = {key: placeholders.get(value, value) for key, value in env.items()}
-        role_env.update(extra_env)
-        # A self-reference needs the target node's SIT value, not the CI runner's environment.
-        comm_key = "ASCEND_LOCAL_COMM_RES"
-        if role_env.get(comm_key) in ("$ASCEND_LOCAL_COMM_RES", "${ASCEND_LOCAL_COMM_RES}"):
-            resource = templates[index]["envs"].get(comm_key)
-            if not resource or ENV_REFERENCE_PATTERN.fullmatch(resource):
-                raise ValueError(f"Cannot resolve {role} {comm_key} from the SIT template")
-            role_env[comm_key] = resource
-        templates[index] = {
-            "node_index": index,
-            "envs": {
-                **sit_env,
-                **role_env,
-                "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
-            },
-            "server_cmd_template": [placeholders.get(arg, arg) for arg in argv[3:]],
-        }
+            raise ValueError(f"PD Recipe must contain one node command per {role} node ({len(indices)} expected)")
+        for command in sorted(commands, key=lambda item: item["node_rank"]):
+            index = indices[command["node_rank"]]
+            argv, env = serve_launch(command)
+            expected_address = f"${role.upper()}_NODE_1"
+            # External LB spans the Decode hosts (DP across nodes); Prefill is a
+            # single engine per rank group (DP1 with PP/PCP parallelism), so the
+            # multi-port flag is only structural on the Decode side.
+            requires_external_lb = role == "decode"
+            if (
+                argv[2] != config["model"]
+                or pd_flag(argv, "--data-parallel-address") != expected_address
+                or (requires_external_lb and "--data-parallel-multi-port-external-lb" not in argv)
+                or any(arg == "--data-parallel-rank" or arg.startswith("--data-parallel-rank=") for arg in argv)
+            ):
+                raise ValueError(f"PD Recipe launch does not match the SIT checkpoint or multi-port mode for {role}")
+            master_addr = pd_flag(argv, "--master-addr", "")
+            nodes[index] = {
+                "node_index": index,
+                "port_start": int(pd_flag(argv, "--port")),
+                "dp_rpc_port": int(pd_flag(argv, "--data-parallel-rpc-port")),
+                "dp_size": int(pd_flag(argv, "--data-parallel-size", "1")),
+                "dp_size_local": int(pd_flag(argv, "--data-parallel-size-local", "1")),
+                "dp_rank_start": int(pd_flag(argv, "--data-parallel-start-rank", "0")),
+                "tp_size": int(pd_flag(argv, "--tensor-parallel-size", "1")),
+                "cp_size": int(pd_flag(argv, "--prefill-context-parallel-size", "1")),
+                "pp_size": int(pd_flag(argv, "--pipeline-parallel-size", "1")),
+                "dp_address": placeholders[expected_address],
+                "nnodes": int(pd_flag(argv, "--nnodes", "1")),
+                "node_rank": int(pd_flag(argv, "--node-rank", "0")),
+                "master_addr": placeholders.get(master_addr, master_addr),
+                "master_port": int(pd_flag(argv, "--master-port", "7060")),
+                "is_headless": "--headless" in argv,
+                "distributed_executor_backend": pd_flag(argv, "--distributed-executor-backend", ""),
+            }
+            sit_env = {
+                key: value
+                for key, value in templates[index]["envs"].items()
+                if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy", "ld_library_path"}
+            }
+            role_env = {key: placeholders.get(value, value) for key, value in env.items()}
+            role_env.update(extra_env)
+            # A self-reference needs the target node's SIT value, not the CI runner's environment.
+            comm_key = "ASCEND_LOCAL_COMM_RES"
+            if role_env.get(comm_key) in ("$ASCEND_LOCAL_COMM_RES", "${ASCEND_LOCAL_COMM_RES}"):
+                resource = templates[index]["envs"].get(comm_key)
+                if not resource or ENV_REFERENCE_PATTERN.fullmatch(resource):
+                    raise ValueError(f"Cannot resolve {role} {comm_key} from the SIT template")
+                role_env[comm_key] = resource
+            server_args = [placeholders.get(arg, arg) for arg in strip_served_model_name(argv[3:])]
+            server_args += ["--served-model-name", config["model"]]
+            templates[index] = {
+                "node_index": index,
+                "envs": {
+                    **sit_env,
+                    **role_env,
+                    "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
+                },
+                "server_cmd_template": server_args,
+            }
 
     return {
         **config,
@@ -439,13 +495,13 @@ def print_pd_recipe_banner(config: dict[str, Any]) -> None:
     print("This testcase runs on Recipe. The commands are below.", flush=True)
     print("Pod IP placeholders are resolved at startup.", flush=True)
     for label, role in (("Prefill", "prefiller"), ("Decode", "decoder")):
-        (index,) = config["routing"]["groups"][role]
-        template = config["templates"][index]
-        print(f"{label} (node {index}):", flush=True)
-        for key in config["recipe"].get("extra_env", {}):
-            print(f"export {key}={shlex.quote(template['envs'][key])}", flush=True)
-        argv = ["vllm", "serve", config["model"], *template["server_cmd_template"]]
-        print(shlex.join(argv), flush=True)
+        for index in config["routing"]["groups"][role]:
+            template = config["templates"][index]
+            print(f"{label} (node {index}):", flush=True)
+            for key in config["recipe"].get("extra_env", {}):
+                print(f"export {key}={shlex.quote(template['envs'][key])}", flush=True)
+            argv = ["vllm", "serve", config["model"], *template["server_cmd_template"]]
+            print(shlex.join(argv), flush=True)
 
 
 def main() -> int:
