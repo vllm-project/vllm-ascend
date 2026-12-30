@@ -333,7 +333,7 @@ def test_schedule_does_not_preempt_when_blocks_cannot_be_reused(policy, pending_
     assert not output.recomputed_reqs
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Connector preemption veto is a vLLM main scheduler hook")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Connector preemption veto is a vLLM main scheduler hook")
 @pytest.mark.parametrize("policy", [SchedulingPolicy.FCFS, SchedulingPolicy.PRIORITY])
 def test_schedule_does_not_preempt_when_connector_vetoes_in_flight_send(policy):
     scheduler = _make_schedule_test_scheduler()
@@ -492,10 +492,7 @@ def test_running_multimodal_duplicate_cache_tracking():
         output = scheduler.schedule()
 
     assert output.scheduled_encoder_inputs[request.request_id] == [1]
-    if vllm_version_is("0.35.0"):
-        allocate.assert_called_once_with(request, [1], [2])
-    else:
-        allocate.assert_called_once_with(request, [1], [], [2], [])
+    allocate.assert_called_once_with(request, [1], [], [2], [])
     manager = scheduler.encoder_cache_manager
     assert {1, 2} <= refs_before_update[0]
     manager._check_invariant()
@@ -516,10 +513,7 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     # Isolate the planner's output so the allocation path sees local, loaded and duplicate inputs in one step.
     plan = ([0], 6, 30, [1], [2])
     evictions = [("old", 2)]
-    if vllm_version_is("0.35.0"):
-        planner = patch.object(scheduler, "_try_schedule_encoder_inputs", return_value=plan)
-    else:
-        planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
+    planner = patch.object(scheduler, "_plan_encoder_inputs", return_value=(*plan, evictions))
 
     with (
         planner as plan_inputs,
@@ -535,23 +529,15 @@ def test_schedule_applies_encoder_plan_and_notifies_connector(with_connector):
     plan_inputs.assert_called_once()
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     cache_hit.assert_called_once_with(request, 2)
-    if vllm_version_is("0.35.0"):
-        native_allocate.assert_called_once_with(request, [0, 1], [2])
-        evict.assert_not_called()
-        assert allocate.call_args_list == [call(request, 0), call(request, 1)]
-        if connector is not None:
-            assert connector.update_state_after_alloc.call_args_list == [call(request, 0), call(request, 1)]
-            connector.commit_local_encode.assert_not_called()
-    else:
-        native_allocate.assert_called_once_with(request, [0], [1], [2], evictions)
-        evict.assert_called_once_with(evictions)
-        assert allocate.call_args_list == [call(request, 1), call(request, 0)]
-        if connector is not None:
-            assert connector.on_encoder_cache_allocated.call_args_list == [
-                call(request, 1, external_load=True),
-                call(request, 0, external_load=False),
-            ]
-            connector.assert_has_calls([call.commit_local_encode(request, 0), call.build_connector_meta(output)])
+    native_allocate.assert_called_once_with(request, [0], [1], [2], evictions)
+    evict.assert_called_once_with(evictions)
+    assert allocate.call_args_list == [call(request, 1), call(request, 0)]
+    if connector is not None:
+        assert connector.on_encoder_cache_allocated.call_args_list == [
+            call(request, 1, external_load=True),
+            call(request, 0, external_load=False),
+        ]
+        connector.assert_has_calls([call.commit_local_encode(request, 0), call.build_connector_meta(output)])
     if connector is not None:
         connector.build_connector_meta.assert_called_once_with(output)
         assert output.ec_connector_metadata is connector.build_connector_meta.return_value

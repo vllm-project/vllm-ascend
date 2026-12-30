@@ -9,7 +9,8 @@ import torch
 from vllm.v1.attention.backend import AttentionCGSupport
 
 from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
-from vllm_ascend.models.qwen4_exp import attention_dispatch, qsa
+from vllm_ascend.models.qwen4_exp import attention_dispatch, gbsa_union, qsa
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
 
 
 def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
@@ -26,13 +27,15 @@ def run_stub_batch(monkeypatch, phases, query_lengths, kv_lengths):
         out.fill_(7)
         return out
 
-    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared):
+    def union(q, k, v, idx, table, requests, positions, lengths, out, *, request_index, prepared, scales=None):
         assert torch.all(requests == request_index)
         calls.append(("union", q.flatten().tolist()))
         out.fill_(7)
         return out
 
-    def union_batch(q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared):
+    def union_batch(
+        q, k, v, idx, table, requests, positions, lengths, out, *, query_starts, request_indices, prepared, scales=None
+    ):
         assert query_starts[0] == 0 and query_starts[-1] == q.shape[0]
         for start, end, request in zip(query_starts, query_starts[1:], request_indices):
             assert torch.all(requests[start:end] == request)
@@ -185,17 +188,29 @@ def test_metadata_builder_uses_phase_flags_for_prefill(builder):
     assert meta.qsa_request_plan.requests == (attention_dispatch.QSARequest(0, 0, 4096, True),)
 
 
+def test_only_pure_eager_prefill_exposes_mtp_tail_count(builder):
+    common = _common([4, 19], prefill=True)
+    assert builder.build(0, common).mtp_prefill_reqs == 2
+    with qsa.qsa_metadata_build_scope(full_graph=True):
+        assert not hasattr(builder.build(0, common), "mtp_prefill_reqs")
+    assert not hasattr(builder.build_for_cudagraph_capture(common), "mtp_prefill_reqs")
+    common.is_prefilling[0] = False
+    assert not hasattr(builder.build(0, common), "mtp_prefill_reqs")
+
+
 @pytest.mark.parametrize(
-    ("spec", "dtype", "shape", "layout"),
+    ("spec", "fmt", "dtype", "shape", "layout", "mode"),
     [
-        (None, torch.bfloat16, (1, 128, 1, 256), "PA_BBND"),
-        (qsa.QSAInt8C8Spec, torch.int8, (1, 1, 128, 256), "PA_BNBD"),
-        (qsa.QSAMXFP8Spec, torch.float8_e4m3fn, (1, 128, 1, 256), "PA_BBND"),
-        (qsa.QSAMXFP4Spec, torch.uint8, (1, 1, 128, 128), "PA_BNBD"),
+        (None, QSAKVCacheFormat.BF16, torch.bfloat16, (1, 128, 1, 256), "PA_BBND", 0),
+        (qsa.QSAInt8C8Spec, QSAKVCacheFormat.INT8_C8, torch.int8, (1, 1, 128, 256), "PA_BNBD", 7),
+        (qsa.QSAMXFP8Spec, QSAKVCacheFormat.MXFP8_C8, torch.float8_e4m3fn, (1, 128, 1, 256), "PA_BBND", 6),
+        (qsa.QSAMXFP4Spec, QSAKVCacheFormat.MXFP4_C4, torch.uint8, (1, 1, 128, 128), "PA_BNBD", 4),
     ],
 )
-def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, dtype, shape, layout):
+def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, fmt, dtype, shape, layout, mode):
     builder.kv_cache_spec = Mock(spec=spec) if spec else None
+    if builder.kv_cache_spec is not None:
+        builder.kv_cache_spec.head_size = 256
     config = builder.vllm_config
     config.kv_transfer_config = SimpleNamespace(is_kv_producer=True, is_kv_consumer=False)
     config.scheduler_config = SimpleNamespace(max_num_batched_tokens=32, max_num_seqs=2)
@@ -211,6 +226,7 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
     layers = {
         name: SimpleNamespace(
             indexer=indexer,
+            qsa_kv_format=fmt,
             num_heads=12,
             head_dim=256,
             topk_indices_buffer=torch.empty(32, 259, dtype=torch.int32),
@@ -232,15 +248,88 @@ def test_union_schedule_reuses_gbsa_metadata_config(builder, monkeypatch, spec, 
         metadata = {"main": main, "other": main, "compressed": common}
         builder.prepare_step_metadata(metadata, list(layers), sum(lengths), set())
 
+        prepared = main.qsa_request_plan.prepared_union_batches[0]
+        if fmt is QSAKVCacheFormat.MXFP4_C4:
+            schedule.assert_not_called()
+            assert prepared.gbsa_metadata is None
+            continue
         assert resolve.call_count == len(layers)
         assert schedule.call_count == step
-        assert main.qsa_request_plan.prepared_union_batches[0].gbsa_metadata is schedule.return_value
+        assert prepared.gbsa_metadata is schedule.return_value
         args, kwargs = schedule.call_args
         assert args[0].shape == (1, groups, capacity)
         torch.testing.assert_close(args[1], torch.zeros((1, groups), dtype=torch.int32))
         assert args[2:6] == (12, 1, 256, [8, 4])
         assert kwargs["layout_kv"] == layout
-        assert kwargs["quant_mode"] == 0
+        assert kwargs["quant_mode"] == mode
+
+
+@pytest.mark.parametrize("second_format", [QSAKVCacheFormat.MXFP8_C8, QSAKVCacheFormat.MXFP4_C4])
+def test_union_schedule_rejects_mixed_formats(second_format):
+    # The same logical heads and NHD layout do not imply the same GBSA mode.
+    context = {}
+    for name, fmt in (("first", QSAKVCacheFormat.BF16), ("second", second_format)):
+        context[name] = SimpleNamespace(
+            indexer=SimpleNamespace(compress_ratio=4, token_topk=2048),
+            topk_indices_buffer=torch.empty(1, 515, dtype=torch.int32),
+            qsa_kv_format=fmt,
+            num_heads=12,
+            head_dim=256,
+            kv_cache=(torch.empty(1, 128, 1, 256),),
+        )
+    assert qsa._resolve_union_config(context, list(context), 512) is None
+
+
+@pytest.mark.parametrize(
+    ("dtype", "mode", "has_prepared_metadata", "reuse"),
+    [
+        (torch.bfloat16, 0, True, True),
+        (torch.int8, 7, True, True),
+        (torch.float8_e4m3fn, 6, True, True),
+        (torch.int8, 7, False, False),
+        (torch.uint8, 4, True, False),
+        (torch.uint8, 4, False, False),
+    ],
+)
+def test_union_schedule_keeps_layer_counts(monkeypatch, dtype, mode, has_prepared_metadata, reuse):
+    query = torch.empty(8, 4, 256, dtype=torch.bfloat16)
+    cache = torch.empty(1, 128, 1, 128 if mode == 4 else 256, dtype=dtype)
+    scales = None
+    if mode:
+        scale = torch.ones(1)
+        scales = gbsa_union.UnionScales(scale, scale, scale if mode == 7 else None, is_c4=mode == 4)
+        packed = torch.empty(8, 4, cache.shape[-1], dtype=dtype)
+        monkeypatch.setattr(gbsa_union.UnionScales, "prepare_query", lambda self, q: (packed, scale))
+    ops = Mock(
+        spec_set=attention_dispatch.gbsa,
+        generic_block_sparse_attention_metadata=Mock(return_value=torch.tensor([2])),
+        generic_block_sparse_attention=Mock(return_value=(torch.ones_like(query), None)),
+    )
+    shared = torch.tensor([1])
+    for count in (1, 2):
+        counts = torch.tensor([[count]], dtype=torch.int32)
+        output = torch.empty_like(query)
+        gbsa_union._run_union_gbsa(
+            ops,
+            query,
+            cache,
+            cache,
+            (torch.tensor([[[0, 1]]]), counts, torch.ones(1, 1, 8)),
+            torch.tensor([0, 8]),
+            torch.tensor([8]),
+            torch.tensor([[0]]),
+            output,
+            max_query_length=8,
+            prepared_metadata=shared if has_prepared_metadata else None,
+            scales=scales,
+        )
+        args, kwargs = ops.generic_block_sparse_attention.call_args
+        assert args[4] is counts and kwargs["quant_mode"] == mode
+        assert kwargs["metadata"] is (shared if reuse else ops.generic_block_sparse_attention_metadata.return_value)
+        if not reuse:
+            args, kwargs = ops.generic_block_sparse_attention_metadata.call_args
+            assert args[1] is counts and kwargs["quant_mode"] == mode
+    assert ops.generic_block_sparse_attention_metadata.call_count == (0 if reuse else 2)
 
 
 def test_metadata_builder_rejects_unknown_phase_instead_of_guessing(builder):

@@ -421,6 +421,16 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
+    def process_weights_after_loading(self) -> None:
+        # vLLM finalizes the model after W4A8 packing and before the first profile.
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if callable(parent_hook):
+            parent_hook()
+
+        from vllm_ascend.ops.fused_moe.qwen_add_rms_norm_moe import initialize_qwen_moe_adapters
+
+        initialize_qwen_moe_adapters(self, getattr(self.language_model, "vllm_config", None))
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)

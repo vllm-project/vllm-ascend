@@ -105,7 +105,7 @@ are provided independently of whether hardware validation has completed for
 the current PR revision.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py
 ```
 
 ## Qwen4Exp joint QKV and Indexer preparation
@@ -149,7 +149,7 @@ static packed/separate variant. No new warmup registry or runtime switch is adde
 CPU wrapper contracts are covered in `tests/ut/ops/test_rope_cache_specialization.py`.
 For NPU checks of gate output, packed and separate Indexer projections,
 and PCP payloads, run
-`pytest tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.
+`pytest tests/e2e/pull_request/ops/singlecard_ops/triton/test_split_qkv_rmsnorm_mrope.py`.
 
 ### Optional Indexer payload
 

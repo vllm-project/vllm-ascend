@@ -15,14 +15,9 @@ from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS
 from vllm_ascend.utils import vllm_version_is
 
 # Select the Core API once, but always read the current cache binding.
-if vllm_version_is("0.35.0"):
-    get_residency_resolver = attrgetter("swap_in")
-    get_host_block_table = attrgetter("source_block_table")
-    get_hot_stride = attrgetter("region_stride")
-else:
-    get_residency_resolver = attrgetter("resolve_residency")
-    get_host_block_table = attrgetter("host_block_table")
-    get_hot_stride = attrgetter("hot_buffer_stride")
+get_residency_resolver = attrgetter("resolve_residency")
+get_host_block_table = attrgetter("host_block_table")
+get_hot_stride = attrgetter("hot_buffer_stride")
 
 
 class AscendHiSparseCacheHandle:
@@ -82,10 +77,15 @@ class AscendHiSparseCacheHandle:
                 and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
             )
         else:
-            prefetch = cache.prefetch_decode_group if vllm_version_is("0.35.0") else cache.forward.prefetch_decode_group
+            # v0.36.0 keeps the per-batch fields on the cache handle itself;
+            # vLLM main moved them under the forward view.
+            prefetch = cache.prefetch_decode_group if vllm_version_is("0.36.0") else cache.forward.prefetch_decode_group
             active = prefetch or not group.followers
         group.use_c8_overlap = active
         return active
+
+    def enable_gather_plan(self) -> None:
+        self.cache.runtime.index_group._ascend_gather_plan = True
 
     def all_hit_inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self._all_hit_plan
@@ -113,7 +113,7 @@ class AscendHiSparseCacheHandle:
         assert host is not None
         rows, topk = logical_topk.shape
         group = runtime.index_group
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             shared_rows = runtime._step_rows(rows)
             first_request = 0
         else:
@@ -121,7 +121,7 @@ class AscendHiSparseCacheHandle:
             first_request = cache.forward.request_offset
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
-        plan_width = topk + HOST_PLAN_BITMAP_WORDS
+        plan_width = ops.workspace.plan_width(topk)
         plan = ops.workspace.first_refs[: rows * plan_width].view(rows, plan_width)
         host_block_table = get_host_block_table(cache)
         assert host_block_table is not None
@@ -172,7 +172,7 @@ class AscendHiSparseCacheHandle:
         with group.copy_stream:
             for follower in group.followers:
                 follower._swap_rows(shared_rows)
-                if not vllm_version_is("0.35.0"):
+                if not vllm_version_is("0.36.0"):
                     follower._mark_staged(group.copy_stream)
                     continue
                 if follower._layer_ready_event is None:

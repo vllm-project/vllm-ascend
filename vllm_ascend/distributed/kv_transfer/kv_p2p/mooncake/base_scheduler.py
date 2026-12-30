@@ -251,6 +251,7 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.block_size_scales[local_layer_index],
                             worker_metadata.indexer_replication_sizes[local_layer_index],
                             layer_name in worker_metadata.nhd_layers,
+                            worker_metadata.kv_transforms.get(layer_name),
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -265,6 +266,7 @@ class MooncakeMetadataThread(threading.Thread):
                                 "block_size_scales",
                                 "indexer_replication_sizes",
                                 "nhd_layers",
+                                "kv_transforms",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -290,8 +292,11 @@ class MooncakeMetadataThread(threading.Thread):
             block_shapes: list[list[tuple[int, ...]]] = []
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
+            kv_transforms: dict[str, str] = {}
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
+                if layer_name in worker_metadata.kv_transforms:
+                    kv_transforms[layer_name] = worker_metadata.kv_transforms[layer_name]
                 layer_dcp_sizes.append(worker_metadata.layer_dcp_sizes[local_layer_index])
                 layer_block_sizes.append(worker_metadata.layer_block_sizes[local_layer_index])
                 group_indices.append(worker_metadata.group_indices[local_layer_index])
@@ -328,6 +333,7 @@ class MooncakeMetadataThread(threading.Thread):
             merged[pp_rank] = MooncakePPTransferMetadata(
                 hisparse_host_layers=reference.hisparse_host_layers,
                 nhd_layers=tuple(name for name in layer_names if name in layer_source_by_name[name][0].nhd_layers),
+                kv_transforms=kv_transforms,
                 block_size=reference.block_size,
                 cp_kv_cache_interleave_size=reference.cp_kv_cache_interleave_size,
                 num_blocks=reference.num_blocks,
@@ -497,7 +503,8 @@ class MooncakeBaseConnectorScheduler:
 
         SWA groups retain only their window suffix, including null slots and an
         unaligned boundary page. Circular groups keep their single state page.
-        Mamba groups only remove speculative tail blocks.
+        Checkpoint-enabled Mamba groups publish only the terminal state.
+        Other Mamba groups remove speculative tail blocks.
         """
         if not block_ids:
             return block_ids
@@ -515,7 +522,14 @@ class MooncakeBaseConnectorScheduler:
                 # RecoverSSM stores its whole verify window in one state page,
                 # so draft tokens do not imply extra checkpoint blocks.
                 num_speculative_blocks = params.num_speculative_blocks
-                transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
+                if params.enable_prefix_caching and params.num_prefill_checkpoint_blocks > 0:
+                    # Keep only the terminal state page. Prefix hits can leave
+                    # earlier columns local or detached. The decoder consumes
+                    # the final published page for each Mamba state group.
+                    state_blocks = blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks
+                    transfer_block_ids.append(state_blocks[-1:])
+                else:
+                    transfer_block_ids.append(blocks[:-num_speculative_blocks] if num_speculative_blocks else blocks)
             else:
                 # Indexer CP shards storage within a logical block. Only
                 # ordinary DCP multiplies the scheduler block's token span.

@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from tests.e2e.common.kv_pool.config import (
 )
 from tests.e2e.common.multi_node.external_dp import utils
 from tests.e2e.common.multi_node.external_dp.external_dp_config import (
+    PROXY_BACKEND_MOTOR,
     ROUTING_DISAGGREGATED_PREFILL,
     ExternalDPConfig,
     NodeTemplate,
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 SERVER_READY_TIMEOUT_SECONDS = 3600
 KV_POOL_READY_TIMEOUT_SECONDS = 300
+MOTOR_READY_MESSAGE = "Coordinator ready with"
+PROXY_READY_POLL_SECONDS = 1
 # Opt-in startup diagnostics: merged tails of the per-rank log files.
 RANK_LOG_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_TAIL_LINES", "8"))
 RANK_LOG_ERROR_TAIL_LINES = int(os.environ.get("KV_POOL_PD_RANK_LOG_ERROR_TAIL_LINES", "200"))
@@ -196,6 +200,16 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             current_node_index=self.current_node_index,
         )
         store_config["master_server_address"] = self.master_address
+        ssd_offload_root = store_config.get("ssd_offload_path")
+        if ssd_offload_root:
+            # Tier-3 (DRAM + SSD): every contributing worker creates its own
+            # rank_<id> subdirectory under this root when its store initialises
+            # (mooncake_backend "Mode A"), so the root itself has to exist and be
+            # writable on BOTH nodes before any rank starts. Each node's manager
+            # materialises its own copy of this config, so each one prepares its
+            # local root; a missing or read-only directory would otherwise only
+            # surface as an opaque store-setup failure inside the worker.
+            self._prepare_ssd_offload_root(str(ssd_offload_root))
         self._write_text_atomic(
             self.config_path,
             json.dumps(store_config, indent=2, ensure_ascii=False),
@@ -208,6 +222,33 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             "Generated Mooncake config for node %d: %s",
             self.current_node_index,
             self.config_path,
+        )
+
+    def _prepare_ssd_offload_root(self, root: str) -> None:
+        os.makedirs(root, exist_ok=True)
+        probe = Path(root) / ".kv_pool_pd_offload_probe"
+        try:
+            probe.write_text("", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise RuntimeError(
+                f"mooncake tier-3 SSD offload root {root!r} is not writable on this node ({exc}); "
+                "point kv_pool.config.ssd_offload_path at a writable host directory"
+            ) from exc
+        # Offloaded data outlives the engine that wrote it, so a root reused
+        # across legs or runs still holds what an earlier one left in the
+        # connector's rank_<id> directories. Drop those: a tier-3 watch measures
+        # what the current leg writes to and reads from the storage tier, and
+        # stale files would pass for this leg's spill. Nothing else under the
+        # root is touched.
+        stale_rank_dirs = [path for path in Path(root).glob("rank_*") if path.is_dir()]
+        for path in stale_rank_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        logger.info(
+            "Mooncake SSD offload root ready on node %d: %s (%d stale rank directories removed)",
+            self.current_node_index,
+            root,
+            len(stale_rank_dirs),
         )
 
     def _start_service(self) -> None:
@@ -223,6 +264,11 @@ class ExternalDPMooncakeManager(ExternalDPKVPoolManager):
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",
             str(MOONCAKE_DEFAULT_KV_LEASE_TTL),
+            # Tier-3 cases append their own master flags here, e.g.
+            # --enable_offload=true for the SSD-offload storage tier: without
+            # it every worker's disk-segment mount fails with UNABLE_OFFLOAD
+            # and the store init aborts.
+            *self.mooncake_config.master_extra_args,
         ]
         inherited_library_path = os.environ.get("LD_LIBRARY_PATH", "")
         library_path_parts = [*MOONCAKE_LIBRARY_PATHS]
@@ -615,6 +661,12 @@ class ExternalDPProxyLauncher:
         self.kill_process_group = kill_process_group
         self.log_subdir = log_subdir
         self.pid: int | None = None
+        self.process: subprocess.Popen | None = None
+        log_dir = log_root / f"node-{current_node_index}"
+        if log_subdir is not None:
+            log_dir /= log_subdir
+        self.log_file = log_dir / "proxy.log"
+        self.log_offset = 0
 
     def start(self) -> None:
         if self.current_node_index != self.config.routing.proxy_node_index:
@@ -624,17 +676,39 @@ class ExternalDPProxyLauncher:
         if self.config.data_parallel_multi_port:
             wait_ranks_ready(self.ranks, timeout=SERVER_READY_TIMEOUT_SECONDS)
         cmd = build_proxy_server_cmd(self.config, self.ranks)
-        log_file = self.log_root / f"node-{self.current_node_index}"
-        if self.log_subdir is not None:
-            log_file /= self.log_subdir
-        log_file /= "proxy.log"
-        process = start_logged_process(cmd, {}, log_file)
-        self.pid = process.pid
+        envs = {}
+        if self.config.routing.backend == PROXY_BACKEND_MOTOR:
+            motor_log_dir = self.log_file.parent / "motor"
+            motor_log_dir.mkdir(parents=True, exist_ok=True)
+            envs["MOTOR_LOG_PATH"] = str(motor_log_dir)
+            self.log_offset = self.log_file.stat().st_size if self.log_file.exists() else 0
+        self.process = start_logged_process(cmd, envs, self.log_file)
+        self.pid = self.process.pid
         logger.info("External DP proxy launched: %s", proxy_server_health_url(self.config))
 
     def wait_ready(self, timeout: int = 300) -> None:
-        wait_http_ready(proxy_server_health_url(self.config), timeout=timeout)
-        logger.info("External DP proxy ready: %s", proxy_server_health_url(self.config))
+        url = proxy_server_health_url(self.config)
+        if self.config.routing.backend == PROXY_BACKEND_MOTOR:
+            self._wait_motor_ready(url, timeout)
+        else:
+            wait_http_ready(url, timeout=timeout)
+        logger.info("External DP proxy ready: %s", url)
+
+    def _wait_motor_ready(self, url: str, timeout: int) -> None:
+        assert self.process is not None, "Motor must be started before checking readiness"
+        deadline = time.monotonic() + timeout
+        with self.log_file.open(encoding="utf-8", errors="replace") as log:
+            log.seek(self.log_offset)
+            registered = False
+            while time.monotonic() < deadline:
+                return_code = self.process.poll()
+                if return_code is not None:
+                    raise RuntimeError(f"Motor exited with code {return_code}; see {self.log_file}")
+                registered = registered or MOTOR_READY_MESSAGE in log.read()
+                if registered and is_http_ready(url, timeout=PROXY_READY_POLL_SECONDS):
+                    return
+                time.sleep(PROXY_READY_POLL_SECONDS)
+        raise TimeoutError(f"Motor did not register its P/D instances and serve {url}; see {self.log_file}")
 
     def __enter__(self):
         self.start()
@@ -649,6 +723,7 @@ class ExternalDPProxyLauncher:
         logger.info("Stopping external DP proxy pid=%d", self.pid)
         terminate_process_tree(self.pid, kill_group=self.kill_process_group)
         self.pid = None
+        self.process = None
 
 
 def build_all_server_commands(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[ServerCommand]:
@@ -670,13 +745,27 @@ def build_dist_envs(cur_ip: str, master_ip: str) -> dict[str, str]:
 
 def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[str]:
     routing = config.routing
-    cmd = [sys.executable, routing.proxy_script, "--host", routing.proxy_host, "--port", str(routing.proxy_port)]
 
     if routing.type == ROUTING_DISAGGREGATED_PREFILL:
         prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
         decoder_ranks = [r for r in ranks if r.role == "decoder"]
         if not prefiller_ranks or not decoder_ranks:
             raise ValueError("disaggregated_prefill proxy requires prefiller and decoder ranks")
+        listen_args = ["--host", routing.proxy_host, "--port", str(routing.proxy_port)]
+        if routing.backend == PROXY_BACKEND_MOTOR:
+            return [
+                sys.executable,
+                "-m",
+                "coord",
+                *listen_args,
+                "--dispatch-mode",
+                routing.dispatch_mode,
+                "--prefill",
+                _motor_instance_endpoints(prefiller_ranks),
+                "--decode",
+                _motor_instance_endpoints([rank for rank in decoder_ranks if not rank.is_headless]),
+            ]
+        cmd = [sys.executable, routing.proxy_script, *listen_args]
         cmd.extend(["--prefiller-hosts", *[rank.host for rank in prefiller_ranks]])
         cmd.extend(["--prefiller-ports", *[str(rank.port) for rank in prefiller_ranks]])
         cmd.extend(["--decoder-hosts", *[rank.host for rank in decoder_ranks]])
@@ -686,8 +775,19 @@ def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> l
     raise ValueError(f"Unsupported routing.type: {routing.type}")
 
 
+def _motor_instance_endpoints(ranks: list[RankInfo]) -> str:
+    if not ranks:
+        raise ValueError("A Motor instance requires at least one non-headless HTTP rank")
+    ports_by_host: dict[str, list[int]] = {}
+    for rank in ranks:
+        ports_by_host.setdefault(rank.host, []).append(rank.port)
+    return ";".join(f"{host}:{','.join(map(str, ports))}" for host, ports in ports_by_host.items())
+
+
 def proxy_server_health_url(config: ExternalDPConfig) -> str:
-    return f"http://{config.routing.proxy_host}:{config.routing.proxy_port}/healthcheck"
+    routing = config.routing
+    path = "/v1/models" if routing.backend == PROXY_BACKEND_MOTOR else "/healthcheck"
+    return f"http://{routing.proxy_host}:{routing.proxy_port}{path}"
 
 
 def rank_health_url(rank: RankInfo) -> str:

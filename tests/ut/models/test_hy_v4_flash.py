@@ -391,10 +391,11 @@ class TestHYV4Flash(unittest.TestCase):
                     torch.testing.assert_close(actual, expected)
 
 
-def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
-    queries, heads, window = 6, 64, 512
+@pytest.mark.parametrize("queries", [6, 7, 8])
+def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch, queries):
+    heads, window = 64, 512
     seq_lens = torch.tensor([0, 3, 2000])
-    live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
+    live = torch.tensor([[False] * queries, [True] * queries, [True] * (queries - 2) + [False] * 2])
     meta = SimpleNamespace(
         decode_seq_lens=seq_lens,
         slot_mapping=torch.where(live.flatten(), 0, -1),
@@ -413,7 +414,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *args, device=None, **kwargs: arange(*args, device="cpu", **kwargs))
     monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
-    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    context = SimpleNamespace(additional_kwargs={})
+    monkeypatch.setattr(attention_backend, "get_forward_context", lambda: context)
     calls = []
 
     def compact(query, packed, selected, sink, scale, **kwargs):
@@ -427,7 +429,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     layer.use_pd_decode = True
     layer.native_decode_attention = True
     layer.use_fp8_cache = True
-    layer.share_swa_c8_reads = False
+    layer.share_swa_c8_reads = True
+    monkeypatch.setattr(layer, "attend_paged_c8", lambda *args: pytest.fail("SWA has no IndexPool pages"))
     layer.indexer = None
     layer.decode_index_scales = None
     layer.window = window
@@ -448,6 +451,8 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     out = torch.empty(3 * queries, heads * 2, dtype=torch.bfloat16)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, None, None, None, NativeQuery(), wv, out)
 
+    (geometry,) = context.additional_kwargs["hy4_decode_geometry"].values()
+    assert ("window_positions", window) not in geometry
     assert len(calls) == 1
     torch.testing.assert_close(layer.topk_snapshot, calls[0])
     assert torch.count_nonzero(out[~live.flatten()]) == 0
@@ -455,6 +460,41 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     assert torch.all(calls[0][:queries] == -1)
     torch.testing.assert_close(calls[0][2 * queries - 1, :3], torch.tensor([0, 1, 2]))
     assert torch.all(calls[0][2 * queries - 1, 3:] == -1)
+
+
+@pytest.mark.parametrize("queries", range(1, 10))
+def test_shared_window_matches_per_query_reads(monkeypatch, queries):
+    heads, window, page = 8, 512, 64
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.indexer = layer.topk_snapshot = layer.decode_index_scales = None
+    layer.use_pd_decode = layer.use_fp8_cache = False
+    layer.max_model_len, layer.window, layer.local_heads = 1024, window, heads
+    layer.kv_storage_width = layer.latent_dim = 4
+    layer.scale, layer.learnable_sink_param = 0.5, torch.zeros(heads)
+    table = torch.arange(18).flip(0).view(2, 9).int()
+    live = torch.ones(2, queries, dtype=torch.bool)
+    live[1, (queries + 1) // 2 :] = False
+    meta = SimpleNamespace(
+        decode_seq_lens=torch.tensor([3, 520]), slot_mapping=torch.where(live.flatten(), 0, -1), block_table=table
+    )
+    rng = torch.Generator().manual_seed(42)
+    cache = torch.randn(18 * page, 4, generator=rng)
+    query = torch.randn(2 * queries, heads, 4, generator=rng)
+    wv = torch.ones(heads, 4, 1)
+    gather = Mock(wraps=layer._gather_attention_rows)
+    monkeypatch.setattr(layer, "_gather_attention_rows", gather)
+
+    def run(shared):
+        layer.share_swa_c8_reads = shared
+        out = torch.empty(2 * queries, heads)
+        attention_backend._forward_decode_graph(layer, meta, cache, page, None, None, None, query, wv, out)
+        return out
+
+    expected = run(False)
+    torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
+    expected_shape = (window + queries - 1,) if 2 <= queries <= 8 else (queries, window)
+    assert gather.call_args.args[3].shape == expected_shape
 
 
 @pytest.mark.parametrize("with_scores", [False, True])
@@ -515,8 +555,9 @@ def test_rope_cpu_inputs_select_original_cat_path():
 
 
 @pytest.mark.parametrize("batch", [1, 7, 8, 9, 17, 128])
-def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
-    queries, width, block_size = 6, 4, 4
+@pytest.mark.parametrize("queries", [6, 8])
+def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch, queries):
+    width, block_size = 4, 4
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.learnable_sink_param = torch.zeros(1)
@@ -674,7 +715,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
-    query = torch.zeros(batch * queries, 1, 576)
+    query = torch.zeros(batch * queries, 1, 576, dtype=torch.bfloat16)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     if batch in (2, 4, 8):
         assert request_tiles == [batch]
@@ -688,7 +729,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     assert torch.equal(out, rows)
 
 
-@pytest.mark.parametrize("num_queries", [1, 6])
+@pytest.mark.parametrize("num_queries", [1, 6, 8])
 @pytest.mark.parametrize("position_ndim", [1, 2])
 def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatch, num_queries, position_ndim):
     ratio, block_size = 4, 8
@@ -846,7 +887,7 @@ def test_packed_cache_writes_preserve_index_state_and_reserved_row(dtype, axes):
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16])
-@pytest.mark.parametrize("model_type", ["hy_v4_flash", "declared_layout_model"])
+@pytest.mark.parametrize("model_type", ["hy_v4_flash", "hy_v4_flash_vl"])
 @pytest.mark.parametrize("kernel_size", [2, 4])
 def test_packed_cache_uses_shared_views_and_preserves_overlays(monkeypatch, dtype, model_type, kernel_size):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -936,7 +977,6 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-    from vllm_ascend.worker import worker as worker_module
 
     resolved = []
 
@@ -1012,45 +1052,24 @@ def test_packed_cache_model_hook_preserves_shared_placement(model_class, dtype, 
     assert all(torch.all(layers[f"layer.{index}"].kv_cache[0] == 9) for index in range(0, 42, 6))
     assert not layers["layer.1"].kv_cache.any()
 
-    # Architecture names cannot establish budget eligibility: the backend
-    # declaration, resolved layout and runner must all permit shared backing.
-    runtime.model_config.hf_text_config.model_type = "declared_layout_model"
-    worker = cast(
-        worker_module.NPUWorker,
-        SimpleNamespace(
-            vllm_config=runtime,
-            model_config=runtime.model_config,
-            get_kv_cache_layer_configs=lambda: configs,
-        ),
-    )
-    budget = 70 * 6 * full.page_size_bytes
-    for shared_backing, sparse, compressed, layout, declared, expected in (
-        (True, False, False, KVCacheLayout.LBHNC, True, budget),
-        (False, False, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, True, False, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, True, KVCacheLayout.LBHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.BLHNC, True, budget // 7),
-        (True, False, False, KVCacheLayout.LBHNC, False, budget // 7),
+    # Pool sizing lives on AscendKVCacheConfigBuilder and unified allocation
+    # requires an opted-in model type, compatible layout, and capable backends.
+    assert AscendKVCacheConfigBuilder()._get_pool_bytes_per_block(runtime, groups) == 6 * full.page_size_bytes
+    _, _, attn_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+    original_model_type = runtime.model_config.hf_text_config.model_type
+    for layout, model_type, expected in (
+        (KVCacheLayout.LBHNC, original_model_type, True),
+        (KVCacheLayout.BLHNC, original_model_type, False),
+        (KVCacheLayout.LBHNC, "other_model", False),
     ):
-        worker.model_runner = SimpleNamespace(
-            supports_standardized_shared_kv_backing=shared_backing, use_sparse=sparse, use_compress=compressed
-        )
-        with (
-            patch.object(runtime.cache_config, "get_resolved_kv_cache_layout", return_value=layout),
-            patch.object(attention_backend.FlashAttentionBackend, "supports_unified_kv_cache", declared),
-            patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-        ):
-            assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == expected
+        runtime.model_config.hf_text_config.model_type = model_type
+        assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, attn_groups) is expected
+    runtime.model_config.hf_text_config.model_type = original_model_type
 
-    worker.model_runner = SimpleNamespace(
-        supports_standardized_shared_kv_backing=True, use_sparse=False, use_compress=False
-    )
-    # One cache owner without the capability must prevent a whole-pool opt-in.
-    with (
-        patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend),
-        patch.object(worker_module, "get_kv_cache_groups", return_value=groups),
-    ):
-        assert worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group(worker, budget) == budget // 7
+    # One cache owner without runtime-view capability must prevent unified routing.
+    with patch.object(layers["layer.41"], "get_attn_backend", return_value=CacheOnlyAttentionBackend):
+        _, _, mixed_groups = attn_utils._resolve_cache_attention_groups(runtime, config, [64] * 7)
+        assert not attn_utils._can_use_unified_kv_cache(runtime, config, KVCacheLayout.LBHNC, mixed_groups)
 
 
 @pytest.mark.parametrize(
@@ -1101,13 +1120,17 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
-def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
+@pytest.mark.parametrize(
+    "route,queries",
+    [("paged", q) for q in range(2, 9)] + [(route, q) for route in ("compact", "fallback", "error") for q in (6, 8)],
+)
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch, route, queries):
     """Check admission flags and production dispatch; A5 tests cover numerical refresh."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
 
-    batch, queries, block = 16, 6, 64
+    batch, block = 16, 64
     rows = torch.zeros(batch * queries, 1)
-    query = torch.zeros(batch * queries, 32, 576)
+    query = torch.zeros(batch * queries, 32, 576, dtype=torch.bfloat16)
     cache = torch.zeros(batch, 1, block, 1000, dtype=torch.uint8)
     layer = _decode_index_layer(cache, c8=True)
     layer.native_decode_attention = layer.decode_data_fusions = True
@@ -1150,6 +1173,20 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
         trace.append("pki")
         return pki_out.fill_(7)
 
+    layer.use_paged_qsfa = route != "compact"
+    execution_error = RuntimeError("QSFA execution failed")
+
+    def paged(q, kv, tables, block_size, selected):
+        assert tables.shape == (batch, 1) and block_size == block
+        trace.append("paged")
+        if route == "error":
+            raise execution_error
+        if route == "fallback":
+            return None
+        return selected[:, :, :1].reshape(-1, 1).float()
+
+    monkeypatch.setattr(layer, "attend_paged_c8", paged)
+
     def compact(layer, q, kv, tables, block_size, selected, **kwargs):
         assert kwargs["preserve_gaps"]
         trace.append("attention")
@@ -1177,11 +1214,22 @@ def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch):
         torch.testing.assert_close(layer.pool_refresh, expected_flags)
         trace.clear()
         out = torch.empty_like(rows)
-        attention_backend._forward_decode_graph(
-            layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
-        )
-        torch.testing.assert_close(out, torch.full_like(rows, 7))
-        assert trace == ["seed", "tail", "pki", "attention"]
+        outcome = pytest.raises(RuntimeError, match="QSFA execution failed") if route == "error" else nullcontext()
+        with outcome as caught:
+            attention_backend._forward_decode_graph(
+                layer, meta, cache.view(-1, 1000), block, rows, rows, rows.T, query, None, out
+            )
+        if route == "error":
+            assert caught.value is execution_error
+        else:
+            torch.testing.assert_close(out, torch.full_like(rows, 7))
+        expected = {
+            "compact": ["attention"],
+            "paged": ["paged"],
+            "fallback": ["paged", "attention"],
+            "error": ["paged"],
+        }
+        assert trace == ["seed", "tail", "pki", *expected[route]]
 
 
 def test_flash_backend_runtime_layout_contract():
@@ -1621,7 +1669,7 @@ def test_executor_owned_output_reuses_graph(hash_state, monkeypatch):
     assert len(hash_state._decode_hash_graphs) == 1
 
 
-@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3]])
+@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3], [8, 0, 6, 1], [8, 7], [9, 1]])
 @pytest.mark.parametrize("padding", [0, 4])
 def test_hash_results_match_request_local_reference(hash_state, lengths, padding):
     count = sum(lengths)
@@ -1644,7 +1692,9 @@ def test_hash_results_match_request_local_reference(hash_state, lengths, padding
                 hash_state.layout.pad_token_id,
                 hash_state.visual_token_ids,
             )
-    engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+    with patch.object(engram, "batched_hashes", wraps=engram.batched_hashes) as batched:
+        engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+        assert batched.call_count == int(all(n <= 8 for n in lengths))
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
@@ -2065,7 +2115,10 @@ def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
         (False, 0, [1, 0], [0, 0, 0], False),
         (False, 3, [1, 0, 0], [0, 1, 3], False),
         (False, 3, [[1, 0]], [0, 1, 3], False),
-        (False, 8, [1, 0], [0, 1, 8], False),
+        (False, 8, [1, 0], [0, 1, 8], True),
+        (False, 15, [1, 0], [0, 7, 15], True),
+        (False, 16, [1, 0], [0, 8, 16], True),
+        (False, 10, [1, 0], [0, 1, 10], False),
         (False, 3, [1, 0], [0, 3, 2], False),
     ],
 )
@@ -2240,6 +2293,90 @@ def test_nested_and_failed_scopes_reset():
             raise RuntimeError("metadata failure")
         assert attention_backend._metadata_batch_fields.get() is outer
     assert attention_backend._metadata_batch_fields.get() is None
+
+
+def test_partial_prefill_fallback_keeps_sorted_history_and_causal_tail():
+    layer = SimpleNamespace(indexer=SimpleNamespace(ratio=4, budget=511))
+    positions = torch.tensor([2, 8, 32767])
+    keys = torch.zeros(8192, 128)
+    keys[:, 0] = torch.arange(len(keys))
+    query = torch.ones(3, 16, 128)
+    weights = torch.ones(3, 16)
+    actual, _ = attention_backend._select_sparse_prefill_fallback(
+        layer, query, weights, keys, None, None, len(keys), positions, 2, use_cann_sparse=True, can_store_bf16=False
+    )
+    expected = torch.full((3, 2048), -1, dtype=torch.int64)
+    for row, position in enumerate(positions.tolist()):
+        cutoff = position // 4
+        history = torch.arange(max(0, cutoff - 511) * 4, cutoff * 4)
+        expected[row, : len(history)] = history
+        expected[row, 2044 : 2045 + position % 4] = torch.arange(cutoff * 4, position + 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "decode_pool, dtype, mapped",
+    [
+        (True, torch.bfloat16, False),
+        (True, torch.float32, True),
+        (False, torch.bfloat16, False),
+        (False, torch.float32, True),
+    ],
+)
+def test_encode_keys_fallback_preserves_pooling_dtype_and_rotation(monkeypatch, decode_pool, dtype, mapped):
+    layer = _decode_rope_layer(monkeypatch)
+    monkeypatch.setattr(attention, "is_decode_batch", lambda meta: decode_pool)
+    monkeypatch.setattr(attention, "supports_decode_keypool", lambda *args: False)
+    monkeypatch.setattr(attention, "HAS_TRITON", True)
+    keypool_enabled = Mock(return_value=False)
+    monkeypatch.setattr(attention, "keypool_enabled", keypool_enabled)
+    monkeypatch.setattr(attention, "pool_complete_groups", lambda *args, **kwargs: pytest.fail("KP is unavailable"))
+    layer.use_eager_fp8_encoding = True
+    layer.key_projection = nn.Linear(128, 256, bias=False)
+    layer.key_norm = nn.RMSNorm(128, eps=1e-6)
+    layer.eps = 1e-6
+    generator = torch.Generator().manual_seed(7)
+    groups = 5 if decode_pool else 128
+    raw = torch.randn(groups * layer.ratio, 128, generator=generator).to(dtype)
+    projection = torch.randn(256, 128, generator=generator) * 0.05
+    layer.key_projection.weight.data.copy_(projection)
+    layer.intra_group_ape = torch.randn(4, 128, generator=generator)
+    layer.key_norm.weight.data.copy_(torch.randn(128, generator=generator))
+    positions = torch.arange(len(raw))
+    group_map = torch.arange(groups) if mapped else None
+    trace = []
+    pooled_keys = attention.pool_norm_ops.pooled_keys
+
+    def pool(value, *args):
+        trace.append("pool")
+        assert value.dtype == (dtype if decode_pool else torch.float32)
+        return pooled_keys(value, *args)
+
+    def rotate(value, selected_positions, **kwargs):
+        trace.append("rotate")
+        assert kwargs["normalization"] is None
+        assert kwargs["group_map"] is group_map
+        torch.testing.assert_close(selected_positions, positions if mapped else positions[::4])
+        return value + 1
+
+    def encode(value, **kwargs):
+        trace.append("encode")
+        return value
+
+    monkeypatch.setattr(attention.pool_norm_ops, "pooled_keys", pool)
+    monkeypatch.setattr(layer, "rotate", rotate)
+    monkeypatch.setattr(layer, "_encode_fp8", encode)
+    actual = layer.encode_keys(raw, positions, eager_prefill=not decode_pool, group_map=group_map)
+    value_weight, gate_weight = projection.chunk(2, dim=0)
+    grouped = raw.float().reshape(groups, layer.ratio, 128)
+    values = grouped @ value_weight.T
+    gates = grouped @ gate_weight.T + layer.intra_group_ape
+    pooled = (values * gates.softmax(dim=1)).sum(dim=1)
+    expected = pooled * torch.rsqrt(pooled.square().mean(-1, keepdim=True) + layer.eps) * layer.key_norm.weight
+    expected = expected.to(torch.bfloat16 if mapped and not decode_pool else dtype) + 1
+    torch.testing.assert_close(actual, expected)
+    assert trace == ["pool", "rotate", "encode"]
+    assert keypool_enabled.call_count == (0 if decode_pool else 1)
 
 
 def _decode_rope_layer(monkeypatch):

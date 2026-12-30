@@ -286,17 +286,18 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
     )
     result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.engine.core import plan_kv_cache
 
-        scheduler_config = generate_scheduler_kv_cache_config([result])
-    else:
-        from vllm.v1.engine.core import plan_kv_cache
-
-        # Core constructs a fresh scheduler config without worker-specific attributes.
-        scheduler_plan = replace(result, kv_cache_tensors=[])
-        with patch("vllm.v1.core.kv_cache_planning.plan_kv_cache", return_value=(scheduler_plan, [result])):
-            scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
+    # Core constructs a fresh scheduler config without worker-specific attributes.
+    scheduler_plan = replace(result, kv_cache_tensors=[])
+    # The Ascend owner-map wrapper captures the upstream planner at import, so
+    # patch that binding: patching the module attribute leaves the wrapper
+    # calling the real planner.
+    with patch(
+        "vllm_ascend.patch.platform.patch_kv_cache_owner_map._OriginalPlanKVCache",
+        return_value=(scheduler_plan, [result]),
+    ):
+        scheduler_config, _ = plan_kv_cache(config, [{}], [0], scheduler_plan.kv_cache_groups)
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
     assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
@@ -374,12 +375,7 @@ def _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_laye
     with patch.object(AscendKVCacheConfigBuilder, "_get_native_groups", return_value=groups):
         annotated = builder.get_kv_cache_groups(config, layer_configs)
     worker_names = {"target-only"} if empty_pp_layers else {"target-only", *layer_specs}
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_planning import _project_kv_cache_groups_to_worker
-
-        projected = _project_kv_cache_groups_to_worker(annotated, {name: layer_configs[name] for name in worker_names})
-    else:
-        projected = [group.for_layers(worker_names) for group in annotated]
+    projected = [group.for_layers(worker_names) for group in annotated]
     before = copy.deepcopy(projected)
     planned = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=projected)
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_config_from_groups", return_value=planned):
@@ -399,6 +395,7 @@ def make_config(kv_role="kv_producer", extra_config=None, block_size=16):
     config.parallel_config.data_parallel_index = 0
     config.parallel_config.prefill_context_parallel_size = 1
     config.parallel_config.decode_context_parallel_size = 1
+    config.parallel_config.max_dcp_size = 1
     config.parallel_config.tensor_parallel_size = 1
     config.parallel_config.pipeline_parallel_size = 1
     config.parallel_config.rank = 0
@@ -564,6 +561,7 @@ class TestKVPoolScheduler(unittest.TestCase):
                 config = self._make_config()
                 config.parallel_config.prefill_context_parallel_size = pcp_size
                 config.parallel_config.decode_context_parallel_size = dcp_size
+                config.parallel_config.max_dcp_size = dcp_size
                 config.parallel_config.tensor_parallel_size = 2
                 config.parallel_config.world_size = 2 * pcp_size
                 config.model_config.get_total_num_kv_heads.return_value = 2
@@ -1070,6 +1068,43 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 self.assertEqual(meta.requests[0].save_end_token, 32)
                 self.assertFalse(meta.requests[0].is_last_chunk)
 
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_prefill_fills_existing_tail_block(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, False, make_resolved_cache_config(config))
+        self._set_running_chunk(scheduler)
+        request = scheduler._unfinished_requests["r1"][0]
+        tracker = scheduler._request_trackers["r1"]
+        tracker.allocated_block_ids = [1, 2, 3, 4]
+        tracker.num_saved_tokens = 48
+        tracker.token_len = 60
+        tracker.token_ids = list(range(60))
+
+        # Leave one slot free in the last block, then fill it without allocating.
+        request.num_computed_tokens = 60
+        output = self._make_running_chunk_output(None, 60)
+        output.num_scheduled_tokens["r1"] = 3
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
+        self.assertEqual(tracker.num_saved_tokens, 48)
+
+        request.num_computed_tokens = 63
+        output = self._make_running_chunk_output(None, 63)
+        output.num_scheduled_tokens["r1"] = 1
+        (save,) = self._build_connector_meta(scheduler, output).requests
+        self.assertTrue(save.can_save)
+        self.assertTrue(save.is_last_chunk)
+        self.assertEqual((save.save_start_token, save.save_end_token), (48, 64))
+        self.assertEqual(save.token_ids, list(range(48, 64)))
+
+        request.num_computed_tokens = 64
+        output = self._make_running_chunk_output(None, 64)
+        output.num_scheduled_tokens["r1"] = 1
+        with patch.object(scheduler, "_process_running_cached_request") as process:
+            self.assertEqual(self._build_connector_meta(scheduler, output).requests, [])
+            process.assert_not_called()
+
     def _build_connector_meta(self, scheduler, output, **kwargs):
         # Core offers current tables lazily after allocation, including updates
         # made while processing cached/new requests in this scheduler step.
@@ -1090,6 +1125,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0
@@ -1440,7 +1476,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             lora_request=None,
             prefill_token_ids=list(range(32)),
         )
-        if vllm_version_is("0.35.0"):
+        if vllm_version_is("0.36.0"):
             new_request = NewRequestData(**request_fields, block_ids=([0, 1],))
         else:
             new_request = NewRequestData(**request_fields, packed_block_ids=(array("i", [0, 1]),))
@@ -2591,6 +2627,7 @@ class TestKVPoolSchedulerMambaGroups(unittest.TestCase):
         config.parallel_config.data_parallel_index = 0
         config.parallel_config.prefill_context_parallel_size = 1
         config.parallel_config.decode_context_parallel_size = 1
+        config.parallel_config.max_dcp_size = 1
         config.parallel_config.tensor_parallel_size = 1
         config.parallel_config.pipeline_parallel_size = 1
         config.parallel_config.rank = 0
