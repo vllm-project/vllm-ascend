@@ -564,6 +564,36 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.m_store.batch_put_start.assert_called_once_with(["model@6831@0", "model@6832@0"], [60, 60])
         self.assertEqual(request.transfer.save_block_keys, [None, "model@6831@0", "model@6832@0"])
 
+    def test_decode_save_skips_put_start_when_exists_probe_fails(self):
+        cases = (
+            ("exception", RuntimeError("rpc timeout")),
+            ("short_result", [0]),
+            ("error_code", [1, 0, -900]),
+        )
+        for name, outcome in cases:
+            with self.subTest(name):
+                worker = self._make_worker()
+                worker.kv_role = "kv_consumer"
+                worker.save_decode_cache = True
+                if isinstance(outcome, Exception):
+                    worker.m_store.batch_is_exist.side_effect = outcome
+                else:
+                    worker.m_store.batch_is_exist.return_value = outcome
+                request = ReqMeta(
+                    "r1",
+                    token_len_chunk=48,
+                    save_start_token=0,
+                    save_end_token=48,
+                    block_ids=[1, 2, 3],
+                    block_hashes=[b"h0", b"h1", b"h2"],
+                    can_save=True,
+                )
+
+                worker._data_plane._prepare_single_put_session(request)
+
+                worker.m_store.batch_put_start.assert_not_called()
+                self.assertEqual(request.transfer.save_block_keys, [None, None, None])
+
     def test_full_remote_hit_loads_last_block_even_when_vllm_keeps_one_token(self):
         worker = self._make_worker()
         request = ReqMeta(
