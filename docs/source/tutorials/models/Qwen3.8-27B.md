@@ -205,7 +205,7 @@ Before starting the service:
         --gpu-memory-utilization 0.9 \
         --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+        --additional-config '{"enable_cpu_binding": true}'
     ```
 
     Key Parameter Descriptions:
@@ -232,7 +232,7 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
-        - `"enable_flashcomm1": true` enables the FlashComm communication optimization, which splits the tensor-parallel AllReduce into Reduce-Scatter and All-Gather to reduce communication overhead and improve prefill throughput.
+        - This TP1 example leaves FlashComm1 disabled. The optimization requires `--tensor-parallel-size` greater than 1.
 
 === "950PR Products"
 
@@ -269,7 +269,7 @@ Before starting the service:
         --reasoning-parser qwen3 \
         --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
-        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}'
+        --additional-config '{"enable_cpu_binding": true}'
     ```
 
     Key Parameter Descriptions:
@@ -296,7 +296,7 @@ Before starting the service:
     - `--mm-processor-cache-type` sets the cache type used by the multimodal preprocessor and mapper. `shm` uses a shared-memory FIFO cache, while the default `lru` uses a mirrored LRU cache.
     - `--additional-config` contains Ascend-specific optimization options:
         - `"enable_cpu_binding": true` enables Ascend-native CPU binding, which pins the worker process, key runtime threads, memory pages, and NPU IRQs to CPU ranges close to the driven NPU, reducing cross-NUMA traffic and thread preemption and improving latency stability. It is enabled by default starting from vllm-ascend v0.18.0rc1.
-        - `"enable_flashcomm1": true` enables the FlashComm communication optimization, which splits the tensor-parallel AllReduce into Reduce-Scatter and All-Gather to reduce communication overhead and improve prefill throughput.
+        - This TP1 example leaves FlashComm1 disabled. The optimization requires `--tensor-parallel-size` greater than 1.
 
 === "Atlas 800I A3"
 
@@ -573,7 +573,7 @@ Each hardware profile has its own tab below.
         --mm-processor-cache-gb 3 \
         --mm-encoder-tp-mode data \
         --mm-processor-cache-type shm \
-        --additional-config '{"enable_cpu_binding": true, "enable_flashcomm1": true}' \
+        --additional-config '{"enable_cpu_binding": true}' \
         --distributed-executor-backend mp \
         --no-disable-hybrid-kv-cache-manager \
         --kv-transfer-config '{
