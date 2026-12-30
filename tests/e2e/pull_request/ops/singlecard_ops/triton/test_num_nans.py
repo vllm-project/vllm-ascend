@@ -54,8 +54,9 @@ if not hasattr(vllm, "__version__"):
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.metrics.num_nans import _num_nans_kernel  # noqa: E402
+from vllm_ascend.ops.triton.metrics.num_nans import _num_nans_kernel, get_num_nans  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
+from vllm_ascend.utils import vllm_version_is
 
 BLOCK_SIZE = 8192
 SEED = 42
@@ -145,6 +146,19 @@ class TestNumNansKernelPrecision:
 
         expected = _num_nans_ref(logits_npu.cpu())
         torch.testing.assert_close(num_nans, expected, rtol=0, atol=0)
+
+    @pytest.mark.skipif(
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    )
+    @pytest.mark.skipif(vllm_version_is("0.36.0"), reason="The release sampler reports one count per logits row")
+    def test_num_nans_request_boundaries(self):
+        logits = torch.zeros(4, BLOCK_SIZE + 1)
+        logits[0, [0, BLOCK_SIZE - 1, BLOCK_SIZE]] = float("nan")
+        logits[1, 0] = logits[2, -1] = float("nan")
+        logits[3, :] = float("nan")  # Adaptive verification padding.
+        cu = torch.tensor([0, 1, 3, 3], dtype=torch.int32, device=self.device)
+        counts = get_num_nans(logits.to(self.device), cu)
+        torch.testing.assert_close(counts.cpu(), torch.tensor([3, 2, 0], dtype=torch.int32), rtol=0, atol=0)
 
     @pytest.mark.skipif(
         get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"

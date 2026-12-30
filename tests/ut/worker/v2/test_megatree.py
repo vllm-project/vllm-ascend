@@ -11,6 +11,7 @@ from vllm_ascend.attention.tree_attention.common_tree import (
     get_tree_spec_config,
     max_decode_width,
 )
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendMambaCommit, compact_draft_inputs
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs, AscendTreeState, packed_rows
 from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
@@ -255,14 +256,15 @@ def test_conv_history_fits_standard_dflash_state():
 
 
 def test_tree_sampler_reuses_path_without_stale_nodes():
-    from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+    from vllm_ascend.ops.triton.metrics import num_nans
+    from vllm_ascend.worker.v2.spec_decode.tree import rejection_sampler
 
     sampler = NS(
         compute_nans=False,
         req_states=NS(prefill_len=NS(gpu=torch.tensor([1]))),
         sampling_states=NS(temperature=NS(np=np.array([0.0]))),
     )
-    verify = TreeRejectionSampler(sampler, 8, 33, torch.device("cpu"))
+    verify = rejection_sampler.TreeRejectionSampler(sampler, 8, 33, torch.device("cpu"))
     assert verify.enable_adaptive_verification is False
     batch = NS(
         num_reqs=1,
@@ -282,10 +284,25 @@ def test_tree_sampler_reuses_path_without_stale_nodes():
         path[0, : len(nodes)] = torch.tensor(nodes)
         sizes[0] = len(nodes)
 
-    with patch("vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler._walk") as kernel:
+    def count_rows(logits, stride, counts, vocab_size, BLOCK_SIZE):
+        counts.copy_(torch.isnan(logits).sum(dim=1))
+
+    with (
+        patch.object(rejection_sampler, "_walk") as kernel,
+        patch.object(rejection_sampler, "get_num_nans", num_nans.get_num_nans),
+        patch.object(num_nans, "_num_nans_kernel") as nan_kernel,
+    ):
         kernel.__getitem__.return_value.side_effect = walk
+        nan_kernel.__getitem__.return_value.side_effect = count_rows
         for count in (3, 1):
-            result = verify(torch.zeros(5, 16), batch)
+            sampler.compute_nans = count == 1 and not vllm_version_is("0.36.0")
+            logits = torch.zeros(5, 16)
+            logits[[0, 4], 0] = float("nan")
+            result = verify(logits, batch)
+            if sampler.compute_nans:
+                assert result.num_nans.tolist() == [2]
+            else:
+                assert result.num_nans is None
             assert result.num_rejected.item() == 5 - count
             assert batch.spec_tree_path.data_ptr() == verify.path.data_ptr()
             assert batch.spec_tree_path[0, count:].tolist() == [-1] * (33 - count)
