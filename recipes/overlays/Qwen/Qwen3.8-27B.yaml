@@ -57,7 +57,6 @@ notes:
 - title: Prepared container? Skip extra install and copy the vllm serve block
   when:
     hardware:
-    - ascend_910b
     - ascend_910c
     variants:
     - ascend_w8a8
@@ -170,9 +169,7 @@ variants:
         extra_env:
           HCCL_OP_EXPANSION_MODE: AIV
         install:
-          pip:
-            command: vllm --version
-            note: Version check only. Requires a prepared vLLM Ascend 0.34 container. Skip extra install if dependencies are present.
+          pip: false
           docker:
             vllm_version: 0.34.0
       ascend_910c:
@@ -390,23 +387,15 @@ variants:
         - --speculative-config
         - '{"method":"mtp","num_speculative_tokens":3}'
 presets:
-  ascend_910b_python:
-    label: A2 Python frontend
-    hardware: ascend_910b
-    default: true
-    select:
-      frontend: python
-
-  ascend_a3_w8a8c8:
+  ascend_a2_w8a8c8:
     label: 1 node Colocated 256K
-    description: >-
-      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode; int8 KV cache.
-    hardware: ascend_910c
+    description: One 910B host (2 × 64 GB NPUs), colocated prefill and decode with TP2, INT8 KV cache and three-token MTP.
+    hardware: ascend_910b
     strategy: single_node_tp
     variants: &id010
     - ascend_w8a8c8
     default: true
-    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1
     source: &id011
       label: Qwen3.8-27B section 5.1, A2 and A3 INT8 KV cache
       href: https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment
@@ -417,6 +406,41 @@ presets:
         reasoning: true
         encoder_parallel: true
         tool_calling: false
+    runbook: |
+      Target: Atlas 800I A2 (910B) with `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      ## Deployment
+
+      Verify QFA INT8 support, the matching FlashInfer Ascend wheel and
+      `QK_INT8_DYNAMIC_V_INT8` attention quantization in the checkpoint.
+
+      Keep the management devices and map only the two allocated NPUs.
+      If more NPUs are visible, set `ASCEND_RT_VISIBLE_DEVICES` to the
+      assigned pair. For long, prefill-heavy requests, omit
+      `HCCL_OP_EXPANSION_MODE=AIV`.
+
+      Confirm `A3 QFA INT8 KV cache attention enabled` in the startup log.
+      Wait for `GET /health` on port 8000 to return HTTP 200.
+      Check `GET /v1/models` and use `model="qwen3.8"` in the Python
+      example under **Client usage**.
+
+      ## Config rationale
+
+      `--tensor-parallel-size 2` distributes the model across two NPUs.
+      `--kv-cache-dtype int8` halves the full-attention KV payload
+      compared with BF16, reducing memory usage for long contexts.
+
+  ascend_a3_w8a8c8:
+    label: 1 node Colocated 256K
+    description: >-
+      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode; int8 KV cache.
+    hardware: ascend_910c
+    strategy: single_node_tp
+    variants: *id010
+    default: true
+    image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+    source: *id011
+    select: *id012
     runbook: |
       ## Deployment
 
