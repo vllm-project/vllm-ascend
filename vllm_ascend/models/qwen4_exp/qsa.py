@@ -2911,18 +2911,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     def _fused_prepare_rope_eligible(self, positions: torch.Tensor) -> bool:
         """Match the interleaved MRoPE or 1-D draft RoPE layout used by fused QSA preparation."""
         section = getattr(self.rotary_emb, "mrope_section", None)
-        return bool(
+        valid_pos = positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3)
+        valid_section = (positions.ndim == 1 and section is None) or (
+            bool(getattr(self.rotary_emb, "mrope_interleaved", False))
+            and section is not None
+            and list(section) == [11, 11, 10]
+        )
+        return (
             getattr(self.rotary_emb, "rotary_dim", None) == 64
-            and getattr(self.rotary_emb, "is_neox_style", False)
-            and (
-                (positions.ndim == 1 and section is None)
-                or (
-                    getattr(self.rotary_emb, "mrope_interleaved", False)
-                    and section is not None
-                    and list(section) == [11, 11, 10]
-                    and (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3))
-                )
-            )
+            and bool(getattr(self.rotary_emb, "is_neox_style", False))
+            and valid_pos
+            and valid_section
         )
 
     def _project_qkv_gate(

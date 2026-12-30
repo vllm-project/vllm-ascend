@@ -35,6 +35,7 @@ def store_qsa_c8_kv_rows(
     v_src = values if values.stride(-1) == 1 else values.contiguous()
     launch_qsa_main_kv_c8(
         k_src,
+        v_src,
         k_src,
         k_src,
         slots_flat,
@@ -48,15 +49,11 @@ def store_qsa_c8_kv_rows(
         updates,
         updates,
         0,
-        0,
-        keys.shape[1],
         0.0,
         False,
         True,
         get_qsa_c8_vector_cores(),
         apply_k_norm_rope=False,
-        values_src=v_src,
-        dim=keys.shape[2],
     )
 
 

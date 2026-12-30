@@ -41,6 +41,28 @@ def _round_c8_1d_scale(x, scale_1d):
 
 
 @triton.jit
+def _load_mrope_row(
+    tid,
+    positions_ptr,
+    cos_sin_ptr,
+    pos_stride_axis,
+    rotary_rows,
+    rotary_stride,
+    HALF_ROPE: tl.constexpr,
+    SINGLE_POS_AXIS: tl.constexpr,
+):
+    """Load one token's ``(1, HALF_ROPE)`` interleaved MRoPE ``(cos, sin)`` pair."""
+    pbase = positions_ptr + tid
+    p0 = tl.load(pbase)
+    p1, p2 = p0, p0
+    if not SINGLE_POS_AXIS:
+        p1 = tl.load(pbase + pos_stride_axis)
+        p2 = tl.load(pbase + 2 * pos_stride_axis)
+    c1d, s1d = _mrope_cos_sin_scalar(p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS)
+    return c1d.reshape(1, HALF_ROPE), s1d.reshape(1, HALF_ROPE)
+
+
+@triton.jit
 def _rmsnorm_neox_mrope(
     x,
     weight,
@@ -120,23 +142,28 @@ def _qsa_main_q_gate_kernel(
     qg_offs = tl.arange(0, 2 * Q_CHUNK_SIZE)
     q_offs = tl.arange(0, Q_CHUNK_SIZE)
     qh_offs = tl.arange(0, Q_CHUNK_HEADS)
-    in_stride = INPUT_ROW_SIZE if ROW_CONTIG else s_in_row
-    gate_stride = Q_SIZE if GATE_CONTIG else s_gate_row
+    in_stride = s_in_row
+    if ROW_CONTIG:
+        in_stride = INPUT_ROW_SIZE
+    gate_stride = s_gate_row
+    if GATE_CONTIG:
+        gate_stride = Q_SIZE
 
-    q_end = t_end if WRITE_BF16_QKV else tl.minimum(t_end, num_live)
+    q_end = t_end
+    if not WRITE_BF16_QKV:
+        q_end = tl.minimum(t_end, num_live)
     for tok in range(t_start, q_end):
         tid = tok + zero64
-        pbase = positions_ptr + tid
-        p0 = tl.load(pbase)
-        p1, p2 = p0, p0
-        if not SINGLE_POS_AXIS:
-            p1 = tl.load(pbase + pos_stride_axis)
-            p2 = tl.load(pbase + 2 * pos_stride_axis)
-        c1d, s1d = _mrope_cos_sin_scalar(
-            p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS
+        ch, sh = _load_mrope_row(
+            tid,
+            positions_ptr,
+            cos_sin_ptr,
+            pos_stride_axis,
+            rotary_rows,
+            rotary_stride,
+            HALF_ROPE,
+            SINGLE_POS_AXIS,
         )
-        ch = c1d.reshape(1, HALF_ROPE)
-        sh = s1d.reshape(1, HALF_ROPE)
         in_row = in_qkv_ptr + tid * in_stride
         gate_row = out_gate_ptr + tid * gate_stride
         for qc in range(NUM_Q_CHUNKS):
@@ -153,7 +180,9 @@ def _qsa_main_q_gate_kernel(
                 qv = q_norm.to(tl.bfloat16).to(tl.float32)
                 qsc = tl.maximum(tl.div_rn(tl.max(tl.abs(qv), axis=1), QUANT_MAX), SCALE_MIN)
                 qi8 = tl.minimum(tl.maximum(_round_c8_1d_scale(qv, qsc), -QUANT_MAX), QUANT_MAX).to(tl.int8)
-                q_mask = (tok < num_live) if WRITE_BF16_QKV else None
+                q_mask = None
+                if WRITE_BF16_QKV:
+                    q_mask = tok < num_live
                 tl.store(q_codes_ptr + out_off, qi8.reshape(Q_CHUNK_SIZE), mask=q_mask)
                 tl.store(q_scales_ptr + tid * NUM_Q_HEADS + qc * Q_CHUNK_HEADS + qh_offs, qsc, mask=q_mask)
 
