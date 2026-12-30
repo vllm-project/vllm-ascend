@@ -81,7 +81,7 @@ def pcp_layout(monkeypatch, batch):
     # They share a request, but the second segment is not adjacent to the first.
     group = NS(world_size=16, rank_in_group=0)
     monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
-    ranks = [[] for _ in range(group.world_size)]
+    ranks: list[list[NS]] = [[] for _ in range(group.world_size)]
     ranks[0] = [
         NS(global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2)),
         NS(global_batch_req_idx=0, global_batch_slice=slice(62, 63), rank_local_batch_slice=slice(2, 3)),
