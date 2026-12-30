@@ -103,8 +103,12 @@ def _build_tree_best_first_kernel(
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
-        best = tl.max(pending, 0)
-        parent = tl.min(tl.where(pending == best, lane, LANES), 0)
+        # Only emitted nodes own frontier rows. Bound both reductions so
+        # inactive lanes cannot become parents in multi-program launches.
+        active = lane < node
+        frontier = tl.where(active, pending, -float("inf"))
+        best = tl.max(frontier, 0)
+        parent = tl.min(tl.where(active & (pending == best), lane, LANES), 0)
         own = lane == parent
         cursor = tl.sum(tl.where(own, cursors, 0), 0)
         prefix = tl.sum(tl.where(own, prefixes, 0.0), 0)
