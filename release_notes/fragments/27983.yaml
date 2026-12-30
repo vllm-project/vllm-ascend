@@ -1,0 +1,11 @@
+pr: 27983
+entries:
+  - category: performance
+    hardware: [A2]
+    text: >-
+      Accelerated KDA linear-attention decode and multi-token recurrent
+      verification on Ascend NPUs by fusing bounded decay-gate and beta-sigmoid
+      computation into the recurrent pass and increasing on-chip state tiling.
+      Under graph replay on Ascend 910B4 (BF16/FP32 state, head dim 128),
+      operator latency improved by 1.77-3.40x across single- and multi-token
+      decode shapes.

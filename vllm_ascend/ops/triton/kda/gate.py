@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Host-side KDA gate used when the NPU recurrent kernel cannot fuse it."""
+"""Host-side KDA decay gate for chunk_kda, unbounded softplus gating, and references."""
 
 import torch
 import torch.nn.functional as F
@@ -35,8 +35,9 @@ def apply_kda_gate(
     GLM-5.3-Flash uses the bounded (safe) gate
     ``y = lower_bound * sigmoid(exp(A) * (g + bias))``.
     Kimi-style checkpoints use ``y = -exp(A) * softplus(g + bias)``.
-    The NPU recurrent kernel does not fuse this arithmetic, so it is applied
-    here before ``fused_recurrent_kda`` / ``chunk_kda``.
+    ``fused_recurrent_kda`` can fuse the bounded (safe) gate directly inside the
+    NPU kernel via ``compute_gate=True``; this helper remains used by
+    ``chunk_kda``, the unbounded softplus path, and CPU/NPU references.
     """
     g = raw_g.float()
     heads = a_log.numel()
