@@ -1,0 +1,10 @@
+pr: 29521
+entries:
+  - category: performance
+    text: >-
+      Qwen4 serving with Model Runner V2 copies fewer full KV cache pages
+      during shared-prefix prefill. On one Ascend A3 card with TP2 and
+      eight concurrent readers, a controlled replay of three documents
+      reduced full-page copies from 202 to 24 per rank across 392 block
+      pairs, both with MTP predicting three tokens and with MTP disabled.
+    hardware: [A3]
