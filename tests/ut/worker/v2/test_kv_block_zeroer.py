@@ -15,7 +15,8 @@ from vllm_ascend.worker.v2 import utils as v2_utils
 from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
 
 
-def test_dspark_zeroing_routes_overlapping_ids_to_their_pool():
+@pytest.mark.parametrize("capacity", [4, 6])
+def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
     from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -25,27 +26,32 @@ def test_dspark_zeroing_routes_overlapping_ids_to_their_pool():
     runner.kernel_block_sizes = [128, 128]
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=4,
+        num_blocks_per_group=lambda n: (n, capacity),
         kv_cache_groups=[SimpleNamespace(manager_cls=object), SimpleNamespace(manager_cls=DSparkWindowManager)],
     )
     target = SimpleNamespace(kv_cache_group_id=0)
     draft = SimpleNamespace(kv_cache_group_id=1)
     runner.attn_groups = [[target]]
     runner.speculator = SimpleNamespace(attn_groups=[[draft]])
-    data = {0: torch.ones(4), 1: torch.ones(4)}
+    data = {0: torch.ones(4), 1: torch.ones(capacity)}
 
     def make_zeroer(device, *, attn_groups_iter, **kwargs):
         (group,) = attn_groups_iter
         tensor = data[group.kv_cache_group_id]
+        assert kwargs["num_blocks"] == len(tensor)
         return SimpleNamespace(zero_block_ids=lambda ids: tensor.index_fill_(0, torch.tensor(ids), 0))
 
     with patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer", side_effect=make_zeroer):
         runner._init_kv_zero_meta()
     runner.kv_block_zeroer.zero_block_ids([1, -2])
     assert data[0].tolist() == [1, 0, 1, 1]
-    assert data[1].tolist() == [1, 1, 0, 1]
+    assert data[1][:4].tolist() == [1, 1, 0, 1]
     runner.kv_block_zeroer.zero_block_ids([0, 3, -3])
     assert data[0].tolist() == [0, 0, 1, 0]
-    assert data[1].tolist() == [0, 1, 0, 0]
+    assert data[1][:4].tolist() == [0, 1, 0, 0]
+    runner.kv_block_zeroer.zero_block_ids([-(capacity - 1)])
+    assert data[1][-1] == 0
+    assert data[0].tolist() == [0, 0, 1, 0]
 
 
 @pytest.fixture

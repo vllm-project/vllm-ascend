@@ -58,8 +58,19 @@ _PATCHED = False
 
 
 @functools.wraps(_OriginalPlanKVCache)
-def _plan_kv_cache(vllm_config: Any, *args: Any, **kwargs: Any):
-    scheduler_config, worker_configs = _OriginalPlanKVCache(vllm_config, *args, **kwargs)
+def _plan_kv_cache(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+    # The builder sees the groups but not the profiled memory. Set the split
+    # here so the scheduler and every projected worker inherit the same ratio.
+    # TODO: Move this into the builder when vLLM exposes a pre-projection memory hook.
+    from vllm_ascend.ascend_config import use_dspark_independent_block_pool
+
+    if use_dspark_independent_block_pool(vllm_config):
+        from vllm_ascend.core.kv_cache_config_builder import plan_dspark_decode_pools
+
+        global_kv_cache_groups = plan_dspark_decode_pools(vllm_config, available_memory, global_kv_cache_groups)
+    scheduler_config, worker_configs = _OriginalPlanKVCache(
+        vllm_config, layer_configs, available_memory, global_kv_cache_groups
+    )
     _carry_scheduler_annotations(scheduler_config, worker_configs)
     return scheduler_config, worker_configs
 

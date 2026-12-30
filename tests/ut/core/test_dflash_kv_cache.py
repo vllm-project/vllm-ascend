@@ -700,3 +700,117 @@ def test_incompatible_window_keeps_native_placement(monkeypatch, change):
     specs = {name: replace(spec, page_size_padded=10 * MIB) for name, spec in specs.items()}
     groups[-1] = replace(window, kv_cache_specs=specs)
     assert get_dflash_pools(config, groups) is None
+
+
+def _adaptive_fixture(monkeypatch, seqs=128):
+    from vllm_ascend.core.kv_cache_config_builder import plan_dspark_decode_pools
+
+    config, layers = _dspark_35b(monkeypatch)
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnectorV2",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={"prefill": {"tp_size": 1}, "decode": {"tp_size": 1, "dp_size": 2}},
+    )
+    config.parallel_config.cp_kv_cache_interleave_size = 16
+    config.additional_config["dspark_independent_block_pool"] = True
+    config.parallel_config.max_dcp_size = 1
+    config.scheduler_config.max_num_seqs = seqs
+    config.scheduler_config.max_num_batched_tokens = 512
+    config.model_config.max_model_len = 262144
+    config.max_in_flight_tokens = 1024
+    config.cache_config.num_gpu_blocks_override = None
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    return config, builder, groups, plan_dspark_decode_pools
+
+
+@pytest.mark.parametrize("memory", [42_709_811_200, 20_000_000_000])
+def test_dspark_adaptive_capacity(monkeypatch, memory):
+    config, builder, groups, planner = _adaptive_fixture(monkeypatch)
+    planned = planner(config, [memory], groups)
+    percent = planned[-1].draft_pool_percent
+    assert percent > 100 and groups[-1].draft_pool_percent == 100
+    # A ratio above two exposes transfer code using the target block count.
+    if memory == 20_000_000_000:
+        assert percent >= 200
+    plan = builder.get_kv_cache_config_from_groups(config, planned, num_blocks=5)
+    scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
+    manager = KVCacheManager(
+        plan,
+        max_model_len=262144,
+        scheduler_block_size=scheduler,
+        hash_block_size=hashing,
+        enable_caching=False,
+    )
+    draft = manager.coordinator.single_type_managers[-1]
+    n = 5 * percent // 100
+    assert draft.block_pool.num_gpu_blocks == n and manager.block_pool.num_gpu_blocks == 5
+    assert draft._target_charge(n) >= 5
+    assert plan.num_blocks_per_group(5)[-1] == n
+    views = attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.LBHNC, [4096] * 3 + [128, 128])
+    meta = _register_mooncake_views(monkeypatch, config, plan, views, 1, 4096)
+    for v in views["target0"]:
+        v.fill_(1)
+    for i, name in enumerate(meta.layer_names):
+        if not name.startswith("swa"):
+            continue
+        for j, v in enumerate(views[name]):
+            assert v.shape[0] == n
+            assert meta.block_size_scales[i][j] == 1
+            assert meta.kv_caches_base_addr[i][j] + (n - 1) * meta.block_strides[i][j] == v[-1].data_ptr()
+            v[-1].zero_()
+    assert all(torch.all(v == 1) for v in views["target0"])
+    broken = dict(views)
+    broken["swa0"] = tuple(v[:-1] for v in views["swa0"])
+    with pytest.raises(ValueError, match="draft capacity"):
+        _register_mooncake_views(monkeypatch, config, plan, broken, 1, 4096)
+
+
+def test_dspark_adaptive_fallback(monkeypatch):
+    config, _, groups, planner = _adaptive_fixture(monkeypatch, 38)
+    assert planner(config, [42_709_811_200], groups)[-1].draft_pool_percent == 100
+    config.scheduler_config.max_num_seqs = 128
+    assert planner(config, [1024], groups)[-1].draft_pool_percent == 100
+    config.cache_config.num_gpu_blocks_override = 100
+    assert planner(config, [42_709_811_200], groups) is groups
+    config.cache_config.num_gpu_blocks_override = None
+    config.kv_transfer_config.kv_role = "kv_producer"
+    assert planner(config, [42_709_811_200], groups) is groups
+    config.kv_transfer_config = None
+    assert planner(config, [42_709_811_200], groups) is groups
+
+
+def test_dspark_adaptive_planning_entry(monkeypatch):
+    from vllm_ascend.patch.platform import patch_kv_cache_owner_map as owner
+
+    config, _, groups, planner = _adaptive_fixture(monkeypatch)
+    captured = []
+
+    def capture(vllm_config, layer_configs, available_memory, global_kv_cache_groups):
+        captured.append(global_kv_cache_groups[-1].draft_pool_percent)
+        return None, []
+
+    monkeypatch.setattr(owner, "_OriginalPlanKVCache", capture)
+    memory = [45_000_000_000, 42_709_811_200]
+    owner._plan_kv_cache(config, [], memory, groups)
+    owner._plan_kv_cache(config, layer_configs=[], available_memory=memory, global_kv_cache_groups=groups)
+    assert captured[0] == captured[1] == planner(config, [min(memory)], groups)[-1].draft_pool_percent
+    assert captured[0] > 100
+    config.additional_config.clear()
+    owner._plan_kv_cache(config, [], memory, groups)
+    assert captured[-1] == 100
+
+
+@pytest.mark.parametrize("steps", [3, 5, 7])
+def test_dspark_adaptive_budget(monkeypatch, steps):
+    config, builder, groups, planner = _adaptive_fixture(monkeypatch)
+    draft = groups[-1]
+    params = replace(draft.manager_config.params, num_speculative_tokens=steps, num_lookahead_tokens=steps)
+    groups[-1] = replace(draft, manager_config=replace(draft.manager_config, params=params))
+    for memory in [36_000_000_000, 42_709_811_200, 58_000_000_000]:
+        planned = planner(config, [memory], groups)
+        block = builder._get_native_pool_bytes_per_block(config, planned)
+        actual = memory // block
+        plan = builder.get_kv_cache_config_from_groups(config, planned, num_blocks=actual)
+        assert plan.kv_cache_tensors[0].size <= memory
+        assert planned[-1].draft_blocks(actual) >= 1 + (512 // (steps + 1) + 2) * 18

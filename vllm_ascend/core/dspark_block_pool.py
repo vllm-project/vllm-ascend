@@ -13,10 +13,10 @@ class DSparkWindowManager(DFlashSlidingWindowManager):
     """Own the one draft group in a plan with disjoint target and draft storage."""
 
     def __init__(self, kv_cache_group: KVCacheGroup, *, block_pool: BlockPool, **kwargs) -> None:
-        # One budget unit buys a target slot AND a draft slot. IDs can
+        # Target and draft capacities may differ. IDs can
         # overlap numerically, but neither the tensors nor the queues alias.
         draft = BlockPool(
-            num_gpu_blocks=block_pool.num_gpu_blocks,
+            num_gpu_blocks=kv_cache_group.draft_blocks(block_pool.num_gpu_blocks),
             enable_caching=block_pool.enable_caching,
             hash_block_size=block_pool.hash_block_size,
             num_hash_lookahead_tokens=block_pool.num_hash_lookahead_tokens,

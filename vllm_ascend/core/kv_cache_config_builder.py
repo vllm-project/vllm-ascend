@@ -5,8 +5,8 @@
 vLLM plans the KV cache in ``vllm.v1.core.kv_cache_planning`` and resolves the
 planner through ``Platform.get_kv_cache_config_builder_cls`` (see
 ``NPUPlatform.get_kv_cache_config_builder_cls``). Ascend-specific grouping,
-pool accounting, and materialization live here, so the planning module itself
-no longer needs a monkey patch for these decisions.
+pool accounting, and materialization live here. The planning hook passes
+profiled worker memory to the DSpark sizing policy before stage projection.
 """
 
 from collections import defaultdict
@@ -17,6 +17,7 @@ from typing import cast
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
@@ -125,14 +126,113 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
     paired_targets: tuple[KVCacheGroup, ...] = field(default=(), compare=False, repr=False)
 
+    draft_pool_percent: int = 100
+
+    def draft_blocks(self, target: int) -> int:
+        return target * self.draft_pool_percent // 100
+
     def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
         required = KVCacheGroup.max_allocated_blocks_per_request(self, vllm_config)
         if not self.paired_targets:
             return required
-        # Core sums group costs. Each target block already buys a draft
-        # block, so charge only the excess to get max(target, draft).
+        # Core sums group costs in target units. Only charge any excess
+        # after accounting for the draft slots included in that budget.
         target = sum(g.max_allocated_blocks_per_request(vllm_config) for g in self.paired_targets)
-        return max(0, required - target)
+        return max(0, cdiv(required * 100, self.draft_pool_percent) - target)
+
+
+class _DSparkCacheConfig(KVCacheConfig):
+    """Expose the actual per-layer extent to the unified LBHNC allocator."""
+
+    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+        for group in self.kv_cache_groups:
+            if (
+                isinstance(group, _DSparkKVCacheGroup)
+                and group.paired_targets
+                and tensor.layers[0] in group.kv_cache_specs
+            ):
+                return group.draft_blocks(self.num_blocks)
+        return super().num_blocks_of(tensor)
+
+    def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
+        return tuple(
+            g.draft_blocks(pool0_num_blocks)
+            if isinstance(g, _DSparkKVCacheGroup) and g.paired_targets
+            else pool0_num_blocks
+            for g in self.kv_cache_groups
+        )
+
+
+def _draft_pool_scale(memory: int, target_bytes: int, draft_bytes: int, required: int, min_target: int) -> int:
+    """Choose the smallest whole-percent scale that covers the decode tails."""
+    base = memory // (target_bytes + draft_bytes)
+    if base >= required:
+        return 100
+    # Round up the byte charge in the same way as the builder. Never take
+    # space from a target that cannot admit even one maximum-length request.
+    target = (memory - required * draft_bytes) // target_bytes
+    if target < min_target:
+        return 100
+    scale = cdiv(100 * required, target)
+    # A fractional final draft page may cost a target page at the boundary.
+    for ratio in (scale, scale + 1):
+        count = memory // (target_bytes + cdiv(draft_bytes * ratio, 100))
+        if count >= min_target and count * ratio // 100 >= required:
+            return ratio
+    return 100
+
+
+def plan_dspark_decode_pools(
+    config: VllmConfig, available_memory: list[int], groups: list[KVCacheGroup]
+) -> list[KVCacheGroup]:
+    """Plan once before vLLM projects global groups into worker views."""
+    transfer = config.kv_transfer_config
+    if (
+        transfer is None
+        or transfer.kv_role != "kv_consumer"
+        or config.parallel_config.pipeline_parallel_size != 1
+        or config.cache_config.num_gpu_blocks_override is not None
+    ):
+        return groups
+    draft = next((g for g in groups if g.manager_cls is DSparkWindowManager), None)
+    if not isinstance(draft, _DSparkKVCacheGroup) or not draft.paired_targets:
+        return groups
+    params = draft.manager_config.params
+    scheduler = config.scheduler_config
+    # One full verification step consumes the bonus token and K draft tokens.
+    # This is a sizing estimate, never a hard admission or scheduling limit.
+    batched = scheduler.max_num_batched_tokens // (params.num_speculative_tokens + 1)
+    lanes = min(scheduler.max_num_seqs, max(1, batched))
+    # v0.36 and main differ on whether tail_tokens includes extra_retained_tokens.
+    tail = (
+        params.sliding_window
+        + params.extra_retained_tokens
+        + params.num_speculative_tokens * params.max_in_flight_steps
+        + params.num_lookahead_tokens
+    )
+    pages = cdiv(tail, draft.block_size) + 1
+    # Include the null block, a possible partial first page (above), and
+    # one replacement tail per in-flight step for admission during turnover.
+    required = 1 + (lanes + params.max_in_flight_steps) * pages
+    memory = min(available_memory)
+    target_bytes = _upstream_pool_bytes_per_block(config, list(draft.paired_targets))
+    draft_bytes = _upstream_pool_bytes_per_block(config, [draft])
+    longest = sum(g.max_allocated_blocks_per_request(config) for g in groups)
+    min_target = 1 + max(lanes * len(draft.paired_targets), longest)
+    ratio = _draft_pool_scale(memory, target_bytes, draft_bytes, required, min_target)
+    if ratio == 100:
+        return groups
+    count = memory // (target_bytes + cdiv(draft_bytes * ratio, 100))
+    logger.info(
+        "Adaptive DSpark pool: lanes=%d pages_per_tail=%d requested=%d target=%d draft=%d memory=%d",
+        lanes,
+        pages,
+        required,
+        count,
+        count * ratio // 100,
+        memory,
+    )
+    return [replace(draft, draft_pool_percent=ratio) if g is draft else g for g in groups]
 
 
 def _select_layout_policy(layers: Iterable[KVCacheLayerConfig]):
@@ -405,10 +505,22 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
     def _place_disjoint_pools(self, vllm_config, groups, pools, num_blocks):
         build_pool = super().get_kv_cache_config_from_groups
-        configs = [build_pool(vllm_config, pool, num_blocks) for pool in pools]
-        assert all(config.num_blocks == num_blocks for config in configs)
+        expanded = pools[-1][0].manager_cls is DSparkWindowManager and pools[-1][0].draft_pool_percent != 100
+        counts = [num_blocks] * len(pools)
+        if expanded:
+            counts[-1] = pools[-1][0].draft_blocks(num_blocks)
+        configs = [build_pool(vllm_config, pool, count) for pool, count in zip(pools, counts)]
+        assert all(config.num_blocks == count for config, count in zip(configs, counts))
         pool_sizes = [max(tensor.size for tensor in config.kv_cache_tensors) for config in configs]
         size = sum(pool_sizes)
+        config_cls = KVCacheConfig
+        if expanded:
+            # Reserve the fractional page at the tail. Only expose complete pages.
+            budget = num_blocks * self._get_native_pool_bytes_per_block(vllm_config, groups)
+            if size > budget:
+                raise ValueError("DSpark pool placement exceeds planned KV memory")
+            size = budget
+            config_cls = _DSparkCacheConfig
         tensors: list[KVCacheTensor] = []
         offset = 0
         for config, pool_size in zip(configs, pool_sizes):
@@ -416,7 +528,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 replace(tensor, size=size, offset=offset + tensor.offset) for tensor in config.kv_cache_tensors
             )
             offset += pool_size
-        return KVCacheConfig(
+        return config_cls(
             num_blocks=num_blocks,
             kv_cache_tensors=tensors,
             kv_cache_groups=groups,
@@ -457,7 +569,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_step5_groups(kv_cache_groups):
             return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_disjoint_pools(vllm_config, native_groups)) is not None:
-            return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
+            sizes = [_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools]
+            if pools[-1][0].manager_cls is DSparkWindowManager:
+                sizes[-1] = cdiv(sizes[-1] * pools[-1][0].draft_pool_percent, 100)
+            return sum(sizes)
         if is_deepseek_v41_cache(kv_cache_groups):
             return get_deepseek_v41_pool_bytes_per_block(kv_cache_groups)
         if _get_glm5_next_cache_layout(kv_cache_groups) is not None:

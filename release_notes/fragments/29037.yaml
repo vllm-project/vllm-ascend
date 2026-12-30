@@ -9,4 +9,6 @@ entries:
       For local serving or Mooncake pull transfers with LBHNC, TP1 and PP1 on
       both sides, set `dspark_independent_block_pool` to `true`
       on its own to isolate draft allocations and prefix-cache eviction
-      while retaining the native draft block size.
+      while retaining the native draft block size. Mooncake pull decode workers
+      can reserve more draft blocks within the same KV memory budget when the
+      sliding window would otherwise limit concurrency.

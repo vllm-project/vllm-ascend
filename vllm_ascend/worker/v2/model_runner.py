@@ -507,13 +507,13 @@ class NPUModelRunner(GPUModelRunner):
 
             groups, layers = prepare_hisparse_zero_views(groups, layers)
 
-        def build_zeroer(selected):
+        def build_zeroer(selected, capacity=num_blocks):
             return AscendV2KVBlockZeroer(
                 self.device,
                 attn_groups_iter=selected,
                 kernel_block_sizes=self.kernel_block_sizes,
                 static_forward_context=layers,
-                num_blocks=num_blocks,
+                num_blocks=capacity,
                 excluded_cache_components=excluded_cache_components,
             )
 
@@ -525,7 +525,10 @@ class NPUModelRunner(GPUModelRunner):
         if private_ids:
             self.kv_block_zeroer = DSparkBlockZeroer(
                 build_zeroer([g for g in groups if g.kv_cache_group_id not in private_ids]),
-                build_zeroer([g for g in groups if g.kv_cache_group_id in private_ids]),
+                build_zeroer(
+                    [g for g in groups if g.kv_cache_group_id in private_ids],
+                    self.kv_cache_config.num_blocks_per_group(num_blocks)[next(iter(private_ids))],
+                ),
             )
             return
         zeroer = build_zeroer(groups)
