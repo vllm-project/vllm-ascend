@@ -1387,6 +1387,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     self,
                     ssm_state,
                     decode_state_indices,
+                    tag="non_spec_decode",
                 )
             if split_conv:
                 assert decode_conv_qkv is not None
@@ -1446,8 +1447,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_has_initial_state is not None
             assert a_non_spec is not None
             assert b_non_spec is not None
-            if getattr(self, "use_gdn_fused_replayssm", False) and bool(prefill_has_initial_state.any()):
-                gdn_fused_replayssm_flush_slots(self, ssm_state, prefill_state_indices)
+            if getattr(self, "use_gdn_fused_replayssm", False):
+                gdn_fused_replayssm_flush_slots(
+                    self,
+                    ssm_state,
+                    prefill_state_indices,
+                    active_mask=prefill_has_initial_state,
+                    tag="resumed_prefill",
+                )
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]

@@ -10,6 +10,7 @@ import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
 from vllm_ascend.attention.gdn_fused_replayssm_state import gdn_fused_replayssm_record_commit
+from vllm_ascend.models.qwen_gdn_recoverssm import uses_gdn_fused_replayssm
 from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
@@ -421,7 +422,7 @@ class GDNRecoverSSMCommitContext:
 
 def prepare_gdn_recoverssm(vllm_config: Any, kv_cache_config: Any) -> None:
     """Bind the final GDN cache views while the worker warmup registry is active."""
-    if not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
+    if uses_gdn_fused_replayssm(vllm_config) or not gdn_ops.uses_tilelang_gdn_recovery(vllm_config):
         return
     forward_ctx = vllm_config.compilation_config.static_forward_context
     window = int(vllm_config.speculative_config.num_speculative_tokens) + 1

@@ -48,6 +48,7 @@ from vllm_ascend.ascend_config import (
     LogFileConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
+    ReplaySSMConfig,
     RlConfig,
     SchedulerConfig,
     SharedEngramConfig,
@@ -3557,3 +3558,35 @@ class TestEplbConfig(TestBase):
 
         self.assertEqual(ascend_config.eplb_config, EplbConfig(load_collection_phase="prefill"))
         self.assertEqual(test_vllm_config.additional_config, additional_config)
+
+
+class TestReplaySSMConfig(TestBase):
+    def test_defaults_and_explicit_values(self):
+        defaults = ReplaySSMConfig()
+        self.assertFalse(defaults.fused_modeb)
+        self.assertIsNone(defaults.max_compact_slots)
+
+        custom = ReplaySSMConfig(fused_modeb="true", max_compact_slots=64)  # type: ignore[arg-type]
+        self.assertTrue(custom.fused_modeb)
+        self.assertEqual(custom.max_compact_slots, 64)
+
+        string_false = ReplaySSMConfig(fused_modeb="false")  # type: ignore[arg-type]
+        self.assertFalse(string_false.fused_modeb)
+
+    def test_forbids_unknown_key_and_invalid_slots(self):
+        with self.assertRaises(ValidationError):
+            ReplaySSMConfig(unknown_key=True)  # type: ignore[call-arg]
+        with self.assertRaises(ValidationError):
+            ReplaySSMConfig(max_compact_slots=0)
+
+    def test_init_ascend_config_accepts_replayssm_config(self):
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "replayssm_config": {"fused_modeb": True, "max_compact_slots": 128},
+        }
+        self.addCleanup(clear_ascend_config)
+        with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
+            ascend_config = init_ascend_config(test_vllm_config)
+
+        self.assertTrue(ascend_config.replayssm_config.fused_modeb)
+        self.assertEqual(ascend_config.replayssm_config.max_compact_slots, 128)

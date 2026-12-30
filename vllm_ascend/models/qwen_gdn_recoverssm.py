@@ -57,17 +57,25 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     )
 
 
+def _parse_bool_option(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
 def get_gdn_fused_replayssm_options(vllm_config: "VllmConfig | None") -> dict[str, Any]:
     """Read optional Fused Mode B ReplaySSM settings without worker imports."""
     additional = getattr(vllm_config, "additional_config", None) if vllm_config is not None else None
     replay_cfg = additional.get("replayssm_config", {}) if isinstance(additional, dict) else {}
-    if not isinstance(replay_cfg, dict):
-        replay_cfg = {}
-    max_compact_slots = replay_cfg.get("max_compact_slots", None)
-    if max_compact_slots is not None:
-        max_compact_slots = int(max_compact_slots)
+    if isinstance(replay_cfg, dict):
+        raw_max_compact_slots = replay_cfg.get("max_compact_slots", None)
+        raw_fused_modeb = replay_cfg.get("fused_modeb", False)
+    else:
+        raw_max_compact_slots = getattr(replay_cfg, "max_compact_slots", None)
+        raw_fused_modeb = getattr(replay_cfg, "fused_modeb", False)
+    max_compact_slots = int(raw_max_compact_slots) if raw_max_compact_slots is not None else None
     env_fused = os.environ.get("VLLM_ASCEND_GDN_FUSED_REPLAYSSM", "0").strip().lower() in ("1", "true")
-    fused_modeb = bool(replay_cfg.get("fused_modeb", False)) or env_fused
+    fused_modeb = _parse_bool_option(raw_fused_modeb) or env_fused
     return {
         "max_compact_slots": max_compact_slots,
         "fused_modeb": fused_modeb,
@@ -165,6 +173,13 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM TP size must divide key and value heads")
     if hf.linear_num_key_heads < 1 or hf.linear_num_value_heads % hf.linear_num_key_heads:
         raise ValueError("Qwen GDN RecoverSSM requires integral GQA")
+    if uses_gdn_fused_replayssm(config):
+        if spec.num_speculative_tokens + 1 > 32:
+            raise ValueError("Qwen GDN Fused ReplaySSM requires num_speculative_tokens + 1 <= 32")
+        if hf.linear_key_head_dim > 512 or hf.linear_value_head_dim > 512:
+            raise ValueError("Qwen GDN Fused ReplaySSM requires key/value head dims <= 512")
+        if transfer is not None:
+            raise ValueError("Qwen GDN Fused ReplaySSM does not support PD KV transfer connectors")
 
 
 def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.dtype, ...]:

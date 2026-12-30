@@ -25,6 +25,8 @@ from vllm.triton_utils import tl, triton
 
 from vllm_ascend.models.qwen_gdn_recoverssm import get_gdn_fused_replayssm_options
 
+_META_BLOCK_SIZE = 256
+
 
 def _get_fused_replayssm_op():
     try:
@@ -58,25 +60,48 @@ def _as_contig_i32(t: torch.Tensor) -> torch.Tensor:
 
 @triton.jit
 def _fused_step_meta_kernel(
-    state_indices_ptr, query_start_loc_ptr,
-    slot_to_buf_ptr, slot_prev_acc_ptr, slot_prev_bank_ptr,
-    ssm_idx_out_ptr, buf_idx_out_ptr, seq_len_out_ptr, prev_acc_out_ptr, prev_bank_out_ptr,
+    state_indices_ptr,
+    query_start_loc_ptr,
+    active_mask_ptr,
+    slot_to_buf_ptr,
+    slot_prev_acc_ptr,
+    slot_prev_bank_ptr,
+    ssm_idx_out_ptr,
+    buf_idx_out_ptr,
+    seq_len_out_ptr,
+    prev_acc_out_ptr,
+    prev_bank_out_ptr,
     n_seqs,
-    USE_COMPACT_MAP: tl.constexpr, IS_FLUSH: tl.constexpr, NULL_BLOCK_ID: tl.constexpr, BLOCK: tl.constexpr,
+    NUM_KV_BLOCKS: tl.constexpr,
+    NUM_BUF_SLOTS: tl.constexpr,
+    USE_COMPACT_MAP: tl.constexpr,
+    IS_FLUSH: tl.constexpr,
+    HAS_ACTIVE_MASK: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     """Build verify-step or flush-only metadata on device (ACLGraph-safe, zero D2H)."""
-    offs = tl.arange(0, BLOCK)
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_seqs
     s_idx = tl.load(state_indices_ptr + offs, mask=mask, other=NULL_BLOCK_ID).to(tl.int64)
-    valid_state = mask & (s_idx > NULL_BLOCK_ID)
-    buf_idx = tl.load(slot_to_buf_ptr + s_idx, mask=valid_state, other=NULL_BLOCK_ID).to(tl.int64) if USE_COMPACT_MAP else tl.where(valid_state, s_idx, NULL_BLOCK_ID)
-    valid_buf = valid_state & (buf_idx > NULL_BLOCK_ID)
+    valid_state = mask & (s_idx > NULL_BLOCK_ID) & (s_idx < NUM_KV_BLOCKS)
+    buf_idx = (
+        tl.load(slot_to_buf_ptr + s_idx, mask=valid_state, other=NULL_BLOCK_ID).to(tl.int64)
+        if USE_COMPACT_MAP
+        else tl.where(valid_state, s_idx, NULL_BLOCK_ID)
+    )
+    valid_buf = valid_state & (buf_idx > NULL_BLOCK_ID) & (buf_idx < NUM_BUF_SLOTS)
 
     prev_acc = tl.load(slot_prev_acc_ptr + buf_idx, mask=valid_buf, other=0).to(tl.int32)
     prev_bank = tl.load(slot_prev_bank_ptr + buf_idx, mask=valid_buf, other=0).to(tl.int32)
 
     if IS_FLUSH:
-        active = valid_buf & (prev_acc > 0)
+        if HAS_ACTIVE_MASK:
+            req_active = tl.load(active_mask_ptr + offs, mask=mask, other=0).to(tl.int32) != 0
+            active = valid_buf & req_active & (prev_acc > 0)
+        else:
+            active = valid_buf & (prev_acc > 0)
         seq_len = tl.zeros((BLOCK,), dtype=tl.int32)
         tl.store(slot_prev_acc_ptr + buf_idx, 0, mask=active)
     else:
@@ -95,24 +120,57 @@ def _fused_step_meta_kernel(
 
 @triton.jit
 def _fused_record_commit_kernel(
-    state_indices_ptr, commit_lens_ptr,
-    slot_to_buf_ptr, slot_prev_acc_ptr, slot_prev_bank_ptr,
+    state_indices_ptr,
+    commit_lens_ptr,
+    slot_to_buf_ptr,
+    slot_prev_acc_ptr,
+    slot_prev_bank_ptr,
     n_seqs,
-    MAX_WINDOW: tl.constexpr, USE_COMPACT_MAP: tl.constexpr, NULL_BLOCK_ID: tl.constexpr, BLOCK: tl.constexpr,
+    NUM_KV_BLOCKS: tl.constexpr,
+    NUM_BUF_SLOTS: tl.constexpr,
+    MAX_WINDOW: tl.constexpr,
+    USE_COMPACT_MAP: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     """O(1) post-sample commit: store accepted count and flip bank for next step's fused Prev-Commit."""
-    offs = tl.arange(0, BLOCK)
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_seqs
     s_idx = tl.load(state_indices_ptr + offs, mask=mask, other=NULL_BLOCK_ID).to(tl.int64)
-    valid_state = mask & (s_idx > NULL_BLOCK_ID)
-    buf_idx = tl.load(slot_to_buf_ptr + s_idx, mask=valid_state, other=NULL_BLOCK_ID).to(tl.int64) if USE_COMPACT_MAP else tl.where(valid_state, s_idx, NULL_BLOCK_ID)
-    valid_buf = valid_state & (buf_idx > NULL_BLOCK_ID)
+    valid_state = mask & (s_idx > NULL_BLOCK_ID) & (s_idx < NUM_KV_BLOCKS)
+    buf_idx = (
+        tl.load(slot_to_buf_ptr + s_idx, mask=valid_state, other=NULL_BLOCK_ID).to(tl.int64)
+        if USE_COMPACT_MAP
+        else tl.where(valid_state, s_idx, NULL_BLOCK_ID)
+    )
+    valid_buf = valid_state & (buf_idx > NULL_BLOCK_ID) & (buf_idx < NUM_BUF_SLOTS)
 
     acc = tl.minimum(tl.maximum(tl.load(commit_lens_ptr + offs, mask=valid_buf, other=0).to(tl.int32), 0), MAX_WINDOW)
     old_bank = tl.load(slot_prev_bank_ptr + buf_idx, mask=valid_buf, other=0).to(tl.int32)
     new_bank = tl.where(acc > 0, 1 - (old_bank & 1), old_bank & 1)
     tl.store(slot_prev_acc_ptr + buf_idx, acc, mask=valid_buf)
     tl.store(slot_prev_bank_ptr + buf_idx, new_bank, mask=valid_buf)
+
+
+@triton.jit
+def _fused_reset_prefill_kernel(
+    buf_indices_ptr,
+    slot_prev_acc_ptr,
+    slot_prev_bank_ptr,
+    n_seqs,
+    NUM_BUF_SLOTS: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Device-only reset of pending cursors for prefilled slots (zero D2H)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_seqs
+    buf_idx = tl.load(buf_indices_ptr + offs, mask=mask, other=NULL_BLOCK_ID).to(tl.int64)
+    valid = mask & (buf_idx > NULL_BLOCK_ID) & (buf_idx < NUM_BUF_SLOTS)
+    tl.store(slot_prev_acc_ptr + buf_idx, 0, mask=valid)
+    tl.store(slot_prev_bank_ptr + buf_idx, 0, mask=valid)
 
 
 @dataclass
@@ -150,12 +208,11 @@ class GDNFusedReplaySSMCoordinator:
         self.use_compact_map = compact_total < self.num_kv_blocks
         self.num_buf_slots = compact_total
 
+        # In compact mode, unmapped slots stay at null_block_id (0) so they never
+        # silently alias active requests via colliding modulo hashes.
         self.slot_to_buf = torch.zeros((self.num_kv_blocks,), dtype=torch.int32, device=device)
         if not self.use_compact_map:
             self.slot_to_buf.copy_(torch.arange(self.num_kv_blocks, dtype=torch.int32, device=device))
-        elif self.num_kv_blocks > 1:
-            ids = torch.arange(1, self.num_kv_blocks, dtype=torch.int32, device=device)
-            self.slot_to_buf[1:] = ((ids - 1) % (self.num_buf_slots - 1)) + 1
 
         self.slot_prev_acc = torch.zeros((self.num_buf_slots,), dtype=torch.int32, device=device)
         self.slot_prev_bank = torch.zeros((self.num_buf_slots,), dtype=torch.int32, device=device)
@@ -163,23 +220,18 @@ class GDNFusedReplaySSMCoordinator:
         self._state_to_buf_host: OrderedDict[int, int] = OrderedDict()
         self._free_bufs: list[int] = list(range(self.num_buf_slots - 1, 0, -1))
 
-        # Static per-(leader_key, batch_size) buffers for ACLGraph pointer stability,
-        # keyed by state_indices.data_ptr() so multiple hybrid KV groups never alias.
-        self._step_bufs: dict[tuple[str, int], _FusedStepSnapshot] = {}
+        # Static per-(tag, batch_size) buffers for ACLGraph pointer stability,
+        # driven deterministically by the coordinator's leader layer.
+        self._step_bufs: dict[int, _FusedStepSnapshot] = {}
         self._flush_bufs: dict[tuple[str, int], _FusedStepSnapshot] = {}
-        self._group_leaders: dict[int, str] = {}
-        self._flush_leaders: dict[int, str] = {}
-        self._current_steps: dict[int, _FusedStepSnapshot] = {}
-        self._current_flushes: dict[int, _FusedStepSnapshot] = {}
+        self._current_verify: _FusedStepSnapshot | None = None
+        self._current_flushes: dict[str, _FusedStepSnapshot] = {}
         self._leader_layer_key: str | None = None
-        self._last_prefill_ptrs: set[int] = set()
+        self._layer_states: dict[str, GDNFusedReplaySSMLayerState] = {}
         self._verify_steps = self._commit_steps = self._flush_steps = 0
 
-    def _get_meta_buffers(
-        self, cache: dict[tuple[str, int], _FusedStepSnapshot], leader_key: str, batch_size: int
-    ) -> _FusedStepSnapshot:
-        key = (leader_key, batch_size)
-        snap = cache.get(key)
+    def _get_step_buffers(self, batch_size: int) -> _FusedStepSnapshot:
+        snap = self._step_bufs.get(batch_size)
         if snap is None:
             snap = _FusedStepSnapshot(
                 ssm_state_indices=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
@@ -188,117 +240,238 @@ class GDNFusedReplaySSMCoordinator:
                 prev_accepted=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
                 prev_bank=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
             )
-            cache[key] = snap
+            self._step_bufs[batch_size] = snap
         return snap
 
-    def register_layer(self, layer_key: str) -> None:
+    def _get_flush_buffers(self, tag: str, batch_size: int) -> _FusedStepSnapshot:
+        key = (tag, batch_size)
+        snap = self._flush_bufs.get(key)
+        if snap is None:
+            snap = _FusedStepSnapshot(
+                ssm_state_indices=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
+                buf_state_indices=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
+                actual_seq_lengths=torch.zeros((batch_size,), dtype=torch.int32, device=self.device),
+                prev_accepted=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
+                prev_bank=torch.empty((batch_size,), dtype=torch.int32, device=self.device),
+            )
+            self._flush_bufs[key] = snap
+        return snap
+
+    def register_layer(self, layer_key: str, layer_state: GDNFusedReplaySSMLayerState | None = None) -> None:
         if self._leader_layer_key is None:
             self._leader_layer_key = layer_key
+        if layer_state is not None:
+            self._layer_states[layer_key] = layer_state
+
+    def unregister_layer(self, layer_key: str) -> bool:
+        self._layer_states.pop(layer_key, None)
+        if self._leader_layer_key == layer_key:
+            self._leader_layer_key = next(iter(self._layer_states), None)
+        return len(self._layer_states) == 0
+
+    def _flush_evicted_states(self, evicted_states: list[int]) -> None:
+        """Materialize pending deltas of evicted compact slots across all layers before reuse."""
+        if not evicted_states or not self._layer_states:
+            return
+        evict_t = torch.tensor(evicted_states, dtype=torch.int32, device=self.device)
+        ordered_layers = list(self._layer_states.values())
+        if self._leader_layer_key in self._layer_states:
+            leader = self._layer_states[self._leader_layer_key]
+            ordered_layers = [leader] + [ls for ls in ordered_layers if ls is not leader]
+        for ls in ordered_layers:
+            if ls._bound_ssm_state is not None:
+                ls.flush_slots(ls._bound_ssm_state, evict_t, tag="__evict__")
 
     def map_and_reset_prefill(self, state_indices: torch.Tensor) -> None:
         """Assign compact slots for prefilled state indices and reset pending cursors."""
-        if state_indices.numel() == 0:
+        batch_size = int(state_indices.numel())
+        if batch_size == 0:
             return
         if not self.use_compact_map:
             buf_i32 = _as_contig_i32(state_indices)
-        else:
-            assigned_bufs: list[int] = []
-            updates_state: list[int] = []
-            updates_buf: list[int] = []
-            for s_int in (int(x) for x in state_indices.detach().to("cpu", non_blocking=False).tolist()):
-                if s_int <= self.null_block_id or s_int >= self.num_kv_blocks:
-                    assigned_bufs.append(self.null_block_id)
-                    continue
-                existing = self._state_to_buf_host.get(s_int)
-                if existing is not None:
-                    self._state_to_buf_host.move_to_end(s_int)
-                    assigned_bufs.append(existing)
-                    continue
-                if self._free_bufs:
-                    buf_id = self._free_bufs.pop()
-                else:
-                    evicted_state, buf_id = self._state_to_buf_host.popitem(last=False)
-                    updates_state.append(evicted_state)
-                    updates_buf.append(self.null_block_id)
-                self._state_to_buf_host[s_int] = buf_id
-                updates_state.append(s_int)
-                updates_buf.append(buf_id)
-                assigned_bufs.append(buf_id)
-
-            if updates_state:
-                self.slot_to_buf.index_copy_(
-                    0,
-                    torch.tensor(updates_state, dtype=torch.int64, device=self.device),
-                    torch.tensor(updates_buf, dtype=torch.int32, device=self.device),
-                )
-            buf_i32 = torch.tensor(assigned_bufs, dtype=torch.int32, device=self.device)
-
-        valid = buf_i32 > self.null_block_id
-        if bool(valid.any()):
-            v_idx = buf_i32[valid].long()
-            self.slot_prev_acc.index_fill_(0, v_idx, 0)
-            self.slot_prev_bank.index_fill_(0, v_idx, 0)
-
-    def _prepare_meta(
-        self,
-        layer_key: str,
-        state_indices: torch.Tensor,
-        query_start_loc: torch.Tensor | None,
-        *,
-        is_flush: bool,
-    ) -> _FusedStepSnapshot:
-        self.register_layer(layer_key)
-        if not is_flush:
-            self._last_prefill_ptrs.clear()
-        batch_size = int(state_indices.numel())
-        ptr = int(state_indices.data_ptr())
-        leaders = self._flush_leaders if is_flush else self._group_leaders
-        current = self._current_flushes if is_flush else self._current_steps
-        buf_cache = self._flush_bufs if is_flush else self._step_bufs
-
-        leader_key = leaders.setdefault(ptr, layer_key)
-        cached = current.get(ptr)
-        if layer_key != leader_key and cached is not None and cached.ssm_state_indices.shape[0] == batch_size:
-            return cached
-
-        if self._leader_layer_key == layer_key:
-            if is_flush:
-                self._flush_steps += 1
-            else:
-                self._verify_steps += 1
-        snap = self._get_meta_buffers(buf_cache, leader_key, batch_size)
-        if batch_size > 0:
-            s_i32 = _as_contig_i32(state_indices)
-            qsl_i32 = s_i32 if is_flush else _as_contig_i32(query_start_loc[: batch_size + 1])  # type: ignore[index]
-            _fused_step_meta_kernel[(1,)](
-                s_i32, qsl_i32, self.slot_to_buf, self.slot_prev_acc, self.slot_prev_bank,
-                snap.ssm_state_indices, snap.buf_state_indices, snap.actual_seq_lengths,
-                snap.prev_accepted, snap.prev_bank, batch_size,
-                USE_COMPACT_MAP=self.use_compact_map, IS_FLUSH=is_flush,
-                NULL_BLOCK_ID=self.null_block_id, BLOCK=max(16, triton.next_power_of_2(batch_size)),
+            _fused_reset_prefill_kernel[(triton.cdiv(batch_size, _META_BLOCK_SIZE),)](
+                buf_i32,
+                self.slot_prev_acc,
+                self.slot_prev_bank,
+                batch_size,
+                NUM_BUF_SLOTS=self.num_buf_slots,
+                NULL_BLOCK_ID=self.null_block_id,
+                BLOCK=_META_BLOCK_SIZE,
             )
-        current[ptr] = snap
-        return snap
+            return
+
+        # Compact mode (eager prefill only): allocate/reuse compact buffer IDs.
+        # Flush any evicted slots across all layers BEFORE overwriting slot_to_buf
+        # so pending accepted deltas are never dropped, and deduplicate index_copy_ keys.
+        req_states = [int(x) for x in state_indices.detach().to("cpu", non_blocking=False).tolist()]
+        valid_unique: list[int] = []
+        seen_req: set[int] = set()
+        for s_int in req_states:
+            if self.null_block_id < s_int < self.num_kv_blocks and s_int not in seen_req:
+                seen_req.add(s_int)
+                valid_unique.append(s_int)
+        if not valid_unique:
+            return
+
+        # First determine which existing entries must be evicted (excluding slots in this batch).
+        need_new = [s for s in valid_unique if s not in self._state_to_buf_host]
+        num_evict = max(0, len(need_new) - len(self._free_bufs))
+        evicted_pairs: list[tuple[int, int]] = []
+        if num_evict > 0:
+            for s_cand, b_cand in list(self._state_to_buf_host.items()):
+                if s_cand in seen_req:
+                    continue
+                evicted_pairs.append((s_cand, b_cand))
+                if len(evicted_pairs) >= num_evict:
+                    break
+            if evicted_pairs:
+                self._flush_evicted_states([s for s, _ in evicted_pairs])
+                for s_ev, b_ev in evicted_pairs:
+                    self._state_to_buf_host.pop(s_ev, None)
+                    self._free_bufs.append(b_ev)
+
+        updates_map: dict[int, int] = {s_ev: self.null_block_id for s_ev, _ in evicted_pairs}
+        assigned_bufs: list[int] = []
+        for s_int in valid_unique:
+            existing = self._state_to_buf_host.get(s_int)
+            if existing is not None:
+                self._state_to_buf_host.move_to_end(s_int)
+                assigned_bufs.append(existing)
+                continue
+            if not self._free_bufs:
+                raise RuntimeError(
+                    f"GDN Fused ReplaySSM compact buffer exhausted: batch requires {len(valid_unique)} "
+                    f"unique slots but only {self.num_buf_slots - 1} compact slots are configured. "
+                    "Increase additional_config.replayssm_config.max_compact_slots."
+                )
+            buf_id = self._free_bufs.pop()
+            self._state_to_buf_host[s_int] = buf_id
+            updates_map[s_int] = buf_id
+            assigned_bufs.append(buf_id)
+
+        if updates_map:
+            self.slot_to_buf.index_copy_(
+                0,
+                torch.tensor(list(updates_map.keys()), dtype=torch.int64, device=self.device),
+                torch.tensor(list(updates_map.values()), dtype=torch.int32, device=self.device),
+            )
+
+        if assigned_bufs:
+            buf_i32 = torch.tensor(assigned_bufs, dtype=torch.int32, device=self.device)
+            n_buf = len(assigned_bufs)
+            _fused_reset_prefill_kernel[(triton.cdiv(n_buf, _META_BLOCK_SIZE),)](
+                buf_i32,
+                self.slot_prev_acc,
+                self.slot_prev_bank,
+                n_buf,
+                NUM_BUF_SLOTS=self.num_buf_slots,
+                NULL_BLOCK_ID=self.null_block_id,
+                BLOCK=_META_BLOCK_SIZE,
+            )
 
     def prepare_verify_step(
         self, layer_key: str, state_indices: torch.Tensor, query_start_loc: torch.Tensor
     ) -> _FusedStepSnapshot:
-        return self._prepare_meta(layer_key, state_indices, query_start_loc, is_flush=False)
+        self.register_layer(layer_key)
+        batch_size = int(state_indices.numel())
+        is_leader = layer_key == self._leader_layer_key
+        if not is_leader and self._current_verify is not None and self._current_verify.ssm_state_indices.shape[0] == batch_size:
+            return self._current_verify
 
-    def prepare_flush_step(self, layer_key: str, state_indices: torch.Tensor) -> _FusedStepSnapshot:
-        return self._prepare_meta(layer_key, state_indices, None, is_flush=True)
+        if is_leader:
+            self._verify_steps += 1
+        snap = self._get_step_buffers(batch_size)
+        if batch_size > 0:
+            s_i32 = _as_contig_i32(state_indices)
+            qsl_i32 = _as_contig_i32(query_start_loc[: batch_size + 1])
+            _fused_step_meta_kernel[(triton.cdiv(batch_size, _META_BLOCK_SIZE),)](
+                s_i32,
+                qsl_i32,
+                s_i32,
+                self.slot_to_buf,
+                self.slot_prev_acc,
+                self.slot_prev_bank,
+                snap.ssm_state_indices,
+                snap.buf_state_indices,
+                snap.actual_seq_lengths,
+                snap.prev_accepted,
+                snap.prev_bank,
+                batch_size,
+                NUM_KV_BLOCKS=self.num_kv_blocks,
+                NUM_BUF_SLOTS=self.num_buf_slots,
+                USE_COMPACT_MAP=self.use_compact_map,
+                IS_FLUSH=False,
+                HAS_ACTIVE_MASK=False,
+                NULL_BLOCK_ID=self.null_block_id,
+                BLOCK=_META_BLOCK_SIZE,
+            )
+        self._current_verify = snap
+        return snap
+
+    def prepare_flush_step(
+        self,
+        layer_key: str,
+        state_indices: torch.Tensor,
+        *,
+        active_mask: torch.Tensor | None = None,
+        tag: str = "default",
+    ) -> _FusedStepSnapshot:
+        self.register_layer(layer_key)
+        batch_size = int(state_indices.numel())
+        is_leader = layer_key == self._leader_layer_key
+        cached = self._current_flushes.get(tag)
+        if not is_leader and cached is not None and cached.ssm_state_indices.shape[0] == batch_size:
+            return cached
+
+        if is_leader:
+            self._flush_steps += 1
+        snap = self._get_flush_buffers(tag, batch_size)
+        if batch_size > 0:
+            s_i32 = _as_contig_i32(state_indices)
+            has_mask = active_mask is not None
+            mask_i32 = _as_contig_i32(active_mask[:batch_size]) if has_mask else s_i32
+            _fused_step_meta_kernel[(triton.cdiv(batch_size, _META_BLOCK_SIZE),)](
+                s_i32,
+                s_i32,
+                mask_i32,
+                self.slot_to_buf,
+                self.slot_prev_acc,
+                self.slot_prev_bank,
+                snap.ssm_state_indices,
+                snap.buf_state_indices,
+                snap.actual_seq_lengths,
+                snap.prev_accepted,
+                snap.prev_bank,
+                batch_size,
+                NUM_KV_BLOCKS=self.num_kv_blocks,
+                NUM_BUF_SLOTS=self.num_buf_slots,
+                USE_COMPACT_MAP=self.use_compact_map,
+                IS_FLUSH=True,
+                HAS_ACTIVE_MASK=has_mask,
+                NULL_BLOCK_ID=self.null_block_id,
+                BLOCK=_META_BLOCK_SIZE,
+            )
+        self._current_flushes[tag] = snap
+        return snap
 
     def record_commit(self, state_indices: torch.Tensor, commit_lens: torch.Tensor) -> None:
         batch_size = int(state_indices.numel())
         if batch_size == 0:
             return
-        self._last_prefill_ptrs.clear()
         self._commit_steps += 1
-        _fused_record_commit_kernel[(1,)](
-            _as_contig_i32(state_indices), _as_contig_i32(commit_lens[:batch_size]),
-            self.slot_to_buf, self.slot_prev_acc, self.slot_prev_bank, batch_size,
-            MAX_WINDOW=self.window_len, USE_COMPACT_MAP=self.use_compact_map,
-            NULL_BLOCK_ID=self.null_block_id, BLOCK=max(16, triton.next_power_of_2(batch_size)),
+        _fused_record_commit_kernel[(triton.cdiv(batch_size, _META_BLOCK_SIZE),)](
+            _as_contig_i32(state_indices),
+            _as_contig_i32(commit_lens[:batch_size]),
+            self.slot_to_buf,
+            self.slot_prev_acc,
+            self.slot_prev_bank,
+            batch_size,
+            NUM_KV_BLOCKS=self.num_kv_blocks,
+            NUM_BUF_SLOTS=self.num_buf_slots,
+            MAX_WINDOW=self.window_len,
+            USE_COMPACT_MAP=self.use_compact_map,
+            NULL_BLOCK_ID=self.null_block_id,
+            BLOCK=_META_BLOCK_SIZE,
         )
 
 
@@ -315,12 +488,14 @@ class GDNFusedReplaySSMLayerState:
         head_k_dim: int,
         head_v_dim: int,
         device: torch.device,
+        bound_ssm_state: torch.Tensor | None = None,
     ) -> None:
         self.layer_key = layer_key
         self.coordinator = coordinator
         self.num_k_heads, self.num_v_heads = int(num_k_heads), int(num_v_heads)
         self.head_k_dim, self.head_v_dim = int(head_k_dim), int(head_v_dim)
         self.device = device
+        self._bound_ssm_state = bound_ssm_state
 
         slots, w = coordinator.num_buf_slots, coordinator.window_len
         self.d_window = torch.zeros((slots, 2, self.num_v_heads, w, self.head_v_dim), dtype=torch.float16, device=device)
@@ -332,26 +507,46 @@ class GDNFusedReplaySSMLayerState:
         self._flush_v = torch.zeros((1, self.num_v_heads, self.head_v_dim), dtype=torch.bfloat16, device=device)
         self._flush_beta = torch.zeros((1, self.num_v_heads), dtype=torch.bfloat16, device=device)
         self._flush_g = torch.zeros((1, self.num_v_heads), dtype=torch.float32, device=device)
-        coordinator.register_layer(layer_key)
+        coordinator.register_layer(layer_key, self)
 
-    def on_prefill(self, prefill_state_indices: torch.Tensor) -> None:
+    def on_prefill(self, prefill_state_indices: torch.Tensor, ssm_state: torch.Tensor | None = None) -> None:
+        if ssm_state is not None:
+            self._bound_ssm_state = ssm_state
         if prefill_state_indices.numel() == 0:
             return
-        ptr = int(prefill_state_indices.data_ptr())
-        if ptr not in self.coordinator._last_prefill_ptrs:
-            self.coordinator._last_prefill_ptrs.add(ptr)
+        if self.layer_key == self.coordinator._leader_layer_key:
             self.coordinator.map_and_reset_prefill(prefill_state_indices)
 
-    def flush_slots(self, ssm_state: torch.Tensor, state_indices: torch.Tensor) -> None:
+    def flush_slots(
+        self,
+        ssm_state: torch.Tensor,
+        state_indices: torch.Tensor,
+        *,
+        active_mask: torch.Tensor | None = None,
+        tag: str = "default",
+    ) -> None:
+        self._bound_ssm_state = ssm_state
         if state_indices.numel() == 0:
             return
-        snap = self.coordinator.prepare_flush_step(self.layer_key, state_indices)
+        snap = self.coordinator.prepare_flush_step(
+            self.layer_key, state_indices, active_mask=active_mask, tag=tag
+        )
         _get_fused_replayssm_op()(
-            self._flush_q, self._flush_k, self._flush_v, self._flush_beta,
-            ssm_state, self.d_window, self.k_window, self.decay_window,
-            snap.actual_seq_lengths, snap.ssm_state_indices, snap.buf_state_indices,
-            snap.prev_accepted, snap.prev_bank,
-            g=self._flush_g, scale_value=float(self.head_k_dim) ** -0.5,
+            self._flush_q,
+            self._flush_k,
+            self._flush_v,
+            self._flush_beta,
+            ssm_state,
+            self.d_window,
+            self.k_window,
+            self.decay_window,
+            snap.actual_seq_lengths,
+            snap.ssm_state_indices,
+            snap.buf_state_indices,
+            snap.prev_accepted,
+            snap.prev_bank,
+            g=self._flush_g,
+            scale_value=float(self.head_k_dim) ** -0.5,
         )
 
     def run_fused_verify(
@@ -370,10 +565,12 @@ class GDNFusedReplaySSMLayerState:
         scale: float | None = None,
         use_qk_l2norm_in_kernel: bool = True,
     ) -> torch.Tensor:
+        self._bound_ssm_state = ssm_state
         num_tokens = int(v.shape[1])
         if num_tokens == 0 or state_indices.numel() == 0:
             return torch.empty_like(v)
         snap = self.coordinator.prepare_verify_step(self.layer_key, state_indices, query_start_loc)
+        a_log_fp32 = A_log if A_log.dtype == torch.float32 else A_log.float()
         out = _get_fused_replayssm_op()(
             q.squeeze(0),
             k.squeeze(0),
@@ -389,9 +586,9 @@ class GDNFusedReplaySSMLayerState:
             snap.prev_accepted,
             snap.prev_bank,
             a=a.reshape(num_tokens, self.num_v_heads),
-            A_log=A_log,
+            A_log=a_log_fp32,
             dt_bias=dt_bias,
-            scale_value=float(self.head_k_dim ** -0.5 if scale is None else scale),
+            scale_value=float(self.head_k_dim**-0.5 if scale is None else scale),
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
@@ -399,7 +596,7 @@ class GDNFusedReplaySSMLayerState:
         return out.unsqueeze(0)
 
 
-_FUSED_COORDINATORS: dict[tuple[int, str, int, int, int], GDNFusedReplaySSMCoordinator] = {}
+_FUSED_COORDINATORS: dict[tuple[int, str, int, int], GDNFusedReplaySSMCoordinator] = {}
 _FUSED_LAYER_STATES: dict[int, GDNFusedReplaySSMLayerState] = {}
 
 
@@ -414,6 +611,17 @@ def _resolve_fused_max_active_slots(vllm_config: Any, num_kv_blocks: int) -> int
     return min(num_kv_blocks - 1, max(max_num_seqs * 4 + 32, 256))
 
 
+def _cleanup_layer_state(
+    layer_id: int,
+    layer_key: str,
+    coord_key: tuple[int, str, int, int],
+    coordinator: GDNFusedReplaySSMCoordinator,
+) -> None:
+    _FUSED_LAYER_STATES.pop(layer_id, None)
+    if coordinator.unregister_layer(layer_key) and _FUSED_COORDINATORS.get(coord_key) is coordinator:
+        _FUSED_COORDINATORS.pop(coord_key, None)
+
+
 def get_or_create_gdn_fused_replayssm_state(
     layer: Any, ssm_state: torch.Tensor, *, spec_query_len: int | None = None
 ) -> GDNFusedReplaySSMLayerState:
@@ -421,13 +629,16 @@ def get_or_create_gdn_fused_replayssm_state(
     num_kv_blocks = int(ssm_state.shape[0])
     state = _FUSED_LAYER_STATES.get(layer_id)
     if state is not None and state.device == ssm_state.device and state.coordinator.num_kv_blocks == num_kv_blocks:
+        state._bound_ssm_state = ssm_state
         return state
 
     vllm_config = getattr(layer, "vllm_config", None)
     if spec_query_len is None:
         spec_query_len = max(1, int(getattr(layer, "num_spec", 0) or 0) + 1)
     window_len = max(int(spec_query_len), 4)
-    coord_key = (id(vllm_config), str(ssm_state.device), num_kv_blocks, window_len, int(ssm_state.untyped_storage().data_ptr()))
+    # Key by (vllm_config, device, num_kv_blocks, window_len) — NOT per-layer storage data_ptr() —
+    # so all GDN layers sharing the same KV cache geometry share one O(1) coordinator.
+    coord_key = (id(vllm_config), str(ssm_state.device), num_kv_blocks, window_len)
     coordinator = _FUSED_COORDINATORS.get(coord_key)
     if coordinator is None:
         coordinator = GDNFusedReplaySSMCoordinator(
@@ -439,18 +650,20 @@ def get_or_create_gdn_fused_replayssm_state(
         _FUSED_COORDINATORS[coord_key] = coordinator
 
     tp_size = max(1, int(getattr(layer, "tp_size", 1)))
+    layer_key = str(getattr(layer, "prefix", f"layer_{layer_id}"))
     state = GDNFusedReplaySSMLayerState(
-        layer_key=str(getattr(layer, "prefix", f"layer_{layer_id}")),
+        layer_key=layer_key,
         coordinator=coordinator,
         num_k_heads=int(layer.num_k_heads) // tp_size,
         num_v_heads=int(layer.num_v_heads) // tp_size,
         head_k_dim=int(layer.head_k_dim),
         head_v_dim=int(layer.head_v_dim),
         device=ssm_state.device,
+        bound_ssm_state=ssm_state,
     )
     _FUSED_LAYER_STATES[layer_id] = state
     try:
-        finalize(layer, _FUSED_LAYER_STATES.pop, layer_id, None)
+        finalize(layer, _cleanup_layer_state, layer_id, layer_key, coord_key, coordinator)
     except TypeError:
         pass
     return state
@@ -462,28 +675,64 @@ def clear_gdn_fused_replayssm_registry() -> None:
 
 
 def gdn_fused_replayssm_on_prefill(layer: Any, ssm_state: torch.Tensor, prefill_state_indices: torch.Tensor) -> None:
-    get_or_create_gdn_fused_replayssm_state(layer, ssm_state).on_prefill(prefill_state_indices)
+    get_or_create_gdn_fused_replayssm_state(layer, ssm_state).on_prefill(prefill_state_indices, ssm_state)
 
 
-def gdn_fused_replayssm_flush_slots(layer: Any, ssm_state: torch.Tensor, state_indices: torch.Tensor) -> None:
-    get_or_create_gdn_fused_replayssm_state(layer, ssm_state).flush_slots(ssm_state, state_indices)
+def gdn_fused_replayssm_flush_slots(
+    layer: Any,
+    ssm_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    active_mask: torch.Tensor | None = None,
+    tag: str = "default",
+) -> None:
+    get_or_create_gdn_fused_replayssm_state(layer, ssm_state).flush_slots(
+        ssm_state, state_indices, active_mask=active_mask, tag=tag
+    )
 
 
 def gdn_fused_replayssm_run_verify(
-    layer: Any, A_log: torch.Tensor, a: torch.Tensor, b: torch.Tensor, dt_bias: torch.Tensor,
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *,
-    checkpoint_state: torch.Tensor, query_start_loc: torch.Tensor, state_indices: torch.Tensor,
-    spec_query_len: int, scale: float | None = None, use_qk_l2norm_in_kernel: bool = True,
+    layer: Any,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    checkpoint_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    state_indices: torch.Tensor,
+    spec_query_len: int,
+    scale: float | None = None,
+    use_qk_l2norm_in_kernel: bool = True,
 ) -> torch.Tensor:
-    return get_or_create_gdn_fused_replayssm_state(layer, checkpoint_state, spec_query_len=spec_query_len).run_fused_verify(
-        A_log=A_log, a=a, b=b, dt_bias=dt_bias, q=q, k=k, v=v,
-        ssm_state=checkpoint_state, query_start_loc=query_start_loc, state_indices=state_indices,
-        scale=scale, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+    return get_or_create_gdn_fused_replayssm_state(
+        layer, checkpoint_state, spec_query_len=spec_query_len
+    ).run_fused_verify(
+        A_log=A_log,
+        a=a,
+        b=b,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        ssm_state=checkpoint_state,
+        query_start_loc=query_start_loc,
+        state_indices=state_indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
     )
 
 
 def gdn_fused_replayssm_record_commit(
-    layers: Any, ssm_states: Any, state_indices: torch.Tensor, commit_lens: torch.Tensor, *, spec_query_len: int
+    layers: Any,
+    ssm_states: Any,
+    state_indices: torch.Tensor,
+    commit_lens: torch.Tensor,
+    *,
+    spec_query_len: int,
 ) -> None:
     if not isinstance(layers, (list, tuple)):
         layers, ssm_states = (layers,), (ssm_states,)

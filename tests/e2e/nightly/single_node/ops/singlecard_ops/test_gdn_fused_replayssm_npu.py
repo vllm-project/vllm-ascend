@@ -462,6 +462,129 @@ def test_multilayer_npugraph_capture_and_replay():
     print(f"[PASS] NPUGraph 10-step replay max_out_diff={max_diff:.4e}")
 
 
+def test_shared_coordinator_consecutive_prefill_flush_and_eviction():
+    """Verify O(1) shared coordinator, consecutive prefills on static buffer, per-layer temp flush, and eviction flush."""
+    clear_gdn_fused_replayssm_registry()
+    device = torch.device("npu:0")
+    hk, hv, dk, dv = 8, 16, 128, 128
+    spec_query_len = 4
+    num_layers = 3
+    num_blocks = 32
+    max_compact_slots = 4
+
+    fused_cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        additional_config={
+            "replayssm_config": {"fused_modeb": True, "max_compact_slots": max_compact_slots}
+        },
+        cache_config=SimpleNamespace(use_replayssm=True, enable_prefix_caching=False),
+    )
+    layers = [
+        _make_fake_layer(
+            prefix=f"shared_layer_{l}",
+            vllm_config=fused_cfg,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            num_blocks=num_blocks,
+            spec_query_len=spec_query_len,
+            state_dtype=torch.float32,
+            device=device,
+            use_fused=True,
+        )
+        for l in range(num_layers)
+    ]
+    ref_layers = [
+        _make_fake_layer(
+            prefix=f"ref_shared_layer_{l}",
+            vllm_config=SimpleNamespace(
+                scheduler_config=SimpleNamespace(max_num_seqs=8),
+                additional_config={"replayssm_config": {"fused_modeb": False}},
+                cache_config=SimpleNamespace(use_replayssm=True, enable_prefix_caching=False),
+            ),
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            num_blocks=num_blocks,
+            spec_query_len=spec_query_len,
+            state_dtype=torch.float32,
+            device=device,
+            use_fused=False,
+        )
+        for l in range(num_layers)
+    ]
+
+    gen = torch.Generator(device="cpu").manual_seed(4242)
+    for l in range(num_layers):
+        init_st = (torch.randn((num_blocks, hv, dv, dk), generator=gen, dtype=torch.float32) * 0.05).to(device)
+        init_st[0].zero_()
+        layers[l].kv_cache[1].copy_(init_st)
+        ref_layers[l].kv_cache[1].copy_(init_st)
+
+    # 1. All 3 layers must share ONE coordinator despite distinct per-layer KV storages (P1-1).
+    states = [get_or_create_gdn_fused_replayssm_state(layers[l], layers[l].kv_cache[1]) for l in range(num_layers)]
+    assert len({id(s.coordinator) for s in states}) == 1, "Layers must share a single coordinator"
+    coord = states[0].coordinator
+    assert coord.use_compact_map is True
+
+    # 2. Consecutive prefills reusing the EXACT SAME static tensor data_ptr() must both map slots (P0-7).
+    static_prefill_buf = torch.tensor([2, 3], dtype=torch.int32, device=device)
+    for l in range(num_layers):
+        gdn_fused_replayssm_on_prefill(layers[l], layers[l].kv_cache[1], static_prefill_buf)
+    static_prefill_buf.copy_(torch.tensor([4, 5], dtype=torch.int32, device=device))
+    for l in range(num_layers):
+        gdn_fused_replayssm_on_prefill(layers[l], layers[l].kv_cache[1], static_prefill_buf)
+    mapped = coord.slot_to_buf[2:6].cpu().tolist()
+    assert all(m > 0 for m in mapped) and len(set(mapped)) == 4, f"Expected 4 distinct compact slots, got {mapped}"
+
+    # 3. Verify + commit on slots [2, 3, 4, 5], then flush with fresh per-layer tensors + active_mask (P0-8).
+    ref_ctx = GDNRecoverSSMCommitContext.create(ref_layers, spec_query_len=spec_query_len, max_num_reqs=8)
+    fused_ctx = GDNRecoverSSMCommitContext.create(layers, spec_query_len=spec_query_len, max_num_reqs=8)
+    batch_idx = torch.tensor([2, 3, 4, 5], dtype=torch.int32, device=device)
+    qsl = torch.arange(0, 5 * spec_query_len, spec_query_len, dtype=torch.int32, device=device)
+    for l in range(num_layers):
+        A_log, a, b, dt_bias, q, k, v = _gen_step_inputs(
+            batch=4, spec_query_len=spec_query_len, hk=hk, hv=hv, dk=dk, dv=dv, device=device, gen=gen
+        )
+        gdn_recoverssm_verify(
+            A_log, a, b, dt_bias, q, k, v,
+            checkpoint_state=ref_layers[l].kv_cache[1],
+            replay_cache=ref_layers[l].kv_cache[2],
+            query_start_loc=qsl, state_indices=batch_idx, spec_query_len=spec_query_len, use_tilelang=False,
+        )
+        gdn_fused_replayssm_run_verify(
+            layers[l], A_log, a, b, dt_bias, q, k, v,
+            checkpoint_state=layers[l].kv_cache[1],
+            query_start_loc=qsl, state_indices=batch_idx, spec_query_len=spec_query_len,
+        )
+    acc = torch.tensor([4, 3, 2, 1], dtype=torch.int32, device=device)
+    ref_ctx.commit(acc, batch_idx, qsl, commit_conv=False)
+    fused_ctx.commit(acc, batch_idx, qsl, commit_conv=False)
+
+    # Flush ONLY slot 3 via active_mask using distinct fresh tensors per layer!
+    amask = torch.tensor([False, True, False, False], dtype=torch.bool, device=device)
+    for l in range(num_layers):
+        fresh_idx = batch_idx.clone()
+        gdn_fused_replayssm_flush_slots(
+            layers[l], layers[l].kv_cache[1], fresh_idx, active_mask=amask, tag="resumed_prefill"
+        )
+    for l in range(num_layers):
+        diff3 = (ref_layers[l].kv_cache[1][3] - layers[l].kv_cache[1][3]).abs().max().item()
+        assert diff3 < 1.5e-2, f"Masked flush failed on layer={l} slot=3: diff={diff3:.4e}"
+
+    # 4. Prefill slots [6, 7] exceeding max_compact_slots=4 must flush evicted slots [2, 3] across ALL layers (P0-6)!
+    new_prefill = torch.tensor([6, 7], dtype=torch.int32, device=device)
+    for l in range(num_layers):
+        gdn_fused_replayssm_on_prefill(layers[l], layers[l].kv_cache[1], new_prefill)
+    for l in range(num_layers):
+        diff2 = (ref_layers[l].kv_cache[1][2] - layers[l].kv_cache[1][2]).abs().max().item()
+        assert diff2 < 1.5e-2, f"Eviction flush failed on layer={l} slot=2: diff={diff2:.4e}"
+
+    print("[PASS] shared_coordinator_consecutive_prefill_flush_and_eviction")
+
+
 if __name__ == "__main__":
     for _args in [
         (16, 32, torch.float32, False, False),
@@ -470,4 +593,5 @@ if __name__ == "__main__":
     ]:
         test_multilayer_fused_vs_recoverssm_parity(*_args)
     test_multilayer_npugraph_capture_and_replay()
-    print("ALL 4 MULTI-LAYER + NPUGRAPH TESTS PASSED!")
+    test_shared_coordinator_consecutive_prefill_flush_and_eviction()
+    print("ALL 5 MULTI-LAYER + NPUGRAPH + LIFECYCLE TESTS PASSED!")
