@@ -8,6 +8,7 @@ variants:
     vram_minimum_gb: 1024
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     min_vllm_version: '0.23.0'
     tp: 16
     description: >-
@@ -44,6 +45,8 @@ variants:
         docker_serve_command: vllm serve
 
 meta:
+  supported_variants:
+    ascend_910c: [ascend_bf16]
   hardware:
     ascend_910c: verified
 

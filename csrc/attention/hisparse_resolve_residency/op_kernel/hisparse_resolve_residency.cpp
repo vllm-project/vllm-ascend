@@ -207,6 +207,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor[54] = tilingData.hashSize;
     descriptor[55] = tilingData.attentionCapacity;
     descriptor[56] = tilingData.byteMissMask;
+    descriptor[57] = tilingData.emitGatherPlan;
     const int block = AscendC::GetBlockIdx();
     // Compile separate tiling variants so ordinary lookups omit refill planning.
     if (TILING_KEY_IS(2)) {

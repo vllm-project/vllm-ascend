@@ -26,7 +26,6 @@ from vllm.renderers.registry import RENDERER_REGISTRY
 from vllm.tokenizers.hf import CachedHfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.tokenizers.registry import TokenizerRegistry
 from vllm.tool_parsers import ToolParserManager
-from vllm.utils.func_utils import supports_kw
 
 from vllm_ascend.patch.platform import patch_qwen4_config, patch_qwen4_renderer
 from vllm_ascend.patch.platform.patch_qwen4_config import register_qwen4_frontend
@@ -97,6 +96,7 @@ class GenericHFTokenizer:
 
 @dataclass
 class _MockModelConfig:
+    model: str = "qwen4"
     runner_type: str = "generate"
     max_model_len: int = 1024
     is_multimodal_model: bool = False
@@ -187,11 +187,11 @@ def test_qwen4_config_patch_verifier_and_narrow_guards(monkeypatch, initial_mode
     assert "Qwen4MoeForConditionalGeneration" not in vllm_config.DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES
 
 
+def _make_serving(renderer: Qwen4Renderer) -> Any:
+    return OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+
+
 def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_kwargs: dict[str, Any] | None = None):
-    if supports_kw(OnlineRenderer.preprocess_chat, "default_template_kwargs"):
-        return asyncio.run(
-            OnlineRenderer.preprocess_chat(serving, request, request.messages, None, "auto", default_kwargs)
-        )
     if default_kwargs is not None:
         from vllm.renderers.types import ChatTemplateConfig
 
@@ -204,7 +204,7 @@ def _call_preprocess_chat(serving: Any, request: ChatCompletionRequest, default_
 )
 def test_qwen4_rejects_server_owned_request_kwargs(key):
     renderer = _make_renderer(StubTokenizer())
-    serving = SimpleNamespace(renderer=renderer, enable_prompt_token_ids=False)
+    serving = _make_serving(renderer)
     request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={key: False})
     with pytest.raises(VLLMValidationError, match=f"server-owned tokenizer options: {key}") as error:
         _call_preprocess_chat(serving, request)
@@ -217,14 +217,7 @@ def test_qwen4_rejects_server_owned_request_kwargs(key):
 def test_qwen4_online_validation_preserves_server_defaults_and_other_renderers():
     renderer = _make_renderer(StubTokenizer())
     renderer.render_chat_async = AsyncMock(return_value=([[]], [{}]))
-    serving = SimpleNamespace(
-        renderer=renderer,
-        model_config=renderer.model_config,
-        trust_request_mm_kwargs=False,
-        reasoning_effort_map=None,
-        enable_prompt_token_ids=False,
-        parser=None,
-    )
+    serving = _make_serving(renderer)
     request = ChatCompletionRequest(
         messages=[{"role": "user", "content": "hi"}], chat_template_kwargs={"thinking": False}
     )
@@ -279,17 +272,17 @@ def test_apply_chat_template_normalizes_and_filters_kwargs(tok_cls, chat_kwargs,
 
 
 @pytest.mark.parametrize(
-    ("tok_cls", "kwargs", "match"),
+    ("tok_cls", "template", "kwargs", "match"),
     [
-        (GenericHFTokenizer, {}, "native chat encoding"),
-        (StubTokenizer, {"chat_template": "{{ messages }}"}, "Qwen4"),
-        (StubTokenizer, {"continue_final_message": True}, "Qwen4"),
+        (GenericHFTokenizer, None, {}, "native chat encoding"),
+        (StubTokenizer, "{{ messages }}", {}, "Qwen4"),
+        (StubTokenizer, None, {"continue_final_message": True}, "Qwen4"),
     ],
 )
-def test_apply_chat_template_rejects_invalid_inputs(tok_cls, kwargs, match) -> None:
+def test_apply_chat_template_rejects_invalid_inputs(tok_cls, template, kwargs, match) -> None:
     with pytest.raises(VLLMValidationError, match=match):
         _make_renderer(tok_cls())._apply_chat_template(
-            [{"role": "user", "content": "hi"}], ChatParams(chat_template_kwargs=kwargs)
+            [{"role": "user", "content": "hi"}], ChatParams(chat_template=template, chat_template_kwargs=kwargs)
         )
 
 

@@ -1,5 +1,6 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
 
@@ -10,7 +11,11 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.router_input import MoeRouterInput
-from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoEAllGatherCombineMetadata, MoETokenDispatchOutput
+from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
+    MoEAllGatherCombineMetadata,
+    MoETokenDispatchOutput,
+    build_token_dispatch_input,
+)
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     AlltoAllCommImpl,
@@ -486,3 +491,72 @@ class TestMoECommMethod(TestBase):
             hidden_states=mock_apply_mlp.return_value[0],
             combine_metadata=mock_td_instance.token_dispatch.return_value.combine_metadata,
         )
+
+
+def test_allgather_post_expert_finalize():
+    upstream_moe = pytest.importorskip("vllm.models.ergo.nvidia.moe")
+    from vllm_ascend.models.ergo import AscendErgoMoE
+    from vllm_ascend.ops.fused_moe import token_dispatcher
+    from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
+    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicFusedMoEMethod
+
+    dispatcher = token_dispatcher.TokenDispatcherWithAllGather(top_k=2, num_experts=3, num_local_experts=2)
+    routed = torch.randn(4, 8, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 2], [1, 0]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.3, 0.7], [0.6, 0.4]])
+    expert_map = torch.tensor([0, 1, -1], dtype=torch.int32)
+    expanded_row_idx = torch.tensor([0, 3, 2, 1], dtype=torch.int32)
+    layer = torch.nn.Module()
+    layer.expert_output_norm_scale = torch.ones(2, 8)
+    layer.expert_map = expert_map
+    layer.quant_method = MagicMock(spec=AscendFusedMoEMethod)
+    layer.quant_method.quant_method = MagicMock(spec=AscendW8A8MXFP8DynamicFusedMoEMethod)
+    moe = object.__new__(AscendErgoMoE)
+    torch.nn.Module.__init__(moe)
+    moe.experts = torch.nn.Module()
+    moe.experts.routed_experts = layer
+    moe.eps = 1e-6
+    moe.tp_experts = False
+    moe.process_weights_after_loading()
+    inputs = MoEFusedExpertsInput(
+        hidden_states=torch.randn(1, 2, 8, dtype=torch.bfloat16),
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        weights=MoEWeights(w1=routed, w2=routed),
+        routing=MoeRouterInput(
+            expert_map=expert_map,
+            global_redundant_expert_num=0,
+            mc2_mask=None,
+            apply_router_weight_on_input=False,
+        ),
+        quant=MoEQuantParams(),
+        layer=layer,
+    )
+    with (
+        patch.object(token_dispatcher, "get_ep_group") as ep_group,
+        patch.object(
+            token_dispatcher.DeviceOperator,
+            "npu_moe_init_routing",
+            return_value=(routed, expanded_row_idx, torch.tensor([2, 1]), None),
+        ),
+        patch.object(token_dispatcher.DeviceOperator, "npu_moe_token_unpermute") as unpermute,
+        patch.object(upstream_moe, "fused_post_expert_finalize") as finalize,
+    ):
+        ep_group.return_value.rank_in_group = 0
+        dispatched = dispatcher.token_dispatch(build_token_dispatch_input(fused_experts_input=inputs))
+        output = dispatcher.token_combine(routed, dispatched.combine_metadata)
+
+    finalize.assert_called_once()
+    args, kwargs = finalize.call_args
+    assert args[0] is routed
+    assert args[1] is layer.expert_output_norm_scale
+    assert args[2] is topk_weights
+    assert args[3:6] == (moe.eps, 0.0, False)
+    assert args[6].data_ptr() == output.data_ptr()
+    assert kwargs["topk_ids"] is topk_ids
+    assert kwargs["expert_map"] is expert_map
+    assert kwargs["round_routes"] is True
+    torch.testing.assert_close(kwargs["permuted_idx"], expanded_row_idx.view_as(topk_ids))
+    assert output.shape == inputs.hidden_states.shape
+    assert output.dtype == routed.dtype
+    unpermute.assert_not_called()

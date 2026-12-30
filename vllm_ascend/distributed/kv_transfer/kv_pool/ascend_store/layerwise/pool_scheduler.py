@@ -1,7 +1,6 @@
 import time
 from collections.abc import Sequence
 from itertools import count
-from typing import Any
 from uuid import uuid4
 
 from vllm.config import VllmConfig
@@ -9,7 +8,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -50,7 +49,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         backend_name, self.layerwise_backend = resolve_backend(extra_config)
@@ -125,6 +124,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         kv_cache_manager.get_computed_blocks = self._get_bounded_computed_blocks  # type: ignore[method-assign]
 
     def _get_bounded_computed_blocks(self, request: Request, max_cache_hit_length: int | None = None):
+        params = getattr(request, "kv_transfer_params", None)
+        start = (
+            params.get("retained_window_start") if isinstance(params, dict) and params.get("do_remote_decode") else None
+        )
+        if type(start) is int and start >= 0:
+            # A hit at the advertised boundary supplies the history needed
+            # there. Prefill produces the remaining requested Window pages.
+            max_cache_hit_length = start if max_cache_hit_length is None else min(max_cache_hit_length, start)
         bound = self._prefetch_external_hit_bound(request, max_cache_hit_length)
         return self._orig_get_computed_blocks(request, bound)
 
@@ -283,7 +290,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, request, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and request_tuple is not None:
+            params = getattr(request_tuple[0], "kv_transfer_params", None)
+            if isinstance(params, dict) and params.get("do_remote_decode"):
+                metadata.prefix_cache_checkpoint_tokens = params.get("prefix_cache_checkpoint_tokens", 0)
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -312,9 +324,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             metadata.scheduler_gva_read_lease = self._prepare_scheduler_read_lease(metadata)
         return metadata
 
-    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
+    def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
-            self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
+            self.use_block_key_layerwise and len(kv_cache_groups) > 1
         )
 
     def _lookup_external_hit_tokens(
@@ -329,6 +341,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 return None
         num_prompt_tokens = len(request.prompt_token_ids)
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens, reuse_limit)
+        params = getattr(request, "kv_transfer_params", None)
+        if isinstance(params, dict) and params.get("do_remote_decode"):
+            limit = params.get("retained_window_start")
+            if type(limit) is int and limit >= 0:
+                prompt_token_len = min(prompt_token_len, limit)
+                if num_computed_tokens >= prompt_token_len:
+                    return None
         if self.use_block_key_layerwise:
             # Layerwise KDA needs a checkpoint before the final prompt token.
             if self.layerwise_offload or (

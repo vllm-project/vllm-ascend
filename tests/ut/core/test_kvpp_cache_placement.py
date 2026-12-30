@@ -5,6 +5,8 @@ from typing import Any
 from unittest import TestCase
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.kvpp_utils import (
     indexer_name,
@@ -13,10 +15,10 @@ from tests.ut.kvpp_utils import (
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
+    make_layer_cache_configs,
 )
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.core import kv_cache_placement as placement
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
 
 class TestKVPPLayout(TestCase):
@@ -38,9 +40,9 @@ class TestKVPPLayout(TestCase):
                         placement.register_kvpp_draft_layers(config, None, specs, is_last_pp_rank=True)
                         self.assertEqual(placement.find_draft_layers(config, specs), set())
                     KVPPConfig.from_vllm_config(config).validate(config)
-                    plan = placement.create_kvpp_cache_allocation_plan(config, specs, 0)
+                    plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 0)
                     reverse = placement.create_kvpp_cache_allocation_plan(
-                        config, dict(reversed(list(specs.items()))), 1
+                        config, make_layer_cache_configs(dict(reversed(list(specs.items())))), 1
                     )
                     self.assertEqual(plan.layer_owner_ranks, expected)
                     self.assertEqual(list(plan.layer_owner_ranks.items()), list(reverse.layer_owner_ranks.items()))
@@ -52,21 +54,26 @@ class TestKVPPLayout(TestCase):
 
     def test_physical_budget_counts_whole_blocks_only(self):
         for tp, rank, cost in ((3, 0, 404), (3, 1, 392), (3, 2, 328), (10, 9, 248)):
-            plan = placement.create_kvpp_cache_allocation_plan(make_kvpp_config(tp), make_kvpp_specs(), rank)
+            plan = placement.create_kvpp_cache_allocation_plan(
+                make_kvpp_config(tp), make_layer_cache_configs(make_kvpp_specs()), rank
+            )
             for available, blocks in ((0, 0), (cost - 1, 0), (cost, 1), (3 * cost - 1, 2), (3 * cost, 3)):
                 with self.subTest(tp=tp, rank=rank, available=available):
                     self.assertEqual(plan.get_num_blocks(available), blocks)
 
     def test_incompatible_groups_rejected_before_allocation(self):
         for invalid in (
-            SlidingWindowSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16, sliding_window=4),
-            replace(make_kvpp_specs()[layer_name(17)], block_size=4),
+            SlidingWindowManager.layer_config(
+                AttentionSpec(block_size=2, num_kv_heads=2, head_size=8, dtype=torch.float16),
+                sliding_window=4,
+            ),
+            FullAttentionManager.layer_config(replace(make_kvpp_specs()[layer_name(17)], block_size=4)),
         ):
             with self.subTest(invalid=invalid):
-                specs = make_kvpp_specs()
-                specs[layer_name(17)] = invalid
+                configs = make_layer_cache_configs(make_kvpp_specs())
+                configs[layer_name(17)] = invalid
                 with self.assertRaisesRegex(ValueError, "one full-attention cache group"):
-                    placement.create_kvpp_cache_allocation_plan(make_kvpp_config(), specs, 0)
+                    placement.create_kvpp_cache_allocation_plan(make_kvpp_config(), configs, 0)
 
     def test_no_scratch_without_target_layers(self):
         for draft, cost in (("none", 0), ("mtp", 96), ("dspark", 384)):
@@ -76,18 +83,20 @@ class TestKVPPLayout(TestCase):
                 else:
                     config, specs = make_kvpp_config(), make_kvpp_specs()
                     names = (layer_name(17),) if draft == "mtp" else ()
-                plan = placement.create_kvpp_cache_allocation_plan(config, {name: specs[name] for name in names}, 1)
+                plan = placement.create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs({name: specs[name] for name in names}), 1
+                )
                 self.assertEqual(plan.layer_owner_ranks, {})
                 self.assertEqual(plan.get_num_blocks(3 * cost if cost else 288), 3 if cost else 0)
 
     def test_dspark_charges_every_rank_for_persistent_drafts(self):
         config, specs, drafts = make_dspark_kvpp_case()
         targets = {name: spec for name, spec in specs.items() if name not in drafts}
-        reference = placement.create_kvpp_cache_allocation_plan(config, targets, 0)
+        reference = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(targets), 0)
         for rank, target_cost in enumerate((308, 296, 232)):
             with self.subTest(rank=rank):
                 ordered = specs if rank == 0 else dict(reversed(list(specs.items())))
-                plan = placement.create_kvpp_cache_allocation_plan(config, ordered, rank)
+                plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(ordered), rank)
                 self.assertEqual(list(plan.layer_owner_ranks.items()), list(reference.layer_owner_ranks.items()))
                 self.assertEqual(list(plan.layer_bundles), [*reference.layer_bundles, *drafts])
                 for name in drafts:
@@ -117,7 +126,7 @@ class TestKVPPLayout(TestCase):
                 placement.register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
                 self.assertEqual(placement.find_draft_layers(config, specs), set(drafts))
                 self.assertEqual(placement.find_draft_layers(config, [layer_name(16), drafts[-1]]), {drafts[-1]})
-                plan = placement.create_kvpp_cache_allocation_plan(config, specs, 1)
+                plan = placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), 1)
                 self.assertEqual(set(plan.layer_owner_ranks), set(specs) - set(drafts))
                 for name in (layer_name(9), *drafts):
                     self.assertEqual(plan.layer_bundles[name], (name,))
@@ -153,7 +162,9 @@ class TestKVPPLayout(TestCase):
                     num_blocks = 3
                     cache_config = make_cache_config(specs, num_blocks=num_blocks)
                     original_tensors = list(cache_config.kv_cache_tensors)
-                    plan = placement.create_kvpp_cache_allocation_plan(config, specs, kvpp_rank=kvpp_rank)
+                    plan = placement.create_kvpp_cache_allocation_plan(
+                        config, make_layer_cache_configs(specs), kvpp_rank=kvpp_rank
+                    )
                     worker_config = placement.apply_kvpp_kv_cache_plan(cache_config, plan)
 
                     self.assertEqual(cache_config.kv_cache_tensors, original_tensors)

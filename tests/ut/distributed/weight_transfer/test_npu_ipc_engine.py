@@ -210,7 +210,7 @@ def test_finish_weight_update():
     with _patch_reload_module(finalize=mock_finalize):
         engine.finish_weight_update()
 
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device)
     else:
         mock_finalize.assert_called_once_with(engine.model, engine.model_config, engine.device, allow_partial=False)

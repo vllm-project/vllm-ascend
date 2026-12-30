@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -18,6 +19,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -433,6 +435,23 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return legacy_block_table_width(self, vllm_config, max_len)
+
+    def get_block_stride_alignment(self) -> int:
+        alignment = super().get_block_stride_alignment()
+        if (
+            self.cache_role is not SparseCacheRole.INDEXER
+            or not self.cache_sparse_li_c8
+            or not self.block_table_block_size
+        ):
+            return alignment
+        # Core may spread pages by replacing the stride alignment. A single
+        # C8 page uses the actual slab stride, so it needs only row alignment.
+        if self.block_size <= self.block_table_block_size:
+            if self.page_size_padded == alignment and alignment > self.page_size_bytes:
+                return self.head_size
+            return alignment
+        # Expanded blocks address consecutive K/scale pages by physical page ID.
+        return math.lcm(alignment, self.block_table_block_size * self.state_content_size_bytes)
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(

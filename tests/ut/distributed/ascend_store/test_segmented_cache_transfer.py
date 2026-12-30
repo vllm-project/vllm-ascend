@@ -129,9 +129,16 @@ def test_registration_covers_last_physical_payload():
 def test_layer_offsets_cover_different_segment_counts():
     _, components = make_components(3, 3, torch.float32)
     dense = torch.zeros(NUM_BLOCKS * 3, 2, 4)
-    worker = make_worker({"model.layers.1.attn": components, "model.layers.0.attn": (dense,)})
+    worker = make_worker(
+        {"model.layers.1.attn": components, "model.layers.0.attn": (dense,), "model.layers.0.indexer.k_cache": (dense,)}
+    )
     assert worker.group_num_layers[0] == 2
-    assert worker.group_layer_cache_entry_offsets[0] == [0, 1, 7]
+    assert worker.group_layer_cache_entry_offsets[0] == [0, 2, 8]
+    assert worker.offsets_by_cache_entry == {
+        "model.layers.0.attn": (0, 1),
+        "model.layers.0.indexer.k_cache": (1, 2),
+        "model.layers.1.attn": (2, 8),
+    }
 
 
 def test_layerwise_descriptors_preserve_physical_blocks():

@@ -251,6 +251,55 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     assert np.flatnonzero(public).tolist() == [3, 8]
 
 
+def test_dcp_continuation_keeps_only_unscaled_window_pages():
+    import torch
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+
+    w = worker()
+    w.dcp_size = 8
+    w.num_kv_cache_groups = 2
+    w.original_block_size = [128, 128]
+    w.grouped_block_size = [128, 1024]
+    w.cache_transfer_granularity = 1024
+    w._reused_layers_by_group[1] = {1}
+    groups = [
+        KVCacheGroup.from_layers(
+            {
+                f"model.layers.{i}.attn": SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=128, num_kv_heads=1, head_size=4, dtype=torch.bfloat16, dcp_sharded=sharded
+                    ),
+                    sliding_window=128,
+                )
+            }
+        )
+        for i, sharded in enumerate((False, True))
+    ]
+    w.cache_coordinator = AscendStoreCoordinator(groups, 1024, 128, w.grouped_block_size, ["default"] * 2)
+    del w._compute_reachable_load_masks
+    public = ([False] * 32 + [True], [True, False, False, False])
+    w.token_database = SimpleNamespace(store_mask=lambda *_: public, load_mask=lambda *_: public)
+    req = ReqMeta(
+        "r",
+        num_prompt_tokens=9224,
+        target_token_len=4096,
+        save_end_token=4096,
+        block_hashes=[f"h{i}" for i in range(32)],
+        block_ids_by_group=[list(range(1, 34)), [34, 35, 36, 37]],
+        can_save=True,
+        load_spec=LoadSpec(4096, 4096, True, layerwise_previous_step=True),
+    )
+
+    save = w._compute_reachable_store_masks(req)
+    load = w._compute_reachable_load_masks(req, 4096)
+    assert np.flatnonzero(save[0]).tolist() == [31]
+    assert np.flatnonzero(load[0]).tolist() == [31]
+    assert save[1] is load[1] is public[1]
+
+
 def test_rotating_window_rejects_missing_endpoint():
     end = 3
     w = worker()
