@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
     PoolCachePolicy,
     infer_group_cache_families,
+    infer_kv_head_put_step,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
@@ -127,13 +128,15 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self._block_pool: BlockPool | None = None
         self._kv_cache_manager: KVCacheManager | None = None
 
-        use_mla = getattr(vllm_config.model_config, "use_mla", False)
+        model_config = vllm_config.model_config
+        self.use_mla = model_config.use_mla
+        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         tp_mismatch_info = infer_tp_mismatch_info(
             self.kv_role,
             vllm_config.kv_transfer_config.kv_connector_extra_config,
-            getattr(vllm_config.parallel_config, "tensor_parallel_size", 1),
-            vllm_config.model_config.get_total_num_kv_heads(),
-            use_mla if isinstance(use_mla, bool) else False,
+            self.tp_size,
+            model_config.get_total_num_kv_heads(),
+            self.use_mla,
             use_hybrid=self.use_hybrid,
         )
         self.tp_mismatch = tp_mismatch_info.enabled
@@ -143,32 +146,20 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             raise ValueError(f"Unsupported KV pool backend: {self.backend_name}")
         self.store_scheduler = backend_class.create_scheduler_client(vllm_config.parallel_config)
 
-        model_config = vllm_config.model_config
-        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.pp_rank = (vllm_config.parallel_config.rank // self.tp_size) % self.pp_size
         # Global layer offset for layerwise pool keys under PP (matches the
         # pool worker's pp_layer_offset).
         self.pp_layer_offset = 0
         try:
-            start, _ = vllm_config.model_config.get_layers_start_end_indices(vllm_config.parallel_config)
+            start, _ = model_config.get_layers_start_end_indices(vllm_config.parallel_config)
             self.pp_layer_offset = start
         except AttributeError:
             self.pp_layer_offset = 0
         except Exception:
             self.pp_layer_offset = 0
-        self.use_mla = False
-        if hasattr(model_config, "use_mla") and isinstance(model_config.use_mla, bool) and model_config.use_mla:
-            self.use_mla = True
-        if self.use_mla:
-            self.num_kv_head = 1
-        else:
-            self.num_kv_head = model_config.get_total_num_kv_heads()
-        if self.num_kv_head < self.tp_size:
-            self.put_step = self.tp_size // self.num_kv_head
-        else:
-            self.put_step = 1
-        self.num_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
+        self.num_kv_head, self.put_step = infer_kv_head_put_step(model_config, self.tp_size)
+        self.num_layers = model_config.get_num_layers(vllm_config.parallel_config)
         self.model_name = model_config.model.split("/")[-1]
 
         self.client: LookupKeyClient | None = None

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -31,12 +32,12 @@ def make_block_key(
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
 
 
-def stacked_cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
+def stacked_cp_layout_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"mooncake-cp-v1:{digest}"
 
 
-def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig) -> str:
+def layerwise_topology_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> str:
     """Isolate stage-local objects by the actual partition and model/cache config.
 
     Use vLLM's partition API, including VLLM_PP_LAYER_PARTITION, rather than
@@ -44,7 +45,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: KVCacheConfi
     hash: the scheduler and every stage must derive the same namespace.
     """
     parallel = vllm_config.parallel_config
-    kvpp_size = KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
+    kvpp_size = KVPPConfig.from_vllm_config(vllm_config).size if vllm_config.additional_config else 1
     kvpp_namespace = (
         f"kvpp-tp{parallel.tensor_parallel_size}-pcp{parallel.prefill_context_parallel_size}" if kvpp_size > 1 else ""
     )
@@ -81,11 +82,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: KVCacheConfi
     # mamba_block_size to the resolved block size after EngineCore has already
     # hashed max_model_len. Normalize it like block_size, or the PP lookup and
     # PUT namespaces split.
-    if (
-        hasattr(cache, "mamba_block_size")
-        and not getattr(cache, "enable_prefix_caching", True)
-        and getattr(cache, "mamba_cache_mode", None) == "align"
-    ):
+    if not cache.enable_prefix_caching and getattr(cache, "mamba_cache_mode", None) == "align":
         cache.mamba_block_size = cache.block_size
     speculative = vllm_config.speculative_config
     # Normalized config copies must not use the object-identity hash cache.
@@ -122,7 +119,7 @@ def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> d
 
 def validate_pp_groups(
     kv_cache_config: KVCacheConfig,
-    parallel_config: Any,
+    parallel_config: ParallelConfig,
     owner_stages: dict[int, tuple[int, ...]] | None = None,
 ) -> None:
     """Fail closed when an empty projected group has no known PP owner."""

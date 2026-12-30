@@ -5,9 +5,9 @@
 
 import unittest
 from dataclasses import replace
-from types import SimpleNamespace
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_vllm_config
 
 # isort: split
 import torch
@@ -20,7 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
 
 class TestLayerwiseOwnerMapBinding(unittest.TestCase):
     def test_global_unique_group_uses_its_real_pp_stage(self):
-        config = self.make_config(4)
+        config = make_vllm_config(pp_size=4)
         spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
         cfg = FullAttentionManager.config()
         owners = {0: (0, 1, 2, 3), 1: (2,)}
@@ -64,30 +64,3 @@ class TestLayerwiseOwnerMapBinding(unittest.TestCase):
             lookups.append(keys)
         for keys in lookups[1:]:
             self.assertEqual(keys, lookups[0])
-
-    @staticmethod
-    def make_config(pp_size):
-        return SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=pp_size,
-                tensor_parallel_size=2,
-                prefill_context_parallel_size=1,
-                rank=0,
-            ),
-            model_config=SimpleNamespace(
-                get_layers_start_end_indices=lambda p: ((0, 2), (2, 4), (4, 6), (6, 7))[
-                    p.rank // p.tensor_parallel_size
-                ],
-                get_total_num_hidden_layers=lambda: 7,
-                get_total_num_kv_heads=lambda: 1,
-                compute_hash=lambda: "model-config",
-                compile_factors=lambda: {"identity": "model-config"},
-            ),
-            cache_config=SimpleNamespace(
-                block_size=16,
-                cache_dtype="auto",
-                compute_hash=lambda: "cache-config",
-                compile_factors=lambda: {"identity": "cache-config"},
-            ),
-            speculative_config=None,
-        )

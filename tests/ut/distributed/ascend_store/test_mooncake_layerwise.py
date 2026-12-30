@@ -25,6 +25,7 @@ import numpy as np
 
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_vllm_config
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
@@ -310,8 +311,9 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         )
         worker.backend_name = "mooncake"
         worker.layerwise_backend = mooncake_backend.MooncakeBackend
+        vllm_config = make_vllm_config(pp_size=1, tp_size=1)
         worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
-            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1)),
+            vllm_config=vllm_config,
             kv_cache_config=worker.kv_cache_config,
             model_name=worker.model_name,
             use_hybrid=False,
@@ -324,7 +326,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.use_kvpp = False
         worker.has_shared_kv = False
         worker._dflash_draft_start_layer = None
-        worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+        worker.vllm_config = vllm_config
         worker._layer_load_aborted = threading.Event()
         worker._load_session_lock = threading.Lock()
         worker._invalid_block_ids_lock = threading.Lock()

@@ -11,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_vllm_config
 
 # isort: split
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -510,9 +510,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         )
         with patch.object(mooncake_layerwise, "hybrid_layout_id", return_value="layout"):
             scheduler.layerwise_keys = scheduler.layerwise_backend.bind_layerwise_keys(
-                vllm_config=SimpleNamespace(
-                    parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=2)
-                ),
+                vllm_config=make_vllm_config(pp_size=1, tp_size=2),
                 kv_cache_config=kv_cache_config,
                 model_name=scheduler.model_name,
                 use_hybrid=True,
