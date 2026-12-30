@@ -141,12 +141,14 @@ def should_use_deep_ep_host_offload(
             "using native HostRegister UVA offload."
         )
         return False
-    if not _engram_group_has_clos(group):
+    import deep_ep
+
+    engram_cls = getattr(deep_ep, "EngramBuffer", None)
+    if not getattr(engram_cls, "SUPPORTS_L0_MESH", False) and not _engram_group_has_clos(group):
         logger.warning_once("No layer 1 CLOS on the Engram group. Using native HostRegister UVA offload.")
         return False
-    from deep_ep import get_physical_domain_size
 
-    scaleout, scaleup = get_physical_domain_size(group.device_group)
+    scaleout, scaleup = deep_ep.get_physical_domain_size(group.device_group)
     if scaleout != 1 or scaleup != group.world_size:
         logger.warning_once(
             "DeepEP host storage needs a single Engram scale-up domain. Using HostRegister UVA offload."

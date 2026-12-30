@@ -216,6 +216,51 @@ def test_deep_ep_host_topology(monkeypatch, topology, expected):
         assert select() is expected
 
 
+def test_deep_ep_host_topology_skips_clos_gate_when_l0_mesh_supported(monkeypatch):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.engram import edp_buffer
+
+    group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
+    probed = []
+
+    class L0MeshBuffer:
+        SUPPORTS_CPU_RDMA_STORAGE = True
+        SUPPORTS_L0_MESH = True
+
+    def fail_clos(_group):
+        raise AssertionError("must skip CLOS pre-check when EngramBuffer.SUPPORTS_L0_MESH is True")
+
+    def probe(device_group):
+        probed.append(device_group)
+        return (1, 8)
+
+    monkeypatch.setattr(edp_buffer, "_engram_group_has_clos", fail_clos)
+    monkeypatch.setitem(
+        sys.modules, "deep_ep", SimpleNamespace(EngramBuffer=L0MeshBuffer, get_physical_domain_size=probe)
+    )
+    monkeypatch.setattr(edp_buffer, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _: [True] * 8)
+    monkeypatch.setattr(edp_buffer, "deep_ep_host_storage_supported", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, prefill_context_parallel_size=1, data_parallel_size=8),
+    )
+
+    assert (
+        edp_buffer.should_use_deep_ep_host_offload(
+            config,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            storage_dtypes=(torch.float8_e4m3fn,),
+            has_shared_pool=False,
+        )
+        is True
+    )
+    assert probed == [group.device_group]
+
+
 @pytest.mark.parametrize(
     ("mode", "expected"),
     [
