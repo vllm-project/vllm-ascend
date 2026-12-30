@@ -115,6 +115,8 @@ def _kda_recoverssm_verify_kernel(
     decay_cache_ptr,
     normalized_key_cache_ptr,
     SPEC_QUERY_LEN: tl.constexpr = 0,
+    output_tokens=0,
+    OUTPUT_SHARD_HEADS: tl.constexpr = 0,
 ):
     # Advance a register-held checkpoint and record each token's compact
     # correction/key/gate; persistent checkpoint pages remain read-only.
@@ -148,10 +150,23 @@ def _kda_recoverssm_verify_kernel(
     else:
         mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
 
+    # The LocalTP send buffer groups consecutive heads for each O rank.
+    # Only the output address changes. State and records keep global head IDs.
+    if OUTPUT_SHARD_HEADS > 0:
+        dst = pid_h // OUTPUT_SHARD_HEADS
+        out_head = (dst * output_tokens * OUTPUT_SHARD_HEADS + pid_h % OUTPUT_SHARD_HEADS) * V
+        # Packed offsets are nondecreasing. Only the last request owns the
+        # unused tail when lengths change during replay.
+        if pid_b == tl.num_programs(2) - 1:
+            for pad in range(eos, output_tokens):
+                tl.store(out_ptr + pad * stride_out_token + out_head + offs_v, tl.zeros([BV], tl.float32), mask=mask_v)
+    else:
+        out_head = pid_h * V
+
     if state_idx <= null_block_id:
         for token_offset in range(query_len):
             tl.store(
-                out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
+                out_ptr + (bos + token_offset) * stride_out_token + out_head + offs_v,
                 tl.zeros([BV], dtype=tl.float32),
                 mask=mask_v,
             )
@@ -214,7 +229,7 @@ def _kda_recoverssm_verify_kernel(
         out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
         state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
         tl.store(
-            out_ptr + token * stride_out_token + pid_h * V + offs_v,
+            out_ptr + token * stride_out_token + out_head + offs_v,
             out,
             mask=mask_v,
         )
@@ -278,7 +293,7 @@ def _kda_recoverssm_verify_kernel(
         correction = (v - tl.sum(state * weighted_k[None, :], axis=1)) * tl.sigmoid(raw_beta)
         out = tl.sum(state * weighted_q[None, :], axis=1) + correction * tl.sum(normalized_k * q)
         tl.store(
-            out_ptr + token * stride_out_token + pid_h * V + offs_v,
+            out_ptr + token * stride_out_token + out_head + offs_v,
             out,
             mask=mask_v,
         )
@@ -557,6 +572,7 @@ def kda_recoverssm_verify(
     decay_cache: torch.Tensor,
     normalized_key_cache: torch.Tensor,
     chunked_workspace: KDAChunkedVerifyWorkspace | None = None,
+    rank_major_out: bool = False,
 ) -> torch.Tensor:
     """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
@@ -615,10 +631,25 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM gate parameters must be contiguous")
     if total_tokens > batch * spec_query_len:
         raise ValueError("KDA RecoverSSM speculative decode input exceeds its activation capacity")
-    if out is None:
-        out = torch.empty_like(v)
-    if out.shape != v.shape:
-        raise ValueError("KDA RecoverSSM output shape is incompatible")
+    if rank_major_out:
+        if (
+            (num_heads, key_dim, value_dim) != (96, 128, 128)
+            or spec_query_len not in (4, 8)
+            or chunked_workspace is not None
+            or out is None
+            or out.shape not in ((16, total_tokens, 6, 128), (8, total_tokens, 12, 128))
+            or not out.is_contiguous()
+            or out.dtype != v.dtype
+            or v.dtype != torch.bfloat16
+        ):
+            raise ValueError(
+                "Rank-major KDA Verify requires a 4/8-token window and contiguous BF16 [TP, T, 96/TP, 128] output"
+            )
+    else:
+        if out is None:
+            out = torch.empty_like(v)
+        if out.shape != v.shape:
+            raise ValueError("KDA RecoverSSM output shape is incompatible")
     if out.stride()[2:] != (value_dim, 1):
         raise ValueError("KDA RecoverSSM output heads must be contiguous")
     device = q.device
@@ -726,6 +757,8 @@ def kda_recoverssm_verify(
         BV=block_v,
         USE_LOWER_BOUND=lower_bound is not None,
         SPEC_QUERY_LEN=spec_query_len,
+        output_tokens=total_tokens if rank_major_out else 0,
+        OUTPUT_SHARD_HEADS=out.shape[2] if rank_major_out else 0,
         decay_cache_ptr=decay_cache,
         normalized_key_cache_ptr=normalized_key_cache,
         num_warps=4,
