@@ -175,7 +175,7 @@ benchmarks:
     dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs500_Qwen3.6-35B-A3B-w4a8c8
     request_conf: vllm_api_stream_chat
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
-    num_prompts: 60
+    num_prompts: 140
     max_out_len: 1024
     batch_size: 35
     request_rate: 0
