@@ -75,6 +75,7 @@ def _has_flashinfer_mega_mhc() -> bool:
     return True
 
 
+@cache
 def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return None
@@ -110,7 +111,7 @@ def load_deepgemm() -> ModuleType:
 
 
 @cache
-def _load_external_deepgemm(*, allow_ascend_alias: bool, include_flashmla_cache: bool = False) -> ModuleType:
+def _load_external_deepgemm(*, allow_ascend_alias: bool) -> ModuleType:
     """Load once per worker from the installed Ascend operator distribution."""
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
     from vllm import envs as vllm_envs
@@ -123,14 +124,13 @@ def _load_external_deepgemm(*, allow_ascend_alias: bool, include_flashmla_cache:
         cache_dir = Path(vllm_envs.VLLM_CACHE_ROOT) / "deep_gemm" / "ascend"
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_paths = str(cache_dir)
-    if include_flashmla_cache:
-        from vllm_ascend.third_party.flashmla._load import external_flashmla_root
+    from vllm_ascend.third_party.flashmla._load import external_flashmla_root
 
-        flashmla_root = external_flashmla_root()
-        if flashmla_root is not None:
-            projection_cache = flashmla_root / "flashmla_projection_cache"
-            if projection_cache.is_dir():
-                cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
+    flashmla_root = external_flashmla_root()
+    if flashmla_root is not None:
+        projection_cache = flashmla_root / "flashmla_projection_cache"
+        if projection_cache.is_dir() and str(projection_cache) not in cache_paths.split(os.pathsep):
+            cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
     os.environ["DG_JIT_CACHE_DIR"] = cache_paths
     try:
         module = _import_deepgemm(name)
@@ -149,13 +149,13 @@ def _load_external_deepgemm(*, allow_ascend_alias: bool, include_flashmla_cache:
 @cache
 def load_deepgemm_for_flashmla() -> ModuleType:
     """Load once per worker from the installed Ascend operator distribution."""
-    return _load_external_deepgemm(allow_ascend_alias=False, include_flashmla_cache=True)
+    return _load_external_deepgemm(allow_ascend_alias=False)
 
 
 @cache
 def load_deepgemm_mega_gate() -> Callable:
     """Load Ascend DeepGEMM's bf16_mega_gate without requiring native DeepGEMM MegaMoE ops."""
-    module = _load_external_deepgemm(allow_ascend_alias=True, include_flashmla_cache=False)
+    module = _load_external_deepgemm(allow_ascend_alias=True)
     mega_gate = getattr(module, "bf16_mega_gate", None)
     if not callable(mega_gate):
         raise RuntimeError("Ascend MegaGate requires deep_gemm exporting bf16_mega_gate")

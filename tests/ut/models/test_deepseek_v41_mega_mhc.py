@@ -118,6 +118,7 @@ def clear_deepgemm_cache():
     caches = (
         deepgemm._deepgemm_module_name,
         deepgemm._get_deepgemm,
+        deepgemm.resolve_mega_mhc_backend,
         deepgemm._load_external_deepgemm,
         deepgemm.load_deepgemm_for_flashmla,
         deepgemm.load_deepgemm_mega_gate,
@@ -156,7 +157,7 @@ def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, c
     assert a5_npu.get_device_properties.call_args_list[0].args == (3,)
 
 
-def test_megamhc_skips_non_a5_before_query_or_import():
+def test_megamhc_skips_non_a5_before_query_or_import(clear_deepgemm_cache):
     with (
         patch.object(deepgemm, "get_current_hardware_profile") as profile,
         patch.object(torch, "npu", create=True) as npu,
@@ -239,9 +240,9 @@ def test_mega_gate_uses_ascend_alias_without_affecting_flashmla(clear_deepgemm_c
     module = SimpleNamespace(bf16_mega_gate=gate)
     with patch.object(deepgemm, "_load_external_deepgemm", return_value=module) as load:
         assert deepgemm.load_deepgemm_mega_gate() is gate
-        load.assert_called_once_with(allow_ascend_alias=True, include_flashmla_cache=False)
+        load.assert_called_once_with(allow_ascend_alias=True)
         assert deepgemm.load_deepgemm_for_flashmla() is module
-        load.assert_called_with(allow_ascend_alias=False, include_flashmla_cache=True)
+        load.assert_called_with(allow_ascend_alias=False)
 
     deepgemm.load_deepgemm_mega_gate.cache_clear()
     with (
