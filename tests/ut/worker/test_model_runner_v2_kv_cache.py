@@ -276,9 +276,64 @@ def test_dispatch_preserves_sharded_pcp_request_count():
     pad.assert_not_called()
 
 
+@pytest.mark.parametrize("layer", ["attention", "mamba"])
+def test_upstream_connector_view_preserves_full_layer_storage(layer):
+    backing = torch.arange(28, dtype=torch.float32)
+    first, second = backing[4:].view(2, 3, 4).unbind()
+    components = (first, None, second) if layer == "attention" else [first, second]
+
+    view = patch_model_runner._upstream_connector_kv_caches({layer: components})[layer]
+
+    # Upstream connectors use storage-relative offsets, even for a nonzero first offset.
+    storage = view.untyped_storage()
+    assert storage.data_ptr() == backing.untyped_storage().data_ptr()
+    torch.testing.assert_close(view, first)
+    recovered = view.new_empty(0).set_(storage, second.storage_offset(), second.shape, second.stride())
+    torch.testing.assert_close(recovered, second)
+    recovered[0, 0] = -1
+    assert second[0, 0].item() == -1
+    assert first[0, 0].item() == 4
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "child_names", "expected"),
+    [
+        ("MultiConnector", ["AscendStoreConnector", "SimpleCPUOffloadConnector"], False),
+        ("MultiConnector", ["AscendStoreConnector", "OffloadingConnector"], True),
+        ("MultiConnector", ["AscendStoreConnector"], True),
+        ("MultiConnector", [], False),
+        ("AscendStoreConnector", None, True),
+        ("SimpleCPUOffloadConnector", None, False),
+        ("CustomConnector", None, False),
+        ("MultiConnector", ["CustomConnector"], False),
+    ],
+)
+def test_uses_ascend_kv_connector_handles_multiconnector(kv_connector, child_names, expected):
+    extra = {"connectors": [{"kv_connector": name} for name in child_names]} if child_names is not None else {}
+    transfer = SimpleNamespace(
+        kv_connector=kv_connector,
+        kv_connector_extra_config=extra,
+    )
+    transfer.has_connector = lambda name: name in (child_names if kv_connector == "MultiConnector" else [kv_connector])
+    vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+
+    assert patch_model_runner._uses_ascend_kv_connector(vllm_config) is expected
+
+
 @pytest.mark.parametrize("is_profiling", [False, True])
 @pytest.mark.parametrize("has_trackers", [False, True])
-def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_profiling, has_trackers):
+@pytest.mark.parametrize(
+    ("connector_name", "child_names", "normalizes_for_connector"),
+    [
+        ("AscendStoreConnector", None, False),
+        ("SimpleCPUOffloadConnector", None, True),
+        ("MultiConnector", ["AscendStoreConnector", "OffloadingConnector"], False),
+        ("MultiConnector", ["SimpleCPUOffloadConnector", "DeferredReadConnector"], True),
+    ],
+)
+def test_initialize_preserves_connector_containers_and_flattens_runner_cache(
+    is_profiling, has_trackers, connector_name, child_names, normalizes_for_connector
+):
     k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
     other = torch.empty(3, 4, device="meta")
     mamba_states = [conv, ssm]
@@ -296,6 +351,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     # MagicMock makes aux_output_config.enabled truthy by default; disable it so
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
+    runner.vllm_config.kv_transfer_config.kv_connector = connector_name
+    runner.vllm_config.kv_transfer_config.kv_connector_extra_config = (
+        {"connectors": [{"kv_connector": name} for name in child_names]} if child_names is not None else {}
+    )
+    runner.vllm_config.kv_transfer_config.has_connector = (
+        (lambda name: name in child_names) if child_names is not None else (lambda name: name == connector_name)
+    )
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     trackers = [torch.zeros(3, dtype=torch.int32), torch.ones(3, dtype=torch.int32)] if has_trackers else []
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
@@ -360,8 +422,18 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
         assert registration_order == ["allocate", "offload", "model_state", "connector"]
-        connector.assert_called_once_with(runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream)
-        assert connector.call_args.args[2] is caches
+        assert connector.call_args.args[:2] == (runner.vllm_config, runner.kv_cache_config)
+        assert connector.call_args.args[3] is runner.output_copy_stream
+        connector_caches = connector.call_args.args[2]
+        if normalizes_for_connector:
+            assert connector_caches == {
+                "attention": k,
+                "mamba": conv,
+                "single": single,
+                "other": other,
+            }
+        else:
+            assert connector_caches is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list
         assert caches["attention"][2] is v

@@ -3,6 +3,7 @@
 
 from contextlib import AbstractContextManager
 
+import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
@@ -10,8 +11,42 @@ from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_connector_names import ASCEND_KV_CONNECTORS
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+
+
+def _uses_ascend_kv_connector(vllm_config) -> bool:
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is None:
+        return False
+    kv_connector = getattr(transfer, "kv_connector", None)
+    if kv_connector == "MultiConnector":
+        extra = getattr(transfer, "kv_connector_extra_config", None)
+        connectors = extra.get("connectors", ()) if isinstance(extra, dict) else ()
+        child_names = [child.get("kv_connector") for child in connectors if isinstance(child, dict)]
+        return bool(child_names) and all(name in ASCEND_KV_CONNECTORS for name in child_names)
+    has_connector = getattr(transfer, "has_connector", None)
+    if callable(has_connector):
+        return any(has_connector(name) for name in ASCEND_KV_CONNECTORS)
+    return kv_connector in ASCEND_KV_CONNECTORS
+
+
+def _upstream_connector_kv_caches(kv_caches: dict[str, object]) -> dict[str, torch.Tensor]:
+    """Expose one tensor per layer to upstream KV connectors.
+
+    Ascend materializes dimensions as tuples/lists of component views over the
+    layer backing. Upstream connectors resolve that backing from
+    ``untyped_storage()`` and read layer placements from the KV cache config,
+    so any tensor view sharing the backing is sufficient.
+    """
+    connector_caches: dict[str, torch.Tensor] = {}
+    for layer_name, cache in kv_caches.items():
+        if isinstance(cache, (tuple, list)):
+            cache = next((tensor for tensor in cache if isinstance(tensor, torch.Tensor)), None)
+        if isinstance(cache, torch.Tensor):
+            connector_caches[layer_name] = cache
+    return connector_caches
 
 
 # TODO: Remove once upstream GPUModelRunner dispatches sharded PCP decode with
@@ -237,8 +272,16 @@ def initialize_kv_cache(
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
+        connector_kv_caches = (
+            kv_caches_dict
+            if _uses_ascend_kv_connector(self.vllm_config)
+            else _upstream_connector_kv_caches(kv_caches_dict)
+        )
         self.kv_connector = upstream.get_kv_connector(
-            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            self.vllm_config,
+            self.kv_cache_config,
+            connector_kv_caches,
+            self.output_copy_stream,
         )
         # v0.36.0 hands the routed-experts AuxOutput connector back to the
         # caller, which the V2 NPUModelRunner then initializes itself. Main

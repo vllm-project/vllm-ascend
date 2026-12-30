@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
+from vllm_ascend.distributed.kv_transfer.kv_connector_names import ASCEND_KV_CONNECTORS
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseStoreMode,
@@ -191,6 +192,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._hisparse_store_shutdown_order = (
                 child_names.index("AscendStoreConnector"),
                 child_names.index("HiSparseConnector"),
+            )
+
+        ascend_names = sorted({name for name in child_names if name in ASCEND_KV_CONNECTORS})
+        upstream_names = sorted({str(name) for name in child_names if name not in ASCEND_KV_CONNECTORS})
+        if ascend_names and upstream_names:
+            raise ValueError(
+                "MultiConnector cannot mix Ascend and upstream KV connectors "
+                f"(Ascend: {ascend_names}, upstream: {upstream_names}). "
+                "Ascend connectors require complete K/V and Mamba cache containers, "
+                "while upstream connectors require tensor/memory views; a mixed "
+                "configuration cannot preserve both formats."
             )
 
         try:
