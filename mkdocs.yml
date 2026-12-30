@@ -274,6 +274,7 @@ nav:
             - tutorials/models/HY4-Flash.md
             - tutorials/models/HY4.1-Flash.md
         - Other Models:
+            - tutorials/models/Mistral-Large-4.md
             - tutorials/models/SigLIP2.md
             - tutorials/models/Step-5-Preview.md
             - tutorials/models/Gemma4.md
@@ -312,7 +313,7 @@ nav:
         - user_guide/configuration/env_vars.md
         - user_guide/configuration/additional_config.md
         - user_guide/configuration/runtime_config.md
-        - user_guide/ms_service_metric.md
+        - user_guide/configuration/ms_service_metric.md
         - user_guide/configuration/encoder_cache_manager.md
     - Feature Guide:
         - user_guide/feature_guide/index.md

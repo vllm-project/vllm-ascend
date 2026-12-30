@@ -212,7 +212,7 @@ Set `master_server_address` to the IP address and port of the master on the high
 
     Standalone holders need a Mooncake build containing [PR 5598](https://github.com/kvcache-ai/Mooncake/pull/5598), which adds the prefetch CLI options and the delegated RPC entry points. Ascend deployments also need [PR 5938](https://github.com/kvcache-ai/Mooncake/pull/5938), which routes transfers by registered memory so background prefetch threads can select the correct transfer engine without a current ACL context. Set `MOONCAKE_OFFLOAD_FILE_STORAGE_PATH` to each holder's SSD directory and add these flags to its `mooncake_client` launch command:
 
-    ```text
+    ```shell
     --enable_offload=true
     --enable_ssd_prefetch=true
     --ssd_prefetch_cooldown_sec=5
@@ -729,7 +729,7 @@ A: MR registration pressure scales with the number of pages, not bytes. A 25GB s
 
 #### Mooncake Store Warm-up
 
-For MooncakeStore with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
+For Mooncake Store with `ASCEND_BUFFER_POOL` enabled, perform a warm-up phase before running actual performance benchmarks. Since HCCS one-sided communication connections are created lazily after instance launch, full-mesh connections incur a one-time overhead (4MB device memory per connection). Warm-up recommendation: input sequence length 8k, output sequence length 1, total requests 2-3x number of devices.
 
 ## Scenario 2: Memcache Backend {: #scenario-2-memcache-backend }
 
@@ -748,7 +748,7 @@ Set `ock.mmc.local_service.protocol` in `mmc.conf` (or a custom `mmc-local.conf`
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
 | Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. On MemFabric 1.5.0 or later, export `MF_HYBM_RDMA_USE_HCOMM=1`. |
 
-For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On MemCache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. On Memcache 1.5.0 or later, colon-separated layered protocols such as `device_sdma:device_rdma` can combine intra-node and inter-node transports. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
 
 ### Configuration Examples
 
@@ -1801,12 +1801,12 @@ Public FAQ references:
 
 Pre-operation checks (memory inspection, A3 available memory scanning, 950PR&950DT Products signature verification disabling and container mounts, SSD disk status checks) are described in "Step 1: Prerequisite Checks" of [Scenario 2: Memcache Backend](#scenario-2-memcache-backend). For Memcache troubleshooting, refer to the [Memcache FAQ](https://gitcode.com/Ascend/memcache/wiki/FAQ.md).
 
-### Issue 6: DSv4 Deployment Notes
+### Issue 6: DeepSeek-V4 Deployment Notes
 
-Note the following when enabling KV Pool for DSv4. Other historical known issues have been fixed (see [vllm-ascend issue #9975](https://github.com/vllm-project/vllm-ascend/issues/9975) for details):
+Note the following when enabling KV Pool for DeepSeek-V4. Other historical known issues have been fixed (see [vllm-ascend issue #9975](https://github.com/vllm-project/vllm-ascend/issues/9975) for details):
 
 - You must add `--no-disable-hybrid-kv-cache-manager` at startup; otherwise the service runs into an OOM problem during startup.
-- DSv4 stores the states of all compression ratio families in full, and fully storing a sequence of 1M tokens takes about 300GB of space. This is expected and is the same behavior as upstream vLLM; further optimization depends on the vLLM community.
+- DeepSeek-V4 stores the states of all compression ratio families in full, and fully storing a sequence of 1M tokens takes about 300GB of space. This is expected and is the same behavior as upstream vLLM; further optimization depends on the vLLM community.
 
 ### Issue 7: AscendStore KV Pool Known Issues (v0.23.0)
 

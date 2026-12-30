@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
@@ -46,6 +47,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
+from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import (
     AscendCircularBufferSpec,
     AscendMLAAttentionSpec,
@@ -54,6 +56,8 @@ from vllm_ascend.core.kv_cache_interface import (
 )
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.deepseek_v41.cache_config import (
+    DSV41_INT8_CACHE_DTYPE,
+    LONG_KV_INT8_QUANT_GROUP_SIZE,
     STATE_RING_ROWS,
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
@@ -323,6 +327,18 @@ def _request_counts(common: Any, num_reqs: int):
     num_prefill_tokens = int(query_lens_cpu[flags].sum().item())
     num_decode_tokens = int(query_lens_cpu[~flags].sum().item())
     return num_decodes, num_decode_tokens, num_prefills, num_prefill_tokens
+
+
+def pack_long_kv_int8(rows: torch.Tensor) -> torch.Tensor:
+    """Pack each post-RoPE latent as 512 signed codes followed by eight FP32 scales."""
+    row_count, width = rows.shape
+    groups_per_row = width // LONG_KV_INT8_QUANT_GROUP_SIZE
+    if row_count == 0:
+        return rows.new_empty((0, width + groups_per_row * torch.float32.itemsize), dtype=torch.int8)
+
+    values, scales = torch_npu.npu_dynamic_quant(rows.reshape(-1, LONG_KV_INT8_QUANT_GROUP_SIZE), dst_type=torch.int8)
+    scale_bytes = scales.reshape(row_count, groups_per_row).view(torch.int8)
+    return torch.cat((values.view_as(rows), scale_bytes), dim=-1)
 
 
 def scatter_cache_sk(
@@ -720,11 +736,10 @@ class AscendDSAV41Impl:
                 kind="cmp",
             )
         else:
-            scatter_cache_sk(
-                attn.long_kv_cache.kv_cache,
-                long_slots,
-                latent.squeeze(1),
-            )
+            rows = latent.squeeze(1)
+            if attn.long_kv_cache.spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE:
+                rows = pack_long_kv_int8(rows)
+            scatter_cache_sk(attn.long_kv_cache.kv_cache, long_slots, rows)
 
     def _supply_cache_pages(self, attn, metadata, forward_context):
         """Allow a parallel worker without queries to participate in cache reads."""
@@ -861,8 +876,11 @@ class AscendDSAV41Impl:
 
     def _forward_attention(self, attn, q, metadata, compressed_indices, *, source_cache=None):
         """Run SparseFlashMla with the same PA metadata for both operator stages."""
-        if source_cache is None and self.role.has_long_context:
-            source_cache = get_forward_context().no_compile_layers[self.long_kv_source_prefix].kv_cache
+        source_layer = None
+        if self.role.has_long_context:
+            source_layer = get_forward_context().no_compile_layers[self.long_kv_source_prefix]
+            if source_cache is None:
+                source_cache = source_layer.kv_cache
         backend = getattr(attn, "packed_cache_ops", None)
         if backend is not None:
             compressed_lengths = None
@@ -903,6 +921,10 @@ class AscendDSAV41Impl:
             DeviceMetadataStage.ATTENTION,
             id(op_metadata),
         )
+        if source_layer is not None and source_layer.spec.cache_dtype_str == DSV41_INT8_CACHE_DTYPE:
+            attention_op = torch.ops._C_ascend.npu_sparse_flash_mla_int8_kv
+        else:
+            attention_op = torch.ops._C_ascend.npu_sparse_flash_mla
         swa_cache = attn.dsa_attn.swa_cache_layer.kv_cache
         if metadata.swa.replay_block_table is not None:
             # Rebase only SWA: A3 CSA cannot mask its missing prefix with
@@ -911,7 +933,7 @@ class AscendDSAV41Impl:
             swa_cache = swa_cache.reshape(-1, metadata.swa.storage_block_size, 1, swa_cache.shape[-1])
             ori_block_table = metadata.swa.replay_block_table
             seq_lens = metadata.swa.replay_seq_lens
-        output, _ = torch.ops._C_ascend.npu_sparse_flash_mla(
+        output, _ = attention_op(
             q,
             ori_kv=swa_cache,
             cmp_kv=source_cache,
@@ -1023,6 +1045,10 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         tuple[tuple[tuple[int, ...], ...], torch.Tensor, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] | None
     ) = None
 
+    @property
+    def batch_swa_slot_mapping(self) -> bool:
+        return False
+
     @classmethod
     def get_varlen_cudagraph_max_query_len(cls, vllm_config: VllmConfig, kv_cache_spec) -> int | None:
         # Every proposed row is written to the C2 ring before rejection. Keep
@@ -1093,6 +1119,7 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         self._slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
         self._slot_mapping_2d = torch.full((max_tokens, 2), -1, dtype=torch.int32, device=device)
         self._flat_slot_mapping = torch.full((max_tokens,), -1, dtype=torch.int64, device=device)
+        self._swa_group_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._packed_slot_replay_views = DecodeReplayPrefixViews()
         self._state_slot_replay_views = DecodeReplayPrefixViews()
         self._batch_seq_len_replay_views = DecodeReplayPrefixViews()
@@ -1368,10 +1395,47 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
         AscendDSAV41StateMetadataBuilder._build_compressor_cache(self, common, req, **kwargs)
         return req
 
+    def _batch_swa_slots(self, slots: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # The first SWA builder owns one buffer pair per block size. Fixed row
+        # strides keep addresses stable across padded lengths for graph replay.
+        num_groups, tokens = slots.shape
+        max_tokens = self._flat_slot_mapping.shape[0]
+        assert tokens <= max_tokens
+        if block_size not in self._swa_group_buffers:
+            shape = (num_groups, max_tokens)
+            self._swa_group_buffers[block_size] = (
+                self._slot_mapping_2d.new_empty((*shape, 2)),
+                self._flat_slot_mapping.new_empty(shape),
+            )
+        coordinates, flat = self._swa_group_buffers[block_size]
+        assert num_groups == coordinates.shape[0]
+        coordinates, flat = coordinates[:, :tokens], flat[:, :tokens]
+        # slot_mappings is a strided slice of the runner's [groups, max_tokens].
+        slots = slots.contiguous()
+        valid = slots >= 0
+        physical = slots.clamp_min(0)
+        blocks = torch.div(physical, block_size, rounding_mode="floor")
+        offsets = physical.remainder(block_size)
+        coordinates.copy_(torch.stack((torch.where(valid, blocks, -1), torch.where(valid, offsets, -1)), dim=-1))
+        flat.copy_(torch.where(valid, slots, -1))
+        return coordinates, flat
+
     def _build_cache_slots(self, common, req: AscendDSAV41Metadata, **kwargs) -> None:
         # SWA uses original-token coordinates; circular state has no token slots.
         # Long KV and index K are addressed in completed compression groups.
         compressed = req.cache_kind in {"long_kv", "index_k"}
+        if "v41_group_slots" in kwargs:
+            slots, group_id = kwargs["v41_group_slots"]
+            key = f"swa_slots:b{req.storage_block_size}"
+            if key not in self.common_v41_batch_metadata:
+                owner = kwargs.get("v41_swa_slot_owner", self)
+                self.common_v41_batch_metadata[key] = owner._batch_swa_slots(
+                    slots[:, : req.num_input_tokens], req.storage_block_size
+                )
+            coordinates, flat = self.common_v41_batch_metadata[key]
+            req.slot_mapping = coordinates[group_id]
+            req.flat_slot_mapping = flat[group_id]
+            return
         if req.is_compressor_state:
             # State writes use ring ownership metadata; this buffer stays PAD.
             req.flat_slot_mapping = None
@@ -1955,6 +2019,11 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
 
 class AscendDSAV41SWAMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
     """SWA: local window queries and original-token cache writes."""
+
+    @property
+    def batch_swa_slot_mapping(self) -> bool:
+        # The target SWA cache itself is BF16 in both layouts.
+        return self.vllm_config.cache_config.cache_dtype == INT8_SWA_BF16
 
     def build_req_metadata(
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
