@@ -1085,6 +1085,16 @@
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
 #
+#   3. Target: `ParallelConfig.apply_deprecated_dcp_q_replicate`
+#    Why: Legacy Q replication and explicit -tp.q_proj can produce the same
+#       group size. Only the former should fall back on SFA and LoRA.
+#    How: Record only a smaller group added by the upstream conversion. Consume
+#       this marker during platform configuration, before process groups exist.
+#    Related PR: https://github.com/vllm-project/vllm/pull/71466
+#    Future plan: Remove the wrapper and cleanup when upstream retires the
+#       legacy options or checks platform support before converting them.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29479
+#
 
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.

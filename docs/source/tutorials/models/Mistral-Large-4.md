@@ -510,7 +510,7 @@ The table summarizes the launch settings for [PD colocation](#51-pd-colocated-de
 | Prefix caching | Enabled | Enabled | Enabled |
 | Graph mode | FULL_DECODE_ONLY | NONE | FULL_DECODE_ONLY |
 | DSpark speculative tokens | 3 | 3 | 3 |
-| DSpark `enforce_eager` | `true` | `true` | `true` |
+| DSpark enforce_eager | `true` | `true` | `true` |
 | FlashComm1 | Disabled | Enabled | Disabled |
 | Shared-expert overlap | Enabled | Enabled | Enabled |
 
