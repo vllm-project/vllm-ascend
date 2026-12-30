@@ -115,6 +115,162 @@ def test_ordinary_map_graph_observes_table_updates(norm_type, renorm, groups, se
         torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
 
 
+def _check_routing_replay(logits, table, kwargs):
+    rows, experts = logits.shape
+    period = table.shape[0]
+
+    def run():
+        return torch.ops._C_ascend.moe_gating_top_k_hash(logits, expert_replica_routing_table=table, **kwargs)
+
+    original_logits = logits.clone()
+    expected_table = table.clone()
+    expected_bias = kwargs["bias"].clone() if "bias" in kwargs else None
+    run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        weights, ids, scores = run()
+    assert scores.shape == logits.shape and scores.dtype == torch.float32
+    for replay in range(2):
+        if replay:
+            # Update contents without changing any captured address.
+            expected_table.sub_(experts)
+            table.copy_(expected_table)
+            if expected_bias is not None:
+                expected_bias = expected_bias.roll(32)
+                kwargs["bias"].copy_(expected_bias)
+        expected_weights, logical_ids, _ = torch_npu.npu_moe_gating_top_k(logits, **kwargs)
+        graph.replay()
+        expected_ids = expected_table[torch.arange(rows, device="npu")[:, None] % period, logical_ids.long()]
+        torch.testing.assert_close(logits, original_logits, rtol=0, atol=0)
+        torch.testing.assert_close(table, expected_table, rtol=0, atol=0)
+        if expected_bias is not None:
+            torch.testing.assert_close(kwargs["bias"], expected_bias, rtol=0, atol=0)
+        torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
+        if logits.dtype == torch.float32:
+            torch.testing.assert_close(weights, expected_weights, rtol=1e-6, atol=1e-7)
+        else:
+            torch.testing.assert_close(weights, expected_weights, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["meta", "npu"])
+@pytest.mark.parametrize("period,stride,error", [(0, 1, "shape"), (3, 2, "contiguous int32")])
+def test_ordinary_map_requires_valid_period_and_layout(device, period, stride, error):
+    logits = torch.empty(17, 256, device=device)
+    table = torch.empty(period, 256 * stride, device=device, dtype=torch.int32)[:, ::stride]
+    with pytest.raises(RuntimeError, match=error):
+        torch.ops._C_ascend.moe_gating_top_k_hash(logits, k=8, renorm=1, expert_replica_routing_table=table)
+
+
+@pytest.mark.parametrize("eps,scale", [(1e-4, 1.0), (1e-20, 1.75)])
+def test_ordinary_map_respects_normalization_attributes(eps, scale):
+    # A small sigmoid denominator makes an ignored epsilon visible. The
+    # strided logits also exercise the original layout conversion path.
+    logits = torch.linspace(-18, -15, 256 * 17).reshape(256, 17).npu().T
+    table = torch.arange(3 * 256, dtype=torch.int32).reshape(3, 256).add_(256).npu()
+    kwargs = dict(k=8, norm_type=1, renorm=1, out_flag=False, eps=eps, routed_scaling_factor=scale)
+    _check_routing_replay(logits, table, kwargs)
+
+
+@pytest.mark.parametrize("norm_type", [0, 1])
+@pytest.mark.parametrize(
+    "experts,top_k,rows,period",
+    [
+        (32, 8, 1, 1),
+        (32, 8, 32, 8),
+        (32, 8, 2049, 1),
+        (64, 8, 49, 3),
+        (64, 8, 16, 4),
+        (64, 8, 769, 1),
+        (128, 8, 65, 5),
+        (128, 8, 48, 48),
+        (128, 8, 1024, 7),
+        (256, 8, 137, 3),
+        (256, 8, 128, 4),
+        (256, 8, 1025, 1),
+        (256, 8, 2049, 3),
+        (512, 10, 16, 5),
+        (512, 10, 1027, 1023),
+        (512, 10, 2049, 1),
+        (512, 10, 4097, 9),
+        (512, 10, 256, 1024),
+    ],
+)
+def test_ordinary_map_uses_post_activation_ties(experts, top_k, rows, period, norm_type):
+    # Alternate a near tie at the last slot with a clear winner, saturation,
+    # and almost uniform rows sensitive to the order of the FP32 softmax sum.
+    generator = torch.Generator().manual_seed(181)
+    logits = torch.full((rows, experts), -1.0, dtype=torch.float32)
+    logits[:, : top_k - 1] = 1.0
+    logits[:, top_k - 1] = 0.0
+    logits[::4, top_k] = 2.0**-25
+    logits[1::4, top_k] = 0.125
+    logits[2::4, top_k - 1 : top_k + 1] = torch.tensor([20.0, 20.5])
+    logits[3::4] = torch.randn(logits[3::4].shape, generator=generator) * 1e-7
+    logits = logits.npu()
+    # Opposite logical and physical orders expose incorrect tie breaks. Include
+    # int32 values that cannot be represented exactly as floating-point keys.
+    table = torch.arange(period * experts, dtype=torch.int32).reshape(period, experts).flip(1)
+    table.add_(experts)
+    table[:, 0] = torch.iinfo(torch.int32).max
+    table = table.npu()
+    kwargs = dict(k=top_k, norm_type=norm_type, renorm=1, out_flag=False, eps=1e-20, routed_scaling_factor=1.0)
+    _check_routing_replay(logits, table, kwargs)
+
+
+@pytest.mark.parametrize("norm_type", [0, 1])
+@pytest.mark.parametrize(
+    "rows,period,group_ties,metric",
+    [
+        (1, 1, False, 1),
+        (4, 3, True, 1),
+        (32, 1, True, 1),
+        (49, 3, False, 1),
+        (128, 4, False, 1),
+        (257, 5, True, 1),
+        (8193, 7, True, 1),
+        (4, 3, True, 0),
+    ],
+)
+def test_grouped_map_preserves_unbiased_scores(rows, period, norm_type, group_ties, metric):
+    experts = 256
+    logits = torch.zeros(rows, experts, dtype=torch.bfloat16)
+    bias = torch.zeros(8, 32, dtype=torch.bfloat16)
+    if group_ties:
+        # Groups tie on top-two sums but have different maxima. This
+        # distinguishes the two grouping metrics before the final merge.
+        bias.fill_(-1)
+        bias[:, 0] = torch.arange(8) / 8.0
+        bias[:, 1] = 1.0 - bias[:, 0]
+    else:
+        # With softmax, the sixth selected weight lands at a BF16 rounding
+        # boundary. Dividing by the sum in the vector pipeline changes it.
+        logits[:, :8] = torch.tensor([-3, 3, -5, 5, 6, -45, 18, -8]) / 16.0
+        bias[0, :8] = 2
+    # Keep one boundary row per tile. Distinct neighbors detect an offset
+    # accidentally indexing another token when ranking or gathering.
+    if rows > 1:
+        generator = torch.Generator().manual_seed(181)
+        random_rows = torch.randn(rows, experts, generator=generator, dtype=logits.dtype)
+        random_rows[::4] = logits[::4]
+        logits = random_rows
+    logits = logits.npu()
+    kwargs = dict(
+        k=8,
+        k_group=4,
+        group_count=8,
+        group_select_mode=metric,
+        norm_type=norm_type,
+        renorm=1,
+        bias=bias.flatten().npu(),
+        out_flag=False,
+        eps=1e-20,
+        routed_scaling_factor=1.0,
+    )
+    table = torch.arange(period * experts, dtype=torch.int32).reshape(period, experts).flip(1).add_(experts).npu()
+    _check_routing_replay(logits, table, kwargs)
+
+
 @pytest.mark.parametrize("experts,top_k", [(256, 8), (512, 10)])
 @pytest.mark.parametrize("rows,period", [(1, 1), (65, 3), (257, 5), (1027, 1023)])
 def test_a5_batched_softmax_map_observes_table_updates(experts, top_k, rows, period):
