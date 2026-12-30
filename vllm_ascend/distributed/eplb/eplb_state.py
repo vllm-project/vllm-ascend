@@ -36,6 +36,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
+from vllm_ascend.distributed.eplb.auto import can_skip_rearrangement
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
@@ -278,6 +279,7 @@ class AscendEplbState(_eplb_state.EplbState):
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
+    auto_threshold: float | None = None
 
     def __init__(
         self,
@@ -302,7 +304,6 @@ class AscendEplbState(_eplb_state.EplbState):
         self._hixl_session: _HixlSession | None = None
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
-        self._last_included_load_steps: torch.Tensor | None = None
         # vLLM main renamed ``EplbState.cuda_device_index`` to ``device_index``
         # (and passes it to EplbModelState on add_model), so keep both lanes
         # pointing at the attribute upstream actually reads.
@@ -365,7 +366,11 @@ class AscendEplbState(_eplb_state.EplbState):
 
     @property
     def _tracks_load_sample_axis(self) -> bool:
-        return self.uses_custom_load_stats or getattr(self, "_exporter", None) is not None
+        return (
+            self.uses_custom_load_stats
+            or self.auto_threshold is not None
+            or getattr(self, "_exporter", None) is not None
+        )
 
     def add_model(self, model, model_config, model_name: str | None = None) -> None:
         """Build the EP-aware layout and initialize custom load statistics."""
@@ -476,7 +481,7 @@ class AscendEplbState(_eplb_state.EplbState):
             )
             mask = phys_slots >= 0
             if mask.any():
-                selected = window.index_select(0, phys_slots[mask].to(window.device))[:, :, local_slice]
+                selected = window[:, :, local_slice].index_select(0, phys_slots[mask].to(window.device))
                 local_load[mask.to(window.device)] = selected.sum(dim=-1, dtype=torch.float32)
         else:
             local_load = window[:, :, local_slice].sum(dim=-1, dtype=torch.float32)
@@ -501,12 +506,27 @@ class AscendEplbState(_eplb_state.EplbState):
         count = int(valid_count)
         return (float(ratio_sum), count) if count > 0 else None
 
-    def _maybe_evaluate_and_export_placement(self, included_steps: torch.Tensor | None = None) -> None:
+    def _window_ratio_stats(self, included_steps: torch.Tensor | None) -> dict[str, tuple[float, int] | None]:
+        # Collect every model before deciding. All EP ranks must issue the
+        # same reductions, even when the target alone would veto a skip.
+        return {
+            key: self._compute_model_window_ratio_stats(model_state, included_steps)
+            for key, model_state in self.model_states.items()
+        }
+
+    def _maybe_evaluate_and_export_placement(
+        self,
+        included_steps: torch.Tensor | None = None,
+        window_stats: dict[str, tuple[float, int] | None] | None = None,
+    ) -> None:
         exporter = getattr(self, "_exporter", None)
         if exporter is None:
             return
-        target_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("target"), included_steps)
-        draft_stats = self._compute_model_window_ratio_stats(self._get_role_model_state("draft"), included_steps)
+        if window_stats is None:
+            window_stats = self._window_ratio_stats(included_steps)
+        by_role = {role: window_stats.get(key) for key, role in self._placement_model_roles.items()}
+        target_stats = by_role.get("target")
+        draft_stats = by_role.get("draft")
         if target_stats is None and draft_stats is None:
             return
         if not exporter.is_stage_leader:
@@ -770,7 +790,8 @@ class AscendEplbState(_eplb_state.EplbState):
         if not hasattr(self, "_local_load_collection_mask"):
             return None
         self._discard_samples_from_old_mapping()
-        if self._num_recorded_load_steps == 0:
+        # An auto rank with no local samples must still join the union below.
+        if self._num_recorded_load_steps == 0 and self.auto_threshold is None:
             return torch.empty(0, dtype=torch.long)
         group = get_eplb_group()
         step_indices = self._ordered_load_step_indices()
@@ -787,16 +808,17 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def collect_global_load_stats(
         self,
+        *,
+        included_steps: torch.Tensor | None = None,
     ) -> dict[str, PreparedLoadStats] | None:
         """Prepare and reduce policy statistics on a shared time axis."""
         prepare_load_stats = getattr(self.policy, "prepare_local_load_stats", None)
         if prepare_load_stats is None:
             raise TypeError("The selected EPLB policy does not prepare load statistics")
-        self._last_included_load_steps = None
-        included_steps = self._resolve_included_load_steps()
+        if included_steps is None:
+            included_steps = self._resolve_included_load_steps()
         if included_steps is None or included_steps.numel() == 0:
             return None
-        self._last_included_load_steps = included_steps
         group = get_eplb_group()
 
         local_stats: dict[str, PreparedLoadStats] = {}
@@ -852,29 +874,18 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _has_global_fresh_recorded_load(self) -> bool:
         """Synchronize whether any EP rank recorded load since rearranging."""
+        return self._any_ep_rank(self._has_fresh_recorded_load)
+
+    def _any_ep_rank(self, local_flag: bool) -> bool:
         ep_group = get_ep_group()
         cpu_group = getattr(ep_group, "cpu_group", None)
-        if cpu_group is not None:
-            if cpu_group.size() <= 1:
-                return self._has_fresh_recorded_load
-            flag = torch.tensor(
-                (self._has_fresh_recorded_load,),
-                dtype=torch.int32,
-                device="cpu",
-            )
-            all_reduce(flag, group=cpu_group)
+        group = cpu_group if cpu_group is not None else ep_group.device_group
+        if group.size() <= 1:
+            return local_flag
+        flag = torch.tensor((local_flag,), dtype=torch.int32, device="cpu" if cpu_group is not None else self.device)
+        all_reduce(flag, group=group)
+        with gpu_sync_allowed():
             return bool(flag.item())
-
-        device_group = ep_group.device_group
-        if device_group.size() <= 1:
-            return self._has_fresh_recorded_load
-        flag = torch.tensor(
-            (self._has_fresh_recorded_load,),
-            dtype=torch.int32,
-            device=self.device,
-        )
-        all_reduce(flag, group=device_group)
-        return bool(flag.item())
 
     def rearrange(
         self,
@@ -895,17 +906,40 @@ class AscendEplbState(_eplb_state.EplbState):
         if should_gate and not self._has_global_fresh_recorded_load():
             return None
 
+        threshold = self.auto_threshold if should_gate else None
+        export = getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None
+        included_steps = None
+        if threshold is not None or export or use_custom_async_stats:
+            included_steps = self._resolve_included_load_steps()
+        window_stats = None
+        skip = False
+        # The shared step mask is the union of rank-local samples. A full
+        # union can still hide a missing slot on one rank, which vetoes a skip.
+        if (
+            threshold is not None
+            and included_steps is not None
+            and included_steps.numel() == self.expert_load_window_size
+        ):
+            window_stats = self._window_ratio_stats(included_steps)
+            balanced = can_skip_rearrangement(
+                window_stats,
+                num_moe_layers={key: ms.model.num_moe_layers for key, ms in self.model_states.items()},
+                window_size=self.expert_load_window_size,
+                threshold=threshold,
+            )
+            skip = not self._any_ep_rank(not balanced or not bool(self._local_load_collection_mask.all()))
+        if export:
+            self._maybe_evaluate_and_export_placement(included_steps, window_stats)
+        if skip:
+            self._has_fresh_recorded_load = False
+            return None
+
         if use_custom_async_stats:
-            self._last_included_load_steps = None
-            global_load_stats = self.collect_global_load_stats()
+            global_load_stats = self.collect_global_load_stats(included_steps=included_steps)
             if global_load_stats is not None:
-                if getattr(self, "_exporter", None) is not None:
-                    self._maybe_evaluate_and_export_placement(included_steps=self._last_included_load_steps)
                 self.publish_async_load_stats(global_load_stats)
             result = None
         else:
-            if getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None:
-                self._maybe_evaluate_and_export_placement(included_steps=self._resolve_included_load_steps())
             result = super().rearrange(
                 is_profile=is_profile,
                 rank_mapping=rank_mapping,

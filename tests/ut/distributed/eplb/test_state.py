@@ -333,6 +333,72 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     refresh.assert_called_once_with(model_states["model"])
 
 
+@pytest.mark.parametrize("custom_policy", [False, True])
+@pytest.mark.parametrize(
+    "case, skip",
+    [("balanced", True), ("skewed_draft", False), ("remote_veto", False), ("warmup", False), ("dynamic", False)],
+)
+def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case, skip):
+    group = SimpleNamespace(size=lambda: 2)
+    ep = SimpleNamespace(cpu_group=group, device_group=group, world_size=2, rank_in_group=0)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: ep)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.is_async = True
+    state.policy = SimpleNamespace(prepare_local_load_stats=MagicMock()) if custom_policy else None
+    state.auto_threshold = None if case == "dynamic" else 1.05
+    state._has_fresh_recorded_load = True
+    state.expert_load_window_size = 2
+    state.model_states = {}
+    for key, layers in (("target", 8), ("draft", 1)):
+        window = torch.full((2, layers, 2), 10, dtype=torch.int32)
+        ms = SimpleNamespace(model=SimpleNamespace(num_moe_layers=layers), expert_load_window=window)
+        state.model_states[key] = ms
+        state._initialize_load_stats_state(ms)
+    steps = 1 if case == "warmup" else 2
+    state._num_recorded_load_steps = steps
+    state._local_load_collection_mask[:steps] = 1
+    state._physical_load_sample_slots[:steps] = torch.arange(steps)
+    if case == "balanced":
+        state._exporter = SimpleNamespace(is_stage_leader=True, publish_evaluation=MagicMock())
+        state._placement_model_roles = {"target": "target", "draft": "draft"}
+
+    # Simulate an equal peer or one with a hot draft. The peer can also
+    # veto an otherwise balanced cycle if its own sampling mask is incomplete.
+    reductions = []
+
+    def reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=None):
+        if tensor.dtype == torch.int32:
+            if case == "remote_veto" and tensor.numel() == 1:
+                tensor.fill_(1)
+            return
+        peer = 30 if case == "skewed_draft" and tensor.shape[1] == 1 else 10
+        reductions.append(op)
+        if op == torch.distributed.ReduceOp.MAX:
+            tensor.clamp_min_(peer)
+        else:
+            tensor.add_(peer)
+
+    monkeypatch.setattr(eplb_state, "all_reduce", reduce)
+    with (
+        patch.object(state, "collect_global_load_stats") as collect,
+        patch.object(state, "publish_async_load_stats") as publish,
+        patch.object(upstream_eplb_state.EplbState, "rearrange") as upstream,
+    ):
+        state.rearrange()
+
+    assert not state._has_fresh_recorded_load
+    assert collect.called == publish.called == (custom_policy and not skip)
+    assert upstream.called == (not custom_policy and not skip)
+    assert len(reductions) == (0 if case in ("dynamic", "warmup") else 4)
+    if case == "balanced":
+        state._exporter.publish_evaluation.assert_called_once_with(
+            target_stats=(16.0, 16), draft_stats=(2.0, 2), target_entry=None, draft_entry=None
+        )
+
+
 def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     monkeypatch.setattr(
         upstream_eplb_state.EplbState,
@@ -346,6 +412,7 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     state._close_error = None
     state._suspended = False
     state.is_async = True
+    state.auto_threshold = 1.05
     state.model_states = {"model": object()}
 
     state.rearrange(rank_mapping={0: 0})

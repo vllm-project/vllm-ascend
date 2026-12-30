@@ -73,6 +73,7 @@ class AscendEPLBController(EPLBController):
         self.load_collection_phase = ascend_eplb_config.load_collection_phase
         self.expert_placement_path = ascend_eplb_config.expert_placement_path
         self.mode = ascend_eplb_config.mode
+        self.auto_threshold = ascend_eplb_config.auto_peak_to_mean_threshold if self.mode == "auto" else None
         # The communicator choice needs one binding class on every EPLB rank,
         # so reach a group consensus before the policy or state is built.
         self.eplb_policy = None
@@ -81,6 +82,9 @@ class AscendEPLBController(EPLBController):
         elif parallel_config.enable_eplb:
             stair_config = resolve_ascend_eplb_communicator(parallel_config, ascend_eplb_config)
             self.eplb_policy = create_eplb_policy(parallel_config.eplb_config.policy, stair_config)
+            if self.mode == "auto" and parallel_config.eplb_config.policy == "default":
+                # Tracking samples for Auto must not enable STAIR's phase filter.
+                self.load_collection_phase = "all"
         self._load_collection_phase_matched = True
         self._snapshot: dict[str, Any] | None = None
         self._spec_config: Any | None = None
@@ -96,6 +100,7 @@ class AscendEPLBController(EPLBController):
         ACTIVE_STATIC_CONTROLLER.set(self if self.parallel_config.enable_eplb and self.mode == "static" else None)
         if self.parallel_config.enable_eplb and self.mode != "static":
             self.state = AscendEplbState(self.parallel_config, self.device, self.eplb_policy)
+            self.state.auto_threshold = self.auto_threshold
             if self.expert_placement_path is not None:
                 self.state.enable_placement_export(self.expert_placement_path)
 
@@ -252,7 +257,8 @@ class AscendEPLBController(EPLBController):
         supports_allgather = get_current_hardware_profile().moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE
         if not state.uses_custom_load_stats or supports_allgather:
             state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
-            if not supports_allgather and self.mode != "static" and self.expert_placement_path is None:
+            # Auto also needs the shared sampling axis when using the upstream policy.
+            if not supports_allgather and self.mode == "dynamic" and self.expert_placement_path is None:
                 return
         if supports_allgather:
             state._uses_phase_filter = self.mode != "static" and self.load_collection_phase != "all"
