@@ -689,19 +689,25 @@ def _collect_perf(
     time.sleep(AB_PERF_SETTLE_SECONDS)
 
     if probe_hits is not None:
-        if reset_local_cache:
-            _reset_local_prefix_cache(runner)
-        if pool_leg:
-            before = snapshot_metrics(runner)
-            runner.generate_greedy([probe_prompt], 1)
-            probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
-        else:
-            before_local = _prefix_cache_hits(runner)
-            runner.generate_greedy([probe_prompt], 1)
-            probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
+        for attempt in range(2):
+            if reset_local_cache:
+                _reset_local_prefix_cache(runner)
+            # A cold first probe can populate the shared prefix itself. Retry
+            # once with a fresh tail; a persistent zero still fails the gate.
+            current_prompt = probe_prompt if attempt == 0 else timed_prompt(AB_WAVES * AB_CONCURRENCY + 1)
+            if pool_leg:
+                before = snapshot_metrics(runner)
+                runner.generate_greedy([current_prompt], 1)
+                probe_hits["hits"] = int(before.delta_hits(snapshot_metrics(runner)))
+            else:
+                before_local = _prefix_cache_hits(runner)
+                runner.generate_greedy([current_prompt], 1)
+                probe_hits["hits"] = int(_prefix_cache_hits(runner) - before_local)
+            if probe_hits["hits"] > 0:
+                break
         print(
             f"[kv_pool_perf] probe leg={'a' if pool_leg else 'b'} hit={probe_hits['hits']} "
-            f"prompt_tokens={prompt_tokens}",
+            f"prompt_tokens={prompt_tokens} attempts={attempt + 1}",
             flush=True,
         )
 
