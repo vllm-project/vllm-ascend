@@ -4,6 +4,8 @@
 """Distribute Mistral Large 4's replicated FP8 prefill indexer across TP ranks."""
 
 from dataclasses import replace
+from functools import partial
+from typing import cast
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -13,6 +15,7 @@ from vllm_ascend.attention.indexer import (
     INDEXER_K_CACHE_SLOT,
     INDEXER_SCALE_CACHE_SLOT,
     AscendSFAIndexerMetadataBuilder,
+    QLIMetadata,
     QLIMetadataConfig,
     get_qli_metadata,
 )
@@ -26,53 +29,58 @@ _QLI_CONFIG = QLIMetadataConfig(num_heads_q=32, head_dim=128, quant_mode=1, topk
 class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
     """Build each rank's causal metadata once for the current prefill step."""
 
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        parallel = vllm_config.parallel_config
+        graph_mode = vllm_config.compilation_config.cudagraph_mode
+        buffers = self._qli_metadata_buffers
+        self._prefill_hook = None
+        if (
+            parallel.tensor_parallel_size in _TP_SIZES
+            and parallel.prefill_context_parallel_size in (1, 2)
+            and parallel.decode_context_parallel_size == 1
+            and graph_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
+            and buffers is not None
+            and buffers.config == _QLI_CONFIG
+        ):
+            self._prefill_hook = partial(
+                self._partition_prefill, get_tp_group(), parallel.prefill_context_parallel_size
+            )
+
     def _build(self, common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs):
         metadata = super()._build(common_attn_metadata, buffer_key, use_cached_rope, copy_rope, **kwargs)
-        qli_inputs = metadata.qli_inputs
-        graph_mode = self.vllm_config.compilation_config.cudagraph_mode
-        parallel = self.vllm_config.parallel_config
-        tp_size = parallel.tensor_parallel_size
-        tokens = common_attn_metadata.num_actual_tokens
+        if self._prefill_hook is not None:
+            self._prefill_hook(common_attn_metadata, metadata)
+        return metadata
+
+    def _partition_prefill(self, group, pcp_size, common, metadata):
+        tokens = common.num_actual_tokens
+        tp_size = group.world_size
         if (
-            tp_size not in _TP_SIZES
-            or parallel.decode_context_parallel_size != 1
-            or graph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY)
-            or not 2048 <= tokens <= _MAX_PREFILL_ROWS
-            or tokens != common_attn_metadata.num_input_tokens
+            not 2048 <= tokens <= _MAX_PREFILL_ROWS
+            or tokens != common.num_input_tokens
             or tokens % tp_size
             or metadata.num_decode_tokens
-            or metadata.qli_dcp_args is not None
-            or metadata.topk_selector is not None
-            or qli_inputs is None
-            or qli_inputs.config != _QLI_CONFIG
         ):
-            return metadata
+            return
 
-        if metadata.pcp_partitioned:
-            pcp_context = common_attn_metadata.pcp_context
+        if pcp_size == 2:
+            pcp_context = common.pcp_context
             if (
-                parallel.prefill_context_parallel_size != 2
-                or pcp_context is None
+                pcp_context is None
                 or pcp_context.global_batch.num_reqs != 1
-                or common_attn_metadata.num_reqs != 2
-                or tp_size % 2
-                or common_attn_metadata.query_start_loc_cpu[:3].tolist() != [0, tokens // 2, tokens]
+                or common.num_reqs != 2
+                or common.query_start_loc_cpu[:3].tolist() != [0, tokens // 2, tokens]
             ):
-                return metadata
-            segments = 2
-        else:
-            if parallel.prefill_context_parallel_size != 1 or common_attn_metadata.num_reqs != 1:
-                return metadata
-            segments = 1
-        if qli_inputs.seq_lens.numel() != segments:
-            return metadata
+                return
+        elif common.num_reqs != 1:
+            return
 
-        group = get_tp_group()
-        if group.world_size != tp_size:
-            return metadata
+        # Registration requires QLI buffers. The base builder fills them for nonempty batches.
+        qli_inputs = cast(QLIMetadata, metadata.qli_inputs)
         rows = tokens // tp_size
         rank = group.rank_in_group
-        ranks_per_segment = tp_size // segments
+        ranks_per_segment = tp_size // pcp_size
         segment, rank_in_segment = divmod(rank, ranks_per_segment)
         # Each PCP segment has its own causal KV end and block-table row.
         query_ends = qli_inputs.query_start_loc.new_full((1,), rows)
@@ -120,4 +128,3 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
             return output
 
         metadata.topk_selector = select_topk
-        return metadata

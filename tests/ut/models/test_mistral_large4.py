@@ -1126,14 +1126,18 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     group = SimpleNamespace(world_size=tp, rank_in_group=rank, device_group=object())
     monkeypatch.setattr(qli, "get_tp_group", lambda: group)
     monkeypatch.setattr(qli.DeviceOperator, "get_indexer_metadata_op", lambda: (lambda **_: torch.empty(0)))
-    builder = object.__new__(qli.MistralQLIMetadataBuilder)
-    builder._track_fp8_decode_tokens = True
-    builder.vllm_config = SimpleNamespace(
+    vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp, decode_context_parallel_size=1, prefill_context_parallel_size=pcp
         ),
         compilation_config=SimpleNamespace(cudagraph_mode=qli.CUDAGraphMode.FULL_DECODE_ONLY),
     )
+    monkeypatch.setattr(
+        qli.AscendSFAIndexerMetadataBuilder,
+        "__init__",
+        lambda self, *_: setattr(self, "_qli_metadata_buffers", SimpleNamespace(config=config)),
+    )
+    builder = qli.MistralQLIMetadataBuilder(None, [], vllm_config, torch.device("cpu"))
     common = SimpleNamespace(
         num_reqs=pcp,
         num_actual_tokens=8192,
@@ -1177,3 +1181,8 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     metadata.topk_selector = None
     common.num_reqs = pcp + 1
     assert builder._build(common, None, False, False).topk_selector is None
+
+    common.num_reqs = pcp
+    vllm_config.parallel_config.decode_context_parallel_size = 2
+    disabled = qli.MistralQLIMetadataBuilder(None, [], vllm_config, torch.device("cpu"))
+    assert disabled._build(common, None, False, False).topk_selector is None
