@@ -543,12 +543,15 @@ class NPUModelRunner(GPUModelRunner):
         scale_pages = MXFPScalePages(layers.values(), num_blocks)
         zeroer = MXFPVScaleBlockZeroer(target, scale_pages) if scale_pages.layouts else target
         if private_ids:
+            draft_blocks = self.kv_cache_config.num_blocks_per_group(num_blocks)[next(iter(private_ids))]
             self.kv_block_zeroer = DSparkBlockZeroer(
                 zeroer,
                 build_zeroer(
                     [g for g in groups if g.kv_cache_group_id in private_ids],
-                    self.kv_cache_config.num_blocks_per_group(num_blocks)[next(iter(private_ids))],
+                    draft_blocks,
                 ),
+                num_blocks,
+                draft_blocks,
             )
         else:
             self.kv_block_zeroer = zeroer

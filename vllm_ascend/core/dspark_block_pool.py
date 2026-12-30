@@ -13,6 +13,7 @@ class DSparkWindowManager(DFlashSlidingWindowManager):
     """Own the one draft group in a plan with disjoint target and draft storage."""
 
     def __init__(self, kv_cache_group: KVCacheGroup, *, block_pool: BlockPool, **kwargs) -> None:
+        self._target_capacity = block_pool.num_gpu_blocks
         # Target and draft capacities may differ. IDs can
         # overlap numerically, but neither the tensors nor the queues alias.
         draft = BlockPool(
@@ -53,9 +54,9 @@ class DSparkWindowManager(DFlashSlidingWindowManager):
         super().new_step_starts()
 
     def take_new_block_ids(self) -> list[int]:
-        # SchedulerOutput flattens all groups into one zeroing list. Tag
-        # private IDs only in that list; block tables always hold local IDs.
-        return [-block_id for block_id in super().take_new_block_ids()]
+        # Only the flat zeroing list uses a contiguous, non-negative space.
+        # Block tables and Mooncake transfers keep their pool-local IDs.
+        return [self._target_capacity + block_id for block_id in super().take_new_block_ids()]
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
         # DFlashSlidingWindowManager only accepts whole draft blocks on a

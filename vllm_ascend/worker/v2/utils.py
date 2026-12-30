@@ -110,15 +110,26 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
 class DSparkBlockZeroer(KVBlockZeroer):
     """Route a flat scheduler zeroing list to two disjoint ID spaces."""
 
-    def __init__(self, target: KVBlockZeroer, draft: KVBlockZeroer) -> None:
+    def __init__(self, target: KVBlockZeroer, draft: KVBlockZeroer, target_blocks: int, draft_blocks: int) -> None:
         self.target = target
         self.draft = draft
+        self._draft_base = target_blocks
+        self._limit = target_blocks + draft_blocks
 
     def zero_block_ids(self, block_ids: list[int]) -> None:
-        # DSparkWindowManager tags draft zeroing requests with a minus
-        # sign. The reserved null page (0) must be cleared in both pools.
-        target_ids = [i for i in block_ids if i >= 0]
-        draft_ids = [-i for i in block_ids if i <= 0]
+        # Validate the full batch before touching either pool. A single
+        # explicit zero clears both null pages. Neither allocator issues it.
+        target_ids = []
+        draft_ids = []
+        for block_id in block_ids:
+            if block_id < 0 or block_id == self._draft_base or block_id >= self._limit:
+                raise IndexError(f"Invalid DSpark zeroing block ID: {block_id}")
+            if block_id < self._draft_base:
+                target_ids.append(block_id)
+                if block_id == 0:
+                    draft_ids.append(0)
+            else:
+                draft_ids.append(block_id - self._draft_base)
         if target_ids:
             self.target.zero_block_ids(target_ids)
         if draft_ids:

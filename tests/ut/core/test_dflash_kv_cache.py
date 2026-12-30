@@ -298,8 +298,9 @@ def test_dspark_private_zeroing_ids_leave_tables_untouched(monkeypatch):
     manager.coordinator.allocate_new_blocks("req", 4096 + 7, 4096)
     blocks = manager.coordinator.get_blocks("req")
     ids = manager.take_new_block_ids()
-    assert [i for i in ids if i < 0] == [-b.block_id for b in blocks[-1] if not b.is_null]
-    assert any(i < 0 for i in ids) and any(i > 0 for i in ids)
+    base = plan.num_blocks
+    assert [i - base for i in ids if i >= base] == [b.block_id for b in blocks[-1] if not b.is_null]
+    assert all(i > 0 for i in ids) and min(ids) < base < max(ids)
     assert all(b.block_id >= 0 for group in blocks for b in group)
     assert not manager.take_new_block_ids()
 

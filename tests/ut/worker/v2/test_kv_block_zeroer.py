@@ -55,18 +55,23 @@ def test_dspark_zeroing_routes_overlapping_ids_to_their_pool(capacity):
         patch("vllm_ascend.worker.v2.model_runner.MXFPScalePages", return_value=scale_pages),
     ):
         runner._init_kv_zero_meta()
-    runner.kv_block_zeroer.zero_block_ids([1, -2])
+    base = runner.kv_cache_config.num_blocks
+    runner.kv_block_zeroer.zero_block_ids([1, base + 2])
     assert scales.tolist() == [10, 42, 12, 13]
     assert data[0].tolist() == [1, 0, 1, 1]
     assert data[1][:4].tolist() == [1, 1, 0, 1]
-    runner.kv_block_zeroer.zero_block_ids([0, 3, -3])
+    runner.kv_block_zeroer.zero_block_ids([0, 3, base + 3])
     assert data[0].tolist() == [0, 0, 1, 0]
     assert data[1][:4].tolist() == [0, 1, 0, 0]
-    runner.kv_block_zeroer.zero_block_ids([-(capacity - 1)])
+    runner.kv_block_zeroer.zero_block_ids([base + capacity - 1])
     assert scales.tolist() == [42, 42, 12, 42]
     assert [call.args[0] for call in scale_pages.validate.call_args_list] == [[1], [0, 3]]
     assert data[1][-1] == 0
     assert data[0].tolist() == [0, 0, 1, 0]
+    for invalid in (-1, base, base + capacity):
+        with pytest.raises(IndexError):
+            runner.kv_block_zeroer.zero_block_ids([2, invalid])
+        assert data[0][2] == 1
 
 
 @pytest.fixture
