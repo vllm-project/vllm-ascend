@@ -31,9 +31,17 @@ _WINDOW = 1 << 15
 _GROUP = 128
 
 
-def _check_outputs(outputs: tuple[torch.Tensor, ...], *inputs: torch.Tensor) -> None:
-    # Empty calls return before this check. Use allocation bases so views
-    # with different offsets still alias. Read-only inputs may share storage.
+def _check_storage(outputs: tuple[torch.Tensor, ...], *inputs: torch.Tensor, empty: bool = False) -> None:
+    from vllm_ascend.utils import is_internal_npu_format
+
+    # Logical contiguity alone does not guarantee linear physical addressing.
+    device = outputs[0].device
+    if device.type != "npu" or any(x.device != device or is_internal_npu_format(x) for x in (*outputs, *inputs)):
+        raise ValueError("Expected ordinary ND or NCHW storage on the same NPU")
+    if empty:
+        return
+    # Use allocation bases so views with different offsets still alias.
+    # Read-only inputs may share storage.
     storage = {x.untyped_storage().data_ptr() for x in outputs}
     if len(storage) != len(outputs) or any(x.untyped_storage().data_ptr() in storage for x in inputs):
         raise ValueError("SFA DCP outputs must have separate storage")
@@ -124,14 +132,14 @@ def mark_hits_into_scratch(
         or block_size != 128
         or not 0 < scratch.numel() - 1 <= torch.iinfo(torch.int32).max
         or (scratch.numel() - 1) % block_size
-        or any(x.dtype != torch.int32 or x.device != topk.device for x in (topk, requests, visible, table, scratch))
+        or any(x.dtype != torch.int32 for x in (topk, requests, visible, table, scratch))
         or not all(x.is_contiguous() for x in (requests, visible, scratch))
     ):
         raise ValueError("Expected INT32 SFA TopK rows, metadata, table and whole pages plus a sentinel")
     rows, width = topk.shape[0], topk.shape[-1]
+    _check_storage((scratch,), topk, requests, visible, table, empty=not rows)
     if not rows:
         return
-    _check_outputs((scratch,), topk, requests, visible, table)
     from vllm_ascend.ops.triton.dcp.sfa_dcp_mark import try_mark_hits
 
     init_device_properties_triton()
@@ -214,7 +222,6 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
     if (
         tile_ends.shape != (mask.shape[0], triton.cdiv(mask.shape[1], _SCAN_TILE))
         or tile_ends.dtype != torch.int32
-        or tile_ends.device != mask.device
         or not tile_ends.is_contiguous()
     ):
         raise ValueError("Expected inclusive INT32 tile counts [D,ceil(L/2048)]")
@@ -223,14 +230,9 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
 def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor) -> None:
     """Write inclusive 2048-row tile ends and one total per owner, counting each positive entry once."""
     _check_plan(mask, tile_ends)
-    if (
-        owner_totals.shape != (mask.shape[0],)
-        or owner_totals.dtype != torch.int32
-        or owner_totals.device != mask.device
-        or not owner_totals.is_contiguous()
-    ):
+    if owner_totals.shape != (mask.shape[0],) or owner_totals.dtype != torch.int32 or not owner_totals.is_contiguous():
         raise ValueError("Expected one contiguous INT32 total per owner")
-    _check_outputs((tile_ends, owner_totals), mask)
+    _check_storage((tile_ends, owner_totals), mask)
     _count_and_scan_kernel[(mask.shape[0],)](
         mask, tile_ends, owner_totals, mask.shape[1], tile_ends.shape[1], _SCAN_TILE, 4
     )
@@ -323,10 +325,10 @@ def build_slots(
         or local.dtype != torch.int64
         or dest.shape != (owners * local.numel(),)
         or dest.dtype != torch.int32
-        or any(x.device != mask.device or not x.is_contiguous() for x in (ids, local, dest))
+        or any(not x.is_contiguous() for x in (ids, local, dest))
     ):
         raise ValueError("Expected rank in [0,D), contiguous INT64 local slots [R] and INT32 destinations [D*R]")
-    _check_outputs((local, dest), mask, tile_ends, ids)
+    _check_storage((local, dest), mask, tile_ends, ids)
     init_device_properties_triton()
     tasks = tile_ends.numel()
     _build_slots_kernel[(min(tasks, get_vectorcore_num()),)](
@@ -518,7 +520,6 @@ def copy_kv(
         or owners not in ((1,) if pack else (2, 4, 8))
         or (live is not None and (not pack or not 0 <= live <= slots.numel()))
         or slots.dtype != (torch.int64 if pack else torch.int32)
-        or slots.device != wire.device
         or not slots.is_contiguous()
         or slots.numel() % owners
         or slots.numel() > torch.iinfo(torch.int32).max
@@ -531,18 +532,19 @@ def copy_kv(
             or not 1 <= x.shape[-1] <= 1024
             or x.stride(-1) != 1
             or x.dtype != wire.dtype
-            or x.device != wire.device
             for x in fields
         )
         or wire.shape != (slots.numel(), 1, sum(x.shape[-1] for x in fields))
     ):
         raise ValueError("Expected paged SFA fields, contiguous slot indices and matching DCP wire")
-    if not slots.numel():
-        return
+    empty = not slots.numel()
     if pack:
-        _check_outputs((wire,), slots, *fields)
+        _check_storage((wire,), slots, *fields, empty=empty)
     else:
-        _check_outputs(fields, slots, wire)
+        _check_storage(fields, slots, wire, empty=empty)
+    if empty:
+        return
+    if not pack:
         for field in fields:
             if field.is_contiguous():
                 continue

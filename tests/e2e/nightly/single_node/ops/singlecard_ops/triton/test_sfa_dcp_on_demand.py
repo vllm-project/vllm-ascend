@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-pytest.importorskip("torch_npu")
+torch_npu = pytest.importorskip("torch_npu")
 
 from vllm.triton_utils import HAS_TRITON  # noqa: E402
 
@@ -17,6 +17,7 @@ from vllm_ascend.ops.triton.dcp.sfa_on_demand import (  # noqa: E402
     mark_hits_into_scratch,
 )
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton  # noqa: E402
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -221,6 +222,34 @@ def test_invalid_owner_counts_and_layouts_are_rejected():
             copy_kv(fields, dest.long(), wire, pack=True, field_major=True, owners=1, live=live)
 
 
+def test_wrappers_reject_cpu_and_internal_storage(monkeypatch):
+    mask = torch.zeros((2, 128), device="npu", dtype=torch.int32)
+    ends, totals = mask.new_zeros((2, 1)), mask.new_zeros(2)
+    with pytest.raises(ValueError, match="same NPU"):
+        count_and_scan(mask.cpu(), ends.cpu(), totals.cpu())
+
+    ids = mask.new_zeros(1)
+    local, dest = mask.new_zeros(1, dtype=torch.int64), mask.new_zeros(2)
+    fields = tuple(mask.new_zeros((1, 128, 1, w), dtype=torch.bfloat16) for w in (512, 64))
+
+    # Simulate contiguous-looking NZ inputs and outputs even when the
+    # allocator is configured to create only ordinary layouts.
+    def get_format(x):
+        return ACL_FORMAT_FRACTAL_NZ if x is ids or x is totals or x is fields[1] else 0
+
+    monkeypatch.setattr(torch_npu, "get_npu_format", get_format)
+    with pytest.raises(ValueError, match="ND or NCHW"):
+        mark_hits_into_scratch(ids.view(1, 1), ids, ids + 1, ids.view(1, 1), 128, mask.new_zeros(129))
+    with pytest.raises(ValueError, match="ND or NCHW"):
+        count_and_scan(mask, ends, totals)
+    with pytest.raises(ValueError, match="ND or NCHW"):
+        build_slots(mask, ends, ids, 0, local, dest)
+    for pack, slots, owners in ((True, local, 1), (False, dest, 2)):
+        wire = fields[0].new_zeros((slots.numel(), 1, 576))
+        with pytest.raises(ValueError, match="ND or NCHW"):
+            copy_kv(fields, slots, wire, pack=pack, field_major=True, owners=owners)
+
+
 def test_mark_and_copy_reject_shared_storage_before_writing():
     storage = torch.zeros(8 + 128 + 1, dtype=torch.int32, device="npu")
     topk = storage[9:11].view(1, 2)
@@ -293,7 +322,7 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
     local[[5, 6]] = local[[6, 5]]  # Interior permutation with consecutive endpoints.
     local[-7:-5] = torch.tensor([length, 2**43])
     live = rows - 5
-    if not dense:
+    if not field_major:
         local[live:] = -1
     valid = (torch.arange(rows) < live) & (local < length)
     fields, planes = [], []
@@ -310,11 +339,10 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
         plane[valid] = paged(raw).reshape(-1, size)[local[valid]]
         planes.append(plane)
     wire = torch.full((rows, 1, sum(widths)), 7, dtype=dtype, device="npu")
-    # Dense inputs retain valid-looking addresses beyond live. The packer
-    # must clear those rows even when the borrowed wire contains old bytes.
-    copy_kv(
-        tuple(fields), local.npu(), wire, pack=True, field_major=field_major, owners=1, live=live if dense else None
-    )
+    # Both split packers must clear stale wire rows even when addresses
+    # beyond the live prefix still point to valid cache rows.
+    send_rows = live if field_major else None
+    copy_kv(tuple(fields), local.npu(), wire, pack=True, field_major=field_major, owners=1, live=send_rows)
     expected = torch.cat([x.flatten() for x in planes]) if field_major else torch.cat(planes, -1).flatten()
     assert torch.equal(wire.view(torch.uint8).cpu().flatten(), expected)
 
@@ -329,10 +357,13 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
     payload = [torch.randint(256, (owners, rows, x.shape[-1]), dtype=torch.uint8, generator=generator) for x in planes]
     raw = torch.cat([x.flatten(1) for x in payload], 1) if field_major else torch.cat(payload, -1)
     gathered = raw.npu().view(dtype).view(owners * rows, 1, sum(widths))
-    targets = [torch.full((owners * length, x.shape[-1]), 73, device="npu", dtype=torch.uint8) for x in planes]
-    out = tuple(x.view(dtype).view(owners * pages, 128, 1, -1) for x in targets)
+    # Keep dense destinations for TLA, and force the general split scatter
+    # through a strided view with a guard word in every row.
+    gap = dtype.itemsize if field_major and not dense else 0
+    targets = [torch.full((owners * length, x.shape[-1] + gap), 73, device="npu", dtype=torch.uint8) for x in planes]
+    out = tuple(x[:, gap:].view(dtype).view(owners * pages, 128, 1, -1) for x in targets)
     copy_kv(out, dest.npu(), gathered, pack=False, field_major=field_major, owners=owners)
-    for result, source in zip(out, payload):
-        restored = torch.full((owners * length, source.shape[-1]), 73, dtype=torch.uint8)
-        restored[dest[valid].long()] = source[valid]
-        assert torch.equal(result.view(torch.uint8).cpu().view_as(restored), restored)
+    for result, source in zip(targets, payload):
+        restored = torch.full(result.shape, 73, dtype=torch.uint8)
+        restored[dest[valid].long(), gap:] = source[valid]
+        assert torch.equal(result.cpu(), restored)

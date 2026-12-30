@@ -9,7 +9,7 @@
 
 ## Parameters
 
-All tensors for each call must be on the same NPU. The wrappers update caller-supplied output tensors in place and return `None`. Read-only inputs may share storage. For nonempty work, each output must have its own backing allocation, separate from the inputs and other outputs. The wrappers reject shared allocations even for views with different offsets.
+All tensors for each call must be on the same NPU and use ordinary ND or NCHW storage. The wrappers reject internal physical formats such as FRACTAL_NZ even when a view appears contiguous. They update caller-supplied output tensors in place and return `None`. Read-only inputs may share storage. For nonempty work, each output must have its own backing allocation, separate from the inputs and other outputs. The wrappers reject shared allocations even for views with different offsets.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
