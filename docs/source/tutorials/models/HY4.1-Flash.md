@@ -124,7 +124,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
 
     #### Topology and Prerequisites
 
-    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
+    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the Coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
 
     | Role | Host / NPUs | TP / DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | --- | --- | ---: | ---: |

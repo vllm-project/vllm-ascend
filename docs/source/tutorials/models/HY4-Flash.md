@@ -490,7 +490,7 @@ The Prefill and Decode scripts in Section 5.2 set `HCCL_IF_IP` to the vLLM host 
 
 The serving commands enable the `hy_v4` reasoning and tool call parsers and automatic tool choice.
 
-For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:8000"` in the client terminal and send requests to the coordinator:
+For the single-node service, set `BASE_URL=http://127.0.0.1:8000`. For PD disaggregation, set `BASE_URL="http://${DECODE_HOST_IP}:8000"` in the client terminal and send requests to the Coordinator:
 
 ```bash
 export BASE_URL="${BASE_URL:-http://127.0.0.1:8000}"
