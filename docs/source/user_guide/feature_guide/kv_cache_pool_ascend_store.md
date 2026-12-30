@@ -747,9 +747,25 @@ Set `ock.mmc.local_service.protocol` in `mmc-local.conf`. Use the same value for
 | A3 with RoCE | `device_rdma` | All participating NPUs need RoCE connectivity. |
 | A5 with UB, including Atlas 950 SuperPoD | `device_urma` | Verify UB connectivity within the SuperPoD. |
 | A5 with UBoE on Atlas 850(E) or 650(E) | `device_uboe` or `device_urma` | In the MemFabric 1.3 series, use `device_uboe` starting with 1.3.1. For 1.5.0 or later, use `device_urma` and export `MF_DEVICE_URMA_ENABLE_UBOE=1` before starting each LocalService. |
-| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. |
+| Atlas 850(E), Atlas 650(E) or A5 UBX with 1825 RoCE | `device_rdma` | Verify the 1825 RoCE network on each host. See [device RoCE settings](#configure-device-roce-for-memcache). |
 
 For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `host_shm` for a single host. Check the [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5) for the exact server model, driver and network requirements.
+
+#### Configure device RoCE for Memcache
+
+For `ock.mmc.local_service.protocol = device_rdma`, choose the settings for your hardware:
+
+- **A2 and A3:** The default AICPU path does not require these exports. If you opt into HCOMM (CANN 9.1 or later), set both variables below. On A2, HCOMM stages dynamically registered KV cache through pre-registered host DRAM.
+- **A5 with 1825 RoCE:** With MemFabric 1.5.0 or later, enable HCOMM. Remote transfers require a nonzero swap size. Direct host RoCE transfers require CANN 9.3 or later.
+
+For these HCOMM deployments, run the following in each launch shell before starting vLLM or a standalone Memcache provider:
+
+```bash
+export MF_HYBM_RDMA_USE_HCOMM=1
+export MF_HYBM_RDMA_SWAP_SPACE_SIZE=128
+```
+
+The swap size is in MiB. The [MemFabric environment variable guide](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/environment_variables/) uses 128 MiB as an example. Budget 128 MiB of host DRAM for the staging buffer on A2 and A3. On A5, budget 128 MiB each in HBM and host DRAM. This allocation is separate from `ock.mmc.local_service.dram.size`.
 
 ### Configuration Examples
 
@@ -977,6 +993,8 @@ python -c "from memcache_hybrid import MetaService; MetaService.main()"
 Expected output: MetaService starts successfully with no errors.
 
 #### Step 5: Start vLLM inference service
+
+If you use `device_rdma` with HCOMM, [set the device RoCE environment variables](#configure-device-roce-for-memcache) in each launch shell, including both Prefill and Decode for PD disaggregation.
 
 Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher for your deployment.
 
