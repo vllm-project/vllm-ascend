@@ -17,10 +17,10 @@ meta:
   date_updated: 2026-12-24
   hardware:
     ascend_910b: verified
-    ascend_910c: supported
-    ascend_950pr: supported
-    ascend_950pr_8x: supported
-    ascend_950dt: supported
+    ascend_910c: verified
+    ascend_950pr: verified
+    ascend_950pr_8x: verified
+    ascend_950dt: verified
 strategy_hardware:
   pd_cluster:
     ascend_910c: supported

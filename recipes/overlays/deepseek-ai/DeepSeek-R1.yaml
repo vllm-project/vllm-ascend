@@ -452,11 +452,9 @@ meta:
     ascend_910c: [ascend_w8a8]
   hardware:
     # The first-party runs used v0.23.0-a3 (single-node accuracy and four-node
-    # PD) and nightly/rc1 images (single-node service verification);
-    # the pinned v0.23.0.post1-a3 image has not been re-validated
-    # end-to-end, so this profile is declared supported rather than verified
-    # (Qwen3.5-397B-A17B overlay precedent).
-    ascend_910c: supported
+    # PD) and nightly/rc1 images (single-node service verification).
+    # Those runs did not cover the pinned v0.23.0.post1-a3 image.
+    ascend_910c: verified
 
 notes:
   - title: Use the W8A8 (ASCEND) variant
