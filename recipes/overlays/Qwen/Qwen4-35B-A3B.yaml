@@ -714,7 +714,7 @@ presets:
           VLLM_USE_FASTOKENS: '1'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '2400'
@@ -787,7 +787,7 @@ presets:
         env:
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '768'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '4800'
@@ -913,7 +913,7 @@ variants:
           VLLM_USE_FASTOKENS: '1'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '2400'
@@ -1100,7 +1100,7 @@ guide_sections:
     export VLLM_USE_FASTOKENS=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -1151,7 +1151,7 @@ guide_sections:
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
     export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=768
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800
