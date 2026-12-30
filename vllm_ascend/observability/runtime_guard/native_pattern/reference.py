@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-"""Pure-Python gold for ``_pattern_native`` parity tests.
+"""Pure-Python gold for ``token_repeat_native`` parity tests.
 
 Not a production backend: never imported by ``PatternDetector``,
 ``token_repeat``, or package ``__init__``. Used only by

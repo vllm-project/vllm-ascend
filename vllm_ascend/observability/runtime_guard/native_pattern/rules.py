@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-"""Load packaged pattern.json once and compile alert thresholds for the native detector."""
+"""Validate and compile the M4 thresholds shared by both detectors."""
 
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ from typing import Any
 
 import numpy as np
 
-_CONFIG_PATH = Path(__file__).resolve().parent / "resources" / "pattern.json"
+from vllm_ascend.observability.runtime_guard.native_pattern.pattern_config import PATTERN_RULES
+
 _OP_GE = 0
 _OP_LE = 1
 _MAX_ATOMS = 4
@@ -50,19 +51,19 @@ _FEATURE_WINDOW_LIMITS = (
 
 def _as_int(value: Any, field: str, *, min_value: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
-        raise ValueError(f"pattern.json {field} must be an int")
+        raise ValueError(f"M4 {field} must be an int")
     if isinstance(value, float) and not value.is_integer():
-        raise ValueError(f"pattern.json {field} must be an int")
+        raise ValueError(f"M4 {field} must be an int")
     iv = int(value)
     if iv > np.iinfo(np.int32).max:
-        raise ValueError(f"pattern.json {field} exceeds int32")
+        raise ValueError(f"M4 {field} exceeds int32")
     if min_value is not None and iv < min_value:
-        raise ValueError(f"pattern.json {field} must be >= {min_value}")
+        raise ValueError(f"M4 {field} must be >= {min_value}")
     return iv
 
 
 def _as_float(value: Any, field: str) -> float:
-    error = f"pattern.json {field} must be a finite float"
+    error = f"M4 {field} must be a finite float"
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(error)
     try:
@@ -75,61 +76,61 @@ def _as_float(value: Any, field: str) -> float:
 
 
 def _as_reason_rule(row: dict[str, Any], field: str) -> tuple[str, str]:
-    """Map JSON title and rule_id to Incident detail.reason and detail.rule."""
+    """Map title and rule_id to Incident detail.reason and detail.rule."""
     title = row.get("title")
     rule_id = row.get("rule_id", row.get("reason"))  # Older rule files used reason for the ID.
     if not isinstance(title, str) or not title:
-        raise ValueError(f"pattern.json {field}.title must be a non-empty string")
+        raise ValueError(f"M4 {field}.title must be a non-empty string")
     if not isinstance(rule_id, str) or not rule_id:
-        raise ValueError(f"pattern.json {field}.rule_id must be a non-empty string")
+        raise ValueError(f"M4 {field}.rule_id must be a non-empty string")
     if "reason" in row and row["reason"] != rule_id:
-        raise ValueError(f"pattern.json {field} has conflicting rule_id and reason")
+        raise ValueError(f"M4 {field} has conflicting rule_id and reason")
     return title, rule_id
 
 
 def load_pattern_rules(path: str | None = None) -> dict[str, Any]:
-    """Parse and validate packaged thresholds. Cached per resolved path."""
-    cfg_path = Path(path).resolve() if path else _CONFIG_PATH
-    return _load_pattern_rules_cached(str(cfg_path))
+    """Use the built-in rules unless a caller supplies an explicit rule file."""
+    return _load_pattern_rules_cached(str(Path(path).resolve()) if path else None)
 
 
 @lru_cache(maxsize=8)
-def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
-    cfg_path_obj = Path(cfg_path)
-    with cfg_path_obj.open(encoding="utf-8") as source:
-        data = json.load(source)
+def _load_pattern_rules_cached(cfg_path: str | None) -> dict[str, Any]:
+    data = PATTERN_RULES
+    if cfg_path is not None:
+        with Path(cfg_path).open(encoding="utf-8") as source:
+            data = json.load(source)
     if not isinstance(data, dict):
-        raise ValueError("pattern.json must be an object")
+        raise ValueError("M4 rules must be an object")
 
     windows = data.get("feature_windows")
     if not isinstance(windows, dict):
-        raise ValueError("pattern.json feature_windows must be an object")
+        raise ValueError("M4 feature_windows must be an object")
     feature_windows: np.ndarray = np.zeros(_NUM_FEATURES, dtype=np.int32)
     for i, (key, limit) in enumerate(_FEATURE_WINDOW_LIMITS):
         if key not in windows:
-            raise ValueError(f"pattern.json feature_windows missing {key}")
+            raise ValueError(f"M4 feature_windows missing {key}")
         window = _as_int(windows[key], f"feature_windows.{key}", min_value=1)
         if window > limit:
-            raise ValueError(f"pattern.json feature_windows.{key} exceeds retained history ({limit})")
+            raise ValueError(f"M4 feature_windows.{key} exceeds retained history ({limit})")
         feature_windows[i] = window
 
     exact = data.get("exact")
     if not isinstance(exact, list) or len(exact) != 2:
-        raise ValueError("pattern.json exact must be a list of length 2")
+        raise ValueError("M4 exact must be a list of length 2")
     exact_params: np.ndarray = np.zeros((2, 3), dtype=np.int32)
-    reasons: list[str] = []  # Incident detail.reason (JSON title)
-    rules: list[str] = []  # Incident detail.rule (JSON rule_id)
+    reasons: list[str] = []  # Incident detail.reason (title)
+    rules: list[str] = []  # Incident detail.rule (rule_id)
     persist_vals: list[int] = []
     for i, row in enumerate(exact):
         if not isinstance(row, dict):
-            raise ValueError(f"pattern.json exact[{i}] must be an object")
+            raise ValueError(f"M4 exact[{i}] must be an object")
         pmin = _as_int(row.get("pmin"), f"exact[{i}].pmin", min_value=1)
         pmax = _as_int(row.get("pmax"), f"exact[{i}].pmax", min_value=1)
         copies = _as_int(row.get("copies"), f"exact[{i}].copies", min_value=2)
         if pmin > pmax:
-            raise ValueError(f"pattern.json exact[{i}].pmin exceeds pmax")
+            raise ValueError(f"M4 exact[{i}].pmin exceeds pmax")
         if pmax * copies > _MAX_EXACT_SPAN:
-            raise ValueError(f"pattern.json exact[{i}].pmax * copies exceeds retained history ({_MAX_EXACT_SPAN})")
+            raise ValueError(f"M4 exact[{i}].pmax * copies exceeds retained history ({_MAX_EXACT_SPAN})")
         exact_params[i] = (pmin, pmax, copies)
         persist_vals.append(_as_int(row.get("persist"), f"exact[{i}].persist", min_value=1))
         reason, rule = _as_reason_rule(row, f"exact[{i}]")
@@ -138,7 +139,7 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
 
     run_max = data.get("run_max")
     if not isinstance(run_max, dict):
-        raise ValueError("pattern.json run_max must be an object")
+        raise ValueError("M4 run_max must be an object")
     run_thr = _as_int(run_max.get("threshold"), "run_max.threshold", min_value=1)
     persist_vals.append(_as_int(run_max.get("persist"), "run_max.persist", min_value=1))
     reason, rule = _as_reason_rule(run_max, "run_max")
@@ -147,29 +148,29 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
 
     feature_rules = data.get("feature_rules")
     if not isinstance(feature_rules, list) or not (1 <= len(feature_rules) <= _MAX_FEATURE_RULES):
-        raise ValueError(f"pattern.json feature_rules must have 1..{_MAX_FEATURE_RULES} entries")
+        raise ValueError(f"M4 feature_rules must have 1..{_MAX_FEATURE_RULES} entries")
     n_feat = len(feature_rules)
     atom_meta: np.ndarray = np.zeros((n_feat, 1 + _MAX_ATOMS * 2), dtype=np.int32)
     atom_thr: np.ndarray = np.zeros((n_feat, _MAX_ATOMS), dtype=np.float64)
     for i, rule in enumerate(feature_rules):
         if not isinstance(rule, dict):
-            raise ValueError(f"pattern.json feature_rules[{i}] must be an object")
+            raise ValueError(f"M4 feature_rules[{i}] must be an object")
         clauses = rule.get("all")
         if not isinstance(clauses, list) or not (1 <= len(clauses) <= _MAX_ATOMS):
-            raise ValueError(f"pattern.json feature_rules[{i}].all must have 1..{_MAX_ATOMS} atoms")
+            raise ValueError(f"M4 feature_rules[{i}].all must have 1..{_MAX_ATOMS} atoms")
         atom_meta[i, 0] = len(clauses)
         for j, atom in enumerate(clauses):
             if not isinstance(atom, dict) or "f" not in atom:
-                raise ValueError(f"pattern.json feature_rules[{i}].all[{j}] invalid")
+                raise ValueError(f"M4 feature_rules[{i}].all[{j}] invalid")
             feat = _as_int(atom["f"], f"feature_rules[{i}].all[{j}].f")
             if not 0 <= feat < _NUM_FEATURES:
-                raise ValueError(f"pattern.json feature index out of range: {feat}")
+                raise ValueError(f"M4 feature index out of range: {feat}")
             if "ge" in atom and "le" not in atom:
                 op, thr = _OP_GE, _as_float(atom["ge"], f"feature_rules[{i}].all[{j}].ge")
             elif "le" in atom and "ge" not in atom:
                 op, thr = _OP_LE, _as_float(atom["le"], f"feature_rules[{i}].all[{j}].le")
             else:
-                raise ValueError(f"pattern.json feature_rules[{i}].all[{j}] needs exactly one of ge/le")
+                raise ValueError(f"M4 feature_rules[{i}].all[{j}] needs exactly one of ge/le")
             atom_meta[i, 1 + j * 2] = feat
             atom_meta[i, 1 + j * 2 + 1] = op
             atom_thr[i, j] = thr
@@ -180,9 +181,9 @@ def _load_pattern_rules_cached(cfg_path: str) -> dict[str, Any]:
 
     num_rules = 2 + 1 + n_feat
     if len(reasons) != num_rules or len(rules) != num_rules or len(persist_vals) != num_rules:
-        raise ValueError("pattern.json rule metadata length mismatch")
+        raise ValueError("M4 rule metadata length mismatch")
     if len(set(reasons)) != len(reasons):
-        raise ValueError("pattern.json titles (Incident reasons) must be unique")
+        raise ValueError("M4 titles (Incident reasons) must be unique")
 
     return {
         "reasons": tuple(reasons),

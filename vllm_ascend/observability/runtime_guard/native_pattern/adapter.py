@@ -15,7 +15,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-"""Python adapter over the in-tree ``_pattern_native`` extension."""
+"""Python adapter over the in-tree ``token_repeat_native`` extension."""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ import operator
 
 import numpy as np
 
-from vllm_ascend.observability.runtime_guard.native_pattern._pattern_native import Detector
 from vllm_ascend.observability.runtime_guard.native_pattern.config import Result
 from vllm_ascend.observability.runtime_guard.native_pattern.rules import load_pattern_rules
+from vllm_ascend.token_repeat_native import Detector
 
 
 class PatternDetector:

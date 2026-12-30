@@ -15,15 +15,15 @@
 # This file is a part of the vllm-ascend project.
 #
 
-"""Pattern-repeat result type and alert labels (from packaged pattern.json)."""
+"""Pattern-repeat result type and alert labels."""
 
 from dataclasses import dataclass
 
 from vllm_ascend.observability.runtime_guard.native_pattern.rules import load_pattern_rules
 
 _COMPILED = load_pattern_rules()
-REASONS = _COMPILED["reasons"]  # short on-call labels (JSON title)
-RULES = _COMPILED["rules"]  # long rule ids (JSON rule_id)
+REASONS = _COMPILED["reasons"]  # short on-call labels (title)
+RULES = _COMPILED["rules"]  # long rule ids (rule_id)
 
 
 @dataclass
@@ -31,4 +31,4 @@ class Result:
     is_ill: bool = False
     fired_at: int = -1  # raw-token boundary at which the alert is raised
     reason: str = ""  # short on-call title
-    rule: str = ""  # long rule id from pattern.json
+    rule: str = ""  # long rule id

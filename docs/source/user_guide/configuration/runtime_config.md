@@ -119,7 +119,7 @@ repeated words, and duplicate sentences. Merge this example into your runtime co
 | `enabled` | bool | `false` | Enable repetition detection. |
 | `think_end` | int | `-1` | Use `-1` for chat. For reasoning models, set the token ID of `</think>` to mark the start of the answer. Detection also runs during thinking. |
 
-**Requirements.** Use a build with `_pattern_native`. The model needs a local ByteLevel BPE
+**Requirements.** Use a build with `token_repeat_native`. The model needs a local ByteLevel BPE
 `tokenizer.json`. For Hugging Face model IDs, cache this file locally.
 
 **Hot reload and recovery.** Set `runtime_config_hot_reload=true` at startup to change `enabled` and
@@ -133,7 +133,7 @@ detector. Remove these keys and set `enabled` to `true`.
 **Reading alerts.** In an incident report, `detail.reason` names the pattern and `detail.rule` gives
 the full rule ID. For example, `exact_x3` with `vllm[32,2000]x3` means a sequence of 32–2,000 raw
 tokens appeared three times in a row. The full rule list is in
-`native_pattern/resources/pattern.json`.
+`native_pattern/pattern_config.py`.
 
 ### logits_finite
 

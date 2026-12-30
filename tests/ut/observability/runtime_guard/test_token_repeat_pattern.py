@@ -17,9 +17,12 @@
 
 import importlib.util
 import json
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, get_ident
@@ -28,10 +31,13 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 from weakref import ref
 
+import pytest
+
 from vllm_ascend.observability.runtime_config.config import RuntimeConfig
 from vllm_ascend.observability.runtime_guard.detector.manager import AfterSampleCpuSnapshot, DetectorManager
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.native_pattern import rules
+from vllm_ascend.observability.runtime_guard.native_pattern.pattern_config import PATTERN_RULES
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore, WaveTracker
 
 if TYPE_CHECKING:
@@ -702,9 +708,8 @@ class ProductionPatternTests(_PatternFixture):
 
 class ResourceValidationTests(unittest.TestCase):
     def test_pattern_rule_loading(self):
-        contents = (Path(rules.__file__).parent / "resources" / "pattern.json").read_text(encoding="utf-8")
         with TemporaryDirectory() as tmp:
-            cfg = json.loads(contents)
+            cfg = deepcopy(PATTERN_RULES)
             first = cfg["exact"][0]
             first["reason"] = first.pop("rule_id")
             legacy = Path(tmp) / "legacy.json"
@@ -721,7 +726,7 @@ class ResourceValidationTests(unittest.TestCase):
                 ("exact", "copies", 2**31),
             ):
                 with self.subTest(key=key):
-                    cfg = json.loads(contents)
+                    cfg = deepcopy(PATTERN_RULES)
                     target = cfg["exact"][0] if section == "exact" else cfg[section]
                     target[key] = value
                     path = Path(tmp) / f"{key}.json"
@@ -732,7 +737,7 @@ class ResourceValidationTests(unittest.TestCase):
             # Keep the overflowing numbers as JSON literals instead of serializing them as Infinity.
             for op, literal in (("ge", "1e999"), ("le", "-1e999"), ("ge", "9" * 400)):
                 with self.subTest(op=op, literal=literal):
-                    cfg = json.loads(contents)
+                    cfg = deepcopy(PATTERN_RULES)
                     cfg["feature_rules"][0]["all"] = [{"f": 0, op: "LIMIT"}]
                     path = Path(tmp) / f"{op}.json"
                     path.write_text(json.dumps(cfg).replace('"LIMIT"', literal), encoding="utf-8")
@@ -740,8 +745,6 @@ class ResourceValidationTests(unittest.TestCase):
                         rules.load_pattern_rules(str(path))
 
     def test_warmup_covers_sparse_token_ids_and_model_padding(self):
-        import sys
-
         from tokenizers import Tokenizer, decoders, models  # type: ignore[import-untyped]
 
         from vllm_ascend.observability.runtime_guard.detector.pattern_backend import load_pattern_backend
@@ -779,19 +782,50 @@ class ResourceValidationTests(unittest.TestCase):
                 load_pattern_backend(runner, -1)
 
 
+@pytest.fixture(scope="class")
+def native_pattern_extension(request, tmp_path_factory):
+    module = "vllm_ascend.token_repeat_native"
+    if importlib.util.find_spec(module) is not None:
+        return
+
+    import pybind11
+    from filelock import FileLock
+
+    import vllm_ascend
+
+    # CPU installs skip the Ascend build. Share one temporary build across xdist workers.
+    root = tmp_path_factory.getbasetemp()
+    if hasattr(request.config, "workerinput"):
+        root = root.parent
+    build = root / "pattern-build"
+    prefix = root / "pattern-install"
+    with (
+        FileLock(str(root / "pattern.lock")),
+        patch.object(vllm_ascend, "__path__", [str(prefix), *vllm_ascend.__path__]),
+    ):
+        if importlib.util.find_spec(module) is None:
+            source = Path(__file__).resolve().parents[4] / "csrc" / "observability"
+            options = [
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DPython_EXECUTABLE={sys.executable}",
+                f"-Dpybind11_DIR={pybind11.get_cmake_dir()}",
+                f"-DCMAKE_INSTALL_PREFIX={prefix}",
+            ]
+            subprocess.run(["cmake", "-S", source, "-B", build, *options], check=True)
+            subprocess.run(["cmake", "--build", build, "--config", "Release", "--target", "install"], check=True)
+            importlib.invalidate_caches()
+        importlib.import_module(module)
+
+
+@pytest.mark.usefixtures("native_pattern_extension")
 class NativePatternTests(_PatternFixture):
     def setUp(self):
         import numpy as np
 
-        super().setUp()
-        try:
-            from vllm_ascend.observability.runtime_guard.native_pattern import PatternDetector
-        except ModuleNotFoundError as exc:
-            if exc.name != "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native":
-                raise
-            self.skipTest("native_pattern extension not built with this install")
+        from vllm_ascend.observability.runtime_guard.native_pattern import PatternDetector
         from vllm_ascend.observability.runtime_guard.native_pattern.reference import ReferenceDetector
 
+        super().setUp()
         self.native, self.reference = PatternDetector, ReferenceDetector
         self.tables: dict[str, np.ndarray] = dict(
             norm=np.arange(256, dtype=np.int32),
@@ -1001,7 +1035,6 @@ class NativePatternTests(_PatternFixture):
                 self.assertEqual((backend.progress(first)[0], backend.progress(second)[0]), (0, 0))
 
     def test_native_feed_events_releases_gil(self):
-        import sys
         from random import Random
 
         det = self.native(self.tables)
@@ -1044,7 +1077,7 @@ class NativePatternTests(_PatternFixture):
         from random import Random
 
         # Check only the last 4-gram for novelty at each 64-token boundary.
-        cfg = json.loads(Path(rules.load_pattern_rules()["path"]).read_text(encoding="utf-8"))
+        cfg = deepcopy(PATTERN_RULES)
         cfg["feature_windows"]["novel_n4"] = 1
         cfg["feature_rules"] = [dict(title="repeat", rule_id="repeat", persist=1, all=[{"f": 2, "le": 0}])]
         with TemporaryDirectory() as tmp:

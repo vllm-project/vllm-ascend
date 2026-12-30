@@ -326,26 +326,7 @@ class cmake_build_ext(build_ext):
             raise RuntimeError(f"CMake configuration failed: {e}")
 
     def build_extensions(self) -> None:
-        cmake_exts = [ext for ext in self.extensions if isinstance(ext, CMakeExtension)]
-        other_exts = [ext for ext in self.extensions if not isinstance(ext, CMakeExtension)]
-
-        # Pure-CPU pybind extensions (e.g. token_repeat pattern) use the stock
-        # setuptools builder and must not go through Ascend CMake.
-        if other_exts:
-            # Defer pybind11 import until we actually compile pure-CPU extensions
-            # (metadata / help / non-ext installs do not need it at import time).
-            import pybind11
-
-            pybind_inc = pybind11.get_include()
-            for ext in other_exts:
-                if pybind_inc not in ext.include_dirs:
-                    ext.include_dirs.insert(0, pybind_inc)
-            saved = self.extensions
-            self.extensions = other_exts
-            build_ext.build_extensions(self)
-            self.extensions = saved
-
-        if not envs.COMPILE_CUSTOM_KERNELS or not cmake_exts:
+        if not envs.COMPILE_CUSTOM_KERNELS:
             return
         # Ensure that CMake is present and working
         try:
@@ -364,8 +345,8 @@ class cmake_build_ext(build_ext):
         def target_name(s: str) -> str:
             return s.removeprefix("vllm_ascend.")
 
-        # Build Ascend CMake extensions only
-        for ext in cmake_exts:
+        # Build all the extensions
+        for ext in self.extensions:
             self.configure(ext)
             targets.append(target_name(ext.name))
 
@@ -440,22 +421,7 @@ except LookupError:
 
 ext_modules = []
 if envs.COMPILE_CUSTOM_KERNELS:
-    ext_modules.append(CMakeExtension(name="vllm_ascend.vllm_ascend_C"))
-
-# Build the CPU detector independently of Ascend kernels. Minimal installs
-# without build isolation may lack pybind11 or a C++ toolchain.
-if envs.COMPILE_CUSTOM_KERNELS or importlib.util.find_spec("pybind11") is not None:
-    ext_modules.append(
-        Extension(
-            "vllm_ascend.observability.runtime_guard.native_pattern._pattern_native",
-            sources=["csrc/observability/pattern_native.cpp"],
-            language="c++",
-            optional=not envs.COMPILE_CUSTOM_KERNELS,
-            # -fvisibility=hidden (pybind11 recommendation): smaller symbol
-            # table; pybind module attrs are exported explicitly.
-            extra_compile_args=["-O3", "-std=c++17", "-fno-fast-math", "-fvisibility=hidden"],
-        )
-    )
+    ext_modules = [CMakeExtension(name="vllm_ascend.vllm_ascend_C")]
 
 
 def get_path(*filepath) -> str:
@@ -531,7 +497,6 @@ setup(
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc")),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
-        "vllm_ascend.observability.runtime_guard.native_pattern": ["resources/pattern.json"],
     },
     python_requires=">=3.10",
     install_requires=get_requirements(),

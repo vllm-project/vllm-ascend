@@ -1,7 +1,7 @@
 // CPU pattern-repeat rules (frozen offline detector provenance
 // c455af6c4fa15dd027b8388b70691df7c81af57e).
-// Unsigned hashing deliberately wraps modulo 2^64. No fast-math: thresholds
-// compare double(float(feature)) to the original JSON double constants.
+// Unsigned hashing deliberately wraps modulo 2^64. Disable fast-math to
+// compare double(float(feature)) against the original double thresholds.
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 #include <pybind11/stl.h>
@@ -184,7 +184,7 @@ struct Rules {
   // exact[0], exact[1]: pmin, pmax, copies
   std::array<int32_t, 3> exact0{{32, 500, 5}}, exact1{{32, 2000, 3}};
   int32_t run_max_threshold = 500;
-  // Feature share windows in f[0]..f[8] order (from pattern.json).
+  // Feature share windows in f[0]..f[8] order.
   std::array<int32_t, NUM_FEATURES> feature_windows{{1024, 512, 512, 1024, 2048, 1024, 1024, 16, 256}};
   std::vector<FeatureRule> feature;
   std::vector<int32_t> persist;  // length = 2 exact + run_max + feature.size()
@@ -330,7 +330,7 @@ struct State {
     const Rules& rules = tables->rules;
     const int n_rules = rules.num_rules();
     std::vector<char> ok(static_cast<size_t>(n_rules), 0);
-    // Evaluation order determines the first alert rule_idx (matches pattern.json).
+    // Evaluation order determines the first alert rule_idx.
     ok[0] = exact(raw, n, rules.exact0[0], rules.exact0[1], rules.exact0[2]);
     if (!ok[0]) ok[1] = exact(raw, n, rules.exact1[0], rules.exact1[1], rules.exact1[2]);
     ok[2] = run_max >= rules.run_max_threshold;
@@ -569,7 +569,7 @@ struct Detector {
   }
 };
 
-PYBIND11_MODULE(_pattern_native, m) {
+PYBIND11_MODULE(token_repeat_native, m) {
   py::class_<State, std::shared_ptr<State>>(m, "State")
       .def_readonly("t", &State::t)
       .def_readonly("fired_at", &State::fired_at)
