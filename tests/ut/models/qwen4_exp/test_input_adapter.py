@@ -6,11 +6,16 @@ import sys
 from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.qwen4_exp import input_adapter, model_state
+from vllm_ascend.models.qwen4_exp import lightning_indexer as li
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
 
 
 class _MetadataCalls(TypedDict):
@@ -609,8 +614,6 @@ def test_prepare_gbsa_skips_empty_local_rank(monkeypatch):
 
 
 def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
-
     adapter_cls, calls = _load_adapter(monkeypatch)
     quant_meta = []
 
@@ -649,13 +652,6 @@ def test_lightning_metadata_does_not_alias_between_cache_formats(monkeypatch):
 
 
 def test_int8_pcp_qli_reuses_prepared_schedule_on_idle_graph_rank(monkeypatch):
-    from unittest.mock import Mock
-
-    from vllm_ascend.device.hardware import AscendDeviceType
-    from vllm_ascend.device.hardware_profile import get_hardware_profile
-    from vllm_ascend.models.qwen4_exp import lightning_indexer as li
-    from vllm_ascend.models.qwen4_exp.c8_formats import QSAIndexerFormat
-
     adapter_cls, calls = _load_adapter(monkeypatch)
     layer = AscendQwen4ExpQSAAttention()
     layer.indexer.qsa_indexer_format = QSAIndexerFormat.INT8_DYNAMIC

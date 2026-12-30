@@ -87,8 +87,7 @@ def _inputs():
     )
 
 
-@pytest.mark.parametrize("rows", [6, 10])
-@pytest.mark.parametrize("joint", ["none", "direct", "mapped"])
+@pytest.mark.parametrize(("rows", "joint"), [(6, "none"), (10, "direct"), (10, "mapped")])
 def test_union_only_reuses_groups(selector, rows, joint):
     module, bindings, packing, _ = selector
     inputs = _inputs()

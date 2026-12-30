@@ -25,26 +25,22 @@ def gbsa_ops(monkeypatch):
     return metadata, attention
 
 
-def test_int8_gbsa_masks_padding_even_with_positive_kv_length(monkeypatch):
+def test_int8_gbsa_masks_padding_even_with_positive_kv_length(monkeypatch, gbsa_ops):
+    _, attention = gbsa_ops
     query = torch.ones(2, 2, 256, dtype=torch.bfloat16)
     cache = torch.zeros(1, 128, 1, 256, dtype=torch.int8)
-    indices = torch.zeros(2, 4, dtype=torch.int32)
-    table = torch.zeros(2, 1, dtype=torch.int32)
-    lengths = torch.tensor([8, 8], dtype=torch.int32)
-    monkeypatch.setattr(gbsa, "generic_block_sparse_attention", Mock(return_value=(query, None)))
+    attention.side_effect = None
+    attention.return_value = (query, None)
     monkeypatch.setattr(gbsa, "quantize_qsa_query", lambda q: (q.to(torch.int8), torch.ones(q.shape[:2])))
-    monkeypatch.setattr(
-        gbsa, "prepare_qsa_gbsa_inputs", Mock(return_value=(indices[:, None], table, lengths, None, table))
-    )
     output = gbsa.qsa_gbsa_attention(
         query,
         cache,
         cache,
-        indices,
-        table,
+        torch.zeros(2, 4, dtype=torch.int32),
+        torch.zeros(2, 1, dtype=torch.int32),
         torch.arange(2),
         torch.tensor([7, -1]),
-        lengths,
+        torch.tensor([8, 8], dtype=torch.int32),
         torch.empty_like(query),
         prepared_metadata=torch.empty(0),
         k_scale=torch.ones(1, 1, 128),
