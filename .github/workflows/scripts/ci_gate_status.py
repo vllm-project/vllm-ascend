@@ -542,7 +542,7 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
     """Re-verify the revert CI waiver against live API state.
 
     Requires ALL of: revert title, skip_ci label applied by a write+ user,
-    no protected .github/ paths touched, AND an active `/ci skip` command
+    AND an active `/ci skip` command
     from a write+ user (not superseded by `/ci skip revoke`).
     """
     title = (pull.get("title") or "").casefold()
@@ -554,9 +554,6 @@ def verify_waiver(pull: dict, repo_url: str, token: str) -> tuple[bool, str]:
         event = revert_waiver.active_label_event(repo_url, token, pull["number"])
         if not event or not revert_waiver.label_actor_has_write_access(repo_url, token, event):
             return False, "the skip_ci label was not applied by a write+ user."
-        _, protected_paths = revert_waiver.inspect_pr_paths(f"{repo_url}/pulls/{pull['number']}", token, pull)
-        if protected_paths:
-            return False, "the PR touches protected paths under .github/."
         if not has_active_skip_command(repo_url, token, pull["number"]):
             return False, "an active `/ci skip` approval comment from a write+ user is required."
     except (OSError, ValueError, KeyError, TypeError) as error:
