@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
@@ -141,32 +140,30 @@ def validate_pp_groups(
         )
 
 
-def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
-    """Reject cache groups that cannot be sharded across DCP ranks."""
-    groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups
-    if not groups:
-        return None
-    group_block_sizes: list[int] = []
-    for group in groups:
-        if issubclass(group.manager_cls, SlidingWindowManager):
-            raise ValueError("Mooncake layerwise DCP does not support sliding-window cache groups.")
-        if is_mamba_prefix_caching_group(group):
-            raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
-        if not group.dcp_sharded:
-            raise ValueError(
-                "Mooncake layerwise DCP requires every cache group to be DCP-sharded; "
-                f"found {group.manager_cls.__name__}."
-            )
+def validate_dcp_groups(
+    kv_cache_config: KVCacheConfig, grouped_block_size: list[int], *, allow_replicated_windows: bool
+) -> None:
+    """Validate public cache groups using the effective sizes used for lookup."""
+    sizes = []
+    for group, size in zip(kv_cache_config.kv_cache_groups, grouped_block_size, strict=True):
         if not group.prefix_cacheable:
             continue
-        group_block_sizes.append(int(group.block_size))
-    if not group_block_sizes:
-        return None
-    smallest_block_size = min(group_block_sizes)
-    if any(size % smallest_block_size for size in group_block_sizes):
+        if is_mamba_prefix_caching_group(group):
+            raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
+        if issubclass(group.manager_cls, SlidingWindowManager):
+            if group.dcp_sharded or not allow_replicated_windows:
+                raise ValueError("Mooncake layerwise DCP only supports replicated windows in native hybrid prefill.")
+        elif not group.dcp_sharded:
+            raise ValueError(f"Mooncake layerwise DCP requires {group.manager_cls.__name__} to be DCP-sharded.")
+        sizes.append(size)
+
+    if not sizes:
+        return
+    smallest_block_size = min(sizes)
+    if smallest_block_size <= 0 or any(size % smallest_block_size for size in sizes):
         raise ValueError(
             "Mooncake layerwise DCP requires every cacheable block size to be a multiple "
-            f"of the smallest block size ({smallest_block_size}); got {sorted(set(group_block_sizes))}."
+            f"of the smallest block size ({smallest_block_size}); got {sorted(set(sizes))}."
         )
 
 

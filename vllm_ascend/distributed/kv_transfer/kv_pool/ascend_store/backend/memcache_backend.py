@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
+    get_dcp_sharded_group_ids,
     layerwise_cp_layout_digest,
     with_mtp_layer_order_namespace,
 )
@@ -378,12 +379,7 @@ class MemcacheBackend(Backend):
         dcp_sharded_group_ids: set[int] | None = None
         if is_stacked_pcp_dcp:
             _validate_stacked_pcp_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
-            dcp_sharded_group_ids = {
-                group_id
-                for group_id, group in enumerate(kv_cache_groups)
-                # PCP-sharded groups must not also be DCP-sharded.
-                if group.dcp_sharded and group_id not in pcp_sharded_group_ids
-            }
+            dcp_sharded_group_ids = get_dcp_sharded_group_ids(kv_cache_groups, pcp_sharded_group_ids)
         raw_block_sizes = infer_group_block_sizes(1, kv_cache_groups)
         corrected_state_spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size) != [
             size * dcp_size for size in raw_block_sizes

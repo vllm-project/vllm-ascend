@@ -7,16 +7,27 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
+
+
+def get_dcp_sharded_group_ids(
+    kv_cache_groups: Sequence[KVCacheGroup], pcp_sharded_group_ids: set[int]
+) -> set[int]:
+    """Exclude groups already sharded by PCP to avoid adding both rank suffixes."""
+    return {
+        group_id
+        for group_id, group in enumerate(kv_cache_groups)
+        if group.dcp_sharded and group_id not in pcp_sharded_group_ids
+    }
 
 
 def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:

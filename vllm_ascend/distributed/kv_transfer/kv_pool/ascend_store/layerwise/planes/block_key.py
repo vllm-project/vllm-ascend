@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager, SlidingWindowManager
 
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
@@ -294,6 +294,8 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
+        resident_prefill = worker.kv_role == "kv_producer" and not worker.layerwise_offload
+        check_window_loads = False
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -302,12 +304,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 cached_tokens = request.load_spec.kvpool_cached_tokens
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
-            resident_prefix = (
-                self._retain_running_prefix
-                and request.load_spec is None
-                and 0 < cached_tokens <= request.computed_prefix_tokens
-            )
-            load_masks = None if resident_prefix else worker._compute_reachable_load_masks(request, cached_tokens)
+            # Reallocated requests have no computed prefix and must replay tracked keys.
+            running = request.load_spec is None and 0 < cached_tokens <= request.computed_prefix_tokens
+            load_masks = None
+            masks_ready = False
             for group in worker.cacheable_group_ids:
                 if group not in worker.group_num_layers:
                     raise RuntimeError(f"Mooncake layerwise: missing group_num_layers entry for cache group {group}")
@@ -330,19 +330,35 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 view.transfer.load_key_block_offset = 0
                 ids = request.block_ids_by_group[group]
                 hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
-                load_mask = load_masks[group] if load_masks is not None else None
                 store_mask = request.transfer.store_masks[group] if request.transfer.store_masks is not None else None
 
                 def key(index, group=group, hashes=hashes):
+                    if index >= len(hashes):
+                        raise RuntimeError(
+                            f"Missing prefill window hash: req={request.req_id} group={group} block={index}"
+                        )
                     return worker._make_layerwise_full_key(group, block_hash_to_str(hashes[index]))
 
-                if not resident_prefix:
+                manager = worker.kv_cache_config.kv_cache_groups[group].manager_cls
+                is_window = issubclass(manager, SlidingWindowManager)
+                keep_local = resident_prefill and not worker.has_shared_kv and (
+                    is_window or manager is FullAttentionManager
+                )
+                if not (running and (self._retain_running_prefix or keep_local)):
+                    if not masks_ready:
+                        load_masks = worker._compute_reachable_load_masks(request, cached_tokens)
+                        masks_ready = True
+                    load_mask = load_masks[group] if load_masks is not None else None
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
+                    # Only an explicit reachability mask distinguishes live pages from evicted holes.
+                    window = resident_prefill and is_window and load_mask is not None
+                    load_end = cached_tokens // block_size
+                    if not window:
+                        load_end = min(load_end, len(ids))
                     entries = (
                         [
                             (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
+                            for index in range(start, load_end if window else min(load_end, len(hashes)))
                             if selected(load_mask, index)
                         ]
                         if request.load_spec is not None and request.load_spec.can_load
@@ -352,8 +368,18 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     entries = [
                         (name, index)
                         for name, index in entries
-                        if start <= index < load_end and selected(load_mask, index) and ids[index] != NULL_BLOCK_ID
+                        if start <= index < load_end
+                        and selected(load_mask, index)
+                        and (window or ids[index] != NULL_BLOCK_ID)
                     ]
+                    if window:
+                        check_window_loads |= bool(entries)
+                        for _, index in entries:
+                            if index >= len(ids) or not 0 < ids[index] < worker.num_blocks:
+                                raise RuntimeError(
+                                    f"Missing prefill window destination: req={request.req_id} "
+                                    f"group={group} block={index}"
+                                )
                     view.transfer.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
                         view.transfer.load_block_keys[index] = name
@@ -439,4 +465,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
                 )
         worker._open_layerwise_get_sessions(get_slots)
+        if check_window_loads:
+            # Fail while preparation can still revoke this step's PUTs.
+            worker._check_hybrid_load_errors()
         return result
