@@ -141,7 +141,7 @@ def _cann_index_score_available() -> bool:
     if not ops_transformer.is_available():
         return False
     try:
-        _ = ops_transformer.get_op("msa_index_score")
+        _ = ops_transformer.msa_index_score
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> Triton
         return False
     return True

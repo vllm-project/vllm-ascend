@@ -305,7 +305,7 @@ class AscendHYV4FlashDecoderLayer(HYV4FlashDecoderLayer):
         return self.input_layernorm(hidden_states), post_gates, residual
 
     def _mega_mhc_boundary(self, hidden_states, residual, post_gates, params, pre, norm):
-        mega_mhc = ops_transformer.get_op("mega_mhc")
+        mega_mhc = ops_transformer.mega_mhc
         tokens = hidden_states.shape[0]
         identity = self._mega_mhc_identity
         if identity is None or tokens > identity.shape[0]:

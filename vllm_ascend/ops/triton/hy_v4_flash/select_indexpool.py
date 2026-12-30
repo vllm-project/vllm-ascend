@@ -56,8 +56,10 @@ def prepare_paged_indexpool_selection(
         right_edge = (visible + offsets).masked_fill(visible < 0, 0).amax(dim=1)
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
-    metadata_op = ops_transformer.get_op(
-        "quant_lightning_indexer_metadata" if quantized else "lightning_indexer_metadata"
+    metadata_op = (
+        ops_transformer.quant_lightning_indexer_metadata
+        if quantized
+        else ops_transformer.lightning_indexer_metadata
     )
     metadata = metadata_op(
         num_heads,
@@ -152,7 +154,7 @@ def select_pages(
             # PKI metadata encodes lengths, not the individual padded query rows.
             # Mask in place so a bound DFly snapshot sees the same IDs as paged QSFA.
             return indices.masked_fill_(visible[..., None] < 0, -1)
-        indexer_op = ops_transformer.get_op("quant_lightning_indexer")
+        indexer_op = ops_transformer.quant_lightning_indexer
         groups, _ = indexer_op(
             encoded,
             pages,
@@ -165,7 +167,7 @@ def select_pages(
         )
         return _expand_paged_c8_candidates(groups.reshape(-1, budget), visible, max_groups, ratio, budget)
     else:
-        indexer_op = ops_transformer.get_op("lightning_indexer")
+        indexer_op = ops_transformer.lightning_indexer
         groups, _ = indexer_op(
             query.to(torch.bfloat16).reshape(batch, queries, num_heads, head_dim), pages, weights, budget, **args
         )

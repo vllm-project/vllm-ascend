@@ -1538,8 +1538,8 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @lru_cache(maxsize=1)
     def _load_cann_quant_lightning_indexer_ops():
         return (
-            ops_transformer.get_op("quant_lightning_indexer_metadata"),
-            ops_transformer.get_op("quant_lightning_indexer"),
+            ops_transformer.quant_lightning_indexer_metadata,
+            ops_transformer.quant_lightning_indexer,
         )
 
     @staticmethod

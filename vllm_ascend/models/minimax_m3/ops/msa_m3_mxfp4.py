@@ -114,7 +114,7 @@ def mxfp4_index_score(
 ) -> torch.Tensor:
     """Dispatch packed operands and E8M0 scales through the standard CANN API."""
     # Import the optional CANN binding only in a worker that uses MXFP4.
-    msa_index_score = ops_transformer.get_op("msa_index_score")
+    msa_index_score = ops_transformer.msa_index_score
     if isinstance(query, tuple):
         packed, query_scale = query
         if packed.dtype != torch.uint8 or query_scale.dtype != torch.uint8:

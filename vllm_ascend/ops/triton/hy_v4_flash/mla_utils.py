@@ -58,7 +58,7 @@ def c8_sparse_attention(
             query, kv, indices, sink, scale, layout.get("actual_seq_lengths_kv"), block_table=layout.get("block_table")
         )
 
-    kv_quant_sparse_flash_attention = ops_transformer.get_op("kv_quant_sparse_flash_attention")
+    kv_quant_sparse_flash_attention = ops_transformer.kv_quant_sparse_flash_attention
     context, _, _ = kv_quant_sparse_flash_attention(
         query,
         kv,

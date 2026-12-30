@@ -15,8 +15,8 @@ def _get_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     """Load SparseFlashMla operators without importing vllm_ascend.ops."""
     try:
         return (
-            ops_transformer.get_torch_op("sparse_flash_mla"),
-            ops_transformer.get_torch_op("sparse_flash_mla_metadata"),
+            ops_transformer.sparse_flash_mla,
+            ops_transformer.sparse_flash_mla_metadata,
         )
     except (ImportError, AttributeError, ops_transformer.CannOpsUnavailableError) as exc:
         raise RuntimeError(
@@ -156,8 +156,8 @@ def _get_quant_sparse_flash_mla_ops() -> tuple[Callable, Callable]:
     """Load the QuantSparseFlashMla operators without importing vllm_ascend.ops."""
     try:
         return (
-            ops_transformer.get_torch_op("quant_sparse_flash_mla"),
-            ops_transformer.get_torch_op("quant_sparse_flash_mla_metadata"),
+            ops_transformer.quant_sparse_flash_mla,
+            ops_transformer.quant_sparse_flash_mla_metadata,
         )
     except (ImportError, AttributeError, ops_transformer.CannOpsUnavailableError) as exc:
         raise RuntimeError(

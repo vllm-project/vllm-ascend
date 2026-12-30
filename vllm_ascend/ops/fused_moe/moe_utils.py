@@ -169,8 +169,8 @@ def supports_cann_mega_moe_mixed_int_shared() -> bool:
 
 
 def load_cann_mega_moe_ops():
-    get_symm_buffer_for_mega_moe = ops_transformer.get_op("get_symm_buffer_for_mega_moe")
-    mega_moe = ops_transformer.get_op("mega_moe")
+    get_symm_buffer_for_mega_moe = ops_transformer.get_symm_buffer_for_mega_moe
+    mega_moe = ops_transformer.mega_moe
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
     comm_context = ops_transformer.find_op_module("mc2.common.comm_context")

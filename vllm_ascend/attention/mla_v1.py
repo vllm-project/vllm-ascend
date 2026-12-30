@@ -3588,7 +3588,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         return self._v_up_proj(latent)
 
     def mla_preprocess_only_decode(self, hidden_states, kv_cache, attn_metadata):
-        mla_prolog = ops_transformer.get_op("mla_prolog")
+        mla_prolog = ops_transformer.mla_prolog
         bsz = attn_metadata.num_decode_tokens
         history_slots = attn_metadata.slot_mapping[:bsz]
         return_current_kv = self._decode_requires_current_kv(attn_metadata)

@@ -109,7 +109,7 @@ def gbsa_sparse_attention_metadata(
     Must be called with the same layout / mask / quant attributes as the
     subsequent ``gbsa_sparse_attention`` calls that consume the result.
     """
-    generic_block_sparse_attention_metadata = ops_transformer.get_op("generic_block_sparse_attention_metadata")
+    generic_block_sparse_attention_metadata = ops_transformer.generic_block_sparse_attention_metadata
     groups, tokens = counts.shape
     idx_shape = torch.zeros((groups, tokens, topk + 1), dtype=torch.int32, device=counts.device)
     return generic_block_sparse_attention_metadata(
@@ -176,7 +176,7 @@ def gbsa_sparse_attention(
         ``out`` shaped ``[total_q, num_heads, head_dim]``, same dtype as
         ``query``.
     """
-    generic_block_sparse_attention = ops_transformer.get_op("generic_block_sparse_attention")
+    generic_block_sparse_attention = ops_transformer.generic_block_sparse_attention
     idx, counts = append_current_region(ids, positions, groups=num_kv_groups, region_size=region_size)
     common = dict(
         cu_seqlens_q=cu_seqlens_q.to(torch.int64),
@@ -271,7 +271,7 @@ def gbsa_prefill_metadata(
         )
         return GBSAPrefillMetadata(schedule)
 
-    generic_block_sparse_attention_metadata = ops_transformer.get_op("generic_block_sparse_attention_metadata")
+    generic_block_sparse_attention_metadata = ops_transformer.generic_block_sparse_attention_metadata
     geometry = _union_step_geometry(
         seq_lens_host,
         context_lens_host,
@@ -369,7 +369,7 @@ def gbsa_prefill_attention(
             f"(UnionSparseGen block/union granularity), got {region_size}."
         )
     union_sparse_gen_launch = ops_nn.get_union_sparse_gen_launch()
-    generic_block_sparse_attention = ops_transformer.get_op("generic_block_sparse_attention")
+    generic_block_sparse_attention = ops_transformer.generic_block_sparse_attention
     idx, counts = append_current_region(ids, positions, groups=num_kv_groups, region_size=region_size)
 
     cu_seqlens_q_i64 = cu_seqlens_q.to(torch.int64)

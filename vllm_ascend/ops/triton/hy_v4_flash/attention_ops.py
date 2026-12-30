@@ -145,7 +145,7 @@ def prepare_indexpool_selection(visible, query_rows, pool_rows, *, paged=False):
     """Prepare layer-independent selection metadata once per request/forward."""
     ratio, budget = _SELECTION_RATIO, _SELECTION_BUDGET
     used, residual, cutoff, offsets = _indexpool_selection_geometry(visible)
-    metadata_op = ops_transformer.get_torch_op("lightning_indexer_metadata")
+    metadata_op = ops_transformer.lightning_indexer_metadata
     metadata = metadata_op(
         16,
         1,
@@ -192,7 +192,7 @@ def native_indexpool_select(
     # identical; paged keys remove only the full-history materialization.
     key = pool if paged else pool.to(torch.bfloat16).view(1, -1, 1, 128)
     page_options = {"block_table": block_table.reshape(1, -1).contiguous()} if paged else {}
-    indexer_op = ops_transformer.get_torch_op("lightning_indexer")
+    indexer_op = ops_transformer.lightning_indexer
     groups, _ = indexer_op(
         query.to(torch.bfloat16).unsqueeze(0),
         key,
@@ -837,8 +837,8 @@ def attend_expanded_window(q_nope, q_rope, cache, meta, weight, sink, scale, *, 
     ):
         return None
 
-    flash_attn = ops_transformer.get_op("flash_attn")
-    flash_attn_metadata = ops_transformer.get_op("flash_attn_metadata")
+    flash_attn = ops_transformer.flash_attn
+    flash_attn_metadata = ops_transformer.flash_attn_metadata
     stream = torch.npu.current_stream(q_nope.device)
     plan_key = (stream.npu_stream, block_size)
     cached = meta.expanded_window_plan

@@ -1404,7 +1404,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         if not self.use_rope:
             # Resolve in the model worker before graph capture. CANN's V4
             # entry disables RoPE while preserving the learned tail dimension.
-            self._prolog_v3_op = ops_transformer.get_op("mla_prolog")
+            self._prolog_v3_op = ops_transformer.mla_prolog
 
         qt = self._quant_type
 

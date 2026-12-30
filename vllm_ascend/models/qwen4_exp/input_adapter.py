@@ -403,7 +403,7 @@ class Qwen4ExpPreparedInputAdapter:
         cu_q_clamped = query_start_loc.clamp_max(live_rows)
         compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
         residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
-        metadata_op = ops_transformer.get_torch_op("quant_lightning_indexer_metadata")
+        metadata_op = ops_transformer.quant_lightning_indexer_metadata
         generated = metadata_op(
             num_heads_q,
             1,
@@ -499,8 +499,8 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
-        metadata_op = ops_transformer.get_torch_op(
-            "quant_lightning_indexer_metadata" if mode else "lightning_indexer_metadata"
+        metadata_op = (
+            ops_transformer.quant_lightning_indexer_metadata if mode else ops_transformer.lightning_indexer_metadata
         )
         if mode:
             common["quant_mode"] = mode

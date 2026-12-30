@@ -610,7 +610,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
             # TND + PA: pass cu_seqlens_q only; the KV side is addressed via
             # block_table + seqused_kv. batch_size must NOT be passed with a
             # TND layout_q (the checker rejects it).
-            quant_flash_attn_metadata = ops_transformer.get_op("quant_flash_attn_metadata")
+            quant_flash_attn_metadata = ops_transformer.quant_flash_attn_metadata
             metadata = quant_flash_attn_metadata(
                 self.num_heads,
                 self.num_kv_heads,
@@ -700,7 +700,7 @@ class AscendC8MXFPAttentionBackendImpl(AscendAttentionBackendImpl):
         key_scale = key_scale.view(torch.float8_e8m0fnu)
         value_scale = value_scale.view(torch.float8_e8m0fnu)
         query_scale = query_scale.view(torch.float8_e8m0fnu)
-        quant_flash_attn = ops_transformer.get_op("quant_flash_attn")
+        quant_flash_attn = ops_transformer.quant_flash_attn
         # cann_ops_transformer delivery signature (verified on-device): the
         # allocating wrapper is capture-safe under npugraph_ex (ops-transformer
         # golden tests capture exactly this call, GRAPH_PATH=7).

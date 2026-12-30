@@ -184,7 +184,7 @@ def all_gather_matmul_v3(
     x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
     """Gather MXFP8 shards and project with the ND weight using AGMM V3."""
-    all_gather_quant_matmul = ops_transformer.get_op("all_gather_quant_matmul")
+    all_gather_quant_matmul = ops_transformer.all_gather_quant_matmul
     output, _, _ = all_gather_quant_matmul(
         x,
         weight,

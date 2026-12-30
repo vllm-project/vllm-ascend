@@ -9,6 +9,8 @@ import. All vllm-ascend call sites therefore resolve operators through this
 module:
 
 * ``cann_ops_transformer`` is imported only when an operator is requested;
+* operators can be used directly as module attributes (for example
+  ``ops_transformer.mla_prolog``), resolved lazily on access;
 * missing packages/operators raise :class:`CannOpsUnavailableError` with a
   consistent message, while failures inside an installed package stay visible;
 * callers that only probe availability use the ``find_*`` helpers, which
@@ -28,6 +30,52 @@ from vllm.logger import logger
 
 CANN_OPS_PACKAGE = "cann_ops_transformer"
 CANN_OPS_MODULE = "cann_ops_transformer.ops"
+
+_OPS_ONLY_OPERATORS = frozenset(
+    {
+        "all_gather_quant_matmul",
+        "flash_attn",
+        "flash_attn_metadata",
+        "flash_mla",
+        "flash_mla_metadata",
+        "generic_block_sparse_attention",
+        "generic_block_sparse_attention_metadata",
+        "get_symm_buffer_for_mega_moe",
+        "indexer_quant_cache",
+        "kv_quant_sparse_flash_attention",
+        "mega_mhc",
+        "mega_moe",
+        "mla_prolog",
+        "msa_index_score",
+        "msa_index_score_v2",
+        "quant_flash_attn",
+        "quant_flash_attn_metadata",
+        "quant_flash_mla",
+        "quant_flash_mla_metadata",
+    }
+)
+_TORCH_ONLY_OPERATORS = frozenset(
+    {
+        "key_pool",
+        "kv_compress_epilog",
+        "mixed_quant_sparse_flash_mla",
+        "mixed_quant_sparse_flash_mla_metadata",
+        "pool_key_indexer",
+        "quant_sparse_flash_mla",
+        "quant_sparse_flash_mla_metadata",
+        "sparse_flash_mla",
+        "sparse_flash_mla_metadata",
+        "text_gated_residual",
+    }
+)
+_DUAL_OPERATORS = frozenset(
+    {
+        "lightning_indexer",
+        "lightning_indexer_metadata",
+        "quant_lightning_indexer",
+        "quant_lightning_indexer_metadata",
+    }
+)
 
 
 class CannOpsUnavailableError(RuntimeError):
@@ -115,6 +163,20 @@ def find_torch_op(name: str) -> Any | None:
     except CannOpsUnavailableError as exc:
         logger.debug("CANN torch operator '%s' is unavailable: %s", name, exc)
         return None
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve a CANN operator lazily as a module attribute."""
+    if name in _OPS_ONLY_OPERATORS:
+        return get_op(name)
+    if name in _TORCH_ONLY_OPERATORS:
+        return get_torch_op(name)
+    if name in _DUAL_OPERATORS:
+        try:
+            return get_op(name)
+        except CannOpsUnavailableError:
+            return get_torch_op(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def generic_block_sparse_attention_ready() -> bool:

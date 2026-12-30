@@ -144,7 +144,7 @@ class AscendTextGatedResidual(GatedResidual):
         # extension is absent.  The operator is registered by the import below.
         try:
             ops_transformer.get_op_module("mhc.text_gated_residual.text_gated_residual")
-            registered_op = ops_transformer.get_torch_op("text_gated_residual")
+            registered_op = ops_transformer.text_gated_residual
             del registered_op
         except (ImportError, AttributeError, OSError, RuntimeError) as exc:
             self._textgr_enabled = False
@@ -285,7 +285,7 @@ class AscendTextGatedResidual(GatedResidual):
         else:
             w_down = down.weight.detach()
             w_gate = None
-        text_gated_residual = ops_transformer.get_torch_op("text_gated_residual")
+        text_gated_residual = ops_transformer.text_gated_residual
         outputs = text_gated_residual(
             hidden_states.unsqueeze(0),
             w_down,

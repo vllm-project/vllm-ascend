@@ -11,7 +11,7 @@ def _gbsa_metadata_op():
     try:
         return torch.ops._C_ascend.npu_generic_block_sparse_attention_metadata
     except AttributeError:
-        return ops_transformer.get_op("generic_block_sparse_attention_metadata")
+        return ops_transformer.generic_block_sparse_attention_metadata
 
 
 class GBSAMaskMode(IntEnum):
@@ -120,7 +120,7 @@ def generic_block_sparse_attention(
     attention_out_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run GBSA using metadata generated for the same inputs and attributes."""
-    cann_gbsa = ops_transformer.get_op("generic_block_sparse_attention")
+    cann_gbsa = ops_transformer.generic_block_sparse_attention
     return cann_gbsa(
         q,
         k,

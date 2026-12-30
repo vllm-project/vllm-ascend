@@ -30,8 +30,8 @@ def _get_dsl_ops(name: str):
 @cache
 def _get_cann_qli_ops():
     return (
-        ops_transformer.get_op("quant_lightning_indexer"),
-        ops_transformer.get_op("quant_lightning_indexer_metadata"),
+        ops_transformer.quant_lightning_indexer,
+        ops_transformer.quant_lightning_indexer_metadata,
     )
 
 

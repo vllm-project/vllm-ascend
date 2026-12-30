@@ -1298,11 +1298,11 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             fused = import_module("vllm_ascend.ops.triton.glm5_next_cann_keypool")
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
-            self._cann_pool_key_indexer = ops_transformer.get_torch_op("pool_key_indexer")
+            self._cann_pool_key_indexer = ops_transformer.pool_key_indexer
             if self._keypool_op is not None:
                 self._keypool_op.bind_ops(
                     prepare_keypool_state=adapters.prepare_keypool_state,
-                    key_pool=ops_transformer.get_torch_op("key_pool"),
+                    key_pool=ops_transformer.key_pool,
                     gather_retained_hidden=adapters.gather_retained_hidden,
                     write_keypool_caches=fused.write_keypool_caches,
                     fused_keypool_and_write_caches=fused.fused_keypool_and_write_caches,
