@@ -1268,16 +1268,13 @@ def _attend_decode_request(
         selected = _dense_decode_candidates(visible, width)
     if layer.topk_snapshot is not None:
         store(layer.topk_snapshot[:, : selected.shape[-1]], selected)
-    compact = None
     if count == 1 and selected.shape[-1] == 2048 and _can_use_single_query_compact_c8(layer, query):
         compact = _compact_c8_context(
             layer, query[start:stop], cache, table.unsqueeze(0), block_size, selected.unsqueeze(0)
         )
-        if prompt_cpu is None or not meta.precise_decode_reqs or prompt_cpu[request] >= 2047:
-            store(out, _head_bmm(compact, wv))
-            return
-        # The host bound may cross 2048 after a rejection. Only the device
-        # knows whether the short-query or compact result is authoritative.
+        # Compact C8 masks negative indices, including a rejected draft tail.
+        store(out, _head_bmm(compact, wv))
+        return
     if plan is not None and plan.rows is not None:
         packed = plan.rows
         rows = type(packed)(packed[0][start:stop], packed[1][start:stop])
@@ -1292,8 +1289,6 @@ def _attend_decode_request(
         layer.learnable_sink_param,
         layer.scale,
     )
-    if compact is not None:
-        context = torch.where(visible[:, None, None] >= 2047, compact, context)
     store(out, _head_bmm(context, wv))
 
 

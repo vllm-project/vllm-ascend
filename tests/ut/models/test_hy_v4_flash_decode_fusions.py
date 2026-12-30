@@ -70,17 +70,26 @@ def test_ihc_rms_uses_global_query_boundaries_on_sequence_shards(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "eager, rows, tiles",
-    [(True, 6, [4, 2]), (True, 24, [16, 8]), (True, 71, [64, 4, 2, 1]), (False, 6, [])],
+    "eager, rows, tiles, cores, width",
+    [
+        (True, 6, [4, 2], 32, 12288),
+        (True, 7, [2, 2, 2, 1], 28, 12288),
+        (True, 71, [64, 4, 2, 1], 32, 12288),
+        (False, 6, [], 32, 12288),
+        (True, 6, [], 32, 8192),
+    ],
 )
-def test_ihc_mean_tiles_only_for_eager_decode(monkeypatch, eager, rows, tiles):
+def test_ihc_mean_tiles_only_for_eager_decode(monkeypatch, eager, rows, tiles, cores, width):
+    props = SimpleNamespace(cube_core_num=cores)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(ihc, "_eager_mean_tile_rows", ihc._eager_mean_tile_rows.__wrapped__)
     batch = SimpleNamespace(
         query_start_loc=(0, rows),
         precise_decode_reqs=(True,),
         eager_prompt_tokens_cpu=(1,) if eager else None,
     )
     monkeypatch.setattr(ihc, "get_flash_attention_metadata", lambda _: batch)
-    x = torch.ones(rows, 12288)
+    x = torch.ones(rows, width)
     with patch.object(torch, "mean", wraps=torch.mean) as mean:
         result = ihc._inverse_rms(x, 0.0)
     assert [call.args[0].shape[0] for call in mean.call_args_list] == tiles

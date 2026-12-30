@@ -642,7 +642,7 @@ class TestHY4FlashMLA(unittest.TestCase):
         pool.assert_called_once()
         self.assertEqual(pool.call_args.kwargs["device_end"].item(), 2046)
 
-    def test_q1_compact_result_follows_device_length_at_2048(self):
+    def test_q1_dispatches_once_and_masks_rejected_tail_at_2048(self):
         q = torch.zeros(1, 32, 576, dtype=torch.bfloat16)
         out = torch.empty(1, 32, 512, dtype=q.dtype)
         compact = Mock(return_value=torch.full_like(out, 2))
@@ -669,17 +669,21 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         meta = self.metadata([2048], 1, [0])
         meta.precise_decode_reqs = (True,)
-        for bound, end, prefix in ((2047, 2047, 100), (2048, 2043, 100), (2048, 2048, 100), (2048, 2048, 2047)):
-            with self.subTest(bound=bound, end=end, prefix=prefix):
-                meta.eager_prompt_tokens_cpu = (prefix,)
+        for bound, end in ((2047, 2047), (2048, 2043), (2048, 2048)):
+            with self.subTest(bound=bound, end=end):
+                meta.eager_prompt_tokens_cpu = (100,)
                 meta.device_seq_lens.fill_(end)
                 layer.topk_snapshot.fill_(-1)
+                compact.reset_mock()
+                dense.reset_mock()
                 with _no_host_reads():
                     ops._attend_decode_request(layer, meta, 0, bound, None, 64, q, None, out, None, None, 1)
-                self.assertTrue(torch.all(out == (2 if end >= 2048 else 1)))
-                self.assertEqual(layer.topk_snapshot.max().item(), end - 1)
-        self.assertEqual(dense.call_count, 3)
-        self.assertEqual(compact.call_count, 3)
+                self.assertEqual((compact.call_count, dense.call_count), (1, 0) if bound == 2048 else (0, 1))
+                self.assertTrue(torch.all(out == (2 if bound == 2048 else 1)))
+                if bound == 2048:
+                    selected = compact.call_args.args[5].flatten()
+                    self.assertTrue(torch.equal(selected[:end], torch.arange(end)))
+                    self.assertTrue((selected[end:] == -1).all())
 
     def test_cold_eager_c8_uses_only_completed_history_and_live_queries(self):
         seed, copy, select = Mock(), Mock(), Mock()

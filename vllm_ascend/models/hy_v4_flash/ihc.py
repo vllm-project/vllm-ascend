@@ -76,6 +76,13 @@ def precise_row_mean(
     return means
 
 
+@cache
+def _eager_mean_tile_rows(device: torch.device) -> int:
+    # On 28-Cube devices larger tiles can change FP32 reduction order.
+    cores = torch.npu.get_device_properties(device).cube_core_num
+    return {28: 2, 32: 64}.get(cores, 1)
+
+
 def _inverse_rms(
     x: torch.Tensor,
     eps: float,
@@ -100,12 +107,18 @@ def _inverse_rms(
     default = None if precise_only else squares.mean(-1, keepdim=True)
 
     # Use power-of-two tiles to match single-row rounding during eager decode.
-    if precise_only and not mean_workers and batch.eager_prompt_tokens_cpu is not None:
+    if (
+        precise_only
+        and not mean_workers
+        and batch.eager_prompt_tokens_cpu is not None
+        and x.shape[1] == DECODE_CHANNELS * DECODE_HIDDEN_SIZE
+    ):
+        tile_rows = _eager_mean_tile_rows(squares.device)
         means = torch.empty((squares.shape[0], 1), dtype=squares.dtype, device=squares.device)
         start = 0
         while start < squares.shape[0]:
             remaining = squares.shape[0] - start
-            stop = start + min(64, 1 << (remaining.bit_length() - 1))
+            stop = start + min(tile_rows, 1 << (remaining.bit_length() - 1))
             torch.mean(squares[start:stop], dim=-1, keepdim=True, out=means[start:stop])
             start = stop
         return (means + eps).rsqrt()
