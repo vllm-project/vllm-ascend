@@ -58,27 +58,20 @@ Run staging after checkout and use the same `if` condition as the action call.
 For a subdirectory checkout, set staging `working-directory` to that directory
 and pass `.` to the script; adjust the action's `source-root` accordingly.
 
-## PR nightly native cache
+## PR Nightly incremental builds
 
-Single-node PR tests use the native outputs in the nightly test image when
-the recorded source, runtime, Python and Torch ABI, and file digests match.
-The image records its own checkout, which can differ from the Docker build
-context. A match skips native compilation for the editable PR install.
-The consumer always installs the PR Python code and its runtime dependencies.
+Before replacing the checkout, single-node PR Nightly jobs move the image's
+`csrc/build_cache` outside the source tree. The editable install always builds
+from the requested checkout. The existing L1 engine validates Ascend C and
+Protobuf entries individually and rebuilds missing or changed units.
 
-On an L0 miss, preserve the image's `csrc/build_cache` outside the checkout
-before replacing it. This also works on older images without an L0 manifest.
-The build engine validates each Ascend C and Protobuf entry against the PR's
-inputs. Missing or changed entries build locally. PR jobs never publish L1.
+If no image cache is staged, the job tries a read-only OBS restore. Keep
+`runs-on/cache/restore@v5` directly in each job so the runner stages its
+JavaScript before starting the container. Daily and Weekly requests use OBS
+directly. Scheduled runs and multi-node jobs skip image reuse.
 
-If no image cache is staged, the job restores L1 from OBS. Keep
-`runs-on/cache/restore@v5` directly in each job so the runner downloads its
-JavaScript before the container starts. Use the shared L1 key generator,
-relative path and bucket settings. Daily and Weekly requests use this OBS
-path directly. Scheduled runs and multi-node jobs skip image reuse.
-
-The install log reports the snapshot source separately from per-domain
-`HIT`, `MISS` and `BYPASS` counts. A successful restore alone does not prove reuse.
+Check the install log for per-domain `HIT`, `MISS` and `BYPASS` counts. A
+restored snapshot alone does not prove that the build reused any entry.
 
 ## Lint Images
 

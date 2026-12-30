@@ -255,7 +255,7 @@ jobs:
         if: inputs.request_id != ''
         run: bash nightly-workflow/.github/workflows/scripts/stage_ci_actions.sh nightly-workflow
 
-      - name: Prepare PR checkout and check the Nightly image
+      - name: Prepare source checkout and incremental build cache
         id: source
         if: inputs.request_id != ''
         uses: ./../../_temp/ci-workflow/.github/actions/prepare-nightly-source
@@ -286,7 +286,6 @@ jobs:
         if: inputs.request_id != ''
         uses: ./../../_temp/ci-workflow/.github/actions/install-nightly-source
         with:
-          l0-hit: ${{ steps.source.outputs.l0-hit }}
           obs-result: ${{ steps.obs-l1.outputs.cache-matched-key && 'restored' || steps.obs-l1.outcome }}
           backup-benchmark: 'true'
 

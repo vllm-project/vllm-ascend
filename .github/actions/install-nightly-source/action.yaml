@@ -1,9 +1,6 @@
 name: Install nightly PR source
 description: Install the prepared PR checkout and report per-unit L1 results
 inputs:
-  l0-hit:
-    description: Skip compilation only after validating the image
-    default: 'false'
   obs-result:
     description: Whether OBS restored a snapshot or the outcome of the restore step
     default: ''
@@ -18,7 +15,6 @@ runs:
       env:
         OBS_RESULT: ${{ inputs.obs-result }}
         BACKUP: ${{ inputs.backup-benchmark }}
-        L0_HIT: ${{ inputs.l0-hit }}
         PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
       run: |
         src=$(realpath -e temp-vllm-ascend)
@@ -46,13 +42,21 @@ runs:
         rmdir "$src"
         cd "$dest"
         git config --global --add safe.directory "$PWD"
-        if [[ "$L0_HIT" == true ]]; then
-          export COMPILE_CUSTOM_KERNELS=0
-        fi
+        pip install uc-manager
+        uv pip install -r requirements-nightly.txt
+        # Keep the packages shipped by the image (torch/torch-npu/
+        # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
+        # installing the other runtime dependencies declared by requirements.txt.
+        # Resolve nested -r and -c paths relative to the original file.
+        runtime=$(mktemp ./.requirements-runtime.XXXXXX)
+        trap 'rm -f -- "$runtime"' EXIT
+        sed -E '/^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]/d' \
+          requirements.txt > "$runtime"
+        uv pip install -r "$runtime"
         uv pip install -e . --no-deps
 
     - name: Report Nightly L1 reuse
-      if: always() && inputs.l0-hit != 'true'
+      if: always()
       shell: bash
       continue-on-error: true
       run: |

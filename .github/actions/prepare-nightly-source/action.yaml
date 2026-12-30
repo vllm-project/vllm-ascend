@@ -1,5 +1,5 @@
 name: Prepare nightly PR source
-description: Reuse verified native outputs and keep the normal L1 source build on misses.
+description: Preserve the image L1 for PR Nightly or prepare the OBS restore keys.
 inputs:
   ref:
     required: true
@@ -11,11 +11,8 @@ inputs:
     required: true
     description: Request ID supplied by the calling workflow
 outputs:
-  l0-hit:
-    description: Native files were verified and installed in the PR checkout
-    value: ${{ steps.l0.outputs.hit }}
   obs-key:
-    description: Empty when the local image supplied L0 or L1
+    description: Empty when using the image cache or when no OBS key is available
     value: ${{ steps.key.outputs.primary_key }}
   restore-keys:
     description: Prefer the same source, then a compatible runtime
@@ -33,44 +30,12 @@ runs:
         fetch-depth: 1
         submodules: recursive
 
-    # Resolve dependencies before comparing the actual installed torch ABI.
-    # Keep the image checkout intact until the native files have been staged.
-    - name: Install nightly dependencies
-      shell: bash -el {0}
-      working-directory: temp-vllm-ascend
-      env:
-        PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
-      run: |
-        pip install uc-manager
-        uv pip install -r requirements-nightly.txt
-        # Keep the packages shipped by the image (torch/torch-npu/
-        # torchvision/torchaudio, triton-ascend, memfabric/memcache) while still
-        # installing the other runtime dependencies declared by requirements.txt.
-        # Resolve nested -r and -c paths relative to the original file.
-        runtime=$(mktemp ./.requirements-runtime.XXXXXX)
-        trap 'rm -f -- "$runtime"' EXIT
-        sed -E '/^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]/d' \
-          requirements.txt > "$runtime"
-        uv pip install -r "$runtime"
-
-    # Weekly reuses the single-node workflows. Daily dispatches Nightly with a daily ID.
-    - name: Validate nightly image
-      id: l0
+    # Weekly shares these workflows. Daily dispatches Nightly with a daily ID.
+    - name: Stage incremental cache from the Nightly image
+      id: image-l1
       if: >-
         startsWith(github.workflow, 'Nightly-') && inputs.request-id != '' &&
         inputs.request-id != 'daily' && !startsWith(inputs.request-id, 'daily-')
-      shell: bash -el {0}
-      env:
-        SOC: ${{ inputs.soc }}
-      run: |
-        python3 "$GITHUB_ACTION_PATH/../../workflows/scripts/nightly_csrc_l0.py" restore \
-          --source temp-vllm-ascend --soc "$SOC"
-
-    # The image build leaves a local L1 next to its sources. Keep it outside
-    # the checkout we replace, even on older images without an L0 manifest.
-    - name: Stage incremental cache from the Nightly image
-      id: image-l1
-      if: steps.l0.outcome == 'success' && steps.l0.outputs.hit != 'true'
       shell: bash
       continue-on-error: true
       run: |
@@ -89,7 +54,7 @@ runs:
 
     - name: Prepare OBS restore keys
       id: key
-      if: steps.l0.outputs.hit != 'true' && steps.image-l1.outputs.staged != 'true'
+      if: steps.image-l1.outputs.staged != 'true'
       shell: bash
       env:
         ARCH: ${{ runner.arch }}
@@ -99,7 +64,7 @@ runs:
           --cache-dir csrc/build_cache --architecture "$ARCH" --soc-version "$SOC" --source-root temp-vllm-ascend
 
     - name: Prepare zstd for the OBS snapshot
-      if: steps.l0.outcome == 'success' && steps.key.outputs.primary_key != ''
+      if: steps.image-l1.outcome != 'skipped' && steps.key.outputs.primary_key != ''
       shell: bash
       continue-on-error: true
       run: |
