@@ -1,0 +1,9 @@
+pr: 25943
+entries:
+  - category: feature
+    text: >-
+      HiSparse C8 decode takes the fused path by default and needs no flag. On
+      Ascend 910C with INT8 indexer caches and Ascend 950 with FP8 indexer
+      caches, planning and eviction overlap with decode. GLM-5.2 MTP3 reuses
+      the first draft selection on subsequent passes. Deployments the fused
+      path does not support keep the default decode.

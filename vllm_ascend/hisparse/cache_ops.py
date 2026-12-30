@@ -161,6 +161,7 @@ class HiSparseNPUOps:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.fast_residency_inputs: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
+        self.fused = None
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
@@ -206,6 +207,8 @@ class HiSparseNPUOps:
         evicting LRU slots. Update residency and output plans in place using the
         persistent workspace; host KV payloads are copied by the gather stage.
         """
+        if self.fused is not None:
+            raise RuntimeError("HiSparse fused decode cannot call HisparseResolveResidency")
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("HiSparse resolver workspace must be prepared before forward")

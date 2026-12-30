@@ -278,6 +278,31 @@ auto-assembled `MultiConnector` as
 `[HiSparseConnector, OffloadingConnector, MooncakeConnectorV2]` so Decode
 checks its local CPU offload cache before requesting a remote prefill transfer.
 
+#### Fused C8 Decode
+
+For colocated Prefill and Decode with the V2 model runner, the A3 INT8 or A5
+FP8 C8 command above takes the fused path by default; there is no flag to set.
+It uses the direct `HiSparseConnector` with `kv_role=kv_both` and PP, PCP and
+DCP set to 1, needs an index TopK of 2,048 and supports up to 13 speculative
+tokens. Each instance of a deployment is checked on its own, and one outside
+this list keeps the default HiSparse decode.
+
+Each index group prepares its Hot slots once. QLIH selects a separate TopK
+for each query and merges misses across verification queries. CopySFA reads
+the resulting plan for each layer. PostQLIH updates the Hot tags for the next
+step on a separate stream. A resident-only request needs no host copies.
+
+For standard MTP with `n` speculative tokens, reserve at least
+`(n + 1) * 2048` Hot rows per request. The default is `(n + 2) * 2048`.
+For example, MTP3 defaults to 10,240 and MTP13 to 30,720. The maximum is
+32,768. The native resolver also requires sufficient on-chip scratch space.
+
+Verify a pure Decode profile with offloaded pages. Look for `HisparsePreQLIH`,
+`HisparseFusedQuantLightningIndexerHit`, `HisparsePostQLIH` and
+`HisparseFusedScatterCopyQuantSparseFlashAttention`. Multiple layers can
+share one selection. The presence of these kernels alone does not prove that
+KV rows moved. Check for nonzero copy counts when inspecting the plan.
+
 #### Experimental direct Mooncake Store transfers over HIXL
 
 On Ascend 950, enable prefix caching and use the colocated configuration
@@ -514,6 +539,64 @@ The Decode Store contributes capacity without reading or saving request KV.
 - On non-A5 devices, including A3, Decode pooling requires HDK 26.1.0
   or later.
 
+#### Fused C8 decode with QLIH and Copy-SFA
+
+On A3 and Ascend 950, the same C8 decode takes the fused path by default;
+there is no flag to set. A deployment the fused path does not support keeps
+the default path and uses HisparseResolveResidency. On eligible Ascend 950 C8
+workloads, the default path overlaps refills with attention and prefetches KV
+rows for layers that reuse the index. The fused path turns that separate
+overlap path off for the group. The fused path needs Model Runner V2,
+HiSparseConnector (directly or nested in MultiConnector), PCP=1, PP=1, block
+size 128, TopK 2048 and a C8 cache. Rebuild the extension and custom operators
+together when updating a source installation.
+
+For GLM-5.2, add `--spec-method mtp --spec-tokens 3` to the colocated example.
+On A3, set `--kv-cache-dtype int8` and `"indexer_kv_dtype":"int8"` in the
+attention configuration. On Ascend 950, use FP8 for both caches.
+
+- A3 and Ascend 950 prepare block tables and fill flags for the next index
+  group on AICPU during pure decode. Mixed batches, piecewise graphs and
+  microbatches use the Torch planner. All layers in the group share one
+  selection and refill plan. Unsupported fused decode layouts raise an error.
+- QLIH selects TopK tokens and identifies misses on AI Core. FE updates
+  slot mappings and selects eviction candidates on AICPU while Copy-SFA
+  refills the cache and computes attention. Use zero to three speculative
+  tokens and a multiple of 32 hot slots per request.
+- Both caches must use INT8 on A3 or FP8 on Ascend 950. An unsupported device
+  or cache dtype keeps the default path. Missing native operators fail at
+  startup.
+- With MTP3, keep `index_share_for_mtp_iteration` enabled for the single
+  draft attention layer. The first draft pass selects rows. The next two
+  reuse the source IDs and destination slots of the accepted row.
+
+On Ascend 950 the private pinned Host pool is allocated on CPUs local to
+the NPU when the worker's CPU mask permits it. The worker restores its CPU
+affinity after allocation. MemFabric and shared pools keep their existing
+placement. Set `enable_cpu_binding` to `false` in `--additional-config` to
+disable CPU binding.
+
+On A3, INT8 caches retain the 128-row logical block with 16-row physical
+alignment. If any request needs more than 512 distinct rows, Copy-SFA
+prefetches the batch before attention. A3-only builds group these transfers
+in double buffers of up to eight rows each. With 32 local query heads, the
+standard A3 kernel keeps intermediate attention sums on chip and looks
+up KV addresses in parallel for full 2,048-token selections.
+
+For BF16 queries with 64 heads, the Ascend 950 pipeline can interleave
+steady refills with attention when every active request needs at most
+1,024 distinct rows. One larger request makes the batch finish transfers
+before attention. First fills and incremental appends also complete before
+attention. When at least eight cores are free and the batch needs at most
+1,024 steady rows in total, idle vector lanes handle the transfers.
+
+Check a complete pure decode step on GLM-5.2 with MTP3. With fused decode
+and the AICPU planner active, expect 22 calls each to `HisparsePreparePlan`,
+`HisparseFusedQuantLightningIndexerHit` and `HisparseFindEvict`, plus
+81 calls to `HisparseFusedScatterCopyQuantSparseFlashAttention`. A fused step should have no `HisparseResolveResidency`
+calls. Check for positive refill counts to confirm that Host offload
+occurred. Resident-only requests can use the same operators.
+
 #### Prefill DCP with HiSparse on Decode
 
 For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1,
@@ -573,9 +656,16 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
 | `enable_hisparse_urma_prefetch` (`HiSparseConnector`) | Enables [A5 local URMA prefetch](#a5-local-urma-prefetch). Defaults to `false`. |
-| `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
+| `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the on-chip UB budget when using the native resolver. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |
+
+The following fields belong to `--additional-config`.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `hisparse_empty_slots` | `1536` | Target number of free slots after eviction when not all offloaded rows fit. QLIH can allocate extra slots on demand. |
+| `hisparse_host_numa_nodes` | `[]` | Optional NUMA node IDs indexed by physical die ID for private pinned pools. Set the same mapping on both paths for comparisons. Requires CPU binding. Shared MemFabric pools use their own allocator. |
 
 ### AscendStore settings
 
