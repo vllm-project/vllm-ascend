@@ -222,7 +222,9 @@ class RuntimeGuardDumpMixin:
         # dump_dir is hot-reloaded between arm and drain. Fall back to the
         # live config for older jobs that omit the field. Jobs carry the value
         # as a ``str`` (see ``_queue_kv_dumps``); the live config returns ``Path``.
-        live_dump_root = Path(self.runtime_config.dump_root())
+        # Read on first use: a drain whose jobs all carry a frozen root (and a
+        # config whose live value has since become invalid) never needs it.
+        live_dump_root: Path | None = None
         rank_tag = dump_rank_tag(self.runner)
         store = RequestGuardStore.get()
         quota = self.quota
@@ -256,7 +258,12 @@ class RuntimeGuardDumpMixin:
                 seen.add(dump_key)
                 incident_type = str(job.get("incident_type") or "unknown")
                 job_root = job.get("dump_root")
-                dump_root = Path(job_root) if job_root else live_dump_root
+                if job_root:
+                    dump_root = Path(job_root)
+                else:
+                    if live_dump_root is None:
+                        live_dump_root = Path(self.runtime_config.dump_root())
+                    dump_root = live_dump_root
                 out_dir = kv_dump_wave_dir(
                     dump_root, incident_type=incident_type, req_id=req_id, wave=wave_i, rank_tag=rank_tag
                 )

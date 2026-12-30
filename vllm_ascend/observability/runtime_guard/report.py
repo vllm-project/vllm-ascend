@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -362,7 +361,6 @@ class ReportWriter:
         max_output_token_ids: int = 100000,
         decode_token_ids: bool = True,
         max_per_req: int = int(_DEFAULTS["report"]["max_per_req"]),
-        dump_root_provider: Callable[[], str | Path] | None = None,
     ) -> None:
         self.report_dir = Path(report_dir)
         self.save_sensitive_info = bool(save_sensitive_info)
@@ -370,8 +368,6 @@ class ReportWriter:
         self.max_output_token_ids = int(max_output_token_ids)
         self.decode_token_ids = bool(decode_token_ids)
         self.max_per_req = max(1, int(max_per_req))
-        # Called per write so a hot-reloaded dump.dump_dir takes effect at once.
-        self._dump_root_provider = dump_root_provider
         self.report_dir.mkdir(parents=True, exist_ok=True)
         self._pair_lock = threading.Lock()
         # (incident_type, req_id) → [last_wave, write_count]
@@ -406,6 +402,7 @@ class ReportWriter:
         dump_skip_reason: str | None = None,
         dump_arm_wave: int | None = None,
         request_finished_at_dump: bool = False,
+        dump_root: str | Path | None = None,
     ) -> Path | None:
         """Write one pretty-printed anomaly JSON file. Returns path or None on failure.
 
@@ -420,6 +417,11 @@ class ReportWriter:
         ``max_per_req``.
         ``request_finished_at_dump``: req already finished at arm time — KV in
         the dump may be freed/reused (suspect).
+        ``dump_root``: dump root that ``dump_dir`` points at. Incident reports
+        pass the arm-time value (``ReportAction.prepare``). This method runs on
+        the action worker, normally after the dump was armed; reading the live
+        config here would follow a ``dump.dump_dir`` hot-reload that landed in
+        between and point ``dump_dir`` at a tree that never received the dump.
         """
         pair = (str(incident_type or "unknown"), str(req_id or ""))
         wave_i: int | None = int(dump_arm_wave) if dump_arm_wave is not None else None
@@ -488,11 +490,8 @@ class ReportWriter:
                     tokenizer=tokenizer if self.decode_token_ids else None,
                 )
             )
-            dump_root = (
-                Path(self._dump_root_provider())
-                if self._dump_root_provider is not None
-                else self.report_dir / "kv_cache"
-            )
+            # Same default as ``RuntimeConfig.dump_root()`` when no root is given.
+            dump_root = Path(dump_root) if dump_root is not None else self.report_dir / "kv_cache"
             itype = str(incident_type or "unknown")
             dump_req_ids = _kv_dump_req_ids_for_report(
                 req_id=req_id,

@@ -98,12 +98,13 @@ def test_kv_dump_paths_keep_raw_request_ids(tmp_path: Path, value: str) -> None:
 @pytest.mark.parametrize("req_id", ["part/child", "../../outside_rep", " padded/id "])
 def test_reports_link_to_sanitized_dump_dirs(tmp_path: Path, req_id: str) -> None:
     report_dir, dump_root = tmp_path / "reports", tmp_path / "dumps"
-    writer = ReportWriter(report_dir, dump_root_provider=lambda: dump_root)
-    auto = writer.write(incident_type=INCIDENT_TYPE, req_id=req_id)
+    writer = ReportWriter(report_dir)
+    auto = writer.write(incident_type=INCIDENT_TYPE, req_id=req_id, dump_root=dump_root)
     siblings = [req_id, "another/id"]
     manual = writer.write(
         incident_type=MANUAL_TRIGGER_TYPE,
         req_id=MANUAL_TRIGGER_REQ_ID,
+        dump_root=dump_root,
         detail={"requests": [{"req_id": "   "}, *({"req_id": rid} for rid in siblings)]},
     )
     for path, raw_id, incident_type in (
@@ -119,7 +120,7 @@ def test_reports_link_to_sanitized_dump_dirs(tmp_path: Path, req_id: str) -> Non
     assert record["dump_dirs"] == [
         str(paths.kv_dump_req_dir(dump_root, incident_type=MANUAL_TRIGGER_TYPE, req_id=rid)) for rid in siblings
     ]
-    blank = writer.write(incident_type=INCIDENT_TYPE, req_id="   ")
+    blank = writer.write(incident_type=INCIDENT_TYPE, req_id="   ", dump_root=dump_root)
     assert blank is not None
     record = json.loads(blank.read_text(encoding="utf-8"))
     assert record["dump_dir"] == str(paths.kv_dump_req_dir(dump_root, incident_type=INCIDENT_TYPE, req_id="unknown"))

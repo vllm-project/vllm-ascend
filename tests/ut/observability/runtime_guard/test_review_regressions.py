@@ -1382,26 +1382,13 @@ def test_v18b_kv_drain_dumps_on_tp_ranks(tmp_path: Path, tp_rank: int, job_field
     assert payload["dump_copy_wave"] == 2
 
 
-def test_v23e_drain_uses_arm_time_dump_root(tmp_path: Path):
-    """Drain (shards *and* skip markers) lands under the job's arm-time ``dump_root``.
-
-    ``dump.dump_dir`` may be hot-reloaded between arm and drain; the drain must
-    keep the root frozen on the job so one arm stays under a single tree, and
-    the live config must not receive anything.
-    """
-    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
-    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
-    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
-
-    arm_root = tmp_path / "arm_dumps"
-    live_root = tmp_path / "live_dumps"
+def _drainable_runner(*, layers: tuple[str, ...] = ("L0",), requests: dict | None = None) -> SimpleNamespace:
+    """Runner stand-in whose CPU ``kv_caches`` ``KvCacheReader`` can really snapshot."""
     cache = torch.randn(2, 4, 1, 8)
-    runner = SimpleNamespace(
-        kv_caches={"L0": cache},
-        kv_cache_config=SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(layer_names=["L0"])],
-        ),
-        requests={"r1": SimpleNamespace(block_ids=([0],))},
+    return SimpleNamespace(
+        kv_caches={layer: cache for layer in layers},
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=list(layers))]),
+        requests=requests if requests is not None else {"r1": SimpleNamespace(block_ids=([0],))},
         block_tables=SimpleNamespace(blocks_per_kv_block=[1]),
         compilation_config=None,
         input_batch=None,
@@ -1412,25 +1399,52 @@ def test_v23e_drain_uses_arm_time_dump_root(tmp_path: Path):
         dcp_rank=0,
         dcp_size=1,
     )
-    proc = SimpleNamespace(
+
+
+def _drain_rc(**extra) -> SimpleNamespace:
+    """RuntimeConfig stand-in with the report settings ``_run_kv_dumps`` reads."""
+    base = dict(
+        report_save_sensitive_info=lambda: False,
+        report_decode_token_ids=lambda: True,
+        report_max_prompt_token_ids=lambda: 100000,
+        report_max_output_token_ids=lambda: 100000,
+    )
+    base.update(extra)
+    return SimpleNamespace(**base)
+
+
+def _drain_proc(
+    runner: SimpleNamespace, runtime_config: SimpleNamespace, *, submit_heavy: object = None
+) -> SimpleNamespace:
+    """Processor stand-in for a real drain (``RuntimeGuardProcessor._run_kv_dumps``)."""
+    from vllm_ascend.observability.runtime_guard.dump import KvCacheReader
+
+    return SimpleNamespace(
         runner=runner,
-        runtime_config=SimpleNamespace(
-            # Path, like production (``RuntimeConfig.dump_root() -> Path``).
-            dump_root=lambda: live_root,
-            report_save_sensitive_info=lambda: False,
-            report_decode_token_ids=lambda: True,
-            report_max_prompt_token_ids=lambda: 100000,
-            report_max_output_token_ids=lambda: 100000,
-        ),
-        action_executor=SimpleNamespace(
-            _kv_reader=KvCacheReader(runner),
-            submit_heavy=None,
-        ),
+        runtime_config=runtime_config,
+        action_executor=SimpleNamespace(_kv_reader=KvCacheReader(runner), submit_heavy=submit_heavy),
         quota=MagicMock(),
         wave_tracker=SimpleNamespace(current_wave=lambda: 2),
         _settled_dump_arms=set(),
         _settled_dump_arm_order=[],
     )
+
+
+def test_v23e_drain_uses_arm_time_dump_root(tmp_path: Path):
+    """Drain (shards *and* skip markers) lands under the job's arm-time ``dump_root``.
+
+    ``dump.dump_dir`` may be hot-reloaded between arm and drain; the drain must
+    keep the root frozen on the job so one arm stays under a single tree, and
+    the live config must not receive anything.
+    """
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+
+    arm_root = tmp_path / "arm_dumps"
+    live_root = tmp_path / "live_dumps"
+    runner = _drainable_runner()
+    # Path, like production (``RuntimeConfig.dump_root() -> Path``).
+    proc = _drain_proc(runner, _drain_rc(dump_root=lambda: live_root))
     rank_tag = dump_rank_tag(runner)
     jobs = [
         {
@@ -1460,6 +1474,88 @@ def test_v23e_drain_uses_arm_time_dump_root(tmp_path: Path):
     assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "empty_block_ids"
     assert not live_root.exists() or not any(live_root.rglob("*.pt"))
     assert not live_root.exists() or not any(live_root.rglob("dump_skipped.json"))
+
+
+def test_v23f_arm_chain_reads_dump_root_once(tmp_path: Path):
+    """One arm chain, one ``dump_root()`` read: job, ``request_info.json``, shards, skip marker and report agree.
+
+    ``dump.dump_dir`` is hot-reloadable; ``dump_kv`` prepares before ``report``,
+    and the commits and the drain run later on other threads. Reading the live
+    config again on that chain returned the reloaded root, so the job and the
+    shards went to the old tree while ``request_info.json`` or the report's
+    ``dump_dir`` named the new one.
+    """
+    from vllm_ascend.observability.runtime_guard.action.actions import ActionExecutor
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+    from vllm_ascend.observability.runtime_guard.report import ReportWriter
+    from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
+
+    arm_root, reloaded_root = tmp_path / "arm_root", tmp_path / "reloaded_root"
+    reads: list[Path] = []
+
+    def _dump_root() -> Path:
+        # The arm-time root; any later read would already see the reloaded one.
+        reads.append(arm_root if not reads else reloaded_root)
+        return reads[-1]
+
+    jobs: list[dict] = []
+    runner = _drainable_runner(
+        layers=("L0", "L1"),
+        requests={"r1": SimpleNamespace(block_ids=([0],)), "r2": SimpleNamespace(block_ids=([],))},
+    )
+    runner.runtime_guard = SimpleNamespace(queue_kv_dump=lambda job: jobs.append(job) or True)
+    rc = _drain_rc(
+        dump_root=_dump_root,
+        actions_default_on_trigger=lambda: ["dump_kv", "report"],
+        # ``all_requests``: one arm covers a request with blocks (-> shards)
+        # and one without (-> drain-time skip marker).
+        detector_section=lambda _type: {"on_trigger": ["dump_kv", "report"], "dump_kv": {"scope": "all_requests"}},
+        action_queue_max_size=lambda: 8,
+    )
+    commits: list = []
+    executor = ActionExecutor(
+        runner,
+        runtime_config=rc,
+        report_writer=ReportWriter(tmp_path / "reports"),
+        quota=SimpleNamespace(
+            snapshot=lambda: (1, 5),
+            try_consume_reason=lambda consume_quota: (True, None),
+            refund=lambda consume_quota: None,
+        ),
+        # Commits stay queued until the test runs them, as the worker thread does later.
+        action_queue=SimpleNamespace(submit=lambda job, **_kwargs: commits.append(job) or True),
+    )
+    executor.is_action_leader = lambda: True
+    RequestGuardStore.reset_for_tests()
+    try:
+        executor.handle(
+            Incident(incident_type="token_repeat", req_id="r1", block_ids=[0], wave=5, consume_quota=True),
+            detail={"block_ids": [0]},
+        )
+        assert reads == [arm_root]
+        assert [job["dump_root"] for job in jobs] == [str(arm_root), str(arm_root)]
+        for commit in commits:
+            commit()
+        RuntimeGuardProcessor._run_kv_dumps(_drain_proc(runner, rc), jobs)
+    finally:
+        RequestGuardStore.reset_for_tests()
+
+    # Neither the commits nor the drain read the live config again.
+    assert reads == [arm_root]
+    (report,) = (tmp_path / "reports").rglob("report_*.json")
+    record = json.loads(report.read_text(encoding="utf-8"))
+    assert record["dump_dir"] == str(arm_root / "token_repeat" / "r1")
+    wave_dir = arm_root / "token_repeat" / "r1" / "wave_5"
+    assert (wave_dir / "request_info.json").is_file()
+    assert sorted(path.name for path in (wave_dir / dump_rank_tag(runner)).glob("*.pt")) == [
+        "r1_L0_req.pt",
+        "r1_L1_req.pt",
+    ]
+    marker = arm_root / "token_repeat" / "r2" / "wave_5" / dump_rank_tag(runner) / "dump_skipped.json"
+    assert marker.is_file()
+    assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "empty_block_ids"
+    assert not reloaded_root.exists()
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():
@@ -1743,6 +1839,7 @@ def _dump_ctx(incident, runtime_config, kv_reader, quota, *, req_ids=None) -> Si
         action_overrides={},
         submit_async=lambda job: None,
         wave_tracker=None,
+        dump_root=None,
     )
 
 
@@ -2269,22 +2366,25 @@ def test_v23_dump_root_default_json_and_startup_seed(tmp_path: Path, monkeypatch
     assert seeded.dump_root() == seeded.report_dir / "kv_cache"
 
 
-def test_v23b_report_writer_dump_dir_follows_provider(tmp_path: Path):
+def test_v23b_report_writer_dump_dir_is_the_root_passed_by_the_caller(tmp_path: Path):
+    """``dump_dir`` is the ``dump_root`` the caller passes, never a live config read.
+
+    The writer runs on the action worker after the dump was armed. Resolving
+    ``dump.dump_dir`` there followed a hot-reload that landed in between and
+    pointed ``dump_dir`` at a tree that never received the dump.
+    """
     from vllm_ascend.observability.runtime_guard.report import ReportWriter
 
     root = tmp_path / "kv_root"
-
-    def provider() -> str:
-        return str(root)
-
-    w = ReportWriter(tmp_path / "reports", dump_root_provider=provider)
-    path = w.write(incident_type="token_repeat", req_id="r-1", detail={"x": 1})
+    w = ReportWriter(tmp_path / "reports")
+    path = w.write(incident_type="token_repeat", req_id="r-1", detail={"x": 1}, dump_root=root)
     record = json.loads(path.read_text(encoding="utf-8"))
     assert record["dump_dir"] == str(root / "token_repeat" / "r-1")
-    w2 = ReportWriter(tmp_path / "reports")
-    path2 = w2.write(incident_type="token_repeat", req_id="r-1", detail={"x": 1}, dump_arm_wave=12)
+    # Without a root (a caller outside an arm chain): the derived default,
+    # the same one ``RuntimeConfig.dump_root()`` falls back to.
+    path2 = w.write(incident_type="token_repeat", req_id="r-2", detail={"x": 1}, dump_arm_wave=12)
     rec2 = json.loads(path2.read_text(encoding="utf-8"))
-    assert rec2["dump_dir"] == str(tmp_path / "reports" / "kv_cache" / "token_repeat" / "r-1")
+    assert rec2["dump_dir"] == str(tmp_path / "reports" / "kv_cache" / "token_repeat" / "r-2")
     assert rec2["dump_arm_wave"] == 12
 
 
@@ -2297,13 +2397,14 @@ def test_v23c_manual_trigger_report_dump_dir_uses_real_req_ids(tmp_path: Path):
     )
 
     root = tmp_path / "kv"
-    w = ReportWriter(tmp_path / "reports", dump_root_provider=lambda: str(root))
+    w = ReportWriter(tmp_path / "reports")
     # One write per real req (as ``_handle_manual_trigger`` does now).
     path_a = w.write(
         incident_type=MANUAL_TRIGGER_TYPE,
         req_id="cmpl-a",
         dump_arm_wave=1,
         dump_attempted=True,
+        dump_root=root,
         detail={
             "trigger_req_id": MANUAL_TRIGGER_REQ_ID,
             "num_requests_in_batch": 2,
@@ -2317,6 +2418,7 @@ def test_v23c_manual_trigger_report_dump_dir_uses_real_req_ids(tmp_path: Path):
         req_id="cmpl-b",
         dump_arm_wave=1,
         dump_attempted=True,
+        dump_root=root,
         detail={
             "trigger_req_id": MANUAL_TRIGGER_REQ_ID,
             "num_requests_in_batch": 2,

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -107,6 +108,12 @@ class RuntimeGuardReportMixin:
             detail_extra["manual_dump_count"] = dump_seq
             detail_extra["manual_dump_target"] = target
 
+        # Same arm-time dump_root freeze as the automatic path, but local:
+        # no job is broadcast, so each dump rank takes the value from its own
+        # (hot-reload-synchronised) configuration. One read serves the reports
+        # queued just below and the jobs, keeping both under one tree. Jobs
+        # carry it as a ``str`` so the payload keeps the shape of the auto path.
+        dump_root = cfg.dump_root()
         if is_action_leader_rank(self.runner):
             self._handle_manual_trigger(
                 TriggerEvent(
@@ -118,12 +125,9 @@ class RuntimeGuardReportMixin:
                 write_report=True,
                 inject_dump_kv=False,
                 consume=False,
+                dump_root=dump_root,
             )
 
-        # Same arm-time dump_root freeze as ``_queue_kv_dumps`` (auto path).
-        # Local path: each rank freezes its own value (no job broadcast), as a
-        # ``str`` so the job payload keeps the same shape as the auto path.
-        dump_root = str(cfg.dump_root())
         jobs = [
             {
                 "req_id": str(req_id),
@@ -131,7 +135,7 @@ class RuntimeGuardReportMixin:
                 "wave": wave,
                 "arm_id": arm_id,
                 "consume_quota": False,
-                "dump_root": dump_root,
+                "dump_root": str(dump_root),
                 "detail": dict(detail_extra),
             }
             for req_id, _idx in rows
@@ -209,12 +213,15 @@ class RuntimeGuardReportMixin:
         write_report: bool = True,
         inject_dump_kv: bool = True,
         consume: bool = True,
+        dump_root: str | Path | None = None,
     ) -> None:
         """Leader-only: one async report per live req; optional DumpKvAction queue.
 
         End-of-wave local fire uses ``inject_dump_kv=False`` so every last-PP TP
         D2H's itself via ``_run_kv_dumps``. Each real req gets its own report
         (K-13 / W3-2) via ``ActionExecutor`` (ReportAction commit on the queue).
+        ``dump_root``: the arm-time root the caller froze for the reports and
+        the jobs of this trigger.
         """
         if not is_action_leader_rank(self.runner):
             return
@@ -266,6 +273,7 @@ class RuntimeGuardReportMixin:
                     write_report=True,
                     inject_manual_dump_kv=False,
                     action_override=["report"],
+                    dump_root=dump_root,
                 )
 
         if inject_dump_kv:
@@ -290,6 +298,7 @@ class RuntimeGuardReportMixin:
                 tokenizer=tokenizer,
                 write_report=False,
                 inject_manual_dump_kv=True,
+                dump_root=dump_root,
             )
 
         if consume and self.runtime_config.consume_manual_dump():

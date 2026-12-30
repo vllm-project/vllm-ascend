@@ -155,7 +155,6 @@ class RuntimeGuardProcessor(RuntimeGuardBusMixin, RuntimeGuardDumpMixin, Runtime
             max_output_token_ids=runtime_config.report_max_output_token_ids(),
             decode_token_ids=runtime_config.report_decode_token_ids(),
             max_per_req=runtime_config.report_max_per_req(),
-            dump_root_provider=runtime_config.dump_root,
         )
         self.action_executor = ActionExecutor(
             runner,

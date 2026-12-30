@@ -37,6 +37,7 @@ class _WatermarkCfg:
         self._done = done
         self._dump_root = dump_root
         self.consume_calls = 0
+        self.dump_root_reads = 0
 
     def manual_dump_remaining(self) -> int:
         return max(0, self._target - self._done)
@@ -55,6 +56,7 @@ class _WatermarkCfg:
 
     def dump_root(self) -> Path:
         # Path, like production (``RuntimeConfig.dump_root() -> Path``).
+        self.dump_root_reads += 1
         return self._dump_root
 
     def consume_manual_dump(self) -> bool:
@@ -106,3 +108,7 @@ def test_maybe_fire_manual_local_detail_has_count_and_target(tmp_path: Path):
     assert captured_jobs[0]["req_id"] == "cmpl-a"
     # The job freezes the arm-time dump_root as a ``str`` (same shape as the auto path).
     assert captured_jobs[0]["dump_root"] == str(dump_root)
+    # One arm-time read serves the queued reports and the jobs, so a
+    # ``dump.dump_dir`` hot-reload between them cannot split the manual dump.
+    assert p._handle_manual_trigger.call_args.kwargs["dump_root"] == dump_root
+    assert cfg.dump_root_reads == 1

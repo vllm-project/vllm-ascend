@@ -210,7 +210,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 
 Residual risks (PD cross-machine, DCP full-sequence stitch, offload-backed dump) stay documentation-only until product requires them.
 
-For `dump_kv`, `dump.dump_dir` is frozen on TP0 when a dump is armed and broadcast with the dump job, so every rank writes under the leader's root. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
+For `dump_kv`, `dump.dump_dir` is read once when a dump is armed, so a hot-reload between arming and writing does not split one dump across two directories. An automatic dump is frozen on TP0 when the dump job is recorded, and the job carries the value to the other TP ranks, so every rank writes under the leader's root; the incident report's `dump_dir` names that same root. A manual dump (`dump.manual_dump`) is armed on every dump rank separately, and each rank takes the value from its own configuration at that moment instead. The value must therefore be identical on all TP ranks of the group; per-node dump directories that differ across the group are not supported.
 
 ## Related docs
 
