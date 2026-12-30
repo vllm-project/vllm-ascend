@@ -382,16 +382,25 @@
 #       `DSparkDraftModel` architecture with the full conditional-generation
 #       architecture, which constructs a second target model and produces
 #       duplicate attention-layer registrations.
+#       SFT-exported local Qwen3.5 checkpoints can also keep MTP config keys
+#       while omitting `mtp.*` weights, causing late engine-startup crashes
+#       in `default_loader.py` (v0.36.0) or after target weight loading (main).
 #    How:
-#       After upstream speculative-config initialization, restore the draft's
+#       After upstream speculative-config initialization, validate local
+#       Qwen3.5 MTP safetensors index/header metadata for `mtp.*` tensors
+#       without loading tensor payloads, and restore the draft's
 #       `DSparkDraftModel` architecture in both Hugging Face and normalized
-#       model configs, then refresh the cached registry inspection result.
+#       model configs before refreshing the cached registry inspection result.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/54566
+#       https://github.com/vllm-project/vllm-ascend/issues/15201
 #    Future Plan:
-#       Remove this normalization once upstream performs multimodal conversion
-#       before DSpark draft selection, or otherwise guarantees that rebuilding
-#       `model_arch_config` preserves the selected draft architecture.
+#       Remove the DSpark normalization once upstream performs multimodal
+#       conversion before DSpark draft selection, or otherwise guarantees that
+#       rebuilding `model_arch_config` preserves the selected draft
+#       architecture. Remove the Qwen3.5 MTP preflight once all supported vLLM
+#       versions validate local `mtp.*` weights during `SpeculativeConfig`
+#       initialization.
 #
 #   3. `vllm.model_executor.models.config.Qwen4ExpForConditionalGenerationConfig.verify_and_update_config`
 #    Why:

@@ -1,9 +1,13 @@
 import copy
+import json
 import math
+import os
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Literal, get_args
 
 import vllm.config.speculative as speculative_config
+from safetensors import SafetensorError, safe_open
 from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
@@ -11,6 +15,9 @@ from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.models.glm54.config import GLM54_TARGET_TYPES, get_glm54_mtp_config
 from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
+
+_SAFE_WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
+_QWEN3_5_MTP_WEIGHT_PREFIX = "mtp."
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
@@ -194,8 +201,91 @@ def _normalize_deepseek_dspark_draft(draft_model_config) -> None:
     draft_model_config._architecture = architecture
 
 
-def _dspark_post_init(self):
+def _checkpoint_has_qwen3_5_mtp_weights(model_path: str | os.PathLike[str] | None) -> bool | None:
+    """Inspect a local safetensors checkpoint for ``mtp.*`` keys without loading tensor data.
+
+    Returns ``True`` when an ``mtp.*`` tensor exists, ``False`` when metadata
+    was inspected cleanly and contains no ``mtp.*`` tensors, or ``None`` when
+    the checkpoint is remote, non-safetensors, empty, or unreadable so
+    validation defers to the normal loader.
+    """
+    if not model_path or not isinstance(model_path, (str, os.PathLike)):
+        return None
+
+    checkpoint_dir = Path(model_path)
+    if not checkpoint_dir.is_dir():
+        return None
+
+    index_path = checkpoint_dir / _SAFE_WEIGHTS_INDEX_NAME
+    if index_path.is_file():
+        try:
+            with index_path.open(encoding="utf-8") as index_file:
+                index = json.load(index_file)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(index, dict):
+            return None
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            return None
+        return any(name.startswith(_QWEN3_5_MTP_WEIGHT_PREFIX) for name in weight_map)
+
+    weight_files = sorted(checkpoint_dir.glob("*.safetensors"))
+    if not weight_files:
+        return None
+
+    saw_tensor = False
+    try:
+        for weight_file in weight_files:
+            with safe_open(str(weight_file), framework="pt", device="cpu") as weights:
+                tensor_names = weights.keys()
+                if tensor_names:
+                    saw_tensor = True
+                if any(name.startswith(_QWEN3_5_MTP_WEIGHT_PREFIX) for name in tensor_names):
+                    return True
+    except (OSError, SafetensorError):
+        return None
+    return False if saw_tensor else None
+
+
+def _validate_qwen3_5_mtp_checkpoint(speculative_config: SpeculativeConfig) -> None:
+    """Fail fast when a local Qwen3.5 MTP checkpoint lacks ``mtp.*`` tensors."""
+    method = getattr(speculative_config, "method", None)
+    # Upstream vLLM normalizes method="qwen3_5_mtp" to "mtp" inside
+    # SpeculativeConfig.__post_init__ (v0.36.0 and main); match both so both
+    # normalized configs and older callers are covered.
+    if method not in ("mtp", "qwen3_5_mtp"):
+        return
+
+    draft_model_config = getattr(speculative_config, "draft_model_config", None)
+    if draft_model_config is None:
+        return
+    draft_hf_config = getattr(draft_model_config, "hf_config", None)
+    if getattr(draft_hf_config, "model_type", None) != "qwen3_5_mtp" and method != "qwen3_5_mtp":
+        return
+    # Dummy loading skips checkpoint tensors on disk.
+    if getattr(draft_model_config, "load_format", None) == "dummy":
+        return
+
+    # TODO(vllm-ascend#15201): Remove this preflight once upstream vLLM
+    # validates local Qwen3.5 MTP checkpoint weights during SpeculativeConfig
+    # initialization across all supported versions (v0.36.0 fails late in
+    # default_loader.py; main only checks inside Qwen3_5MTP.load_weights after
+    # target weights are already loaded).
+    model_path = getattr(draft_model_config, "model", None)
+    if _checkpoint_has_qwen3_5_mtp_weights(model_path) is False:
+        raise ValueError(
+            "Qwen3.5 MTP speculative decoding was requested, but the local "
+            f"checkpoint {model_path!r} does not contain any 'mtp.*' tensors. "
+            "SFT exports often save only the language-model backbone and drop "
+            "the pretrained MTP head. Disable speculative decoding, "
+            "or export/merge the original MTP tensors before serving."
+        )
+
+
+def _speculative_config_post_init(self):
     _orig_post_init(self)
+    _validate_qwen3_5_mtp_checkpoint(self)
     if self.use_dspark():
         draft_model_config = getattr(self, "draft_model_config", None)
         draft_hf_config = getattr(draft_model_config, "hf_config", None)
@@ -231,7 +321,7 @@ def _normalize_glm_mla_dspark(self):
 
 
 SpeculativeConfig.hf_config_override = staticmethod(_normalize_legacy_qwen3_dspark_config)
-SpeculativeConfig.__post_init__ = _dspark_post_init
+SpeculativeConfig.__post_init__ = _speculative_config_post_init
 
 if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
     speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
