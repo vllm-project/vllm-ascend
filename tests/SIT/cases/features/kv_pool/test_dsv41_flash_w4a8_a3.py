@@ -57,6 +57,7 @@ def _build_memcache_config() -> MemcacheKVPoolConfig:
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=MEMCACHE_ENV,
+        standalone_dram_size="96GB",  # 16 workers x 6GB
     )
 
 

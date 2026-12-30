@@ -212,6 +212,18 @@ __simd_vf__ void ComputeScaleValue_8_VF(__ubuf__ uint16_t *lseSink, __ubuf__ T *
         Reg::StoreAlign<T, StoreDist::DIST_NORM_B32>(lseUb, vregRes, pregTailN);
     }
 
+    // Zero-valid-KV rows have vregLseSum == 0 and a zero numerator; guard
+    // the denominator so the scale is 0 instead of 0 / 0 = NaN.
+    {
+        Reg::RegTensor<float> vregZero;
+        Reg::RegTensor<float> vregOne;
+        Reg::MaskReg pregNonZero;
+        Reg::Duplicate<float, float>(vregZero, FLT_ZERO);
+        Reg::Duplicate<float, float>(vregOne, 1.0f);
+        Reg::Compare<float, CMPMODE::NE>(pregNonZero, vregLseSum, vregZero, pregTailN);
+        Reg::Select<T>(vregLseSum, vregLseSum, vregOne, pregNonZero);
+    }
+
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
     for (i = 0; i < static_cast<uint16_t>(actualCombineLoopSize); ++i) {
         Reg::LoadAlign<T, Reg::LoadDist::DIST_NORM>(vregLseSumTmp, (__ubuf__ float *&)lseSumTmp + i * dealCount);
@@ -304,6 +316,18 @@ __simd_vf__ void ComputeScaleValue_8_VF_FD(__ubuf__ T *lseSink, __ubuf__ T *lseM
         Reg::Compare<float, CMPMODE::EQ>(pregCompare, vregLseMax, vregMinValue, pregTailN);
         Reg::Select<T>(vregRes, vregInfValue, vregRes, pregCompare);
         Reg::StoreAlign<T, StoreDist::DIST_NORM_B32>(lseOutUb, vregRes, pregTailN);
+    }
+
+    // Zero-valid-KV rows have vregLseSum == 0 and a zero numerator; guard
+    // the denominator so the scale is 0 instead of 0 / 0 = NaN.
+    {
+        Reg::RegTensor<float> vregZero;
+        Reg::RegTensor<float> vregOne;
+        Reg::MaskReg pregNonZero;
+        Reg::Duplicate<float, float>(vregZero, FLT_ZERO);
+        Reg::Duplicate<float, float>(vregOne, 1.0f);
+        Reg::Compare<float, CMPMODE::NE>(pregNonZero, vregLseSum, vregZero, pregTailN);
+        Reg::Select<T>(vregLseSum, vregLseSum, vregOne, pregNonZero);
     }
 
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();
@@ -449,6 +473,21 @@ __simd_vf__ void ComputeScaleValue_16_VF(__ubuf__ uint16_t *lseSink, __ubuf__ ui
         Reg::Select<T>(vregRes2, vregInfValue, vregRes2, pregCompare2);
         Reg::StoreAlign<T, StoreDist::DIST_NORM_B32>(lseUb, vregRes, pregTailN);
         Reg::StoreAlign<T, StoreDist::DIST_NORM_B32>(lseUb2, vregRes2, pregTailN2);
+    }
+
+    // Zero-valid-KV rows have vregLseSum == 0 and a zero numerator; guard
+    // the denominators so the scales are 0 instead of 0 / 0 = NaN.
+    {
+        Reg::RegTensor<float> vregZero;
+        Reg::RegTensor<float> vregOne;
+        Reg::MaskReg pregNonZero;
+        Reg::MaskReg pregNonZero2;
+        Reg::Duplicate<float, float>(vregZero, FLT_ZERO);
+        Reg::Duplicate<float, float>(vregOne, 1.0f);
+        Reg::Compare<float, CMPMODE::NE>(pregNonZero, vregLseSum, vregZero, pregTailN);
+        Reg::Compare<float, CMPMODE::NE>(pregNonZero2, vregLseSum2, vregZero, pregTailN2);
+        Reg::Select<T>(vregLseSum, vregLseSum, vregOne, pregNonZero);
+        Reg::Select<T>(vregLseSum2, vregLseSum2, vregOne, pregNonZero2);
     }
 
     Reg::LocalMemBar<Reg::MemType::VEC_STORE, Reg::MemType::VEC_LOAD>();

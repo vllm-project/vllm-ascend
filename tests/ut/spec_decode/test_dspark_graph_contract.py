@@ -41,6 +41,7 @@ def test_flash_attn_graph_replay_uses_device_metadata_without_host_updates(monke
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=24, num_reqs=3)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
 
     assert manager.run_fullgraph(desc) is replay.return_value
     replay.assert_called_once_with(desc)
@@ -55,8 +56,8 @@ def _speculator(**attributes):
     return speculator
 
 
-@pytest.mark.parametrize(("version", "expected_kwargs"), [("0.34.0", {}), ("main", {"kernel_block_sizes": [128]})])
-def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwargs):
+@pytest.mark.parametrize("expected_kernel_block_sizes", [[128], [64, 128]])
+def test_set_attn_preserves_cache_group_order(monkeypatch, expected_kernel_block_sizes):
     draft_config = object()
     active_context = []
 
@@ -69,9 +70,9 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwa
         finally:
             active_context.pop()
 
-    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, **kwargs):
+    def parent_set_attn(self, _model_state, _cache, _block_tables, _input_buffers, _groups, *, kernel_block_sizes):
         assert active_context == [draft_config]
-        assert kwargs == expected_kwargs
+        assert kernel_block_sizes is expected_kernel_block_sizes
         self._context_slot_mappings = torch.zeros(2, dtype=torch.int64)
         self.attn_groups = [[SimpleNamespace(backend=_BackendA)]]
 
@@ -80,15 +81,17 @@ def test_set_attn_preserves_cache_group_order(monkeypatch, version, expected_kwa
         return {name: SimpleNamespace(get_attn_backend=lambda: _BackendA) for name in names}
 
     monkeypatch.setattr(speculator_module, "set_current_vllm_config", config_context)
-    monkeypatch.setattr(speculator_module, "vllm_version_is", lambda candidate: candidate == version)
     monkeypatch.setattr(speculator_module.DSparkSpeculator, "set_attn", parent_set_attn)
     monkeypatch.setattr(speculator_module, "get_layers_from_vllm_config", get_layers)
+    monkeypatch.setattr(speculator_module, "install_ascend_dflash_input_preparation", MagicMock())
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: draft_config))
     vllm_config = SimpleNamespace(cache_config=SimpleNamespace(block_size=128))
-    speculator = _speculator(vllm_config=vllm_config, draft_attn_layer_names={"draft.2", "draft.0"})
+    speculator = _speculator(
+        vllm_config=vllm_config, draft_attn_layer_names={"draft.2", "draft.0"}, context_kv_only=False
+    )
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["draft.2", "target.0", "draft.0"])])
 
-    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=[128])
+    speculator.set_attn(None, cache, None, None, None, kernel_block_sizes=expected_kernel_block_sizes)
 
     assert list(speculator.attn_backends) == ["draft.2", "draft.0"]
     assert speculator._context_slot_mappings.dtype == torch.int32
@@ -239,6 +242,7 @@ def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
     replay = MagicMock(return_value=object())
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=32, num_reqs=4)
+    manager.graphs = {desc: SimpleNamespace(tasks=[])}
     lengths = torch.tensor([20, 30, 40])
     assert spec._build_uniform_attn_metadata(desc, 3, 8, lengths, step=8, causal=False) is build.return_value
     # Only the pure V4.1 case establishes that no FIA update is needed.
@@ -275,26 +279,6 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
 
 
-@pytest.mark.parametrize("needs_capture", [False, True])
-def test_dflash_graph_params_use_actual_captured_token_sizes(monkeypatch, needs_capture):
-    def initialize(self, *args):
-        sizes = (21, 14, 21) if needs_capture else ()
-        self._capture_descs = {CUDAGraphMode.FULL: [SimpleNamespace(num_tokens=size) for size in sizes]}
-
-    monkeypatch.setattr(DFlashCudaGraphManager, "__init__", initialize)
-    monkeypatch.setattr(DFlashCudaGraphManager, "needs_capture", lambda self: needs_capture)
-    set_params = MagicMock()
-    monkeypatch.setattr(aclgraph_module, "set_draft_graph_params", set_params)
-
-    manager = DFlashAclGraphManager(object(), torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, {7: 3})
-
-    assert manager.capture_sizes == ([14, 21] if needs_capture else [])
-    if needs_capture:
-        set_params.assert_called_once_with([14, 21])
-    else:
-        set_params.assert_not_called()
-
-
 @pytest.mark.parametrize(
     "backends,flashmla,a3_sink",
     [
@@ -312,6 +296,7 @@ def test_dflash_updatable_replay_resolves_current_metadata_before_replay(monkeyp
     result, stream = object(), object()
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=14, num_reqs=2)
     graph = MagicMock(spec=UpdatableGraph)
+    graph.tasks = [object()]
     manager = DFlashAclGraphManager.__new__(DFlashAclGraphManager)
     manager.speculator = SimpleNamespace(
         use_flashmla=flashmla,
@@ -357,6 +342,7 @@ def test_fia_replay_requires_built_metadata(monkeypatch):
     replay = MagicMock()
     monkeypatch.setattr(DFlashCudaGraphManager, "run_fullgraph", replay)
     desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=7, num_reqs=1)
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()])}
     with pytest.raises(AssertionError, match="requires attention metadata"):
         manager.run_fullgraph(desc)
     replay.assert_not_called()

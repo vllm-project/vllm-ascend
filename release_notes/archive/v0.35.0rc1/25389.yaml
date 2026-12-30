@@ -1,0 +1,4 @@
+pr: 25389
+entries:
+  - category: bugfix
+    text: Fixed an inference hang in sparse flash attention when prefill and decode context parallelism are enabled together.

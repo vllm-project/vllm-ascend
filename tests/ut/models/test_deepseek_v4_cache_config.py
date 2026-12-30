@@ -41,7 +41,6 @@ from vllm_ascend.models.deepseek_v4.cache_config import (
     group_and_unify_kv_cache_specs,
     is_deepseek_v4_groups,
 )
-from vllm_ascend.utils import vllm_version_is
 
 # dtype itemsize used throughout: torch.float16 -> 2 bytes.
 _DTYPE = torch.float16
@@ -80,9 +79,6 @@ def _page_size_bytes(*, block_size: int, head_size: int, tokens_per_state: int =
 
 
 def _builder_groups(groups):
-    if vllm_version_is("0.34.0"):
-        return groups
-
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     return [KVCacheGroup.from_layers(make_layer_cache_configs(get_group_layer_layouts(group))) for group in groups]
@@ -317,10 +313,7 @@ def test_admission_matches_materialized_bytes_with_smaller_mtp_page(monkeypatch)
     config.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
     config.kv_transfer_config = SimpleNamespace()
     groups = _builder_groups(groups)
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(UniformTypeKVCacheSpecs, "max_memory_usage_pages", lambda self, config: 5)
-    else:
-        monkeypatch.setattr(type(groups[0]), "max_allocated_blocks_per_request", lambda self, config: 5)
+    monkeypatch.setattr(type(groups[0]), "max_allocated_blocks_per_request", lambda self, config: 5)
 
     builder = AscendKVCacheConfigBuilder()
     admission_bytes = kv_cache_planning._max_memory_usage_bytes_from_groups(builder, config, groups)

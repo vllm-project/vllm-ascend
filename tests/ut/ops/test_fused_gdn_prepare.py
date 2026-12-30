@@ -183,21 +183,22 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         qkv, b, a, core = ns["_prepare"](x, ba, width, heads, dim)
         return qkv, x[:, width:].reshape(tokens, heads, dim), b, a, core
 
-    def core(qkv, b, a, out, prefix, flag):
+    def core(qkv, b, a, z, out, prefix, flag):
         assert qkv.shape == (tokens, 8192)
         assert b.shape == a.shape == (tokens, 32)
         assert out.shape == (tokens, 32, 128)
         if not replicated:
             assert qkv.is_contiguous() and b.is_contiguous() and a.is_contiguous()
         assert (prefix, flag) == ("test", False)
-        out.fill_(2)
+        out.copy_(2 * z)
 
-    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", core, raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core, raising=False)
     scope = {
         "torch": torch,
         "rearrange": rearrange,
         "supports_gdn_prepare": supports,
-        "fused_gdn_prepare": fused,
+        "fla_fused_gdn_prepare": fused,
+        "get_forward_context": lambda: SimpleNamespace(attn_metadata={}),
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), "gdn.py", "exec"), scope)
     layer = SimpleNamespace(
@@ -211,7 +212,6 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
         head_v_dim=128,
         num_v_heads=32,
         prefix="test",
-        norm=lambda out, z: out * z,
         _split_ba_for_tp=lambda ba: (ba[:, :32], ba[:, 32:64]),
     )
     output = scope["forward"](layer, torch.zeros(tokens, 1, dtype=torch.bfloat16))

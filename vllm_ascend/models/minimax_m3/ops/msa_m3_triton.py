@@ -49,6 +49,146 @@ else:
 SPARSE_BLOCK_SIZE = 128
 SCORE_BLOCK_STRIDE_ALIGNMENT = 16
 
+
+@triton.jit
+def _unpack_e2m1(packed, dimension, scale):
+    code = (packed >> ((dimension % 2) * 4)) & 15
+    magnitude_code = code & 7
+    magnitude = tl.where(
+        magnitude_code < 4,
+        magnitude_code.to(tl.float32) * 0.5,
+        tl.where(magnitude_code < 6, magnitude_code - 2, (magnitude_code - 4) * 2).to(tl.float32),
+    )
+    signed = tl.where((code & 8) != 0, -magnitude, magnitude)
+    return (signed * scale.to(tl.float32)).to(tl.bfloat16)
+
+
+@triton.jit
+def _unpack_compact_prefill_kernel(
+    key,
+    value,
+    key_scales,
+    value_scales,
+    table,
+    lengths,
+    out,
+    width,
+    pages,
+    table_stride,
+    k_stride,
+    v_stride,
+    ks_stride,
+    vs_stride,
+    topk_idx,
+    cu_seqlens_q,
+    SELECTED_ONLY: tl.constexpr,
+):
+    # One program per K or V page. The physical planes can be interleaved.
+    plane_page = tl.program_id(0)
+    dest = plane_page % pages
+    batch = dest // width
+    block = dest % width
+    remaining = tl.load(lengths + batch) - block * 128
+    if remaining <= 0:
+        return
+    if SELECTED_ONLY:
+        # Union combines only these logical blocks. A short query has at
+        # most 64 * 16 indices, so one vector reduction covers the request.
+        first = tl.load(cu_seqlens_q + batch).to(tl.int32) * 16
+        end = tl.load(cu_seqlens_q + batch + 1).to(tl.int32) * 16
+        if end - first <= 1024:
+            positions = first + tl.arange(0, 1024)
+            ids = tl.load(topk_idx + positions, positions < end, other=-1)
+            if tl.max((ids == block).to(tl.int32), 0) == 0:
+                return
+    page = tl.load(table + batch * table_stride + block).to(tl.int64)
+    if page == -2:  # The GBSA table points to a previously mapped physical page.
+        return
+    remaining = tl.where(page >= 0, remaining, 0)
+    page = tl.maximum(page, 0)
+    byte_offsets = tl.arange(0, 8192)
+    scale_offsets = tl.arange(0, 1024)
+    if plane_page < pages:
+        packed = tl.load(key + page * k_stride + byte_offsets)
+        scale = tl.load(key_scales + page * ks_stride + scale_offsets)
+    else:
+        packed = tl.load(value + page * v_stride + byte_offsets)
+        scale = tl.load(value_scales + page * vs_stride + scale_offsets)
+
+    # E2M1 and FP16 both have a sign and an implicit leading bit for normals.
+    # Place the two exponent bits and the mantissa in FP16 bits 11:9.
+    # The bias difference (15 - 1) is restored exactly in FP32, including
+    # E2M1 subnormals, before applying the original group-16 BF16 scale.
+    x = packed.to(tl.int16)
+    low = ((x & 7) << 9) | ((x & 8) << 12)
+    high = ((x & 112) << 5) | ((x & 128) << 8)
+    bits = tl.reshape(tl.join(low.to(tl.uint16), high.to(tl.uint16)), (16384,))
+    raw = bits.to(tl.float16, bitcast=True).to(tl.float32) * 16384.0
+    # A contiguous 16-way repeat avoids the strided group-scale broadcast
+    # emitted by Triton for [1024, 16] * [1024, 1] on Ascend.
+    twice = tl.reshape(tl.join(scale, scale), (2048,))
+    four = tl.reshape(tl.join(twice, twice), (4096,))
+    eight = tl.reshape(tl.join(four, four), (8192,))
+    expanded = tl.reshape(tl.join(eight, eight), (16384,))
+    result = (raw * expanded.to(tl.float32)).to(tl.bfloat16)
+    # E2M1 has magnitude at most 6. Skip the FP8 clamp only for safe pages.
+    if tl.max(scale.to(tl.float32), 0) > 74.5:
+        result = tl.minimum(tl.maximum(result, -448.0), 448.0).to(tl.bfloat16)
+    offsets = tl.arange(0, 16384)
+    if remaining < 128:
+        result = tl.where(offsets // 128 < remaining, result, 0.0).to(tl.bfloat16)
+    tl.store(out + plane_page * 16384 + offsets, result)
+
+
+def unpack_compact_prefill(
+    cache: tuple[torch.Tensor, torch.Tensor],
+    scales: tuple[torch.Tensor, torch.Tensor],
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    width: int,
+    *,
+    topk_idx: torch.Tensor | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
+    max_query_len: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather one layer's compact pages into the bounded FP8 Union workspace."""
+    # Avoid expanding an entire long prefix for a few new tokens. Padded
+    # TopK entries may cause redundant loads but cannot hide a selected page.
+    selected_only = (
+        width >= 256
+        and 0 < max_query_len <= 64
+        and topk_idx is not None
+        and topk_idx.ndim == 3
+        and topk_idx.shape[0] == 1
+        and topk_idx.shape[-1] == 16
+        and topk_idx.dtype == torch.int32
+        and topk_idx.is_contiguous()
+        and cu_seqlens_q is not None
+        and cu_seqlens_q.is_contiguous()
+    )
+    pages = seq_lens.shape[0] * width
+    out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.float8_e4m3fn)
+    if pages:
+        _unpack_compact_prefill_kernel[(2 * pages,)](
+            *cache,
+            *scales,
+            block_table,
+            seq_lens,
+            out,
+            width,
+            pages,
+            block_table.stride(0),
+            cache[0].stride(0),
+            cache[1].stride(0),
+            scales[0].stride(0),
+            scales[1].stride(0),
+            topk_idx if selected_only else block_table,
+            cu_seqlens_q if selected_only else seq_lens,
+            selected_only,
+        )
+    return out[0], out[1]
+
+
 # Index-score kernel configuration.
 PREFILL_SCORE_QUERY_TILE_SIZE = 96
 
@@ -740,12 +880,22 @@ def _gqa_sparse_fwd_kernel(
     stride_od,
     stride_bt_b,
     BLOCK_SIZE_Q: tl.constexpr,
-    BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
+    BLOCK_SIZE_K: tl.constexpr,  # One page, or a bounded FP4 page sub_tile.
     BLOCK_SIZE_D: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_T: tl.constexpr,
     BLOCK_SIZE_QH: tl.constexpr,
     USE_FP8: tl.constexpr,  # fp8 KV cache: dequantize K/V to q.dtype on load
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_ks_blk=0,
+    stride_ks_pos=0,
+    stride_ks_h=0,
+    stride_vs_blk=0,
+    stride_vs_pos=0,
+    stride_vs_h=0,
+    USE_A8C4: tl.constexpr = False,
+    CACHE_BLOCK_SIZE: tl.constexpr = 128,
 ):
     sm_scale_log2e = sm_scale * 1.4426950409
     pid_q = tl.program_id(0)
@@ -780,6 +930,8 @@ def _gqa_sparse_fwd_kernel(
             order=(2, 1, 0),
         )
         q = tl.load(q_ptrs, boundary_check=(0, 1, 2), padding_option="zero")
+        if USE_A8C4:
+            q = q.to(tl.bfloat16)
         off_q = (
             tl.arange(0, BLOCK_SIZE_Q)[:, None]
             + pid_q_j * BLOCK_SIZE_Q
@@ -795,51 +947,75 @@ def _gqa_sparse_fwd_kernel(
             t_ptr_j = t_ptr_j + stride_tk
             valid_blk = blk >= 0
             safe_blk = tl.maximum(blk, 0)
-            c = safe_blk * BLOCK_SIZE_K
+            c = safe_blk * CACHE_BLOCK_SIZE
             page = tl.load(bt_row + safe_blk, mask=valid_blk, other=-1).to(tl.int64)
             valid_page = valid_blk & (page >= 0)
-            safe_page = tl.maximum(page, 0)
-            pos = c + off_n
-            pos_mask = (pos < seq_len) & valid_page
-            k = tl.load(
-                k_cache_ptr
-                + safe_page * stride_k_blk
-                + off_n[None, :] * stride_k_pos
-                + pid_kh * stride_k_h
-                + off_d[:, None] * stride_k_d,
-                mask=d_mask[:, None],
-                other=0.0,
-            )
-            if USE_FP8:
-                k = k.to(q.dtype)
-            qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
-            # causal: q_abs_pos - k_off >= block_start (c)
-            qk += tl.where(off_q[:, None, :] >= c, 0, float("-inf"))
-            qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
-            qk += tl.dot(q, k) * sm_scale_log2e
-            qk = tl.where(pos_mask[None, :], qk, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            active_i = m_ij > float("-inf")
-            p = tl.exp2(qk - m_ij[:, None])
-            p = tl.where(active_i[:, None], p, 0.0)
-            l_ij = tl.sum(p, axis=1)
-            acc_scale = tl.where(active_i, tl.exp2(m_i - m_ij), tl.zeros_like(m_i))
-            acc_o = acc_o * acc_scale[:, None]
-            v = tl.load(
-                v_cache_ptr
-                + safe_page * stride_v_blk
-                + off_n[:, None] * stride_v_pos
-                + pid_kh * stride_v_h
-                + off_d[None, :] * stride_v_d,
-                mask=d_mask[None, :],
-                other=0.0,
-            )
-            if USE_FP8:
-                v = v.to(q.dtype)
-            acc_o += tl.dot(p.to(v.dtype), v)
-            m_i = m_ij
-            lse_next = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-            lse_i = tl.where(active_i, lse_next, lse_i)
+            tile_end = tl.where(valid_page, tl.minimum(CACHE_BLOCK_SIZE, seq_len - c), 0)
+            for tile_start in range(0, tile_end, BLOCK_SIZE_K):
+                pos = c + tile_start + off_n
+                pos_mask = pos < seq_len
+                cache_d = off_d // 2 if USE_A8C4 else off_d
+                k = tl.load(
+                    k_cache_ptr
+                    + page * stride_k_blk
+                    + (off_n[None, :] + tile_start) * stride_k_pos
+                    + pid_kh * stride_k_h
+                    + cache_d[:, None] * stride_k_d,
+                    mask=d_mask[:, None],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    k = k.to(q.dtype)
+                if USE_A8C4:
+                    k_scale = tl.load(
+                        k_scale_ptr
+                        + page * stride_ks_blk
+                        + (off_n[None, :] + tile_start) * stride_ks_pos
+                        + pid_kh * stride_ks_h
+                        + (off_d[:, None] // 16),
+                        mask=d_mask[:, None],
+                        other=0.0,
+                    )
+                    k = _unpack_e2m1(k, off_d[:, None], k_scale)
+                qk = tl.zeros((BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
+                # causal: q_abs_pos - k_off >= block_start (c)
+                qk += tl.where(off_q[:, None, :] >= c + tile_start, 0, float("-inf"))
+                qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
+                qk += tl.dot(q, k) * sm_scale_log2e
+                qk = tl.where(pos_mask[None, :], qk, float("-inf"))
+                m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+                active_i = m_ij > float("-inf")
+                p = tl.exp2(qk - m_ij[:, None])
+                p = tl.where(active_i[:, None], p, 0.0)
+                l_ij = tl.sum(p, axis=1)
+                acc_scale = tl.where(active_i, tl.exp2(m_i - m_ij), tl.zeros_like(m_i))
+                acc_o = acc_o * acc_scale[:, None]
+                v = tl.load(
+                    v_cache_ptr
+                    + page * stride_v_blk
+                    + (off_n[:, None] + tile_start) * stride_v_pos
+                    + pid_kh * stride_v_h
+                    + cache_d[None, :] * stride_v_d,
+                    mask=d_mask[None, :],
+                    other=0.0,
+                )
+                if USE_FP8:
+                    v = v.to(q.dtype)
+                if USE_A8C4:
+                    v_scale = tl.load(
+                        v_scale_ptr
+                        + page * stride_vs_blk
+                        + (off_n[:, None] + tile_start) * stride_vs_pos
+                        + pid_kh * stride_vs_h
+                        + (off_d[None, :] // 16),
+                        mask=d_mask[None, :],
+                        other=0.0,
+                    )
+                    v = _unpack_e2m1(v, off_d[None, :], v_scale)
+                acc_o += tl.dot(p.to(v.dtype), v)
+                m_i = m_ij
+                lse_next = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
+                lse_i = tl.where(active_i, lse_next, lse_i)
         has_lse = lse_i > float("-inf")
         acc_o = tl.where(
             has_lse[:, None],
@@ -916,7 +1092,7 @@ def _gqa_sparse_decode_kernel(
     stride_l_b,
     stride_l_h,
     stride_bt_b,
-    BLOCK_SIZE_K: tl.constexpr,  # == SPARSE_BLOCK_SIZE (128)
+    BLOCK_SIZE_K: tl.constexpr,  # One page, or a bounded FP4 page sub_tile.
     NUM_TOPK_CHUNKS: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
     BLOCK_SIZE_D: tl.constexpr,
@@ -1452,6 +1628,8 @@ def minimax_m3_sparse_attn(
     num_kv_heads: int,
     sm_scale: float,
     output: torch.Tensor,  # [total_q, num_heads, head_dim]
+    *,
+    dequant_scale: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """GQA block-sparse attention over the selected blocks. block_size_q == 1."""
     k_cache, v_cache = _split_triton_main_kv_cache(kv_cache)
@@ -1460,6 +1638,33 @@ def minimax_m3_sparse_attn(
     topk = topk_idx.shape[-1]
     gqa_group_size = num_heads // num_kv_heads
     use_fp8 = k_cache.dtype in _FP8_DTYPES or v_cache.dtype in _FP8_DTYPES
+    packed_kwargs = {}
+    if dequant_scale is not None:
+        k_scale, v_scale = dequant_scale
+        if (
+            k_cache.dtype != torch.uint8
+            or v_cache.dtype != torch.uint8
+            or head_dim != 128
+            or k_cache.shape[-1] != head_dim // 2
+            or k_scale.shape != (*k_cache.shape[:-1], head_dim // 16)
+            or v_scale.shape != k_scale.shape
+            or k_scale.dtype != torch.bfloat16
+            or v_scale.dtype != torch.bfloat16
+            or k_scale.stride(-1) != 1
+            or v_scale.stride(-1) != 1
+        ):
+            raise ValueError("Compact prefill requires D128 packed E2M1 K/V and BF16 group-16 scales")
+        packed_kwargs = dict(
+            k_scale_ptr=k_scale,
+            v_scale_ptr=v_scale,
+            stride_ks_blk=k_scale.stride(0),
+            stride_ks_pos=k_scale.stride(1),
+            stride_ks_h=k_scale.stride(2),
+            stride_vs_blk=v_scale.stride(0),
+            stride_vs_pos=v_scale.stride(1),
+            stride_vs_h=v_scale.stride(2),
+            USE_A8C4=True,
+        )
     grid = (max_query_len, num_kv_heads, batch)
     _gqa_sparse_fwd_kernel[grid](
         q,
@@ -1496,8 +1701,9 @@ def minimax_m3_sparse_attn(
         output.stride(2),
         block_table.stride(0),
         BLOCK_SIZE_Q=1,
-        BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
+        BLOCK_SIZE_K=32 if dequant_scale is not None else SPARSE_BLOCK_SIZE,
         USE_FP8=use_fp8,
+        **packed_kwargs,
         **_sparse_attn_num_stages_kwarg(),
     )
 

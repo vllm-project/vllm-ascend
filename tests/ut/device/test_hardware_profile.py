@@ -60,6 +60,8 @@ _EXPECTED_CAPABILITIES = {
     AscendDeviceType.A2: _STANDARD_CAPABILITIES
     | {
         HardwareCapability.CANN_MEGAMOE,
+        HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+        HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
         HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
         HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -68,6 +70,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.FLASH_ATTN_NPU_3,
         HardwareCapability.QFA_INT8_PAGED_ATTENTION,
+        HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
@@ -75,7 +78,10 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+        HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
+        HardwareCapability.KDA_PCP_PACKED_OUTPUT,
+        HardwareCapability.KDA_PCP_AGMM,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
@@ -91,6 +97,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
         HardwareCapability.NPU_TOP_K_TOP_P,
         HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
+        HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
     },
     AscendDeviceType._310P: frozenset(
         {
@@ -132,11 +139,14 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.FLA_GDN_RECURRENT_FUSION,
             HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
             HardwareCapability.FP8_ATTENTION,
+            HardwareCapability.HISPARSE_C8_OVERLAP,
+            HardwareCapability.HISPARSE_URMA_PREFETCH,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
+            HardwareCapability.KIMI_DECODE_FUSED_OPS,
             HardwareCapability.LOCAL_KV_COMM_RESOURCE,
             HardwareCapability.LORA_CUSTOM_OPS,
             HardwareCapability.MC2_HIERARCHY_COMM,
@@ -155,6 +165,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.STANDARD_MAMBA_PATCH,
             HardwareCapability.STANDARD_WORKER_PATCHES,
             HardwareCapability.SWIGLU_OAI_MX_QUANT,
+            HardwareCapability.SUPPORT_TILELANG,
             HardwareCapability.TRITON_BATCH_MEMCPY,
             HardwareCapability.UNRESTRICTED_MLAPO,
         }
@@ -311,6 +322,32 @@ def test_qwen4exp_hc_gate_mix_row_block_threshold(device_type, expected_min_rows
 
 
 @pytest.mark.parametrize(
+    "device_type,expected_min_rows",
+    [
+        (AscendDeviceType.A2, 6145),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_w4a8_gmm2_tuning_min_rows(device_type, expected_min_rows):
+    assert get_hardware_profile(device_type).w4a8_gmm2_tuning_min_rows == expected_min_rows
+
+
+@pytest.mark.parametrize(
+    "device_type,expected_min_tokens",
+    [
+        (AscendDeviceType.A2, 2048),
+        (AscendDeviceType.A3, None),
+        (AscendDeviceType.A5, None),
+        (AscendDeviceType._310P, None),
+    ],
+)
+def test_moe_allgather_microbatch_min_tokens(device_type, expected_min_tokens):
+    assert get_hardware_profile(device_type).moe_allgather_microbatch_min_tokens == expected_min_tokens
+
+
+@pytest.mark.parametrize(
     "device_type,expected_precision",
     [
         (AscendDeviceType.A2, 0),
@@ -365,7 +402,14 @@ def test_every_device_type_has_a_profile() -> None:
         (AscendDeviceType.A2, frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN})),
         (
             AscendDeviceType.A3,
-            frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}),
+            frozenset(
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                }
+            ),
         ),
         (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5})),
         (AscendDeviceType._310P, frozenset()),

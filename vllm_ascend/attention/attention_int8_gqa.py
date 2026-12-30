@@ -35,16 +35,20 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
-from vllm_ascend.attention.utils import notify_kv_cache_written
+from vllm_ascend.attention.utils import (
+    KVCacheRuntimeShapes,
+    is_pcp_enabled,
+    notify_kv_cache_written,
+)
+from vllm_ascend.compilation.updatable_graph import get_capture_resource
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
-from vllm_ascend.worker.utils import make_page_strided_cache_view
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -53,31 +57,20 @@ QFA_MASK_CAUSAL = 3
 QFA_INT8_NZ_DIM_FRAG = 32
 
 
-def qfa_int8_packet_section_sizes(num_kv_heads: int, block_size: int, head_dim: int) -> tuple[int, int, int]:
-    """Element counts per paged packet in physical order: K, K_descale, V.
-
-    K/V payloads live in the operator's PA_NZ 5-D shape
-    ``(Bn, N, D//32, Bs, 32)``; the K descale is a ``(Bn, N, Bs)`` FP32
-    section. All three are strided views over one raw allocation per layer.
-    """
+def _validate_qfa_int8_packet(head_dim: int, block_size: int) -> None:
     if head_dim % QFA_INT8_NZ_DIM_FRAG:
         raise ValueError(f"QFA INT8 packet requires head_dim divisible by {QFA_INT8_NZ_DIM_FRAG}, got {head_dim}.")
     if block_size <= 0:
         raise ValueError("QFA INT8 packet requires a positive block size.")
-    kv_elems = num_kv_heads * block_size * head_dim
-    kd_elems = num_kv_heads * block_size
-    return kv_elems, kd_elems, kv_elems
 
 
 def qfa_int8_page_size_bytes(num_kv_heads: int, block_size: int, head_dim: int) -> int:
-    """Bytes per paged packet: K + V INT8 payloads plus the FP32 K descale."""
-
-    k_elems, kd_elems, v_elems = qfa_int8_packet_section_sizes(num_kv_heads, block_size, head_dim)
-    # INT8 payload = 1 byte/elem; FP32 descale = 4 bytes/elem.
-    return k_elems + v_elems + 4 * kd_elems
+    """Each token and head stores INT8 K and V plus one FP32 K descale."""
+    _validate_qfa_int8_packet(head_dim, block_size)
+    return num_kv_heads * block_size * (2 * head_dim + 4)
 
 
-def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
+def qfa_int8_cache_spec(spec: "AttentionSpec") -> "AttentionSpec":
     """Budget the K descale into the page so the planner sizes the pool.
 
     Mirrors mxfp_cache_spec: keep the real D and the scheduler block size,
@@ -104,56 +97,15 @@ def qfa_int8_cache_spec(spec: "FullAttentionSpec") -> "FullAttentionSpec":
     return replace(spec, dtype=torch.int8, state_content_bytes=content_bytes)
 
 
-def qfa_int8_paged_cache_views(
-    raw_tensor: torch.Tensor,
-    num_kernel_blocks: int,
-    num_kv_heads: int,
-    head_dim: int,
-    block_size: int,
-    *,
-    page_stride_bytes: int | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Three strided views over one raw INT8 allocation, PA_NZ contract.
-
-    Returns ``(k_nz, k_descale, v_nz)``:
-    - ``k_nz``/``v_nz``: ``(Bn, N, D//32, Bs, 32)`` INT8 (QFA layout_kv PA_NZ)
-    - ``k_descale``: ``(Bn, N, Bs, 1)`` FP32 (trailing singleton keeps the
-      per-block shape 3-D for MooncakeConnectorV2's standard HND dispatch)
-    """
-    if raw_tensor.ndim != 1 or raw_tensor.dtype != torch.int8 or raw_tensor.stride(0) != 1:
-        raise ValueError("QFA INT8 raw cache must be a contiguous 1-D int8 view.")
-    if num_kernel_blocks <= 0:
-        raise ValueError("QFA INT8 cache requires at least one kernel block.")
-
-    k_elems, kd_elems, v_elems = qfa_int8_packet_section_sizes(num_kv_heads, block_size, head_dim)
-    payload_bytes = k_elems + 4 * kd_elems + v_elems
-    pitch = payload_bytes if page_stride_bytes is None else page_stride_bytes
-    if pitch < payload_bytes or raw_tensor.numel() < num_kernel_blocks * pitch:
-        raise ValueError("QFA INT8 raw cache or physical page pitch is smaller than the packet.")
-    # FP32 section alignment: k_elems is a multiple of head_dim (>=32), and the
-    # pitch is a sum of 4-byte-multiple sections, so both divide by 4 exactly.
-    if k_elems % 4 or pitch % 4:
-        raise ValueError("QFA INT8 packet sections must be 4-byte aligned for the FP32 descale view.")
-    # The raw cache can be a narrow view into a bigger group-packed storage
-    # (vLLM #51718 packs all group layers into one tensor), so the base offset
-    # may be nonzero; the FP32 descale view needs it 4-byte aligned.
-    base_offset = raw_tensor.storage_offset()
-    if base_offset % 4:
-        raise ValueError("QFA INT8 raw cache base offset must be 4-byte aligned for the FP32 descale view.")
-
-    nz_shape = (
-        num_kernel_blocks,
-        num_kv_heads,
-        head_dim // QFA_INT8_NZ_DIM_FRAG,
-        block_size,
-        QFA_INT8_NZ_DIM_FRAG,
-    )
-    kd_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
-    return (
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, 0),
-        make_page_strided_cache_view(raw_tensor, kd_shape, torch.float32, pitch, k_elems),
-        make_page_strided_cache_view(raw_tensor, nz_shape, torch.int8, pitch, k_elems + 4 * kd_elems),
-    )
+def qfa_int8_packet_shapes_and_dtypes(
+    num_kernel_blocks: int, num_kv_heads: int, head_dim: int, block_size: int
+) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    """Describe PA_NZ components in physical packet order (K, K_descale, V)."""
+    _validate_qfa_int8_packet(head_dim, block_size)
+    nz_shape = (num_kernel_blocks, num_kv_heads, head_dim // QFA_INT8_NZ_DIM_FRAG, block_size, QFA_INT8_NZ_DIM_FRAG)
+    # MooncakeConnectorV2 expects three dimensions per block for HND dispatch.
+    descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
+    return (nz_shape, descale_shape, nz_shape), (torch.int8, torch.float32, torch.int8)
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
@@ -164,8 +116,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     precedent). Structure mirrors the C8-MXFP backend with INT8 semantics:
 
     - Cache: one raw INT8 allocation per layer, packet-packed
-      ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs)) | V(PA_NZ)]`` built by
-      :func:`qfa_int8_paged_cache_views`.
+      ``[K(PA_NZ) | K_descale(FP32, (Bn,N,Bs,1)) | V(PA_NZ)]``.
     - Write path (reshape_and_cache): Q/K per-token-head dynamic
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
@@ -186,12 +137,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             "call per step for decode and prefill alike. KV written via "
             "the triton scatter kernels over the packet views."
         )
-        # Capture-safe constant: created lazily on first use (the eager
-        # warmup run always precedes graph capture) and then reused at a
-        # stable address -- replaying a graph must never repeat a
-        # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
-        self._p_scale = None
-        self._ones_v_scale = None
+        # Build the constants eagerly so their host-to-device copies happen
+        # during module setup instead of inside a graph capture window
+        # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
+        # the lazy device-change fallback.
+        device = torch.device("npu", torch.npu.current_device())
+        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
@@ -200,7 +152,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         actionable startup error instead of a cryptic operator or numerics
         failure later in the serve path.
         """
-        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
+        if is_pcp_enabled(self.vllm_config):
             raise NotImplementedError(
                 "A3 QFA INT8 does not support prefill context parallelism: the "
                 "packed write path scatters only the local rank's K/V, while the "
@@ -229,6 +181,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # the step cache, c8_mxfp pattern)
     # ------------------------------------------------------------------
     def _step_cache(self, attn_metadata: AscendMetadata) -> dict:
+        # Static Kernel collects operators in a temporary plain NPUGraph that
+        # is never replayed. There is no active UpdatableGraph capture then,
+        # so get_capture_resource() hands out a fresh dict and keeps tensors
+        # produced by the dump out of both the shared step cache and the
+        # replayable graph. During a real FULL graph capture it owns the dict
+        # on the UpdatableGraph instead, preserving cross-layer reuse.
+        if torch.npu.is_current_stream_capturing():
+            return get_capture_resource(("qfa_int8_step_cache", id(attn_metadata)), dict)
         cache = getattr(attn_metadata, "qfa_int8_step_cache", None)
         if cache is None:
             cache = {}
@@ -290,25 +250,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _step_paged_metadata(
         self,
         attn_metadata: AscendMetadata,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        max_seqlen_q: int,
-        mask_mode: int,
+        options: dict,
     ) -> torch.Tensor:
-        """Per-step V6 paged metadata, shared across layers.
+        """Build V6 paged metadata using the same options as attention.
 
-        Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
-        same geometry as the upcoming main call (lengths, heads, mask and
-        layouts must match). The op runs inside the captured graph through
-        the step cache, so replayed graphs re-derive the plan from the actual
-        per-step lengths.
+        Captured graphs derive the plan from the live lengths on replay.
+        When the step cache is available, layers share the plan.
         """
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
             import flashinfer
 
-            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             meta = flashinfer.quant_flash_attn_metadata(
                 self.num_heads,
                 self.num_kv_heads,
@@ -474,11 +427,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
         with attention_transfer_window():
-            # The metadata op and the main call must see the same geometry
-            # (lengths, heads, mask, layouts); both consume these slices.
-            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            paged_metadata = self._step_paged_metadata(attn_metadata, options)
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,

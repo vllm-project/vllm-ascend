@@ -96,7 +96,7 @@ class MemoryBackend:
         self.leases.update(key for key in keys if key in self.readable)
         return [0 if key in self.readable else -1 for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         return [
             SimpleNamespace(
                 size=lambda key=key: len(self.objects[key]),

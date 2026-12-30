@@ -213,3 +213,22 @@ class GlobalTE:
 
 
 global_te = GlobalTE()
+
+
+class MooncakeKVCacheMixin:
+    """Follow KV remaps only for P/D workers using the shared Mooncake engine."""
+
+    connector_worker: Any
+
+    def _uses_global_te(self) -> bool:
+        # V2 can also select MemFabric. A sibling connector may still use GlobalTE.
+        worker = self.connector_worker
+        return worker is not None and worker.engine is not None and worker.engine is global_te.transfer_engine
+
+    def unregister_kv_caches(self) -> None:
+        if self._uses_global_te():
+            global_te.unregister_buffer()
+
+    def restore_kv_caches(self) -> None:
+        if self._uses_global_te():
+            global_te.reregister_buffer()

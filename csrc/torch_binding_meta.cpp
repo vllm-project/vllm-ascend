@@ -5,7 +5,13 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
+#include "moe/hc_post_pre_norm/op_kernel/hc_post_pre_norm_config.h"
 #include "utils.h"
+#include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
+#include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
+#include "attention/mega_post_sfa_gate/mega_post_sfa_gate_torch_adpt.h"
+#include "attention/causal_conv1d_update_packed_qkv_beta/causal_conv1d_update_packed_qkv_beta_meta.h"
+#include "attention/attn_res_fwd_with_expert_add/attn_res_fwd_with_expert_add_meta.h"
 
 /*
  * How to write a meta implementation for a custom operator (meta kernel):
@@ -346,6 +352,47 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     auto lse = at::empty_symint(lse_shape,
                                 q.options().dtype(at::kFloat).device(c10::kMeta));
     return {output, lse};
+}
+
+std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_int8_kv_meta(
+    const at::Tensor &q,
+    const c10::optional<at::Tensor> &ori_kv,
+    const c10::optional<at::Tensor> &cmp_kv,
+    const c10::optional<at::Tensor> &ori_sparse_indices,
+    const c10::optional<at::Tensor> &cmp_sparse_indices,
+    const c10::optional<at::Tensor> &ori_block_table,
+    const c10::optional<at::Tensor> &cmp_block_table,
+    const c10::optional<at::Tensor> &cu_seqlens_q,
+    const c10::optional<at::Tensor> &cu_seqlens_ori_kv,
+    const c10::optional<at::Tensor> &cu_seqlens_cmp_kv,
+    const c10::optional<at::Tensor> &seqused_q,
+    const c10::optional<at::Tensor> &seqused_ori_kv,
+    const c10::optional<at::Tensor> &seqused_cmp_kv,
+    const c10::optional<at::Tensor> &cmp_residual_kv,
+    const c10::optional<at::Tensor> &ori_topk_length,
+    const c10::optional<at::Tensor> &cmp_topk_length,
+    const c10::optional<at::Tensor> &sinks,
+    const c10::optional<at::Tensor> &metadata,
+    double softmax_scale, int64_t cmp_ratio, int64_t ori_mask_mode,
+    int64_t cmp_mask_mode, int64_t ori_win_left, int64_t ori_win_right,
+    c10::string_view layout_q, c10::string_view layout_kv,
+    int64_t topk_value_mode, bool return_softmax_lse)
+{
+    return npu_sparse_flash_mla_meta(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+                                    ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
+                                    cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
+                                    cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata, softmax_scale,
+                                    cmp_ratio, ori_mask_mode, cmp_mask_mode, ori_win_left, ori_win_right,
+                                    layout_q, layout_kv, topk_value_mode, return_softmax_lse);
+}
+
+at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
+    const at::Tensor& query, const at::Tensor&, const at::Tensor&, const at::Tensor&, double,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&) {
+    TORCH_CHECK(query.dim() == 4, "HY4 sparse attention expects a BSND query");
+    auto shape = query.sym_sizes().vec();
+    shape[3] = 512;
+    return at::empty_symint(shape, query.options());
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_vllm_meta(
@@ -1056,6 +1103,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_meta(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
 
+std::tuple<at::Tensor, c10::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_post_pre_norm_meta(
+    const at::Tensor& attn_out, const at::Tensor& residual, const at::Tensor& attn_post,
+    const at::Tensor& attn_comb, const at::Tensor& attn_pre, const at::Tensor& ffn_hc_fn,
+    const at::Tensor& ffn_hc_scale, const at::Tensor& ffn_hc_base, const at::Tensor& ffn_norm_weight,
+    int64_t hc_sinkhorn_iters, double hc_eps, double hc_norm_eps, double ffn_norm_eps, bool return_fp32)
+{
+    constexpr auto hc_mult = HcPostPreNorm::kHcMult;
+    auto [y, post, comb] = construct_hc_pre_output_tensor(residual, hc_mult);
+    auto pre = construct_hc_pre_pre_output_tensor(residual, hc_mult);
+    auto new_residual = at::empty_symint(residual.sym_sizes(), residual.options());
+    c10::optional<at::Tensor> y_fp32;
+    if (return_fp32) {
+        y_fp32 = at::empty_symint(y.sym_sizes(), y.options().dtype(at::kFloat));
+    }
+    return {y, y_fp32, new_residual, post, comb, pre};
+}
+
 void inplace_partial_rotary_mul_meta(
     at::Tensor &x,
     const at::Tensor &r1,
@@ -1398,6 +1462,32 @@ at::Tensor chunk_fwd_o_vllm_meta(
     return o;
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_compute_wy_meta(
+    const at::Tensor & q,
+    const at::Tensor & k,
+    const at::Tensor & v,
+    const at::Tensor & g,
+    const at::Tensor & beta,
+    c10::optional<int64_t> chunk_size)
+{
+    (void)k;
+    (void)beta;
+    (void)chunk_size;
+    const c10::SymInt B = q.sym_size(0);
+    const c10::SymInt T = q.sym_size(1);
+    const c10::SymInt Hk = q.sym_size(2);
+    const c10::SymInt K = q.sym_size(3);
+    const c10::SymInt Hv = v.sym_size(2);
+    const c10::SymInt V = v.sym_size(3);
+
+    at::Tensor q_kernel = at::empty_symint(c10::SymDimVector{B, Hk, T, K}, q.options());
+    at::Tensor k_kernel = at::empty_symint(c10::SymDimVector{B, Hk, T, K}, q.options());
+    at::Tensor w_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T, K}, q.options());
+    at::Tensor u_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T, V}, v.options());
+    at::Tensor g_kernel = at::empty_symint(c10::SymDimVector{B, Hv, T}, g.options().dtype(at::kFloat));
+    return std::make_tuple(q_kernel, k_kernel, w_kernel, u_kernel, g_kernel);
+}
+
 std::tuple<at::Tensor, at::Tensor> dequant_situ_quant_meta(
     const at::Tensor& x,
     const c10::optional<at::Tensor>& weight_scale,
@@ -1577,6 +1667,16 @@ void hisparse_resolve_residency_meta(
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_fused_sparse_attention_overlap_c8_meta(
+    const at::Tensor &query, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+    const at::Tensor &, const at::Tensor &, const at::Tensor &, double)
+{
+    TORCH_CHECK(query.dim() == 3 && query.sym_size(2) == 576, "HiSparse C8 overlap requires TND Q512+64");
+    auto output = at::empty_symint(c10::SymDimVector{query.sym_size(0), query.sym_size(1), 512}, query.options());
+    auto stats = query.options().dtype(at::kFloat);
+    return {output, at::empty_symint(c10::SymDimVector{0}, stats), at::empty_symint(c10::SymDimVector{0}, stats)};
+}
+
 void npu_indexer_region_score_ids_out_meta(
     const at::Tensor &query, const at::Tensor &weights, const at::Tensor &keySummary,
     const at::Tensor &actualKvLengths, const at::Tensor &blockTable, const at::Tensor &cuSeqLens,
@@ -1609,7 +1709,8 @@ std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     TORCH_CHECK(!weight.empty(), "weight must not be empty");
     bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
     auto m = x.sym_size(0);
-    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    // MXFP8 uses [E, K, N] or a list of [K, N]. Packed MXFP4 uses [E, N, K/2].
+    auto n = weight[0].sym_size(fp4 ? -2 : -1);
     c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
     c10::SymDimVector scale_shape = {m, n / 128, 2};
     auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
@@ -1638,6 +1739,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("chunk_gated_delta_rule_fwd_h_vllm", &vllm_ascend::meta::chunk_gated_delta_rule_fwd_h_vllm_meta);
     // chunk_fwd_o_vllm
     ops.impl("chunk_fwd_o_vllm", &vllm_ascend::meta::chunk_fwd_o_vllm_meta);
+    // chunk_gated_delta_rule_compute_wy
+    ops.impl("chunk_gated_delta_rule_compute_wy", &vllm_ascend::meta::chunk_gated_delta_rule_compute_wy_meta);
 #ifdef VLLM_ENABLE_LORA_DIRECT_KERNELS
     // Bgmv expand
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
@@ -1689,12 +1792,17 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("grouped_matmul_swiglu_quant_v2", &vllm_ascend::meta::grouped_matmul_swiglu_quant_v2_meta);
     // Kimi K3 attention residual
     ops.impl("attn_res_fwd", &vllm_ascend::meta::attn_res_fwd_meta);
+    ops.impl("causal_conv1d_update_packed_qkv_beta",
+             &vllm_ascend::meta::causal_conv1d_update_packed_qkv_beta_meta);
+    ops.impl("attn_res_fwd_with_expert_add", &vllm_ascend::meta::attn_res_fwd_with_expert_add_meta);
     // Sparse flash attention
     ops.impl("npu_sparse_flash_attention", &vllm_ascend::meta::npu_sparse_flash_attention_meta);
     ops.impl("npu_generic_block_sparse_attention_metadata",
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
+    ops.impl("npu_sparse_flash_mla_int8_kv", &vllm_ascend::meta::npu_sparse_flash_mla_int8_kv_meta);
+    ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
     // Fused sparse attention overlap
@@ -1710,6 +1818,10 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // Add_Rms_Norm_Bias
     ops.impl("npu_add_rms_norm_bias", &vllm_ascend::meta::npu_add_rms_norm_bias_meta);
     ops.impl("npu_rms_norm_cast", &vllm_ascend::meta::npu_rms_norm_cast_meta);
+    ops.impl("fast_concat_qkv_beta", &vllm_ascend::fastConcatQkvBetaMeta);
+    ops.impl("fused_transpose_gated_rmsnorm", &vllm_ascend::fusedTransposeGatedRmsnormMeta);
+    ops.impl("fused_transpose_gated_rmsnorm.out", &vllm_ascend::fusedTransposeGatedRmsnormOutMeta);
+    ops.impl("mega_post_sfa_gate", &vllm_ascend::megaPostSfaGateMeta);
     // transpose_kv_cache_by_block
     ops.impl("transpose_kv_cache_by_block", &vllm_ascend::meta::transpose_kv_cache_by_block_meta);
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
@@ -1724,6 +1836,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
     ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
     ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
+    ops.impl("npu_hc_post_pre_norm", &vllm_ascend::meta::npu_hc_post_pre_norm_meta);
     ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);
@@ -1741,6 +1854,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     // hisparse_resolve_residency mutates caller-owned buffers and returns no
     // values, so the meta registration is a no-op.
     ops.impl("hisparse_resolve_residency", &vllm_ascend::meta::hisparse_resolve_residency_meta);
+    ops.impl("hisparse_resolve_residency.c8", &vllm_ascend::meta::hisparse_resolve_residency_meta);
+    ops.impl("npu_fused_sparse_attention_overlap.c8", &vllm_ascend::meta::npu_fused_sparse_attention_overlap_c8_meta);
     // indexer_region_score
     ops.impl("npu_indexer_region_score.ids_out", &vllm_ascend::meta::npu_indexer_region_score_ids_out_meta);
 }

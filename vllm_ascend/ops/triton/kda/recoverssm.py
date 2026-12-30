@@ -388,6 +388,7 @@ def _commit_kda_state_kernel(
     SPEC_QUERY_LEN: tl.constexpr,
     decay_base_addrs_ptr,
     normalized_key_base_addrs_ptr,
+    VERIFY_RECORD_DTYPE: tl.constexpr,
     batch=None,
 ):
     program = tl.program_id(0)
@@ -440,14 +441,14 @@ def _commit_kda_state_kernel(
             else:
                 mask_state = (offs_v < V)[:, None] & (offs_k < K)[None, :]
             state_ptrs = source_state_ptr + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
-            decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            decay_base_addr = tl.load(decay_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
             decay_ptr = decay_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             final_decay = tl.full([BK], 1.0, tl.float32)
             final_correction = tl.zeros([BV, BK], tl.float32)
             boundary_decay = tl.full([BK], 1.0, tl.float32)
             boundary_correction = tl.zeros([BV, BK], tl.float32)
 
-            key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.bfloat16))
+            key_base_addr = tl.load(normalized_key_base_addrs_ptr + pid_l).to(tl.pointer_type(VERIFY_RECORD_DTYPE))
             normalized_key_ptr = key_base_addr + (pid_b * NUM_HEADS + pid_h) * SPEC_QUERY_LEN * K
             if batch is not None and not ALIGN_MODE:
                 for reverse_offset in tl.static_range(SPEC_QUERY_LEN):
@@ -525,12 +526,14 @@ def _commit_kda_state_kernel(
             tl.store(final_ptrs, state, mask=mask_state)
 
 
-def allocate_kda_decay_cache(key_gate: torch.Tensor) -> torch.Tensor:
-    return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=torch.bfloat16)
+def allocate_kda_decay_cache(key_gate: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    return torch.empty((*key_gate.shape[:-1], key_gate.size(-1) // 2), device=key_gate.device, dtype=dtype)
 
 
-def allocate_kda_verify_caches(key_gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    decay = allocate_kda_decay_cache(key_gate)
+def allocate_kda_verify_caches(
+    key_gate: torch.Tensor, *, dtype: torch.dtype = torch.bfloat16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    decay = allocate_kda_decay_cache(key_gate, dtype=dtype)
     return decay, torch.empty_like(decay)
 
 
@@ -597,12 +600,13 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM correction buffer must use float32")
     if kg_cache.dtype != k.dtype:
         raise ValueError("KDA RecoverSSM key/gate buffer must match activation dtype")
-    # Both kernels index the record buffers as dense [R, H, Q, K] and commit
-    # reads them as BF16, so a same-shape strided view must be rejected here.
+    if decay_cache.dtype not in (torch.bfloat16, torch.float32) or normalized_key_cache.dtype != decay_cache.dtype:
+        raise ValueError("KDA RecoverSSM decay and normalized key buffers must share a bfloat16 or float32 dtype")
+    # Verify and commit both index the record buffers as dense [R, H, Q, K].
     expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
     for name, record_cache in (("decay", decay_cache), ("normalized key", normalized_key_cache)):
-        if record_cache.shape != expected_record_shape or record_cache.dtype != torch.bfloat16:
-            raise ValueError(f"KDA RecoverSSM {name} buffer needs bfloat16 shape {expected_record_shape}")
+        if record_cache.shape != expected_record_shape:
+            raise ValueError(f"KDA RecoverSSM {name} buffer needs shape {expected_record_shape}")
         if not record_cache.is_contiguous():
             raise ValueError(f"KDA RecoverSSM {name} buffer must be contiguous")
     if A_log.shape != (num_heads,) or dt_bias.numel() != num_heads * key_dim:
@@ -881,18 +885,20 @@ class KDARecoverSSMCommitContext:
 
         decay_caches = tuple(layer.recoverssm_records.decay_cache for layer in layers)
         normalized_key_caches = tuple(layer.recoverssm_records.normalized_key_cache for layer in layers)
-        # Commit keeps the base addresses captured here and indexes the buffers
-        # as dense BF16 [R, H, Q, K], so validate them before the capture.
+        # Commit uses one pointer type for the dense records of every layer.
+        verify_dtype = decay_caches[0].dtype
+        if verify_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("KDA RecoverSSM record buffers need bfloat16 or float32")
         expected_record_shape = (record_capacity, num_heads, spec_query_len, key_dim)
         for record_cache in (*decay_caches, *normalized_key_caches):
             if (
                 record_cache.shape != expected_record_shape
-                or record_cache.dtype != torch.bfloat16
+                or record_cache.dtype != verify_dtype
                 or record_cache.device != state_ref.device
                 or not record_cache.is_contiguous()
             ):
                 raise ValueError(
-                    f"KDA RecoverSSM record buffers need contiguous bfloat16 shape {expected_record_shape}"
+                    f"KDA RecoverSSM record buffers need contiguous {verify_dtype} shape {expected_record_shape}"
                 )
         decay_base_addrs = _base_addrs(decay_caches)
         normalized_key_base_addrs = _base_addrs(normalized_key_caches)
@@ -1062,6 +1068,7 @@ class KDARecoverSSMCommitContext:
             NUM_HEADS=num_heads,
             decay_base_addrs_ptr=self.decay_base_addrs,
             normalized_key_base_addrs_ptr=self.normalized_key_base_addrs,
+            VERIFY_RECORD_DTYPE=tl.float32 if self.decay_caches[0].dtype == torch.float32 else tl.bfloat16,
             SPEC_QUERY_LEN=self.spec_query_len,
             num_warps=4,
             num_stages=2,

@@ -72,7 +72,7 @@ load their own NPU tensors.
 
 `ECTieringConnector` adds a filesystem cache behind the CPU cache. Ascend
 reuses vLLM's tiering scheduler, cache management, and filesystem implementation,
-and uses the same NPU transfer worker as `ECCPUConnector`.
+and uses the same Ascend CPU offload worker as `ECCPUConnector`.
 
 ### Requirements
 

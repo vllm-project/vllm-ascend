@@ -59,10 +59,6 @@ def _apply_patch() -> None:
         return
     _PATCHED = True
 
-    # Patch EngineCoreProc.run_engine_core
-    # And in _run_engine_core_patch_func:
-    # 1. Patch EngineCore.__init__ by _apply_profiling_patches
-    # 2. Patch class DPEngineCoreProc by _patch_dp_engine_core_proc
     EngineCoreProc.run_engine_core = staticmethod(_run_engine_core_patch_func)
 
 

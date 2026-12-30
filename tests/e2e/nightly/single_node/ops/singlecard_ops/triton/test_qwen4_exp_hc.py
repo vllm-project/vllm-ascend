@@ -223,6 +223,7 @@ def _legacy_combine_norm(
         GROUP_DIM=group_dim,
         HC_COUNT=HC_COUNT,
         HAS_INJECTION=injection_logits is not None,
+        FINAL_INJECTION=False,
         WEIGHT_SHARED=norm_weight.numel() == group_dim,
         BLOCK_SIZE=triton.next_power_of_2(group_dim),
         EPS=eps,

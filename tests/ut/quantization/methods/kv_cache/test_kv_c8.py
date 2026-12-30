@@ -53,59 +53,22 @@ class TestWeightLoader(unittest.TestCase):
 
         self.assertEqual(param.item(), 10)
 
-    def test_weight_loader_tp_sharding_first_rank(self):
-        """Test weight_loader with tensor parallelism sharding for first rank"""
-        # Configure mocks for rank 0 of 4
-        self.mock_tp_rank.return_value = 0
-        self.mock_tp_size.return_value = 4
+    def test_weight_loader_tp_sharding_per_rank(self):
+        """Test weight_loader tensor-parallelism sharding on each rank"""
+        for rank, expected_start in ((0, 0), (2, 4), (3, 6)):
+            with self.subTest(rank=rank):
+                self.mock_tp_rank.return_value = rank
+                self.mock_tp_size.return_value = 4
 
-        # Create test tensors
-        param = torch.zeros(2, 5)  # Target param shape (2,5)
-        loaded_weight = torch.ones(8, 5)  # Full weight (8,5)
+                param = torch.zeros(2, 5)  # Target param shape (2,5)
+                loaded_weight = torch.ones(8, 5)  # Full weight (8,5)
 
-        # Mock narrow to track the call
-        with patch.object(loaded_weight, "narrow", wraps=loaded_weight.narrow) as mock_narrow:
-            self.weight_loader(param, loaded_weight)
+                with patch.object(loaded_weight, "narrow", wraps=loaded_weight.narrow) as mock_narrow:
+                    self.weight_loader(param, loaded_weight)
 
-            # Verify narrow was called correctly: narrow(dim=0, start=0, length=2)
-            mock_narrow.assert_called_once_with(0, 0, 2)
-
-            # Verify data was copied
-            self.assertTrue(torch.all(param == 1))
-
-    def test_weight_loader_tp_sharding_middle_rank(self):
-        """Test weight_loader with tensor parallelism sharding for middle rank"""
-        # Configure mocks for rank 2 of 4
-        self.mock_tp_rank.return_value = 2
-        self.mock_tp_size.return_value = 4
-
-        param = torch.zeros(2, 5)
-        loaded_weight = torch.ones(8, 5)
-
-        with patch.object(loaded_weight, "narrow", wraps=loaded_weight.narrow) as mock_narrow:
-            self.weight_loader(param, loaded_weight)
-
-            # Verify narrow was called correctly: start = shard_size * rank = 2 * 2 = 4
-            mock_narrow.assert_called_once_with(0, 4, 2)
-
-            self.assertTrue(torch.all(param == 1))
-
-    def test_weight_loader_tp_sharding_last_rank(self):
-        """Test weight_loader with tensor parallelism sharding for last rank"""
-        # Configure mocks for rank 3 of 4
-        self.mock_tp_rank.return_value = 3
-        self.mock_tp_size.return_value = 4
-
-        param = torch.zeros(2, 5)
-        loaded_weight = torch.ones(8, 5)
-
-        with patch.object(loaded_weight, "narrow", wraps=loaded_weight.narrow) as mock_narrow:
-            self.weight_loader(param, loaded_weight)
-
-            # Verify narrow was called correctly: start = 2 * 3 = 6
-            mock_narrow.assert_called_once_with(0, 6, 2)
-
-            self.assertTrue(torch.all(param == 1))
+                    # start = shard_size * rank
+                    mock_narrow.assert_called_once_with(0, expected_start, 2)
+                    self.assertTrue(torch.all(param == 1))
 
     def test_weight_loader_shape_mismatch(self):
         """Test weight_loader raises assertion error on shape mismatch"""

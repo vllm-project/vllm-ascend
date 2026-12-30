@@ -15,6 +15,41 @@ TOLERANCES = {
 }
 
 
+@pytest.mark.parametrize("norm_before_gate", [False, True])
+@torch.inference_mode()
+def test_packed_qkvz_gate_strides(norm_before_gate):
+    """Read the GDN Z view without materializing its padded token rows."""
+    tokens = 3
+    heads, dim, qkv_width = 24, 128, 5120
+    packed = torch.randn(tokens, qkv_width + heads * dim, device=DEVICE, dtype=torch.bfloat16)
+    z = packed[:, qkv_width:].view(tokens, heads, dim)
+    x = torch.randn(tokens * heads, dim, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    out = torch.empty_like(x)
+    result, _, _ = layer_norm_fwd_npu(
+        x,
+        weight,
+        None,
+        1e-6,
+        z=z,
+        out=out,
+        norm_before_gate=norm_before_gate,
+        is_rms_norm=True,
+    )
+    reference, _, _ = layer_norm_gated_ref(
+        x,
+        weight,
+        None,
+        1e-6,
+        z.reshape_as(x),
+        None,
+        norm_before_gate,
+        True,
+    )
+    torch.testing.assert_close(result.cpu(), reference, rtol=2e-2, atol=5e-2)
+    assert result.data_ptr() == out.data_ptr()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def init_triton_device_properties():
     init_device_properties_triton()
@@ -67,7 +102,8 @@ def layer_norm_gated_ref(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @pytest.mark.parametrize(
     (
@@ -144,7 +180,8 @@ def test_layer_norm_fwd_npu_correctness(
 
 
 @pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend NPU",
 )
 @torch.inference_mode()
 def test_layer_norm_fwd_npu_rejects_invalid_group_size():

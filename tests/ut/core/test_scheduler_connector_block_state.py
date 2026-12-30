@@ -14,7 +14,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
-from tests.ut.kv_offload.utils import create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 from vllm_ascend.core.dyntra_lb_scheduler import AsyncDyntraLBScheduler, DyntraLBScheduler
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.recompute_scheduler import (
@@ -162,6 +162,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
             for index, dtype in enumerate([torch.float16, torch.float32])
         ],
     )
+    kv_cache_config.needs_kv_cache_zeroing = kv_cache_config.has_mixed_precision_kv_cache
     scheduler = scheduler_cls(
         vllm_config=config,
         kv_cache_config=kv_cache_config,
@@ -171,7 +172,7 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     assert scheduler.needs_kv_cache_zeroing
     connector = MagicMock(spec=KVConnectorBase_V1)
     connector.get_num_new_matched_tokens.return_value = (2 * block_size, async_load)
-    connector.get_loaded_kv_cache_group_ids.return_value = loaded_groups
+    connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = loaded_groups
     scheduler.connector = connector
     request = create_request(1, num_tokens=4 * block_size, block_size=block_size)
     scheduler.add_request(request)
@@ -191,10 +192,11 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         assert request in scheduler.kv_holding_waiting
         assert request.request_id not in output.num_scheduled_tokens
-        connector.get_loaded_kv_cache_group_ids.assert_called_once_with(request)
+        connector.get_loaded_kv_cache_group_ids_for_prefix.assert_called_once_with(request, 2 * block_size)
     else:
         assert request.request_id in output.num_scheduled_tokens
         connector.get_loaded_kv_cache_group_ids.assert_not_called()
+        connector.get_loaded_kv_cache_group_ids_for_prefix.assert_not_called()
 
     # A later local allocation must still be zeroed, even for a transferred group.
     connector.get_num_new_matched_tokens.return_value = (0, False)

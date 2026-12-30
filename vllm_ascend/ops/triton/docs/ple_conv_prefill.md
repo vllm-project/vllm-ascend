@@ -7,7 +7,7 @@
 - **Algorithm flow**:
   1. Transpose the caller's `[C, K]` weights into a new contiguous `[K, C]` temporary; the caller's weights are not modified.
   2. Launch one convolution program per logical token and 512-channel tile. Map the token to its request, read historical state or input tokens for each tap, accumulate in FP32, then write the activated result to `residual`.
-  3. Launch a separate state-writeback program per request and 512-channel tile. This separation ensures every convolution token reads the old state. Copy the final `L` entries of the old-state-plus-current-input sequence into `conv_state`.
+  3. By default, launch a separate writeback program per request and 512-channel tile after all tokens have read the old state. Local PCP prefill skips this launch because the boundary exchange already updated the persistent state and the segment windows are temporary.
 - **Supported modes**: Qwen4Exp PLE prefill on Ascend NPU. A3 Ascend910_9382 and A5 Ascend950DT were validated with the nightly operator file. Decode and speculative modes use the Ascend `ple_conv_decode` / `ple_conv_spec` operators; see `ple_decode.md` and `ple_spec.md`.
 
 ## Parameters
@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- |
 | `inputs` | Input | Token activations `[T, C]` | FP16 / BF16 tested | ND, contiguous |
 | `residual` | Input/Output | `[T, C]` output buffer, overwritten in place; old values are used when `outer_residual` is supplied | Same as `inputs` | ND, contiguous |
-| `conv_state` | Input/Output | `[slots, window, C]` history state, updated in place for non-null slots | Same as `inputs` | ND, channel innermost, or a strided view |
+| `conv_state` | Input/Output | `[slots, window, C]` history state, updated in place for non-null slots when `write_back=True` | Same as `inputs` | ND, channel innermost, or a strided view |
 | `conv_weights` | Input | Per-channel taps `[C, K]`; the model uses `K=4` | Same as `inputs` | ND |
 | `state_indices` | Input | Request-to-state-slot mapping `[R]`; may be a strided view; null entries use `NULL_BLOCK_ID` | Integer tensor | ND |
 | `outer_residual` | Input | Optional `[T, C]` second residual; its presence selects the fused residual path | Same as `inputs` or `None` | ND |
@@ -24,6 +24,7 @@
 | `query_start_loc` | Input | Cumulative request boundaries `[R+1]` | Integer tensor | ND |
 | `has_initial_states` | Input | Whether each request has valid prior state `[R]` | Boolean tensor | ND |
 | `token_indices` | Input | Optional logical-to-physical token mapping `[T]` for mixed batches | Integer tensor or `None` | ND |
+| `write_back` | Attribute | Copy the last `L` rows of history and input into `conv_state`. Defaults to `True`. | Python boolean | Scalar |
 
 ## Constraints
 

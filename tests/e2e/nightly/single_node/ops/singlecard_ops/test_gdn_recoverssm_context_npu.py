@@ -22,6 +22,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     verify,
 )
 from vllm_ascend.attention import recoverssm_gdn as gdn_context  # noqa: E402
+from vllm_ascend.ops.tilelang import gdn_recoverssm_adapter as gdn_ops  # noqa: E402
 
 
 @pytest.fixture
@@ -38,8 +39,8 @@ def mocked_commit(monkeypatch):
     monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
     context = gdn_context.GDNRecoverSSMCommitContext.create([layer], spec_query_len=3, max_num_reqs=1)
     launches = Mock()
-    for name in ("prepare_commit_plan", "compact_conv_state", "gdn_recoverssm_commit"):
-        monkeypatch.setattr(gdn_context, name, getattr(launches, name))
+    for name in ("prepare_commit_plan", "compact_conv_state", "_triton_commit"):
+        monkeypatch.setattr(gdn_ops, name, getattr(launches, name))
     return context, launches
 
 
@@ -53,7 +54,7 @@ def test_context_reuses_plan_and_respects_commit_conv(mocked_commit, commit_conv
 
     context.commit(counts, indices, offsets, commit_conv=commit_conv)
 
-    expected_order = ["prepare_commit_plan", "gdn_recoverssm_commit"]
+    expected_order = ["prepare_commit_plan", "_triton_commit"]
     if commit_conv:
         expected_order.insert(1, "compact_conv_state")
         conv = launches.compact_conv_state.call_args.args
@@ -65,7 +66,7 @@ def test_context_reuses_plan_and_respects_commit_conv(mocked_commit, commit_conv
     assert prepared[1] is indices
     assert prepared[2] is offsets
     assert prepared[3] is plan.commit_lens
-    kernel_args = launches.gdn_recoverssm_commit.call_args
+    kernel_args = launches._triton_commit.call_args
     assert kernel_args.args[3] is indices
     assert kernel_args.args[4] is plan.commit_lens
     assert kernel_args.args[5] is plan.final_state_indices

@@ -159,14 +159,8 @@ def test_nonstream_truncated_body_returns_error(
         assert body["choices"][0]["message"]["content"] == "hi"
 
 
-def test_nonstream_recompute_in_unterminated_tail_retries(layerwise_proxy_server: str) -> None:
-    """A recompute signal in the unterminated trailing frame still retries.
-
-    A backend may close right after its last frame without sending the
-    terminating blank line, so that frame is only decoded by ``flush()`` at EOF.
-    When it carries ``stop_reason="recomputed"`` the layerwise proxy must retry
-    instead of returning the partial answer.
-    """
+def test_nonstream_chat_recompute_in_unterminated_tail_resumes(layerwise_proxy_server: str) -> None:
+    """An EOF-flushed chat recompute signal starts another decode attempt."""
     tail = json.dumps(_completion_body("gen", stop_reason="recomputed")).encode("utf-8")
     _set_script(
         MOCK_DECODE_PORT,
@@ -182,9 +176,7 @@ def test_nonstream_recompute_in_unterminated_tail_retries(layerwise_proxy_server
             headers={"Content-Type": "application/json"},
         )
     assert r.status_code == 200
-    body = r.json()
-    # The retry ran and its content is appended to the aborted attempt.
-    assert body["choices"][0]["message"]["content"] == "genok"
+    assert r.json()["choices"][0]["message"]["content"] == "genok"
 
 
 def test_nonstream_unterminated_usage_frame_merges(layerwise_proxy_server: str) -> None:

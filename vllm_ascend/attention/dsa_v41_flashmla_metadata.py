@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Build the physical KV metadata used by the native V4.1 FlashMLA backend."""
 
+from math import prod
+
 import torch
 
 from vllm_ascend.attention.dsa_v41 import (
@@ -10,6 +12,7 @@ from vllm_ascend.attention.dsa_v41 import (
     AscendDSAV41MetadataBuilder,
     AscendDSAV41StateMetadataBuilder,
     AscendDSAV41SWAMetadataBuilder,
+    DecodeReplayPrefixViews,
     DeepseekV41AttentionBackend,
     DeepseekV41CacheBackend,
     DeepseekV41CacheLayer,
@@ -26,7 +29,14 @@ from vllm_ascend.utils import get_config_value
 
 
 class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
-    def _build_flashmla_decode_rows(self, req, *, full_graph: bool, swa_groups: list[SWAGroup] | None = None) -> None:
+    def _build_flashmla_decode_rows(
+        self,
+        req,
+        *,
+        full_graph: bool,
+        swa_groups: list[SWAGroup] | None = None,
+        packed_slot_groups: list | None = None,
+    ) -> None:
         req.flashmla_decode_rows = req.flashmla_write_slots = None
         req.flashmla_long_topk = 0
         if (
@@ -43,7 +53,7 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
 
         req.flashmla_long_topk = int(get_config_value(self.vllm_config.model_config.hf_text_config, "index_topk", 0))
         indices = req.ori_sparse_indices
-        width = indices.flatten(1).shape[1]
+        width = prod(indices.shape[1:])
         tensors = (
             req.block_table,
             req.query_start_loc,
@@ -64,14 +74,23 @@ class _FlashMLASWAMetadata(AscendDSAV41MetadataBuilder):
             # Replay reads the same addresses while the builder refreshes the rows each step.
             if not hasattr(self, "_flashmla_swa_rows"):
                 self._flashmla_swa_rows: dict[int, tuple[torch.Tensor, ...]] = {}
+                self._flashmla_swa_replay_views = DecodeReplayPrefixViews()
                 self._flashmla_write_slots = req.positions.new_empty(self._max_tokens, dtype=torch.int32)
             if width not in self._flashmla_swa_rows:
                 self._flashmla_swa_rows[width] = allocate_swa_rows(req.positions, width, self._max_tokens)
-            rows = tuple(t[: req.num_input_tokens] for t in self._flashmla_swa_rows[width])
-            write_slots = self._flashmla_write_slots[: req.num_input_tokens]
-            if swa_groups is not None and can_batch(req, self):
+            buffers = self._flashmla_swa_rows[width]
+            batch_swa = swa_groups is not None and can_batch(req, self)
+            views = self._flashmla_swa_replay_views.get((*buffers, self._flashmla_write_slots), req.num_input_tokens)
+            rows, write_slots = views[:-1], views[-1]
+            if batch_swa:
+                assert swa_groups is not None
                 swa_groups.append((self, req, rows, write_slots))
             else:
+                if packed_slot_groups:
+                    from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+                    # The immediate SWA fallback reads the flat slot buffer.
+                    flush_packed_cache_slot_mappings(packed_slot_groups)
                 build_swa_rows(
                     req,
                     indices,
@@ -101,7 +120,10 @@ class FlashMLASWAMetadataBuilder(_FlashMLASWAMetadata, _FlashMLAQueryMetadata, A
         req.flashmla_long_topk = 0
         if self._build_query_metadata and build_query and update_cache:
             self._build_flashmla_decode_rows(
-                req, full_graph=kwargs.get("full_graph_mode", False), swa_groups=kwargs.get("flashmla_swa_groups")
+                req,
+                full_graph=kwargs.get("full_graph_mode", False),
+                swa_groups=kwargs.get("flashmla_swa_groups"),
+                packed_slot_groups=kwargs.get("packed_slot_groups"),
             )
         return req
 
@@ -127,7 +149,8 @@ class FlashMLALongMetadataBuilder(_FlashMLAQueryMetadata, AscendDSAV41AttentionM
         if owners is None:
             if not hasattr(self, "_flashmla_row_owner"):
                 self._flashmla_row_owner = starts.new_empty(self._max_tokens, dtype=torch.int32)
-            owners = self._flashmla_row_owner[: req.num_input_tokens]
+                self._flashmla_row_owner_views = DecodeReplayPrefixViews()
+            (owners,) = self._flashmla_row_owner_views.get((self._flashmla_row_owner,), req.num_input_tokens)
             build_row_owner(starts, owners)
             self.common_v41_batch_metadata[key] = owners
         req.flashmla_row_owner = owners
@@ -138,6 +161,12 @@ class FlashMLADraftMetadataBuilder(_FlashMLASWAMetadata):
         self, common, num_actual_reqs: int, *, build_query: bool = True, update_cache: bool = True, **kwargs
     ):
         req = self._new_req_metadata(common, num_actual_reqs)
+        # The draft query block is non-causal and never carries prefill rows, but
+        # the shared counters stay zero because only ``build()`` counts requests.
+        # Publish the real classification so ``_pure_decode`` drives both the
+        # fused projection and the packed attention input without per-lane rules.
+        req.num_prefills = 0
+        req.num_decodes = req.num_reqs
         self._prepare_cache_lengths(common, req, **kwargs)
         self._build_cache_slots(common, req, **kwargs)
         self._prepare_rope(common, req, **kwargs)

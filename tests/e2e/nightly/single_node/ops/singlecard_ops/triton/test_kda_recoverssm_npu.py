@@ -102,7 +102,9 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
     initial_state = state.clone()
     correction = torch.full((rows, heads, capacity, dim), float("nan"), device=device)
     kg = torch.full((rows, heads, capacity, 2 * dim), float("nan"), dtype=q.dtype, device=device)
-    decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg)
+    decay, normalized_key = recoverssm_module.allocate_kda_verify_caches(kg, dtype=torch.float32)
+    decay.fill_(float("nan"))
+    normalized_key.fill_(float("nan"))
     conv = torch.randn(pages, 3 * heads * dim, capacity + 2, dtype=q.dtype, device=device)
     original_conv = conv.clone()
     conv_storage = conv if is_conv_state_dim_first() else conv.transpose(-1, -2).contiguous()
@@ -120,7 +122,7 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
     context = KDARecoverSSMCommitContext.create([layer], spec_query_len=capacity, max_num_reqs=rows)
     assert context.is_bound_to([layer])
     expected_out, expected_state, records = reference(
-        q, k, v, gate, raw_beta, a_log, bias, -5.0, initial_state, starts, blocks, accepted
+        q, k, v, gate, raw_beta, a_log, bias, -5.0, initial_state, starts, blocks, accepted, verify_dtype=decay.dtype
     )
     output = torch.empty_like(v)
 
@@ -155,6 +157,9 @@ def test_request_records_recover_permuted_pages_and_sampler_rows(capacity, heads
     else:
         verify()
     assert_accuracy(output, expected_out, record_property, "request_verify")
+    for cache in (decay, normalized_key):
+        assert cache.dtype == torch.float32
+        assert (cache.isfinite() & (cache != cache.bfloat16().float())).any()
     torch.testing.assert_close(state, initial_state, atol=0, rtol=0)
     for row, block in enumerate(blocks):
         if block:
@@ -472,7 +477,9 @@ def test_conv_compaction_device_tile_preserves_other_slots(channels, dim_first, 
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-def reference(q, k, v, raw_g, raw_beta, a_log, bias, lower_bound, state, starts, blocks, accepted):
+def reference(
+    q, k, v, raw_g, raw_beta, a_log, bias, lower_bound, state, starts, blocks, accepted, *, verify_dtype=torch.bfloat16
+):
     q, k, v, raw_g, raw_beta, a_log, bias, state = (
         tensor.detach().to(device="cpu", dtype=torch.float64)
         for tensor in (q, k, v, raw_g, raw_beta, a_log, bias, state)
@@ -506,9 +513,9 @@ def reference(q, k, v, raw_g, raw_beta, a_log, bias, lower_bound, state, starts,
             current = current + correction[:, :, None] * key[:, None, :]
             output[0, token] = (current * query[:, None, :]).sum(-1)
             if position < accepted[row]:
-                # Verify uses unrounded vectors. Commit reads BF16 decay/key and FP32 correction records.
-                stored_decay = decay.float().bfloat16().double()
-                stored_key = key.float().bfloat16().double()
+                # Commit reads decay and keys rounded to the Verify record dtype.
+                stored_decay = decay.float().to(verify_dtype).double()
+                stored_key = key.float().to(verify_dtype).double()
                 stored_correction = correction.float().double()
                 committed = (
                     committed * stored_decay[:, None, :] + stored_correction[:, :, None] * stored_key[:, None, :]

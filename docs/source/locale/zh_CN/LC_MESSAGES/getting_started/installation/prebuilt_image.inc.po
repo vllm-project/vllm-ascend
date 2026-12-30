@@ -184,11 +184,11 @@ msgstr "=== \"Atlas 300I Duo / Atlas 200I Pro\""
 
 msgid ""
 "Select your hardware and operating system, then pull the official image, "
-"start the Container, and verify the environment."
-msgstr "选择您的硬件和操作系统，然后拉取官方镜像，启动容器并验证环境。"
+"start the container, and verify the environment."
+msgstr "选择您的硬件和操作系统，然后拉取官方镜像，启动容器，并验证环境。"
 
-msgid "=== \"Atlas A2 Products\""
-msgstr "=== \"Atlas A2系列产品\""
+msgid "=== \"A2\""
+msgstr "=== \"A2\""
 
-msgid "=== \"Atlas A3 Products\""
-msgstr "=== \"Atlas A3系列产品\""
+msgid "=== \"A3\""
+msgstr "=== \"A3\""

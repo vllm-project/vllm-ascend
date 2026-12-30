@@ -21,7 +21,7 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.logger import logger
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import move_parameter, replace_parameter, set_kernel_parameter
 
 from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
@@ -201,8 +201,14 @@ class AscendW4A4FlatQuantDynamicLinearMethod(AscendLinearScheme):
     def process_weights_after_loading(self, layer):
         # NOTE: Currently, w4a4 can't support weight nz
         weight_packed = pack_int4_weights(layer.weight.data)
-        layer.register_parameter("weight_packed", torch.nn.Parameter(weight_packed, requires_grad=False))
-        del layer.weight
+        move_parameter(layer, "weight", "weight_packed")
+        if hasattr(layer.weight_packed, "_ckpt"):
+            set_kernel_parameter(layer, "weight_packed", weight_packed)
+        else:
+            # Release the 2x larger int8 checkpoint storage during normal and
+            # layerwise-reload inference while keeping the aliased Parameter.
+            layer.weight_packed.data = weight_packed
+            layer.weight_packed.__dict__.pop("retired", None)
         layer.weight_scale.data = layer.weight_scale.data.to(torch.float32)
         layer.weight_offset.data = layer.weight_offset.data.to(torch.float32)
         replace_parameter(layer, "left_trans", layer.left_trans.data.t().contiguous())
