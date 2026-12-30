@@ -1507,8 +1507,12 @@ class TestStairPlannerLifecycle(unittest.TestCase):
         self.assertEqual(restored._planner_generation, 0)
         self.assertIsNone(restored._active_request)
         self.assertIsNot(restored._planner_lock, policy._planner_lock)
-        with restored._planner_lock:
-            pass
+        self.assertTrue(restored._planner_lock.acquire(timeout=0.1))
+        try:
+            self.assertTrue(restored._planner_lock.acquire(timeout=0.1))
+            restored._planner_lock.release()
+        finally:
+            restored._planner_lock.release()
         self.assertIs(policy._planner_process, original_process)
         self.assertIs(policy._planner_connection, original_connection)
         self.assertEqual(policy._planner_generation, original_generation)
