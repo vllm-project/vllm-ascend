@@ -175,6 +175,7 @@ def server(
     timeout: float = 180.0,
     dummy_weights: bool = False,
     weight_nz_mode: int | None = 0,
+    additional_config: str | dict | None = None,
 ):
     """Launch a vLLM server with the dev router; yield its base URL.
 
@@ -184,15 +185,27 @@ def server(
         timeout:         Seconds to wait for /health before giving up.
         dummy_weights:   If True, use --load-format dummy (fast, no real weights).
         weight_nz_mode:  Override AscendConfig.weight_nz_mode; pass None to keep
-                         the default (FRACTAL_NZ enabled).
+                         the default (FRACTAL_NZ enabled). Ignored when
+                         ``additional_config`` is provided.
+        additional_config: Optional JSON string or dict for ``--additional-config``.
+            When omitted, the server uses ``weight_nz_mode``.
     """
+    import json
+
     env = {
         **os.environ,
         "VLLM_SERVER_DEV_MODE": "1",
         "HF_HUB_OFFLINE": "1",
     }
+    if additional_config is None:
+        nz_args = (
+            ["--additional-config", f'{{"weight_nz_mode": {weight_nz_mode}}}'] if weight_nz_mode is not None else []
+        )
+    elif isinstance(additional_config, dict):
+        nz_args = ["--additional-config", json.dumps(additional_config)]
+    else:
+        nz_args = ["--additional-config", str(additional_config)]
     base = _DUMMY_ARGS if dummy_weights else _BASE_ARGS
-    nz_args = ["--additional-config", f'{{"weight_nz_mode": {weight_nz_mode}}}'] if weight_nz_mode is not None else []
     cmd = [
         sys.executable,
         "-m",
