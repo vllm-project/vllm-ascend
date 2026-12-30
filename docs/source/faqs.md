@@ -436,3 +436,209 @@ run. Record prefix-cache hits, time to first token (TTFT), and cache usage.
 ### 28. Why does the container fail to start with a Glibc version error? {: #faq-glibc-version-error }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
+
+### 29. How do I configure HugeTLB to avoid slow host-offloaded Engram or PLE startup under memory fragmentation or tight host RAM? {: #faq-engram-hugetlb }
+
+When models with large host-offloaded embedding tables (such as DeepSeek-V4.1-Flash
+Engram, HY V4 Flash Engram, or Qwen4 Exp PLE) offload tables to host memory on
+Ascend A2, A3, or 950DT&950PR servers (especially x86_64 hosts with IOMMU
+enabled), every backing page is registered with CANN via `aclrtHostRegisterV2`
+(`ACL_HOST_REG_MAPPED`). On fragmented hosts or hosts where checkpoint loading
+fills the OS page cache, transparent huge pages (THP) can trigger direct memory
+compaction and silently fall back to base pages (typically 4 KiB or 64 KiB
+depending on the host kernel), severely slowing host registration.
+
+Automatic HugeTLB selection requires a vLLM Ascend build containing
+[#29379](https://github.com/vllm-project/vllm-ascend/pull/29379) for native UVA
+(`SharedUvaBuffer` / `HostUvaBuffer`), and a compatible `deep-ep-ascend` `p5+`
+wheel for 950DT&950PR DeepEP CPU offload (`EngramBuffer`). Each allocation path
+falls back automatically when a HugeTLB pool is absent or too small:
+
+| Allocation path | Fallback sequence |
+| :--- | :--- |
+| **`SharedUvaBuffer`** (A2/A3/A5 shared UVA) | 1 GiB HugeTLB `memfd` -> 2 MiB HugeTLB `memfd` -> THP `memfd` (or THP-enabled `/dev/shm` when `shmem_enabled=[never]` and `MADV_COLLAPSE` is unsupported) -> `SharedMemory` |
+| **`HostUvaBuffer`** (A2/A3/A5 private UVA, e.g. `DP=1`) | 1 GiB anonymous HugeTLB -> 2 MiB anonymous HugeTLB -> anonymous THP -> `aclrtMallocHost` |
+| **`deep-ep-ascend` `p5+`** (950DT&950PR DeepEP CPU offload) | 1 GiB HugeTLB `memfd` -> 2 MiB HugeTLB `memfd` -> THP `memfd` -> temporary file in `/dev/shm` |
+
+During HugeTLB/THP allocation, the allocating thread applies best-effort
+`MPOL_INTERLEAVE` across all allowed NUMA nodes (and attempts to restore its
+previous memory policy afterward) so pools balanced across sockets can be used
+evenly. For model-specific pool sizes (for example, DeepSeek-V4.1-Flash A5 MXFP
+vs A2/A3 W4A8/W8A8 vs BF16), see
+[DeepSeek-V4.1-Flash Section 10.5](tutorials/models/DeepSeek-V4.1-Flash.md#engram-hugetlb-faq).
+
+#### Choosing between 1 GiB HugeTLB, 2 MiB HugeTLB, and THP
+
+| Backing option | Reboot needed? | Best suited for | Sizing & trade-offs |
+| :--- | :--- | :--- | :--- |
+| **1 GiB HugeTLB** | Usually yes on x86_64 (`GRUB_CMDLINE_LINUX`); runtime allocation may work on fresh aarch64 hosts | Servers with >= 1 TiB RAM and ample headroom | Minimizes page-table entries and IOMMU/SMMU mappings; rounds each table >= 1 GiB up to a 1 GiB multiple |
+| **2 MiB HugeTLB** | No (runtime sysfs write, subject to free contiguous memory) | Fragmented hosts or tight-RAM hosts (e.g., 768 GiB–1 TiB) | Reduces compaction and base-page fallback risk with negligible rounding waste; recommended default when rebooting is impractical |
+| **THP fallback** | No | Multi-tenant hosts that cannot reserve fixed HugeTLB pools | Keeps all host RAM flexible, but remains vulnerable to fragmentation under heavy page-cache pressure |
+
+!!! warning "Tight host RAM, transient staging buffers, and shared HugeTLB pools"
+    - **Ordinary RAM deduction:** Reserved HugeTLB pages are unavailable for
+      ordinary allocations (`MemAvailable`) while reserved—they cannot be used
+      by worker processes, weight-loading buffers, OS page cache, or DRAM KV
+      cache. Avoid over-reserving on tight-RAM servers (for example,
+      768 GiB–1 TiB), or leave HugeTLB at `0` if ordinary RAM headroom is
+      insufficient.
+    - **Transient staging peak:** Some offload paths (such as 950DT&950PR
+      DeepEP CPU offload) briefly hold pageable CPU staging tensors alongside
+      the shared host table during startup; reserve enough ordinary RAM for
+      both worker overhead and staging buffers.
+    - **Other HugeTLB consumers (Memcache / Mooncake / multi-instance):** If
+      Memcache, Mooncake Store, or additional model instances on the same host
+      also consume explicit HugeTLB pages, add their page counts separately per
+      page size. Writing `nr_hugepages` sets the **total** pool size and can
+      shrink existing reservations.
+    - **Fallback behavior:** An undersized HugeTLB pool falls back
+      automatically rather than failing immediately, but startup can still fail
+      if ordinary RAM or `/dev/shm` is exhausted by the fallback.
+
+#### Preflight: check supported HugeTLB page sizes and allowed NUMA nodes
+
+Before reserving pages, verify which HugeTLB sysfs pools exist on your kernel
+(for example, 64 KiB base-page arm64 kernels may expose different HugeTLB sizes
+than 4 KiB kernels) and which NUMA nodes your process is allowed to allocate on:
+
+```bash
+getconf PAGESIZE
+cat /sys/kernel/mm/transparent_hugepage/hpage_pmd_size
+ls -d /sys/kernel/mm/hugepages/hugepages-*
+grep Mems_allowed_list /proc/self/status
+```
+
+Only use Option A or Option B below when the corresponding `hugepages-2048kB`
+or `hugepages-1048576kB` directory exists.
+
+#### Option A: Reserve 2 MiB HugeTLB pages (no reboot, recommended baseline)
+
+Runtime reservations can partially succeed even when the write exits `0`;
+always verify the actual `nr_hugepages` and per-NUMA `free_hugepages` counts
+afterward. On a host with heavy file page cache, flushing reclaimable caches
+and triggering compaction first often helps free contiguous 2 MiB blocks:
+
+```bash
+# Optional on fragmented hosts with heavy file page cache:
+# sync && echo 3 | sudo tee /proc/sys/vm/drop_caches && echo 1 | sudo tee /proc/sys/vm/compact_memory
+
+# Example (DeepSeek-V4.1-Flash):
+#   950DT&950PR official MXFP -> 196 GiB (100352 x 2 MiB)
+#   A2/A3 W4A8 or W8A8        -> 212 GiB (108544 x 2 MiB)
+echo 100352 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+```
+
+#### Option B: Reserve 1 GiB HugeTLB pages (for ample-RAM hosts)
+
+On hosts with enough contiguous free memory (commonly fresh aarch64 nodes), you
+can attempt runtime allocation:
+
+```bash
+# Example (DeepSeek-V4.1-Flash):
+#   950DT&950PR official MXFP -> 208 GiB (208 x 1 GiB); on TP4/TP8 also add 6 GiB (3072 x 2 MiB) for <1 GiB scale shards
+#   A2/A3 W4A8 or W8A8        -> 224 GiB (TP1-4) or 256 GiB (TP8)
+echo 208 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+```
+
+On x86_64, smaller-RAM hosts, or long-running servers, runtime 1 GiB allocation
+often returns `0` or only a partial pool (for example, 100 instead of 208) even
+when hundreds of GiB are free: a 1 GiB page requires 262,144 contiguous 4 KiB
+pages, so a single unmovable kernel page (slab, page table, driver/IOMMU
+mapping, or pinned buffer) blocks that 1 GiB region. Running `drop_caches` only
+reclaims file page cache and cannot relocate unmovable kernel pages, so it
+rarely fixes runtime 1 GiB allocation (unlike 2 MiB HugeTLB).
+
+- **To use 1 GiB HugeTLB reliably**, reserve the pool at boot in
+  `GRUB_CMDLINE_LINUX`—for example `hugepagesz=1G hugepages=208` (or `224` /
+  `256` per your model's sizing table)—regenerate the GRUB configuration, and
+  reboot.
+- **If runtime 1 GiB allocation only obtains a partial pool and you cannot
+  reboot**, reset `hugepages-1048576kB/nr_hugepages` back to `0` so unused
+  1 GiB pages do not remain locked out of `MemAvailable`, then use
+  **Option A (2 MiB HugeTLB)** instead:
+
+```bash
+echo 0 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+```
+
+#### Container and Kubernetes notes
+
+- Shared UVA and DeepEP use `memfd_create(MFD_HUGETLB)`, and private UVA uses
+  anonymous `MAP_HUGETLB`; **no `hugetlbfs` mount** is required inside the
+  container (ensure the container has `CAP_IPC_LOCK` or `hugetlb_shm_group`
+  permission if restricted by host policy).
+- In Kubernetes, set matching page-size-specific `requests` and `limits`
+  (for example, `hugepages-2Mi: 196Gi` or `hugepages-1Gi: 208Gi`; request both
+  `hugepages-1Gi` and `hugepages-2Mi` when using a mixed pool). Docker cgroup
+  hugetlb limits use separate daemon/flag syntax.
+- HugeTLB reduces allocation and `aclrtHostRegisterV2` registration overhead;
+  parallel checkpoint loading handles cold disk-read latency when OS page cache
+  is cold.
+
+#### Verify HugeTLB usage
+
+1. Check worker startup logs:
+    - `SharedUvaBuffer`: look for `Shared Engram registration start ... shm=memfd:huge1g:...`
+      or `shm=memfd:huge2m:...` paired with a matching `end ... rc=0` line.
+    - `HostUvaBuffer` (private UVA): check `/proc/<pid>/smaps` for
+      `KernelPageSize: 1048576 kB` / `2048 kB` and the host pool counters below.
+    - `deep-ep-ascend` (`p5+`): look for
+      `Engram shared CPU table ready: backing=huge1g` (or `backing=huge2m`;
+      newer builds also report `hugepage_coverage=100.0%` when `smaps` is
+      readable).
+2. Inspect both global and per-NUMA pool counters (unlike `/proc/meminfo`, this
+   covers mixed 2 MiB + 1 GiB pools and reserved pages). Check
+   `free_hugepages - resv_hugepages` before startup, while serving, and after
+   shutdown:
+
+```bash
+for size in 2048 1048576; do
+    pool="/sys/kernel/mm/hugepages/hugepages-${size}kB"
+    [ -d "$pool" ] || continue
+    echo "$pool"
+    grep -H . "$pool"/{nr_hugepages,free_hugepages,resv_hugepages}
+    for node in /sys/devices/system/node/node*/hugepages/hugepages-"${size}"kB; do
+        [ -d "$node" ] || continue
+        grep -H . "$node"/{nr_hugepages,free_hugepages}
+    done
+done
+```
+
+### 30. How do I troubleshoot Engram host-offload registration errors (207001 / 507899 / 107000 / 207000) or startup stalls? {: #faq-engram-registration-errors }
+
+When `--engram-config '{"cpu_offload":true,...}'` is enabled, each worker
+registers the host-offloaded Engram tables with CANN via `aclrtHostRegisterV2`
+(and related driver memory-mapping calls). Use the table below to identify the
+most common error codes and startup stalls:
+
+| Symptom / CANN return code | Likely root cause | Recommended actions |
+| :--- | :--- | :--- |
+| **`rc=207001`** (`EL0018`, `aclrtHostRegisterV2` or `aclrtMallocHostWithCfg`) | (1) Host 2 MiB physical memory fragmentation or insufficient free host RAM; or (2) per-rank / device page-table or in-chip AP / HBM mapping exhaustion when every rank registers ~200+ GiB on 4 KiB base pages (common with `TP=1` on A2/A3 or older HDK). | Check `free -h` and `/proc/buddyinfo` per [FAQ #26](#faq-host-pinned-memory-207001); pre-allocate 2 MiB or 1 GiB HugeTLB ([FAQ #29](#faq-engram-hugetlb)) to cut page-table entries by 512×–262,144×; on A2/A3, increase `TP` (e.g., `DP8/TP2` or `DP4/TP4`) to reduce per-rank registered bytes; verify HDK version. |
+| **`rc=507899`** (`aclrtHostRegisterV2 failed: rc=507899`, or `AclrtMapMem` / `devmm_msg_to_agent_mem_map ret=-22`) | Ascend driver / DevMM internal mapping failure: either host UVA registration is unsupported on the current HDK/driver, or per-device DevMM mapping resources are exhausted after registering very large host tables (can also surface during `profile_run` / expandable segments or be followed by device heartbeat loss). | Inspect `dmesg` and `/var/log/npu/slog/` for `devmm`, `halMemMap`, or heartbeat errors; enable HugeTLB ([FAQ #29](#faq-engram-hugetlb)); increase `TP` to reduce per-rank mapped host memory; align HDK/driver and CANN to the validated stack in [Environment requirements](getting_started/installation.md#installation-environment-requirements). |
+| **`rc=107000` / `rc=207000`** (`ACL_ERROR_INVALID_PARAM` or unsupported flag) | Older HDK/CANN driver rejecting registration flags (such as pinned or read-only flags) or unaligned mapping length/address. | Align HDK/CANN and vLLM Ascend to a validated release (current builds use `ACL_HOST_REG_MAPPED` (`0x2`) with page-aligned HugeTLB sizes) and verify no custom patches override registration flags. |
+| **Long startup stall at `Shared Engram registration start`** (no immediate error) | Silent fallback to 4 KiB base pages under host memory fragmentation or heavy page cache—most severe on x86_64 Ascend 950 hosts with IOMMU enabled, where registering ~189 GiB on 4 KiB pages can take 10–20+ minutes. | Check backing page size in logs/smaps and pre-allocate 2 MiB or 1 GiB HugeTLB pages ([FAQ #29](#faq-engram-hugetlb)). |
+
+**Step-by-step triage:**
+
+1. **Identify the failing rank, table, and return code** in the worker logs:
+   look for `Shared Engram registration start` / `end` lines (which report
+   global rank, layer, table `codes`/`scales`, `bytes`, `shm`, `elapsed`, and
+   `rc=`). An unmatched `start` shows which call stalled or aborted.
+2. **Check host memory, fragmentation, and HugeTLB status**: run `free -h`,
+   the `/proc/buddyinfo` check in [FAQ #26](#faq-host-pinned-memory-207001), and
+   the HugeTLB pool check in [FAQ #29](#faq-engram-hugetlb).
+3. **Check kernel and Ascend driver logs** (essential for `507899` and device
+   heartbeat errors):
+
+```bash
+dmesg -T | grep -iE 'devmm|ascend|davinci|heartbeat|oom' | tail -n 50
+grep -rnE '507899|207001|107000|207000|EL0018|devmm|halMemMap' /var/log/npu/slog/ 2>/dev/null | tail -n 50
+```
+
+4. **Reduce per-rank registration pressure and verify the stack**:
+   - Enable 2 MiB or 1 GiB HugeTLB ([FAQ #29](#faq-engram-hugetlb)).
+   - If the error occurs with `TP=1` (where every rank maps the entire Engram
+     table), test a higher `TP` (for example `DP8/TP2` or `DP4/TP4`) so each
+     rank registers proportionally fewer host bytes.
+   - Verify device health (`npu-smi info`) and confirm your HDK/driver and CANN
+     versions match [Environment requirements](getting_started/installation.md#installation-environment-requirements).
