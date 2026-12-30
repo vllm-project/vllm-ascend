@@ -1,0 +1,11 @@
+pr: 29501
+entries:
+  - category: performance
+    text: >-
+      MiniMax M3.1 Flash on A5 with TP1 can fuse DSpark draft KV preparation
+      and seven-step greedy sampling to reduce kernel launches and avoid a
+      full-vocabulary temporary tensor. Enable individual stages through
+      `ascend_fusion_config.dspark_fusions` in `--additional-config`.
+      All stages are disabled by default.
+    model: MiniMax-M3.1-Flash
+    hardware: [A5]
