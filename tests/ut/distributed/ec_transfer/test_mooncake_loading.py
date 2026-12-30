@@ -1,6 +1,6 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -155,6 +155,7 @@ def test_per_image_get_waits_for_pool_readers_without_holding_native_lock(pool_g
 def test_core_loader_reports_safe_miss_but_retains_unknown_completion(pool_get, status):
     loader, backend, client, pool, native, source, spec, received = pool_get
     native.batch_get_into.side_effect = lambda keys, addresses, sizes: [status] * len(keys)
+    copy_stream = client._copy_stream = MagicMock()
     loader.submit("0", StoreLoadSpec("image", spec, 0), "npu:0")
     future = loader._loads["0"][1]
     if status == -900:
@@ -163,9 +164,10 @@ def test_core_loader_reports_safe_miss_but_retains_unknown_completion(pool_get, 
         with pytest.raises(EmbeddingStoreError):
             loader.progress({})
         assert client._poisoned and pool._poisoned and client._unsafe_owners
-        assert client.pending_get_leases() == 1
+        assert pool._allocator._free != [(0, pool.capacity)]
     else:
         future.result(timeout=3)
         assert loader.progress({}) == ({"0": False}, set())
         assert pool._allocator._free == [(0, pool.capacity)]
     native.batch_is_exist.assert_not_called()
+    copy_stream.synchronize.assert_not_called()

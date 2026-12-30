@@ -68,8 +68,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         # background GETs while still overlapping them with model work.
         self._get_io_lock = threading.RLock()
         self._get_local = threading.local()
-        self._get_lease_lock = threading.Lock()
-        self._active_get_leases: set[int] = set()
         # Completion waits must never run on the model thread.  Copies on the
         # private stream are ordered, so one worker can retire their leases in
         # submission order without serializing the copies themselves.
@@ -107,7 +105,7 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             loaded = super().load_tensors(expected, device)
             with self._get_io_lock:
                 copy_stream = self._copy_stream
-                if copy_stream is not None:
+                if loaded and copy_stream is not None:
                     torch.npu.set_device(device)
                     try:
                         copy_stream.synchronize()
@@ -148,7 +146,7 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         self.put_tensors([(pool_key, tensor)])
 
     def put_tensors(self, items: list[tuple[str, torch.Tensor]]) -> None:
-        """Publish whole objects from the fixed staging pool."""
+        """Publish ready tensors through the fixed staging pool."""
         self._check_healthy()
         if not items:
             return
@@ -157,7 +155,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         if any(t.device != device or t.device.type != "npu" or not t.is_contiguous() for t in tensors):
             raise EmbeddingStoreOperationError("Store PUT requires contiguous tensors on one NPU")
         torch.npu.set_device(device)
-        torch.npu.synchronize(device)
         staged = self._staging_pool.stage_with_headers(tensors, [self.prepare_put_header(t) for t in tensors])
         if staged is None:
             raise EmbeddingStoreOperationError("Store PUT batch exceeds the fixed staging pool")
@@ -240,8 +237,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         lease = self._staging_pool.reserve_bytes(sizes, device, wait=getattr(self._get_local, "wait_for_pool", False))
         if lease is None:
             return {}
-        with self._get_lease_lock:
-            self._active_get_leases.add(id(lease))
         with self._get_io_lock:
             return self._read_pool_lease(expected, device, lease, sizes, header_size)
 
@@ -425,23 +420,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
             retain=partial(self._poison, [lease]),
             safe_errors=(SafeP2PDeliveryError,),
         )
-        retired = False
-
-        def account_release(_: Future[None] | None = None) -> None:
-            nonlocal retired
-            with self._get_lease_lock:
-                if not retired and not lease.regions:
-                    self._active_get_leases.discard(id(lease))
-                    retired = True
-
-        for future in sends:
-            future.add_done_callback(account_release)
-        account_release()
-
-    def pending_get_leases(self) -> int:
-        """Include copies and direct P2P readers in the drained-reset check."""
-        with self._get_lease_lock:
-            return len(self._active_get_leases)
 
     def close(self) -> None:
         """Drain copy tracking and preserve native owners of bound EC storage."""

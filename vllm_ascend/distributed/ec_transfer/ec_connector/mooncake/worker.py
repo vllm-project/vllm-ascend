@@ -537,7 +537,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 loaded_sources = AscendStagedSources(
                     [loaded_payloads[push.spec.mm_hash] for push in pushes],
                     [],
-                    [None] * len(pushes),
                 )
                 # From this handoff onward, assume native readers may exist
                 # until every write has returned with confirmed completion.
@@ -598,6 +597,4 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         if self.is_producer:
             # Flushing/polling upstream pushes can expose a completed failure.
             self._producer_memory.check_healthy()
-        if base is None:
-            return None
         return base
