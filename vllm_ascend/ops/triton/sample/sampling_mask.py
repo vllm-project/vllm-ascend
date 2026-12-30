@@ -9,6 +9,8 @@ from vllm.logger import logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.output import SamplingMaskTensors
 
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+
 _BLOCK_SIZE = 4096
 _BITS_PER_BYTE = 8
 
@@ -26,13 +28,17 @@ def _pack_sampling_mask_kernel_ascend(
     vocab_size,
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    VECTOR_COUNT: tl.constexpr,
 ):
     output_row = tl.program_id(0)
     req_idx = output_row // ROWS_PER_REQUEST
     slot_idx = output_row % ROWS_PER_REQUEST
     is_active = slot_idx < tl.load(num_sampled_tokens_ptr + req_idx)
     source_row = tl.load(cu_num_logits_ptr + req_idx) + slot_idx
-    count = tl.zeros((), dtype=tl.int32)
+    if VECTOR_COUNT:
+        lane_counts = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    else:
+        count = tl.zeros((), dtype=tl.int32)
 
     for start_idx in range(0, vocab_size, BLOCK_SIZE):
         offsets = start_idx + tl.arange(0, BLOCK_SIZE)
@@ -47,7 +53,12 @@ def _pack_sampling_mask_kernel_ascend(
         keep_i32 = keep.to(tl.int32)
         # Triton-Ascend reduces an i1 tensor as a boolean. Cast before the sum
         # so counts contains the number of finite logits, not the tile count.
-        count += tl.sum(keep_i32)
+        if VECTOR_COUNT:
+            # Each lane counts its own positions across tiles. Only the final
+            # sum needs to communicate between lanes.
+            lane_counts += keep_i32
+        else:
+            count += tl.sum(keep_i32)
 
         bits = tl.trans(tl.reshape(keep_i32, (BLOCK_SIZE // 8, 8)))
         bit_weights = (1 << tl.arange(0, 8))[:, None]
@@ -59,6 +70,8 @@ def _pack_sampling_mask_kernel_ascend(
             mask=byte_offsets < tl.cdiv(vocab_size, 8),
         )
 
+    if VECTOR_COUNT:
+        count = tl.sum(lane_counts)
     tl.store(counts_ptr + output_row, count)
 
 
@@ -104,6 +117,7 @@ def sampling_mask_from_logits_npu(
             vocab_size,
             ROWS_PER_REQUEST=rows_per_request,
             BLOCK_SIZE=_BLOCK_SIZE,
+            VECTOR_COUNT=get_current_hardware_profile().supports(HardwareCapability.SAMPLING_MASK_VECTOR_COUNT),
         )
 
     # Keep compact token IDs zero-width so upstream tolists() decodes the exact

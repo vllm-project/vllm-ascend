@@ -1,0 +1,8 @@
+pr: 28351
+entries:
+  - category: performance
+    text: >-
+      Sampling mask replay on Atlas A2 now counts finite logits with fewer reductions.
+      Standalone graph replay for mask packing took 32% to 41% less time on a 910B3
+      with synthetic vocabularies of 102400 to 248320 entries.
+    hardware: [A2]
