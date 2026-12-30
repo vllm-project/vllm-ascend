@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
+from vllm_ascend.ops.kda_state import gather_initial_states, scatter_states
 
 
 @pytest.mark.parametrize("poison", [float("nan"), float("inf"), -float("inf")])

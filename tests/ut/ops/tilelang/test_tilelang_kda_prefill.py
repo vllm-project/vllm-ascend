@@ -66,6 +66,7 @@ def test_registration_and_replay(jit_runtime):
     "heads,lengths,tiles,expected,dtype",
     [
         (8, (4096, 4096), (64, 128), 64, torch.bfloat16),
+        (6, (4096,), (64, 128), 64, torch.float32),
         (16, (4097, 4095), (64, 128), 128, torch.float32),
         (16, (64, 8192), (64, 128), 64, torch.float32),
         (16, (4097, 4095), (), None, torch.float32),
@@ -137,23 +138,55 @@ def test_conv_dispatch_and_decline(jit_runtime, monkeypatch):
     register = causal_conv1d.register_kda_conv_warmup
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        assert register(device, 8, 3) is None
-        convolve = register(device, 8, 4)
-    width = 8 * 128
+        width = 3 * 256
+        assert register(device, width, 3) is None
+        assert register(device, width - 1, 4) is None
+        convolve = register(device, width, 4)
     channels = width * 3
     with torch.device(device):
-        x = torch.empty(65, channels + 16, dtype=torch.bfloat16)[:, :channels]
+        x = torch.empty(65, channels + 6 + 2 * 128, dtype=torch.bfloat16)[:, :channels]
         weight = x.new_empty(4, channels)
-        state = x.new_empty(2, 3, channels)
+        state = x.new_empty(2, 8, channels)
         flags = torch.empty(1, dtype=torch.bool)
         offsets = torch.empty(2, dtype=torch.int32)
         slots = torch.empty(1, dtype=torch.int32)
     assert convolve(x, weight, state, flags, offsets, slots) is None
     registry.warmup()
     executor = jit._kernel_cache[width, 64]
-    unaligned = torch.empty_strided(state.shape, (3 * channels + 1, channels, 1), device=device, dtype=x.dtype)
+    unaligned = torch.empty_strided(state.shape, (8 * channels + 1, channels, 1), device=device, dtype=x.dtype)
     assert convolve(x, weight, unaligned, flags, offsets, slots) is None
     assert convolve(x, weight.float(), state, flags, offsets, slots) is None
     assert convolve(x, weight, state, flags, offsets, slots).shape == (3, 65, width)
     executor.assert_called_once()
     jit.compile.assert_called_once_with(width, 64)
+
+
+@pytest.mark.parametrize("stride", [0, 128, 8 * 128**2 - 128, 8 * 128**2 + 1])
+def test_overlapping_or_unaligned_pages_decline_before_prepare(jit_runtime, monkeypatch, stride):
+    prepare = Mock()
+    monkeypatch.setattr(kda_prefill, "_prepare_kernel", prepare)
+    device = Mock(type="npu", index=0)
+    assert kda_prefill.register_kda_prefill_warmup(device, 8, 128, stride, torch.bfloat16) is None
+    owner = kda_prefill.ChunkKdaPrefill(torch.device("meta"))
+    owner.cores = 32
+    with torch.device("meta"):
+        q = torch.empty(1, 64, 8, 128, dtype=torch.bfloat16)
+        cache = torch.empty_strided((2, 8, 128, 128), (stride, 128**2, 128, 1))
+        out = owner.prefill(
+            q,
+            q,
+            q,
+            q,
+            q[..., 0],
+            cache,
+            torch.ones(1, dtype=torch.int32),
+            torch.ones(1, dtype=torch.bool),
+            torch.zeros(8),
+            torch.zeros(8 * 128),
+            -5.0,
+            cu_seqlens_host=(0, 64),
+            chunk_indices_host=(0, 0),
+            cu_tokens=torch.tensor([0, 64], dtype=torch.int32),
+        )
+    assert out is None
+    prepare.assert_not_called()

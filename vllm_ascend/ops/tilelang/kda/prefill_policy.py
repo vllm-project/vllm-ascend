@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Admission policy shared by the GLM KDA layer and TileLang operator."""
+"""Host-side sequence bounds and VK cache layout for paged KDA."""
 
 from itertools import pairwise
 from typing import NamedTuple
 
 KDA_PREFILL_HEAD_DIM = 128
-KDA_PREFILL_HEADS = (2, 4, 8, 16, 32, 64)
 
 
 class KdaPrefillOffsets(NamedTuple):
@@ -27,12 +26,16 @@ def prepare_kda_prefill_offsets(starts: tuple[int, ...] | None) -> KdaPrefillOff
 
 
 def has_kda_prefill_state_layout(state, heads, head_dim) -> bool:
-    return state.shape[1:] == (heads, head_dim, head_dim) and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
+    return (
+        state.shape[1:] == (heads, head_dim, head_dim)
+        and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
+        and state.stride(0) >= heads * head_dim * head_dim
+    )
 
 
 def resolve_kda_prefill_offsets(tokens, heads, head_dim, cu_seqlens_host) -> KdaPrefillOffsets | None:
     """Reuse validated offsets or prepare them for a standalone call."""
-    if head_dim != KDA_PREFILL_HEAD_DIM or heads not in KDA_PREFILL_HEADS:
+    if head_dim != KDA_PREFILL_HEAD_DIM or heads <= 0:
         return None
     offsets = (
         cu_seqlens_host

@@ -37,12 +37,8 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
-from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
-from vllm_ascend.models.glm5next.ops.kda import (
-    KDA_MAX_RECURRENT_TOKENS,
-    chunk_kda,
-    recurrent_kda,
-)
+from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d, prefill_qkv
+from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
@@ -53,15 +49,12 @@ from vllm_ascend.ops.head_parallel import (
     get_projection_parallel_size,
     load_head_shard,
 )
+from vllm_ascend.ops.kda import KdaPrefillKernels, paged_chunk_kda
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
-from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
-from vllm_ascend.ops.tilelang.kda.prefill_policy import has_kda_prefill_state_layout
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
 
@@ -90,6 +83,9 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
+    build_chunk32_host_metadata = False
+    use_prefill_row_indices = True
+
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
         self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -225,6 +221,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     binds_materialized_kv_cache = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    prefill_kernels = KdaPrefillKernels()
+    _PREFILL_RECURRENCE_HEADS = (2, 4, 8, 16, 32, 64)
 
     tp_size: int
     head_dim: int
@@ -326,8 +324,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         iproj_group = None
         self.projection_tp: KDAInputProjectionTP | None = None
         self.kernel_config = vllm_config.kernel_config
-        self.tilelang_kda_prefill: Callable | None = None
-        self.tilelang_kda_conv: Callable | None = None
         qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
             iproj_group = get_qkv_iproj_tp_group()
@@ -438,36 +434,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def bind_kv_cache(self, kv_cache) -> None:
         if isinstance(kv_cache, torch.Tensor):
             super().bind_kv_cache(kv_cache)
-            kv_cache = self.kv_cache
         else:
             self.kv_cache = kv_cache
-        self.tilelang_kda_prefill = None
-        self.tilelang_kda_conv = None
-        if not kv_cache or get_mrv2_in_profile_run() or not self.kernel_config.enable_jit_warmup:
-            return
-        if not is_ascend_tilelang_available():
-            return
-
-        dtype = self.model_config.dtype
-        state = kv_cache[1]
-        dim = self.head_dim
-        if not has_kda_prefill_state_layout(state, self.local_num_heads, dim):
-            return
-
-        try:
-            from vllm_ascend.ops.tilelang.kda.prefill import register_kda_prefill_warmup
-
-            self.tilelang_kda_prefill = register_kda_prefill_warmup(
-                state.device, self.local_num_heads, dim, state.stride(0), dtype, state.dtype
+        self.prefill_kernels = KdaPrefillKernels()
+        if self.kv_cache and self.kernel_config.enable_jit_warmup and not get_mrv2_in_profile_run():
+            conv_state, state = self.kv_cache
+            self.prefill_kernels = KdaPrefillKernels.bind(
+                conv_state if self.projection_tp is None else None,
+                state if self.local_num_heads in self._PREFILL_RECURRENCE_HEADS else None,
+                heads=self.local_num_heads,
+                head_dim=self.head_dim,
+                kernel_size=self.conv_size,
+                dtype=self.model_config.dtype,
             )
-        except (ImportError, OSError) as exc:
-            logger.warning_once("Using CANN for GLM KDA prefill because TileLang could not load (%s).", str(exc))
-            return
-
-        if self.tilelang_kda_prefill is not None and kv_cache[0] is not None and self.projection_tp is None:
-            from vllm_ascend.ops.tilelang.kda.causal_conv1d import register_kda_conv_warmup
-
-            self.tilelang_kda_conv = register_kda_conv_warmup(state.device, self.local_num_heads, self.conv_size)
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -577,11 +556,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             dim=-1,
         )
 
-        # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
-        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
-        # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
-        # / spec-verify steps then skip the separate sigmoid and its fp32
-        # intermediate entirely.
+        # Keep raw logits so each backend can fuse sigmoid when supported.
         beta = beta_raw.unsqueeze(0)
         g1 = self.f_b_proj(f_a)[0]
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
@@ -800,43 +775,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if metadata.num_prefills > 0:
             assert qkv_ns is not None
             prefill_metadata = metadata.non_spec_prefill_metadata
-            tilelang_prefill = self.tilelang_kda_prefill
-            if tilelang_prefill is not None:
-                offsets = prefill_metadata.offsets
-                if offsets is None or offsets.starts[-1] != qkv_ns.shape[0] - metadata.num_decode_tokens:
-                    tilelang_prefill = None
-            conv_output = None
-            if (
-                tilelang_prefill is not None
-                and self.tilelang_kda_conv is not None
-                and metadata.num_decodes == 0
-                and num_spec_decodes == 0
-            ):
-                conv_output = self.tilelang_kda_conv(
-                    qkv_ns,
-                    conv_weights,
-                    conv_state,
-                    prefill_metadata.has_initial_state,
-                    prefill_metadata.query_start_loc,
-                    prefill_metadata.state_indices,
-                )
-            if conv_output is None:
-                conv_meta = prefill_metadata.causal_conv1d
-                conv_output = causal_conv1d(
-                    qkv_ns,
-                    conv_weights,
-                    conv_state,
-                    conv_meta.query_start_loc,
-                    conv_meta.cache_indices,
-                    run_mode=0,
-                    initial_state_mode=conv_meta.initial_state_mode,
-                    split_qkv=tilelang_prefill is not None,
-                )
-            if tilelang_prefill is not None:
-                q_ns, k_ns, v_ns = conv_output.unbind(0)
+            kernels = self.prefill_kernels.for_batch(
+                prefill_metadata.offsets, qkv_ns.shape[0] - metadata.num_decode_tokens
+            )
+            q_ns, k_ns, v_ns = prefill_qkv(
+                qkv_ns,
+                conv_weights,
+                conv_state,
+                prefill_metadata,
+                kernels,
+                pure_prefill=metadata.num_decodes == 0 and not use_spec,
+            )
+            if kernels.recurrence is not None:
                 beta_ns = beta_ns.contiguous()
-            else:
-                q_ns, k_ns, v_ns = conv_output.split(self.local_projection_size, dim=-1)
         elif metadata.num_decodes > 0:
             assert non_spec_state_indices_tensor is not None
             conv_meta = attn_metadata_narrowed.non_spec_decode_metadata.causal_conv1d
@@ -928,12 +879,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         if metadata.num_prefills > 0:
             # Only regular TP exposes the core output to a separate graph segment.
             allow_output_alias = not self._needs_output_buffer or self.pcp_size != 1 or self.projection_tp is not None
-            prefill_buffer = None
-            if not use_spec and (metadata.num_decodes == 0 or tilelang_prefill is not None):
-                prefill_buffer = core_attn_out
-                if decode_tokens or prefill_buffer.shape[1] != q_ns.shape[1]:
-                    prefill_buffer = prefill_buffer[:, decode_tokens : q_ns.shape[1]]
-            prefill_output = chunk_kda(
+            prefill_buffer = None if use_spec else core_attn_out[:, decode_tokens : q_ns.shape[1]]
+            prefill_output = paged_chunk_kda(
                 q_ns[:, decode_tokens:],
                 k_ns[:, decode_tokens:],
                 v_ns[:, decode_tokens:],
@@ -944,7 +891,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.A_log,
                 self.dt_bias,
                 lower_bound,
-                tilelang_prefill=tilelang_prefill,
+                tilelang_prefill=kernels.recurrence,
                 output_buffer=prefill_buffer,
             )
             if prefill_output is prefill_buffer:

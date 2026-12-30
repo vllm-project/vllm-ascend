@@ -24,17 +24,30 @@
 
 ## Constraints
 
-The GLM layer calls [chunk_kda](../../../models/glm5next/ops/kda.py) after causal convolution
-and any PCP gather. The inputs include BF16 Q, K, V, gate and beta in
-`[1, tokens, local_heads, head_dim]` layout (beta omits `head_dim`), head-wise
-A log and bias, CPU sequence bounds, and an FP32 or BF16 recurrent state pool indexed
-by request. Each head has dimension 128. The state stores value by key.
+The GLM layer owns projection, PCP communication and the split between ordinary
+decode, speculative verification and prefill. It binds
+[`KdaPrefillKernels`](../../kda.py) when the worker installs the materialized
+cache. Binding and fallback are independent for the two prefill stages.
+For example, a missing CANN Prepare entry point still permits TileLang
+convolution. A recurrence miss consumes the completed convolution output
+without repeating a history update. The input projection TP path uses CANN
+convolution and can still use the direct recurrence.
 
-The [shared prefill policy](../kda/prefill_policy.py) admits batches with 2, 4, 8, 16,
-32 or 64 local heads and positive request lengths. It uses the sequence bounds
-after any PCP gather and compaction of empty sequences. Both GLM builders
-extend the GDN descriptor with `Glm5NextKDAPrefillMetadata`, which holds the
-validated offsets, active rows, state pages and initial-state flags for the batch.
+[`paged_chunk_kda`](../../kda.py) consumes raw beta logits, normalizes Q and K inside
+the kernel, and updates paged value-by-key state. The dense `run_chunk_kda`
+entry point also supports callers that supply preprocessed beta and normalize
+Q and K separately. The two contracts keep the Kimi path unchanged.
+
+Convolution specializes on the width of one QKV group. The direct recurrence
+requires 128 channels per head and uses the actual local head count for
+tiling. The GLM-5.3-Flash adapter enables direct recurrence for
+2, 4, 8, 16, 32 or 64 local heads. Other head counts can still use the
+four-tap convolution if their group width is a multiple of 256.
+The [offset checks](../kda/prefill_policy.py) use positive request lengths
+after PCP gather and compaction. Both GLM builders use
+[`KdaPrefillBuffers`](../../../attention/kda_prefill.py) to stage the GDN
+schedule. For batches with empty rows GDN computes the active indices once.
+The builder transfers the compact offsets and row indices in one copy.
 HiSparse followers share the schedule and initial-state
 flags but refresh the state page indices from their own block tables. Each layer
 checks its actual prefill row count against the last offset. Standalone calls
@@ -48,8 +61,7 @@ output buffer when PIECEWISE capture is enabled.
 
 For pure prefill, including PCP, GLM passes the restored projection rows and
 the cache group's compact prefill offsets, page indices and initial-state
-flags to the TileLang convolution. The separate input projection TP path
-continues to use the AscendC convolution. `kda_strided_qkv_conv1d` reads the QKV prefix of each
+flags to the TileLang convolution. `kda_strided_qkv_conv1d` reads the QKV prefix of each
 projection row directly. Its dynamic row stride supports packed beta columns
 even when the next row starts between 32-byte boundaries.
 It applies a four-tap convolution and SiLU, updates the three history rows
@@ -80,7 +92,10 @@ Multi-request batches pass the compact host boundaries and GDN chunk indices.
 On a recurrence warmup miss, GLM uses native
 CANN chunk64 with FP32 sigmoid beta and gathers and scatters the selected pages.
 
-For B active requests and T tokens on the worker device, H is the local head count, D is 128 and P is the number of pages. Convolution requires unit inner stride, a projection row stride of at least 3HD and a channel width HD divisible by 256. History pages have contiguous rows and a page stride divisible by 16 BF16 elements. State pages are contiguous within a head and start at 32-byte aligned strides. Device metadata vectors must be contiguous. Offsets start at zero and end at T. Use valid slots and matching initial-state flags.
+For B active requests and T tokens on the worker device, H is the local head count, D is 128 and P is the number of pages. Convolution requires unit inner stride, a projection row stride of at least 3HD and a channel width HD divisible by 256. History pages have contiguous rows and a page stride divisible by 16 BF16 elements. Recurrent pages have contiguous heads. Their stride must cover at least HD² elements and be a multiple of 32 bytes. Device metadata vectors must be contiguous. Offsets start at zero and end at T. Each live request owns a unique page. In the TileLang kernels, page zero is
+reserved for dummy requests during graph capture. A null or out-of-range page
+produces zero output for its token span and leaves the cache untouched.
+Callers must still pass valid live page IDs for the CANN operators.
 
 ### Tiling and memory
 
@@ -143,7 +158,7 @@ Both JIT factories use `ascend`, `tvm_ffi` and automatic scheduling. Warmup and 
 
 ## Origin and Differences
 
-- **Origin**: GLM [chunk KDA](../../../models/glm5next/ops/kda.py) using [flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu) and the existing CANN convolution.
+- **Origin**: Ascend [chunk KDA](../../kda.py) using [flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu) and the existing CANN convolution.
 - **Differences**: The convolution reads strided projections directly and owns history updates. The recurrence uses prepared operands and updates selected pages in place. GDN owns the schedule and GLM owns PCP communication.
 
 ## Test Cases

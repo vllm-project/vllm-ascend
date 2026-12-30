@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # TileLang uses tensor constructors as PrimFunc parameter annotations.
 # mypy: disable-error-code=valid-type
-"""Read the QKV prefix of a strided GLM projection and write grouped prefill activations."""
+"""Four-tap SiLU convolution over a strided projection with three equal-width QKV groups."""
 
 from functools import cache
 from typing import NamedTuple
@@ -11,7 +11,6 @@ import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-from vllm_ascend.ops.tilelang.kda.prefill_policy import KDA_PREFILL_HEAD_DIM
 
 _TAPS = 4
 _HISTORY = _TAPS - 1
@@ -130,6 +129,26 @@ def _causal_conv1d_jit():
                                             )
                             T.copy(y[:live, :], Out[col // WIDTH, row : row + live, col % WIDTH : col % WIDTH + cols])
 
+                    elif length > 0:
+                        # Graph capture can assign several nonempty requests to the null page.
+                        with T.SimdVF():
+                            zero = T.simd.vcvt(T.simd.vdup(T.float32(0), "float32"), "bfloat16", sat=False)
+                            for i in T.Serial(rows * cols // _VECTOR):
+                                T.simd.vsts(
+                                    y[i * _VECTOR // cols, i * _VECTOR % cols], zero, dist="PK_B32", extent=_VECTOR
+                                )
+                        for i in T.Serial(T.ceildiv(channels // cols, CORES)):
+                            tile = core + i * CORES
+                            if tile < channels // cols:
+                                col = tile * cols
+                                for block in T.Serial(T.ceildiv(length, rows)):
+                                    row = start + block * rows
+                                    live = T.min(rows, end - row)
+                                    T.copy(
+                                        y[:live, :],
+                                        Out[col // WIDTH, row : row + live, col % WIDTH : col % WIDTH + cols],
+                                    )
+
         return kda_strided_qkv_conv1d
 
     return _causal_conv1d
@@ -172,7 +191,10 @@ class KdaCausalConv1d(AscendTileLangJitKernel[_ConvKey]):
         width = channels // _GROUPS
         count = slots.numel()
         if (
-            x.device != self.device
+            width <= 0
+            or tokens <= 0
+            or count == 0
+            or x.device != self.device
             or any(t.device != self.device for t in (weight, state, flags, offsets, slots))
             or x.dtype != torch.bfloat16
             or state.dtype != x.dtype
@@ -211,9 +233,9 @@ def _conv_for_device(device: torch.device) -> KdaCausalConv1d:
     return KdaCausalConv1d(device)
 
 
-def register_kda_conv_warmup(device, heads, kernel_size):
-    width = heads * KDA_PREFILL_HEAD_DIM
-    if kernel_size != _TAPS or width % _CHANNELS:
+def register_kda_conv_warmup(device, width, kernel_size):
+    """Specialize on channels per group, independent of the attention head layout."""
+    if kernel_size != _TAPS or width <= 0 or width % _CHANNELS:
         return None
     conv = _conv_for_device(device)
     conv.register_warmup(width=width)

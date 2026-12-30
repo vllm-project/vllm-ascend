@@ -9,8 +9,8 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata,
 
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
+from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
-from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
@@ -373,7 +373,7 @@ def test_glm_recoverssm_prefill_preserves_host_chunk_plan(decodes, offsets, comp
     assert len(indices) == 2 * pairs and indices[256:260] == boundary
     if not boundary:
         assert indices[-2:] == (0, 127)
-    Glm5NextKDAPrefillBuffers(3, starts.device).prepare(metadata)
+    KdaPrefillBuffers(3, starts.device).prepare(metadata)
     prefill = metadata.non_spec_prefill_metadata
     assert prefill.chunk is chunk
     assert prefill.offsets.starts == (compact or chunk.cu_seqlens_host)

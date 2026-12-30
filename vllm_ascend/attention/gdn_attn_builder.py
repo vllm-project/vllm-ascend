@@ -143,6 +143,7 @@ class GDNChunkedPrefillMetadata:
     num_decodes: int = 0
     cu_seqlens_kern: tuple[int, ...] | None = None
     keep_meta: torch.Tensor | None = None
+    active_rows_host: tuple[int, ...] | None = None
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
@@ -267,31 +268,15 @@ def _materialize_graph_query_start_loc(
     return materialized
 
 
-def _compact_empty_segments(cu_seqlens_host, initial_state, device=None):
-    """Drop zero-length segments so AscendC fwd_h/fwd_o indexing lines up.
-
-    Returns ``(cu_seqlens_kern, initial_state_kern, keep_meta)``:
-    cu_seqlens / initial_state with empty segments removed, plus a bool
-    mask (None when nothing was removed).  The compacted ``final_state``
-    must be scattered back via ``keep_meta`` (empty segments keep their
-    initial state).
-
-    When *device* is given, ``keep_meta`` is moved to that device so that
-    callers can index NPU tensors without an extra host→device sync.
-    """
-    if cu_seqlens_host is None:
-        return None, initial_state, None
-    cu = torch.tensor(cu_seqlens_host, dtype=torch.int64)
-    keep = (cu[1:] - cu[:-1]) > 0
+def _compact_empty_segments(cu_seqlens_cpu, device, *, use_row_indices):
+    """Select nonempty requests once, keeping the form consumed by this builder."""
+    keep = cu_seqlens_cpu[1:] > cu_seqlens_cpu[:-1]
     if bool(keep.all()):
-        return cu_seqlens_host, initial_state, None
-    # Compute compact cu_seqlens while keep is still on CPU (cu is CPU-only).
-    cu_kern = torch.cat([cu[:1], cu[1:][keep]]).tolist()
-    # Move keep to device only for indexing device-side tensors.
-    if device is not None:
-        keep = keep.to(device)
-    st_kern = initial_state[keep] if initial_state is not None else None
-    return cu_kern, st_kern, keep
+        return None, None, None
+    offsets = (int(cu_seqlens_cpu[0]), *cu_seqlens_cpu[1:][keep].tolist())
+    if use_row_indices:
+        return offsets, None, tuple(keep.nonzero().flatten().tolist())
+    return offsets, keep.to(device), None
 
 
 def _build_non_spec_chunked_prefill_metadata(
@@ -331,13 +316,9 @@ def _build_non_spec_chunked_prefill_metadata(
         block_indices_cumsum = prepare_chunk_indices(cu_seqlens_cpu, cumsum_chunk_size)
 
     cu_seqlens_host = tuple(cu_seqlens_cpu.to(torch.int64).reshape(-1).tolist())
-    # Pre-compute compact cu_seqlens for AscendC kernels so each layer
-    # can reuse them instead of calling _compact_empty_segments again.
-    cu_seqlens_kern, _, keep_meta = _compact_empty_segments(cu_seqlens_host, None, device=device)
-    if keep_meta is None:
-        cu_seqlens_kern = None
-    else:
-        cu_seqlens_kern = tuple(cu_seqlens_kern)
+    cu_seqlens_kern, keep_meta, active_rows_host = _compact_empty_segments(
+        cu_seqlens_cpu, device, use_row_indices=getattr(builder, "use_prefill_row_indices", False)
+    )
 
     # Use the same index builder as chunk64, with the compacted sequence IDs
     # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
@@ -379,6 +360,7 @@ def _build_non_spec_chunked_prefill_metadata(
         **device_chunk_metadata,
         cu_seqlens_kern=cu_seqlens_kern,
         keep_meta=keep_meta,
+        active_rows_host=active_rows_host,
         head_sharded_pcp=head_sharded_pcp,
     )
 

@@ -32,9 +32,9 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
 
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+    from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
     from vllm_ascend.compilation.acl_graph import UpdatableGraph
-    from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextKDAPrefillBuffers
-    from vllm_ascend.models.glm5next.ops import kda
+    from vllm_ascend.ops import kda as kda_ops
     from vllm_ascend.ops.tilelang.kda.prefill import register_kda_prefill_warmup
     from vllm_ascend.utils import weak_ref_tensor
 
@@ -53,7 +53,7 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     dt_bias = torch.randn(width, device=device) * 0.4 - 9
     state = torch.randn((5, stride), dtype=state_dtype, device=device) * 0.125
     slab = state.clone()
-    buffers = Glm5NextKDAPrefillBuffers(4, device)
+    buffers = KdaPrefillBuffers(4, device)
     batches = (
         ((0, 65, 65, 192, 192), (3, 2, 1, 0), (True, True, False, False)),
         ((0, 0, 31, 96, 192), (3, 4, 1, 2), (False, True, False, True)),
@@ -71,7 +71,7 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     def run(parts, dst, state_slab, metadata, tilelang_prefill):
         q, k, v = (part.view(1, rows, heads, dim) for part in parts)
         cache = state_slab[:, 32 : 32 + width * dim].view(5, heads, dim, dim)
-        return kda.chunk_kda(
+        return kda_ops.paged_chunk_kda(
             q,
             k,
             v,
@@ -110,7 +110,10 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     for batch_idx, (starts, slots, flags) in enumerate(batches):
         offsets = torch.tensor(starts, dtype=torch.int32)
         chunk = _build_non_spec_chunked_prefill_metadata(
-            SimpleNamespace(build_chunk32_host_metadata=False), offsets, device, build_device_metadata=False
+            SimpleNamespace(build_chunk32_host_metadata=False, use_prefill_row_indices=True),
+            offsets,
+            device,
+            build_device_metadata=False,
         )
         metadata = buffers.prepare(
             SimpleNamespace(
@@ -140,13 +143,13 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
         if batch_idx == 0:
             # Contiguous projections keep a small batch on the CANN queue with raw BF16 beta.
             queued_state = state.clone()
-            with patch.object(kda, "run_chunk_kda", wraps=kda.run_chunk_kda) as queued:
+            with patch.object(kda_ops, "run_chunk_kda", wraps=kda_ops.run_chunk_kda) as queued:
                 queued_output = run(tuple(t.contiguous() for t in parts), None, queued_state, metadata, prefill)
             assert queued.call_args.kwargs["use_beta_sigmoid_in_kernel"]
             torch.testing.assert_close((queued_output, queued_state), (expected_output, expected_state), rtol=0, atol=0)
         context.attn_metadata[layer_name] = metadata
         with (
-            patch.object(kda, "run_chunk_kda", side_effect=AssertionError("TileLang fell back to CANN")),
+            patch.object(kda_ops, "run_chunk_kda", side_effect=AssertionError("TileLang fell back to CANN")),
             override_forward_context(context),
         ):
             if batch_idx == 0:
@@ -179,7 +182,7 @@ def test_kda_prefill_conv_history(compilations):
     torch.npu.set_device(device)
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        convolve = register_kda_conv_warmup(device, 8, 4)
+        convolve = register_kda_conv_warmup(device, 8 * 128, 4)
     assert convolve is not None
     registry.warmup()
     assert compilations.call_count == 1

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AscendC short convolution for GLM prefill, decode and MTP verification."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from fla_npu.ops.ascendc import causal_conv1d_fn, causal_conv1d_update
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -9,7 +11,37 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 
+if TYPE_CHECKING:
+    from vllm_ascend.attention.kda_prefill import KdaPrefillMetadata
+    from vllm_ascend.ops.kda import KdaPrefillKernels
+
 _QKV_GROUPS = 3
+
+
+def prefill_qkv(
+    x, weight, state, metadata: "KdaPrefillMetadata", kernels: "KdaPrefillKernels", *, pure_prefill: bool
+) -> tuple[torch.Tensor, ...]:
+    """Return three token-major views, regardless of which stage produced grouped QKV."""
+    if pure_prefill and kernels.conv is not None:
+        grouped = kernels.conv(
+            x, weight, state, metadata.has_initial_state, metadata.query_start_loc, metadata.state_indices
+        )
+        if grouped is not None:
+            return grouped.unbind(0)
+
+    conv = metadata.causal_conv1d
+    split_qkv = kernels.recurrence is not None
+    output = causal_conv1d(
+        x,
+        weight,
+        state,
+        conv.query_start_loc,
+        conv.cache_indices,
+        run_mode=0,
+        initial_state_mode=conv.initial_state_mode,
+        split_qkv=split_qkv,
+    )
+    return output.unbind(0) if split_qkv else output.chunk(_QKV_GROUPS, dim=-1)
 
 
 def causal_conv1d(
