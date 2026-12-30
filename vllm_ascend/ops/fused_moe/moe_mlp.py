@@ -59,6 +59,7 @@ def apply_moe_mlp(
 
     # When LoRA adapter is used in quantized weight, use individual lora impl.
     use_unfused_for_lora = False
+    has_quant_lora_backend = False
     lora_context = mlp_compute_input.lora_context
     if mlp_compute_input.quant.is_quant and lora_context is not None:
         from vllm_ascend.lora.fused_moe import (
@@ -66,6 +67,7 @@ def apply_moe_mlp(
             reset_lora_indices,
             should_use_unfused_quant_moe_for_lora,
         )
+        from vllm_ascend.lora.quant_moe import has_quant_moe_lora_impl
 
         if has_lora(lora_context):
             from vllm_ascend.lora.quant_moe import quant_apply_mlp_with_moe_lora
@@ -74,13 +76,14 @@ def apply_moe_mlp(
                 mlp_compute_input=mlp_compute_input,
                 quant_method=quant_method,
             )
+        has_quant_lora_backend = has_quant_moe_lora_impl(mlp_compute_input.quant.quant_type)
         use_unfused_for_lora = should_use_unfused_quant_moe_for_lora(
             lora_context,
             mlp_compute_input.quant.quant_type,
         )
 
     try:
-        if use_unfused_for_lora and mlp_compute_input.hidden_states.shape[0] == 0:
+        if has_quant_lora_backend and mlp_compute_input.hidden_states.shape[0] == 0:
             from vllm_ascend.lora.quant_moe import empty_quant_moe_lora_output
 
             return empty_quant_moe_lora_output(mlp_compute_input, quant_method), maybe_record_event()

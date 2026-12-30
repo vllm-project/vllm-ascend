@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config_or_none
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.fused_moe import (
@@ -38,13 +40,21 @@ from vllm_ascend.lora.fused_moe import (
     moe_lora_apply_w13,
     reset_lora_indices,
 )
+from vllm_ascend.lora.lora_ops import bgmv_expand_slice, bgmv_shrink
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 
 QuantMoELoRAApply: TypeAlias = Callable[["MoEMlpComputeInput", Any], tuple[torch.Tensor, "torch.npu.Event | None"]]
 QuantMoELoRAActivationValidator: TypeAlias = Callable[[torch.Tensor, torch.Tensor | None], None]
+
+_FUSED_W13_TRITON_RANKS = (1, 2, 4, 8, 16)
+_FUSED_W13_MAX_INTER_SIZE = 2048
+_FUSED_W13_MAX_INTER_RANK_ELEMS = 16384
+_FUSED_W13_MAX_EST_TOKENS = 160
+_FUSED_W13_MAX_LOCAL_EXPERTS = 512
 
 
 @dataclass(frozen=True)
@@ -133,6 +143,197 @@ def validate_quant_moe_lora_activation_input(
     impl = _get_quant_moe_lora_impl(quant_type)
     if impl.validate_activation_input is not None:
         impl.validate_activation_input(hidden_states, dynamic_scale)
+
+
+def _next_pow2(value: int) -> int:
+    return 1 << (max(value, 1) - 1).bit_length()
+
+
+def _is_standard_silu_activation(activation: object) -> bool:
+    act_name = getattr(activation, "value", activation)
+    return activation in (None, MoEActivation.SILU) or act_name == "silu"
+
+
+def _has_default_punica_moe_ops(punica_wrapper: object) -> bool:
+    """Guard fused paths against unit-test monkeypatches of BGMV hooks."""
+    if punica_wrapper is None or getattr(punica_wrapper, "_use_torch_ops", False):
+        return False
+    cur_shrink = getattr(punica_wrapper, "bgmv_shrink", None)
+    cur_expand = getattr(punica_wrapper, "bgmv_expand_slice", None)
+    from vllm_ascend.lora import triton_ops
+
+    return cur_shrink in (bgmv_shrink, triton_ops.bgmv_shrink) and cur_expand in (
+        bgmv_expand_slice,
+        triton_ops.bgmv_expand_slice,
+    )
+
+
+def _ensure_w13_triton_op() -> None:
+    if not hasattr(torch.ops.vllm, "moe_lora_w13_fused_swiglu_quant"):
+        import vllm_ascend.ops.triton.moe_lora_w13  # noqa: F401
+
+
+def _is_w13_triton_device_ready(tensor: torch.Tensor) -> bool:
+    return (
+        HAS_TRITON
+        and tensor.device.type == "npu"
+        and get_ascend_device_type() in (AscendDeviceType.A2, AscendDeviceType.A3)
+    )
+
+
+def _try_fused_w13_swiglu_quant(
+    lora_context: Any,
+    hidden_states: torch.Tensor,
+    gate_up_out: torch.Tensor,
+    lora_routing: tuple[torch.Tensor, torch.Tensor],
+    group_list: object,
+    group_list_type: int,
+    swiglu_limit: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fuse w13 LoRA shrink+expand + SwiGLU + dynamic INT8 quant into 1 48-AIV Triton launch."""
+    if lora_context is None or not _is_w13_triton_device_ready(hidden_states):
+        return None
+    if bool(getattr(lora_context, "fully_sharded", False)) and getattr(lora_context, "tp_size", 1) > 1:
+        return None
+    punica_wrapper = getattr(lora_context, "punica_wrapper", None)
+    if not _has_default_punica_moe_ops(punica_wrapper):
+        return None
+
+    if not (
+        hidden_states.ndim == 2
+        and gate_up_out.ndim == 2
+        and hidden_states.is_contiguous()
+        and gate_up_out.is_contiguous()
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and gate_up_out.dtype in (torch.bfloat16, torch.float16)
+        and isinstance(group_list, torch.Tensor)
+        and group_list.ndim == 1
+        and group_list.is_contiguous()
+        and group_list.device == gate_up_out.device
+        and group_list.dtype in (torch.int32, torch.int64)
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() <= _FUSED_W13_MAX_LOCAL_EXPERTS
+    ):
+        return None
+
+    num_rows, hidden_size = hidden_states.shape
+    full_width = gate_up_out.shape[1]
+    if num_rows == 0 or gate_up_out.shape[0] != num_rows or (full_width & 1) != 0:
+        return None
+    inter_size = full_width // 2
+    if inter_size <= 0 or inter_size > _FUSED_W13_MAX_INTER_SIZE:
+        return None
+
+    # Keep large prefill batches on the native Cube/BGMV path so 48-AIV vector loops never slow TTFT.
+    top_k = max(int(getattr(lora_context, "top_k", 1) or 1), 1)
+    est_tokens = (num_rows + top_k - 1) // top_k
+    if est_tokens > _FUSED_W13_MAX_EST_TOKENS:
+        return None
+
+    w13_a = getattr(lora_context, "w13_lora_a_stacked", None)
+    w13_b = getattr(lora_context, "w13_lora_b_stacked", None)
+    adapter_enabled = getattr(lora_context, "adapter_enabled", None)
+    if not (
+        isinstance(w13_a, tuple)
+        and isinstance(w13_b, tuple)
+        and len(w13_a) == len(w13_b)
+        and len(w13_a) in (1, 2)
+        and isinstance(adapter_enabled, torch.Tensor)
+    ):
+        return None
+
+    a0_raw = w13_a[0]
+    b0_raw = w13_b[0]
+    if not (
+        isinstance(a0_raw, torch.Tensor)
+        and isinstance(b0_raw, torch.Tensor)
+        and a0_raw.ndim == 4
+        and b0_raw.ndim == 4
+        and a0_raw.is_contiguous()
+        and b0_raw.is_contiguous()
+        and a0_raw.shape[-1] == hidden_size
+        and a0_raw.dtype == hidden_states.dtype
+        and b0_raw.dtype == gate_up_out.dtype
+    ):
+        return None
+
+    rank = int(a0_raw.shape[-2])
+    if (
+        rank not in _FUSED_W13_TRITON_RANKS
+        or int(b0_raw.shape[-1]) != rank
+        or max(64, _next_pow2(inter_size)) * rank > _FUSED_W13_MAX_INTER_RANK_ELEMS
+    ):
+        return None
+
+    experts_a = int(a0_raw.shape[1])
+    experts_b = int(b0_raw.shape[1])
+    if len(w13_a) == 1:
+        if int(b0_raw.shape[-2]) != full_width:
+            return None
+        a0_flat = a0_raw.view(-1, rank, hidden_size)
+        a1_flat = a0_flat
+        b_full = b0_raw.view(-1, full_width, rank)
+        b0_flat = b_full[:, :inter_size, :]
+        b1_flat = b_full[:, inter_size:, :]
+        shared_a = True
+    else:
+        a1_raw = w13_a[1]
+        b1_raw = w13_b[1]
+        if not (
+            isinstance(a1_raw, torch.Tensor)
+            and isinstance(b1_raw, torch.Tensor)
+            and a1_raw.shape == a0_raw.shape
+            and b1_raw.shape == b0_raw.shape
+            and a1_raw.is_contiguous()
+            and b1_raw.is_contiguous()
+            and a1_raw.dtype == hidden_states.dtype
+            and b1_raw.dtype == gate_up_out.dtype
+            and int(b0_raw.shape[-2]) == inter_size
+        ):
+            return None
+        a0_flat = a0_raw.view(-1, rank, hidden_size)
+        a1_flat = a1_raw.view(-1, rank, hidden_size)
+        b0_flat = b0_raw.view(-1, inter_size, rank)
+        b1_flat = b1_raw.view(-1, inter_size, rank)
+        shared_a = a0_flat.data_ptr() == a1_flat.data_ptr()
+
+    expert_per_row, lora_per_row = lora_routing
+    if expert_per_row.numel() != num_rows or lora_per_row.numel() != num_rows:
+        return None
+
+    num_experts = max(experts_a, experts_b)
+    expert_idx = expert_per_row.view(-1).to(torch.long)
+    lora_map = lora_per_row.view(-1).to(torch.long)
+    lora_idx_safe = lora_map.clamp(min=0)
+    enabled = (lora_map >= 0) & adapter_enabled[lora_idx_safe].bool()
+    combined_idx = torch.where(
+        enabled,
+        lora_idx_safe * num_experts + expert_idx,
+        torch.full_like(lora_map, -1),
+    ).contiguous()
+    shrink_idx = expand_idx = combined_idx
+    if experts_a != experts_b:
+        shared_idx = torch.where(enabled, lora_idx_safe, -1).contiguous()
+        if experts_a == 1:
+            shrink_idx = shared_idx
+        else:
+            expand_idx = shared_idx
+
+    _ensure_w13_triton_op()
+    return torch.ops.vllm.moe_lora_w13_fused_swiglu_quant(
+        hidden_states,
+        gate_up_out,
+        a0_flat,
+        a1_flat,
+        b0_flat,
+        b1_flat,
+        shrink_idx,
+        expand_idx,
+        group_list,
+        int(group_list_type),
+        float(swiglu_limit),
+        shared_a,
+    )
 
 
 def _validate_dynamic_int8_activations(
@@ -240,26 +441,45 @@ def _apply_dynamic_int8_moe_lora(
             lora_context,
             group_list=mlp_compute_input.group_list,
         )
-    moe_lora_apply_w13(
-        lora_context,
-        gate_up_out=gate_up_out,
-        hidden_states=hidden_states,
-        lora_routing=lora_routing,
-    )
-
-    activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
-    if mlp_compute_input.topk_scales is not None:
-        activated *= mlp_compute_input.topk_scales
-
-    if is_w4a8:
-        quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
-    else:
-        quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
-            hidden_states=activated,
-            dynamic_scale=None,
-            act_quant_type=torch.int8,
-            use_mxfp_quant=False,
+    fused_w13_result = None
+    if (
+        (not is_w4a8 or getattr(quant_method, "act_quant_type", torch.int8) == torch.int8)
+        and mlp_compute_input.topk_scales is None
+        and _is_standard_silu_activation(mlp_compute_input.activation)
+    ):
+        fused_w13_result = _try_fused_w13_swiglu_quant(
+            lora_context,
+            hidden_states,
+            gate_up_out,
+            lora_routing,
+            mlp_compute_input.group_list,
+            int(mlp_compute_input.group_list_type),
+            float(mlp_compute_input.swiglu_limit or 0.0),
         )
+
+    if fused_w13_result is not None:
+        activated, quantized_activated, activated_scale = fused_w13_result
+    else:
+        moe_lora_apply_w13(
+            lora_context,
+            gate_up_out=gate_up_out,
+            hidden_states=hidden_states,
+            lora_routing=lora_routing,
+        )
+
+        activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
+        if mlp_compute_input.topk_scales is not None:
+            activated *= mlp_compute_input.topk_scales
+
+        if is_w4a8:
+            quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
+        else:
+            quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
+                hidden_states=activated,
+                dynamic_scale=None,
+                act_quant_type=torch.int8,
+                use_mxfp_quant=False,
+            )
 
     before_gmm2_evt = maybe_record_event()
     if is_w4a8:

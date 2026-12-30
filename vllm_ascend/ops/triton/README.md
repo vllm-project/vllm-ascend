@@ -114,6 +114,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [engram_hash.py](engram_hash.py) | Model/attention primitive or shared utility |
 | [engram_lookup.py](engram_lookup.py) | Model/attention primitive or shared utility |
 | [eplb.py](eplb.py) | Distributed [EPLB mapping and load recording](docs/eplb.md) |
+| [moe_lora_w13.py](moe_lora_w13.py) | Quantized MoE LoRA [fused w13 shrink/expand + SwiGLU + dynamic INT8 quant](docs/moe_lora_w13.md) |
 | [fla/chunk.py](fla/chunk.py) | Linear attention |
 | [fla/chunk_delta_h.py](fla/chunk_delta_h.py) | Linear attention |
 | [fla/chunk_delta_hupdate.py](fla/chunk_delta_hupdate.py) | Linear attention |

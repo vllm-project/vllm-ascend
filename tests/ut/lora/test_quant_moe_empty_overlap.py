@@ -2,6 +2,7 @@
 """Check empty-rank LoRA milestones and EP output dtype symmetry."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +33,7 @@ QM_MOD, MLP_MOD = "vllm_ascend.lora.quant_moe", "vllm_ascend.ops.fused_moe.moe_m
 def test_mixed_dtype_ep_output_dtype_matches_across_all_quadrants(qt, act_dt, sc_dt, exp_dt, active, n_tok) -> None:
     """Active/inactive x empty/nonempty EP ranks must emit identical dtype before AlltoAllV."""
     cls = AscendW8A8DynamicFusedMoEMethod if qt == QuantType.W8A8 else AscendW4A8DynamicFusedMoEMethod
-    qm = cls.__new__(cls)
+    qm: Any = cls.__new__(cls)
     qm.use_expert_weight_list = False
     if qt == QuantType.W4A8:
         qm.is_per_channel_weight = True
@@ -66,6 +67,12 @@ def test_mixed_dtype_ep_output_dtype_matches_across_all_quadrants(qt, act_dt, sc
     dq = lambda h, *a, **k: (torch.zeros(h.shape, dtype=torch.int8), torch.ones(h.shape[0]))
     with (
         patch(f"{QM_MOD}._EXTRA_CTX", SimpleNamespace(moe_comm_type=MoECommType.ALLTOALL)),
+        patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_dynamic._EXTRA_CTX",
+            SimpleNamespace(moe_comm_type=MoECommType.ALLTOALL),
+        ),
+        patch("vllm_ascend.quantization.methods.w8a8.w8a8_dynamic.HAS_TRITON", False),
+        patch("vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant", return_value=False),
         patch(f"{QM_MOD}.get_current_vllm_config_or_none", return_value=None),
         patch(f"{MLP_MOD}.maybe_record_event", return_value="evt"),
         patch("torch_npu.npu_dynamic_quant", side_effect=dq, create=True),

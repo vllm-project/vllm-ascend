@@ -536,15 +536,31 @@ class TestApplyMoeMlp(unittest.TestCase):
             quant=MoEQuantParams(quant_type=QuantType.W8A8),
             lora_context=SimpleNamespace(),
         )
+        # Non-capturing no-adapter batches restore the fused apply_gmm1_act_quant path.
         with (
             patch("vllm_ascend.lora.fused_moe.has_lora", return_value=False),
+            patch("vllm_ascend.lora.fused_moe.is_npu_stream_capturing", return_value=False),
             patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as mock_lora,
             patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
-            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="silu_out", create=True),
         ):
             out, _ = apply_moe_mlp(wrapped_input, quant_method)
 
         self.assertEqual(out, "final_out")
+        mock_lora.assert_not_called()
+        quant_method.apply_gmm1_act_quant.assert_called_once_with(wrapped_input)
+        quant_method.apply_gmm1.assert_not_called()
+
+        # During ACLGraph capture, wrapped quantized MoE stays on the unfused BF16 boundary.
+        quant_method.apply_gmm1_act_quant.reset_mock()
+        with (
+            patch("vllm_ascend.lora.fused_moe.has_lora", return_value=False),
+            patch("vllm_ascend.lora.fused_moe.is_npu_stream_capturing", return_value=True),
+            patch("vllm_ascend.lora.quant_moe.quant_apply_mlp_with_moe_lora") as mock_lora,
+            patch(f"{MOE_MLP}.torch.npu.current_stream", MagicMock()),
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="silu_out", create=True),
+        ):
+            out_cap, _ = apply_moe_mlp(wrapped_input, quant_method)
+        self.assertEqual(out_cap, "final_out")
         mock_lora.assert_not_called()
         quant_method.apply_gmm1_act_quant.assert_not_called()
         quant_method.apply_gmm1.assert_called_once_with(wrapped_input)

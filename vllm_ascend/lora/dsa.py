@@ -21,6 +21,15 @@ def is_lora_wrapped(linear: Any) -> bool:
     return isinstance(linear, BaseLayerWithLoRA)
 
 
+def is_npu_stream_capturing() -> bool:
+    """Return True only when an NPU stream is genuinely capturing an ACLGraph."""
+    npu = getattr(torch, "npu", None)
+    fn = getattr(npu, "is_current_stream_capturing", None)
+    if not callable(fn):
+        return False
+    return fn() is True
+
+
 def layer_has_active_lora_delta(layer: Any, *, default_without_punica: bool = False) -> bool:
     """Return whether a LoRA-wrapped layer owes a delta for the current batch."""
     if not is_lora_wrapped(layer):
@@ -29,6 +38,15 @@ def layer_has_active_lora_delta(layer: Any, *, default_without_punica: bool = Fa
     if pw is None:
         return default_without_punica
     return not getattr(pw, "no_lora", False)
+
+
+def layer_needs_lora_path(layer: Any) -> bool:
+    """Return whether a wrapped layer must stay on the LoRA path for this step."""
+    if not is_lora_wrapped(layer):
+        return False
+    if is_npu_stream_capturing():
+        return True
+    return layer_has_active_lora_delta(layer, default_without_punica=True)
 
 
 def apply_dsa_wo_a_lora_delta(
@@ -76,10 +94,24 @@ def assert_dsa_wo_b_oproj_tp_supported(wo_b: Any) -> None:
 
 
 def dsa_prolog_uses_lora(attn_or_impl: Any) -> bool:
-    """True when Q/KV or indexer prolog projections owe an adapter delta."""
+    """True when Q/KV or indexer prolog projections are wrapped with LoRA."""
     idx = getattr(attn_or_impl, "indexer", None)
     return any(is_lora_wrapped(getattr(attn_or_impl, a, None)) for a in ("wq_a", "wq_b", "wkv")) or any(
         is_lora_wrapped(getattr(idx, a, None)) for a in ("wq_b", "weights_proj")
+    )
+
+
+def dsa_prolog_has_active_lora(attn_or_impl: Any) -> bool:
+    """True when Q/KV or indexer prolog projections need LoRA execution on this step."""
+    if is_npu_stream_capturing():
+        return dsa_prolog_uses_lora(attn_or_impl)
+    idx = getattr(attn_or_impl, "indexer", None)
+    return any(
+        layer_has_active_lora_delta(getattr(attn_or_impl, a, None), default_without_punica=True)
+        for a in ("wq_a", "wq_b", "wkv")
+    ) or any(
+        layer_has_active_lora_delta(getattr(idx, a, None), default_without_punica=True)
+        for a in ("wq_b", "weights_proj")
     )
 
 

@@ -37,6 +37,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
+from vllm_ascend.lora.dsa import is_npu_stream_capturing, layer_has_active_lora_delta
 from vllm_ascend.lora.fused_moe import has_lora, has_wrapped_shared_expert_lora
 from vllm_ascend.ops.activation import AscendSiluAndMul
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -806,8 +807,23 @@ class AscendSharedExperts:
 
     @property
     def _force_lora_linear_path(self) -> bool:
-        """Keep wrapped shared-expert linears on ``LINEAR_WRAPPER`` for base/LoRA numeric parity."""
+        """Whether any shared-expert linear is wrapped with LoRA."""
         return has_wrapped_shared_expert_lora(getattr(self, "layer", None))
+
+    @property
+    def _needs_lora_linear_path(self) -> bool:
+        """Keep wrapped shared-expert linears on ``LINEAR_WRAPPER`` only when LoRA is active or capturing."""
+        if not self._force_lora_linear_path:
+            return False
+        if is_npu_stream_capturing():
+            return True
+        if self.lora_context is not None:
+            return has_lora(self.lora_context)
+        layer = getattr(self, "layer", None)
+        return any(
+            layer_has_active_lora_delta(getattr(layer, attr, None), default_without_punica=True)
+            for attr in ("gate_up_proj", "down_proj", "expert_gate")
+        )
 
     def set_lora_context(self, lora_context) -> None:
         self.lora_context = lora_context
@@ -1183,7 +1199,7 @@ class AscendSharedExperts:
         if (
             not self.multistream_overlap
             or has_lora(self.lora_context)
-            or getattr(self, "_force_lora_linear_path", False)
+            or getattr(self, "_needs_lora_linear_path", False)
         ):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
@@ -1536,7 +1552,7 @@ class AscendSharedExperts:
         the generic wrapper path. Active LoRA uses the wrapper path to
         preserve its adapters.
         """
-        if has_lora(self.lora_context) or getattr(self, "_force_lora_linear_path", False):
+        if has_lora(self.lora_context) or getattr(self, "_needs_lora_linear_path", False):
             return SharedExpertMLPPath.LINEAR_WRAPPER
         has_quantized_shared = hasattr(self.layer.gate_up_proj, "weight_scale") and hasattr(
             self.layer.down_proj, "weight_scale"

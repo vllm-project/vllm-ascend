@@ -58,7 +58,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
 from vllm_ascend.distributed.parallel_state import get_otp_group
 from vllm_ascend.lora.dsa import (
     assert_dsa_wo_b_oproj_tp_supported,
+    dsa_prolog_has_active_lora,
     is_lora_wrapped,
+    layer_needs_lora_path,
     project_dsa_wo_a_with_lora,
 )
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
@@ -2227,12 +2229,21 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         self.attn_sink = kwargs["attn_sink"]
 
         ascend_config = get_ascend_config()
-        # Main and indexer compressors share Punica's shrink buffer. Their
-        # adapter projections must finish sequentially instead of overlapping
-        # on the main and auxiliary DSA streams.
-        self.multistream_dsv4_dsa_overlap = (
-            ascend_config.multistream_dsv4_dsa_overlap and self.vllm_config.lora_config is None
-        )
+        # Multi-stream overlap is gated dynamically per step via ``_overlap_enabled``
+        # so no-adapter eager batches retain full overlap while active-LoRA or
+        # graph-capture steps serialize onto the main stream.
+        self.multistream_dsv4_dsa_overlap = ascend_config.multistream_dsv4_dsa_overlap
+
+    def _overlap_enabled(self) -> bool:
+        """Allow multi-stream DSA overlap when no LoRA adapter is active on this step."""
+        if not self.multistream_dsv4_dsa_overlap:
+            return False
+        if getattr(self.vllm_config, "lora_config", None) is None:
+            return True
+        dp_size = int(getattr(getattr(self.vllm_config, "parallel_config", None), "data_parallel_size", 1) or 1)
+        if dp_size > 1:
+            return False
+        return not dsa_prolog_has_active_lora(self)
 
     def _write_kv_cache(self, cache, kv, slot_mapping, *, quantize: bool):
         if self.turboquant is not None:
@@ -2552,8 +2563,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         share_hs_quant = (
             _is_w8a8_dynamic(self.wq_a)
             and _is_w8a8_dynamic(self.wkv)
-            and not is_lora_wrapped(self.wq_a)
-            and not is_lora_wrapped(self.wkv)
+            and not layer_needs_lora_path(self.wq_a)
+            and not layer_needs_lora_path(self.wkv)
         )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
@@ -2570,7 +2581,11 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
         # q
         indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
-        if _is_w8a8_dynamic(self.wq_b) and not is_lora_wrapped(self.wq_b) and not is_lora_wrapped(indexer_wq_b):
+        if (
+            _is_w8a8_dynamic(self.wq_b)
+            and not layer_needs_lora_path(self.wq_b)
+            and not layer_needs_lora_path(indexer_wq_b)
+        ):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )
@@ -2822,7 +2837,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             overlap_plan = IndexerOverlapPlan(
                 compute_attention_compressed_kv=compute_attention_compressed_kv,
                 scatter_attention_compressed_kv=scatter_attention_compressed_kv,
-                aux_stream=dsv4_dsa_overlap_stream() if self.multistream_dsv4_dsa_overlap else None,
+                aux_stream=dsv4_dsa_overlap_stream() if self._overlap_enabled() else None,
             )
             return self.indexer(
                 hidden_states=hidden_states,
@@ -2864,9 +2879,10 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         cache_is_prepared: bool = False,
         prepared_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
     ) -> torch.Tensor:
+        use_overlap = self._overlap_enabled()
         # DSA PCP sets cache_is_prepared after global cache updates and forces
         # single-stream attention because there is no local KV update to overlap.
-        if cache_is_prepared and self.multistream_dsv4_dsa_overlap:
+        if cache_is_prepared and use_overlap:
             raise RuntimeError("Prepared DSA caches require single-stream attention.")
 
         (
@@ -2895,7 +2911,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         ori_win_right = 0 if swa_req_metadata.ori_win_right is None else swa_req_metadata.ori_win_right
 
         compressor_tail_fn = None
-        if self.multistream_dsv4_dsa_overlap and self.compress_ratio > 1:
+        if use_overlap and self.compress_ratio > 1:
             compressor = self.compressor
             tail_compressor_metadata = layer_metadata.compressor
             assert compressor is not None
@@ -2912,7 +2928,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             assert cache_is_prepared
             q, qr, qr_pertoken_scale = prepared_query
             compressor_overlap_output = None
-        elif self.multistream_dsv4_dsa_overlap:
+        elif use_overlap:
             q, qr, qr_pertoken_scale, compressor_overlap_output = self._mla_prolog_multistream(
                 hidden_states,
                 cos,

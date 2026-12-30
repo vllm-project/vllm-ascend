@@ -54,7 +54,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.lora.dsa import dsa_prolog_uses_lora
+from vllm_ascend.lora.dsa import dsa_prolog_has_active_lora
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
     LONG_KV_INT8_QUANT_GROUP_SIZE,
@@ -459,15 +459,15 @@ class AscendDSAV41Impl:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
     def _overlap_enabled(self, attn) -> bool:
-        """Multi-stream overlap reads ``weight`` directly, so adapters disable it."""
-        return self.multistream_dsv4_dsa_overlap and not dsa_prolog_uses_lora(attn)
+        """Multi-stream overlap reads ``weight`` directly, so active adapters disable it."""
+        return self.multistream_dsv4_dsa_overlap and not dsa_prolog_has_active_lora(attn)
 
     def _use_fused_prologue_qw(self, attn) -> bool:
         """True when main Q and indexer can share pre-quantized MXFP8 ``qr``."""
         return (
             self.role.is_index_source
             and getattr(getattr(attn, "indexer", None), "fused_prologue_qw", None) is not None
-            and not dsa_prolog_uses_lora(attn)
+            and not dsa_prolog_has_active_lora(attn)
         )
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):

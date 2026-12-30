@@ -47,6 +47,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.device_config import is_310p
+from vllm_ascend.lora.dsa import is_npu_stream_capturing
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import vllm_version_is
 
@@ -68,8 +69,10 @@ def has_lora(lora_context) -> bool:
 
 
 def should_use_unfused_quant_moe_for_lora(lora_context, quant_type) -> bool:
-    """Keep wrapped quantized MoE layers on their unfused BF16 boundary across capture and eager."""
+    """Keep wrapped quantized MoE layers on their unfused BF16 boundary when LoRA is active, capturing, or DP>1."""
     if lora_context is None:
+        return False
+    if not has_lora(lora_context) and not is_npu_stream_capturing() and getattr(lora_context, "dp_size", 1) <= 1:
         return False
     from vllm_ascend.lora.quant_moe import has_quant_moe_lora_impl
 

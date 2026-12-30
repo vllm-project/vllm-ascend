@@ -601,6 +601,17 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )[0]
         if mlp_compute_input.lora_context is None:
             dispose_tensor(mlp_compute_input.hidden_states)
+        else:
+            from vllm_ascend.lora.dsa import is_npu_stream_capturing
+
+            pw = getattr(mlp_compute_input.lora_context, "punica_wrapper", None)
+            if (
+                pw is not None
+                and getattr(pw, "no_lora", False)
+                and not is_npu_stream_capturing()
+                and getattr(mlp_compute_input.lora_context, "dp_size", 1) <= 1
+            ):
+                dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
