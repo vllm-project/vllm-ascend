@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash import attention_ops
@@ -315,3 +316,20 @@ def test_c8_graph_admission_refreshes_recycled_pages_and_scales(block_size, num_
         graph.replay()
         assert torch.equal(pages.view(torch.uint8).cpu(), expected.view(torch.uint8).cpu())
         assert torch.equal(scales.cpu(), reference.cpu())
+
+
+def test_paged_candidates_varying_batch():
+    budget, ratio = select_indexpool_ops.BUDGET, select_indexpool_ops.RATIO
+    tail = (budget + 1) * ratio
+    with assert_same_kernel(select_indexpool_ops._mask_paged_indexer_groups, 3):
+        for batch in (2, 4, 8):
+            groups = torch.full((batch, 2, budget), -1, dtype=torch.int32)
+            groups[:, 1, :3] = torch.tensor([3, budget + 1, 1])
+            visible = torch.tensor([-1, tail + 1]).repeat(batch, 1)
+            actual = select_indexpool_ops.paged_indexer_candidates(groups.npu(), visible.npu(), budget + 2)
+            expected = torch.full((batch, 2, tail), -1, dtype=torch.int64)
+            # Sorted history, excluding the current group, followed by its partial tail.
+            expected[:, 1, :ratio] = torch.arange(ratio, 2 * ratio)
+            expected[:, 1, ratio : 2 * ratio] = torch.arange(3 * ratio, 4 * ratio)
+            expected[:, 1, budget * ratio : budget * ratio + 2] = torch.tensor([tail, tail + 1])
+            torch.testing.assert_close(actual.cpu(), expected)

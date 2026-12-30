@@ -170,7 +170,7 @@ def apply_penalties(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_requests", "num_token_blocks"])
 def _bincount_kernel(
     expanded_idx_mapping_ptr,
     all_token_ids_ptr,
@@ -215,7 +215,7 @@ def _bincount_kernel(
                 )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_requests"])
 def _pack_prompt_bin_mask_kernel(
     expanded_idx_mapping_ptr,
     prompt_flag_words_ptr,

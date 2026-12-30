@@ -161,7 +161,6 @@ def dequantize_fetched_engram_mxfp8(
         scales,
         indices,
         output,
-        tokens,
         values.stride(0),
         scales.stride(0),
         indices.stride(0),

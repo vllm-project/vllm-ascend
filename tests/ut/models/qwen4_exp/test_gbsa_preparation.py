@@ -87,11 +87,14 @@ class _Language:
 
 
 class _Kernel:
-    def __init__(self, function, language):
+    def __init__(self, function, language, launches=None):
         self.function, self.language = function, language
+        self.launches = launches
 
     def __getitem__(self, grid):
         def launch(*args, **kwargs):
+            if self.launches is not None:
+                self.launches.append(kwargs)
             kwargs.pop("num_warps")
             pointers = []
             for argument in args:
@@ -108,7 +111,7 @@ class _Kernel:
         return launch
 
 
-def load_cpu_preparation():
+def load_cpu_preparation(*, launches=None):
     source = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/triton/qwen4_exp/gbsa_input_preparation.py"
     module = ast.parse(source.read_text())
     module.body = [node for node in module.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
@@ -124,7 +127,7 @@ def load_cpu_preparation():
     }
     exec(compile(module, str(source), "exec"), namespace)
     for name in ("_copy_qsa_compact_rows_kernel", "_prepare_qsa_gbsa_rows_kernel"):
-        namespace[name] = _Kernel(namespace[name], language)
+        namespace[name] = _Kernel(namespace[name], language, launches)
     return namespace["prepare_qsa_gbsa_inputs"]
 
 
@@ -259,16 +262,21 @@ def test_pack_wide_positions_and_strided_buffers(dtype):
         torch.testing.assert_close(storage, expected, rtol=0, atol=0)
 
 
-def test_request_layout_reuses_pages_and_preserves_per_token_tail():
-    prepare = load_cpu_preparation()
+@pytest.mark.parametrize("columns,table_block", [(1, 1), (6, 8)])
+def test_request_layout_reuses_pages_and_preserves_per_token_tail(columns, table_block):
+    launches = []
+    prepare = load_cpu_preparation(launches=launches)
     positions = torch.tensor([3, 4, 5, 7, 8])
     lengths = torch.tensor([6, 9], dtype=torch.int32)
     requests = torch.tensor([0, 0, 0, 1, 1])
     boundaries = torch.tensor([0, 3, 5], dtype=torch.int64)
-    table = torch.tensor([[17], [3]], dtype=torch.int32)
+    table = torch.tensor([[17], [3]], dtype=torch.int32) + torch.arange(columns, dtype=torch.int32)
     indices = torch.tensor([[0, 1, -1, -1, -1]] * 5)
     old = prepare(indices, positions, lengths, requests, table, 1)
     idx, count, kv_lens, cu_q, pages = prepare(indices, positions, lengths, requests, table, 1, boundaries)
     torch.testing.assert_close(idx, old[0])
     torch.testing.assert_close(count, old[1])
     assert kv_lens is lengths and cu_q is boundaries and pages is table
+    torch.testing.assert_close(old[-1], table[requests])
+    # Only the flat layout copies pages and needs a width-dependent vector.
+    assert [launch["TABLE_BLOCK"] for launch in launches] == [table_block, 1]

@@ -343,7 +343,6 @@ def _engram_fetched_mxfp8_dequant_kernel(
     scales_ptr,
     indices_ptr,
     output_ptr,
-    tokens,
     values_stride_t,
     scales_stride_t,
     indices_stride_t,

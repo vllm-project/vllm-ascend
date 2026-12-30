@@ -14,9 +14,10 @@ pytest.importorskip(
 
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import fused_engram_hashes
+from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import _fused_engram_hash_kernel, fused_engram_hashes
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
 
@@ -133,3 +134,35 @@ def test_fused_hash_wrapper_preserves_history_padding_and_optional_rope(lengths,
                     else absolute + delta[state]
                 )
             assert torch.equal(rope.positions.cpu(), positions)
+
+
+def test_fused_hash_padding():
+    # Hold the output strides and padding block fixed while changing request count and padded length.
+    storage = torch.empty((4, 64, 16), dtype=torch.int32, device="npu")
+    offsets = torch.arange(64).reshape(4, 16).npu()
+    with assert_same_kernel(_fused_engram_hash_kernel, 4):
+        # A single local request can be padded to the length selected by a larger DP peer.
+        for requests, tokens in ((1, 36), (5, 36), (6, 36), (6, 42)):
+            output = storage[:, :tokens].fill_(-2)
+            packed = torch.full_like(output, -2, memory_format=torch.contiguous_format)
+            fused_engram_hashes(
+                input_ids=torch.zeros(tokens, dtype=torch.int32, device="npu"),
+                query_start_loc=torch.arange(requests + 1, dtype=torch.int32, device="npu") * 6,
+                idx_mapping=torch.arange(requests, dtype=torch.int32, device="npu"),
+                num_computed_tokens=torch.zeros(requests, dtype=torch.int32, device="npu"),
+                all_token_ids=torch.zeros((requests, 64), dtype=torch.int32, device="npu"),
+                token_map=torch.arange(32, device="npu"),
+                multipliers=torch.ones((4, 3), dtype=torch.int64, device="npu"),
+                primes=torch.full((4, 2, 8), 101, device="npu"),
+                offsets=offsets,
+                pad_id=0,
+                pad_token_id=31,
+                visual_ids=(),
+                output=output,
+                packed_output=packed,
+            )
+            # Zero tokens hash to the per-head offsets. Only padding is invalid.
+            expected = offsets.int()[:, None, :].expand_as(output).clone()
+            expected[:, requests * 6 :] = -1
+            torch.testing.assert_close(output, expected)
+            torch.testing.assert_close(packed, expected)

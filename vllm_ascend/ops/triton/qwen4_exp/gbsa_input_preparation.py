@@ -226,7 +226,8 @@ def prepare_qsa_gbsa_inputs(
         GROUPS=groups,
         GROUP_BLOCK=group_block,
         KV_HEADS=num_kv_heads,
-        TABLE_BLOCK=triton.next_power_of_2(columns),
+        # Packed requests reuse the input page table and never run the page copy.
+        TABLE_BLOCK=1 if query_start_loc is not None else triton.next_power_of_2(columns),
         REQUEST_LAYOUT=query_start_loc is not None,
         SORT_COMPLETE_GROUPS=sort_complete_groups,
         SAVED_ROW_LENGTHS=saved_row_lengths,

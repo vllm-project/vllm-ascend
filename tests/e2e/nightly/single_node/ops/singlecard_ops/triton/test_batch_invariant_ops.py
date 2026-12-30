@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.batch_invariant.matmul import (
@@ -13,6 +14,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     bmm_batch_invariant,
     linear_batch_invariant,
     linear_persistent,
+    linear_persistent_kernel,
     matmul_batch_invariant,
     matmul_persistent,
     mm_batch_invariant,
@@ -103,6 +105,21 @@ def test_linear_persistent_kernel_precision(dtype, m, k, n):
     expected = (x.cpu().float() @ weight.cpu().float().T).to(dtype)
 
     assert_kernel_close(actual, expected)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_linear_persistent_reuses_kernel_across_row_blocks():
+    # Both shapes use 128 x 256 tiles. Only the second needs a partial ninth row block.
+    torch.manual_seed(SEED)
+    x = (torch.randn(1040, 65) * 0.2).bfloat16()
+    weight = (torch.randn(1152, 65) * 0.2).bfloat16()
+    device_x, device_weight = x.npu(), weight.npu()
+    with assert_same_kernel(linear_persistent_kernel, launches=2):
+        for m in (1024, 1040):
+            actual = linear_persistent(device_x[:m], device_weight)
+            assert_kernel_close(actual, (x[:m].float() @ weight.float().T).bfloat16())
 
 
 @pytest.mark.skipif(

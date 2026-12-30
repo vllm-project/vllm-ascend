@@ -276,7 +276,6 @@ def _decode_qk_score_kernel(
     stride_s_k,
     stride_bt_b,
     BLOCK_SIZE_K: tl.constexpr,
-    NUM_CHUNKS: tl.constexpr,
 ):
     """Compute decode QK block scores with one program per query/chunk.
 
@@ -287,6 +286,7 @@ def _decode_qk_score_kernel(
     """
     query_id = tl.program_id(0)
     chunk_id = tl.program_id(1)
+    num_chunks = tl.num_programs(1)
 
     request_id = query_id // decode_query_len
     query_offset = query_id - request_id * decode_query_len
@@ -301,7 +301,7 @@ def _decode_qk_score_kernel(
     local_start = tl.maximum(valid_blocks - local_blocks, 0)
 
     # Split only the visible range. Empty chunks return before loading Q.
-    chunk_size_blocks = (valid_blocks + NUM_CHUNKS - 1) // NUM_CHUNKS
+    chunk_size_blocks = (valid_blocks + num_chunks - 1) // num_chunks
     chunk_start = chunk_id * chunk_size_blocks
     chunk_end = tl.minimum(chunk_start + chunk_size_blocks, valid_blocks)
     if chunk_start >= chunk_end:
@@ -1020,7 +1020,6 @@ def minimax_m3_index_decode(
         score.stride(2),
         block_table.stride(0),
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
-        NUM_CHUNKS=num_kv_chunks,
     )
     _, topk_idx_raw = torch.topk(score, k=topk, dim=-1)
     if out is not None:

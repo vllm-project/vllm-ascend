@@ -38,7 +38,7 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
-Read-only host mappings and their scale buffers must remain registered through all outstanding NPU reads and graph replays. A raw INT8 pointer is not a BF16 table: weight and scales are both required with the correct group size. The four-layer optimized gather/scatter paths require exactly four compatible layers. The HY4-local lookup and RMSNorm kernels are isolated from the unchanged public engram_lookup.py and layernorm_gated.py. Normalization controls and row masks must agree with the allocated output shape; inspect each public signature for optional defaults.
+Read-only host mappings and their scale buffers must remain registered through all outstanding NPU reads and graph replays. An INT8 table requires both weights and scales with the correct group size. The four-layer optimized gather/scatter paths require exactly four compatible layers. The HY4-local lookup and RMSNorm kernels are isolated from the shared `engram_lookup.py` and `layernorm_gated.py`. Normalization controls and row masks must agree with the allocated output shape. See each public signature for optional defaults.
 
 ### JIT specialization and graph lifetime
 
@@ -53,9 +53,13 @@ Read-only host mappings and their scale buffers must remain registered through a
 | `_should_reuse_mapped_rows` | `PLAN_BLOCK` | `triton.jit` |
 | `_read_adaptive_mapped_rows` | `HASH_STRIDE`, `HEAD_START`, `HEADS`, `WIDTH`, `HEAD_TILE`, `REUSE_COLS`, `DIRECT_COLS`, `CORES`, `ROWS_PER_TILE`, `PLAN_BLOCK` | `triton.jit` |
 | `_expand_mapped_reused_rows` | `ROW_WIDTH`, `BLOCK_WIDTH`, `CORES`, `PLAN_BLOCK` | `triton.jit` |
-| `_scatter_engram_rows` | `strides`, `N`, `HEADS`, `DIM`, `SOURCE_LAYER`, `BLOCK` | `triton.jit` |
+| `_scatter_engram_rows` | `strides`, `HEADS`, `DIM`, `BLOCK` | `triton.jit` |
 | `_engram_host_uva_gather_dequant_kernel` | `CHUNK`, `WIDTH`, `GROUP`, `HEAD_START`, `LOCAL_HEADS`, `PAD_HEADS`, `QUANTIZED`, `ROW_FP8`, `CLAMP_IDS`, `BLOCK_WIDTH`, `MASK_SHARD` | `triton.jit` |
 | `_layer_norm_fwd_1pass_kernel_npu` | `BLOCK_M`, `BLOCK_N`, `HAS_BIAS`, `HAS_Z`, `NORM_BEFORE_GATE`, `IS_RMS_NORM`, `ACTIVATION`, `GROUPS`, `HAS_ROW_MASK`, `HAS_INVERSE`, `RSTD_MODE`, `RMS_WIDTH` | `triton.heuristics({'HAS_BIAS': lambda args: args['B'] is not None})`; `triton.heuristics({'HAS_Z': lambda args: args['Z'] is not None})`; `triton.heuristics({'HAS_ROW_MASK': lambda args: args['RowMask'] is not None})`; `triton.heuristics({'HAS_INVERSE': lambda args: args['Inverse'] is not None})`; `triton.jit(do_not_specialize=['stride_x_row', 'stride_y_row', 'stride_z_row', 'M', 'N', 'eps'])` |
+
+For four contiguous BF16 layers, the runtime element count per layer
+sets both the tail mask and the source layer stride. The scatter kernel
+computes the source layer offset in 64-bit arithmetic.
 
 With four G16 INT8 tables, pass four FP32 scale pointer buffers via `scale_ptrs`.
 The decode grid is fixed at 32 programs per layer, as for BF16. INT8 programs
@@ -69,7 +73,7 @@ There is no new standalone warmup registration in this file. Use the same public
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The four-layer G16 INT8 path reads codes and scales in one launch and returns the same FP32 layout as the per-layer lookup. Shared Engram implementations remain separate from the HY4-local extensions. The unused local native-MXFP8/E8M0 branch, row-offset argument and unchecked zero-width alternative have been removed. BF16, grouped INT8/FP32-scale and per-row FP8/BF16-scale modes remain; the unchanged shared native-MXFP8 implementation is tested only on A5.
+- **Differences**: The four-layer G16 INT8 path reads codes and scales in one launch and returns the same FP32 layout as the per-layer lookup. Shared Engram implementations remain separate from the HY4-local extensions. The unused local native-MXFP8/E8M0 branch, row-offset argument and unchecked zero-width alternative have been removed. BF16, grouped INT8/FP32-scale and per-row FP8/BF16-scale modes remain. Tests of the shared native-MXFP8 implementation require A5.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
@@ -78,6 +82,7 @@ The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_lookup.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_lookup.py::test_four_layer_scatter
 ```
 
 Host/model regression entry:

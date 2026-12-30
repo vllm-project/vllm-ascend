@@ -445,8 +445,12 @@ experimental results are not silently substituted for this frozen source.
 
 ## Compilation variants and startup warmup
 
-The statistics and packing kernels use fixed constexpr tiles, with request
-counts, work counts and strides supplied as runtime integers. On the pinned
+The statistics and packing kernels use fixed constexpr tiles and pass request
+counts, work counts and strides at runtime. Both mark `num_requests` with
+`do_not_specialize`. The statistics kernel also marks `num_token_blocks`,
+which depends on the maximum prefill length.
+
+The measurements below predate these annotations. On the pinned
 Triton-Ascend 3.2.2 runtime, ordinary positive integers still specialize into
 exact-one, generic and divisible-by-16 classes. Pointer dtype/alignment and
 the compilation target are additional dimensions. A new concrete shape does

@@ -119,6 +119,13 @@ TileKernels MXFP8 Engram gate. The Triton staging kernel clears masked heads
 and replay padding. The direct path is used for eligible unrotated MXFP8 models
 on a single stream, keeping the receive views live until the gate consumes them.
 
+For the BF16 output path, `dequantize_fetched_engram_mxfp8` launches one
+program per token and head. The wrapper uses the token count for the output
+shape and grid without passing it as a kernel argument.
+The A5 test `test_fetched_mxfp8_dequantization` in
+`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_engram_offload_lookup.py`
+checks the decoded values and kernel reuse across token counts.
+
 The deployment pipeline supplies the external DeepEP-Ascend and TileKernels
 wheels for the target A5 Torch and CANN stack. TileKernels requires Python 3.12
 or newer. For compiler-free serving, provision the matching DeepEP and
@@ -297,9 +304,9 @@ row offsets retain 64-bit arithmetic across pointer chunks.
 The generic chunked read uses the HY4-local `host_uva_engram_gather` in
 [`hy_v4_flash/engram_lookup.py`](../hy_v4_flash/engram_lookup.py). Row-FP8,
 clamped-ID and padded-width modes retain HY4's BF16 row scales, non-power-of-two
-widths and FP32 outputs. Its kernel is isolated from DeepSeek's host-UVA entry:
-shared `ops/triton/engram_lookup.py` is byte-identical to main, including its
-fixed BF16 rounding even when a caller provides an FP32 destination.
+widths and FP32 outputs. DeepSeek's separate host-UVA kernel in
+`ops/triton/engram_lookup.py` retains BF16 rounding even when a caller
+provides an FP32 destination.
 Neither lookup becomes a CPU lookup or separate gather/dequantization sequence.
 HY4's four-layer BF16, tiled BF16 and adaptive row-reuse kernels remain intact.
 
@@ -329,15 +336,20 @@ CPU lengths.
 
 Layout, width, grouping and dtype are compile-time choices. Request lengths
 and hash contents remain runtime values where declared by the kernel. The
-fused preparation's NTOK/NREQ, strides and query bound remain constexpr values;
-changing them can compile another variant. This cleanup does not change those
-keys or add a JIT warmup registry. Lookup wrappers retain eligibility checks
-and tensor fallbacks. Imported CPU regression
+[fused hash kernel](hy4_engram_hash.md) reads the request count from the grid
+and takes the padded token count at runtime. Strides, the query bound and the padding
+tile remain compile-time arguments. The [four-layer scatter](hy4_engram_lookup.md)
+uses one runtime element count for the tail mask and source layer stride.
+Lookup wrappers retain eligibility checks and tensor fallbacks. Imported CPU regression
 coverage checks hash boundaries, projection packing, shared storage, reload
 and read-only registration. BF16/INT8 NPU cases live in the corresponding
 `test_hy4_engram_*.py` files. End-to-end performance remains unqualified.
 
 ### Implementation organization and shared reuse
+
+The consolidation and isolation comparisons below describe the original
+HY4 migration. They predate the runtime hash and scatter arguments and
+the fetched MXFP8 kernel signature described above.
 
 The eight HY4 Engram implementation files are consolidated into three:
 
@@ -355,10 +367,8 @@ Existing tests continue to exercise each operation independently.
 
 The common Engram lookback/request-index kernels, E8M0 decoder and upstream
 HY4 Decode `gated_update` remain reused. HY4 mapped lookup and normalization
-now own separate entry points and kernels in this same module. Both shared
-`engram_lookup.py` and `layernorm_gated.py` match main byte-for-byte; legacy
-signatures, JIT source/dependencies, rounding and launches are retained.
-DeepSeek model files and worker/graph configuration are unchanged.
+now own separate entry points and kernels in this same module. The original
+HY4 migration left the shared lookup and normalization kernels unchanged.
 HY4's normalized value, learned per-channel residual scales and BF16
 intermediate boundaries prevent substituting the DSV4.1 gate unchanged.
 
@@ -470,11 +480,8 @@ inverse calculation; it does not establish a model-throughput improvement.
 
 ### Isolation from legacy public kernels
 
-The HY4 specializations live in this existing module. The two shared files
-`ops/triton/engram_lookup.py` and `ops/triton/layernorm_gated.py` match main
-byte-for-byte. Old callers keep their original signatures, BF16 intermediate
-rounding, allocation/launch rules and JIT source keys. In particular, the
-legacy INT8 lookup still rounds through BF16 when its destination is FP32.
+The HY4 specializations live in this existing module. The shared
+INT8 lookup still rounds through BF16 when its destination is FP32.
 HY4 alone uses the isolated FP32 output and strict RMSNorm modes.
 
 The five relocated functions retain their ASTs, and all sixteen pre-existing

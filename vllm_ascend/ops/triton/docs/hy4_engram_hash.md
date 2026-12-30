@@ -41,26 +41,31 @@ Checkpoint token_map and request-local lookback are required. The fused path is 
 | `_flash_hash_and_store` | `MAX_NGRAM`, `HEADS`, `VISUAL_IDS`, `BLOCK_T` | `triton.jit` |
 | `_flash_prefill_hash_kernel` | `MAX_NGRAM`, `HEADS`, `VISUAL_IDS`, `BLOCK_T` | `triton.jit(do_not_specialize=['num_tokens', 'num_reqs', 'num_valid'])` |
 | `_flash_prefill_hash_by_request` | `MAX_NGRAM`, `HEADS`, `VISUAL_IDS`, `BLOCK_T` | `triton.jit(do_not_specialize=['num_tokens', 'num_reqs'])` |
-| `_fused_engram_hash_kernel` | `ALL_STRIDE`, `OUT_LAYER_STRIDE`, `OUT_TOKEN_STRIDE`, `OUT_HEAD_STRIDE`, `NREQ`, `NTOK`, `VOCAB`, `DEPTH`, `NHEAD`, `TOTAL_HEADS`, `MAX_QUERY`, `PAD_ID`, `PAD_TOKEN`, `VISUAL_IDS`, `BLOCK`, `PAD_BLOCK`, `WITH_ROPE`, `ROPE_BLOCK`, `ROPE_DIMS`, `ROPE_STRIDE`, `PREFILL_STRIDE`, `WITH_PACKED_OUTPUT` | `triton.jit` |
+| `_fused_engram_hash_kernel` | `ALL_STRIDE`, `OUT_LAYER_STRIDE`, `OUT_TOKEN_STRIDE`, `OUT_HEAD_STRIDE`, `VOCAB`, `DEPTH`, `NHEAD`, `TOTAL_HEADS`, `MAX_QUERY`, `PAD_ID`, `PAD_TOKEN`, `VISUAL_IDS`, `BLOCK`, `PAD_BLOCK`, `WITH_ROPE`, `ROPE_BLOCK`, `ROPE_DIMS`, `ROPE_STRIDE`, `PREFILL_STRIDE`, `WITH_PACKED_OUTPUT` | `triton.jit` |
 
-Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
+The last program on the second grid axis handles padding. The fused kernel
+gets the request count from `tl.num_programs(1) - 1` and accepts the padded
+token count at runtime. The padding tile `PAD_BLOCK` remains the next power
+of two covering `num_tokens * TOTAL_HEADS`. Pointer dtypes, optional inputs,
+compiler options and runtime scalar specialization classes can still affect JIT reuse.
 
 There is no new standalone warmup registration in this file. Use the same public wrapper during dummy/capture and runtime execution, preserving the selected branch, layout and persistent buffers. An eager allocation is not by itself evidence that arbitrary changed shapes or addresses are safe during replay.
 
 ## Origin and Differences
 
 - **Origin**: The existing HY4 adaptation split from #24524 and the retained target operator implementation described in [the integration overview](hy4_flash_cache.md). Upstream HY4 reference mathematics are reused where imported by the source; internal helpers and CANN composition remain Ascend-specific.
-- **Differences**: The interfaces and constraints above describe the existing implementation, not a replacement kernel. This patch changes documentation only. No arithmetic, dispatch guard, allocation, JIT key, launch option, dtype, mutation or output layout is changed. Shared Engram implementations remain separate from the HY4-local extensions.
+- **Differences**: The fused kernel launches one program per request and one for padding in each layer. Shared Engram implementations remain separate from the HY4-local extensions.
 - **Temporary override/removal**: N/A; these model-owned wrappers are not entries replacing an upstream Triton symbol. Follow the model integration retirement plan if a matching upstream implementation becomes reusable.
 
 ## Test Cases
 
 The linked numerical test exercises fused_engram_hashes with history, padding, optional RoPE and capture/replay. It does not independently qualify every flash_prefill_hash variant.
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. This documentation patch does not add or claim a new hardware run.
+The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons. Floating arithmetic uses that test's independent reference and explicit tolerance.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_hash.py::test_fused_hash_padding
 ```
 
 Host/model regression entry:
@@ -69,4 +74,4 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+See [the integration overview](hy4_flash_cache.md) for coverage limits. Operator checks alone cannot establish full-model accuracy or performance.

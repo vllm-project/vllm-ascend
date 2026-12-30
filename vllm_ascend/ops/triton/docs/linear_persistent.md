@@ -7,7 +7,7 @@
 - **Formula** (per output element, fp32 accumulator):
     - `c[m, n] = Σ_k x[m, k] · y[n, k]` — `y` is used in its natural `[N, K]` layout; the transpose happens in-register via `tl.trans`, so no transposed copy of the weight is materialized.
 - **Algorithm flow** (true persistent 1D grid):
-  1. `grid_size = num_vectorcore // 2` fixed programs; every program strides over all output tiles: `for block_index in range(pid, NUM_BLOCKS_M * NUM_BLOCKS_N, GRID_SIZE)`.
+  1. Launch `grid_size = num_vectorcore // 2` programs. Each program iterates over `range(pid, num_blocks_m * NUM_BLOCKS_N, GRID_SIZE)`.
   2. Per output tile (`BLOCK_M × BLOCK_N`): loop `K` in `BLOCK_K` chunks; load the `a` block `[BLOCK_M, BLOCK_K]` and the `b` block `[BLOCK_N, BLOCK_K]` with boundary masks, transpose `b` in-register, accumulate `tl.dot` into an fp32 tile.
   3. Store the tile cast to the input dtype with `(m < M) & (n < N)` masks.
   4. Block sizes are selected host-side by shape heuristics: `BLOCK_K = 256` (halved for fp32), and `BLOCK_M`/`BLOCK_N` picked from `M`/`N` regimes (e.g. `M < 256` vs. `M ≥ 1024`, `grid_size`-proportional splits) so the tile count roughly saturates the fixed grid.
@@ -29,7 +29,7 @@
 - `x` and `y` must be 2D with matching `K` (`x.shape[1] == y.shape[1]`, asserted).
 - `M == 0 or N == 0` is legal (empty output; wrapper picks fixed `128/256/256` blocks).
 - Accumulation is fp32; the output dtype equals the input dtype; the output is zero-initialized by the wrapper.
-- Block sizes are compile-time `constexpr` including `NUM_BLOCKS_M/N` and `GRID_SIZE`, so each distinct heuristic configuration triggers its own Triton compilation.
+- The host passes the row block count `num_blocks_m` at runtime. Tile sizes, `NUM_BLOCKS_N` and `GRID_SIZE` remain compile-time constants.
 - Only for inference on NPU with batch-invariant mode enabled.
 
 ## Origin and Differences

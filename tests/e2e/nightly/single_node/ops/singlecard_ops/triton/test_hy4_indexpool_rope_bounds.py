@@ -4,8 +4,10 @@
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.ops.triton.hy_v4_flash import indexpool_rope
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors
 
 pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Requires Ascend A5")
@@ -71,3 +73,20 @@ def test_rotate_mixed_groups(indices, mode):
     )
     expected = expected if mode == "fp32" else expected.bfloat16()
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def test_indexpool_rope_packed_and_broadcast():
+    args = 10000.0, 64, (12, 10, 10), True, torch.npu.current_stream().npu_stream
+    source = torch.arange(3 * 1024, device="npu").reshape(3, 1024)
+
+    def check(positions):
+        expected = indexpool_rope._make_factors(positions, *args)
+        actual = indexpool_rope.make_indexpool_rope_factors(positions, *args)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    # Different packing of the same tokens leaves different numbers of complete groups.
+    with assert_same_kernel(indexpool_rope._index_pool_rope_phase, 2):
+        for lengths in ([128] * 8, [127, 129] * 4):
+            packed = torch.cat([x[:, : x.size(1) // 4 * 4] for x in source.split(lengths, dim=1)], dim=1)
+            check(packed[:, ::4])
+    check(source[:1, :33].expand(3, -1))

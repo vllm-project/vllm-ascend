@@ -779,7 +779,7 @@ def _local_lengths(
     RANK: tl.constexpr,
     INTERLEAVE: tl.constexpr,
     BLOCK: tl.constexpr,
-    STEPS: tl.constexpr,
+    steps,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     length = tl.load(seq_lens + offsets, offsets < REQUESTS, 0)
@@ -790,7 +790,7 @@ def _local_lengths(
     # change on graph replay without rebuilding or copying a CPU row map.
     lower = tl.full((BLOCK,), 0, tl.int32)
     upper = tl.full((BLOCK,), 0, tl.int32) + REQUESTS
-    for _ in range(STEPS):
+    for _ in range(steps):
         mid = (lower + upper) // 2
         end = tl.load(query_ends + mid, mid < REQUESTS, 2147483647)
         right = (mid < REQUESTS) & (end <= offsets)

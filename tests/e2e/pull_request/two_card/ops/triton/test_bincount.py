@@ -335,6 +335,10 @@ def test_bincount_reuses_request_rows(dtype):
         # Row2 now has only bit31 and no output history. Row0 retains the
         # previous invocation's result despite containing stale nonzero data.
         ([2], [2048, 0, 1], [2050, 0, 1]),
+        # Grow the token-block count and the request count independently.
+        ([2], [2048, 0, 1024], [2050, 0, 1024]),
+        ([2], [2048, 0, 1024], [2050, 0, 1025]),
+        ([2, 0], [1024, 0, 1024], [1025, 0, 1025]),
     ]
     for request_ids, prompts, prefills in scenarios:
         mapping = torch.tensor(request_ids, dtype=dtype)

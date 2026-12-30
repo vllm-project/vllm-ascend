@@ -45,7 +45,7 @@ Production fixed geometry is 16 heads, D=128, ratio=4 and budget=511. Native bat
 | --- | --- | --- |
 | `_expand_paged_c8_positions` | `TILE`, `BUDGET`, `RATIO` | `triton.jit(do_not_specialize=['rows'])` |
 | `_paged_indexer_lengths` | `BATCH`, `QUERIES`, `ROW_STRIDE`, `COLUMN_STRIDE`, `RATIO`, `LOG2_RATIO`, `TOKEN_COUNTS`, `MIN_USED`, `BLOCK`, `QUERY_BLOCK` | `triton.jit` |
-| `_mask_paged_indexer_groups` | `ROWS`, `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `LOG2_RATIO`, `SENTINEL`, `BLOCK` | `triton.jit` |
+| `_mask_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `LOG2_RATIO`, `SENTINEL`, `BLOCK` | `triton.jit` |
 | `_expand_paged_indexer_groups` | `QUERIES`, `VISIBLE_ROW_STRIDE`, `VISIBLE_COLUMN_STRIDE`, `BUDGET`, `RATIO`, `LOG2_RATIO`, `SENTINEL`, `WIDTH`, `BLOCK` | `triton.jit` |
 | `_prepare_indexpool_geometry` | `ROWS`, `STRIDE`, `BLOCK`, `LOG2_RATIO`, `RATIO`, `MIN_USED` | `triton.jit` |
 
@@ -61,10 +61,11 @@ There is no new standalone warmup registration in this file. Use the same public
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. No new hardware run is claimed by this reference.
+The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons. Floating arithmetic uses that test's independent reference and explicit tolerance. The A5 candidate regression varies the batch size at a fixed query width and checks that the mask kernel reuses the same compiled object.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py::test_paged_candidates_varying_batch
 ```
 
 Host/model regression entry:

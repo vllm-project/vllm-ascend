@@ -138,7 +138,7 @@ Cache-store helpers (`qsa_store_cache_rows`, key/position and packed stores, com
 - `GROUPS`, `GROUP_BLOCK`, `KV_HEADS`, `TABLE_BLOCK`, `SORT_COMPLETE_GROUPS`, `REQUEST_LAYOUT`, and QSA packing widths are `tl.constexpr`. Their variant sets depend on model dimensions, layout/mode flags and bounded powers of two. The explicit output width equals `GROUPS`.
 - Residual-token positions and effective visible lengths are runtime data.
 - KV length, visible length, row count, tensor strides, and request IDs are runtime values. Backend type/alignment specialization still applies; packing sequence-length stride 1 versus a strided view can select distinct bounded variants.
-- `TABLE_BLOCK` is the bounded power-of-two capacity of the configured block table.
+- With `query_start_loc` supplied, GBSA reuses the input block table and sets `TABLE_BLOCK=1` because the kernel skips the copy. Otherwise, `TABLE_BLOCK` rounds the column count up to a power of two for the row copy.
 - The optional strided-input copy specializes on its logical `WIDTH=groups+3`, power-of-two `BLOCK`, and integer dtype. It is not launched for the normal column-contiguous decode layout. Tensor contents do not select a different launch path.
 - `REQUEST_LAYOUT` and `SAVED_ROW_LENGTHS` specialize the output writes. See the [JIT analysis in PR #24381](https://github.com/vllm-project/vllm-ascend/pull/24381).
 - Triton-Ascend 3.6.0.post2 only requires power-of-two `tl.arange` ranges in SIMT mode. The A3 HACC lowering used here accepts and emits the fixed 515-lane QSA packing range; a real-NPU compile/run test and TTIR are retained with validation evidence.

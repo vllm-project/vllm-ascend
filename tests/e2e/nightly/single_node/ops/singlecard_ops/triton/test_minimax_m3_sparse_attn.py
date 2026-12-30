@@ -28,6 +28,8 @@ from typing import Literal
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
+from vllm_ascend.models.minimax_m3.ops import msa_m3_triton
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _gbsa_softmax_precision,
     _sort_valid_gbsa_prefix,
@@ -48,6 +50,7 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
 from vllm_ascend.models.minimax_m3.ops.msa_m3_triton import (
     minimax_m3_sparse_attn_decode as minimax_m3_sparse_attn_decode_triton,
 )
+from vllm_ascend.ops.triton.msa import msa_m3_index_topk
 
 NPU_AVAILABLE = hasattr(torch, "npu") and torch.npu.is_available()
 CUDA_OR_ROCM_AVAILABLE = torch.cuda.is_available() or torch.version.hip is not None
@@ -586,6 +589,48 @@ def _assert_topk_indices_equal_unordered(
     expected_flat = expected.cpu().reshape(-1, expected.shape[-1]).tolist()
     for actual_row, expected_row in zip(actual_flat, expected_flat):
         assert set(actual_row) == set(expected_row)
+
+
+def test_prefill_topk_reuses_kernel_across_packing(msa_m3_sparse_backend_triton_only):
+    # Keep score strides fixed while varying the longest query and programs per request.
+    packings = ([512, 512], [528, 496], [512, 256, 256], [16] * 64)
+    with assert_same_kernel(msa_m3_triton._prepare_prefill_topk_scores_kernel, launches=len(packings)):
+        for lengths in packings:
+            offsets = torch.tensor([0, *lengths], device=DEVICE).cumsum(0, dtype=torch.int32)
+            prefix = torch.full((len(lengths),), BLOCK_SIZE, device=DEVICE, dtype=torch.int32)
+            scores = torch.full((1, sum(lengths), 16), -torch.inf, device=DEVICE)
+            scores[..., 0] = 0
+            ids = minimax_m3_index_topk(scores, offsets, prefix, max(lengths), topk=1, init_blocks=0, local_blocks=1)
+            expected = torch.cat([1 + torch.arange(n, dtype=torch.int32) // BLOCK_SIZE for n in lengths])
+            torch.testing.assert_close(ids.cpu().flatten(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "module,kernel",
+    [
+        (msa_m3_triton, msa_m3_triton._decode_index_score_kernel),
+        (msa_m3_index_topk, msa_m3_index_topk._decode_qk_score_kernel),
+    ],
+    ids=["legacy", "optimized"],
+)
+def test_decode_index_reuses_kernel_across_batches(msa_m3_sparse_backend_triton_only, module, kernel):
+    # Increasing page scores make the last partial page and the split-K tail observable.
+    pages = torch.arange(49, device=DEVICE, dtype=torch.int32)
+    cache = pages[:, None, None].expand(-1, BLOCK_SIZE, HEAD_DIM).to(DTYPE).contiguous()
+    # Vary both the split count and score stride, including a quotient or remainder of one.
+    shapes = ((1, 17), (8, 17), (32, 17), (4, 49), (8, 49))
+    query = torch.ones((32, 1, HEAD_DIM), device=DEVICE, dtype=DTYPE)
+    table = pages.repeat(32, 1)
+    with assert_same_kernel(kernel, launches=len(shapes)):
+        for batch, num_pages in shapes:
+            max_len = num_pages * BLOCK_SIZE - 1
+            lengths = torch.full((batch,), max_len, device=DEVICE, dtype=torch.int32)
+            result = module.minimax_m3_index_decode(
+                query[:batch], cache, table[:batch], lengths, max_len, TOPK, 0, 0, 1, 1
+            )
+            ids = result[0] if isinstance(result, tuple) else result
+            expected = pages[:num_pages][-TOPK:].cpu().expand(1, batch, -1)
+            torch.testing.assert_close(ids.cpu().sort().values, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("index_layout", ["3d"])

@@ -493,7 +493,7 @@ def _prefill_index_score_kernel(
 # runtime query length used to map each query token back to its request metadata.
 # The score scale is omitted because decode only consumes block ordering.
 # ---------------------------------------------------------------------------
-@triton.jit(do_not_specialize=["decode_query_len", "block_offset"])
+@triton.jit(do_not_specialize=["decode_query_len", "block_offset", "blocks_per_chunk", "extra_chunks"])
 def _decode_index_score_kernel(
     q_ptr,  # idx_q: [total_q, num_idx_heads, head_dim]
     ik_cache_ptr,  # index-K cache: [num_blocks, 128, head_dim]
@@ -518,8 +518,8 @@ def _decode_index_score_kernel(
     stride_s_k,
     stride_bt_b,
     BLOCK_SIZE_K: tl.constexpr,
-    SCORE_BLOCK_COUNT: tl.constexpr,
-    NUM_CHUNKS: tl.constexpr,
+    blocks_per_chunk,
+    extra_chunks,
 ):
     query_id = tl.program_id(0)
     chunk_id = tl.program_id(1)
@@ -540,10 +540,8 @@ def _decode_index_score_kernel(
     valid_global_block_count = (global_kv_length + BLOCK_SIZE_K - 1) // BLOCK_SIZE_K
     local_start_global = tl.maximum(valid_global_block_count - local_blocks, 0)
 
-    # Exact quotient/remainder partition: all SCORE_BLOCK_COUNT positions have
+    # Exact quotient/remainder partition: all score positions have
     # exactly one owner and chunk workloads differ by at most one block.
-    blocks_per_chunk: tl.constexpr = SCORE_BLOCK_COUNT // NUM_CHUNKS
-    extra_chunks: tl.constexpr = SCORE_BLOCK_COUNT % NUM_CHUNKS
     chunk_extra = tl.where(chunk_id < extra_chunks, 1, 0)
     chunk_start = chunk_id * blocks_per_chunk + tl.minimum(chunk_id, extra_chunks)
     chunk_end = chunk_start + blocks_per_chunk + chunk_extra
@@ -714,12 +712,12 @@ def _prepare_prefill_topk_scores_kernel(
     score_token_stride,
     score_block_stride,
     sparse_block_size: tl.constexpr,
-    MAX_QUERY_LEN: tl.constexpr,
-    PROGRAMS_PER_BATCH_HEAD: tl.constexpr,
+    max_query_len,
     BLOCK_SIZE_FORCE: tl.constexpr,
 ):
     """Applies init/local priorities with contiguous block stores."""
     query_program_id = tl.program_id(0)
+    programs_per_batch_head = tl.num_programs(0)
     batch_head_id = tl.program_id(1)
     batch_id = batch_head_id // index_head_count
     head_id = batch_head_id % index_head_count
@@ -727,8 +725,8 @@ def _prepare_prefill_topk_scores_kernel(
     # Programs are divided across each (batch, head) group. Each program owns
     # one contiguous query range; query is a scalar loop dimension, while the
     # vector dimension is always the contiguous score block dimension.
-    base_queries: tl.constexpr = MAX_QUERY_LEN // PROGRAMS_PER_BATCH_HEAD
-    extra_programs: tl.constexpr = MAX_QUERY_LEN % PROGRAMS_PER_BATCH_HEAD
+    base_queries = max_query_len // programs_per_batch_head
+    extra_programs = max_query_len % programs_per_batch_head
     query_count = base_queries + tl.where(query_program_id < extra_programs, 1, 0)
     query_start = query_program_id * base_queries + tl.minimum(query_program_id, extra_programs)
 
@@ -1446,8 +1444,7 @@ def minimax_m3_index_topk(
         score.stride(1),
         score.stride(2),
         sparse_block_size=SPARSE_BLOCK_SIZE,
-        MAX_QUERY_LEN=max(1, max_query_len),
-        PROGRAMS_PER_BATCH_HEAD=programs_per_batch_head,
+        max_query_len=max(1, max_query_len),
         BLOCK_SIZE_FORCE=force_tile_size,
     )
 
@@ -1558,6 +1555,7 @@ def minimax_m3_index_decode(
         ),
     )
 
+    blocks_per_chunk, extra_chunks = divmod(score_block_stride, num_kv_chunks)
     _decode_index_score_kernel[(total_query_tokens, num_kv_chunks)](
         idx_q,
         index_kv_cache,
@@ -1582,8 +1580,8 @@ def minimax_m3_index_decode(
         score.stride(2),
         block_table.stride(0),
         BLOCK_SIZE_K=SPARSE_BLOCK_SIZE,
-        SCORE_BLOCK_COUNT=score_block_stride,
-        NUM_CHUNKS=num_kv_chunks,
+        blocks_per_chunk=blocks_per_chunk,
+        extra_chunks=extra_chunks,
     )
 
     selected_count = min(topk, max_block_count)

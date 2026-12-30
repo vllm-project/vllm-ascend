@@ -680,16 +680,15 @@ def _scatter_engram_rows(
     output2,
     output3,
     strides: tl.constexpr,
-    N: tl.constexpr,
+    num_elements,
     HEADS: tl.constexpr,
     DIM: tl.constexpr,
-    SOURCE_LAYER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     layer = tl.program_id(1)
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = i < N
-    value = tl.load(source + layer * SOURCE_LAYER + i, valid, other=0).to(tl.float32)
+    valid = i < num_elements
+    value = tl.load(source + layer.to(tl.int64) * num_elements + i, valid, other=0).to(tl.float32)
     token = i // (HEADS * DIM)
     head = (i // DIM) % HEADS
     channel = i % DIM
@@ -725,6 +724,7 @@ def scatter_engram_rows(source, outputs):
     if any(tuple(out.shape) != shape or out.dtype != torch.float32 or out.device != source.device for out in outputs):
         return False
     # Outputs are distinct, persistent layer buffers owned by model_state.
+    # Contiguous layers are exactly size elements apart.
     size = source[0].numel()
     if size:
         _scatter_engram_rows[(triton.cdiv(size, 256), len(outputs))](
@@ -737,7 +737,6 @@ def scatter_engram_rows(source, outputs):
             size,
             shape[1],
             shape[2],
-            source.stride(0),
             256,
         )
     return True

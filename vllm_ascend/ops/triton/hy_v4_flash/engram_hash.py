@@ -272,8 +272,7 @@ def _fused_engram_hash_kernel(
     OUT_LAYER_STRIDE: tl.constexpr,
     OUT_TOKEN_STRIDE: tl.constexpr,
     OUT_HEAD_STRIDE: tl.constexpr,
-    NREQ: tl.constexpr,
-    NTOK: tl.constexpr,
+    num_tokens,
     VOCAB: tl.constexpr,
     DEPTH: tl.constexpr,
     NHEAD: tl.constexpr,
@@ -293,20 +292,23 @@ def _fused_engram_hash_kernel(
 ):
     layer = tl.program_id(0)
     req = tl.program_id(1)
-    if req == NREQ:
+    num_requests = tl.num_programs(1) - 1
+    if req == num_requests:
         # Disjoint stores from request programs; covers even an all-empty batch.
-        end = tl.load(starts + NREQ)
+        end = tl.load(starts + num_requests)
         pad_lane = tl.arange(0, PAD_BLOCK)
         token = pad_lane // TOTAL_HEADS
         pad_head = pad_lane % TOTAL_HEADS
         tl.store(
             output + layer * OUT_LAYER_STRIDE + token * OUT_TOKEN_STRIDE + pad_head * OUT_HEAD_STRIDE,
             -1,
-            (token >= end) & (token < NTOK),
+            (token >= end) & (token < num_tokens),
         )
         if WITH_PACKED_OUTPUT:
             tl.store(
-                packed_output + (layer * NTOK + token) * TOTAL_HEADS + pad_head, -1, (token >= end) & (token < NTOK)
+                packed_output + (layer * num_tokens + token) * TOTAL_HEADS + pad_head,
+                -1,
+                (token >= end) & (token < num_tokens),
             )
     else:
         first = tl.load(starts + req)
@@ -317,13 +319,13 @@ def _fused_engram_hash_kernel(
         local = lane // TOTAL_HEADS
         head = lane % TOTAL_HEADS
         position = first + local
-        live = (local < MAX_QUERY) & (position < stop) & (position < NTOK)
+        live = (local < MAX_QUERY) & (position < stop) & (position < num_tokens)
         if WITH_ROPE:
             if layer == 0:
                 # Use contiguous token lanes, independent of the hash heads.
                 rope_lane = tl.arange(0, ROPE_BLOCK)
                 rope_index = first + rope_lane
-                rope_live = (rope_lane < MAX_QUERY) & (rope_index < stop) & (rope_index < NTOK)
+                rope_live = (rope_lane < MAX_QUERY) & (rope_index < stop) & (rope_index < num_tokens)
                 prefill_len = tl.load(prefill_lens + state)
                 delta = tl.load(rope_delta + state)
                 orig_pos = num_computed + rope_lane
@@ -378,7 +380,7 @@ def _fused_engram_hash_kernel(
                     write,
                 )
                 if WITH_PACKED_OUTPUT:
-                    tl.store(packed_output + (layer * NTOK + position) * TOTAL_HEADS + head, value, write)
+                    tl.store(packed_output + (layer * num_tokens + position) * TOTAL_HEADS + head, value, write)
 
 
 MAX_FUSED_QUERY_LEN = 6
@@ -447,7 +449,6 @@ def fused_engram_hashes(
         output if packed_output is None else packed_output,
         all_token_ids.stride(0),
         *output.stride(),
-        nreq,
         ntok,
         token_map.numel(),
         depth,

@@ -39,16 +39,18 @@ def _index_pool_rope_phase(
     phase,
     rows,
     ROW_STRIDE: tl.constexpr,
-    AXIS_STRIDE: tl.constexpr,
+    axis_stride,
     HEIGHT_LIMIT: tl.constexpr,
     WIDTH_LIMIT: tl.constexpr,
     ROW_TILE: tl.constexpr,
+    BROADCAST_AXIS: tl.constexpr,
 ):
     row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
     col = tl.arange(0, 32)
     axis = tl.where((col % 3 == 2) & (col < WIDTH_LIMIT), 2, tl.where((col % 3 == 1) & (col < HEIGHT_LIMIT), 1, 0))
+    stride = 0 if BROADCAST_AXIS else axis_stride
     position = tl.load(
-        positions + row[:, None] * ROW_STRIDE + axis[None, :] * AXIS_STRIDE,
+        positions + row[:, None] * ROW_STRIDE + axis[None, :] * stride,
         row[:, None] < rows,
         other=0,
     ).to(tl.float32)
@@ -69,16 +71,18 @@ def make_indexpool_rope_factors(positions, theta, rotary_dim, sections, interlea
     rows = positions.shape[-1]
     phase = torch.empty((rows, 32), dtype=torch.float32, device=positions.device)
     tile = 32
+    axis_stride = positions.stride(0)
     _index_pool_rope_phase[(triton.cdiv(rows, tile),)](
         positions,
         frequency,
         phase,
         rows,
         positions.stride(-1),
-        positions.stride(0),
+        axis_stride,
         sections[1] * 3,
         sections[2] * 3,
         tile,
+        BROADCAST_AXIS=axis_stride == 0,
     )
     return phase.cos(), phase.sin()
 

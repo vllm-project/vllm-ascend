@@ -13,9 +13,11 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils impo
     local_visible_lengths,
     query_visible_lengths,
 )
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine, pack_dcp_output_lse
 from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major
 from vllm_ascend.ops.triton.sharded_indexer import (
+    _local_lengths,
     build_local_key_lengths,
     build_local_lengths,
 )
@@ -97,6 +99,21 @@ def test_local_lengths_changed_graph_inputs(world, interleave, requests):
         assert torch.equal(keys.cpu(), local_visible_lengths(seq.cpu(), world, rank, interleave))
         assert torch.equal(visible.cpu().flatten(), local_visible_lengths(global_visible, world, rank, interleave))
     graph.reset()
+
+
+def test_local_lengths_reuses_kernel_across_search_depths():
+    rows = torch.arange(64, dtype=torch.int32)
+    seq, ends = rows * 4 + 8, rows + 1
+    ends[0] = 0  # At 64 requests, finding the first nonempty request needs the seventh step.
+    with assert_same_kernel(_local_lengths, launches=2):
+        for n in (63, 64):
+            keys = torch.empty(n, dtype=torch.int32, device="npu")
+            visible = torch.empty_like(keys)
+            build_local_lengths(seq[:n].npu(), ends[:n].npu(), keys, visible, 2, 1, 1)
+            requests = torch.searchsorted(ends[:n], rows[:n], right=True)
+            expected = query_visible_lengths(seq[:n], ends[:n], rows[:n], requests)
+            assert torch.equal(keys.cpu(), local_visible_lengths(seq[:n], 2, 1, 1))
+            assert torch.equal(visible.cpu(), local_visible_lengths(expected, 2, 1, 1))
 
 
 @pytest.mark.parametrize(

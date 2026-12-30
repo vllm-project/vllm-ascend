@@ -17,6 +17,7 @@ pytest.importorskip(
 import torch
 
 from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.hy4_dfly_test_utils import assert_float_close
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.hy_v4_flash.engram_lookup import gather_flash_engram_rows, try_gather_decode_engram_rows
@@ -335,3 +336,16 @@ def test_four_layer_int8_group16_lookup(tokens):
         expected = table[ids.clamp(0, rows - 1)]
         expected[(ids < 0) | (ids >= rows)] = 0
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+def test_four_layer_scatter():
+    generator = torch.Generator().manual_seed(193)
+    buffers = torch.empty(4, 65, 16, 96, dtype=torch.float32, device="npu")
+    with assert_same_kernel(engram_lookup_ops._scatter_engram_rows, 4):
+        for tokens in (1, 6, 60, 1):
+            buffers.fill_(float("nan"))
+            rows = torch.randn(4, tokens, 16, 96, generator=generator).bfloat16()
+            assert engram_lookup_ops.scatter_engram_rows(rows.npu(), buffers[:, :tokens].unbind())
+            actual = buffers.cpu()
+            torch.testing.assert_close(actual[:, :tokens], rows.float(), atol=0, rtol=0)
+            assert actual[:, tokens:].isnan().all()

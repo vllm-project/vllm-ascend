@@ -7,8 +7,11 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v41.engram import offload
+from vllm_ascend.models.deepseek_v41.engram.npu import dequantize_fetched_engram_mxfp8
+from vllm_ascend.ops.triton import engram_lookup
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8, torch.float8_e4m3fn])
@@ -103,3 +106,23 @@ def test_native_engram_encode_and_decode(monkeypatch, dtype, tokens):
         expected[(replay_ids < 3) | (replay_ids >= rows)] = 0
         torch.testing.assert_close(out[:, :3].cpu(), expected, rtol=0, atol=0, equal_nan=True)
         assert torch.all(out[:, 3].cpu() == 7)
+
+
+def test_fetched_mxfp8_dequantization():
+    if not get_current_hardware_profile().supports(HardwareCapability.ENGRAM_MXFP8):
+        pytest.skip("Native MXFP8 Engram decoding requires hardware support")
+
+    heads, width = 16, 256
+    with assert_same_kernel(engram_lookup._engram_fetched_mxfp8_dequant_kernel, 3):
+        for tokens in (1, 16, 17):
+            values = torch.arange(tokens * heads * width).remainder(17).float().to(torch.float8_e4m3fn)
+            # Each packed E8M0 pair scales consecutive groups of 32 by 1 and 2.
+            scales = torch.tensor([127, 128], dtype=torch.uint8).repeat(tokens, heads * width // 64).view(torch.int16)
+            ids = torch.arange(tokens * heads, dtype=torch.int32).reshape(tokens, heads)
+            ids[:, 0] = -1
+            rows = values.view(torch.uint8).npu().view(torch.float8_e4m3fn).reshape(tokens, -1)
+            actual = dequantize_fetched_engram_mxfp8(rows, scales.npu(), ids.npu(), width)
+            expected = values.float().reshape(tokens, heads, width)
+            expected.view(-1, 64)[:, 32:] *= 2
+            expected[:, 0] = 0
+            torch.testing.assert_close(actual.cpu(), expected.bfloat16(), atol=0, rtol=0)

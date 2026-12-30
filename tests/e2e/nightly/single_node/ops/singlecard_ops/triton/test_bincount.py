@@ -1,9 +1,11 @@
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.triton_test_utils import assert_same_kernel
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.worker.v2.sample import penalties
 from vllm_ascend.worker.v2.sample.penalties import WORDS_PER_BLOCK, apply_penalties, bincount
 
 pytestmark = pytest.mark.skipif(
@@ -255,6 +257,17 @@ def _assert_bincount_case(request_ids, prompts, prefills, vocab_size, dtype=torc
 )
 def test_bincount_ragged_strides(dtype, vocab_size):
     _assert_bincount_case([3, 0, 2], [1025, 0, 31, 2049], [1058, 0, 1024, 2050], vocab_size, dtype)
+
+
+def test_bincount_reuses_kernels_across_history_sizes():
+    tokens = torch.arange(2 * 1025, dtype=torch.int32).reshape(2, 1025) % 97
+    with (
+        assert_same_kernel(penalties._bincount_kernel, launches=4),
+        assert_same_kernel(penalties._pack_prompt_bin_mask_kernel, launches=4),
+    ):
+        for requests in ([0, 1], [0]):
+            for length in (1024, 1025):
+                _assert_bincount_case(requests, [1024] * 2, [length] * 2, 97, tokens=tokens)
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
