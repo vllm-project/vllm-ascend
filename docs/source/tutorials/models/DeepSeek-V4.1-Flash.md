@@ -4258,9 +4258,11 @@ docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
 ```
 
 Pass `-v engram-shm:/dev/shm` to `docker run`. Check coverage on each rank
-because the kernel can fall back to smaller pages under memory pressure. To
-eliminate THP compaction stalls and base-page fallback altogether, pre-allocate
-HugeTLB pages as described in [Section 10.5](#engram-hugetlb-faq).
+because the kernel can fall back to smaller pages under memory pressure. Note
+that the `/dev/shm/$shm` `awk` check above applies only to legacy POSIX
+`SharedMemory` names (`psm_*`), not `memfd:` descriptors. To reduce the risk of
+THP compaction stalls and base-page fallback, pre-allocate HugeTLB pages as
+described in [Section 10.5](#engram-hugetlb-faq).
 
 For common environment, installation, and parameter issues, refer to the
 [Public FAQs](../../faqs.md).
@@ -4280,118 +4282,185 @@ for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
 
 When DeepSeek-V4.1-Flash offloads its Engram tables to host memory on Ascend
 A2, A3, or 950DT&950PR servers (especially x86_64 hosts with IOMMU enabled),
-every backing page must be pinned via `aclrtHostRegisterV2`. On fragmented
-hosts or hosts where safetensors checkpoint loading fills the OS page cache,
-transparent huge pages (THP) can trigger direct memory compaction and silently
-fall back to 4 KiB base pages, extending cold startup from seconds to over 20
-minutes.
+every backing page is registered with CANN via `aclrtHostRegisterV2`
+(`ACL_HOST_REG_MAPPED`). On fragmented hosts or hosts where safetensors
+checkpoint loading fills the OS page cache, transparent huge pages (THP) can
+trigger direct memory compaction and silently fall back to base pages
+(typically 4 KiB or 64 KiB depending on the host kernel), severely slowing host
+registration.
 
-Both vLLM Ascend (`HostUvaBuffer` / `SharedUvaBuffer`) and `deep-ep-ascend`
-(`p5+`, `EngramBuffer` CPU storage on 950DT&950PR) automatically select
-backing pages in priority order:
+Automatic HugeTLB selection requires a vLLM Ascend build containing
+[#29379](https://github.com/vllm-project/vllm-ascend/pull/29379) for native UVA
+(`SharedUvaBuffer` / `HostUvaBuffer`), and a compatible `deep-ep-ascend` `p5+`
+wheel for 950DT&950PR DeepEP CPU offload (`EngramBuffer`). Each allocation path
+falls back automatically when a HugeTLB pool is absent or too small:
 
-```text
-1 GiB HugeTLB -> 2 MiB HugeTLB -> THP -> /dev/shm (SharedMemory)
-```
+| Allocation path | Fallback sequence |
+| :--- | :--- |
+| **`SharedUvaBuffer`** (A2/A3/A5 shared UVA) | 1 GiB HugeTLB `memfd` -> 2 MiB HugeTLB `memfd` -> THP `memfd` (or THP-enabled `/dev/shm` when `shmem_enabled=[never]` and `MADV_COLLAPSE` is unsupported) -> `SharedMemory` |
+| **`HostUvaBuffer`** (A2/A3/A5 private UVA, e.g. `DP=1`) | 1 GiB anonymous HugeTLB -> 2 MiB anonymous HugeTLB -> anonymous THP -> `aclrtMallocHost` |
+| **`deep-ep-ascend` `p5+`** (950DT&950PR DeepEP CPU offload) | 1 GiB HugeTLB `memfd` -> 2 MiB HugeTLB `memfd` -> THP `memfd` -> temporary file in `/dev/shm` |
 
-During allocation, the leader rank temporarily applies `MPOL_INTERLEAVE` across
-all allowed NUMA nodes so HugeTLB pools split across sockets are used evenly,
-and then restores the original process memory policy.
+During HugeTLB/THP allocation, the allocating thread applies best-effort
+`MPOL_INTERLEAVE` across all allowed NUMA nodes (and attempts to restore its
+previous memory policy afterward) so pools balanced across sockets can be used
+evenly.
 
 #### Host Engram footprint and recommended HugeTLB size by hardware & checkpoint
 
-Even though A2/A3 checkpoints quantize dense/MoE weights to W4A8 (INT4) or
-W8A8 (INT8), their Engram tables are stored as **INT8 codes + FP32 group-32
-scales** (~206.0 GiB total, ~17 GiB larger than 950DT&950PR's native MXFP8
-codes + E8M0 `uint8` scales). Reserve enough HugeTLB pages for the exact
-checkpoint format on **every node** that holds a local copy of the Engram
-tables (including each Prefill/Decode node and each node in multi-node A2):
+All three official/quantized DeepSeek-V4.1-Flash checkpoints have the same
+Engram table geometry (`layers [1, 14]`, `384,006,168 + 384,016,682` rows ×
+width `256`). On disk, the A2/A3 W4A8 and W8A8 checkpoints store INT8 codes
+with E8M0 scales, which vLLM Ascend converts into **INT8 codes + FP32
+group-32 scales** (~206.0 GiB) in host memory at load time—~17 GiB larger than
+950DT&950PR's native MXFP8 codes + E8M0 `uint8` scales (~188.8 GiB).
 
-| Hardware | Checkpoint | Engram host storage format | Host Engram footprint (per node) | Recommended 2 MiB HugeTLB (`nr_hugepages`) | Recommended 1 GiB HugeTLB (`nr_hugepages`) |
+Reserve the recommended pool on **every node** that holds a local copy of the
+Engram tables (for example, each Prefill/Decode node and each server in
+multi-node A2 deployments; shared DP × PCP ranks on one node share a single
+copy):
+
+| Hardware & topology | Checkpoint | Runtime host Engram format | Raw host footprint (per node) | Recommended 2 MiB HugeTLB (`nr_hugepages`) | Recommended 1 GiB HugeTLB (`nr_hugepages`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **950DT&950PR (A5)** | `DeepSeek-V4.1-Flash-1214` (official MXFP) | Native MXFP8 codes (~183.1 GiB) + E8M0 scales (~5.7 GiB; scales stay on HBM when using DeepEP CPU offload) | ~183.1 GiB (DeepEP) / ~188.8 GiB (`SharedUvaBuffer`) | **196 GiB** (`100352`) | **200 GiB** (`200`) |
-| **A3 / A2** | `DeepSeek-V4.1-Flash-1214-w4a8` (W4A8 / INT4) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **220 GiB** (`220`) |
-| **A3 / A2** | `DeepSeek-V4.1-Flash-1017-w8a8` (W8A8 / INT8) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **220 GiB** (`220`) |
+| **950DT&950PR (A5), TP1–8** (DeepEP or UVA) | `DeepSeek-V4.1-Flash-1214` (official MXFP) | Native MXFP8 codes (~183.1 GiB) + E8M0 scales (~5.7 GiB; scales stay on HBM with DeepEP CPU offload) | ~183.1 GiB (DeepEP) / ~188.8 GiB (UVA) | **196 GiB** (`100352`) | **208 GiB** (`208`) |
+| **A3 / A2, TP1–4** (`DP4/TP4`, `DP8/TP2`, `DP4/TP1/PCP2`, `DP8/TP1`, etc.) | `DeepSeek-V4.1-Flash-1214-w4a8` (W4A8) or `1017-w8a8` (W8A8) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **224 GiB** (`224`) |
+| **A3 / A2, TP8** (e.g. private `DP1/PCP1/TP8`) | `DeepSeek-V4.1-Flash-1214-w4a8` (W4A8) or `1017-w8a8` (W8A8) | INT8 codes (~183.1 GiB) + FP32 group-32 scales (~22.9 GiB) | ~206.0 GiB | **212 GiB** (`108544`) | **256 GiB** (`256`) |
+| **Any hardware, TP1–8** | Unquantized **BF16** Engram checkpoint | BF16 codes (~366.2 GiB, no scales) | ~366.2 GiB | **376 GiB** (`192512`) | **384 GiB** (`384`) |
 
-The 1 GiB recommendation includes extra headroom for per-table 1 GiB alignment
-rounding across TP shards and layers (for example, A3 `DP4/TP4` allocates
-separate `codes` and `scales` tables for each of the 4 TP shards across 2
-layers). If you deploy unquantized **BF16** Engram tables (~366 GiB), increase
-the reservation to ~376 GiB (2 MiB) or ~384 GiB (1 GiB).
+!!! note "Mixed pool for A5 TP4/TP8 and NUMA headroom"
+    - On **950DT&950PR (A5) with TP4 or TP8**, individual E8M0 scale shards
+      are smaller than 1 GiB (~0.72 GiB on TP4, ~0.36 GiB on TP8) and skip the
+      1 GiB HugeTLB tier. When using a 1 GiB pool on A5 TP4/TP8, also reserve
+      **6 GiB (`3072`) of 2 MiB HugeTLB pages** so scale shards stay on HugeTLB
+      instead of falling back to THP.
+    - The 1 GiB figures above already include conservative rounding headroom
+      for per-table 1 GiB alignment across TP shards and up to four evenly
+      provisioned, allowed NUMA nodes (for example, A2/A3 TP8 allocates 16
+      codes/scales pairs requiring 224 × 1 GiB globally and up to 256 × 1 GiB
+      conservatively across 4 NUMA nodes).
 
 #### Choosing between 1 GiB HugeTLB, 2 MiB HugeTLB, and THP
 
 | Backing option | Reboot needed? | Best suited for | Sizing & trade-offs |
 | :--- | :--- | :--- | :--- |
-| **1 GiB HugeTLB** | Usually yes on x86_64 (`GRUB_CMDLINE_LINUX`); runtime allocation may work on fresh aarch64 hosts | Servers with >= 1 TiB RAM and ample headroom | Best runtime SMMU L1 PUD TLB coverage and fastest registration; rounds each table up to a 1 GiB multiple |
-| **2 MiB HugeTLB** | No (takes effect immediately) | Fragmented hosts or tight-RAM hosts (e.g., 768 GiB–1 TiB) | Eliminates compaction and 4 KiB fallback with negligible rounding waste; recommended default when rebooting is impractical |
+| **1 GiB HugeTLB** | Usually yes on x86_64 (`GRUB_CMDLINE_LINUX`); runtime allocation may work on fresh aarch64 hosts | Servers with >= 1 TiB RAM and ample headroom | Minimizes page-table entries and IOMMU/SMMU mappings; rounds each table >= 1 GiB up to a 1 GiB multiple |
+| **2 MiB HugeTLB** | No (runtime sysfs write, subject to free contiguous memory) | Fragmented hosts or tight-RAM hosts (e.g., 768 GiB–1 TiB) | Reduces compaction and base-page fallback risk with negligible rounding waste; recommended default when rebooting is impractical |
 | **THP fallback** | No | Multi-tenant hosts that cannot reserve fixed HugeTLB pools | Keeps all host RAM flexible, but remains vulnerable to fragmentation under heavy page-cache pressure |
 
-!!! warning "Sizing HugeTLB on tight host RAM (e.g., 768 GiB–1 TiB)"
-    Pre-allocating HugeTLB protects the Engram tables from being fragmented by
-    hundreds of GiB of checkpoint page cache during model loading. However,
-    reserved HugeTLB pages are permanently deducted from ordinary
-    `MemAvailable` and cannot be used by worker processes, weight-loading
-    buffers, page cache, or DRAM KV cache. Size the pool closely to the table
-    above (plus ~4–8 GiB headroom) and avoid over-reserving. If ordinary RAM
-    headroom is too tight to carve out the pool safely, leave HugeTLB at `0`
-    and rely on THP fallback.
+!!! warning "Tight host RAM, DeepEP staging peak, and shared HugeTLB pools"
+    - **Ordinary RAM deduction:** Reserved HugeTLB pages are unavailable for
+      ordinary allocations (`MemAvailable`) while reserved—they cannot be used
+      by worker processes, weight-loading buffers, OS page cache, or DRAM KV
+      cache. The table above already includes Engram headroom; avoid
+      over-reserving on 768 GiB–1 TiB hosts, or leave HugeTLB at `0` if
+      ordinary RAM headroom is insufficient.
+    - **DeepEP startup staging peak (950DT&950PR):** When DeepEP CPU offload is
+      active, vLLM Ascend allocates ~188.8 GiB of pageable CPU staging tensors
+      before `EngramEpdBuffer` copies codes into the ~183.1 GiB shared host
+      table. Both coexist briefly during startup (~372–373 GiB combined host
+      RAM for Engram alone, before workers and page cache).
+    - **Other HugeTLB consumers (Memcache / Mooncake / multi-instance):** The
+      sizes above cover **one Engram copy only**. Memcache or Mooncake Store
+      configurations that use explicit HugeTLB, or additional model instances
+      on the same host, draw from the same host pool—add their page counts
+      separately per page size. Writing `nr_hugepages` sets the **total** pool
+      size and can shrink existing reservations.
+    - **Fallback behavior:** An undersized HugeTLB pool falls back
+      automatically rather than failing immediately, but startup can still fail
+      if ordinary RAM or `/dev/shm` is exhausted by the fallback.
+
+#### Preflight: check supported HugeTLB page sizes and allowed NUMA nodes
+
+Before reserving pages, verify which HugeTLB sysfs pools exist on your kernel
+(for example, 64 KiB base-page arm64 kernels may expose different HugeTLB sizes
+than 4 KiB kernels) and which NUMA nodes your process is allowed to allocate on:
+
+```bash
+getconf PAGESIZE
+cat /sys/kernel/mm/transparent_hugepage/hpage_pmd_size
+ls -d /sys/kernel/mm/hugepages/hugepages-*
+grep Mems_allowed_list /proc/self/status
+```
+
+Only use Option A or Option B below when the corresponding `hugepages-2048kB`
+or `hugepages-1048576kB` directory exists.
 
 #### Option A: Reserve 2 MiB HugeTLB pages (no reboot, recommended baseline)
 
+Runtime reservations can partially succeed even when the write exits `0`;
+always verify the actual `nr_hugepages` and per-NUMA `free_hugepages` counts
+afterward:
+
 ```bash
-# 950DT&950PR (official MXFP, ~189 GiB): reserve 196 GiB (100352 x 2 MiB)
+# 950DT&950PR (official MXFP): reserve 196 GiB (100352 x 2 MiB)
 echo 100352 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
-# A2/A3 (W4A8 or W8A8 with INT8/FP32 Engram, ~206 GiB): reserve 212 GiB (108544 x 2 MiB)
+# A2/A3 (W4A8 or W8A8): reserve 212 GiB (108544 x 2 MiB)
 # echo 108544 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-
-grep -E 'HugePages_Total|HugePages_Free|Hugepagesize' /proc/meminfo
 ```
 
-#### Option B: Reserve 1 GiB HugeTLB pages (best performance on ample-RAM hosts)
+#### Option B: Reserve 1 GiB HugeTLB pages (for ample-RAM hosts)
 
-On hosts with sufficient contiguous free memory (commonly fresh aarch64 nodes),
-you can allocate 1 GiB pages dynamically:
+On hosts with enough contiguous free memory (commonly fresh aarch64 nodes), you
+can attempt runtime allocation:
 
 ```bash
-# 950DT&950PR (official MXFP): reserve 200 GiB (200 x 1 GiB)
-# A2/A3 (W4A8 or W8A8): use 220 instead of 200
-echo 200 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
-cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages \
-    /sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages
+# 950DT&950PR (official MXFP, TP1-8): reserve 208 GiB (208 x 1 GiB)
+# A2/A3 (W4A8 or W8A8): use 224 for TP1-4, or 256 for TP8
+echo 208 | sudo tee /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages
+
+# On 950DT&950PR TP4/TP8, also reserve 6 GiB (3072 x 2 MiB) for <1 GiB scale shards:
+# echo 3072 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 ```
 
-On x86_64 or long-running servers where runtime 1 GiB allocation returns `0`
-due to fragmentation, reserve the pool at boot by adding
-`hugepagesz=1G hugepages=200` (for 950DT&950PR MXFP) or
-`hugepagesz=1G hugepages=220` (for A2/A3 W4A8/W8A8) to `GRUB_CMDLINE_LINUX`,
-regenerating the GRUB config, and rebooting.
+On x86_64 or long-running servers where runtime 1 GiB allocation returns fewer
+pages than requested due to fragmentation, reserve the pool at boot in
+`GRUB_CMDLINE_LINUX`—for example `hugepagesz=1G hugepages=208` (950DT&950PR
+MXFP), `hugepagesz=1G hugepages=224` (A2/A3 TP1–4), or
+`hugepagesz=1G hugepages=256` (A2/A3 TP8)—regenerate the GRUB configuration,
+and reboot.
 
 #### Container and Kubernetes notes
 
-- HugeTLB tables use `memfd_create(MFD_HUGETLB)`, so **no `hugetlbfs` mount**
-  is required inside the container.
-- If Docker or Kubernetes enforces hugetlb cgroup limits, configure
-  `hugepages-1Gi` or `hugepages-2Mi` limits to at least the target pool size
-  (`200Gi` on 950DT&950PR MXFP; `220Gi` on A2/A3 W4A8/W8A8).
-- Startup still benefits from parallel checkpoint reading when host page cache
-  is cold; HugeTLB accelerates host allocation, page faulting, and
-  `aclrtHostRegisterV2` registration.
+- Shared UVA and DeepEP use `memfd_create(MFD_HUGETLB)`, and private UVA uses
+  anonymous `MAP_HUGETLB`; **no `hugetlbfs` mount** is required inside the
+  container (ensure the container has `CAP_IPC_LOCK` or `hugetlb_shm_group`
+  permission if restricted by host policy).
+- In Kubernetes, set matching page-size-specific `requests` and `limits`
+  (`hugepages-2Mi: 196Gi` / `212Gi`, or `hugepages-1Gi: 208Gi` / `224Gi` /
+  `256Gi`; request both `hugepages-1Gi` and `hugepages-2Mi: 6Gi` for mixed A5
+  TP4/TP8 pools). Docker cgroup hugetlb limits use separate daemon/flag syntax.
+- HugeTLB can reduce allocation and `aclrtHostRegisterV2` registration
+  overhead; parallel checkpoint loading handles cold disk-read latency when OS
+  page cache is cold.
 
 #### Verify HugeTLB usage
 
 1. Check worker startup logs:
-    - `SharedUvaBuffer`: look for `shm=memfd:huge1g:...` or `shm=memfd:huge2m:...`
-      in the `Shared Engram registration` lines.
+    - `SharedUvaBuffer`: look for `Shared Engram registration start ... shm=memfd:huge1g:...`
+      or `shm=memfd:huge2m:...` paired with a matching `end ... rc=0` line.
+    - `HostUvaBuffer` (private UVA): check `/proc/<pid>/smaps` for
+      `KernelPageSize: 1048576 kB` / `2048 kB` and the host pool counters below.
     - `deep-ep-ascend` (`p5+`): look for
-      `Engram shared CPU table ready: backing=huge1g` (or `backing=huge2m`) with
-      `hugepage_coverage=100.0%`.
-2. Confirm host pool deduction while serving and full return after shutdown:
+      `Engram shared CPU table ready: backing=huge1g` (or `backing=huge2m`;
+      newer builds also report `hugepage_coverage=100.0%` when `smaps` is
+      readable).
+2. Inspect both global and per-NUMA pool counters (unlike `/proc/meminfo`, this
+   covers mixed 2 MiB + 1 GiB pools and reserved pages). Check
+   `free_hugepages - resv_hugepages` before startup, while serving, and after
+   shutdown:
 
 ```bash
-cat /sys/kernel/mm/hugepages/hugepages-1048576kB/free_hugepages \
-    /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages
+for size in 2048 1048576; do
+    pool="/sys/kernel/mm/hugepages/hugepages-${size}kB"
+    [ -d "$pool" ] || continue
+    echo "$pool"
+    grep -H . "$pool"/{nr_hugepages,free_hugepages,resv_hugepages}
+    for node in /sys/devices/system/node/node*/hugepages/hugepages-"${size}"kB; do
+        [ -d "$node" ] || continue
+        grep -H . "$node"/{nr_hugepages,free_hugepages}
+    done
+done
 ```
 
 ## 11 Limitations
