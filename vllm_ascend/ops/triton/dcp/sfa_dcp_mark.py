@@ -24,16 +24,6 @@ _MAX_ROWS = 4096
 
 if tla is not None:
 
-    @tla.jit
-    def _insert_token(tokens, bitmap, index, limit):
-        value = tla.load_scalar(tla.subview(tokens, (index,), (1,)))
-        # A single unsigned comparison sends negative and out-of-table
-        # tokens to the spare word after the last logical page.
-        token = tla.select(tla.cast(value, tla.uint32) < tla.cast(limit, tla.uint32), value, limit)
-        word = tla.subview(bitmap, (token >> 5,), (1,))
-        old = tla.load_scalar(word)
-        tla.store_scalar(word, old | (1 << (token & 31)))
-
     @tla.jit(do_not_specialize=["rows", "pitch", "num_requests", "limit", "stripes"])
     def _logical_hits_kernel(
         topk_ptr,
@@ -78,14 +68,13 @@ if tla is not None:
                         count += tla.select(partner < visible, 1, 0)
                     if count != WIDTH:
                         invalid = 1
-                    # Interleave independent token loads without separating a
-                    # word's read from its write. Neighboring bits may alias.
-                    stop = count & -8
-                    for j in range(0, stop, 8):
-                        for k in tla.static_range(8):
-                            _insert_token(tokens, bitmap, j + k, limit)
-                    for j in range(stop, count):
-                        _insert_token(tokens, bitmap, j, limit)
+                    for j in range(count):
+                        token = tla.load_scalar(tla.subview(tokens, (j,), (1,)))
+                        # One spare word follows the last logical page.
+                        token = tla.select((token < 0) | (token >= limit), limit, token)
+                        word = tla.subview(bitmap, (token >> 5,), (1,))
+                        old = tla.load_scalar(word)
+                        tla.store_scalar(word, old | (1 << (token & 31)))
             sentinel = tla.subview(bitmap, (limit >> 5,), (1,))
             tla.store_scalar(sentinel, tla.load_scalar(sentinel) | invalid)
             tla.store_ub_to_gm(bitmap, tla.view(maps_ptr, (WORDS,), offsets=(pid * WORDS,)))
@@ -163,12 +152,32 @@ def try_mark_hits(
     words = (2048 if cols <= 2048 else 4096 if cols <= 4096 else _MAX_COLS) * _WORDS_PER_PAGE + 8
     maps = scratch.new_empty((programs, words))
     _logical_hits_kernel[(programs,)](
-        topk, requests, visible, maps, rows, topk.stride(0), num_requests, cols * _PAGE, stripes, width, words, _MAX_ROWS
+        topk,
+        requests,
+        visible,
+        maps,
+        rows,
+        topk.stride(0),
+        num_requests,
+        cols * _PAGE,
+        stripes,
+        width,
+        words,
+        _MAX_ROWS,
     )
     tiles = triton.cdiv(cols, _PAGES_PER_TILE)
     tasks = num_requests * tiles
     _merge_hits_kernel[(min(cores, tasks),)](
-        maps, table, scratch, cols, table.stride(0), (scratch.numel() - 1) // _PAGE, stripes, words, tiles, tasks,
+        maps,
+        table,
+        scratch,
+        cols,
+        table.stride(0),
+        (scratch.numel() - 1) // _PAGE,
+        stripes,
+        words,
+        tiles,
+        tasks,
         _PAGES_PER_TILE,
     )
     return True

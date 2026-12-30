@@ -416,7 +416,11 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         enter(patch.object(torch.Tensor, "record_stream", lambda x, stream: self.retained.append((id(x), stream))))
         enter(
             patch.multiple(
-                kernels, mark_hits_into_scratch=_mark, count_and_scan=_count_and_scan, build_slots=slots, copy_kv=_copy_rows
+                kernels,
+                mark_hits_into_scratch=_mark,
+                count_and_scan=_count_and_scan,
+                build_slots=slots,
+                copy_kv=_copy_rows,
             )
         )
         self.exec_kv = enter(patch.object(sfa_v1.AscendSFAImpl, "exec_kv", return_value=()))
@@ -450,7 +454,7 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         original_import = builtins.__import__
 
         def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-            modules = ("sfa_dcp_on_demand", "sfa_on_demand", "sfa_dcp_mark")
+            modules = ("sfa_dcp_on_demand", "sfa_on_demand", "sfa_dcp_mark", "sfa_dcp_payload")
             if name.endswith(modules) or any(module in (fromlist or ()) for module in modules):
                 raise AssertionError("disabled DCP must not import on-demand support")
             return original_import(name, globals, locals, fromlist, level)

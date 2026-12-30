@@ -211,6 +211,13 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
         raise ValueError("Expected inclusive INT32 tile counts [D,ceil(L/2048)]")
 
 
+def _check_plan_outputs(first: torch.Tensor, second: torch.Tensor, *inputs: torch.Tensor) -> None:
+    # Include views starting at different offsets in the same allocation.
+    outputs = {first.untyped_storage().data_ptr(), second.untyped_storage().data_ptr()}
+    if len(outputs) != 2 or any(x.untyped_storage().data_ptr() in outputs for x in inputs):
+        raise ValueError("SFA DCP plan outputs must have separate storage")
+
+
 def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor) -> None:
     """Write inclusive 2048-row tile ends and one total per owner, counting each positive entry once."""
     _check_plan(mask, tile_ends)
@@ -221,6 +228,7 @@ def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: to
         or not owner_totals.is_contiguous()
     ):
         raise ValueError("Expected one contiguous INT32 total per owner")
+    _check_plan_outputs(tile_ends, owner_totals, mask)
     _count_and_scan_kernel[(mask.shape[0],)](
         mask, tile_ends, owner_totals, mask.shape[1], tile_ends.shape[1], _SCAN_TILE, 4
     )
@@ -274,12 +282,15 @@ def _build_slots_kernel(
         begin = tl.where(row == 0, 0, previous)
         end = tl.load(tile_ends_ptr + task)
         # Only the last tile of an owner writes its suffix, even if empty.
-        if (row + size == rows) & (end < capacity):
+        if (row + size == rows) & (end >= 0) & (end < capacity):
             for start in range(end, capacity, TILE):
                 tl.store(dest_ptr + owner * capacity + start + lane, -1, lane < capacity - start)
                 if owner == rank:
                     tl.store(local_ptr + 2 * start + word, -1, word < 2 * (capacity - start))
-        if (end > begin) & (begin < capacity):
+        # A stale prefix must never enlarge a store beyond the input tile
+        # or address a negative output interval.
+        bounded = (begin >= 0) & (begin < capacity) & (end <= rows)
+        if bounded & (end > begin) & (end - begin <= size):
             offset = owner * rows + row
             positions = lane
             if end - begin < size:
@@ -313,6 +324,7 @@ def build_slots(
         or any(x.device != mask.device or not x.is_contiguous() for x in (ids, local, dest))
     ):
         raise ValueError("Expected rank in [0,D), contiguous INT64 local slots [R] and INT32 destinations [D*R]")
+    _check_plan_outputs(local, dest, mask, tile_ends, ids)
     init_device_properties_triton()
     tasks = tile_ends.numel()
     _build_slots_kernel[(min(tasks, get_vectorcore_num()),)](

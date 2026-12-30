@@ -9,12 +9,14 @@ pytest.importorskip("torch_npu")
 
 from vllm.triton_utils import HAS_TRITON  # noqa: E402
 
+from vllm_ascend.ops.triton.dcp import sfa_dcp_mark  # noqa: E402
 from vllm_ascend.ops.triton.dcp.sfa_on_demand import (  # noqa: E402
     build_slots,
     copy_kv,
     count_and_scan,
     mark_hits_into_scratch,
 )
+from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton  # noqa: E402
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -25,7 +27,18 @@ def _require_triton_on_a3():
 
 
 @pytest.mark.parametrize("cols,width", [(328, 2048), (329, 2051), (6144, 4096), (8192, 2051), (8193, 4096)])
-def test_mark_union_and_sentinel(cols, width):
+def test_mark_union_and_sentinel(cols, width, monkeypatch):
+    init_device_properties_triton()
+    copies = (get_vectorcore_num() + 7) // 8
+    dispatch = []
+    try_mark = sfa_dcp_mark.try_mark_hits
+
+    def record_mark(*args):
+        used = try_mark(*args)
+        dispatch.append(used)
+        return used
+
+    monkeypatch.setattr(sfa_dcp_mark, "try_mark_hits", record_mark)
     # The table and TopK have padding between rows. Leave a guard immediately
     # after the single scratch sentinel, and a previous hit in the dictionary.
     table = torch.full((2, cols + 1), -1, dtype=torch.int32)
@@ -33,14 +46,14 @@ def test_mark_union_and_sentinel(cols, width):
     table[:, cols - 1 :] = torch.tensor([8, 9])
     table = table.npu()[:, :cols]
     topk = torch.full((8, 1, width + 1), 129, dtype=torch.int32)
-    topk[1, 0, :7] = torch.tensor([-1, 256, 384, cols * 128, 2**31 - 1, cols * 128 - 1, 0])
+    topk[1, 0, :8] = torch.tensor([-1, 256, 384, cols * 128, 2**31 - 1, cols * 128 - 1, 0, -(2**31)])
     topk[2:5, 0, 0] = 77  # Invalid requests and invisible rows cannot hit.
     topk[5, 0, :5] = torch.tensor([0, 128, 129, 1, 2])  # Odd partner 1 is visible.
     topk[6, 0, 3] = 3  # Odd partner 3 is outside the token bound.
     topk[7, 0, -2] = 256 + 11
-    topk = topk.npu()[:, :, :width]
-    requests = torch.tensor([0, 0, -1, 2, 0, 1, 1, 1], dtype=torch.int32).npu()
-    visible = torch.tensor([width, width, width, width, 0, 3, 3, width], dtype=torch.int32).npu()
+    topk = topk.repeat(copies, 1, 1).npu()[:, :, :width]
+    requests = torch.tensor([0, 0, -1, 2, 0, 1, 1, 1], dtype=torch.int32).repeat(copies).npu()
+    visible = torch.tensor([width, width, width, width, 0, 3, 3, width], dtype=torch.int32).repeat(copies).npu()
     expected = torch.zeros(16 * 128 + 2, dtype=torch.int32)
     expected[5], expected[-1] = 1, 73
     storage = expected.npu()
@@ -56,6 +69,14 @@ def test_mark_union_and_sentinel(cols, width):
     mark(8)
     expected[[128, 2 * 128, 6 * 128, 6 * 128 + 1, 7 * 128 + 11, 9 * 128 - 1, -2]] = 1
     assert torch.equal(storage.cpu(), expected)
+    # A full set of stripes must rediscover every hit, including the odd
+    # partner, without inheriting any bits from the small-row fallback.
+    storage[:-1].zero_()
+    storage[5] = 1
+    mark(len(topk))
+    assert torch.equal(storage.cpu(), expected)
+    bitmap = sfa_dcp_mark.tla is not None and (cols, width) in ((328, 2048), (6144, 4096))
+    assert dispatch == [False, False, bitmap]
 
 
 @pytest.mark.parametrize("owners", [2, 4, 8])
@@ -174,6 +195,17 @@ def test_invalid_owner_counts_and_layouts_are_rejected():
         with pytest.raises(ValueError, match="Expected rank"):
             build_slots(mask[:2], tile_ends[:2], ids, rank, local, slots)
 
+    # Different data pointers can still refer to the same storage. A write
+    # into another program's unread input would corrupt the plan.
+    with pytest.raises(ValueError, match="separate storage"):
+        count_and_scan(mask[:2], mask[1, 8:10].view(2, 1), owner_totals[:2])
+    with pytest.raises(ValueError, match="separate storage"):
+        count_and_scan(mask[:2], tile_ends[:2], tile_ends[1:, 0])
+    with pytest.raises(ValueError, match="separate storage"):
+        build_slots(mask[:2], tile_ends[:2], ids, 0, local, mask[1, 8:14])
+    with pytest.raises(ValueError, match="separate storage"):
+        build_slots(mask[:2], tile_ends[:2], ids, 0, local, local.view(torch.int32))
+
     # Six rows divide evenly across three unsupported owners, but not four supported owners.
     wire = torch.zeros((6, 1, 576), device="npu", dtype=torch.bfloat16)
     fields = tuple(wire.new_zeros((128, width)).view(1, 128, 1, width) for width in (512, 64))
@@ -227,7 +259,9 @@ def test_copy_exact_bytes(owners, dense, dtype, widths, field_major, rows):
     wire = torch.full((rows, 1, sum(widths)), 7, dtype=dtype, device="npu")
     # Dense inputs retain valid-looking addresses beyond live. The packer
     # must clear those rows even when the borrowed wire contains old bytes.
-    copy_kv(tuple(fields), local.npu(), wire, pack=True, field_major=field_major, owners=1, live=live if dense else None)
+    copy_kv(
+        tuple(fields), local.npu(), wire, pack=True, field_major=field_major, owners=1, live=live if dense else None
+    )
     expected = torch.cat([x.flatten() for x in planes]) if field_major else torch.cat(planes, -1).flatten()
     assert torch.equal(wire.view(torch.uint8).cpu().flatten(), expected)
 

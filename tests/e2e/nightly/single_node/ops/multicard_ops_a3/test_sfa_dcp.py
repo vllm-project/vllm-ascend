@@ -39,6 +39,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import build_sfa_dcp_c
 from vllm_ascend.ops.triton.dcp import dcp_a2a  # noqa: E402,F401
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import can_exchange, exchange  # noqa: E402
 from vllm_ascend.ops.triton.query_gather_prep import prep_query_head_major  # noqa: E402
+from vllm_ascend.utils import enable_custom_op  # noqa: E402
 
 RANKS = int(os.environ.get("WORLD_SIZE", "1"))
 pytestmark = pytest.mark.skipif(RANKS not in (2, 4, 8), reason="requires isolated DCP2/4/8")
@@ -385,7 +386,11 @@ def _require_on_demand_support(group):
                 kernel_block_size=128,
                 nope=False,
             )
-            if not can_use_on_demand(builder):
+            # These tests construct the attention implementation directly,
+            # bypassing worker startup's registration of sparse flash attention.
+            if not enable_custom_op():
+                error = "SFA custom operators unavailable"
+            elif not can_use_on_demand(builder):
                 error = f"DCP{RANKS} on-demand Triton support unavailable"
     except Exception as exc:
         error = repr(exc)
