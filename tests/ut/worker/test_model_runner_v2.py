@@ -624,6 +624,25 @@ def test_execute_model_skips_dp_coordination_when_safe():
     mock_execute_model.assert_called_once()
 
 
+def test_execute_model_relays_received_aux_without_aliasing_persistent_inputs(monkeypatch, stub_dp_skip_gate):
+    runner = _make_runner()
+    runner.pp_handler = SimpleNamespace(upstream_aux_keys=("upstream",))
+    monkeypatch.setattr(runner, "_maybe_send_draft_kv", Mock())
+    scheduled = SimpleNamespace(total_num_scheduled_tokens=2, num_scheduled_tokens={})
+    received = IntermediateTensors({"upstream": torch.ones(4, 3)})
+    persistent = torch.ones(2, 3)
+    local = torch.zeros_like(persistent)
+    result = IntermediateTensors({"upstream": persistent, "local": local})
+
+    with patch.object(GPUModelRunner, "execute_model", return_value=result):
+        output = runner.execute_model(scheduled, intermediate_tensors=received)
+
+    persistent.zero_()  # The next batch reuses the runner's input buffer.
+    torch.testing.assert_close(output["upstream"], received["upstream"][:2])
+    assert output["upstream"].data_ptr() == received["upstream"].data_ptr()
+    assert output["local"] is local
+
+
 def test_full_decode_only_keeps_graph_descriptor_request_count():
     runner = _make_runner()
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
