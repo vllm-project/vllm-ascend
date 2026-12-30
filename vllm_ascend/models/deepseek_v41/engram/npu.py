@@ -267,25 +267,6 @@ def _check_thp_coverage(ptr: int, size: int, *, shared: bool) -> None:
         )
 
 
-def _try_create_hugetlb_memfd(page_size: int, size: int) -> tuple[int, mmap.mmap] | None:
-    """Create, fallocate-check, and map a HugeTLB memfd (avoids SIGBUS on shortfall)."""
-    huge_flag = _MFD_HUGE_1GB if page_size == _HUGE_1G else _MFD_HUGE_2MB
-    aligned_size = round_up(size, page_size)
-    fd = -1
-    try:
-        fd = os.memfd_create("engram-huge-", _MFD_CLOEXEC | _MFD_HUGETLB | huge_flag)
-        if _libc().fallocate(fd, 0, 0, aligned_size) != 0:
-            raise OSError(ctypes.get_errno(), "hugetlb fallocate failed")
-        mm = mmap.mmap(fd, aligned_size, flags=mmap.MAP_SHARED | _MAP_POPULATE)
-        _protect_mmap(mm)
-        return fd, mm
-    except OSError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        return None
-
-
 class _MemfdSharedBacking:
     """SharedMemory-compatible wrapper around a memfd-backed mmap."""
 
@@ -318,6 +299,35 @@ def _memfd_spec(backing: str, mapped_size: int, fd: int) -> str:
     return f"{_MEMFD_PREFIX}{backing}:{mapped_size}:{st.st_dev}:{st.st_ino}:/proc/{os.getpid()}/fd/{fd}"
 
 
+def _try_create_hugetlb_memfd(page_size: int, size: int) -> _MemfdSharedBacking | None:
+    """Create, fallocate-check, and map a HugeTLB memfd (avoids SIGBUS on shortfall)."""
+    huge_flag = _MFD_HUGE_1GB if page_size == _HUGE_1G else _MFD_HUGE_2MB
+    aligned_size = round_up(size, page_size)
+    fd = -1
+    mm: mmap.mmap | None = None
+    transferred = False
+    try:
+        fd = os.memfd_create("engram-huge-", _MFD_CLOEXEC | _MFD_HUGETLB | huge_flag)
+        if _libc().fallocate(fd, 0, 0, aligned_size) != 0:
+            raise OSError(ctypes.get_errno(), "hugetlb fallocate failed")
+        mm = mmap.mmap(fd, aligned_size, flags=mmap.MAP_SHARED | _MAP_POPULATE)
+        _protect_mmap(mm)
+        backing = "huge1g" if page_size == _HUGE_1G else "huge2m"
+        res = _MemfdSharedBacking(name=_memfd_spec(backing, len(mm), fd), mm=mm, offset=0, size=len(mm), fd=fd)
+        transferred = True
+        return res
+    except OSError:
+        return None
+    finally:
+        if not transferred:
+            if mm is not None:
+                with contextlib.suppress(BufferError):
+                    mm.close()
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
 def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
     """Create leader-owned memfd backing: 1 GiB HugeTLB -> 2 MiB HugeTLB -> THP."""
     if not hasattr(os, "memfd_create"):
@@ -326,28 +336,33 @@ def _create_shared_memfd_backing(size: int) -> _MemfdSharedBacking | None:
         for page_size in _hugetlb_sizes(size):
             res = _try_create_hugetlb_memfd(page_size, size)
             if res is not None:
-                fd, mm = res
-                backing = "huge1g" if page_size == _HUGE_1G else "huge2m"
-                name = _memfd_spec(backing, len(mm), fd)
-                return _MemfdSharedBacking(name=name, mm=mm, offset=0, size=len(mm), fd=fd)
+                return res
 
         if _prefer_shm_thp(size):
             return None
 
         sz_thp = round_up(size, _HUGE_2M)
         fd = -1
+        mm: mmap.mmap | None = None
+        transferred = False
         try:
             fd = os.memfd_create("engram-thp-", _MFD_CLOEXEC)
             os.ftruncate(fd, sz_thp)
             mm, offset, aligned = _map_aligned_thp(sz_thp, fd=fd, populate=True)
+            _check_thp_coverage(aligned, sz_thp, shared=True)
+            res = _MemfdSharedBacking(name=_memfd_spec("thp2m", sz_thp, fd), mm=mm, offset=offset, size=sz_thp, fd=fd)
+            transferred = True
+            return res
         except OSError:
-            if fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
             return None
-    _check_thp_coverage(aligned, sz_thp, shared=True)
-    name = _memfd_spec("thp2m", sz_thp, fd)
-    return _MemfdSharedBacking(name=name, mm=mm, offset=offset, size=sz_thp, fd=fd)
+        finally:
+            if not transferred:
+                if mm is not None:
+                    with contextlib.suppress(BufferError):
+                        mm.close()
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
 
 
 def _attach_shared_memfd_backing(spec: str) -> _MemfdSharedBacking:
@@ -772,7 +787,7 @@ class SharedUvaBuffer:
             if self.shm is None:
                 try:
                     self.shm = _attach_shared_memfd_backing(name)
-                except OSError as exc:
+                except Exception as exc:  # noqa: BLE001 - aggregated across ranks below
                     attach_error = f"{type(exc).__name__}: {exc}"
             try:
                 attach_errors: list[str | None] = [None] * group.world_size

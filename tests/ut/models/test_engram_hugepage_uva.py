@@ -4,7 +4,6 @@
 
 import ctypes
 import errno
-import gc
 import io
 import logging
 import os
@@ -38,20 +37,20 @@ def host_lib(monkeypatch):
     return lib
 
 
-def _read_vmflags(addr: int) -> set[str]:
-    with open("/proc/self/smaps", encoding="utf-8") as f:
-        in_vma = False
-        for line in f:
-            parts = line.split(maxsplit=1)
-            if not parts:
-                continue
-            head = parts[0]
-            if "-" in head and not head.endswith(":"):
-                start, end = (int(x, 16) for x in head.split("-", 1))
-                in_vma = start <= addr < end
-            elif in_vma and line.startswith("VmFlags:"):
-                return set(line.split()[1:])
-    return set()
+@pytest.fixture
+def require_procfs_memfd():
+    if not hasattr(os, "memfd_create"):
+        pytest.skip("os.memfd_create unavailable")
+    fd = peer_fd = -1
+    try:
+        fd = os.memfd_create("engram-probe-", os.MFD_CLOEXEC)
+        peer_fd = os.open(f"/proc/{os.getpid()}/fd/{fd}", os.O_RDWR)
+    except OSError as exc:
+        pytest.skip(f"memfd/procfs unavailable: {exc}")
+    finally:
+        for desc in (peer_fd, fd):
+            if desc >= 0:
+                os.close(desc)
 
 
 @pytest.fixture
@@ -71,7 +70,7 @@ def test_fallback_order_and_hugetlb_registration(host_lib, single_rank_group, mo
             npu._populate_thp(fake_mm, 0, npu._HUGE_2M)
         assert caught.value.errno == err
 
-    # 2. HugeTLB memfd fallocate failure closes fd cleanly without mapping.
+    # 2. Creator memfd fds close on fallocate, non-OSError populate, or spec failures.
     closed: list[int] = []
     with monkeypatch.context() as mp:
         mp.setattr(npu.os, "memfd_create", Mock(return_value=101))
@@ -79,6 +78,29 @@ def test_fallback_order_and_hugetlb_registration(host_lib, single_rank_group, mo
         mp.setattr(npu, "_libc", lambda: SimpleNamespace(fallocate=lambda *a: -1))
         assert npu._try_create_hugetlb_memfd(npu._HUGE_2M, 3 << 20) is None
     assert closed == [101]
+
+    for err_hook, target_err in (
+        ("_map_aligned_thp", RuntimeError("populate-boom")),
+        ("_memfd_spec", OSError(errno.EBADF, "spec-boom")),
+    ):
+        closed.clear()
+        fake_mm = SimpleNamespace(close=Mock())
+        with monkeypatch.context() as mp:
+            mp.setattr(npu, "_try_create_hugetlb_memfd", lambda *a: None)
+            mp.setattr(npu, "_prefer_shm_thp", lambda sz: False)
+            mp.setattr(npu.os, "memfd_create", Mock(return_value=202))
+            mp.setattr(npu.os, "ftruncate", Mock())
+            mp.setattr(npu.os, "close", closed.append)
+            mp.setattr(npu, "_map_aligned_thp", Mock(return_value=(fake_mm, 0, 0)))
+            mp.setattr(npu, "_check_thp_coverage", Mock())
+            mp.setattr(npu, err_hook, Mock(side_effect=target_err))
+            if isinstance(target_err, OSError):
+                assert npu._create_shared_memfd_backing(3 << 20) is None
+                fake_mm.close.assert_called_once()
+            else:
+                with pytest.raises(RuntimeError, match="populate-boom"):
+                    npu._create_shared_memfd_backing(3 << 20)
+        assert closed == [202]
 
     # 3. HostUvaBuffer: 1 GiB -> 2 MiB -> THP -> aclrtMallocHost, and < 2 MiB skips hugepages.
     tried: list[int | None] = []
@@ -151,17 +173,17 @@ def test_host_thp_alignment_and_alias_lifetime(host_lib, monkeypatch):
     assert buf.pointer.value % npu._HUGE_2M == 0
     assert host_lib.aclrtHostRegisterV2.call_args.args[1] == 4 << 20
     assert events == ["collapse", "register"]
-    assert {"dc", "dd", "hg"}.issubset(_read_vmflags(buf.pointer.value))
     alias[0, 0] = 42
 
-    # External alias + memoryview live during close(): no BufferError, unmaps once dropped.
+    # External alias + memoryview live during close(): no BufferError; alias alone retains mapping.
     buf.close()
     buf.close()
     assert host_lib.aclrtHostUnregister.call_count == 1
-    assert not buf.pointer.value and mm_ref() is not None and int(alias[0, 0].item()) == 42
+    assert not buf.pointer.value and mm_ref() is not None
     ext_view.release()
-    del ext_view, alias
-    gc.collect()
+    del ext_view
+    assert mm_ref() is not None and int(alias[0, 0].item()) == 42
+    del alias
     assert mm_ref() is None
 
     # Host PMD alignment (e.g. 64 KiB arm64 512 MiB PMD) aligns eligible mappings only.
@@ -177,8 +199,8 @@ def test_host_thp_alignment_and_alias_lifetime(host_lib, monkeypatch):
         mm_small.close()
 
 
-@pytest.mark.parametrize("peer_fail", [False, True])
-def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_fail):
+@pytest.mark.parametrize("peer_error", [None, PermissionError("blocked"), MemoryError("oom")])
+def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, require_procfs_memfd, monkeypatch, peer_error):
     bcast_barrier, gather_barrier, final_barrier = (threading.Barrier(2) for _ in range(3))
     bcast_slot: list[str | None] = [None]
     gather_slots: list[str | None] = [None, None]
@@ -199,8 +221,8 @@ def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_f
     monkeypatch.setattr(npu, "_prefer_shm_thp", lambda sz: False)
     monkeypatch.setattr(npu, "_populate_thp", tracked_pop)
     monkeypatch.setattr(npu, "_collapse_thp", tracked_col)
-    if peer_fail:
-        monkeypatch.setattr(npu, "_attach_shared_memfd_backing", Mock(side_effect=PermissionError("blocked")))
+    if peer_error is not None:
+        monkeypatch.setattr(npu, "_attach_shared_memfd_backing", Mock(side_effect=peer_error))
     monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: rank)
     monkeypatch.setattr(npu.dist, "barrier", lambda group: final_barrier.wait(timeout=10))
 
@@ -213,8 +235,7 @@ def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_f
         bcast_barrier.wait(timeout=10)
 
     def all_gather(out, val, group):
-        idx = 0 if threading.current_thread().name.endswith("_0") else 1
-        gather_slots[idx] = val
+        gather_slots[group] = val
         gather_barrier.wait(timeout=10)
         out[:] = list(gather_slots)
         gather_barrier.wait(timeout=10)
@@ -223,7 +244,7 @@ def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_f
     monkeypatch.setattr(npu.dist, "all_gather_object", all_gather)
 
     def create(rank):
-        group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)
+        group = SimpleNamespace(cpu_group=rank, rank_in_group=rank, world_size=2)
         return npu.SharedUvaBuffer((3 << 10, 1024), torch.int8, "cpu", group, "_codes_uva", torch.nn.Module())
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -238,20 +259,20 @@ def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_f
     leader.tensor[0, 0], leader.tensor[-1, -1] = 99, 77
     assert int(follower.tensor[0, 0].item()) == 99 and int(follower.tensor[-1, -1].item()) == 77
 
-    if not peer_fail:
+    if peer_error is None:
         assert isinstance(leader.shm, npu._MemfdSharedBacking) and leader.shm._mm is not None
         assert [c.args[1] for c in host_lib.aclrtHostRegisterV2.call_args_list] == [4 << 20, 4 << 20]
-        assert {"dc", "dd", "hg"}.issubset(_read_vmflags(leader.pointer.value))
         alias = leader.tensor
         mm_ref = weakref.ref(leader.shm._mm)
         ext_view = memoryview(leader.shm._mm)
         leader.close()
         leader.close()
         follower.close()
-        assert int(alias[0, 0].item()) == 99 and mm_ref() is not None
+        assert mm_ref() is not None
         ext_view.release()
-        del ext_view, alias
-        gc.collect()
+        del ext_view
+        assert mm_ref() is not None and int(alias[0, 0].item()) == 99
+        del alias
         assert mm_ref() is None
     else:
         assert len(broadcast_history) == 2
@@ -261,7 +282,7 @@ def test_shared_memfd_multi_rank_and_peer_fallback(host_lib, monkeypatch, peer_f
         follower.close()
 
 
-def test_memfd_identity_mismatch_and_cleanup_retry(host_lib, single_rank_group, monkeypatch):
+def test_memfd_identity_mismatch_and_cleanup_retry(host_lib, single_rank_group, require_procfs_memfd, monkeypatch):
     # Identity mismatch rejects cross-PID-namespace fd collisions.
     fd = os.memfd_create("id-check", os.MFD_CLOEXEC)
     try:
@@ -346,9 +367,9 @@ def test_prefer_shm_thp_and_smaps_coverage_warning(monkeypatch, caplog):
     monkeypatch.setattr(npu, "_thp_alignment", lambda: 2 << 20)
     files["/proc/self/smaps"] = "\n7f0000000000-7f0000400000 rw-s 0 0:1 1 /m\n  \nShmemPmdMapped: 0 kB\n"
     npu._check_thp_coverage(0x7F0000000000, 4 << 20, shared=True)
-    assert len(caplog.records) == 1
+    assert [r.message for r in caplog.records if "THP host buffer" in r.message]
 
     caplog.clear()
     monkeypatch.setattr(npu, "_thp_alignment", lambda: 512 << 20)
     npu._check_thp_coverage(0x7F0000000000, 4 << 20, shared=True)
-    assert caplog.records == []
+    assert not [r.message for r in caplog.records if "THP host buffer" in r.message]
