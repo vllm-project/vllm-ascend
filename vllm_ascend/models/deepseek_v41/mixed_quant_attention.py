@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import torch
 
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.ops import packaged_attention as ops
 from vllm_ascend.ops.triton.build_window_indices import (
     build_window_indices_triton,
@@ -21,20 +22,40 @@ from vllm_ascend.ops.triton.quantize_mxfp4_indexer import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 
-def _common(query, weights, source_cache, source_metadata, compress_ratio, quantized_query, query_scale):
+def _common(
+    query,
+    weights,
+    source_cache,
+    source_metadata,
+    compress_ratio,
+    quantized_query,
+    query_scale,
+    vllm_config=None,
+):
     op_metadata = source_metadata.qli_metadata
     if op_metadata is None:
         raise RuntimeError("A5 QLI metadata was not built")
     wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata))
+    hif4 = indexer_c4.hif4_enabled(vllm_config)
     if quantized_query is None:
-        quantized_query, query_scale = quantize_mxfp4_indexer(query)
+        if hif4:
+            quantized_query, query_scale = indexer_c4.quantize(query, vllm_config)
+        else:
+            quantized_query, query_scale = quantize_mxfp4_indexer(query)
+    if hif4:
+        # HiF4 Q scales are one float32 per 64 values, already in the operand layout.
+        query_scale = query_scale.contiguous()
+        cache_scales = indexer_c4.scale_view_for_op(source_cache[1], vllm_config)
+    else:
+        query_scale = query_scale.view(query.shape[0], query.shape[1], 2, 2)
+        cache_scales = source_cache[1].unflatten(-1, (2, 2))
     query_start_loc = source_metadata.query_start_loc
     return (
         quantized_query,
-        query_scale.view(query.shape[0], query.shape[1], 2, 2),
+        query_scale,
         weights.float().contiguous(),
         source_cache[0],
-        source_cache[1].unflatten(-1, (2, 2)),
+        cache_scales,
         dict(
             cu_seqlens_q=query_start_loc,
             seqused_k=source_metadata.cache_seq_lens,
@@ -68,6 +89,7 @@ def _qli(
     indices_output,
     quantized_query,
     query_scale,
+    vllm_config=None,
 ):
     q, qs, w, k, ks, common = _common(
         query,
@@ -77,6 +99,7 @@ def _qli(
         compress_ratio,
         quantized_query,
         query_scale,
+        vllm_config=vllm_config,
     )
     common["layout_k"] = "PA_BBND"
     indices, _, candidate_out, candidate_length = ops.quant_lightning_indexer(
@@ -86,7 +109,7 @@ def _qli(
         qs,
         ks,
         topk,
-        5,  # CANN MXFP4 mode
+        indexer_c4.quant_mode(vllm_config),
         candidate_topk_blocks=(candidate_topk_blocks if is_candidate_source else -1),
         candidate_block_size=(candidate_block_size if is_candidate_source else -1),
         **common,
@@ -119,6 +142,7 @@ def _qsli(
     indices_output,
     quantized_query,
     query_scale,
+    vllm_config=None,
 ):
     if len(source_cache) != 3:
         raise RuntimeError("A5 QSLI requires its source's folded K/scale twin")
@@ -130,6 +154,7 @@ def _qsli(
         compress_ratio,
         quantized_query,
         query_scale,
+        vllm_config=vllm_config,
     )
     common.pop("metadata")
     metadata = ops.quant_sparse_lightning_indexer_metadata(
@@ -194,7 +219,15 @@ def run_a5_indexer(
     indices_output,
     quantized_query=None,
     query_scale=None,
+    vllm_config=None,
 ):
+    hif4 = indexer_c4.hif4_enabled(vllm_config)
+    if hif4:
+        # HiF4 has no folded candidate plane; the layer plan disables candidate
+        # roles and logs the fallback, while this guard keeps direct callers on QLI.
+        # TODO: Remove this fallback once HiF4 has a folded candidate plane.
+        uses_candidate_filter = False
+        is_candidate_source = False
     if uses_candidate_filter:
         return _qsli(
             query,
@@ -211,6 +244,7 @@ def run_a5_indexer(
             indices_output=indices_output,
             quantized_query=quantized_query,
             query_scale=query_scale,
+            vllm_config=vllm_config,
         )
     return _qli(
         query,
@@ -229,6 +263,7 @@ def run_a5_indexer(
         indices_output=indices_output,
         quantized_query=quantized_query,
         query_scale=query_scale,
+        vllm_config=vllm_config,
     )
 
 

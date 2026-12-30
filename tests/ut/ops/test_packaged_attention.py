@@ -5,6 +5,7 @@
 
 import sys
 from types import ModuleType
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
@@ -148,3 +149,91 @@ def test_attention_retires_eager_dsl_stream_uses(monkeypatch, capturing, return_
             ]
         )
     assert calls.mock_calls == expected
+
+
+@pytest.mark.parametrize("quant_mode", [5, 6])
+def test_indexer_metadata_forwards_quant_mode(monkeypatch, quant_mode):
+    seen: dict[str, object] = {}
+
+    def build_metadata(
+        num_heads_q,
+        num_heads_k,
+        head_dim,
+        topk,
+        quant_mode,
+        cu_seqlens_q=None,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=None,
+        cmp_residual_k=None,
+        batch_size=None,
+        max_seqlen_q=-1,
+        max_seqlen_k=-1,
+        mask_mode=0,
+        cmp_ratio=1,
+        layout_q="TND",
+        layout_k="TND",
+        candidate_topk_blocks=-1,
+        candidate_block_size=-1,
+    ):
+        seen.update(
+            quant_mode=quant_mode,
+            candidate_topk_blocks=candidate_topk_blocks,
+            candidate_block_size=candidate_block_size,
+        )
+        return torch.ones(1024, dtype=torch.int32)
+
+    monkeypatch.setattr(ops, "_get_cann_qli_ops", lambda: (None, build_metadata))
+
+    result = ops.quant_lightning_indexer_metadata(
+        num_heads_q=64,
+        num_heads_k=1,
+        head_dim=128,
+        topk=512,
+        quant_mode=quant_mode,
+        candidate_topk_blocks=2048,
+        candidate_block_size=8,
+    )
+
+    assert result.shape == (1024,)
+    assert seen["quant_mode"] == quant_mode
+    assert seen["candidate_topk_blocks"] == 2048
+    assert seen["candidate_block_size"] == 8
+
+
+@pytest.mark.parametrize("quant_mode,scale_shape", [(5, (7, 32, 1)), (6, (7, 32, 2))])
+def test_indexer_compute_scale_contract(monkeypatch, quant_mode, scale_shape):
+    seen: dict[str, Any] = {}
+
+    def compute(q, k, w, descale_q, descale_k, **kwargs):
+        seen["q"] = descale_q
+        seen["k"] = descale_k
+        seen["mode"] = kwargs["quant_mode"]
+        return q, k
+
+    monkeypatch.setattr(ops, "_get_cann_qli_ops", lambda: (compute, None))
+    q = torch.zeros((7, 32, 64), dtype=torch.uint8)
+    k = torch.zeros((3, 128, 1, 64), dtype=torch.uint8)
+    w = torch.zeros((7, 32), dtype=torch.float32)
+    descale_q = torch.zeros(scale_shape, dtype=torch.float32)
+    descale_k = torch.zeros((3, 128, 1, scale_shape[-1]), dtype=torch.float32)
+
+    ops._quant_lightning_indexer_impl(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        512,
+        quant_mode,
+        layout_k="PA_BBND",
+    )
+
+    assert seen["mode"] == quant_mode
+    if quant_mode == 6:
+        assert seen["q"] is descale_q
+        assert seen["k"] is descale_k
+        assert seen["q"].dtype is torch.float32
+    else:
+        assert seen["q"].dtype is torch.float8_e8m0fnu
+        assert seen["k"].dtype is torch.float8_e8m0fnu

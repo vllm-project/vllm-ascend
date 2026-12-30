@@ -33,6 +33,7 @@ from vllm.distributed import (
 )
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -95,6 +96,7 @@ from vllm_ascend.attention.dsa_v41 import (
 from vllm_ascend.attention.utils import is_pcp_enabled
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -730,12 +732,14 @@ def _latest_source(layer_idx: int, sources: tuple[int, ...]) -> int | None:
     return max((source for source in sources if 0 <= source <= layer_idx), default=None)
 
 
-def build_layer_plan(config: Any) -> DeepseekV41Topology:
+def build_layer_plan(config: Any, vllm_config: VllmConfig | None = None) -> DeepseekV41Topology:
     """Build and validate the V4.1 layer-sharing graph from a text config.
 
     ``config`` is the parsed text-model config. Extra compression ratios for
     speculative layers are allowed,
     but only the first ``num_hidden_layers`` entries describe the backbone.
+    ``vllm_config`` selects cache-format dependent topology; when omitted, the
+    active vLLM configuration is used.
     """
 
     num_layers = int(config.num_hidden_layers)
@@ -743,9 +747,22 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
     kv_sources = tuple(config.kv_source_layer_ids)
     index_sources = tuple(config.index_source_layer_ids)
     engram_layers = tuple(config.engram_layer_ids)
-    candidate_source = int(config.candidate_source_layer_id)
-    candidate_topk_blocks = int(config.candidate_topk_blocks)
-    candidate_block_size = int(config.candidate_block_size)
+    # HiF4 has no folded MX-FP4 candidate plane, so it consumes the full TopK
+    # and leaves the folded cache and candidate buffers absent.
+    # TODO: Re-enable the candidate TopK for HiF4 once a HiF4 folded candidate
+    # plane and its QLI/QSLI consumer exist.
+    candidate_filter_enabled = not indexer_c4.hif4_enabled(vllm_config)
+    requested_candidate_source = getattr(config, "candidate_source_layer_id", -1)
+    candidate_source = -1
+    if candidate_filter_enabled:
+        candidate_source = int(requested_candidate_source)
+    elif requested_candidate_source is not None and int(requested_candidate_source) >= 0:
+        logger.warning_once(
+            "HiF4 indexer cache has no folded candidate plane; candidate filtering is disabled and "
+            "index selection uses the full cache."
+        )
+    candidate_topk_blocks = int(config.candidate_topk_blocks) if candidate_filter_enabled else 0
+    candidate_block_size = int(config.candidate_block_size) if candidate_filter_enabled else 0
     index_topk = int(config.index_topk)
 
     ratios = ratios[:num_layers]
@@ -768,11 +785,13 @@ def build_layer_plan(config: Any) -> DeepseekV41Topology:
                 index_source_layer=index_source,
                 is_kv_source=layer_idx in kv_sources,
                 is_index_source=layer_idx in index_sources,
-                is_candidate_source=layer_idx == candidate_source,
+                is_candidate_source=candidate_filter_enabled and layer_idx == candidate_source,
                 # Consumer layers inherit the selection policy of their index
                 # source.  For example, layer 26 reuses layer 24 TopK, and that
                 # TopK was computed inside layer 20's candidate blocks.
-                uses_candidate_filter=index_source is not None and index_source > candidate_source,
+                uses_candidate_filter=(
+                    candidate_filter_enabled and index_source is not None and index_source > candidate_source
+                ),
                 engram_slot=engram_slots.get(layer_idx),
             )
         )
@@ -822,7 +841,10 @@ class V41PPCacheHandler(PPDependencyTransport):
             block_size = vllm_config.cache_config.block_size
             long_spec = make_mla_cache_spec(block_size=block_size, head_size=config.head_dim, compress_ratio=ratio)
             index_spec = make_index_cache_spec(
-                block_size=block_size, head_size=config.index_head_dim, compress_ratio=ratio
+                block_size=block_size,
+                head_size=config.index_head_dim,
+                compress_ratio=ratio,
+                vllm_config=vllm_config,
             )
             long_prefix, index_prefix = self.cache_prefixes(source)
             root = f"pp_transport_v41_cache_{source}"
@@ -850,7 +872,11 @@ class V41PPCacheHandler(PPDependencyTransport):
                     FullAttentionManager.layer_config(index_spec),
                     DeepseekV41IndexerBackend,
                 )
-                if uses_a5_packed_cache() and source == config.candidate_source_layer_id:
+                if (
+                    uses_a5_packed_cache()
+                    and not indexer_c4.hif4_enabled(vllm_config)
+                    and source == config.candidate_source_layer_id
+                ):
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
                         vllm_config,
                         index_prefix + "_folded",
@@ -1059,7 +1085,7 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         reduce_results=True,
     ):
         layer_idx = int(prefix.split(".")[-2])
-        topology = build_layer_plan(config)
+        topology = build_layer_plan(config, vllm_config)
         role = topology.layer(layer_idx)
         use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         if use_flashmla:
@@ -1586,7 +1612,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             self, self._make_empty_intermediate_tensors, include_start_layer=False
         )
         self.use_sequence_parallel = vllm_config.parallel_config.use_sequence_parallel_moe
-        topology = build_layer_plan(self.config)
+        topology = build_layer_plan(self.config, vllm_config)
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         candidate_buffer = torch.full(
             (max_tokens, 1, topology.candidate_topk_blocks),

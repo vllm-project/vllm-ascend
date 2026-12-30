@@ -13,6 +13,7 @@ from vllm_ascend import utils as ascend_utils
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_v41_cp
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, DeepseekV41PreparedIndexer
+from vllm_ascend.device import indexer_c4
 from vllm_ascend.models.deepseek_v41 import indexer as v41_indexer
 from vllm_ascend.models.deepseek_v41 import mixed_quant_attention as a5_indexer
 
@@ -167,6 +168,7 @@ def test_deepselect_backend_requires_external_wheel(monkeypatch, deep_select, ex
         model_config=_deepselect_model_config(),
         cache_config=SimpleNamespace(block_size=128),
         kernel_config=SimpleNamespace(sparse_indexer_topk_backend="deep_select"),
+        attention_config=SimpleNamespace(indexer_kv_dtype=None),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
         ),
@@ -174,6 +176,8 @@ def test_deepselect_backend_requires_external_wheel(monkeypatch, deep_select, ex
     ascend_utils._supports_deepselect_outputs.cache_clear()
     try:
         assert ascend_utils.use_deepselect_indexer(config) is expected
+        config.attention_config.indexer_kv_dtype = "hif4"
+        assert ascend_utils.use_deepselect_indexer(config) is False
     finally:
         ascend_utils._supports_deepselect_outputs.cache_clear()
 
@@ -563,9 +567,8 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
         "quantize_mxfp4_indexer",
         lambda query: pytest.fail("query must not be quantized twice"),
     )
-    query = torch.zeros(2, 1, 128)
     quantized = torch.zeros(2, 1, 64, dtype=torch.uint8)
-    scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
+    query = torch.zeros(2, 1, 128)
     source_metadata = SimpleNamespace(
         qli_metadata=torch.zeros(1),
         query_start_loc=torch.zeros(1),
@@ -573,17 +576,151 @@ def test_a5_indexer_uses_prequantized_query(monkeypatch):
         cmp_residual=None,
         block_table=torch.zeros(1),
     )
-    result = a5_indexer._common(
-        query,
-        torch.ones(2, 1),
-        (torch.zeros(1), torch.zeros(2, 1, 4)),
-        source_metadata,
-        1,
-        quantized,
-        scale,
+    for indexer_kv_dtype in (None, "hif4"):
+        config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype=indexer_kv_dtype))
+        if indexer_kv_dtype is None:
+            scale = torch.zeros(2, 1, 4, dtype=torch.uint8)
+            source_cache = (torch.zeros(1), torch.zeros(2, 1, 4, dtype=torch.uint8))
+        else:
+            scale = torch.zeros(2, 1, 2, dtype=torch.float32)
+            source_cache = (torch.zeros(1), torch.zeros(2, 1, 2, dtype=torch.float32))
+        result = a5_indexer._common(
+            query,
+            torch.ones(2, 1),
+            source_cache,
+            source_metadata,
+            1,
+            quantized,
+            scale,
+            vllm_config=config,
+        )
+        assert result[0] is quantized
+        if indexer_kv_dtype == "hif4":
+            assert result[1].dtype == torch.float32
+            assert result[1].shape == (2, 1, 2)
+            assert result[4] is source_cache[1]
+        else:
+            assert result[1].dtype == torch.uint8
+            assert result[1].shape == (2, 1, 2, 2)
+
+
+def test_hif4_qli_metadata_uses_mode6_without_candidates(monkeypatch):
+    builder = dsa_v41.AscendDSAV41IndexerMetadataBuilder.__new__(dsa_v41.AscendDSAV41IndexerMetadataBuilder)
+    builder._device_metadata_enabled = False
+    builder._device_metadata_in_graph = False
+    builder._device_metadata_tasks = ()
+    builder._supports_device_ops = True
+    builder._uses_a5_packed_cache = True
+    builder.common_v41_batch_metadata = {}
+    builder._qli_metadata = torch.empty(0, dtype=torch.int32)
+    output = torch.arange(16, dtype=torch.int32)
+    metadata_op = Mock(return_value=output)
+    builder._device_backend = SimpleNamespace(quant_lightning_indexer_metadata=metadata_op)
+    text_config = dict(
+        index_topk=512,
+        index_n_heads=64,
+        index_head_dim=128,
+        compress_ratios=(2,),
+        candidate_source_layer_id=0,
+        candidate_topk_blocks=2048,
+        candidate_block_size=8,
     )
-    assert result[0] is quantized
-    assert result[1].shape == (2, 1, 2, 2)
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(**text_config)),
+        attention_config=SimpleNamespace(indexer_kv_dtype="hif4"),
+    )
+    req = dsa_v41.AscendDSAV41Metadata(
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        slot_mapping=torch.full((2,), -1, dtype=torch.int64),
+        compress_ratio=2,
+        storage_block_size=16,
+        is_compressor_state=False,
+        cache_kind="index_k",
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        num_reqs=1,
+        cache_seq_lens=torch.tensor([1], dtype=torch.int32),
+    )
+
+    builder._build_qli_metadata(SimpleNamespace(query_start_loc=req.query_start_loc), req)
+
+    kwargs = metadata_op.call_args.kwargs
+    assert kwargs["quant_mode"] == indexer_c4.HIF4_QUANT_MODE
+    assert kwargs["candidate_topk_blocks"] == -1
+    assert kwargs["candidate_block_size"] == -1
+    torch.testing.assert_close(req.qli_metadata, output)
+
+
+def test_hif4_selection_skips_folded_plane_and_mqa(monkeypatch):
+    prefix = "model.layers.2.attn"
+    hif4_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="hif4"))
+    source_cache = (torch.zeros((2, 4, 1, 64), dtype=torch.uint8), torch.zeros((2, 4, 1, 2), dtype=torch.float32))
+    monkeypatch.setattr(
+        dsa_v41,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={prefix: SimpleNamespace(kv_cache=source_cache)},
+            cudagraph_runtime_mode=dsa_v41.CUDAGraphMode.NONE,
+        ),
+    )
+    selected = torch.full((TOKENS, TOPK), 3, dtype=torch.int32)
+    shared = SimpleNamespace(
+        topk_indices=torch.full((TOKENS, TOPK), 7, dtype=torch.int32),
+        candidates=torch.full((TOKENS, 1, 8), 7, dtype=torch.int32),
+        candidate_lengths=None,
+        topk_lengths=None,
+    )
+    seen = {}
+
+    def select_projected(query, weights, positions, source_cache, source_metadata, *, indices_output=None, **kwargs):
+        seen.update(kwargs)
+        seen["source_cache"] = source_cache
+        if indices_output is not None:
+            indices_output.copy_(selected)
+            return indices_output, shared.candidates[:TOKENS]
+        return selected, shared.candidates[:TOKENS]
+
+    attn = SimpleNamespace(
+        shared_state=shared,
+        indexer=SimpleNamespace(
+            select_projected=select_projected,
+            vllm_config=hif4_config,
+            packed_cache_ops=object(),
+        ),
+    )
+    impl = _impl(
+        SimpleNamespace(
+            has_long_context=True,
+            is_index_source=True,
+            is_candidate_source=True,
+            uses_candidate_filter=True,
+            compress_ratio=2,
+        )
+    )
+    impl.use_deepselect_indexer = True
+    query = torch.zeros(TOKENS, 1, 64, dtype=torch.uint8)
+
+    out = impl._select_sparse_indices(
+        attn,
+        torch.arange(TOKENS),
+        SimpleNamespace(
+            swa=SimpleNamespace(num_actual_tokens=TOKENS, num_actual_reqs=1, num_decodes=1, num_prefills=0),
+            indexer=SimpleNamespace(cache=SimpleNamespace(num_reqs=1, max_cache_seq_len=TOKENS)),
+        ),
+        prepared_indexer=DeepseekV41PreparedIndexer(
+            query=query,
+            quantized_query=query,
+            weights=torch.zeros(TOKENS, 1),
+        ),
+    )
+
+    assert seen["source_cache"] is source_cache
+    assert seen["is_candidate_source"] is False
+    assert seen["uses_candidate_filter"] is False
+    assert torch.all(shared.candidates == 7)
+    assert torch.all(out == 3)
 
 
 @pytest.mark.parametrize(

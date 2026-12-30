@@ -16,7 +16,10 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case",
+    ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather", "hif4", "hif4_unpacked"],
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -36,7 +39,9 @@ def test_indexer_qw_selection(monkeypatch, case):
     weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
     monkeypatch.setattr(indexer, "ReplicatedLinear", Mock(side_effect=[index_q, weights_proj]))
     monkeypatch.setattr(
-        indexer.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None if case == "unpacked" else True
+        indexer.DeviceOperator,
+        "get_dsv41_packed_cache_ops",
+        lambda: None if case in ("unpacked", "hif4_unpacked") else True,
     )
     monkeypatch.setattr(indexer, "register_indexer_warmup", Mock())
     monkeypatch.setattr(indexer._QUANTIZE_INDEXER_QUERY_KERNEL, "register_warmup", Mock())
@@ -44,9 +49,51 @@ def test_indexer_qw_selection(monkeypatch, case):
     module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
     monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
 
-    vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=16384),
+        attention_config=SimpleNamespace(indexer_kv_dtype="hif4") if case.startswith("hif4") else None,
+    )
+    if case == "hif4_unpacked":
+        with pytest.raises(ValueError, match="packed cache operator set"):
+            indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
+        return
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
+
+
+def test_hif4_indexer_update_keys_flattens_slot_coordinates(monkeypatch):
+    from vllm_ascend.models.deepseek_v41 import indexer
+
+    k_cache = torch.zeros((2, 4, 1, 64), dtype=torch.uint8)
+    scale_cache = torch.zeros((2, 4, 1, 2), dtype=torch.float32)
+    values = (torch.arange(3, dtype=torch.uint8) + 11).view(3, 1).expand(3, 64).contiguous()
+    scales = (torch.arange(3, dtype=torch.float32) + 1.5).view(3, 1).expand(3, 2).contiguous()
+    monkeypatch.setattr(indexer.indexer_c4, "quantize", lambda key, config: (values, scales))
+    monkeypatch.setattr(
+        indexer.DeviceOperator, "apply_partial_rotary_inplace", staticmethod(lambda *args, **kwargs: None)
+    )
+
+    module = indexer.DeepseekV41Indexer.__new__(indexer.DeepseekV41Indexer)
+    torch.nn.Module.__init__(module)
+    module.owns_k = True
+    module.width = 128
+    module.rope_width = 64
+    module.wk = torch.nn.Linear(8, 128, bias=False)
+    module.k_norm = torch.nn.Identity()
+    module.k_cache = SimpleNamespace(kv_cache=(k_cache, scale_cache))
+    module.k_cache_folded = None
+    module.packed_cache_ops = object()
+    module.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(indexer_kv_dtype="hif4"))
+
+    slots = torch.tensor([[0, 1], [-1, -1], [1, 2]], dtype=torch.int32)
+    module.update_keys(torch.zeros(3, 8), slots, None, None)
+
+    assert torch.equal(k_cache[0, 1, 0], values[0])
+    assert torch.equal(k_cache[1, 2, 0], values[2])
+    assert torch.equal(scale_cache[0, 1, 0], scales[0])
+    assert torch.equal(scale_cache[1, 2, 0], scales[2])
+    assert not k_cache[0, 0].any()
+    assert not scale_cache[0, 0].any()
 
 
 def test_dsa_v41_custom_op_forwards_its_output_buffer(monkeypatch):
