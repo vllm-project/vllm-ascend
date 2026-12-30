@@ -1,0 +1,7 @@
+pr: 29523
+entries:
+  - category: dependency
+    text: >-
+      The verified vLLM main revision moves from `61a780da` to `49130c54`.
+      Use the new revision with Ascend main to get per-request NaN counts
+      during speculative decoding. Users of vLLM 0.36.0 need no changes.
