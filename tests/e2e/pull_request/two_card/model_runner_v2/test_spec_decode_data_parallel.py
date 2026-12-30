@@ -25,6 +25,8 @@ from vllm import SamplingParams
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 
 MTP_MODELS = ["wemaster/deepseek_mtp_main_random_bf16"]
+DFLASH_TARGET_MODEL = "Qwen/Qwen3.6-35B-A3B"
+DFLASH_DRAFT_MODEL = "rainney/AEON-DFlash-Qwen3.6-35B-A3B"
 
 PROMPTS = [
     "Hello, my name is",
@@ -87,3 +89,54 @@ def test_mtp_spec_decoding_dp(
         outputs = vllm_model.generate(PROMPTS, sampling_params=sampling_params)
 
     assert len(outputs) == len(PROMPTS)
+
+
+@pytest.mark.spec_decode(hccl_buffsize=1024)
+@patch.dict(
+    os.environ,
+    {
+        "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+    },
+)
+@wait_until_npu_memory_free(target_free_percentage=0.7)
+def test_dflash_vocab_tp_skip_drafts_dp() -> None:
+    """Exercise DFlash + DP=2 + vocab TP (lmhead + embedding) across draft skipping and decode."""
+    long_prompt = " ".join(
+        f"Section {i}: Speculative decoding accelerates autoregressive inference across data parallel ranks."
+        for i in range(40)
+    )
+    with DPVllmRunner(
+        DFLASH_TARGET_MODEL,
+        data_parallel_size=2,
+        tensor_parallel_size=1,
+        enable_expert_parallel=True,
+        max_model_len=1024,
+        max_num_seqs=8,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.9,
+        language_model_only=True,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        async_scheduling=True,
+        generation_config="vllm",
+        distributed_executor_backend="mp",
+        speculative_config={
+            "method": "dflash",
+            "model": DFLASH_DRAFT_MODEL,
+            "num_speculative_tokens": 3,
+        },
+        additional_config={
+            "finegrained_tp_config": {
+                "lmhead_tensor_parallel_size": 2,
+                "embedding_tensor_parallel_size": 2,
+            },
+        },
+    ) as vllm_model:
+        # max_tokens=1 across both DP ranks negotiates skip_drafts=True (K=0).
+        outputs_single = vllm_model.generate_greedy(PROMPTS[:2], max_tokens=1)
+        # Asymmetric traffic: chunked prefill + early-finishing idle DP peer vs active decode peer.
+        outputs_asymmetric = vllm_model.generate_greedy([long_prompt, PROMPTS[0]], max_tokens=16)
+
+    for outputs in (outputs_single, outputs_asymmetric):
+        assert len(outputs) == 2
+        assert all(output_ids and output_text for output_ids, output_text in outputs)

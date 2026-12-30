@@ -38,7 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
+from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
@@ -361,13 +361,9 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
         # Profiling can call propose before set_attn binds the shared model state.
-        if not is_profile:
+        if not is_profile and self.model_state.force_draft:
             # The runner still masks drafts using the local K.
-            if self.model_state.force_draft:
-                num_speculative_tokens = None
-            elif sync_state is not None and (lmhead_tp_enable() or embedding_tp_enable()):
-                # Vocabulary collectives need the same query pass on active and idle DP peers.
-                num_speculative_tokens = 0 if sync_state.skip_drafts else None
+            num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
         return super().propose(
             input_batch,

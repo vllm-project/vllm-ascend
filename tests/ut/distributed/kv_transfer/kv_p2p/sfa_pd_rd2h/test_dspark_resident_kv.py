@@ -458,7 +458,7 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
     runtime = SimpleNamespace(
         max_in_flight_tokens=1024,
         model_config=SimpleNamespace(max_model_len=1024),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     device_page_bytes = draft.page_size_bytes + indexer.page_size_bytes

@@ -83,8 +83,8 @@ recompilation, and distinguish operator replay from model service startup.
 ## Test Cases
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm_kda_indexed_norm.py
-pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_dcp_a2a.py::test_glm_pcp_agmm
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm_kda_indexed_norm.py
+pytest -sv tests/e2e/pull_request/ops/multicard_ops_a3/test_dcp_a2a.py::test_glm_pcp_agmm
 ```
 
 The device regression uses FP16/BF16 and int32/int64 indices, dense and packed

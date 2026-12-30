@@ -52,6 +52,8 @@ The operator supports:
 5. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
 
 Individual `-inf` vocabulary entries are valid and contribute zero probability mass.
+When the entire random residual is empty, vLLM main draws from the target distribution
+with a Gumbel-max scan in the existing fallback path. v0.36.0 keeps the target argmax.
 
 ### Two-stage categorical flow
 
@@ -261,7 +263,7 @@ Covered behavior:
 Run on an Ascend environment with Triton enabled:
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_resample.py
 ```
 
 Performance is validated separately with `msprof op`; the numerical UT does not use Python wall time as an operator-performance metric.

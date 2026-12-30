@@ -30,7 +30,6 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
@@ -383,7 +382,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cache_seq_lens=self._cache_seq_lens[:num_reqs].zero_(),
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
