@@ -676,30 +676,6 @@ class TestAscendConfig(TestBase):
                     self.assertFalse(result.scheduler_config.recompute_scheduler_enable)
                     self.assertEqual(result.finegrained_tp_config.oproj_tensor_parallel_size, otp_size)
 
-    def test_dynamic_indexer_cache_requires_int8_request_and_device_support(self):
-        prefix = "language_model.model.layers.3.self_attn.indexer"
-        for device, dtype, explicit, expected in (
-            (AscendDeviceType.A2, "int8", None, True),
-            (AscendDeviceType.A2, "int8", "FLOAT", False),
-            (AscendDeviceType.A2, "bfloat16", None, False),
-            (AscendDeviceType.A3, "int8", None, True),
-            (AscendDeviceType.A5, "int8", None, False),
-            (AscendDeviceType.A5, "int8", "FLOAT", False),
-        ):
-            desc = {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"}
-            if explicit:
-                desc[f"{prefix}.quant_type"] = explicit
-            with (
-                self.subTest(device=device, dtype=dtype, explicit=explicit),
-                patch(
-                    "vllm_ascend.ascend_config.get_current_hardware_profile", return_value=get_hardware_profile(device)
-                ),
-            ):
-                ids, _ = AscendConfig._parse_sparse_li_layers_from_quant_config(
-                    SimpleNamespace(quant_description=desc), AscendConfig._sparse_li_c8_quant_types(dtype)
-                )
-                self.assertEqual(ids, {3} if expected else set())
-
     def test_sparse_li_c8_layer_filter_uses_indexer_quant_type(self):
         config = self._make_sparse_li_c8_config(
             {
@@ -2939,20 +2915,26 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             return init_ascend_config(vc)
 
     @_clean_up
-    def test_sparse_li_c8_profile_gates_projection_only_selection(self):
-        description = {"model.layers.3.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC"}
-        # Without the INT8 Indexer cache capability (e.g. A5) a bare W8A8
-        # projection must not select the C8 cache; an explicit indexer
-        # quant_type still does.
-        config = self._init_sparse_li_config(description, device=AscendDeviceType.A5)
-        self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
-        config = self._init_sparse_li_config(
-            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, device=AscendDeviceType.A5
-        )
-        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
-        # On A3 the projection alone selects the layer for an INT8 request.
-        config = self._init_sparse_li_config(description)
-        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+    def test_native_int8_sparse_profile_gates_projection_only_selection(self):
+        prefix = "language_model.model.layers.3.self_attn.indexer"
+        for device, dtype, explicit, expected in (
+            (AscendDeviceType.A2, "int8", None, True),
+            (AscendDeviceType.A2, "int8", "FLOAT", False),
+            (AscendDeviceType.A2, "bfloat16", None, False),
+            (AscendDeviceType.A3, "int8", None, True),
+            (AscendDeviceType.A5, "int8", None, False),
+            (AscendDeviceType.A5, "int8", "FLOAT", False),
+        ):
+            with self.subTest(device=device, dtype=dtype, explicit=explicit):
+                description = {f"{prefix}.wq_b.weight": "W8A8_DYNAMIC"}
+                if explicit is not None:
+                    description[f"{prefix}.quant_type"] = explicit
+                config = self._init_sparse_li_config(description, indexer_kv_dtype=dtype, device=device)
+                self.assertEqual(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"), expected)
+
+        # An explicit INT8 cache type still works without native sparse support.
+        config = self._init_sparse_li_config({f"{prefix}.quant_type": "INT8_DYNAMIC"}, device=AscendDeviceType.A5)
+        self.assertTrue(config.is_sparse_li_c8_layer(f"{prefix}.k_cache"))
 
     @_clean_up
     def test_a2_mixed_indexer_cache_respects_int8_request_and_float_override(self):
