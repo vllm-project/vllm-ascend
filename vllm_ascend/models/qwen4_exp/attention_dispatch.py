@@ -117,6 +117,29 @@ def build_qsa_request_plan(
     return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans), covered_rows=covered)
 
 
+_UNION_STAGING_RING_SLOTS = 4
+
+
+class UnionStagingRingBuffer:
+    """Four-slot pinned host ring buffer for non-blocking QSA Union H2D staging."""
+
+    def __init__(self, num_slots: int = _UNION_STAGING_RING_SLOTS) -> None:
+        self._num_slots = num_slots
+        self._slots: list[torch.Tensor | None] = [None] * num_slots
+        self._cursor = 0
+
+    def acquire(self, words: int, device: torch.device) -> torch.Tensor:
+        if device.type != "npu":
+            return torch.empty(words, dtype=torch.int32, device="cpu")
+        slot_idx = self._cursor
+        self._cursor = (slot_idx + 1) % self._num_slots
+        buf = self._slots[slot_idx]
+        if buf is None or buf.numel() < words:
+            buf = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True)
+            self._slots[slot_idx] = buf
+        return buf[:words]
+
+
 def _union_metadata_tensor(
     values: tuple[int, ...] | tuple[tuple[int, ...], ...], *, dtype: torch.dtype, device: torch.device
 ) -> torch.Tensor:
@@ -133,31 +156,52 @@ def prepare_qsa_union_batches(
     *,
     candidate_slots: int,
     gbsa_metadata_config: tuple[int, int, int, str, gbsa.GBSAQuantMode] | None = None,
+    seq_lens_cpu: torch.Tensor | None = None,
+    staging_ring: UnionStagingRingBuffer | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
+    is_npu = seq_lens.device.type == "npu"
     for batch in request_plan.union_batches:
         cu_q_cpu = torch.tensor(batch.query_starts, dtype=torch.int64, device="cpu")
         request_indices = batch.request_indices
         first = request_indices[0]
-        if request_indices == tuple(range(first, first + len(request_indices))):
+        is_contiguous = request_indices == tuple(range(first, first + len(request_indices)))
+        if is_contiguous:
             selected_lengths = seq_lens[first : first + len(request_indices)]
             selected_table = block_table[first : first + len(request_indices)]
         else:
             selected = _union_metadata_tensor(request_indices, dtype=torch.int64, device=seq_lens.device)
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
-        seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
+        use_cpu_lengths = (
+            seq_lens_cpu is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and (
+                (is_contiguous and first + len(request_indices) <= seq_lens_cpu.shape[0])
+                or (not is_contiguous and max(request_indices) < seq_lens_cpu.shape[0])
+            )
+        )
+        if use_cpu_lengths:
+            assert seq_lens_cpu is not None
+            if is_contiguous:
+                selected_lengths_cpu = seq_lens_cpu[first : first + len(request_indices)].to(dtype=torch.int32)
+            else:
+                selected_lengths_cpu = seq_lens_cpu.index_select(
+                    0, torch.tensor(request_indices, dtype=torch.int64, device="cpu")
+                ).to(dtype=torch.int32)
+        else:
+            selected_lengths_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
-            fixed_kv_length = int(seq_lens_cpu[0])
+            fixed_kv_length = int(selected_lengths_cpu[0])
             if gbsa_metadata_config is not None:
                 groups = (max_query_length + 7) // 8
                 max_kv_length = fixed_kv_length
         else:
             q_lengths = cu_q_cpu.diff().tolist()
-            kv_lengths = seq_lens_cpu.tolist()
+            kv_lengths = selected_lengths_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
@@ -174,14 +218,20 @@ def prepare_qsa_union_batches(
             capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
             cap_start = ((cap_start + 127) // 128) * 128
             words = cap_start + groups * kh
-            staging = torch.empty(words, dtype=torch.int32, device="cpu")
-            staging[cap_start:].zero_()
         else:
-            staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
+            words = cap_start
+        if staging_ring is not None:
+            staging = staging_ring.acquire(words, seq_lens.device)
+        elif is_npu:
+            staging = torch.empty(words, dtype=torch.int32, device="cpu", pin_memory=True)
+        else:
+            staging = torch.empty(words, dtype=torch.int32, device="cpu")
+        if gbsa_metadata_config is not None:
+            staging[cap_start:].zero_()
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
         staging[count_offset:cap_start].fill_(candidate_slots)
-        packed = staging.to(device=seq_lens.device)
+        packed = staging.to(device=seq_lens.device, non_blocking=is_npu)
         cu_q = packed[:boundary_words].view(torch.int64)
         sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
         metadata = None
@@ -207,7 +257,7 @@ def prepare_qsa_union_batches(
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
-                seq_lens_cpu=seq_lens_cpu,
+                seq_lens_cpu=selected_lengths_cpu,
                 cu_q=cu_q,
                 seq_lens=selected_lengths,
                 block_table=selected_table,

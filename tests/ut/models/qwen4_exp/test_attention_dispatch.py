@@ -379,3 +379,70 @@ def test_idle_attention_is_scoped_and_never_captured(builder):
     assert builder.build(0, common, is_runtime_idle_dp=True).qsa_idle_eager
     assert not getattr(builder.build(0, common, for_capture=True, is_runtime_idle_dp=True), "qsa_idle_eager", False)
     assert not builder.build(0, common).qsa_idle_eager
+
+
+@pytest.mark.parametrize(
+    ("starts", "phases", "kv_lengths", "expected_kv"),
+    [
+        pytest.param([0, 4, 10], [True, True], [4096, 4096], [4096, 4096], id="contiguous"),
+        pytest.param([0, 5, 5, 12], [True, True, True], [32768, 0, 65536], [32768, 65536], id="with-gap"),
+    ],
+)
+def test_prepare_union_batches_reuses_cpu_seq_lens_without_d2h(monkeypatch, starts, phases, kv_lengths, expected_kv):
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor(starts, dtype=torch.int32), starts[-1], torch.tensor(phases, dtype=torch.bool)
+    )
+    seq_lens = torch.tensor(kv_lengths, dtype=torch.int32)
+    seq_lens_cpu = torch.tensor(kv_lengths, dtype=torch.int64)
+    table = torch.arange(len(phases) * 4, dtype=torch.int32).reshape(len(phases), 4)
+    orig_to = torch.Tensor.to
+
+    def guarded_to(self, *args, **kwargs):
+        if kwargs.get("device") == "cpu" and kwargs.get("dtype") == torch.int32:
+            raise AssertionError("Unexpected D2H copy of seq_lens when seq_lens_cpu is provided")
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", guarded_to)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, seq_lens_cpu=seq_lens_cpu
+    ).prepared_union_batches[0]
+    assert prepared.seq_lens_cpu.dtype == torch.int32
+    assert prepared.seq_lens_cpu.tolist() == expected_kv
+    assert prepared.fixed_kv_length == (expected_kv[0] if len(set(expected_kv)) == 1 else None)
+
+
+def test_prepare_union_batches_falls_back_when_cpu_seq_lens_too_short():
+    plan = attention_dispatch.build_qsa_request_plan(
+        torch.tensor([0, 5, 5, 12], dtype=torch.int32), 12, torch.tensor([True, True, True], dtype=torch.bool)
+    )
+    seq_lens = torch.tensor([32768, 0, 65536], dtype=torch.int32)
+    table = torch.arange(12, dtype=torch.int32).reshape(3, 4)
+    prepared = attention_dispatch.prepare_qsa_union_batches(
+        plan, seq_lens, table, candidate_slots=4, seq_lens_cpu=torch.tensor([1], dtype=torch.int32)
+    ).prepared_union_batches[0]
+    assert prepared.seq_lens_cpu.tolist() == [32768, 65536]
+
+
+def test_union_staging_ring_buffer_cycles_and_grows_on_npu(monkeypatch):
+    allocations: list[tuple[int, bool]] = []
+    orig_empty = torch.empty
+
+    def fake_empty(size, *args, **kwargs):
+        pin = bool(kwargs.pop("pin_memory", False))
+        allocations.append((int(size), pin))
+        return orig_empty(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    ring = attention_dispatch.UnionStagingRingBuffer(num_slots=4)
+    npu_dev = SimpleNamespace(type="npu")
+    ptrs = [ring.acquire(16, npu_dev).data_ptr() for _ in range(4)]
+    assert len(set(ptrs)) == 4
+    assert all(pin for _, pin in allocations)
+    # Fifth acquire wraps to slot 0 and reuses the existing pinned buffer.
+    assert ring.acquire(12, npu_dev).data_ptr() == ptrs[0]
+    assert len(allocations) == 4
+    # Larger request on slot 1 reallocates that slot.
+    grown = ring.acquire(64, npu_dev)
+    assert grown.numel() == 64
+    assert len(allocations) == 5
+    assert allocations[-1] == (64, True)
