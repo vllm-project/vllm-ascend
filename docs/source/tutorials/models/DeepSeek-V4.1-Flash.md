@@ -494,12 +494,14 @@ existing eager bounded replay path is kept:
   `captured_width` is the larger of the maximum prefill capture size and the
   maximum replay bucket, not the global capture maximum. The result depends on
   the model, EP group size, and hardware policy; on the 8-card A2 node, EP=8
-  selects AllGather.
+  selects AllGather, while the tested A3 TP=8/EP=8 configuration selects MC2
+  for the validated capture and bucket widths. A3 validation exercised MC2 but
+  did not cover Fused MC2.
 
 When Engram is present, breakable PIECEWISE replay refreshes pending Engram
-lookups before the graph break, so the lookup producer does not need to be
-capturable. The A2 (8 x 910B3) TP=8/EP=8/DP=1 local
-`engram_config={"cpu_offload": true}` configuration uses this path.
+lookups before the outer graph replay, so the lookup producer does not need to
+be capturable. The A2 (8 x 910B3) and the tested A3 TP=8/EP=8/DP=1 local
+`engram_config={"cpu_offload": true}` configurations use this path.
 
 Existing DCP bounded replay remains on its eager-only path (`TP=1`, `PP=1`,
 `PCP=DCP`, a pooled P-to-D producer, and `enforce_eager`); PIECEWISE trimming
@@ -508,19 +510,26 @@ and dedicated replay graphs are excluded for `PCP>1`.
 The path is intended for single-node colocated deployments with `DP=1`,
 `PCP=1`, Model Runner V2, SWA bounded replay (`--swa-bounded-replay`), and
 PIECEWISE Prefill Graphs with breakable capture. PD deployments, multi-node
-layouts, and the A3 series and 950DT&950PR single-node examples in this guide
-are not currently validated. Configurations with `DP>1` or `PCP>1`, and Prefill
-using `--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the
-feature gates.
+layouts, A5/950DT&950PR, and A3 layouts other than the tested single-node
+TP=8/EP=8/DP=1/PP=1/PCP=1 configuration (eight Ascend910_9392 logical devices,
+one chip per physical card) are not currently validated; Fused MC2 was not
+covered. Configurations with `DP>1` or `PCP>1`, and Prefill using
+`--enforce-eager` or `FULL_DECODE_ONLY`, are currently excluded by the feature
+gates.
 
 The optimization targets prefill-heavy workloads whose captured PIECEWISE
 prefill graphs are wide enough for the saved tail work to exceed the cost of
 the graph break and the inner replay graph. Short prompts or small prefill
-batches can regress, and trimming a 512-, 768-, or 1024-token graph at an
-aggressive threshold also regressed in A2 measurements. The recommendations
-below are based on those A2 results. They are tuning guidance for the target
-deployment, not a production guarantee; validate them on the target workload
-before relying on graph trimming.
+batches can regress. In the A2 validation, breaking 512-token graphs regressed
+multi-request latency by about 12% (2×256; 4×128 about 15% slower; single-request
+was flat in the 3-repeat run and about 20% slower in the 7-repeat run); 768
+single-request was about 7-8% slower with mixed four-request changes; and 1024
+was flat to about 4% slower. On A3, 512 multi-request still regressed, 768
+single-request improved while four-request was near-neutral within overlapping
+ranges, and 1024 and wider improved. The recommendations below combine A2 and
+A3 results. They are tuning guidance for the target deployment, not a
+production guarantee; validate them on the target workload before relying on
+graph trimming.
 
 `decoder_replay_trim_threshold` defaults to `768` (the upstream default). It is
 compared with the padded token width of a captured outer PIECEWISE prefill
@@ -530,17 +539,24 @@ range can run eagerly and still replay captured inner graphs; raising the
 threshold does not disable those inner graphs, so use
 `cudagraph_decoder_replay=false` to turn the optimization off. `160` is not a
 recommended production value: it was used only as an aggressive test setting
-that still trims 512- and 1024-token graphs. On the tested A2 configuration:
+that still trims 512- and 1024-token graphs. On the tested A2 and A3
+configurations:
 
-| Maximum outer prefill graph width | Recommended threshold | A2 measurement evidence |
+| Maximum outer prefill graph width | Recommended threshold | A2/A3 measurement evidence |
 | --- | --- | --- |
-| 512 | Keep the default `768` | A 512-token graph breaks at `160`; four-request cases measured about 12% slower and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
-| 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured about 2-4% slower. `1280` keeps both whole. |
+| 512 | Keep the default `768` | A 512-token graph breaks at `160`; multi-request cases measured about 12% slower (2×256; 4×128 about 15% slower) and single-request cases varied from flat to about 20% slower. `768` keeps it whole. |
+| 768 or 1024 | Set to `1280` | Breaking a 768-token graph measured about 6-10% slower in single-request cases, with mixed small changes in four-request cases; a 1024-token graph measured flat to about 4% slower. `1280` keeps both whole. |
 | 1280 | Set to `1280` only when the deployment is single-request/long-prompt heavy; otherwise start at `1536` | Breaking 1280-token graphs reduced single-request latency by about 5-17%, but four-request latency by only about 2-9% with overlapping repeat ranges. The median latency reduction is real but not uniformly robust. |
 | 1536 | Set to `1536` | Breaking a 1536-token graph reduced median latency by about 14-24% in both single- and four-request cases. This is the most robust tuning starting point in the tested A2 768-1536 range, not a globally optimal value from a complete threshold sweep. |
 | 1792 or 2048 | Set to `1536` | Breaking 1792- and 2048-token graphs reduced median latency by about 17-30%. `1536` also preserves the measured 2048-token latency reduction on the default power-of-two capture list. |
 | 3072 or 4096 | Start with `1536`, then tune on target hardware | Breaking 3072- and 4096-token graphs reduced median latency by about 28-40%. No threshold sweep above 2048 was run, so this is an initial value, not a proven optimum. |
-| A3 series / 950DT&950PR | Measure on target hardware | No A3/A5 validation data. |
+| A3 (single-node TP=8/EP=8; eight Ascend910_9392 logical devices, one chip per physical card) | Start at `768` for single-request/long-prompt; start at `1024` for multi-request | A3: 512 multi-request still regressed; 768 single-request improved by about 15% while multi-request was about 2.5% slower with overlapping ranges; 1024 and wider improved. The default `768` is not regression-free for every workload. |
+| A5 / 950DT&950PR | Measure on target hardware | No A5 validation data. |
+
+A3 measurements used `HCCL_BUFFSIZE=4096` for the tested configuration; this is
+specific to that test setup, not a general A3 requirement. A3 also used a
+different W4A8 checkpoint revision from A2, so compare within each validation
+dataset rather than treating absolute values as hardware-only differences.
 
 Add the threshold to the existing `--compilation-config` JSON, for example:
 
@@ -549,7 +565,7 @@ Add the threshold to the existing `--compilation-config` JSON, for example:
 ```
 
 For workloads dominated by short prompts or small prefill batches, raise the
-threshold above the largest captured graph width. `1536` is the recommended
+threshold above the largest captured graph width. On A2, `1536` is the recommended
 starting point for captured graphs 1536 tokens and wider: it avoids breaking
 the 768- and 1024-token graphs where the A2 measurements showed regressions,
 leaves the mixed 1280-token width whole unless its single-request/long-prompt
@@ -558,7 +574,9 @@ measured 1536-token latency reduction. `2048` is a more conservative alternative
 that also preserves the measured 2048-token latency reduction but forgoes the
 measured 1536-token latency reduction if that capture size is configured.
 Whether a larger threshold is better on an even wider capture needs
-target-hardware tuning.
+target-hardware tuning. On A3, start at `768` for single-request/long-prompt-
+heavy workloads and `1024` for multi-request-heavy workloads; the default
+remains `768`, but it is not regression-free for every workload.
 
 Batches that cannot be trimmed (for example `prompt_logprobs` requests that keep
 every row) still break out of the graph when above the threshold, but can fall
