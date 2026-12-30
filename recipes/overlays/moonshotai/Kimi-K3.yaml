@@ -112,7 +112,7 @@ meta:
     ascend_950dt: [ascend_mxfp]
   hardware:
     ascend_910c: verified
-    ascend_950dt: supported
+    ascend_950dt: verified
 strategy_hardware:
   single_node_tp:
     ascend_910c: unsupported

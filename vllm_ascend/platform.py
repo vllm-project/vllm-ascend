@@ -60,6 +60,7 @@ from vllm_ascend.models.config import (
     _get_deepseek_v4_variant,
     apply_model_overrides,
     prepare_model_prerequisites,
+    register_model_configs,
     validate_model_constraints,
 )
 
@@ -136,6 +137,11 @@ class NPUPlatform(Platform):
         "modelopt_mxfp8",
         "mxfp8",
     ]
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        # AscendRoutedExperts validates each activation against the selected quantization scheme.
+        return True
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -431,6 +437,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
+        register_model_configs()
         apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's

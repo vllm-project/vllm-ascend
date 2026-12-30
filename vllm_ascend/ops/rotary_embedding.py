@@ -129,6 +129,11 @@ def gather_mla_rope(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tup
     return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
 
 
+def get_mla_rotary_buffers() -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the persistent MLA output buffers initialized by the runner."""
+    return _cos_mla, _sin_mla
+
+
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     global _cos_cache
     global _sin_cache
