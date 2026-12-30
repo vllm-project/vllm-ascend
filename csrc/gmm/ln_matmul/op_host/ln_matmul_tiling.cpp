@@ -7,7 +7,8 @@
  * 向量侧 (AIV) 批量算 LN 写入用户 workspace [M, K] (xType),
  * cube 侧做 matmul (A = LN 输出, 累加 fp32, cube 内加 fp32 bias)。
  *
- * matmul 切分: 生产 shape 查表取实测最优 singleCoreM/N, 其余走默认 FixSplit 自动切分。
+ * matmul 切分: 生产 shape 查表取实测最优 FixSplit + singleCoreM/N, 其余交给
+ * MultiCoreMatmulTiling 自动切分(不调用 SetFixSplit/SetSingleShape)。
  */
 
 #include <climits>
@@ -184,15 +185,14 @@ static ge::graphStatus RunMatmulTiling(
     mmTiling.SetOrgShape(static_cast<int32_t>(p.m), static_cast<int32_t>(p.n), static_cast<int32_t>(p.k));
     mmTiling.SetBias(p.hasBias);
     mmTiling.SetBufferSpace(-1, -1, -1);
-    int32_t fixM = 128, fixN = 256, fixK = 128;
     const ShapeSingleTiling* st = FindShapeSingleTiling(p.m, p.k, p.n);
     if (st != nullptr) {
-        fixM = st->fixM; fixN = st->fixN; fixK = st->fixK;
-    }
-    mmTiling.SetFixSplit(fixM, fixN, fixK);
-    if (st != nullptr) {
+        mmTiling.SetFixSplit(st->fixM, st->fixN, st->fixK);
         mmTiling.SetSingleShape(st->singleM, st->singleN, -1);
     }
+    // 未命中查表时不要调用 SetFixSplit: 只设 FixSplit 而不设 SetSingleShape 时,
+    // MultiCoreMatmulTiling 的自动切分会失败(日志 "ml0/nl0/kl0 is zero", GetTiling 返回 -1),
+    // 因此表外 shape 完全交给 API 自动推导 FixSplit 与 singleCore shape。
     int64_t ret = mmTiling.GetTiling(tiling->mmTiling);
     OP_CHECK_IF(ret == -1,
         OP_LOGE(context, "LNMatmul: matmul GetTiling failed"), return ge::GRAPH_FAILED);
