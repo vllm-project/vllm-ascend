@@ -1857,6 +1857,7 @@ guide_sections:
     DP supervisor with `--data-parallel-multi-port-external-lb` and
     `--data-parallel-size-local 2`. It starts two TP4 servers on ports
     31060 and 31061. D1 serves ranks 0 and 1, and D2 serves ranks 2 and 3.
+    Keep the DP supervisor's default health port `9256` free on both D1 and D2.
     Once all five APIs are healthy, start the generated proxy or MindIE Motor
     with all four Decode endpoints. Prefill performs layerwise lookup.
     Decode contributes storage with lookup and Decode cache writes disabled.
