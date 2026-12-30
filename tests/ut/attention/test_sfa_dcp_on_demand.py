@@ -961,23 +961,31 @@ class TestAscendSFADCPOnDemandPrefill(unittest.TestCase):
         create.assert_not_called()
 
     def test_failure_drains_both_collectives_and_drops_plan_and_buffers(self):
-        for failure in ("forward", "full", "selected"):
+        for failure in ("forward", "full", "selected", "prepare_sk"):
             with self.subTest(failure=failure):
                 impl, meta = _published(torch.full((7, 1), 1024, dtype=torch.int32), mixed=True)
                 cache = _cache(torch.float16, (8, 4))
                 selection = meta.on_demand
-                impl._on_kv_cache_written(cache, meta)
-                full, selected = selection.transfer.full_work, selection.transfer.work
                 error = RuntimeError(failure)
-                with self.assertRaisesRegex(RuntimeError, failure):
-                    if failure == "forward":
-                        with patch.object(impl, "_forward_impl", side_effect=error):
-                            impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
-                    else:
-                        (full if failure == "full" else selected).wait.side_effect = error
-                        impl._finish_dcp_kv_gather(cache, meta)
-                full.wait.assert_called_once()
-                selected.wait.assert_called_once()
+                if failure == "prepare_sk":
+                    with (
+                        patch.object(demand.KVTransfer, "_prepare_sk", autospec=True, side_effect=error) as prepare,
+                        self.assertRaisesRegex(RuntimeError, failure),
+                    ):
+                        impl._on_kv_cache_written(cache, meta)
+                    transfer = prepare.call_args.args[0]
+                else:
+                    impl._on_kv_cache_written(cache, meta)
+                    transfer = selection.transfer
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        if failure == "forward":
+                            with patch.object(impl, "_forward_impl", side_effect=error):
+                                impl.forward(impl.layer_name, torch.empty(0), cache, meta, output=torch.empty(0))
+                        else:
+                            (transfer.full_work if failure == "full" else transfer.work).wait.side_effect = error
+                            impl._finish_dcp_kv_gather(cache, meta)
+                transfer.full_work.wait.assert_called_once()
+                transfer.work.wait.assert_called_once()
                 self.assertIsNone(selection.transfer)
                 self.assertIsNone(selection.plan)
                 self.assertIsNone(selection.pool.idle)

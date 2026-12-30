@@ -31,6 +31,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (  # noqa: E402
 from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (  # noqa: E402
     AscendSFADCPSelectedContext,
     _bind_index_groups,
+    _get_scatter_sk,
     can_use_on_demand,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import build_sfa_dcp_compact_kv_metadata  # noqa: E402
@@ -255,8 +256,8 @@ def test_exchange_tiled_resource_graph(context, tokens, local_heads, head_dim):
     retained.append((graph, [(result, expected, 0)], (owner, lse)))
 
 
-def _on_demand_batch(rank, mixed, *, shared_only=False):
-    history, block, queries = 262144, 128, 4
+def _on_demand_batch(rank, mixed, *, shared_only=False, queries=4):
+    history, block = 262144, 128
     requests = 3 if mixed else 1
     starts = torch.arange(requests + 1, dtype=torch.int32) * queries
     lengths = torch.full((requests,), history + queries, dtype=torch.int32)
@@ -371,7 +372,7 @@ def _on_demand_layers(rank, group, dtype, topk, *, enabled):
     return layers
 
 
-def _require_on_demand_support(group):
+def _require_on_demand_support(group, *, require_sk=False):
     # All ranks must agree before any of them skips, fails or starts HCCL.
     is_a3, error = True, None
     try:
@@ -392,6 +393,8 @@ def _require_on_demand_support(group):
                 error = "SFA custom operators unavailable"
             elif not can_use_on_demand(builder):
                 error = f"DCP{RANKS} on-demand Triton support unavailable"
+            elif require_sk and _get_scatter_sk(builder.device) is None:
+                error = "SK scatter unavailable"
     except Exception as exc:
         error = repr(exc)
     reports: list[tuple[bool, str | None]] = [(False, None)] * RANKS
@@ -408,6 +411,8 @@ def _require_on_demand_support(group):
     [
         ("selected", torch.bfloat16),
         ("mixed", torch.bfloat16),
+        ("selected_sk", torch.bfloat16),
+        ("mixed_sk", torch.bfloat16),
         ("shared", torch.bfloat16),
         ("mixed", torch.float16),
         ("mixed", torch.int8),
@@ -416,9 +421,15 @@ def _require_on_demand_support(group):
 )
 def test_on_demand_followers_against_full(context, batch, dtype):
     rank, group, _ = context
-    _require_on_demand_support(group)
-    mixed = batch != "selected"
-    baseline, metadata, topk, selected, full = _on_demand_batch(rank, mixed, shared_only=batch == "shared")
+    # With 56 queries, owner zero has 257 pages of hits or two sets of 256 after excluding Full.
+    sk_rows = {"selected_sk": 257 * 56, "mixed_sk": 2 * 256 * 56}.get(batch)
+    if sk_rows and RANKS != 8:
+        pytest.skip("Selected SK scatter requires DCP8")
+    _require_on_demand_support(group, require_sk=sk_rows is not None)
+    mixed = batch in ("mixed", "mixed_sk", "shared")
+    baseline, metadata, topk, selected, full = _on_demand_batch(
+        rank, mixed, shared_only=batch == "shared", queries=56 if sk_rows else 4
+    )
     native = _on_demand_layers(rank, group, dtype, topk, enabled=False)
     layers = _on_demand_layers(rank, group, dtype, topk, enabled=True)
     by_layer = {impl.layer_name: baseline for impl in native}
@@ -432,7 +443,7 @@ def test_on_demand_followers_against_full(context, batch, dtype):
         assert native[0].topk_indices_buffer is not layers[0].topk_indices_buffer
         assert native[1]._index_group is None and layers[1]._index_group is not None
         assert metadata.on_demand.pending is not None
-        elapsed = _compare_followers(native[1:], layers[1:], baseline, metadata, topk, selected, full, dtype)
+        elapsed = _compare_followers(native[1:], layers[1:], baseline, metadata, topk, selected, full, dtype, sk_rows)
         for owner in (native[0], layers[0]):
             assert torch.equal(owner.topk_indices_buffer.cpu(), topk.cpu())
 
@@ -443,7 +454,7 @@ def test_on_demand_followers_against_full(context, batch, dtype):
             print(f"DCP{RANKS} {batch=} {dtype=} {enabled=} slowest rank {ms:.3f} ms/follower")
 
 
-def _compare_followers(native, followers, baseline, metadata, topk, selected, full, dtype):
+def _compare_followers(native, followers, baseline, metadata, topk, selected, full, dtype, sk_rows):
     rank, group = native[0].dcp_rank, native[0].dcp_group
     dcp, selection = metadata.dcp_context, metadata.on_demand
     pages = dcp.kv_gather_block_ids.numel()
@@ -475,6 +486,9 @@ def _compare_followers(native, followers, baseline, metadata, topk, selected, fu
             counts = selected.flatten(1).sum(1)
             assert plan is not None and plan.live == counts[rank].item()
             assert plan.local.numel() == max(1, counts.max().item())
+            main_dest = plan.main_dest
+            if sk_rows:
+                assert main_dest is not None and counts.min().item() < sk_rows == plan.local.numel()
             actual = plan.dest.cpu().view(RANKS, plan.local.numel())
             assert torch.equal((actual >= 0).sum(1), counts)
             assert torch.equal(actual[actual >= 0], selected.flatten().nonzero().flatten().int())
@@ -484,6 +498,7 @@ def _compare_followers(native, followers, baseline, metadata, topk, selected, fu
             assert (plan.local[plan.live :].cpu() == -1).all()
         else:
             assert selection.plan is plan
+            assert plan.main_dest is main_dest
         assert len(result) == len(reference)
         for field, expected in zip(result, reference):
             got = field.view(torch.uint8).flatten(0, 1)
@@ -497,7 +512,14 @@ def _compare_followers(native, followers, baseline, metadata, topk, selected, fu
             # Exercise the normal DCP consumer, including contiguous restoration.
             tolerance = 2**-9 if query_dtype == torch.float16 else 2**-6
             expected_output = gather(native[i], baseline, cache, attend=True).float()
-            output = gather(follower, metadata, cache, attend=True).float()
+            if sk_rows:
+                op = torch.ops._C_ascend.npu_scatter_nd_update_sk
+                with patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op) as scatter:
+                    output = gather(follower, metadata, cache, attend=True).float()
+                assert [call.args[0].shape[1] for call in scatter.call_args_list] == [512, 64]
+                scatter.reset_mock()  # Release the wire and caches before timing subsequent followers.
+            else:
+                output = gather(follower, metadata, cache, attend=True).float()
             torch.testing.assert_close(output, expected_output, rtol=tolerance, atol=tolerance)
             assert (output - expected_output).abs().max().item() <= (0.1 if query_dtype == torch.float16 else 1)
 

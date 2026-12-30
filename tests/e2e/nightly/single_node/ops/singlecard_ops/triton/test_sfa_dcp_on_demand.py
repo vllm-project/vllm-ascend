@@ -384,10 +384,11 @@ def test_selected_sk_preserves_owner_padding_and_cache_holes():
     rng = torch.Generator().manual_seed(941)
     raw = torch.randint(256, (owners, rows * 576 * 2), dtype=torch.uint8, generator=rng)
     wire = raw.npu().view(torch.bfloat16).view(-1, 1, 576)
-    fields = tuple(
-        torch.full((owners * length, width), -7, device="npu", dtype=torch.bfloat16).view(-1, 128, 1, width)
-        for width in (512, 64)
+    targets = tuple(
+        torch.full((owners * length + 2, width), -7, device="npu", dtype=torch.bfloat16) for width in (512, 64)
     )
+    # Keep one guard row on either side of each destination, including before slot zero.
+    fields = tuple(target[1:-1].view(-1, 128, 1, target.shape[-1]) for target in targets)
     transfer = demand.KVTransfer(fields, length // 128, demand.WireBufferPool(owners), torch.npu.current_stream())
     transfer.plan = demand.KVPlan(local.npu(), dest.flatten().npu(), rows)
     with patch.object(
@@ -397,7 +398,7 @@ def test_selected_sk_preserves_owner_padding_and_cache_holes():
         transfer._scatter(fields, transfer.plan.dest, wire)
     assert scatter.call_count == 2
     valid = dest >= 0
-    for field, plane in zip(fields, raw.split([rows * 512 * 2, rows * 64 * 2], dim=1), strict=True):
-        expected = torch.full_like(field.flatten(0, 2), -7, device="cpu").view(torch.uint8)
-        expected[dest[valid].long()] = plane.reshape(owners, rows, -1)[valid]
-        assert torch.equal(field.flatten(0, 2).view(torch.uint8).cpu(), expected)
+    for target, plane in zip(targets, raw.split([rows * 512 * 2, rows * 64 * 2], dim=1), strict=True):
+        expected = torch.full_like(target, -7, device="cpu").view(torch.uint8)
+        expected[dest[valid].long() + 1] = plane.reshape(owners, rows, -1)[valid]
+        assert torch.equal(target.view(torch.uint8).cpu(), expected)
