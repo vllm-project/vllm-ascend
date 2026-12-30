@@ -78,7 +78,7 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
-    is_deepgemm_mega_moe_requested,
+    is_fused_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
@@ -103,6 +103,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41.mega_mhc import supports_mega_mhc
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -113,7 +114,6 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
-from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
     normalize_deepseek_v41_config,
@@ -295,7 +295,7 @@ class DeepseekV41MoE(nn.Module):
         ascend_config = get_ascend_config()
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
-        if is_draft_layer and is_deepgemm_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
+        if is_draft_layer and is_fused_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
             # The DeepGEMM draft keeps its checkpoint placement during target migration.
             self.enable_eplb = False
             self.n_redundant_experts = 0
@@ -396,7 +396,7 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if not is_deepgemm_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
+        if not is_fused_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)
@@ -1185,7 +1185,7 @@ class DecoderMHCState:
 
 
 def prepare_mega_gate_image_mask(input_ids: torch.Tensor | None, config) -> torch.Tensor | None:
-    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_deepgemm_mega_moe_requested():
+    if input_ids is None or not getattr(config, "vision_n_layers", 0) or not is_fused_mega_moe_requested():
         return None
     base = getattr(config, "image_sentinel_base_id", DEEPSEEK_V4_IMAGE_SENTINEL_BASE_ID)
     return deepseek_v4_image_token_mask(input_ids.reshape(-1), base)
@@ -1278,7 +1278,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             config.hc_mult == 4
             and config.hidden_size % 1024 == 0
             and config.hc_sinkhorn_iters >= 1
-            and supports_deepgemm_mega_mhc()
+            and supports_mega_mhc()
             and not _uses_masked_mc2_graph(vllm_config, self.mlp.experts.moe_config, is_draft_layer)
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=self.norm_eps)

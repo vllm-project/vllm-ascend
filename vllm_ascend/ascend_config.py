@@ -127,6 +127,15 @@ class EngramOffloadConfig:
         return self
 
 
+DEEPGEMM_MEGA_MOE_BACKEND = "deep_gemm_mega_moe"
+DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
+DEEPEP_MEGA_MOE_BACKEND = "deepep_mega_moe"
+DEEPEP_MEGA_MOE_OPT_BACKEND = "deepep_mega_moe_opt"
+
+_DEEPEP_MEGA_MOE_BACKENDS = (DEEPEP_MEGA_MOE_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
+_A4_MEGA_MOE_BACKENDS = (DEEPGEMM_MEGA_MOE_OPT_BACKEND, DEEPEP_MEGA_MOE_OPT_BACKEND)
+
+
 def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | None:
     if vllm_config is None:
         from vllm.config import get_current_vllm_config_or_none
@@ -136,9 +145,8 @@ def _get_requested_moe_backend(vllm_config: VllmConfig | None = None) -> str | N
     return getattr(kernel_config, "moe_backend", None)
 
 
-def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    moe_backend = _get_requested_moe_backend(vllm_config)
-    if moe_backend != "deep_gemm_mega_moe_opt":
+def _is_registered_moe_backend(moe_backend: str | None) -> bool:
+    if moe_backend is None:
         return False
     from vllm.platforms import current_platform
 
@@ -146,10 +154,30 @@ def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = No
     return callable(get_moe_backends) and moe_backend in get_moe_backends()
 
 
+def is_deepep_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend in _DEEPEP_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
+
+
+def is_optimized_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend == DEEPGEMM_MEGA_MOE_OPT_BACKEND and _is_registered_moe_backend(moe_backend)
+
+
+def is_activation_4bit_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    moe_backend = _get_requested_moe_backend(vllm_config)
+    return moe_backend in _A4_MEGA_MOE_BACKENDS and _is_registered_moe_backend(moe_backend)
+
+
 def is_deepgemm_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
-    return _get_requested_moe_backend(vllm_config) == "deep_gemm_mega_moe" or is_optimized_deepgemm_mega_moe_requested(
+    return _get_requested_moe_backend(
         vllm_config
-    )
+    ) == DEEPGEMM_MEGA_MOE_BACKEND or is_optimized_deepgemm_mega_moe_requested(vllm_config)
+
+
+def is_fused_mega_moe_requested(vllm_config: VllmConfig | None = None) -> bool:
+    """Return True when any fused MegaMoE backend (DeepGEMM or DeepEP) is requested."""
+    return is_deepgemm_mega_moe_requested(vllm_config) or is_deepep_mega_moe_requested(vllm_config)
 
 
 def is_mega_moe_supported() -> bool:
@@ -1214,14 +1242,12 @@ class AscendConfig:
         if fallback_for_swiglu_limits:
             self.enable_fused_mc2 = 0
             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
-        if self.megamoe_shared_expert_fusion and not self._megamoe_supported and not is_deepgemm_mega_moe_requested(vc):
+        if self.megamoe_shared_expert_fusion and not self._megamoe_supported and not is_fused_mega_moe_requested(vc):
             logger.warning_once(
                 "enable_fused_mc2=3 requires the cann_ops_transformer package; "
                 "MegaMoe (and its shared-expert fusion) will be disabled."
             )
-        if (
-            self.enable_fused_mc2 == 1 or is_deepgemm_mega_moe_requested(vc)
-        ) and self.multistream_overlap_shared_expert:
+        if (self.enable_fused_mc2 == 1 or is_fused_mega_moe_requested(vc)) and self.multistream_overlap_shared_expert:
             self.multistream_overlap_shared_expert = False
             logger.warning_once(
                 "Fused MoE is incompatible with multistream_overlap_shared_expert. "
@@ -2473,7 +2499,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         )
         kwargs = {k: v for k, v in kwargs.items() if k not in unknown_keys}
 
-    if is_deepgemm_mega_moe_requested(vllm_config):
+    if is_fused_mega_moe_requested(vllm_config):
         kwargs["enable_fused_mc2"] = 3
 
     new_config = AscendConfig(  # type: ignore[call-arg]

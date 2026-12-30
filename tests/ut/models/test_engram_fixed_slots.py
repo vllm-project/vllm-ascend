@@ -18,7 +18,10 @@ def runtime(monkeypatch):
         speculative_config=SimpleNamespace(num_speculative_tokens=5),
     )
     ascend = SimpleNamespace(scheduler_config=SimpleNamespace(recompute_scheduler_enable=True))
-    context = SimpleNamespace(dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([7, 7])))
+    context = SimpleNamespace(
+        dp_metadata=SimpleNamespace(num_tokens_across_dp_cpu=torch.tensor([7, 7])),
+        additional_kwargs={},
+    )
     group = SimpleNamespace(rank_in_group=0, world_size=2)
     monkeypatch.setattr(utils, "get_ascend_config", lambda: ascend)
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -38,7 +41,7 @@ def test_fixed_slot_ignores_rank_local_metadata(runtime):
         assert parallel.engram_gathered_num_tokens() == 96
 
 
-@pytest.mark.parametrize("mode", ["prefill", "recompute_off", "profile", "uniform_warmup"])
+@pytest.mark.parametrize("mode", ["prefill", "recompute_off", "profile", "profile_v2", "uniform_warmup"])
 def test_synchronized_paths_keep_metadata_slot(runtime, mode):
     config, ascend, context = runtime
     if mode == "prefill":
@@ -48,6 +51,8 @@ def test_synchronized_paths_keep_metadata_slot(runtime, mode):
         ascend.scheduler_config.recompute_scheduler_enable = False
     elif mode == "profile":
         context.in_profile_run = True
+    elif mode == "profile_v2":
+        context.additional_kwargs["in_profile_run"] = True
     else:
         context.engram_uniform_dp_warmup = True
     context.dp_metadata.num_tokens_across_dp_cpu = torch.tensor([900, 1024])

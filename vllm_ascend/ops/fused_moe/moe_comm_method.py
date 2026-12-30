@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_ma
 
 from vllm_ascend.ascend_config import (
     get_ascend_config,
+    is_deepep_mega_moe_requested,
     is_deepgemm_mega_moe_requested,
     is_mega_moe_supported,
     is_optimized_deepgemm_mega_moe_requested,
@@ -40,6 +41,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.deepep_mega_moe import deepep_device_supported
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
@@ -83,10 +85,17 @@ def setup_moe_comm_method(
         moe_config.ep_size > 1
         and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
         and packed_weights is not None
-        and is_deepgemm_mega_moe_requested()
-        and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
+        and (is_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
+        and not (
+            (is_optimized_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
+            and packed_weights.mma_type != "fp8xfp4"
+        )
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
-        and deepgemm_device_supported(moe_config.ep_group)
+        and (
+            deepep_device_supported(moe_config.ep_group)
+            if is_deepep_mega_moe_requested()
+            else deepgemm_device_supported(moe_config.ep_group)
+        )
     )
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)

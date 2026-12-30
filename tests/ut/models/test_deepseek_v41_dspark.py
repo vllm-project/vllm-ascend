@@ -56,7 +56,7 @@ def test_v41_draft_keeps_static_eplb_placement(monkeypatch, deepgemm, mode, is_d
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(module, "get_ascend_config", lambda: SimpleNamespace(eplb_config=SimpleNamespace(mode=mode)))
-    monkeypatch.setattr(module, "is_deepgemm_mega_moe_requested", lambda: deepgemm)
+    monkeypatch.setattr(module, "is_fused_mega_moe_requested", lambda: deepgemm)
     monkeypatch.setattr(module, "GateLinear", lambda **_: torch.nn.Module())
     make_experts = MagicMock(return_value=torch.nn.Module())
     monkeypatch.setattr(module, "FusedMoEFactory", make_experts)
@@ -142,7 +142,7 @@ def test_target_exports_residual_entering_selected_layers(monkeypatch, num_layer
     layer_masks = []
     prepare_image_mask = MagicMock(wraps=deepseek_v41_module.prepare_mega_gate_image_mask)
     monkeypatch.setattr(deepseek_v41_module, "prepare_mega_gate_image_mask", prepare_image_mask)
-    monkeypatch.setattr(deepseek_v41_module, "is_deepgemm_mega_moe_requested", lambda: True)
+    monkeypatch.setattr(deepseek_v41_module, "is_fused_mega_moe_requested", lambda: True)
 
     class Layer:
         def __init__(self, index):
