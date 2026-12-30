@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Plan selected SFA rows and move DCP KV between paged storage and the wire."""
 
+import math
+
 import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -207,22 +209,30 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
         raise ValueError("Expected inclusive INT32 tile counts [D,ceil(L/2048)]")
 
 
-def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor) -> None:
-    """Write inclusive 2048-row tile ends and one total per owner, counting each positive entry once."""
+def count_and_scan(
+    mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor, *, binary: bool = False
+) -> None:
+    """Count positive rows through each 2048-row tile. Set binary only for a known zero/one mask."""
     _check_plan(mask, tile_ends)
     if owner_totals.shape != (mask.shape[0],) or owner_totals.dtype != torch.int32 or not owner_totals.is_contiguous():
         raise ValueError("Expected one contiguous INT32 total per owner")
     _check_storage((tile_ends, owner_totals), mask)
     owners, rows = mask.shape
-    # Reduce complete tiles directly. For a short last tile, pad only the
-    # per-page counts so we never copy the full mask into a padded buffer.
-    pad_pages = (-rows % _SCAN_TILE) // _PAGE
-    width = _PAGE if pad_pages else _SCAN_TILE
-    counts = (mask.view(owners, -1, width) > 0).sum(dim=-1, dtype=torch.int32)
-    if pad_pages:
-        counts = torch.nn.functional.pad(counts, (0, pad_pages))
-        counts = counts.view(owners, -1, _SCAN_TILE // _PAGE).sum(dim=-1, dtype=torch.int32)
-    torch.cumsum(counts, dim=1, dtype=torch.int32, out=tile_ends)
+    hits = mask if binary else mask > 0
+    if rows <= _SCAN_TILE:
+        torch.sum(hits, dim=1, dtype=torch.int32, out=owner_totals)
+        tile_ends[:, 0].copy_(owner_totals)
+        return
+    # Each group divides both a tile and the tail. This keeps the input
+    # contiguous and needs no padding or second reduction for short tails.
+    width = math.gcd(rows, _SCAN_TILE)
+    counts = hits.view(owners, -1, width).sum(dim=-1, dtype=torch.int32)
+    if width == _SCAN_TILE:
+        torch.cumsum(counts, dim=1, dtype=torch.int32, out=tile_ends)
+    else:
+        step = _SCAN_TILE // width
+        prefix = counts.cumsum(1, dtype=torch.int32)
+        torch.cat((prefix[:, step - 1 :: step], prefix[:, -1:]), dim=1, out=tile_ends)
     owner_totals.copy_(tile_ends[:, -1])
 
 

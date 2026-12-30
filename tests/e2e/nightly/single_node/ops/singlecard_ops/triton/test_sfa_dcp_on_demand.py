@@ -170,11 +170,13 @@ def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
     owner_totals = torch.empty(owners, dtype=torch.int32, device="npu")
     local = torch.empty(2051, dtype=torch.int64, device="npu")
     dest = torch.empty(owners * local.numel(), dtype=torch.int32, device="npu")
-    for step in range(2):
-        if step:
+    for step in range(3):
+        if step == 1:
+            mask.clamp_(0, 1)  # The planner passes the same hits as binary membership.
+        if step == 2:
             mask.zero_()  # Even an empty owner's entire old suffix must disappear.
         hits = mask.npu()
-        count_and_scan(hits, tile_ends, owner_totals)
+        count_and_scan(hits, tile_ends, owner_totals, binary=step > 0)
         expected_tile_ends = (mask > 0).cumsum(1, dtype=torch.int32)[:, [2047, 4095, 6143, 8191, -1]]
         assert torch.equal(tile_ends.cpu(), expected_tile_ends)
         assert torch.equal(owner_totals.cpu(), expected_tile_ends[:, -1])
@@ -190,18 +192,19 @@ def test_count_and_scan_then_slots_rewrite_padding(owners, dtype, rank):
         assert torch.equal(local.cpu(), physical)
 
 
-def test_count_and_scan_keeps_odd_prefixes_above_fp32_precision():
+@pytest.mark.parametrize("binary,length", [(False, (1 << 24) + 4096), (True, (1 << 24) + 5120), (True, 128)])
+def test_count_and_scan_keeps_odd_prefixes(binary, length):
     # One missing hit makes every inclusive end odd, even above 2**24.
-    length = (1 << 24) + 2 * 2048
-    mask = torch.full((2, length), torch.iinfo(torch.int32).max, dtype=torch.int32, device="npu")
-    mask[0, 0] = torch.iinfo(torch.int32).min
+    hit = 1 if binary else torch.iinfo(torch.int32).max
+    mask = torch.full((2, length), hit, dtype=torch.int32, device="npu")
+    mask[0, 0] = 0 if binary else torch.iinfo(torch.int32).min
     mask[1, :-1] = 0
-    tile_ends = mask.new_empty((2, length // 2048))
+    tile_ends = mask.new_empty((2, (length + 2047) // 2048))
     totals = mask.new_empty((2,))
-    count_and_scan(mask, tile_ends, totals)
+    count_and_scan(mask, tile_ends, totals, binary=binary)
 
     expected = torch.zeros(tile_ends.shape, dtype=torch.int32)
-    expected[0] = torch.arange(2048, length + 1, 2048, dtype=torch.int32) - 1
+    expected[0] = torch.arange(2048, length + 2048, 2048, dtype=torch.int32).clamp_max_(length) - 1
     expected[1, -1] = 1
     assert torch.equal(tile_ends.cpu(), expected)
     assert torch.equal(totals.cpu(), expected[:, -1])

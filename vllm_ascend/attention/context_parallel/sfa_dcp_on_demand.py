@@ -864,7 +864,8 @@ class AscendSFADCPSelectedContext:
         self.publication = publication
         tile_ends = mask.new_empty((self.dcp_size, cdiv(rows, _SCAN_TILE)))
         owner_totals = mask.new_empty((self.dcp_size,))
-        count_and_scan(mask, tile_ends, owner_totals)
+        # Both markers preserve binary membership and Full exclusion only clears hits.
+        count_and_scan(mask, tile_ends, owner_totals, binary=True)
         if self._host_counts is None:
             self._event = torch.npu.Event()
             self._host_counts = torch.empty(self.dcp_size, device="cpu", dtype=torch.int32, pin_memory=True)
