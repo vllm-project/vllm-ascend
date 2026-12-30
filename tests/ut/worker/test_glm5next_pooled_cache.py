@@ -46,6 +46,7 @@ def _make_config(model_type: str | None = "glm5_next_text"):
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),

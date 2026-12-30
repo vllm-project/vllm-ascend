@@ -52,6 +52,8 @@ The operator supports:
 5. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
 
 Individual `-inf` vocabulary entries are valid and contribute zero probability mass.
+When the entire random residual is empty, vLLM main draws from the target distribution
+with a Gumbel-max scan in the existing fallback path. v0.36.0 keeps the target argmax.
 
 ### Two-stage categorical flow
 

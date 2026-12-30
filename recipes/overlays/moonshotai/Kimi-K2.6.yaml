@@ -37,6 +37,7 @@ variants:
     supported_hardware:
     - ascend_950dt
     - ascend_910c
+    supported_frontends: [python]
     extra_args:
     - --quantization
     - ascend
@@ -168,6 +169,7 @@ variants:
     vram_minimum_gb: 600
     supported_hardware:
     - ascend_910c
+    supported_frontends: [python]
     supported_features:
     - tool_calling
     - reasoning
