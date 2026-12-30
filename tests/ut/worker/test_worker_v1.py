@@ -204,7 +204,7 @@ class TestNPUWorker(TestBase):
         transfer.kv_role = "kv_consumer"
         self.assertEqual(reserve(budget), budget)
         transfer.kv_role = "kv_both"
-        self.assertEqual(reserve(budget), budget - DEVICE_BUFFER_ALIGNMENT + 1)
+        self.assertEqual(reserve(budget), budget - 2 * (DEVICE_BUFFER_ALIGNMENT - 1))
         self.assertEqual(reserve(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
 
