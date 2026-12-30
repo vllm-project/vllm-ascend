@@ -23,26 +23,20 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 @pytest.mark.parametrize(
-    "force,tp,skip_drafts,local_k,expected",
+    "force,local_k,expected",
     [
-        (True, None, None, 0, None),
-        (True, "lmhead", True, 0, None),
-        (False, "embedding", False, 0, None),
-        (False, "lmhead", True, None, 0),
-        (False, None, True, 3, 3),
-        (False, "lmhead", None, 0, 0),
+        (True, 0, None),
+        (False, 0, 0),
+        (False, 3, 3),
     ],
 )
-def test_dspark_vocab_tp_agrees_on_query_pass(monkeypatch, force, tp, skip_drafts, local_k, expected):
+def test_dspark_force_draft_overrides_local_k(monkeypatch, force, local_k, expected):
     spec = object.__new__(module.AscendDSparkSpeculator)
     spec.model_state = SimpleNamespace(force_draft=force)
     spec.pcp_manager = None
-    monkeypatch.setattr(module, "embedding_tp_enable", lambda: tp == "embedding")
-    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: tp == "lmhead")
     propose = Mock()
     monkeypatch.setattr(DSparkSpeculator, "propose", propose)
-    sync = None if skip_drafts is None else SimpleNamespace(skip_drafts=skip_drafts)
-    spec.propose(*([None] * 11), dp_sync_state=sync, dummy_run=local_k is None, num_speculative_tokens=local_k)
+    spec.propose(*([None] * 11), num_speculative_tokens=local_k)
     assert propose.call_args.kwargs["num_speculative_tokens"] == expected
 
 
@@ -181,7 +175,6 @@ def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has
     spec.model_state = object.__new__(AscendModelState)
     spec.model_state.is_runtime_idle_dp_run = idle_dp
     monkeypatch.setattr(module.AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: True)
     sync = DPSyncState(
         num_tokens_across_dp=torch.tensor([0, 8]), uniform_token_count=None, eager=True, num_reqs=1, max_query_len=None
     )
@@ -244,7 +237,7 @@ def test_dspark_draft_metadata_preserves_base_and_marks_idle_dp(monkeypatch, has
         *[torch.empty(0) for _ in range(6)],
         dp_sync_state=sync,
         dummy_run=True,
-        num_speculative_tokens=0,
+        num_speculative_tokens=None,
     )
     assert metadata["draft"].is_runtime_idle_dp is idle_dp
     if not idle_dp:
