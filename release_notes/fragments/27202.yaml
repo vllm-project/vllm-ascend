@@ -1,0 +1,9 @@
+pr: 27202
+entries:
+  - category: bugfix
+    text: >-
+      Fixed KV cache corruption and duplicate writes when using MemCache layerwise
+      pooling with tensor parallelism (`TP > 1`) together with stacked PCP and DCP.
+      Existing pooled entries for stacked PCP+DCP deployments are automatically
+      invalidated under a new cache namespace on upgrade and will be repopulated
+      on demand.

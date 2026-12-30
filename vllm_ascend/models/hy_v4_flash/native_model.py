@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import MutableSequence, Sequence
 from contextlib import contextmanager
 from copy import copy
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig
@@ -41,6 +42,9 @@ from .moe import AscendFlashMoE
 from .native_attention import AscendHYV4FlashAttention, FlashAttentionBackend
 from .vocab import FlashLogitsProcessor, project_fp32_head
 
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe import MoERunner
+
 logger = init_logger_ascend(__name__)
 
 
@@ -65,6 +69,27 @@ class PrefetchedEngramRows:
         return rows
 
 
+def _validate_eplb(vllm_config: VllmConfig) -> None:
+    parallel = vllm_config.parallel_config
+    model = vllm_config.model_config
+    # The worker has already selected the Ascend all-to-all backend. The
+    # upstream Flash verifier only accepts CUDA backends at this point.
+    if parallel.enable_elastic_ep or parallel.eplb_config.initial_placement is not None:
+        raise ValueError("HYV4 Flash EPLB requires fixed ranks and default initial placement")
+    if not parallel.enable_expert_parallel or parallel.pipeline_parallel_size != 1:
+        raise ValueError("HYV4 Flash EPLB requires expert parallelism and pipeline_parallel_size=1")
+    if parallel.eplb_config.num_redundant_experts or parallel.expert_placement_strategy != "linear":
+        raise ValueError("HYV4 Flash EPLB requires linear placement without redundant experts")
+    description = getattr(vllm_config.quant_config, "quant_description", {})
+    if model.quantization != "ascend" or description.get("model_quant_type") != "W4A8_MXFP":
+        raise ValueError("HYV4 Flash EPLB requires ModelSlim W4A8_MXFP weights")
+    if get_ascend_config().enable_fused_mc2:
+        raise ValueError("HYV4 Flash EPLB requires enable_fused_mc2=0")
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.draft_enable_eplb:
+        raise ValueError("HYV4 Flash EPLB with DFly requires draft_enable_eplb=false")
+
+
 def validate_runtime(vllm_config: VllmConfig) -> None:
     model = vllm_config.model_config
     config = model.hf_text_config
@@ -85,8 +110,8 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     ):
         if getattr(parallel, field) != 1:
             raise ValueError(f"HYV4 Flash Ascend requires {field}=1")
-    if parallel.enable_eplb or parallel.enable_dbo:
-        raise ValueError("HYV4 Flash Ascend does not support EPLB or dual batch overlap")
+    if parallel.enable_dbo:
+        raise ValueError("HYV4 Flash Ascend does not support dual batch overlap")
     if vllm_config.compilation_config.cudagraph_mode not in (CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY):
         raise ValueError("HYV4 Flash Ascend supports eager or FULL_DECODE_ONLY ACL graphs")
     if model.dtype != torch.bfloat16:
@@ -111,6 +136,10 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     elif model.quantization is not None:
         raise ValueError("HYV4 Flash Ascend accepts BF16, block-wise FP8, or supported ModelSlim checkpoints")
     ascend = get_ascend_config()
+    if parallel.enable_eplb:
+        if not hasattr(TargetForCausalLM, "set_eplb_state"):
+            raise ValueError("HYV4 Flash EPLB requires vLLM with HY4 Flash EPLB support (vllm-project/vllm#76153)")
+        _validate_eplb(vllm_config)
     # Public mode 2 normalizes to 1. HY4's latent projections require the
     # shared expert to stay outside the routed MegaMoE operator.
     if ascend.enable_fused_mc2 and (
@@ -120,13 +149,6 @@ def validate_runtime(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
     if spec is not None and (getattr(spec, "custom_method", None) or spec.method) != "dfly":
         raise ValueError("HYV4 Flash Ascend requires DFly for speculative decoding")
-    # Packed cache pages include IndexPool and position state. Mooncake V2 pull
-    # copies these replicated MLA pages whole, including across unequal TP sizes.
-    transfer = vllm_config.kv_transfer_config
-    if transfer is not None and (
-        transfer.kv_connector != "MooncakeConnectorV2" or transfer.get_from_extra_config("use_layerwise", False)
-    ):
-        raise ValueError("HYV4 Flash Ascend PD requires MooncakeConnectorV2 in pull mode")
     if vllm_config.lora_config is not None:
         raise ValueError("HYV4 Flash Ascend does not support LoRA")
     if config.kv_lora_rank != 512 or config.qk_rope_head_dim != 64:
@@ -376,6 +398,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     config: Any
     engram_hash: Any
     _engram_prefetch_stream: Any
+    _static_eplb = False
     decoder_layer_cls = AscendHYV4FlashDecoderLayer
     engram_cls = FlashEngram
     engram_hash_cls = FlashNgramHashState
@@ -383,6 +406,7 @@ class AscendHYV4FlashModel(HYV4FlashModel):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         pipeline_parallel = vllm_config.parallel_config.pipeline_parallel_size > 1
         HYV4Model.__init__(self, vllm_config=vllm_config, prefix=prefix)
+        self._static_eplb = vllm_config.parallel_config.enable_eplb and get_ascend_config().eplb_config.mode == "static"
         self._init_mega_mhc_identity(vllm_config.scheduler_config.max_num_batched_tokens)
         if self.enable_ihc and get_pp_group().is_last_rank:
             self.hc_head = FlashHCHeadLayer(
@@ -453,6 +477,19 @@ class AscendHYV4FlashModel(HYV4FlashModel):
         # Give it the stage's list without changing the shared model config.
         self.config = copy(config)
         self.config.engram_layer_ids = local_ids
+
+    def _record_part(self, name: str, part: Any) -> None:
+        # The checkpoint names logical experts, but the upstream shard audit
+        # expects global physical IDs from the rank's linear expert map.
+        if self._static_eplb and isinstance(part, tuple):
+            module_name, _, leaf = name.rpartition(".")
+            if leaf.startswith(("w13_", "w2_")):
+                module = self.get_submodule(module_name)
+                logical_id, shard = part
+                slots = cast(dict[int, int], module._static_logical_to_local_slot)
+                offset = cast(int, module.ep_rank) * self.num_local_physical_experts
+                part = (offset + slots[logical_id], shard)
+        super()._record_part(name, part)
 
     def load_weights(self, weights):
         if self.pipeline_parallel:
@@ -625,6 +662,19 @@ class AscendHYV4FlashForCausalLM(TargetForCausalLM):
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.token_lookback_depth = self.model.token_lookback_depth
         self.init_weight_loading(vllm_config)
+        if vllm_config.parallel_config.enable_eplb:
+            # Ascend bypasses the CUDA-only Flash constructor. Expose its MoE
+            # metadata on the language model for the upstream EPLB interface.
+            self.expert_weights: MutableSequence[Sequence[torch.Tensor]] = []
+            self.moe_layers: Sequence[MoERunner] = cast("Sequence[MoERunner]", self.model.moe_layers)
+            self.num_moe_layers = self.model.num_moe_layers
+            self.num_expert_groups = self.model.num_expert_groups
+            self.num_logical_experts = self.model.num_logical_experts
+            self.num_routed_experts = self.model.num_routed_experts
+            self.num_shared_experts = self.config.n_shared_experts
+            self.num_physical_experts = self.model.num_physical_experts
+            self.num_local_physical_experts = self.model.num_local_physical_experts
+            self.num_redundant_experts = self.model.num_redundant_experts
         if is_950() and is_decode_consumer(vllm_config):
             self.logits_processor = FlashLogitsProcessor(self.logits_processor)
             # DFly shares this head, but owns a public logits processor. Its

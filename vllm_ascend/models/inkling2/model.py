@@ -22,8 +22,6 @@ from .weights import layer_weights, shared_weights
 
 
 class AscendInkling2AttentionBackend(AscendAttentionBackend):
-    supports_unified_kv_cache = True
-
     @classmethod
     def get_runtime_shapes_and_dtypes(cls, *args, **kwargs):
         return AscendAttentionBackend.get_runtime_shapes_and_dtypes(*args, **kwargs)

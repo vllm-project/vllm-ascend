@@ -206,9 +206,7 @@ def verify_release_containment(
         backport = release_patch_ids.get(patch_id) if patch_id else None
         if backport is not None:
             continue
-        unshipped[pr] = (
-            f"merge commit {sha[:12]} is not in '{release_ref}' and no patch-equivalent backport was found"
-        )
+        unshipped[pr] = f"merge commit {sha[:12]} is not in '{release_ref}' and no patch-equivalent backport was found"
     return unshipped, unverifiable, errors
 
 
@@ -555,7 +553,6 @@ def main():
 
     merged = merge_entries(entries)
 
-    uncontained: dict[int, str] = {}
     if args.release_ref:
         repo_root = resolve_repo_root()
         resolved_ref = resolve_release_ref(repo_root, args.release_ref)

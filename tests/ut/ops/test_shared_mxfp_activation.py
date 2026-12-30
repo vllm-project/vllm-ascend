@@ -90,7 +90,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
-            "as_quantized_activation": lambda x, key: None,
+            "as_quantized_activation": lambda x, key, expected_layout=None: None,
             "kMxfp8Dynamic": object(),
         }
         self.load_ast(source, [paths, *constants, *methods])

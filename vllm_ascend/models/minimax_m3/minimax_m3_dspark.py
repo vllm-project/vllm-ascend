@@ -29,6 +29,7 @@ from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
+from vllm_ascend.utils import maybe_trans_nz
 
 PREFIX = "language_model.model.dspark."
 MXFP8_GROUP_SIZE = 32
@@ -255,6 +256,11 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
+
+    def process_weights_after_loading(self) -> None:
+        super().process_weights_after_loading()
+        weight = self.model.markov_head.markov_w2.weight
+        weight.data = maybe_trans_nz(weight.data)
 
     def load_weights(self, weights):
         normalized = iter_draft_weights(weights, self.config.to_dict())
