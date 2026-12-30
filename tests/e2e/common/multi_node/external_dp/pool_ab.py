@@ -234,9 +234,6 @@ class PoolABCase:
     # default keeps the aggregate of the last five waves.
     trim_perf_waves: bool = False
     reset_pool_leg_local_cache: bool = False
-    # Start the pool leg first by default; cases can opt into the control leg
-    # first to isolate errors on engines that need no pool to come up.
-    pool_first: bool = True
     # --- Tier-3 (DRAM + SSD) supplement, PR #24542's pattern ----------------
     # Distinct cold prompts decoded between R1 and R2 push the oldest pages -
     # the shared prefix - past the pool's eviction watermark and down to the
@@ -256,6 +253,10 @@ class PoolABCase:
     # master must have completed an offload before R2 and served or promoted
     # SSD objects during R2/R3 (a mooncake pool with SSD offload).
     require_storage_tier_io: bool = False
+    # Collect the per-wave external-hit counters on the pool leg without
+    # requiring a local prefix-cache reset.
+    perf_wave_hits: bool = False
+    pool_first: bool = True
     # Optional post-perf hook, e.g. a case's tier-3 storage readback check.
     after_perf: Callable[[Any], None] | None = None
 
@@ -1284,6 +1285,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_reset_local=case.reset_pool_leg_local_cache,
             reset_control_local=case.reset_pool_leg_local_cache,
+            wave_hits=case.perf_wave_hits,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
             # Tier-3 legs loosen the throughput gate: spilled pages reload

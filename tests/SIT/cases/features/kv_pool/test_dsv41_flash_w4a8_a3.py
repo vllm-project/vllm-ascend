@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from typing import Any
 from unittest.mock import patch
@@ -54,7 +55,7 @@ PD_PERF_TAIL_TOKENS = PD_PERF_SHARED_TOKENS // 9  # 7,281
 PD_PERF_PROMPT_TOKENS = PD_PERF_SHARED_TOKENS + PD_PERF_TAIL_TOKENS  # 72,817
 PD_PERF_SEED_BLOCK_TOKENS = PD_BLOCK_SIZE
 PD_MAX_MODEL_LEN = max(PD_ACCURACY_TOKENS, PD_PERF_PROMPT_TOKENS) + 128  # 72,945
-PD_CONTROL_PORT = 19556
+PD_MOONCAKE_CONTROL_PORT = 19556
 
 PD_ENV_COMMON = {
     "VLLM_USE_V2_MODEL_RUNNER": "1",
@@ -77,7 +78,7 @@ PD_MOONCAKE_ENVS = {
 
 # 1GB per prefill rank (16GB total); the 0.10 watermark makes the 8-wave perf
 # working set (~2.8GB) spill to SSD during the timed stage.
-PD_SSD_DRAM_TIER = "1GB"
+PD_MOONCAKE_DRAM_TIER = "1GB"
 PD_SSD_OFFLOAD_ROOT = "/tmp/kv_pool_dsv41_pd_mooncake_ssd"
 PD_SSD_SETTLE_SECONDS = 30.0
 PD_SSD_WRITE_TIMEOUT_SECONDS = 120.0
@@ -141,7 +142,7 @@ PD_MODEL_ARGS = [
     "lazy",
 ]
 
-PD_PREFILL_ARGS = [
+PD_PREFILL_ARGS_BASE = [
     *PD_COMMON_ARGS,
     "--max-num-batched-tokens",
     "16384",
@@ -162,7 +163,7 @@ PD_PREFILL_ARGS = [
     '"enable_shared_expert_dp": true, "multistream_overlap_shared_expert": false}',
 ]
 
-PD_DECODE_ARGS = [
+PD_DECODE_ARGS_BASE = [
     *PD_COMMON_ARGS,
     "--max-num-batched-tokens",
     "512",
@@ -187,55 +188,49 @@ PD_DECODE_ARGS = [
 ]
 
 
-def _transfer_config(role: str, kv_port: str, *, attach_store: bool = True) -> str:
-    """Keep the P->D layerwise push connector plus an optional mooncake pool store."""
-    handoff = {
-        "kv_connector": "MooncakeConnectorV2",
-        "kv_role": role,
-        "kv_port": kv_port,
-        "kv_connector_extra_config": {"use_layerwise": True},
-    }
-    connectors = [handoff]
-    if attach_store:
+PD_MOONCAKE_STORE_EXTRA = {
+    "backend": "mooncake",
+    "lookup_rpc_port": "1",
+    "use_layerwise": False,
+}
+
+
+def _transfer_config(
+    role: str,
+    kv_port: str,
+    *,
+    store_extra: dict[str, Any] | None = None,
+    kv_load_failure_policy: str | None = None,
+) -> str:
+    """Keep the P->D layerwise push connector plus an optional store connector."""
+    connectors: list[dict[str, Any]] = [
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": role,
+            "kv_port": kv_port,
+            "kv_connector_extra_config": {"use_layerwise": True},
+        }
+    ]
+    if store_extra is not None:
         connectors.append(
             {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": role,
-                "kv_connector_extra_config": {
-                    "backend": "mooncake",
-                    "lookup_rpc_port": "1",
-                    "use_layerwise": False,
-                },
+                "kv_connector_extra_config": store_extra,
             }
         )
-    return json.dumps(
-        {
-            "kv_connector": "MultiConnector",
-            "kv_role": role,
-            "engine_id": "0" if role == "kv_producer" else "1",
-            "kv_connector_extra_config": {"connectors": connectors},
-        }
-    )
+    payload: dict[str, Any] = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "engine_id": "0" if role == "kv_producer" else "1",
+    }
+    if kv_load_failure_policy is not None:
+        payload["kv_load_failure_policy"] = kv_load_failure_policy
+    payload["kv_connector_extra_config"] = {"connectors": connectors}
+    return json.dumps(payload)
 
 
-def _pd_commands() -> tuple[list[str], list[str]]:
-    # The mooncake pool runs with layerwise storage off.
-    prefill = [
-        *PD_PREFILL_ARGS,
-        "--kv-transfer-config",
-        _transfer_config("kv_producer", "30000"),
-    ]
-    decode = [
-        *PD_DECODE_ARGS,
-        "--kv-transfer-config",
-        # Decode intentionally has no AscendStoreConnector: P opens the pool,
-        # D does not, which also avoids the HDK < 26.1.0 assertion.
-        _transfer_config("kv_consumer", "31100", attach_store=False),
-    ]
-    return prefill, decode
-
-
-def _pd_kv_pool() -> dict[str, Any]:
+def _mooncake_kv_pool() -> dict[str, Any]:
     return {
         "type": "mooncake",
         "master_port": 5007,
@@ -244,7 +239,7 @@ def _pd_kv_pool() -> dict[str, Any]:
         "config": {
             "metadata_server": "P2PHANDSHAKE",
             "protocol": "ascend",
-            "global_segment_size": PD_SSD_DRAM_TIER,
+            "global_segment_size": PD_MOONCAKE_DRAM_TIER,
             "enable_ssd_offload": True,
             "ssd_offload_path": PD_SSD_OFFLOAD_ROOT,
             "enable_ssd_prefetch": True,
@@ -254,35 +249,42 @@ def _pd_kv_pool() -> dict[str, Any]:
     }
 
 
-def _pd_node(node_index: int, dp_size: int, cp_size: int, dp_address: str) -> dict[str, Any]:
-    return {
-        "node_index": node_index,
-        "port_start": 17100,
-        "dp_rpc_port": 19321,
-        "dp_size": dp_size,
-        "dp_size_local": dp_size,
-        "dp_rank_start": 0,
-        "tp_size": 2,
-        "cp_size": cp_size,
-        "dp_address": dp_address,
-    }
-
-
-def _pd_config_mapping() -> dict[str, Any]:
+def _pd_nodes(*, distributed_executor_backend: str | None = None) -> list[dict[str, Any]]:
     """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2)."""
+
+    def node(node_index: int, dp_size: int, cp_size: int, dp_address: str) -> dict[str, Any]:
+        node_config: dict[str, Any] = {
+            "node_index": node_index,
+            "port_start": 17100,
+            "dp_rpc_port": 19321,
+            "dp_size": dp_size,
+            "dp_size_local": dp_size,
+            "dp_rank_start": 0,
+            "tp_size": 2,
+            "cp_size": cp_size,
+        }
+        if distributed_executor_backend is not None:
+            node_config["distributed_executor_backend"] = distributed_executor_backend
+        node_config["dp_address"] = dp_address
+        return node_config
+
+    return [node(0, 2, 4, "${NODE_0_IP}"), node(1, 8, 1, "${NODE_1_IP}")]
+
+
+def _pd_config_mapping(
+    *,
+    test_name: str,
+    kv_pool: dict[str, Any],
+    prefill_envs: dict[str, str],
+    decode_envs: dict[str, str],
+    prefill_cmd: list[str],
+    decode_cmd: list[str],
+    distributed_executor_backend: str | None = None,
+) -> dict[str, Any]:
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
-    cluster_hosts = [host for host in hosts.split(",") if host] or None
-    prefill_envs = {
-        **PD_ENV_COMMON,
-        **PD_MOONCAKE_ENVS,
-        **PD_MOONCAKE_OFFLOAD_ENVS,
-        "HCCL_BUFFSIZE": "1024",
-        "HCCL_OP_EXPANSION_MODE": "AIV",
-    }
-    decode_envs = {**PD_ENV_COMMON, **PD_MOONCAKE_ENVS, "HCCL_BUFFSIZE": "4096"}
-    prefill_cmd, decode_cmd = _pd_commands()
+    cluster_hosts = [host.strip() for host in hosts.split(",") if host.strip()] or None
     return {
-        "test_name": "DSv41-Flash-PD-Mooncake-KVPool",
+        "test_name": test_name,
         "model": PD_MODEL,
         "num_nodes": 2,
         "npu_per_node": 16,
@@ -292,11 +294,8 @@ def _pd_config_mapping() -> dict[str, Any]:
             "proxy_script": ("examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"),
             "groups": {"prefiller": [0], "decoder": [1]},
         },
-        "config": [
-            _pd_node(0, 2, 4, "${NODE_0_IP}"),
-            _pd_node(1, 8, 1, "${NODE_1_IP}"),
-        ],
-        "kv_pool": _pd_kv_pool(),
+        "config": _pd_nodes(distributed_executor_backend=distributed_executor_backend),
+        "kv_pool": kv_pool,
         "templates": [
             {"node_index": 0, "envs": prefill_envs, "server_cmd_template": prefill_cmd},
             {"node_index": 1, "envs": decode_envs, "server_cmd_template": decode_cmd},
@@ -305,8 +304,78 @@ def _pd_config_mapping() -> dict[str, Any]:
     }
 
 
-def _run_pd_case(case_name: str) -> None:
-    config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
+def _mooncake_pd_config() -> dict[str, Any]:
+    prefill_envs = {
+        **PD_ENV_COMMON,
+        **PD_MOONCAKE_ENVS,
+        **PD_MOONCAKE_OFFLOAD_ENVS,
+        "HCCL_BUFFSIZE": "1024",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+    }
+    decode_envs = {**PD_ENV_COMMON, **PD_MOONCAKE_ENVS, "HCCL_BUFFSIZE": "4096"}
+    prefill_cmd = [
+        *PD_PREFILL_ARGS_BASE,
+        "--kv-transfer-config",
+        _transfer_config("kv_producer", "30000", store_extra=PD_MOONCAKE_STORE_EXTRA),
+    ]
+    decode_cmd = [
+        *PD_DECODE_ARGS_BASE,
+        "--kv-transfer-config",
+        # Decode intentionally has no AscendStoreConnector: P opens the pool,
+        # D does not, which also avoids the HDK < 26.1.0 assertion.
+        _transfer_config("kv_consumer", "31100"),
+    ]
+    return _pd_config_mapping(
+        test_name="DSv41-Flash-PD-Mooncake-KVPool",
+        kv_pool=_mooncake_kv_pool(),
+        prefill_envs=prefill_envs,
+        decode_envs=decode_envs,
+        prefill_cmd=prefill_cmd,
+        decode_cmd=decode_cmd,
+    )
+
+
+def _tier3_readback(*, runner: Any, prompt_ids: list[int], case_name: str) -> tuple[float, str]:
+    expected = expected_hit_token_count(len(prompt_ids), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE)
+    before = snapshot_metrics(runner)
+    outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+    after = snapshot_metrics(runner)
+    hits = assert_hit_tokens_at_least(before, after, minimum=expected, tag=f"{case_name} tier3-readback")
+    answer = extract_pool_answer(outputs[0][1])
+    assert answer == POOL_SECRET, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
+    return hits, answer
+
+
+def _pd_pool_case(
+    *,
+    case_name: str,
+    control_port: int,
+    after_perf: Callable[[Any], None],
+    perf_wave_hits: bool = False,
+) -> PoolABCase:
+    """Shared A/B settings for the DSV4.1-Flash two-node PD cases."""
+    return PoolABCase(
+        case_name=case_name,
+        prompt_tokens=PD_ACCURACY_TOKENS,
+        lcm_block_size=PD_LCM_BLOCK_SIZE,
+        control_port=control_port,
+        block_size=PD_BLOCK_SIZE,
+        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
+        secret=POOL_SECRET,
+        check_output=False,
+        token_identity=False,
+        perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
+        perf_shared_tokens=PD_PERF_SHARED_TOKENS,
+        perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
+        trim_perf_waves=True,
+        pool_first=False,
+        perf_wave_hits=perf_wave_hits,
+        after_perf=after_perf,
+    )
+
+
+def _run_mooncake_pd_case(case_name: str) -> None:
+    config = ExternalDPConfigLoader.from_mapping(_mooncake_pd_config())
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
     prefix = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=POOL_SECRET)
 
@@ -314,7 +383,7 @@ def _run_pd_case(case_name: str) -> None:
         if runner.storage_tier is None:
             raise WatchSetupError(
                 f"[{case_name}] tier-3 check needs a mooncake pool with enable_ssd_offload on the pool leg"
-        )
+            )
         evidence = StorageTierEvidence(runner.storage_tier)
         after_perf = evidence.wait_for_write(
             runner.storage_tier.baseline,
@@ -340,25 +409,12 @@ def _run_pd_case(case_name: str) -> None:
             runner.generate_greedy([pressure_ids], 1)
             if (index + 1) % 4 == 0 or index + 1 == len(pressure_prompts):
                 print(
-                    f"[kv_pool_pressure] {case_name} {index + 1}/{len(pressure_prompts)} "
-                    f"tokens={len(pressure_ids)}",
+                    f"[kv_pool_pressure] {case_name} {index + 1}/{len(pressure_prompts)} tokens={len(pressure_ids)}",
                     flush=True,
                 )
         time.sleep(PD_SSD_SETTLE_SECONDS)
         after_pressure = evidence.wait_for_write(before_pressure, timeout=PD_SSD_WRITE_TIMEOUT_SECONDS)
-        before_pool = snapshot_metrics(runner)
-        outputs = runner.generate_greedy([prefix], max_tokens=SECRET_ACC_MAX_TOKENS)
-        after_pool = snapshot_metrics(runner)
-        hits = assert_hit_tokens_at_least(
-            before_pool,
-            after_pool,
-            minimum=expected_hit_token_count(len(prefix), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE),
-            tag=f"{case_name} tier3-readback",
-        )
-        answer = extract_pool_answer(outputs[0][1])
-        assert answer == POOL_SECRET, (
-            f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
-        )
+        hits, answer = _tier3_readback(runner=runner, prompt_ids=prefix, case_name=case_name)
         after_readback = evidence.snapshot()
         evidence.check_post_perf(
             before_pressure=before_pressure,
@@ -372,25 +428,11 @@ def _run_pd_case(case_name: str) -> None:
             flush=True,
         )
 
-    case = PoolABCase(
+    case = _pd_pool_case(
         case_name=case_name,
-        # Accuracy/hit uses the natural-language prompt; perf is constructed.
-        prompt_tokens=PD_ACCURACY_TOKENS,
-        lcm_block_size=PD_LCM_BLOCK_SIZE,
-        control_port=PD_CONTROL_PORT,
-        block_size=PD_BLOCK_SIZE,
-        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
-        # DSpark cold/hit generation is not bit-identical across legs.
-        check_output=False,
-        token_identity=False,
-        perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=PD_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
-        trim_perf_waves=True,
-        # Diagnostic order: start the no-pool control leg first so an engine
-        # that cannot come up without the pool is isolated from pool failures.
-        pool_first=False,
+        control_port=PD_MOONCAKE_CONTROL_PORT,
         after_perf=verify_tier3,
+        perf_wave_hits=True,
     )
     # The mooncake master inherits the SSD offload tuning from the driver.
     with patch.dict(os.environ, PD_MOONCAKE_OFFLOAD_ENVS):
@@ -409,7 +451,7 @@ def _run_pd_case(case_name: str) -> None:
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv41_flash_pd_mooncake_64k() -> None:
-    _run_pd_case("nightly_dsv41_flash_pd_mooncake_64k")
+    _run_mooncake_pd_case("nightly_dsv41_flash_pd_mooncake_64k")
 
 
 COLOCATION_LCM_BLOCK_SIZE = 128

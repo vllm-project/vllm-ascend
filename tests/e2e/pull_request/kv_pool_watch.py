@@ -608,6 +608,7 @@ def _collect_perf(
     prompt_tokens: int,
     *,
     reset_local_cache: bool = False,
+    wave_hits: bool = False,
     seed_concurrency: bool = False,
     shared_tokens: int | None = None,
     seed_block_tokens: int = 0,
@@ -628,6 +629,8 @@ def _collect_perf(
     claims cannot lift the mean.
     ``trim_waves=False`` discards the first three waves and aggregates the rest,
     which is the strict sample a case may still want.
+    ``wave_hits`` records the external pool hits of every wave on the pool leg
+    and gates on them, independent of whether a local cache reset is needed.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -697,7 +700,9 @@ def _collect_perf(
             # Reset before every wave: the previous wave fills the local cache
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
-        before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
+        # A local-cache reset on the pool leg already implies per-wave hit
+        # checks; `wave_hits` adds the same checks to legs that need no reset.
+        before_wave = snapshot_metrics(runner) if pool_leg and (wave_hits or reset_local_cache) else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
@@ -869,6 +874,7 @@ def run_pool_ab(
     # returns the right KV. Cases without speculative decoding pass True.
     token_identity: bool = False,
     perf_reset_local: bool = False,
+    wave_hits: bool = False,
     # Only for PD runners that reset decode without evicting the control's prefill prefix.
     reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
@@ -919,6 +925,7 @@ def run_pool_ab(
                     runner,
                     perf_tokens,
                     reset_local_cache=perf_reset_local if use_pool else reset_control_local,
+                    wave_hits=wave_hits,
                     seed_concurrency=perf_seed_concurrency,
                     shared_tokens=perf_shared_tokens,
                     seed_block_tokens=perf_seed_block_tokens,
