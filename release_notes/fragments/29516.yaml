@@ -1,0 +1,20 @@
+pr: 29516
+entries:
+  - category: breaking
+    text: >-
+      All Gemma 4 decoder attention layers (both sliding-window and full
+      attention) on Atlas A2, Atlas A3, and 950PR&950DT (A5) now require
+      `flash_attn_npu_3` (FA3) with an FP16/BF16 KV cache, replacing the
+      remaining FIA path. Install a matching `flash_attn_npu` wheel (bundled in
+      official A2/A3/A5 images) and avoid C8/FP8 KV cache quantization;
+      otherwise startup fails with a `ValueError`.
+    model: Gemma4
+    hardware: [A2, A3, A5]
+  - category: performance
+    text: >-
+      Gemma 4 MTP speculative decoding on Atlas A2, Atlas A3, and 950PR&950DT
+      (A5) now runs all draft layers on FA3, enabling fused multi-step draft
+      decode ACLGraphs with in-place device metadata updates and removing
+      per-step CPU sequence-length synchronization.
+    model: Gemma4
+    hardware: [A2, A3, A5]
