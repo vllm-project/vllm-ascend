@@ -4,6 +4,8 @@
 
 稳态 case 的正式请求数设置为 `N=10*C`。短测 case 的正式请求数设置为 `N=4*C`。每个 case 先预热，再开始正式窗口。
 
+文本性能测试时，两台 D 节点均添加 `--language-model-only`，并将 `finegrained_tp_config` 中的 `lmhead_tensor_parallel_size` 和 `embedding_tensor_parallel_size` 均设为 4。
+
 ## 一、完整 PD 正式验收
 
 P、D 服务全部在线。PD 端到端 case 由 Coordinator Motor 统一接入，正式请求发到 Motor 的 19080 端口，经真实 P→KV 传输→D 链路完成。不能直接向 P 或 D 发 PD 端到端请求，不能在 D 本地预热，不能用 virtual prefill 替代真实 KV 传输。
@@ -82,9 +84,11 @@ D case：
 | PD-16K | 16384 冷输入 | 1024 | ≤4 s | ≤20 ms |
 | PD-128K | 131072，90% 共享前缀 | 1024 | ≤10 s | ≤20 ms |
 
+PD-128K 按输入 token 数设置 90% 共享前缀。每个请求的前 `floor(131072 × 0.9) = 117964` 个 token 完全相同，后 13108 个 token 随请求变化。预热和正式请求都经 Motor 发送，使用同一前缀和同一 `cache_salt`，由 P 端复用前缀缓存。90% 指输入构造比例，实际缓存命中率单独记录。PD-16K 保持冷输入。
+
 测试步骤：
 
-1. RR 使用对应长度纯 P 得到的 `RR_P_final`。
+1. PD-128K 使用 P-128K-warm90 的 `RR_P_final` 和 `C_P_sat`，PD-16K 使用 P-16K 的对应值。
 2. C 使用 `min(C_P_sat, C_D_start)`，不能超过 `C_kv_bound`。
 3. 稳态 N 设置为 `10*C`，短测 N 设置为 `4*C`。
 4. 固定 RR，逐步降低 C，直到 TTFT 和 TPOT 同时满足。

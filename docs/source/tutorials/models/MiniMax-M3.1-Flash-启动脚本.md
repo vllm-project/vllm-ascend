@@ -100,6 +100,8 @@ vllm serve "$MODEL_PATH" \
 
 在两台 D 节点分别执行。每台启动 4 个 TP4 rank。
 
+文本性能测试时，两台 D 节点均使用 `--language-model-only`。仅在 D 端配置细粒度 TP，Embedding 和 LM Head 的并行度均设为 4。P 端使用 PP4，不设置细粒度 TP。
+
 B 节点：
 
 ```bash
@@ -140,7 +142,7 @@ else
   SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"standard","enforce_eager":false}'
 fi
 
-EXTRA='{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false}'
+EXTRA='{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
 TOPOLOGY='{"use_ascend_direct":true,"use_layerwise":false,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}'
 
 for lane in 0 1 2 3; do
@@ -153,6 +155,7 @@ for lane in 0 1 2 3; do
     --host "$NODE_IP" \
     --port "$((39200 + lane))" \
     --served-model-name minimax-m3.1-flash \
+    --language-model-only \
     --trust-remote-code \
     --quantization ascend \
     --dtype bfloat16 \
