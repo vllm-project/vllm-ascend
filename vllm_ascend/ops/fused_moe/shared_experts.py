@@ -868,7 +868,15 @@ class AscendSharedExperts:
     ) -> torch.Tensor:
         # Qwen3-Next specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            pre_gate = getattr(self, "_precomputed_gate_out", None)
+            if (
+                pre_gate is not None
+                and pre_gate.shape[0] == hidden_states.shape[0]
+                and pre_gate.device == hidden_states.device
+            ):
+                gate_out = pre_gate
+            else:
+                gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
             if routed_output is not None:
                 # Lazy loading avoids initializing Triton for models without
                 # gated shared experts. The runner has checked reductions.
@@ -1137,6 +1145,9 @@ class AscendSharedExperts:
         """Prepare the selected Gate-Up path without running its matmul."""
         path = self._select_mlp_path()
         if path is SharedExpertMLPPath.A8_INT_FUSED:
+            pre_q = getattr(self, "_prequant_gate_up", None)
+            if pre_q is not None and pre_q[0].shape == hidden_states.shape and pre_q[0].device == hidden_states.device:
+                return pre_q
             return torch_npu.npu_dynamic_quant(hidden_states)
         if path is SharedExpertMLPPath.A8_MXFP_FUSED:
             return torch_npu.npu_dynamic_mx_quant(

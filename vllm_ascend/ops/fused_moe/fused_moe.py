@@ -33,7 +33,7 @@ from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _moe_forward_shared, _unpack, get_layer_from_name
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.utils.torch_utils import LayerNameType, _resolve_layer_name, direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -62,7 +62,7 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
-from vllm_ascend.utils import super_kernel_scope
+from vllm_ascend.utils import shared_experts_calculation_stream, super_kernel_scope
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -101,6 +101,61 @@ direct_register_custom_op(
     op_name="ascend_moe_forward_shared_sp",
     op_func=_moe_forward_shared,
     fake_impl=_ascend_moe_forward_shared_sp_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def _ascend_moe_forward_prequant(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_quant: torch.Tensor,
+    shared_scale: torch.Tensor,
+    shared_gate_out: torch.Tensor,
+    layer_name: LayerNameType,
+    hidden_dim_unpadded: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run shared+routed MoE while forwarding prequantized shared-expert inputs."""
+    del hidden_dim_unpadded
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    se = getattr(layer, "ascend_shared_experts", None)
+    if se is not None:
+        if getattr(se, "multistream_overlap", False):
+            s_stream = shared_experts_calculation_stream()
+            shared_quant.record_stream(s_stream)
+            shared_scale.record_stream(s_stream)
+            shared_gate_out.record_stream(s_stream)
+        se._prequant_gate_up = (shared_quant, shared_scale)
+        se._precomputed_gate_out = shared_gate_out
+    try:
+        return layer._forward_impl(hidden_states, router_logits, None, None)
+    finally:
+        if se is not None:
+            se._prequant_gate_up = None
+            se._precomputed_gate_out = None
+
+
+def _ascend_moe_forward_prequant_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_quant: torch.Tensor,
+    shared_scale: torch.Tensor,
+    shared_gate_out: torch.Tensor,
+    layer_name: LayerNameType,
+    hidden_dim_unpadded: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    del router_logits, shared_quant, shared_scale, shared_gate_out, layer_name
+    shared_out = torch.empty_like(hidden_states)
+    if hidden_dim_unpadded > 0:
+        fused_out = hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
+    else:
+        fused_out = torch.empty_like(hidden_states)
+    return shared_out, fused_out
+
+
+direct_register_custom_op(
+    op_name="ascend_moe_forward_prequant",
+    op_func=_ascend_moe_forward_prequant,
+    fake_impl=_ascend_moe_forward_prequant_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -291,6 +346,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         shared_experts_input: torch.Tensor | None = None,
         *,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        shared_prequant: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         image_token_mask: torch.Tensor | None = None,
         can_defer_add: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -310,6 +366,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         Callers must also handle the combined tensor when deferral is unsafe.
         """
         defer_add_input = hidden_states if can_defer_add else None
+        has_explicit_shared_input = shared_experts_input is not None
         # Apply transform for routed experts (e.g., latent projection for
         # latent MoE). When the caller pre-applies the routed input transform
         # outside the runner (e.g. to overlap it on a separate stream), it
@@ -333,7 +390,26 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
         layer_name = self._encode_layer_name()
-        if prequantized_mx is None:
+        if (
+            shared_prequant is not None
+            and prequantized_mx is None
+            and not has_explicit_shared_input
+            and self.routed_input_transform is None
+            and input_ids is None
+            and not raw_latent_input
+            and og_hidden_dim_pre_xform is None
+        ):
+            sq, ss, sg = shared_prequant
+            result = torch.ops.vllm.ascend_moe_forward_prequant(
+                hidden_states,
+                router_logits,
+                sq,
+                ss,
+                sg,
+                layer_name,
+                hidden_dim_unpadded,
+            )
+        elif prequantized_mx is None:
             result = self._forward_entry(
                 hidden_states,
                 router_logits,

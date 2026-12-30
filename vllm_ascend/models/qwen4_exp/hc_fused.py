@@ -7,7 +7,9 @@ package provides the stock path. The A3 candidate uses private prepacked NZ
 weights, and both Ascend paths produce final injection weights.
 """
 
+from dataclasses import dataclass
 from functools import lru_cache
+from types import MethodType
 
 import torch
 import torch.nn.functional as F
@@ -26,10 +28,13 @@ from vllm_ascend.ops.triton.qwen4_exp.hc import (
     _hc_combine_final_norm_segmented,
     _hc_down_silu_inject,
     _hc_gate_mix,
+    _hc_gate_mix_moe_triple,
     _hc_silu,
     combine_final,
     grouped_gemma_rmsnorm,
+    hc_combine_norm,
     hc_gate_mix,
+    hc_gate_mix_moe_triple,
     hc_silu,
 )
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -75,6 +80,49 @@ def _hc_decomposed_scope_active() -> bool:
     return _in_aclgraph_capture_or_warmup()
 
 
+@dataclass(frozen=True)
+class PreparedMoEBlockInput:
+    """Fused MoE HC triple outputs carried explicitly through the compiled graph."""
+
+    hidden_states: torch.Tensor
+    shared_quant: torch.Tensor
+    shared_scale: torch.Tensor
+    shared_gate_out: torch.Tensor
+
+
+def bind_moe_triple_forward(mlp: torch.nn.Module) -> None:
+    """Bind a PreparedMoEBlockInput-aware forward on an eligible MoE block."""
+    if getattr(mlp, "_moe_triple_forward_bound", False):
+        return
+    orig_forward = mlp.forward
+
+    def _moe_triple_forward(
+        self: torch.nn.Module,
+        hidden_states: torch.Tensor | PreparedMoEBlockInput,
+        already_sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        if not isinstance(hidden_states, PreparedMoEBlockInput):
+            return orig_forward(hidden_states, already_sequence_parallel=already_sequence_parallel)
+        if already_sequence_parallel or self.is_sequence_parallel or self.replicate_shared_expert:
+            return orig_forward(hidden_states.hidden_states, already_sequence_parallel=already_sequence_parallel)
+        raw = hidden_states.hidden_states
+        orig_shape = raw.shape
+        raw_2d = raw.view(-1, orig_shape[-1])
+        final_hidden_states = self.experts(
+            hidden_states=raw_2d,
+            router_logits=raw_2d,
+            shared_prequant=(
+                hidden_states.shared_quant,
+                hidden_states.shared_scale,
+                hidden_states.shared_gate_out,
+            ),
+        )
+        return final_hidden_states.view(orig_shape)
+
+    mlp.forward = MethodType(_moe_triple_forward, mlp)  # type: ignore[method-assign]
+    mlp._moe_triple_forward_bound = True  # type: ignore[attr-defined]
+
+
 def _textgr_decomposed_mix(
     normalized: torch.Tensor,
     down: torch.Tensor,
@@ -84,7 +132,8 @@ def _textgr_decomposed_mix(
     use_combine: bool,
     *,
     fuse_down_activation: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    moe_gate_weight: torch.Tensor | None = None,
+) -> "tuple[torch.Tensor | PreparedMoEBlockInput, torch.Tensor | None]":
     """Run TextGR's projections and gates on an already-normalized input."""
     direct_npu = normalized.device.type == "npu" and not torch.compiler.is_compiling()
     down_output = F.linear(normalized, down)
@@ -95,8 +144,15 @@ def _textgr_decomposed_mix(
         silu_fn = _hc_silu if direct_npu else hc_silu
         activated = silu_fn(down_output[:, :lowrank], hc_count)
     gate = F.linear(activated, up)
-    mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
-    mixed = mix_fn(normalized, gate, hc_count)
+    if moe_gate_weight is not None and normalized.dtype in (torch.float16, torch.bfloat16):
+        triple_fn = _hc_gate_mix_moe_triple if direct_npu else hc_gate_mix_moe_triple
+        mixed_act, shared_q, shared_scale, shared_gate = triple_fn(normalized, gate, moe_gate_weight, hc_count)
+        mixed: torch.Tensor | PreparedMoEBlockInput = PreparedMoEBlockInput(
+            mixed_act, shared_q, shared_scale, shared_gate
+        )
+    else:
+        mix_fn = _hc_gate_mix if direct_npu else hc_gate_mix
+        mixed = mix_fn(normalized, gate, hc_count)
     if use_combine and not fuse_down_activation:
         logits = down_output[:, lowrank : lowrank + hc_count]
         injection = (2.0 * torch.sigmoid(logits.float() / hc_count)).to(normalized.dtype)
@@ -133,6 +189,36 @@ class AscendTextGatedResidual(GatedResidual):
         self._textgr_gate = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
+        self._moe_triple_gate_module: torch.nn.Module | None = None
+
+    def _get_moe_triple_gate_weight(self, dtype: torch.dtype) -> torch.Tensor | None:
+        gate_module = getattr(self, "_moe_triple_gate_module", None)
+        if gate_module is None or dtype not in (torch.float16, torch.bfloat16):
+            return None
+        weight = getattr(gate_module, "weight", None)
+        if weight is None or weight.dtype != dtype:
+            return None
+        return weight
+
+    def _mix_moe_triple_from_xn(
+        self,
+        hidden_states: torch.Tensor,
+        xn: torch.Tensor,
+        moe_gate_weight: torch.Tensor,
+    ):
+        if self.use_combine:
+            split_sizes = [self.config.hc_lowrank, self.hc_count, self.pad_size]
+            down_and_injection = self.input_mix_weight_down_block_inject(xn)
+            lora, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+        else:
+            lora = self.input_mix_weight_down(xn)
+            injection = None
+        lora = hc_silu(lora, self.hc_count)
+        gate = self.input_mix_weight_up(lora)
+        mixed_act, shared_q, shared_scale, shared_gate = hc_gate_mix_moe_triple(
+            xn, gate, moe_gate_weight, self.hc_count
+        )
+        return hidden_states, PreparedMoEBlockInput(mixed_act, shared_q, shared_scale, shared_gate), injection
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
@@ -228,7 +314,8 @@ class AscendTextGatedResidual(GatedResidual):
         use_nz: bool,
         normalized: torch.Tensor | None = None,
         fuse_down_activation: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        allow_moe_triple: bool = False,
+    ) -> "tuple[torch.Tensor, torch.Tensor | PreparedMoEBlockInput, torch.Tensor | None]":
         """Experimentally compare stock, decomposed ND, and decomposed NZ."""
         if (
             not self._textgr_enabled
@@ -258,6 +345,7 @@ class AscendTextGatedResidual(GatedResidual):
             or normalized.device != hidden_states.device
         ):
             raise ValueError("TextGR normalized input must match the residual shape, dtype, and device")
+        moe_gate_weight = self._get_moe_triple_gate_weight(normalized.dtype) if allow_moe_triple else None
         mixed, injection = _textgr_decomposed_mix(
             normalized,
             down,
@@ -266,11 +354,21 @@ class AscendTextGatedResidual(GatedResidual):
             self.hc_count,
             self.use_combine,
             fuse_down_activation=fuse_down_activation,
+            moe_gate_weight=moe_gate_weight,
         )
         return hidden_states, mixed, injection
 
     def mix(self, hidden_states: torch.Tensor):
         if not getattr(self, "_textgr_enabled", True):
+            moe_gate_weight = self._get_moe_triple_gate_weight(hidden_states.dtype)
+            if moe_gate_weight is not None:
+                xn = grouped_gemma_rmsnorm(
+                    hidden_states,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+                return self._mix_moe_triple_from_xn(hidden_states, xn, moe_gate_weight)
             return super().mix(hidden_states)
 
         if hidden_states.ndim != 2 or hidden_states.shape[-1] != self.hyper_hidden_size:
@@ -278,6 +376,13 @@ class AscendTextGatedResidual(GatedResidual):
         if self._textgr_gamma is None:
             raise RuntimeError("Prepare HC weights after checkpoint loading, before requests")
         if self._can_mix_textgr_nz(hidden_states):
+            if getattr(self, "_moe_triple_gate_module", None) is not None:
+                return self.mix_textgr_decomposed(
+                    hidden_states,
+                    use_nz=True,
+                    fuse_down_activation=True,
+                    allow_moe_triple=True,
+                )
             return self.mix_textgr_decomposed(hidden_states, use_nz=True, fuse_down_activation=True)
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
         if self.use_combine:
@@ -303,6 +408,17 @@ class AscendTextGatedResidual(GatedResidual):
 
     def combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
         if not getattr(self, "_textgr_enabled", True):
+            moe_gate_weight = self._get_moe_triple_gate_weight(hidden_states.dtype)
+            if moe_gate_weight is not None:
+                hidden_states, xn = hc_combine_norm(
+                    hidden_states,
+                    prev_block_output,
+                    prev_injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    self.hc_count,
+                )
+                return self._mix_moe_triple_from_xn(hidden_states, xn, moe_gate_weight)
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         # Fused norm consumes a full row of block output for every residual row.
         # Graph padding can leave fewer live block rows; combine_final handles
@@ -320,6 +436,14 @@ class AscendTextGatedResidual(GatedResidual):
                 combined, normalized = _hc_combine_final_norm_segmented(*combine_args)
             else:
                 combined, normalized = _hc_combine_final_norm(*combine_args)
+            if getattr(self, "_moe_triple_gate_module", None) is not None:
+                return self.mix_textgr_decomposed(
+                    combined,
+                    use_nz=True,
+                    normalized=normalized,
+                    fuse_down_activation=True,
+                    allow_moe_triple=True,
+                )
             return self.mix_textgr_decomposed(combined, use_nz=True, normalized=normalized, fuse_down_activation=True)
         hidden_states = self.combine(hidden_states, prev_block_output, prev_injection)
         return self.mix(hidden_states)
