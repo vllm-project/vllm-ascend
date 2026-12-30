@@ -12,10 +12,11 @@ entries:
       prefill graphs with breakable ACL graph capture; otherwise the existing
       bounded-replay path is kept. Disable it with
       `compilation_config.cudagraph_decoder_replay=false` or
-      `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. It requires DP=1 and PCP=1, is excluded
-      under sequence parallelism, microbatching, LoRA, prompt embeddings,
-      unsupported EP MoE selections, and vision inputs with MegaMoE image-mask
-      replay. Tune
+      `VLLM_USE_BREAKABLE_CUDAGRAPH=0`. It requires SWA bounded replay, DP=1,
+      and PCP=1; other exclusions include sequence parallelism, microbatching,
+      LoRA, prompt embeddings, unsupported EP MoE selections, and vision inputs
+      with MegaMoE image-mask replay. See the user documentation for the full
+      enablement conditions. Tune
       `decoder_replay_trim_threshold` to the outer prefill graph width. On A2
       validation, 512 multi-request latency regressed (single-request was flat
       to about 20% slower), 768 was mixed (single-request slower, four-request mixed),

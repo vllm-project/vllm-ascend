@@ -487,7 +487,10 @@ existing eager bounded replay path is kept:
   does not exceed the prefill capture range, inner replay graph capture is
   skipped because no captured graph can reach the break. Explicit replay
   buckets must be positive, at most `max_num_batched_tokens`, and multiples of
-  TP when shared-expert DP or sequence-parallel MoE is enabled.
+  TP when shared-expert DP or sequence-parallel MoE is enabled. The upstream
+  Graph Manager additionally filters out buckets above
+  `max_num_seqs * max_model_len`; only the remaining buckets are captured and
+  used for static buffers and runtime bucket selection.
 - With expert parallelism (`enable_expert_parallel=True`),
   `select_moe_comm_method(captured_width, config)` must not return `None` or
   `ALLTOALL`; MC2, Fused MC2, and AllGather remain eligible. Here
