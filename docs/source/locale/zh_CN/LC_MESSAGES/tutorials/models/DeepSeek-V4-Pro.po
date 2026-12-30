@@ -1596,6 +1596,30 @@ msgstr ""
 "| Fused MC2 | EP 开关 | FC | PCP |"
 
 msgid ""
+"| Short Sequence / High Throughput | Prefill Pool | 32 (2 A3 nodes) | 2 | 1 | 16 | 4096 | 150000 | 5 | On | On | On | PCP=8 |"
+msgstr "| 短序列 / 高吞吐 | Prefill 池 | 32 (2 个 A3 节点) | 2 | 1 | 16 | 4096 | 150000 | 5 | On | On | On | PCP=8 |"
+
+msgid ""
+"| Short Sequence / High Throughput | Decode Pool | 32 (2 A3 nodes) | 2 | 16 | 30 | 180 | 150000 | 5 | Off | On | Off | PCP=1 |"
+msgstr "| 短序列 / 高吞吐 | Decode 池 | 32 (2 个 A3 节点) | 2 | 16 | 30 | 180 | 150000 | 5 | Off | On | Off | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input, Reference) | Prefill Pool | 32 (2 A3 nodes) | 16 | 2 | 2 | 4096 | 1048576 | 5 | Off | On | On | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入，参考） | Prefill 池 | 32 (2 个 A3 节点) | 16 | 2 | 2 | 4096 | 1048576 | 5 | Off | On | On | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input, Reference) | Decode Pool | 32 (2 A3 nodes) | 16 | 2 | 2 | 16 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入，参考） | Decode 池 | 32 (2 个 A3 节点) | 16 | 2 | 2 | 16 | 1048576 | 5 | Off | On | Off | PCP=1 |"
+
+msgid ""
+"| Long Context (~1M Input) | Prefill Pool | 32 (4 950DT nodes, 2 instances) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | Off | Off | PCP=8 |"
+msgstr "| 长上下文（约 1M 输入） | Prefill 池 | 32 (4 个 950DT 节点, 2 个实例) | 1 | 1 | 16 | 8192 | 1048576 | 5 | Off | off | Off | PCP=8 |"
+
+msgid ""
+"| Long Context (~1M Input) | Decode Pool | 32 (4 950DT nodes) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | Off | Off | PCP=1 |"
+msgstr "| 长上下文（约 1M 输入） | Decode 池 | 32 (4 个 950DT 节点) | 1 | 32 | 32 | 512 | 1048576 | 5 | Off | off | Off | PCP=1 |"
+
+msgid ""
 "> `FC` reports the FlashComm1.\n"
 ">\n"
 "> `PCP` specifies the prefill context parallelism size configured via `--prefill-context-parallel-size`: `PCP=8` enables eight-way context parallelism, and `PCP=1` disables it. For the long-context Prefill reference on A3, enable FlashComm1 and keep `PCP=1`; the 950DT long-context example uses `PCP=8` on Prefill.\n"

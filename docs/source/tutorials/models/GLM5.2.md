@@ -2425,28 +2425,14 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
     See [950DT preparation](#glm-950-preparation) for checkpoint, environment and PP-node settings.
 
-    Complete [MemCache backend setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) first, including the metadata service, dependencies and per-node configuration. Export `MMC_LOCAL_CONFIG_PATH` to the actual configuration file on every node and make the installed MemCache libraries available to the vLLM Python runtime.
+    Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on every node and make the libraries available to the vLLM Python runtime.
 
     This GLM-5.3 W8A8C8 MXFP8 example uses one PP2/TP1/PCP8 Prefill instance across P0/P1 and a DP16/TP1 Decode group across D0/D1. Only P0 exposes a Prefill API; P1 is headless. Both roles use a 135,000-token limit, prefix caching and direct layerwise Mooncake transfer. AscendStore uses MemCache; Decode also offloads preempted KV cache to CPU.
 
-    Use the following MemCache configuration for this scenario. Replace
-    `<METADATA_SERVICE_IP>` with the metadata host address in all three files.
-    Point `MMC_LOCAL_CONFIG_PATH` to the role-specific local configuration.
-
-    Prefill local configuration:
-
-    ```ini
-    ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
-    ock.mmc.local_service.config_store_url = tcp://<METADATA_SERVICE_IP>:39101
-    ock.mmc.log_level = info
-    ock.mmc.local_service.world_size = 256
-    ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 0GB
-    ock.mmc.local_service.max.dram.size = 1024GB
-    ock.mmc.local_service.storage.enabled = false
-    ```
-
-    Decode local configuration:
+    Replace `<METADATA_SERVICE_IP>` with the metadata host address in both files.
+    Use the same `mmc-local.conf` on P0, P1, D0 and D1. Each worker runs an
+    embedded LocalService and contributes 20 GB of host DRAM (160 GB per
+    eight-worker node). Set `MMC_LOCAL_CONFIG_PATH` to this file on each node.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
@@ -2454,13 +2440,12 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.log_level = info
     ock.mmc.local_service.world_size = 256
     ock.mmc.local_service.protocol = device_urma
-    ock.mmc.local_service.dram.size = 16GB
+    ock.mmc.local_service.dram.size = 20GB
     ock.mmc.local_service.max.dram.size = 1024GB
     ock.mmc.local_service.storage.enabled = false
-    ubsio.standalone.device_count = 1
     ```
 
-    Metadata service configuration:
+    On the metadata host, prepare `mmc-meta.conf`:
 
     ```ini
     ock.mmc.meta_service_url = tcp://<METADATA_SERVICE_IP>:39100
@@ -2468,6 +2453,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     ock.mmc.meta_service.metrics_url = http://<METADATA_SERVICE_IP>:39102
     ock.mmc.meta.ha.enable = false
     ock.mmc.log_level = info
+    ```
+
+    On the metadata host, replace `<MEMCACHE_CONFIG_DIR>` with the directory
+    containing `mmc-meta.conf` and start one MetaService in a separate terminal.
+    Verify that ports 39100 and 39101 are reachable from all four nodes
+    before starting vLLM.
+
+    ```shell
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
     ###### Prepare the Scripts
@@ -3623,9 +3618,9 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     | Prefill | P0-P3 (1 instance) | TP8 × PP4 | One instance on P0-P3 | 32 |
     | Decode | D0-D3 | DP16 × TP2 | Four local DP ranks per node, starting at 0/4/8/12 | 32 |
 
-    P0 exposes the API on port 8000; P1-P3 are headless PP partners.
-    Decode exposes ports 8000-8003 on each node, and the proxy listens on
-    1999. This pooled PP4 layout uses a wider Prefill partition than the
+    P0 exposes the API on port 8077; P1-P3 are headless PP partners.
+    Decode exposes ports 10010-10013 on each node, and the proxy listens on
+    8000. This pooled PP4 layout uses a wider Prefill partition than the
     non-pooled A2 PD deployment and adds MemCache KV pooling.
     Use the A2 image from Section 4 and the
     [A2 Decode launcher](#glm53-pd-a2-launcher).
@@ -3721,7 +3716,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     set -eo pipefail
 
     NODE_RANK=${1:?need node_rank}
-    PORT=${2:-8000}
+    PORT=${2:-8077}
     LOCAL_IP=${3:?need local_ip}
     INSTANCE_LEADER_IP=${4:?need instance_leader_ip}
     VISIBLE_DEVICES=${5:-0,1,2,3,4,5,6,7}
@@ -3956,7 +3951,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     1. Start the MetaService on `<MEMCACHE_META_IP>` before any vLLM process:
 
         ```shell
-        export MMC_META_CONFIG_PATH="${MEMCACHE_ROOT}/config/mmc-meta.conf"
+        export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-${MEMCACHE_ROOT}/config/mmc-meta.conf}"
         python3 -c "from memcache_hybrid import MetaService; MetaService.main()"
         ```
 
@@ -3966,10 +3961,10 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
         ```shell
         # P0-P3: one Prefill instance, with P0 as API leader
-        bash start_p_pool.sh 0 8000 "<PREFILL_NODE0_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 1 8000 "<PREFILL_NODE1_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 2 8000 "<PREFILL_NODE2_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
-        bash start_p_pool.sh 3 8000 "<PREFILL_NODE3_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
+        bash start_p_pool.sh 0 8077 "<PREFILL_NODE0_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
+        bash start_p_pool.sh 1 8077 "<PREFILL_NODE1_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
+        bash start_p_pool.sh 2 8077 "<PREFILL_NODE2_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
+        bash start_p_pool.sh 3 8077 "<PREFILL_NODE3_IP>" "<PREFILL_NODE0_IP>" 0,1,2,3,4,5,6,7
         ```
 
     3. Export the settings from [Prepare MemCache](#glm53-pool-a2-prepare)
@@ -3978,16 +3973,16 @@ Select the tab that matches the deployment hardware and its Prefill topology.
 
         ```shell
         # D0: DP ranks 0-3
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 8000
+        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 0 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
         # D1: DP ranks 4-7
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 8000
+        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 4 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
         # D2: DP ranks 8-11
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 8000
+        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 8 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
 
         # D3: DP ranks 12-15
-        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 8000
+        python launch_online_dp.py --script ./start_d_engine_pool.sh --dp-size 16 --tp-size 2 --dp-size-local 4 --dp-rank-start 12 --dp-address "<DECODE_NODE0_IP>" --dp-rpc-port 12990 --vllm-start-port 10010
         ```
 
     4. Check the logs on every Decode rank for successful MemCache
@@ -3998,8 +3993,8 @@ Select the tab that matches the deployment hardware and its Prefill topology.
         HTTP APIs. On every node, confirm that the active `mmc-local.conf`
         uses `device_rdma` and `dram.size = 40GB`.
 
-        Wait for the API on P0:8000 and all sixteen Decode APIs on
-        ports 8000-8003 to answer `GET /v1/models`. Use `curl --noproxy '*'`
+        Wait for the API on P0:8077 and all sixteen Decode APIs on
+        ports 10010-10013 to answer `GET /v1/models`. Use `curl --noproxy '*'`
         for these checks when HTTP proxies are configured. Start the proxy
         on P0 or another reachable host:
 
@@ -4013,14 +4008,14 @@ Select the tab that matches the deployment hardware and its Prefill topology.
         unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ALL_PROXY all_proxy
 
         python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
-          --host 0.0.0.0 --port 1999 --workers 8 \
-          --prefiller-hosts "$P0_IP" --prefiller-ports 8000 \
+          --host 0.0.0.0 --port 8000 --workers 8 \
+          --prefiller-hosts "$P0_IP" --prefiller-ports 8077 \
           --decoder-hosts "$D0_IP" "$D0_IP" "$D0_IP" "$D0_IP" \
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
             "$D2_IP" "$D2_IP" "$D2_IP" "$D2_IP" \
             "$D3_IP" "$D3_IP" "$D3_IP" "$D3_IP" \
-          --decoder-ports 8000 8001 8002 8003 8000 8001 8002 8003 \
-            8000 8001 8002 8003 8000 8001 8002 8003
+          --decoder-ports 10010 10011 10012 10013 10010 10011 10012 10013 \
+            10010 10011 10012 10013 10010 10011 10012 10013
         ```
 
 ### 5.2 1M Context Configuration {: #52-1m-context-configuration }

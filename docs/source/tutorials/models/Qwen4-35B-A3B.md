@@ -30,7 +30,7 @@ See [supported features](../../user_guide/support_matrix/supported_features.md) 
 | `Qwen4-35B-A3B-w4a8c8` (quantized version) | A2 series / A3 series | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8) |
 | `Qwen4-35B-A3B-w4a8c8-mxfp` (quantized version) | 950DT products | [ModelScope](https://www.modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp) |
 
-The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series with `VLLM_USE_MODELSCOPE=True`. If the checkpoint is pre-downloaded or accessed in an offline environment, replace the ModelScope ID in `vllm serve` with its local directory path. Both PD roles must load the same checkpoint.
+The deployment examples below use `Eco-Tech/Qwen4-35B-A3B-w4a8c8` on A3 series, `Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp` on 950DT products, and `Eco-Tech/Qwen4-35B-A3B-w4a8` on A2 series. If your environment cannot resolve the ModelScope IDs directly, download the checkpoint from the links above and replace the model ID in `vllm serve` and `vllm bench serve` with its local directory path. Both PD roles must load the same checkpoint.
 
 !!! note "Image and checkpoint pairing (0-day vs v0.35.0rc1)"
 
@@ -162,7 +162,6 @@ Before starting:
     This W4A8-MTP deployment uses TP2 × DP1, a maximum context length of 1048576 tokens, and up to 32 active sequences.
 
     ```bash
-    export VLLM_USE_MODELSCOPE=True
     export HCCL_BUFFSIZE=1024
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
@@ -213,7 +212,6 @@ Before starting:
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    export VLLM_USE_MODELSCOPE=True
     export PYTHONHASHSEED=0
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_HOST_IP="${local_ip}"
@@ -274,7 +272,6 @@ Before starting:
     ```bash
     local_ip="<LOCAL_SERVICE_IP>"
 
-    export VLLM_USE_MODELSCOPE=True
     export ASCEND_RT_VISIBLE_DEVICES=2
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_KV_CACHE_LAYOUT=BLHNC
@@ -357,7 +354,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    export VLLM_USE_MODELSCOPE=True
     export PYTHONHASHSEED=0
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_HOST_IP="${local_ip}"
@@ -416,7 +412,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    export VLLM_USE_MODELSCOPE=True
     export PYTHONHASHSEED=0
     export ASCEND_RT_VISIBLE_DEVICES=2,3
     export VLLM_HOST_IP="${local_ip}"
@@ -560,7 +555,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE=1024
     export HCCL_NPU_SOCKET_PORT_RANGE=62400-62499
 
-    export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8c8 \
         --host 127.0.0.1 \
         --port 18347 \
@@ -609,7 +603,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export HCCL_BUFFSIZE_EP=1536
     export HCCL_NPU_SOCKET_PORT_RANGE=62500-62599
 
-    export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8c8 \
         --host 127.0.0.1 \
         --port 18348 \
@@ -725,7 +718,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_ENGINE_READY_TIMEOUT_S=10800
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp \
         --host 0.0.0.0 \
         --port 8111 \
@@ -768,7 +760,6 @@ Prepare the runtime from Section 4 and follow the [Mooncake installation guide](
     export VLLM_ENGINE_READY_TIMEOUT_S=10800
     export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
 
-    export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp \
         --host 0.0.0.0 \
         --port 8112 \
@@ -929,7 +920,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     unset ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
 
-    export VLLM_USE_MODELSCOPE=True
     export PYTHONHASHSEED=0
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_HOST_IP="${local_ip}"
@@ -991,7 +981,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     unset ASCEND_ENABLE_USE_FABRIC_MEM ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES
 
-    export VLLM_USE_MODELSCOPE=True
     export PYTHONHASHSEED=0
     export ASCEND_RT_VISIBLE_DEVICES=2,3
     export VLLM_HOST_IP="${local_ip}"
@@ -1130,7 +1119,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP VLLM_USE_FASTOKENS
 
-    export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
@@ -1199,7 +1187,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
     unset HCCL_INTRA_ROCE_ENABLE ASCEND_GLOBAL_RESOURCE_CONFIG ASCEND_LOCAL_COMM_RES HCCL_BUFFSIZE_EP
 
-    export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
@@ -1349,7 +1336,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
@@ -1403,7 +1389,6 @@ When **reusing an existing pool**, skip block-device creation, `force_new_disk=t
 
     unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
-    export VLLM_USE_MODELSCOPE=True
     export VLLM_SERVER_DEV_MODE=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTHONHASHSEED=0
@@ -1583,7 +1568,6 @@ Refer to [Using AISBench for performance evaluation](../../developer_guide/evalu
 After the service is ready, run this basic text benchmark in a separate terminal. Adjust `--base-url`, `--model`, and `--served-model-name` to match your deployment in [Section 5](#5-online-service-deployment).
 
 ```bash
-export VLLM_USE_MODELSCOPE=True
 vllm bench serve \
     --backend openai-chat \
     --base-url http://127.0.0.1:18440 \
