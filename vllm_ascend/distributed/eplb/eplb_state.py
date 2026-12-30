@@ -279,7 +279,8 @@ class _LoadWindow:
 
     included_steps: torch.Tensor | None = None
     has_fresh_load: bool = True
-    complete: bool = False
+    skip: bool = False
+    ratio_stats: dict[str, tuple[float, int] | None] | None = None
 
 
 class AscendEplbState(_eplb_state.EplbState):
@@ -289,6 +290,7 @@ class AscendEplbState(_eplb_state.EplbState):
     device_index: int | None
     async_worker: threading.Thread | None
     auto_threshold: float | None = None
+    _fuse_auto_vote: bool = False
 
     def __init__(
         self,
@@ -802,9 +804,21 @@ class AscendEplbState(_eplb_state.EplbState):
             return [self._allreduce_list([ms.expert_load_pass.clone()])[0] for ms in self.model_states.values()]
         return super()._sync_load_pass(*args, **kwargs)
 
-    def _resolve_load_window(self, *, auto: bool = False) -> _LoadWindow:
+    def _evaluate_auto_window(
+        self, step_indices: torch.Tensor, threshold: float
+    ) -> tuple[dict[str, tuple[float, int] | None], bool]:
+        stats = self._window_ratio_stats(step_indices)
+        balanced = can_skip_rearrangement(
+            stats,
+            num_moe_layers={key: ms.model.num_moe_layers for key, ms in self.model_states.items()},
+            window_size=self.expert_load_window_size,
+            threshold=threshold,
+        )
+        return stats, balanced
+
+    def _resolve_load_window(self, *, threshold: float | None = None) -> _LoadWindow:
         if not hasattr(self, "_local_load_collection_mask"):
-            return _LoadWindow(has_fresh_load=not auto or self._has_global_fresh_recorded_load())
+            return _LoadWindow(has_fresh_load=threshold is None or self._has_global_fresh_recorded_load())
         self._discard_samples_from_old_mapping()
         # An auto rank with no local samples must still join the union below.
         if self._num_recorded_load_steps == 0 and self.auto_threshold is None:
@@ -812,10 +826,17 @@ class AscendEplbState(_eplb_state.EplbState):
         group = get_eplb_group()
         step_indices = self._ordered_load_step_indices()
         rank_counts = self._local_load_collection_mask[step_indices]
-        if auto:
-            # Piggyback freshness on the per-step counts. A full union alone
-            # cannot tell whether one rank missed a sample.
-            rank_counts = torch.cat((rank_counts, rank_counts.new_tensor([self._has_fresh_recorded_load])))
+        stats = None
+        if threshold is not None:
+            flags = [self._has_fresh_recorded_load]
+            # Only the previous group result can select the collective order.
+            # A local mask or mapping change must never select a different path.
+            if self._fuse_auto_vote:
+                # Use the full shared time axis, even on a rank missing samples.
+                # Absent slots contribute zero and the counts below veto a skip.
+                stats, balanced = self._evaluate_auto_window(step_indices, threshold)
+                flags.append(not balanced)
+            rank_counts = torch.cat((rank_counts, rank_counts.new_tensor(flags)))
         cpu_group = getattr(group, "cpu_group", None)
         if cpu_group is not None:
             all_reduce(rank_counts, group=cpu_group)
@@ -824,14 +845,24 @@ class AscendEplbState(_eplb_state.EplbState):
             all_reduce(dev_counts, group=group.device_group)
             with gpu_sync_allowed():
                 rank_counts = dev_counts.cpu()
-        if not auto:
+        if threshold is None:
             return _LoadWindow(step_indices[rank_counts > 0])
-        if not rank_counts[-1]:
+        counts = rank_counts[: self.expert_load_window_size]
+        fresh = bool(rank_counts[self.expert_load_window_size])
+        complete = fresh and bool((counts == get_ep_group().world_size).all())
+        # A replacement rank would have no history. Keep the mask-first order
+        # for fault-tolerant groups, and after any idle or incomplete window.
+        self._fuse_auto_vote = complete and not getattr(self.parallel_config, "enable_fault_tolerance", False)
+        if not fresh:
             return _LoadWindow(has_fresh_load=False)
-        counts = rank_counts[:-1]
-        if (counts == get_ep_group().world_size).all():
-            return _LoadWindow(step_indices, complete=True)
-        return _LoadWindow(step_indices[counts > 0])
+        if not complete:
+            return _LoadWindow(step_indices[counts > 0], ratio_stats=stats)
+        if stats is None:
+            stats, balanced = self._evaluate_auto_window(step_indices, threshold)
+            veto = self._any_ep_rank(not balanced)
+        else:
+            veto = bool(rank_counts[-1])
+        return _LoadWindow(step_indices, skip=not veto, ratio_stats=stats)
 
     def collect_global_load_stats(
         self,
@@ -931,29 +962,19 @@ class AscendEplbState(_eplb_state.EplbState):
             and not self.parallel_config.enable_elastic_ep
         )
         threshold = self.auto_threshold if should_gate else None
+        if rank_mapping is not None:
+            self._fuse_auto_vote = False
         if should_gate and threshold is None and not self._has_global_fresh_recorded_load():
             return None
         export = getattr(self, "_exporter", None) is not None and not is_profile and rank_mapping is None
         window = _LoadWindow()
         if threshold is not None or export or use_custom_async_stats:
-            window = self._resolve_load_window(auto=threshold is not None)
+            window = self._resolve_load_window(threshold=threshold)
             if not window.has_fresh_load:
                 return None
-        window_stats = None
-        skip = False
-        if threshold is not None and window.complete:
-            window_stats = self._window_ratio_stats(window.included_steps)
-            balanced = can_skip_rearrangement(
-                window_stats,
-                num_moe_layers={key: ms.model.num_moe_layers for key, ms in self.model_states.items()},
-                window_size=self.expert_load_window_size,
-                threshold=threshold,
-            )
-            # Keep an explicit group decision even near the floating-point cutoff.
-            skip = not self._any_ep_rank(not balanced)
         if export:
-            self._maybe_evaluate_and_export_placement(window.included_steps, window_stats)
-        if skip:
+            self._maybe_evaluate_and_export_placement(window.included_steps, window.ratio_stats)
+        if window.skip:
             self._has_fresh_recorded_load = False
             return None
 

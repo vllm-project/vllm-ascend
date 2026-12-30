@@ -333,6 +333,31 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     refresh.assert_called_once_with(model_states["model"])
 
 
+def _auto_state(monkeypatch, custom_policy):
+    group = SimpleNamespace(size=lambda: 2)
+    ep = SimpleNamespace(cpu_group=group, device_group=group, world_size=2, rank_in_group=0)
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: ep)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._suspended = False
+    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
+    state.is_async = True
+    state.policy = SimpleNamespace(prepare_local_load_stats=MagicMock()) if custom_policy else None
+    state.auto_threshold = 1.05
+    state.expert_load_window_size = 2
+    state.model_states = {}
+    for key, layers, experts in (("target", 8, 2), ("draft", 1, 4)):
+        window = torch.zeros((2, layers, experts), dtype=torch.int32)
+        window[:, :, 0] = 10
+        ms = SimpleNamespace(model=SimpleNamespace(num_moe_layers=layers), expert_load_window=window)
+        state.model_states[key] = ms
+        state._initialize_load_stats_state(ms)
+    state._num_recorded_load_steps = 2
+    state._local_load_collection_mask.fill_(1)
+    state._physical_load_sample_slots[:] = torch.arange(2)
+    return state
+
+
 @pytest.mark.parametrize("custom_policy", [False, True])
 @pytest.mark.parametrize(
     "case, skip, expected_reductions",
@@ -348,29 +373,14 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
     ],
 )
 def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case, skip, expected_reductions):
-    group = SimpleNamespace(size=lambda: 2)
-    ep = SimpleNamespace(cpu_group=group, device_group=group, world_size=2, rank_in_group=0)
-    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
-    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: ep)
-    state = AscendEplbState.__new__(AscendEplbState)
-    state._suspended = False
-    state.parallel_config = SimpleNamespace(enable_elastic_ep=False)
-    state.is_async = True
-    state.policy = SimpleNamespace(prepare_local_load_stats=MagicMock()) if custom_policy else None
-    state.auto_threshold = None if case == "dynamic" else 1.05
+    state = _auto_state(monkeypatch, custom_policy)
     state._has_fresh_recorded_load = case not in ("no_fresh", "remote_fresh")
-    state.expert_load_window_size = 2
-    state.model_states = {}
-    for key, layers, experts in (("target", 8, 2), ("draft", 1, 4)):
-        window = torch.zeros((2, layers, experts), dtype=torch.int32)
-        window[:, :, 0] = 10
-        ms = SimpleNamespace(model=SimpleNamespace(num_moe_layers=layers), expert_load_window=window)
-        state.model_states[key] = ms
-        state._initialize_load_stats_state(ms)
-    steps = 1 if case == "warmup" else 2
-    state._num_recorded_load_steps = steps
-    state._local_load_collection_mask[:steps] = 1
-    state._physical_load_sample_slots[:steps] = torch.arange(steps)
+    if case == "dynamic":
+        state.auto_threshold = None
+    if case == "warmup":
+        state._num_recorded_load_steps = 1
+        state._local_load_collection_mask[1] = 0
+        state._physical_load_sample_slots[1] = -1
     if case in ("balanced", "skewed_draft"):
         state._exporter = SimpleNamespace(is_stage_leader=True, publish_evaluation=MagicMock())
         state._placement_model_roles = {"target": "target", "draft": "draft"}
@@ -420,6 +430,49 @@ def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case,
         )
 
 
+@pytest.mark.parametrize("fault_tolerant", [False, True])
+def test_auto_vote_order_follows_the_previous_shared_window(monkeypatch, fault_tolerant):
+    state = _auto_state(monkeypatch, custom_policy=False)
+    state.parallel_config.enable_fault_tolerance = fault_tolerant
+    calls = []
+
+    def reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=None):
+        if tensor.dtype == torch.int32:
+            calls.append({1: "vote", 3: "mask", 4: "mask+vote"}[tensor.numel()])
+            tensor.mul_(2)
+            if case == "peer_veto" and calls[-1] != "mask":
+                tensor[-1] = 1
+            if case == "peer_missing" and calls[-1] != "vote":
+                tensor[0] = 1
+        elif op == torch.distributed.ReduceOp.MAX:
+            calls.append("max")
+        else:
+            calls.append("sum")
+            tensor.mul_(2)
+
+    monkeypatch.setattr(eplb_state, "all_reduce", reduce)
+    first = ["mask", "max", "sum", "vote"]
+    fused = ["max", "sum", "mask+vote"]
+    full = first if fault_tolerant else fused
+    transition = ["mask"] if fault_tolerant else fused
+    for case, plan, order in [
+        ("balanced", False, first),
+        ("balanced", False, full),
+        ("peer_veto", True, full),
+        ("peer_missing", True, transition),
+        ("peer_missing", True, ["mask"]),
+        ("refill", False, first),
+        ("idle", False, transition),
+        ("idle", False, ["mask"]),
+    ]:
+        calls.clear()
+        state._has_fresh_recorded_load = case != "idle"
+        with patch.object(upstream_eplb_state.EplbState, "rearrange") as upstream:
+            state.rearrange()
+        assert upstream.called == plan, case
+        assert calls == order, case
+
+
 def test_window_ratio_stats_aligns_ring_offsets_and_missing_samples(monkeypatch):
     ep = SimpleNamespace(world_size=2, rank_in_group=1, cpu_group=object())
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
@@ -459,9 +512,11 @@ def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
     state._suspended = False
     state.is_async = True
     state.auto_threshold = 1.05
+    state._fuse_auto_vote = True
     state.model_states = {"model": object()}
 
     state.rearrange(rank_mapping={0: 0})
+    assert not state._fuse_auto_vote
 
     refresh.assert_not_called()
 
