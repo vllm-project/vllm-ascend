@@ -384,10 +384,12 @@ def exchange(monkeypatch):
             finally:
                 if reselect:
                     assert scheduler.request_num == 1  # Only the unrelated request remains.
+                    # Each attempt releases prefiller active_tokens when prefill
+                    # finishes, then prefiller KV and decoder active_tokens.
                     expected = [
                         proxy.server_key(host, call["port"])
                         for attempt in zip(calls["prefill"], calls["decode"], strict=True)
-                        for call in attempt
+                        for call in (attempt[0], attempt[0], attempt[1])
                     ]
                     assert [call.args[1] for call in release.call_args_list] == expected
                     scheduler.finish_request(
