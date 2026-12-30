@@ -1,0 +1,18 @@
+pr: 23749
+entries:
+  - category: bugfix
+    text: >-
+      Fixed silent wrong outputs in `fused_gdn_gating` when given non-contiguous `a`/`b`
+      inputs (such as `ba.chunk(2, dim=-1)` slices), fixed FP32 negative-tail softplus
+      underflow (e.g., `a + dt_bias = -20` with `A_log = 20` rounding `g` to `0` instead
+      of `-1`), and guarded empty-tensor inputs (`batch == 0` or `num_heads == 0`).
+    hardware: [A2, A3]
+  - category: performance
+    text: >-
+      Eliminated redundant `a.contiguous()` / `b.contiguous()` copies in GDN projection
+      paths (`vllm_ascend/attention/gdn.py`) by reading row-strided `a`/`b` zero-copy,
+      hoisted head-level `A_log`/`dt_bias`/`-exp(A_log)` loads outside the row loop,
+      widened `BLK_HEADS` up to 128, and trimmed idle grid programs on small batches
+      (3.7x–6.3x faster split+gating and 1.9x–2.5x faster `in_proj_ba`+split+gating at
+      `H=32` BF16 on Ascend 910B2C).
+    hardware: [A2, A3]
