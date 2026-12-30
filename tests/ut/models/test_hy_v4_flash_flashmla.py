@@ -177,7 +177,11 @@ class TestHY4FlashMLA(unittest.TestCase):
         )
         expected = self.numeric.dequantize_c8_rows(packed).bfloat16()
         meta = self.metadata([1406], 6, [2], torch.tensor([[True] * 5 + [False]]))
-        self.api.write_cache(layer, meta, payload[:6], rope[:6], scales[:6])
+        page = layer.kv_cache.shape[2]
+        meta.block_table = torch.zeros(1, (1406 + page - 1) // page, dtype=torch.int32)
+        layer.kv_cache.view(-1, 1000)[torch.arange(1400, 1406) % page, :656] = packed[:6]
+        plan = self.api.window_plan(layer, meta, 6, payload.device)
+        self.api.write_cache(layer, meta, plan)
         slots = (1 + 2 * 6) * 128 + torch.arange(1400, 1405) % 768
         torch.testing.assert_close(layer.flashmla_cache.view(-1, 576)[slots], expected[:5], rtol=0, atol=0)
         self.assertEqual(layer.flashmla_cache[0].count_nonzero(), 0)
@@ -367,12 +371,12 @@ class TestHY4FlashMLA(unittest.TestCase):
                 )
                 self.api.seed_cache(layer, layer.kv_cache.view(-1, 1000), admission, page)
                 meta = self.metadata([ring_tokens + 6], 6, [1])
+                meta.block_table = admission.block_table
                 for start in range(ring_tokens, 3 * ring_tokens, 6):
                     self.forward.additional_kwargs = {}
                     meta.decode_seq_lens.fill_(start + 6)
-                    self.api.write_cache(
-                        layer, meta, payload[start : start + 6], rope[start : start + 6], scales[start : start + 6]
-                    )
+                    plan = self.api.window_plan(layer, meta, 6, payload.device)
+                    self.api.write_cache(layer, meta, plan)
                     # The union of all Q6 windows must survive current-token
                     # writes, including the partial leading/trailing pages.
                     positions = torch.arange(start - 511, start + 6)

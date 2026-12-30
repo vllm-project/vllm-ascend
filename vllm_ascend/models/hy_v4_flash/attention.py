@@ -1432,14 +1432,16 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 keys = (native_rms_norm(keys, norm) if is_decode_batch(meta) else norm(keys)).bfloat16()
         if use_fused_write:
             payload, scales = self._quantize_c8(kv_c[:num_tokens])
+            ring_plan = None
             if (
                 full_graph
                 and getattr(self, "flashmla_cache", None) is not None
                 and meta.flashmla_request_slots is not None
             ):
-                from .flashmla import write_cache
+                from .flashmla import seed_decode_cache, window_plan, write_cache
 
-                write_cache(self, meta, payload, k_pe[:num_tokens], scales)
+                ring_plan = window_plan(self, meta, num_tokens, cache.device)
+                seed_decode_cache(self, meta, ring_plan)
             if index_norm is not None:
                 return self.ops.write_c8_rows(
                     cache,
@@ -1464,6 +1466,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                     None if keys is None else keys[start:stop],
                     positions[..., start:stop],
                 )
+            if ring_plan is not None:
+                write_cache(self, meta, ring_plan)
         else:
             kv = self._pack_kv(kv_c[:num_tokens], k_pe[:num_tokens])
             write_packed_cache_rows(cache, slots, kv, keys, positions)

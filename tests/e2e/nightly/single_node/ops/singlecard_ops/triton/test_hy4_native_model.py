@@ -194,8 +194,10 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
 
     def step():
         forward.additional_kwargs = {}
-        flashmla.write_cache(layer, meta, payload, rope, scales)
+        plan = flashmla.window_plan(layer, meta, payload.shape[0], payload.device)
+        flashmla.seed_decode_cache(layer, meta, plan)
         write_c8_rows(cache, slots, payload, rope, scales)
+        flashmla.write_cache(layer, meta, plan)
         return flashmla.attend_window(layer, meta, q)
 
     def check(heads):
