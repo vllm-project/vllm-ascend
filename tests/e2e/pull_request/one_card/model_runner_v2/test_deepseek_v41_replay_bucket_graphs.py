@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import CompilationConfig, CUDAGraphMode
-from vllm.forward_context import BatchDescriptor
+from vllm.forward_context import BatchDescriptor, ForwardContext, override_forward_context
 
 from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
@@ -35,10 +35,14 @@ def _run_layers(hidden_states, pre_mix, positions, input_ids):
     return hidden_states * 2.0 + positions_f, pre_mix + ids_f
 
 
-class _ForwardContext:
-    def __init__(self):
-        self.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
-        self.batch_descriptor = None
+def _graph_context(num_tokens, mode=CUDAGraphMode.PIECEWISE):
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=mode,
+        batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+    )
 
 
 @contextlib.contextmanager
@@ -108,19 +112,12 @@ def _wrap_cuda_to_npu(monkeypatch):
     monkeypatch.setattr(breakable_mod, "weak_ref_tensors", weak_ref_tensors)
 
 
-def _mock_breakable(monkeypatch, forward_context):
-    import vllm.compilation.breakable_cudagraph as breakable_mod
+def _mock_breakable(monkeypatch):
     import vllm.v1.worker.gpu.cudagraph_utils as cudagraph_utils
 
     import vllm_ascend.compilation.breakable_aclgraph as acl_breakable
-    import vllm_ascend.models.deepseek_v41.decoder_replay_layers as replay_mod
     import vllm_ascend.worker.v2.aclgraph_utils as aclgraph_utils
 
-    monkeypatch.setattr(breakable_mod, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(breakable_mod, "get_forward_context", lambda: forward_context)
-    monkeypatch.setattr(acl_breakable, "get_forward_context", lambda: forward_context)
-    monkeypatch.setattr(replay_mod, "get_forward_context", lambda: forward_context)
-    monkeypatch.setattr(replay_mod, "in_piecewise_cudagraph", lambda: True)
     monkeypatch.setattr(
         acl_breakable,
         "get_ascend_config",
@@ -147,8 +144,7 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
     from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 
     device = torch.device("npu")
-    forward_context = _ForwardContext()
-    _mock_breakable(monkeypatch, forward_context)
+    _mock_breakable(monkeypatch)
     _wrap_cuda_to_npu(monkeypatch)
 
     try:
@@ -166,23 +162,11 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             return broken_hidden * 0.5 + positions_f, broken_pre_mix * 3.0, early_aux
 
         def prepare(bucket):
-            forward_context.batch_descriptor = BatchDescriptor(num_tokens=bucket)
-
-            @contextlib.contextmanager
-            def context(mode):
-                previous = forward_context.cudagraph_runtime_mode
-                forward_context.cudagraph_runtime_mode = mode
-                try:
-                    yield
-                finally:
-                    forward_context.cudagraph_runtime_mode = previous
-
-            return context
+            return lambda mode: override_forward_context(_graph_context(bucket, mode))
 
         # Capture phase: the outer model graph first, then the inner graphs,
         # as at engine startup; every graph is captured before any replay.
         outer = BreakableACLGraphWrapper(outer_layers, _config())
-        forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
         outer_hidden = torch.empty(OUTER_ROWS, HC, HIDDEN, dtype=torch.float32, device=device)
         outer_pre_mix = torch.empty(OUTER_ROWS, HC, dtype=torch.float32, device=device)
         outer_positions = torch.empty(OUTER_ROWS, dtype=torch.int64, device=device)
@@ -198,16 +182,15 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
 
         @contextlib.contextmanager
         def replay_context():
-            previous = forward_context.batch_descriptor
-            forward_context.batch_descriptor = BatchDescriptor(num_tokens=layers.num_padded_rows)
-            try:
+            with override_forward_context(_graph_context(layers.num_padded_rows)):
                 yield
-            finally:
-                forward_context.batch_descriptor = previous
 
         load(0)
         outer_stream = torch.npu.Stream(device=device)
-        with _graph_capture(device, outer_stream):
+        with (
+            override_forward_context(_graph_context(OUTER_ROWS)),
+            _graph_capture(device, outer_stream),
+        ):
             outer(outer_hidden, outer_pre_mix, outer_positions, outer_input_ids)
         torch.npu.synchronize()
 
@@ -231,11 +214,11 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             layers.rows = rows
             layers.num_actual_rows = kept
             layers.num_padded_rows = bucket
-            forward_context.batch_descriptor = BatchDescriptor(num_tokens=OUTER_ROWS)
 
-            out_hidden, out_pre_mix, out_early_aux = outer(
-                outer_hidden, outer_pre_mix, outer_positions, outer_input_ids
-            )
+            with override_forward_context(_graph_context(OUTER_ROWS)):
+                out_hidden, out_pre_mix, out_early_aux = outer(
+                    outer_hidden, outer_pre_mix, outer_positions, outer_input_ids
+                )
             torch.npu.synchronize()
             assert graph_calls[-1] == bucket
             torch.testing.assert_close(out_early_aux, hidden.mean(dim=1))

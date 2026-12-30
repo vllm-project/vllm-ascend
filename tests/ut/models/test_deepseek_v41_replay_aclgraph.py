@@ -154,21 +154,9 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
             pass
 
         def __call__(self, *inputs):
-            calls.append([t.shape[0] for t in inputs])
-
-    @contextlib.contextmanager
-    def fake_graph_capture(device, stream=None):
-        yield SimpleNamespace(stream=stream or object())
+            calls.append(inputs)
 
     monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
-    monkeypatch.setattr(cudagraph_utils, "graph_capture", fake_graph_capture)
-    monkeypatch.setattr(cudagraph_utils, "descs_to_warm", lambda descs, *_: {descs[0]})
-    monkeypatch.setattr(
-        "vllm_ascend.worker.v2.aclgraph_utils.get_ascend_config",
-        lambda: SimpleNamespace(
-            ascend_compilation_config=SimpleNamespace(enable_static_kernel=False, enable_npugraph_ex=False)
-        ),
-    )
     layers = SimpleNamespace(window=2, run_layers=lambda *states: states, has_early_aux=lambda: True)
     config = _manager_config()
     config.model_config.max_model_len = 8
@@ -191,12 +179,9 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
     assert compilation.max_cudagraph_capture_size == 2
     assert compilation.prefill_cudagraph_capture_token_sizes == [2]
 
-    prepared = []
     contexts = []
 
     def prepare(bucket):
-        prepared.append(bucket)
-
         @contextlib.contextmanager
         def context(mode):
             contexts.append((bucket, mode))
@@ -204,18 +189,36 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
 
         return context
 
+    captured_streams = []
+
+    def capture(create_forward_fn, _progress_bar_desc, stream=None):
+        captured_streams.append(stream)
+        # Upstream tests cover warmup/capture policy and metadata refresh.
+        # Drive the adapter through each effective descriptor and both modes.
+        for desc in manager._capture_descs[CUDAGraphMode.PIECEWISE]:
+            forward_fn = create_forward_fn(desc)
+            forward_fn(CUDAGraphMode.NONE)
+            forward_fn(CUDAGraphMode.PIECEWISE)
+
+    monkeypatch.setattr(manager, "capture", capture)
     outer_stream = object()
     manager.capture_replay_graphs(prepare, outer_stream)
 
-    # The graph manager prepares the widest bucket for warmup, rebuilds its
-    # metadata for capture, and captures widest first. Early auxiliary outputs
-    # keep the inner graphs off the outer graph's stream.
-    assert prepared == [8, 8, 4]
-    assert contexts == [(8, CUDAGraphMode.NONE), (8, CUDAGraphMode.PIECEWISE), (4, CUDAGraphMode.PIECEWISE)]
-    assert calls == [[8, 8, 8, 8], [8, 8, 8, 8], [4, 4, 4, 4]]
-    assert manager.capture_stream is not outer_stream
+    # Adapter contract: early auxiliary outputs stay off the outer stream; every
+    # effective bucket is prepared and runs in both context modes; the captured
+    # graph reads that bucket's replay buffers.
+    assert captured_streams == [None]
+    assert set(contexts) == {
+        (bucket, mode) for bucket in manager.sizes for mode in (CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE)
+    }
+    assert {inputs[0].shape[0] for inputs in calls} == set(manager.sizes)
+    for inputs in calls:
+        bucket = inputs[0].shape[0]
+        buffers = manager.buffers[bucket]
+        expected = (buffers.hidden_states, buffers.pre_mix, buffers.positions, buffers.input_ids)
+        assert all(actual is expected_buffer for actual, expected_buffer in zip(inputs, expected))
 
-    # No valid bucket leaves nothing to capture or select at runtime.
+    # No valid bucket leaves nothing to select at runtime.
     no_valid_config = _manager_config()
     no_valid_config.model_config.max_model_len = 8
     no_valid_config.scheduler_config.max_num_seqs = 1
@@ -224,13 +227,6 @@ def test_graph_manager_capture_prepares_and_records_each_bucket(monkeypatch):
     )
     assert no_valid.sizes == []
     assert no_valid.buffers == {}
-    prepared.clear()
-    contexts.clear()
-    calls.clear()
-    no_valid.capture_replay_graphs(prepare)
-    assert prepared == []
-    assert contexts == []
-    assert calls == []
 
 
 def test_slices_share_the_largest_buffers_storage():
