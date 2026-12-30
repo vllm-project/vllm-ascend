@@ -45,6 +45,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.executor import TransformExecutor
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.model_rules import (
+    TransformProfile,
+    resolve_transform,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
@@ -333,6 +338,9 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
+    is_push_worker = False
+    transform_executor: TransformExecutor | None = None
+
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
         assert vllm_config.kv_transfer_config is not None
@@ -396,6 +404,19 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         self.te_rpc_port = self.engine.get_rpc_port()
         self.xfer_handshake_metadata: KVConnectorHandshakeMetadata | None = None
         self.xfer_stats = MooncakeKVConnectorStats()
+        extra = getattr(self.kv_transfer_config, "kv_connector_extra_config", None) or {}
+        self.transform_name: str | None = extra.get("kv_transform") if isinstance(extra, dict) else None
+        if isinstance(extra, dict) and extra.get("enable_heterogeneous_kv_transfer"):
+            raise ValueError("Replace the legacy heterogeneous flag with an explicit kv_transform on both peers")
+        if self.transform_name is not None:
+            transform = resolve_transform(self.transform_name)
+            if isinstance(transform, TransformProfile) and (
+                self.is_push_worker
+                or extra.get("transfer_backend") == "memfabric"
+                or getattr(kv_cache_config, "hisparse_host_num_blocks", None) is not None
+            ):
+                raise ValueError("Row-mapped profiles require Mooncake V2 device Pull")
+            self.transform_executor = TransformExecutor(transform, self.kv_transfer_config.is_kv_producer)
 
         logger.info("Initializing Mooncake worker %s", engine_id)
 
@@ -642,6 +663,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         # Push and Pull must use the same descriptors as the published addresses.
         # Keep the runner's full cache views and physical registration intact.
         transfer_specs = self.kv_cache_specs.copy()
+        executor = self.transform_executor
+        if executor is not None:
+            executor.layers.clear()
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
@@ -699,6 +723,18 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
+                transformed = executor is not None and executor.bind(layer_name, spec, caches, self.num_blocks)
+                if transformed and executor is not None:
+                    # A fused output alias is local to the kernel, never a third wire component.
+                    layer = executor.layers[layer_name]
+                    if layer.info and (
+                        group.block_size != spec.block_size
+                        or is_circular
+                        or getattr(group, "host_resident", False)
+                        or get_spec_dcp_size(spec, self.dcp_size, is_circular=is_circular) != 1
+                    ):
+                        raise ValueError(f"Unsupported row-mapped KV group for {layer_name}")
+                    caches = layer.caches
                 if isinstance(spec, MambaSpec):
                     wire_spec = _persistent_mamba_transfer_spec(spec, self.vllm_config)
                     if len(wire_spec.shapes) != len(spec.shapes):
@@ -710,7 +746,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 # indexer addresses even when packed into one local page.
                 shared_page_metadata = (
                     self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    if not transformed
+                    and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and not isinstance(spec, AscendSFAIndexerCacheSpec)
                     else None
                 )
@@ -774,6 +811,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
+        if executor is not None and executor.layers and executor.producer == self.is_push_worker:
+            for buffer in executor.allocate():
+                register_regions.ptrs.append(buffer.data_ptr())
+                register_regions.lengths.append(buffer.numel() * buffer.element_size())
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -797,6 +838,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),
+            kv_transforms=executor.modes if executor is not None else {},
+            kv_page_info=executor.page_info if executor is not None else {},
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
