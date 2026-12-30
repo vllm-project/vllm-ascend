@@ -84,6 +84,7 @@ class CaMemAllocator(CuMemAllocator):
     """
 
     instance = None
+    current_tag: str
 
     @staticmethod
     def get_instance() -> "CaMemAllocator":
