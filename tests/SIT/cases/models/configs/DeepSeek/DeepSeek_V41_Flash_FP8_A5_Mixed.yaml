@@ -1,4 +1,4 @@
-# Single A5 node: prefill and decode share eight NPUs (DP8/TP1/EP8).
+# Single A5 node with eight NPUs shared by prefill and decode (DP4/PCP2/TP1/EP8).
 # Confirm that the model is available at this path in the nightly container.
 test_cases:
   - name: DeepSeek_V41_Flash_FP8_A5_Mixed
@@ -22,9 +22,11 @@ test_cases:
       - --port
       - $SERVER_PORT
       - --data-parallel-size
-      - "8"
+      - "4"
       - --tensor-parallel-size
       - "1"
+      - --prefill-context-parallel-size
+      - "2"
       - --enable-expert-parallel
       - --max-model-len
       - "1048576"
