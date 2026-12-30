@@ -133,6 +133,25 @@ def test_packed_cache_slots_keep_compression_validation():
     assert torch.all(flat.cpu() == -77)
 
 
+@pytest.mark.parametrize("page_size", [0, -64])
+def test_packed_cache_slots_keep_page_size_validation(monkeypatch, page_size):
+    values = torch.zeros(1, dtype=torch.int64, device="npu")
+    ends = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    # Pass two non-overlapping jobs so flush evaluates batch_key() instead of
+    # returning early on len(entries) < 2; any accidental batch launch fails.
+    monkeypatch.setattr(packed_cache_slot_mapping, "_build_packed_cache_slot_mapping_batch_kernel", None)
+    jobs = []
+    for _ in range(2):
+        coordinates = torch.full((1, 2), -77, dtype=torch.int32, device="npu")
+        flat = torch.full((1,), -77, dtype=torch.int64, device="npu")
+        jobs.append(PackedCacheSlotMapping(values, values, ends, 1, 1, 1, page_size, 1, False, coordinates, flat))
+    with pytest.raises(ValueError, match="page_size"):
+        flush_packed_cache_slot_mappings([(SimpleNamespace(), job) for job in jobs])
+    for job in jobs:
+        assert torch.all(job.coordinates.cpu() == -77)
+        assert torch.all(job.flat_slots.cpu() == -77)
+
+
 def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
     launches = []
     kernel = packed_cache_slot_mapping._build_packed_cache_slot_mapping_batch_kernel
@@ -140,7 +159,7 @@ def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
     class RecordingKernel:
         def __getitem__(self, grid):
             def launch(*args, **kwargs):
-                launches.append((grid[1], kwargs["SLOTS_ARE_INT32"]))
+                launches.append((grid[1], kwargs["SLOTS_ARE_INT32"], kwargs["PAGE_LOG2"]))
                 return kernel[grid](*args, **kwargs)
 
             return launch
@@ -167,7 +186,53 @@ def test_packed_cache_slots_bucket_by_slot_dtype(monkeypatch):
     queued = [(SimpleNamespace(), job) for job, _, _ in entries]
     flush_packed_cache_slot_mappings(queued)
     assert not queued
-    assert launches == [(2, True), (2, False)]
+    assert launches == [(2, True, 7), (2, False, 7)]
+    for job, expected_coords, expected_flat in entries:
+        assert torch.equal(job.coordinates[:tokens].cpu(), expected_coords)
+        assert torch.equal(job.flat_slots[:tokens].cpu(), expected_flat)
+        assert torch.all(job.coordinates[tokens:].cpu() == -77)
+        assert torch.all(job.flat_slots[tokens:].cpu() == -79)
+
+
+@pytest.mark.parametrize("page_size", [1, 96])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_packed_cache_slots_edge_page_size_matches_reference(page_size, slot_dtype, ratio):
+    tokens = 257
+    positions = torch.arange(tokens, dtype=torch.int64)
+    positions_npu = _strided(positions.npu())
+    ends = torch.tensor([0, 249, tokens], dtype=torch.int32, device="npu")
+    base = 2**33 if slot_dtype == torch.int64 else 0
+
+    entries = []
+    for index in range(2):
+        values = ((positions + index + base) * ratio + (1 if ratio == 2 else 0)).to(slot_dtype)
+        if ratio == 2:
+            # Mix even non-negative slots to exercise (slots & 1) == 1 filtering.
+            values[2::5] &= ~1
+        if slot_dtype == torch.int32:
+            # Exercise INT32_MAX at an odd position (would overflow old slots + 1).
+            values[1] = 2**31 - 1
+        values[::11] = -1
+        values[::17] = -23
+        coordinates = torch.full((tokens + 3, 2), -77, dtype=torch.int32, device="npu")
+        flat = torch.full((tokens + 3,), -79, dtype=torch.int64, device="npu")
+        job = PackedCacheSlotMapping(
+            _strided(values.npu()), positions_npu, ends, tokens, 1, 251, page_size, ratio, False, coordinates, flat
+        )
+        expected_coords, expected_flat = _expected(values.to(torch.int64), positions, 249, page_size, ratio, False)
+        job.run()
+        assert torch.equal(job.coordinates[:tokens].cpu(), expected_coords)
+        assert torch.equal(job.flat_slots[:tokens].cpu(), expected_flat)
+        assert torch.all(job.coordinates[tokens:].cpu() == -77)
+        assert torch.all(job.flat_slots[tokens:].cpu() == -79)
+        coordinates.fill_(-77)
+        flat.fill_(-79)
+        entries.append((job, expected_coords, expected_flat))
+
+    queued = [(SimpleNamespace(), job) for job, _, _ in entries]
+    flush_packed_cache_slot_mappings(queued)
+    assert not queued
     for job, expected_coords, expected_flat in entries:
         assert torch.equal(job.coordinates[:tokens].cpu(), expected_coords)
         assert torch.equal(job.flat_slots[:tokens].cpu(), expected_flat)
