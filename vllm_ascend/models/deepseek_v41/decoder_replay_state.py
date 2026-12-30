@@ -127,7 +127,7 @@ class _DecoderReplayPlan:
     uses_pcp_replay: bool
     # Whether every active request ends before the prompt's trailing replay window.
     skip_all_local: bool = False
-    # Per-request SWA floor derived from upstream's stateless prompt-tail boundary.
+    # Per-request SWA floor derived from the prompt-tail boundary.
     decoder_replay_floor: np.ndarray | None = None
 
 
@@ -140,6 +140,8 @@ class DecoderReplayState:
         capacity = round_up(config.scheduler_config.max_num_batched_tokens, config.parallel_config.tensor_parallel_size)
         self.keeps_rows = np.zeros(num_reqs, dtype=np.bool_)
         self.has_mm_req = np.zeros(num_reqs, dtype=np.bool_)
+        self.prefill_ends = np.zeros(num_reqs, dtype=np.int32)
+        self.prefill_prefix_hits = np.zeros(num_reqs, dtype=np.int32)
         self.rows = torch.zeros(capacity, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.rows)
         self.padding = torch.ones(capacity, dtype=torch.bool, device=device)
@@ -331,7 +333,7 @@ class DecoderReplayState:
             self.slots,
             self.replay_start,
             self.num_tokens,
-            self.layers.window,
+            self.layers.swa_window,
             warmup=warmup,
         )
 
@@ -447,33 +449,73 @@ class DecoderReplayState:
             # Without a PCP replay plan, do not independently trim each rank's local tail.
             trim_requests = np.zeros(num_reqs, dtype=np.bool_)
         window = self.layers.window
-        kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
         skip_all_local = False
         decoder_replay_floor: np.ndarray | None = None
 
-        skip_min_remaining = self._get_skip_tail_min_remaining() if inputs.pcp_context is None else None
-        prefill_len_np = getattr(batch, "prefill_len_np", None)
-        if num_reqs > 0 and not batch.is_dummy and prefill_len_np is not None and skip_min_remaining is not None:
-            # Align with upstream's stateless prompt-tail boundary:
-            # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
-            # DP-wide zero-row skip; straddling or floored tail chunks clamp
-            # decoder replay_start while keeping the cut layer unclamped.
-            seq_lens = batch.seq_lens_np[:num_reqs]
-            base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
-            tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
-            tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
-            kv_floor = np.where(
-                tail_eligible,
-                np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
-                base_floor,
-            )
-            kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
-            computed = batch.num_computed_prefill_tokens_np[:num_reqs]
-            floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
-            needs_extra_floor = floored & (kv_floor > base_floor)
-            if bool(needs_extra_floor.any()):
-                decoder_replay_floor = np.where(needs_extra_floor, kv_floor, 0).astype(np.int32)
-            skip_all_local = bool((tail_eligible & (seq_lens <= tail_start)).all())
+        if self.layers.lossless:
+            if trim_requests.any() and not batch.is_dummy and inputs.pcp_context is None:
+                seq_lens_np = batch.seq_lens_np[:num_reqs]
+                chunk_starts = seq_lens_np - query_lens
+                prompt_ends = self.prefill_ends[request_indices]
+                # In lossless mode, only trim requests with a known prompt length.
+                has_end = trim_requests & (prompt_ends > 0)
+                win_starts = np.maximum(0, prompt_ends - window)
+                overlaps = np.maximum(0, np.minimum(seq_lens_np, prompt_ends) - np.maximum(chunk_starts, win_starts))
+                kept_lens = np.where(has_end, overlaps, query_lens)
+                pp_size = getattr(self.config.parallel_config, "pipeline_parallel_size", 1)
+                skip_all_local = bool(pp_size == 1 and num_reqs > 0 and int(kept_lens.sum()) == 0)
+                # Mixed batches, PP>1, and DP peers whose sibling vetoes a full skip
+                # retain one trailing fallback row per far chunk so every request has
+                # q_len >= 1 and collectives stay synchronized.
+                kept_lens = np.where((kept_lens == 0) & (query_lens > 0), 1, kept_lens)
+                prefix_hits = self.prefill_prefix_hits[request_indices]
+                # Clamp replay_start to win_start only when the prefix cache hit
+                # did not reach win_start; warm continuations (hit >= win_start)
+                # attend across the cached exact SWA boundary without clamping.
+                floors = np.where(
+                    has_end & (prompt_ends > window) & (overlaps > 0) & (win_starts > prefix_hits),
+                    win_starts,
+                    0,
+                ).astype(np.int32)
+                # Retained single fallback rows from skipped chunks attend only to
+                # themselves and never read unwritten KV below them.
+                dummy_nonfinal = (
+                    has_end & (prompt_ends > window) & (overlaps == 0) & (kept_lens == 1) & (seq_lens_np > 0)
+                )
+                if dummy_nonfinal.any():
+                    floors = np.where(dummy_nonfinal, seq_lens_np - 1, floors).astype(np.int32)
+                # Gate per row on floors > 0 so rows without clamping (e.g. short
+                # prefills with floors == 0) never trigger floor metadata or compaction.
+                needs_floor_clamp = (floors > 0) & (chunk_starts < floors + self.layers.swa_window - 1)
+                if needs_floor_clamp.any():
+                    decoder_replay_floor = np.where(needs_floor_clamp, floors, 0).astype(np.int32)
+            else:
+                kept_lens = query_lens.copy()
+        else:
+            kept_lens = np.where(trim_requests, np.minimum(query_lens, window), query_lens)
+            skip_min_remaining = self._get_skip_tail_min_remaining() if inputs.pcp_context is None else None
+            prefill_len_np = getattr(batch, "prefill_len_np", None)
+            if num_reqs > 0 and not batch.is_dummy and prefill_len_np is not None and skip_min_remaining is not None:
+                # Align with upstream's stateless prompt-tail boundary:
+                # far chunks (seq_len <= tail_start) keep 1 fallback row and vote for
+                # DP-wide zero-row skip; straddling or floored tail chunks clamp
+                # decoder replay_start while keeping the cut layer unclamped.
+                seq_lens = batch.seq_lens_np[:num_reqs]
+                base_floor = np.where(trim_requests & (query_lens > window), seq_lens - window, 0)
+                tail_eligible = trim_requests & ~self.has_mm_req[request_indices]
+                tail_start = prefill_len_np[:num_reqs] - skip_min_remaining
+                kv_floor = np.where(
+                    tail_eligible,
+                    np.maximum(np.minimum(np.maximum(base_floor, tail_start), seq_lens - 1), 0),
+                    base_floor,
+                )
+                kept_lens = np.where(tail_eligible, np.minimum(seq_lens - kv_floor, query_lens), kept_lens)
+                computed = batch.num_computed_prefill_tokens_np[:num_reqs]
+                floored = tail_eligible & (kv_floor > np.maximum(computed - window + 1, 0))
+                needs_extra_floor = floored & (kv_floor > base_floor)
+                if bool(needs_extra_floor.any()):
+                    decoder_replay_floor = np.where(needs_extra_floor, kv_floor, 0).astype(np.int32)
+                skip_all_local = bool((tail_eligible & (seq_lens <= tail_start)).all())
 
         requires_compaction = bool((kept_lens < query_lens).any())
         if not requires_compaction:
