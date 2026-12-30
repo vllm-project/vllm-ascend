@@ -8,3 +8,12 @@ entries:
       On A3 with W4A8 and draft EPLB enabled, set `enable_fused_mc2` to 0
       in `--additional-config` to avoid the drop in draft token acceptance
       observed with `enable_fused_mc2=1`.
+  - category: breaking
+    text: >-
+      DeepSeek V4.1 Flash with DSpark previously accepted target-only static
+      EPLB snapshots, but startup now fails with the default `draft_enable_eplb=true`
+      if the `draft` section is missing. To keep draft EPLB enabled, export a
+      snapshot with both `target` and `draft` during dynamic EPLB calibration.
+      To reuse a target-only snapshot, set `draft_enable_eplb=false` in
+      `--speculative-config` and omit `draft_num_redundant_experts` from
+      `--eplb-config`.
