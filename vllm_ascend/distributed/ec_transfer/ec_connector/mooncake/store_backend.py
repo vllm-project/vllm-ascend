@@ -1,18 +1,15 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend Store setup and NPU publication readiness."""
+"""Ascend Store setup using the core publication lifecycle."""
 
 from __future__ import annotations
 
 import json
 import os
-import threading
 from typing import Any
 
-import torch
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
     MooncakeEmbeddingStoreBackend,
-    _StoreSave,
 )
 from vllm.distributed.mooncake_store import DEFAULT_TENANT_ID, MooncakeStoreConfig
 from vllm.logger import logger
@@ -159,30 +156,6 @@ def create_ascend_mooncake_embedding_store_client(
 
 
 class AscendMooncakeEmbeddingStoreBackend(MooncakeEmbeddingStoreBackend):
-    """Reuse core publication state and budgets, adapting only NPU readiness."""
+    """Reuse core publication state and budgets for shared staged sources."""
 
     store_client: AscendMooncakeEmbeddingStoreClient
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        # Core admission takes this lock too. Keep the new entry invisible to
-        # a concurrent publisher until its NPU readiness event is installed.
-        self._pending_lock = threading.RLock()
-
-    def _enqueue_save(self, identifier: str, tensor: torch.Tensor) -> bool:
-        with self._pending_lock:
-            admitted = super()._enqueue_save(identifier, tensor)
-            if admitted and tensor.device.type == "npu":
-                try:
-                    event = torch.npu.Event()
-                    event.record(torch.npu.current_stream(tensor.device))
-                    self._pending[identifier][1].ready_event = event
-                except BaseException:
-                    self.store_client._poison([tensor])
-                    raise
-            return admitted
-
-    def _save(self, pool_key: str, save: _StoreSave) -> None:
-        if save.tensor is not None and save.tensor.device.type == "npu":
-            torch.npu.set_device(save.tensor.device)
-        super()._save(pool_key, save)

@@ -1,10 +1,11 @@
-from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
 
+from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_backend as module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendMooncakeEmbeddingStoreBackend
 
@@ -48,103 +49,131 @@ def test_store_setup_passes_native_ssd_flag_only_to_embedded_owner(mode, offload
     assert store.setup.call_args.kwargs.get("enable_ssd_offload", False) is expected
 
 
-def test_core_limits_refund_pool_and_fallback_preserves_original_tensor():
-    client = MagicMock()
-    client.batch_exists.return_value = [False]
-    client.exists.return_value = False
+def test_core_limits_skip_unstaged_put_and_refund_publication_budgets():
+    client, pool, store = _client(512)
+    store.batch_is_exist.return_value = [0]
     backend = AscendMooncakeEmbeddingStoreBackend(
         client, "ns", max_pending_bytes=4096, max_pending_items=2, max_put_pool_bytes=256
     )
     backend.prepare_saves(dict.fromkeys(("a", "b", "c")))
-    first, second = torch.ones(8), torch.zeros(8)
+    first, second = torch.ones(1, 8), torch.zeros(1, 8)
     backend.save_output("a", first)
     backend.save_output("b", second)
     backend.save_output("c", torch.ones(8))
     assert set(backend._pending) == {"a", "b"}
-    started, release, fallback_started, fallback_done = Event(), Event(), Event(), Event()
+    staged = pool.stage_with_headers([first, second], [client.prepare_put_header(t) for t in (first, second)])
+    started, release = Event(), Event()
 
-    def put_staged(items):
+    def put_staged(keys, *_):
         started.set()
         assert release.wait(3)
-        assert items == [("ns@id:a", first)]
+        assert keys == ["ns@id:a"]
         return [0]
 
-    def put_original(key, tensor):
-        fallback_started.set()
-        assert fallback_done.wait(3)
-        assert key == "ns@id:b" and tensor is second
-
-    client.put_registered_tensors.side_effect = put_staged
-    client.put_tensor.side_effect = put_original
+    store.batch_put_from_multi_buffers.side_effect = put_staged
     retained, retired = [], []
 
     def retain(indices):
         retained.extend(indices)
-        return retired.append
+        lease = pool.retain(staged, indices)
+
+        def release_lease(safe):
+            retired.append(safe)
+            assert safe
+            pool.release(lease)
+
+        return release_lease
 
     try:
-        backend.submit_deferred(["a", "b"], [first, second], retain=retain, pool_region_bytes=[256, 256])
+        backend.submit_deferred(["a", "b"], staged.tensors, retain=retain, pool_region_bytes=[256, 256])
         assert started.wait(3)
         assert retained == [0] and backend._put_pool_bytes == 256
         assert backend._deferred == {"b"}
         backend.submit_deferred(["b"])
+        rejected = backend._pending["b"][0]
+        pool.release(staged)
         release.set()
-        assert fallback_started.wait(3)
+        backend._executor.submit(lambda: None).result(timeout=3)
+        assert isinstance(rejected.exception(), EmbeddingStoreOperationError)
+        assert "fallback is disabled" in str(rejected.exception())
         backend.reap()
         assert backend._put_pool_bytes == 0 and retired == [True]
-        assert set(backend._pending) == {"b"}
-        assert backend._pending_bytes == second.untyped_storage().nbytes()
+        assert not backend._pending and not backend._deferred and not backend._pending_storages
+        assert backend._pending_bytes == 0 and pool._allocator._free == [(0, pool.capacity)]
+        store.batch_put_from_multi_buffers.assert_called_once()
     finally:
         release.set()
-        fallback_done.set()
         backend._executor.submit(lambda: None).result(timeout=3)
-        backend.reap()
-        assert backend._pending_bytes == backend._put_pool_bytes == 0
+        pool.release(staged)
         backend.shutdown()
 
 
-def test_core_admission_cannot_publish_before_npu_event_is_bound():
-    client, tensor, event = MagicMock(), MagicMock(), MagicMock()
-    backing = torch.ones(8)
-    tensor.device.type = "npu"
-    tensor.is_contiguous.return_value = True
-    tensor.untyped_storage.return_value = backing.untyped_storage()
-    client.exists.return_value = False
+def test_rejected_fallback_cannot_block_queued_shared_put():
+    client, pool, store = _client(256)
+    backend = AscendMooncakeEmbeddingStoreBackend(client, "ns", max_pending_bytes=4096)
+    first, second = torch.ones(1, 8), torch.zeros(1, 8)
+    staged = pool.stage_with_headers([first], [client.prepare_put_header(first)])
+    backend.prepare_saves(dict.fromkeys(("shared", "fallback")))
+    backend.save_output("shared", first)
+    backend.save_output("fallback", second)
+    entered, proceed = Event(), Event()
+
+    def exists(keys):
+        if keys == ["ns@id:fallback"]:
+            entered.set()
+            assert proceed.wait(3)
+        return [0] * len(keys)
+
+    def retain(indices):
+        lease = pool.retain(staged, indices)
+
+        def release(safe):
+            assert safe
+            pool.release(lease)
+
+        return release
+
+    store.batch_is_exist.side_effect = exists
+    store.batch_put_from_multi_buffers.return_value = [0]
+    try:
+        backend.submit_deferred(["fallback"])
+        assert entered.wait(3)
+        rejected = backend._pending["fallback"][0]
+        backend.submit_deferred(["shared"], staged.tensors, retain=retain, pool_region_bytes=[256])
+        published = backend._pending["shared"][0]
+        pool.release(staged)
+        assert pool._allocator._free == []
+        proceed.set()
+        backend._executor.submit(lambda: None).result(timeout=3)
+        assert isinstance(rejected.exception(), EmbeddingStoreOperationError)
+        assert published.result() is None
+        backend.reap()
+        assert not backend._pending and backend._pending_bytes == backend._put_pool_bytes == 0
+        assert pool._allocator._free == [(0, pool.capacity)]
+        assert store.batch_put_from_multi_buffers.call_args.args[0] == ["ns@id:shared"]
+    finally:
+        proceed.set()
+        pool.release(staged)
+        backend.shutdown()
+
+
+def test_shutdown_rejects_deferred_original_put_without_borrowing_pool():
+    client, pool, store = _client(256)
+    store.batch_is_exist.return_value = [0]
+    source = torch.ones(1, 8)
+    staged = pool.stage_with_headers([source], [client.prepare_put_header(source)])
     backend = AscendMooncakeEmbeddingStoreBackend(client, "ns", max_pending_bytes=4096)
     backend.prepare_saves({"image": None})
-    entered, finish, attempted = Event(), Event(), Event()
-
-    def record(*_):
-        entered.set()
-        assert finish.wait(3)
-
-    def publish():
-        attempted.set()
-        backend.submit_deferred(["image"])
-
-    def put(key, value):
-        event.synchronize.assert_called_once()
-        assert value is tensor
-
-    event.record.side_effect = record
-    client.put_tensor.side_effect = put
+    backend.save_output("image", source)
+    rejected = backend._pending["image"][0]
     try:
-        with patch.object(torch.npu, "Event", return_value=event), ThreadPoolExecutor(2) as threads:
-            admission = threads.submit(backend.save_output, "image", tensor)
-            try:
-                assert entered.wait(3)
-                publication = threads.submit(publish)
-                assert attempted.wait(3)
-                assert not publication.done()
-                client.put_tensor.assert_not_called()
-            finally:
-                finish.set()
-            admission.result(timeout=3)
-            publication.result(timeout=3)
-        backend._executor.submit(lambda: None).result(timeout=3)
-        backend.reap()
-        assert not backend._pending and backend._pending_bytes == 0
-        client.put_tensor.assert_called_once_with("ns@id:image", tensor)
+        with patch.object(pool, "stage_with_headers", side_effect=AssertionError("shutdown must not stage")):
+            backend.shutdown()
+        assert isinstance(rejected.exception(), EmbeddingStoreOperationError)
+        assert not backend._pending and not backend._deferred and not backend._pending_storages
+        assert backend._pending_bytes == backend._put_pool_bytes == 0 and backend._fatal_error is None
+        assert staged.regions and pool._allocator._free == []
+        store.batch_put_from_multi_buffers.assert_not_called()
     finally:
-        finish.set()
+        pool.release(staged)
         backend.shutdown()

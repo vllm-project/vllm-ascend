@@ -138,31 +138,9 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         self._bound = True
 
     def put_tensor(self, pool_key: str, tensor: torch.Tensor) -> None:
-        """Publish one tensor through the staged PUT path."""
-        self.put_tensors([(pool_key, tensor)])
-
-    def put_tensors(self, items: list[tuple[str, torch.Tensor]]) -> None:
-        """Publish ready tensors through the fixed staging pool."""
+        """Reject original-tensor fallback; publish shared staged sources only."""
         self._check_healthy()
-        if not items:
-            return
-        tensors = [tensor for _, tensor in items]
-        device = tensors[0].device
-        if any(t.device != device or t.device.type != "npu" or not t.is_contiguous() for t in tensors):
-            raise EmbeddingStoreOperationError("Store PUT requires contiguous tensors on one NPU")
-        torch.npu.set_device(device)
-        staged = self._staging_pool.stage_with_headers(tensors, [self.prepare_put_header(t) for t in tensors])
-        if staged is None:
-            raise EmbeddingStoreOperationError("Store PUT batch exceeds the fixed staging pool")
-        try:
-            results = self.put_registered_tensors(
-                [(key, tensor) for (key, _), tensor in zip(items, staged.tensors, strict=True)]
-            )
-            if any(result < 0 for result in results):
-                raise EmbeddingStoreOperationError("Store PUT rejected")
-        finally:
-            if not self._poisoned:
-                self._staging_pool.release(staged)
+        raise EmbeddingStoreOperationError("Ascend Store original-tensor PUT fallback is disabled")
 
     def prepare_put_header(self, tensor: torch.Tensor) -> torch.Tensor:
         """Build the header staged in the same NPU region as its payload."""

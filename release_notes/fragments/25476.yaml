@@ -12,5 +12,7 @@ entries:
       remove legacy store_prefetch options, including store_prefetch=false.
       Optional store_max_pending_items and store_max_put_pool_bytes limit
       publication backlog and shared-pool retention respectively.
+      Outputs without shared staged publication capacity are skipped instead
+      of retried through original-tensor PUT, including during shutdown.
       Mooncake EC push-byte, write-time, duration and size metrics include
       Ascend sends through the existing Prometheus exporter.

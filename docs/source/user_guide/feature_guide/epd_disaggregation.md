@@ -709,7 +709,7 @@ These options belong in each producer's `ec_connector_extra_config`:
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Retained tensor-storage budget for pending publications; must be positive. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Store object read-size limit including headers, without allocating a CPU payload slab on Ascend. |
 | `store_max_pending_items` | `None` | Optional positive limit on pending publications, in addition to the storage byte budget. |
-| `store_max_put_pool_bytes` | `None` | Optional positive limit on aligned shared-pool regions retained by queued or active PUTs. Excess publications retain their original tensors and acquire staging in the publisher thread. |
+| `store_max_put_pool_bytes` | `None` | Optional positive limit on aligned shared-pool regions retained by queued or active PUTs. Publications exceeding this limit are skipped. |
 
 Core encoder planning selects the current step's images. The Scheduler
 batch-queries Store synchronously for these inputs; misses remain eligible for
@@ -733,7 +733,11 @@ neither enlarges the EC pool or Store segments. `store_max_put_pool_bytes`
 limits shared staging retention, not every tensor retained by pending PUTs.
 Use `store_read_buffer_bytes` instead of the obsolete `store_cpu_buffer_bytes`
 name. Publication remains best-effort under byte or staging pressure. Publication
-queues, budgets, fallback and result retirement use the core Store backend.
+queues, budgets and result retirement use the core Store backend. Ascend publishes
+only from shared staged sources. Original-tensor PUT fallback is rejected during
+normal operation and shutdown; it does not allocate staging or issue a native PUT.
+Skipped publications leave the model response and P2P delivery intact, but later
+requests may need to encode those images again.
 
 The inherited Prometheus exporter also reports Ascend sends: push bytes,
 data-plane write time, and push duration/size histograms are recorded after
