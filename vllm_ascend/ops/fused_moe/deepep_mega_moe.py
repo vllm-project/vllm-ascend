@@ -18,7 +18,9 @@ _PREWEIGHT_MAX_TOKENS = 1024
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
     tensor = tensor.contiguous()
-    return torch_npu.npu_format_cast(tensor, 2).contiguous() if torch_npu.get_npu_format(tensor) != 2 else tensor
+    if tensor.device.type == "npu" and torch_npu.get_npu_format(tensor) != 2:
+        return torch_npu.npu_format_cast(tensor, 2).contiguous()
+    return tensor
 
 
 def _nd_pair(pair, shared: bool, a4: bool):
@@ -51,7 +53,10 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         # draft layers reuse the target workspace via SymmBuffer(..., base=...).
         shape = self.num_experts, self.max_tokens, self.topk, self.hidden, self.intermediate
         key = (*shape, self.num_shared_experts, a4)
-        buffers = vars(self._group).setdefault("_deepep_mega_moe_buffers", {})
+        buffers = getattr(self._group, "_deepep_mega_moe_buffers", None)
+        if buffers is None:
+            buffers = {}
+            self._group._deepep_mega_moe_buffers = buffers
         new_buffer = key not in buffers
         base = next(iter(buffers.values()))[0] if new_buffer and buffers else None
         if new_buffer:
