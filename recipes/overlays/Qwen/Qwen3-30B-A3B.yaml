@@ -11,6 +11,7 @@ variants:
       Quantized W8A8 checkpoint for 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     min_vllm_version: 0.23.0
     extra_args:
       - '--trust-remote-code'
