@@ -254,6 +254,18 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     from vllm.compilation import backends
 
     model_tag = getattr(backends, "model_tag", None)
+    # The draft has its own KV dtype. A quantized target must keep its backend.
+    if (
+        model_tag == "dflash_head"
+        and spec.method == "dflash"
+        and FlashAttentionNpu3Model.DFLASH in profile.flash_attn_npu_3_models
+        and "DFlashDraftModel" in (spec.draft_model_config.architectures or ())
+        and selector.head_size == 128
+        and not selector.use_pcp
+        and get_ascend_config().enable_draft_fa3
+    ):
+        return _validate_fa3_common_constraints(config, selector)
+
     target_hf_config = getattr(getattr(spec, "target_model_config", None), "hf_config", None)
     if (
         model_tag == "dspark_head"

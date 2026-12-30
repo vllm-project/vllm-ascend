@@ -143,6 +143,7 @@ def selection(monkeypatch, profiles):
             {"MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"}
         ),
         "QWEN_FA3_TARGETS": frozenset(),
+        "get_ascend_config": lambda: NS(enable_draft_fa3=getattr(runtime, "enable_draft_fa3", False)),
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
@@ -164,6 +165,42 @@ def selection(monkeypatch, profiles):
     runtime.select = lambda: namespace["_select_attn_backend_cls"](runtime.selector)
     runtime.profiles = profiles
     return runtime
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "dense",
+        "window",
+        "off",
+        "target",
+        "other_method",
+        "other_draft",
+        "a3",
+        "c8",
+        "pcp",
+        "dcp",
+        "head_dim",
+        "missing",
+    ],
+)
+def test_a5_dflash_fa3_uses_draft_layer_contract(selection, variant):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3 if variant == "a3" else r.profiles.AscendDeviceType.A5
+    r.config.cache_config.cache_dtype = "mxfp8"
+    r.config.quant_config = NS(enable_c8_quant=True)
+    spec = r.config.speculative_config
+    spec.method = "dspark" if variant == "other_method" else "dflash"
+    spec.draft_model_config.architectures = ["Other" if variant == "other_draft" else "DFlashDraftModel"]
+    sys.modules["vllm.compilation"].backends.model_tag = "backbone" if variant == "target" else "dflash_head"
+    r.enable_draft_fa3 = variant != "off"
+    r.selector.head_size = 64 if variant == "head_dim" else 128
+    r.selector.has_sliding_window = variant == "window"
+    r.selector.kv_cache_dtype = "int8" if variant == "c8" else "auto"
+    r.selector.use_pcp = variant == "pcp"
+    r.selector.use_dcp = variant == "dcp"
+    r.installed = variant != "missing"
+    assert ("flash_attention_v3" in r.select()) == (variant in ("dense", "window"))
 
 
 @pytest.mark.parametrize("device", ["A2", "A3", "A5", "_310P"])
