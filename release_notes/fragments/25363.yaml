@@ -1,0 +1,7 @@
+pr: 25363
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where FP16 query normalization could turn an entire
+      attention head into zeros for large input values. RMSNorm now also
+      returns correct results for sliced inputs with gaps between rows.
