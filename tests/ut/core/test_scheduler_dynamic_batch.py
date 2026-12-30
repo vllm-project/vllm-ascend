@@ -6,16 +6,26 @@ from unittest.mock import MagicMock
 
 import torch
 from vllm.sampling_params import SamplingParams
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, MambaSpec
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.scheduler_dynamic_batch import SchedulerDynamicBatch
 
 
 def _make_scheduler(
-    block_size: int, *, num_blocks: int = 4, max_num_seqs: int = 1, policy: str = "fcfs"
+    block_size: int,
+    *,
+    num_blocks: int = 4,
+    max_num_seqs: int = 1,
+    policy: str = "fcfs",
+    mamba_prefix_cache: bool = False,
 ) -> SchedulerDynamicBatch:
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    spec: MambaSpec | FullAttentionSpec
+    if mamba_prefix_cache:
+        spec = MambaSpec(block_size=block_size, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="all")
+    else:
+        spec = FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
@@ -46,7 +56,9 @@ def _make_scheduler(
         long_prefill_token_threshold=0,
         enable_chunked_prefill=True,
     )
-    config.cache_config = SimpleNamespace(num_gpu_blocks=num_blocks, enable_prefix_caching=False)
+    config.cache_config = SimpleNamespace(
+        num_gpu_blocks=num_blocks, enable_prefix_caching=mamba_prefix_cache, mamba_cache_mode="all"
+    )
     config.parallel_config = SimpleNamespace(
         data_parallel_index=0, decode_context_parallel_size=1, prefill_context_parallel_size=1, pipeline_parallel_size=1
     )
@@ -141,3 +153,23 @@ def test_fcfs_preemption_requeues_current_request_once():
     assert output.preempted_req_ids == {request.request_id}
     assert list(scheduler.waiting) == [request]
     assert request.num_preemptions == 1
+
+
+def test_mamba_prefix_is_reusable_only_on_the_next_step():
+    block_size = 16
+    scheduler = _make_scheduler(block_size, max_num_seqs=2, mamba_prefix_cache=True)
+    first = _make_request("first", block_size + 1)
+    second = _make_request("second", block_size + 1)
+    for request in (first, second):
+        request.block_hashes = [BlockHash(b"shared-prefix")]
+        scheduler.add_request(request)
+
+    # Mamba cannot reuse state that another request is still computing.
+    first_step = scheduler.schedule()
+    assert first_step.num_scheduled_tokens == {"first": block_size + 1}
+    assert second.status == RequestStatus.WAITING
+
+    first.append_output_token_ids(1)
+    next_step = scheduler.schedule()
+    assert next_step.num_scheduled_tokens == {"first": 1, "second": 1}
+    assert next_step.scheduled_new_reqs[0].num_computed_tokens == block_size
