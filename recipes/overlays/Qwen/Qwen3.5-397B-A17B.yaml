@@ -1705,17 +1705,30 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
 
-      Use separate hosts for Prefill and Decode. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+      For this validation preset, check free memory on both hosts.
+      Set `MEMCACHE_CONFIG_DIR` before starting each container and
+      `IFACE_NAME` inside it.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
 
-      This validation-only preset can create an example MemCache pool or reuse
-      an existing pool described in section 5.9. Check free host memory and
-      adjust the example 80 GB standalone pool before starting LocalService.
-      Set `MEMCACHE_CONFIG_DIR` in the host environment before launch and
-      `IFACE_NAME` in each container. Load the Mooncake, MemCache and MemFabric
-      library paths in each shell. After startup, repeat a long prefix and
-      verify pool hits as described in section 5.9.
+      **Use existing pool** (default): verify the approved configuration
+      files on P and D and check the running endpoints on the Prefill host
+      (`HOST_P`). Do not restart MetaService or any existing LocalService.
 
-      Prepare the MemCache pool on the participating hosts P and D before launch: `mmc-meta.conf` on P, `mmc-local.conf` (vLLM clients) and `mmc-local-standalone.conf` (80GB DRAM provider) on each host; export `MMC_META_CONFIG_PATH` and `MMC_LOCAL_CONFIG_PATH`, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+      **Prepare new pool**: create `mmc-meta.conf` under `${MEMCACHE_CONFIG_DIR}`
+      on P and set `MMC_META_CONFIG_PATH`. Start MetaService on P at
+      `tcp://<HOST_P>:5000` with the config store at `tcp://<HOST_P>:6000`.
+      Verify both TCP ports and the HTTP metrics endpoint on port 8001.
+      On both hosts, prepare `mmc-local.conf` for the embedded clients
+      (0 GB each) and `mmc-local-standalone.conf` for the providers.
+      Set `MMC_LOCAL_CONFIG_PATH` separately in provider and worker shells.
+      Start one standalone LocalService on each host and wait for both
+      80 GB providers to register. Keep both running.
+
+      Once the pool is ready, start Prefill on P and Decode on D.
+      Check Prefill on port 30060 and Decode on port 30050. Then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify
+      pool hits as described in section 5.9.
 
       ## Config rationale
 
@@ -1961,18 +1974,28 @@ presets:
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5`.
 
-      Use separate hosts for Prefill and Decode. Prefill HTTP port: 30060. Decode HTTP port: 30050. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8000.
+      Prepare `/lib/route.conf` on each host before mounting it read-only.
+      Check the UB devices and mounts for `device_urma`. Reserve 1 GB
+      per embedded LocalService in addition to the serving process memory.
+      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` in each container.
+      Load the Mooncake, MemCache and MemFabric library paths in each shell.
 
-      Prepare this host's `/lib/route.conf` before Docker
-      mounts it read-only. Check the UB devices and mounts
-      for `device_urma`. Reserve 1 GB per embedded LocalService and check
-      the total host memory budget before launch.
-      Set `IFACE_NAME` and `MEMCACHE_CONFIG_DIR` inside the prepared container
-      on each host. Load the Mooncake, MemCache and MemFabric library paths
-      in each shell. After startup, repeat a long prefix and verify pool hits
-      as described in section 5.8.
+      **Use existing pool** (default): verify the approved configuration
+      files on P and D and check the running endpoints on the Prefill host
+      (`HOST_P`). Do not restart MetaService or any existing LocalService.
 
-      Prepare the MemCache pool on the participating hosts P and D before launch: `mmc-meta.conf` on P and `mmc-local.conf` on both hosts (1GB DRAM per worker) under `${MEMCACHE_CONFIG_DIR}`; export `MMC_META_CONFIG_PATH` on P and `MMC_LOCAL_CONFIG_PATH` on every member, and start MetaService on P (`tcp://<HOST_P>:5000`, config store `:6000`).
+      **Prepare new pool**: create `mmc-meta.conf` under `${MEMCACHE_CONFIG_DIR}`
+      on P and set `MMC_META_CONFIG_PATH`. Start MetaService on P at
+      `tcp://<HOST_P>:5000` with the config store at `tcp://<HOST_P>:6000`.
+      Verify both TCP ports and the HTTP metrics endpoint on port 8001.
+      Prepare `mmc-local.conf` on both hosts and set `MMC_LOCAL_CONFIG_PATH`
+      in each worker shell. Each embedded LocalService contributes 1 GB.
+
+      Once the pool is ready, start Prefill on P and Decode on D.
+      Check Prefill on port 30060 and Decode on port 30050. Then run
+      `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` in the proxy shell
+      and start the proxy on port 8000. Repeat a long prefix and verify
+      pool hits as described in section 5.8.
 
       ## Config rationale
 
