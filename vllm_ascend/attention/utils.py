@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+from vllm_ascend.attention.a3_mla_sink import is_k3_target
 from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
 )
@@ -113,13 +114,15 @@ def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = No
     use_pcp = getattr(impl, "use_pcp", None)
     if use_pcp is None:
         use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+    spec = vllm_config.speculative_config
+    if use_pcp or spec is None or spec.method != "dspark" or get_ascend_device_type() != AscendDeviceType.A3:
+        return False
+    if is_k3_target(vllm_config):
+        # Replicated drafts must agree with the runner's MultiConnector cache layout.
+        return vllm_config.parallel_config.prefill_context_parallel_size == 1
     return (
         vllm_config.model_config.hf_config.model_type == "kimi_k31"
-        and vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method == "dspark"
         and vllm_config.parallel_config.pipeline_parallel_size == 1
-        and not use_pcp
-        and get_ascend_device_type() == AscendDeviceType.A3
     )
 
 

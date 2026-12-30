@@ -334,9 +334,9 @@ Only the key parameters specific to this model/scenario are described below. `ma
 
 **Model-specific parameters:**
 
-- `--data-parallel-size 1`: Runs a single DP rank. `--tensor-parallel-size` is 8 on 950DT products and 16 on A3 series. This layout is recommended to balance memory capacity and compute efficiency for the w8a8 weights.
+- `--data-parallel-size 1`: Runs a single DP rank. `--tensor-parallel-size` is 8 on 950DT products and 16 on A3 series. This layout is recommended to balance memory capacity and compute efficiency for the W8A8 weights.
 - `--enable-expert-parallel`: Must be enabled for the MoE architecture of GLM-5.3-Flash.
-- `--quantization ascend`: Enables Ascend quantization for the w8a8 quantized weights.
+- `--quantization ascend`: Enables Ascend quantization for the W8A8 quantized weights.
 - `--kv-cache-dtype`: Enables 8-bit KV cache quantization (C8) for Sparse Flash Attention (SFA).
   Use C8 when long contexts or concurrent requests are limited by KV cache memory.
   The complete single-node commands above use `fp8` on 950DT products and `int8` on A3 series.
@@ -771,7 +771,7 @@ For DP>1, the launcher executes the role script without filtering.
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2001,7 +2001,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     ##### Prefill template with Memcache
 
     Save `run_p_pool.sh` on P0 and P1. Set the IP, interface, checkpoint
-    and MemCache paths for each Prefill container.
+    and Memcache paths for each Prefill container.
 
     ```shell
     #!/usr/bin/env bash
@@ -2099,10 +2099,10 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       }'
     ```
 
-    ##### Decode template with MemCache
+    ##### Decode template with Memcache
 
     Save `run_d_pool.sh` on D0 and D1. Set the node IP, interface,
-    checkpoint and MemCache paths for each Decode container.
+    checkpoint and Memcache paths for each Decode container.
 
     ```shell
     #!/usr/bin/env bash
@@ -2309,11 +2309,11 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
     Send the [functional verification requests](#6-functional-verification)
     to the pool proxy on port `28000`.
 
-    ##### Verify MemCache reuse across Prefill ranks
+    ##### Verify Memcache reuse across Prefill ranks
 
     The proxy on port `28000` can send two consecutive requests to P0
     when both Prefill ranks are idle. A local prefix-cache hit on P0
-    does not demonstrate that P1 can load the prefix from MemCache.
+    does not demonstrate that P1 can load the prefix from Memcache.
 
     On P0, start two temporary proxies in separate terminals. Run the
     proxy command above once per row with these four options replaced.
@@ -2331,7 +2331,7 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
        `http://127.0.0.1:28001/v1/completions`. Replace the short sample
        prompt with a new prompt that spans several cache blocks. Wait for
        the request to finish and confirm in the P0 logs that the prefix
-       was saved to MemCache.
+       was saved to Memcache.
     2. Record `vllm:ascend_store_load_get_keys_total` at
        `http://<PREFILL_NODE1_IP>:9082/metrics`. Send the same request
        to `http://127.0.0.1:28002/v1/completions`.

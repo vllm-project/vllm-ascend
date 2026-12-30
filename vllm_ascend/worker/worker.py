@@ -1391,6 +1391,10 @@ class NPUWorker(GPUWorker):
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
+    def _validate_profiler_config(self) -> None:
+        if self.profiler_config is not None and self.profiler_config.profiler not in (None, "torch"):
+            raise ValueError("Ascend supports only the torch NPU profiler.")
+
     def profile(
         self,
         is_start: bool = True,

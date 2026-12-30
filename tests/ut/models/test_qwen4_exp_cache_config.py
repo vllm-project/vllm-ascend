@@ -271,7 +271,7 @@ def test_qwen4_cache_admission_matches_unified_planner_allocation() -> None:
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
@@ -308,7 +308,7 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
@@ -991,6 +991,7 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
         ),
@@ -1420,6 +1421,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     )
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.decode_context_parallel_size = 2
+    config.parallel_config.max_dcp_size = 2
     config.attention_config.sparse_mla_prefill_workspace_factor = 5
     _, (main_group, compressed_group), _, caches = _allocate_qsa_composite_cache(
         monkeypatch, groups, config, qsa.AscendPCPQSACompressedKeyCache

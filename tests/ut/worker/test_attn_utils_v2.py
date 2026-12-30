@@ -1387,6 +1387,7 @@ def test_draft_layer_specs_keep_ownership_and_sequence_capacity(monkeypatch, is_
             tensor_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=2,
+            max_dcp_size=2,
         ),
         attention_config=AttentionConfig(indexer_kv_dtype="auto"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=128, sliding_window_cache_dtype=None),
