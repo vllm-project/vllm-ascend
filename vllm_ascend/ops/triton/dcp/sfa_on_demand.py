@@ -31,6 +31,14 @@ _WINDOW = 1 << 15
 _GROUP = 128
 
 
+def _check_outputs(outputs: tuple[torch.Tensor, ...], *inputs: torch.Tensor) -> None:
+    # Empty calls return before this check. Use allocation bases so views
+    # with different offsets still alias. Read-only inputs may share storage.
+    storage = {x.untyped_storage().data_ptr() for x in outputs}
+    if len(storage) != len(outputs) or any(x.untyped_storage().data_ptr() in storage for x in inputs):
+        raise ValueError("SFA DCP outputs must have separate storage")
+
+
 @triton.jit(do_not_specialize=["rows", "width", "row_stride", "table_stride", "table_rows", "table_cols", "num_pages"])
 def _mark_hits_kernel(
     topk_ptr,
@@ -123,6 +131,7 @@ def mark_hits_into_scratch(
     rows, width = topk.shape[0], topk.shape[-1]
     if not rows:
         return
+    _check_outputs((scratch,), topk, requests, visible, table)
     from vllm_ascend.ops.triton.dcp.sfa_dcp_mark import try_mark_hits
 
     init_device_properties_triton()
@@ -211,13 +220,6 @@ def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
         raise ValueError("Expected inclusive INT32 tile counts [D,ceil(L/2048)]")
 
 
-def _check_plan_outputs(first: torch.Tensor, second: torch.Tensor, *inputs: torch.Tensor) -> None:
-    # Include views starting at different offsets in the same allocation.
-    outputs = {first.untyped_storage().data_ptr(), second.untyped_storage().data_ptr()}
-    if len(outputs) != 2 or any(x.untyped_storage().data_ptr() in outputs for x in inputs):
-        raise ValueError("SFA DCP plan outputs must have separate storage")
-
-
 def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor) -> None:
     """Write inclusive 2048-row tile ends and one total per owner, counting each positive entry once."""
     _check_plan(mask, tile_ends)
@@ -228,7 +230,7 @@ def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: to
         or not owner_totals.is_contiguous()
     ):
         raise ValueError("Expected one contiguous INT32 total per owner")
-    _check_plan_outputs(tile_ends, owner_totals, mask)
+    _check_outputs((tile_ends, owner_totals), mask)
     _count_and_scan_kernel[(mask.shape[0],)](
         mask, tile_ends, owner_totals, mask.shape[1], tile_ends.shape[1], _SCAN_TILE, 4
     )
@@ -324,7 +326,7 @@ def build_slots(
         or any(x.device != mask.device or not x.is_contiguous() for x in (ids, local, dest))
     ):
         raise ValueError("Expected rank in [0,D), contiguous INT64 local slots [R] and INT32 destinations [D*R]")
-    _check_plan_outputs(local, dest, mask, tile_ends, ids)
+    _check_outputs((local, dest), mask, tile_ends, ids)
     init_device_properties_triton()
     tasks = tile_ends.numel()
     _build_slots_kernel[(min(tasks, get_vectorcore_num()),)](
@@ -537,6 +539,10 @@ def copy_kv(
         raise ValueError("Expected paged SFA fields, contiguous slot indices and matching DCP wire")
     if not slots.numel():
         return
+    if pack:
+        _check_outputs((wire,), slots, *fields)
+    else:
+        _check_outputs(fields, slots, wire)
     main = fields[0]
     rope = fields[1] if len(fields) == 2 else None
     init_device_properties_triton()

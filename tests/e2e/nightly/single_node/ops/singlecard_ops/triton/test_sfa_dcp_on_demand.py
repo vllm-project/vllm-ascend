@@ -29,7 +29,10 @@ def _require_triton_on_a3():
 @pytest.mark.parametrize("cols,width", [(328, 2048), (329, 2051), (6144, 4096), (8192, 2051), (8193, 4096)])
 def test_mark_union_and_sentinel(cols, width, monkeypatch):
     init_device_properties_triton()
-    copies = (get_vectorcore_num() + 7) // 8
+    # For 2048 columns only the first row of each group is sampled. The
+    # unsampled request and both odd partners must survive the filter.
+    cores = get_vectorcore_num()
+    copies = cores if width == 2048 else (cores + 7) // 8
     dispatch = []
     try_mark = sfa_dcp_mark.try_mark_hits
 
@@ -215,6 +218,30 @@ def test_invalid_owner_counts_and_layouts_are_rejected():
     for live in (-1, 7):
         with pytest.raises(ValueError):
             copy_kv(fields, dest.long(), wire, pack=True, field_major=True, owners=1, live=live)
+
+
+def test_mark_and_copy_reject_shared_storage_before_writing():
+    storage = torch.zeros(8 + 128 + 1, dtype=torch.int32, device="npu")
+    topk = storage[9:11].view(1, 2)
+    request = storage.new_zeros(1)
+    with pytest.raises(ValueError, match="separate storage"):
+        mark_hits_into_scratch(topk, request, request + 2, request.view(1, 1), 128, storage[8:])
+    assert not storage.cpu().any()
+
+    fields = tuple(torch.zeros((1, 128, 1, w), dtype=torch.bfloat16, device="npu") for w in (512, 64))
+    slots = torch.arange(6, dtype=torch.int32, device="npu")
+    wire = fields[0].flatten()[16 : 16 + 6 * 576].view(6, 1, 576)
+    wire.fill_(73)
+    before = [field.cpu() for field in fields]
+    with pytest.raises(ValueError, match="separate storage"):
+        copy_kv(fields, slots.long(), wire, pack=True, field_major=True, owners=1)
+    with pytest.raises(ValueError, match="separate storage"):
+        copy_kv(fields, slots, wire, pack=False, field_major=True, owners=2)
+    overlapping = (fields[0], fields[0][..., -64:])
+    with pytest.raises(ValueError, match="separate storage"):
+        copy_kv(overlapping, slots, wire.clone(), pack=False, field_major=True, owners=2)
+    for field, expected in zip(fields, before):
+        assert torch.equal(field.cpu(), expected)
 
 
 @pytest.mark.parametrize("owners", [2, 4, 8])

@@ -36,9 +36,7 @@ if tla is not None:
         programs,
         BATCH: tla.constexpr,
         PACK: tla.constexpr,
-        DENSE: tla.constexpr,
     ):
-        """Stage each wire plane once, then issue row or run copies at exact slot addresses."""
         with tla.scope.vector():
             indices = tla.alloc((BATCH,), tla.int64 if PACK else tla.int32)
             main = tla.alloc((BATCH * 512,), tla.bfloat16)
@@ -69,19 +67,9 @@ if tla is not None:
                         tla.subview(rope, (0,), (count * 64,)),
                     )
 
-                # Three pairs only choose the loop. Never assume that unseen
-                # interior slots are valid, consecutive, or even in order.
-                merge = False
-                if n > 2:
-                    left = tla.load_scalar(tla.subview(indices, (0,), (1,)))
-                    second = tla.load_scalar(tla.subview(indices, (1,), (1,)))
-                    mid = n >> 1
-                    prev = tla.load_scalar(tla.subview(indices, (mid - 1,), (1,)))
-                    center = tla.load_scalar(tla.subview(indices, (mid,), (1,)))
-                    penult = tla.load_scalar(tla.subview(indices, (n - 2,), (1,)))
-                    right = tla.load_scalar(tla.subview(indices, (n - 1,), (1,)))
-                    merge = (left + 1 == second) | (prev + 1 == center) | (penult + 1 == right)
-                if merge:
+                if n > 0:
+                    # Coalesce only verified runs. Even an interior swap or a
+                    # physical page gap must split an otherwise dense batch.
                     begin = start * 0
                     first = tla.load_scalar(tla.subview(indices, (0,), (1,)))
                     for i in range(1, n + 1):
@@ -90,52 +78,22 @@ if tla is not None:
                         valid = (first >= 0) & (first < capacity)
                         length = i - begin
                         adjacent = valid & (slot >= 0) & (slot < capacity) & (slot == first + length)
-                        if not DENSE:
-                            adjacent = adjacent & ((slot & 127) != 0)
-                        if (i == n) | (~adjacent):
+                        if (i == n) | (~adjacent) | ((slot & 127) == 0):
                             if valid:
-                                if DENSE:
-                                    main_offset = tla.cast(first, tla.int64) * 512
-                                    rope_offset = tla.cast(first, tla.int64) * 64
-                                else:
-                                    page = tla.cast(first >> 7, tla.int64)
-                                    main_offset = page * main_page + (first & 127) * 512
-                                    rope_offset = page * rope_page + (first & 127) * 64
-                                field_main = tla.view(main_ptr, (length * 512,), offsets=(main_offset,))
-                                field_rope = tla.view(rope_ptr, (length * 64,), offsets=(rope_offset,))
+                                page = tla.cast(first >> 7, tla.int64)
+                                row = first & 127
+                                src_main = tla.view(main_ptr, (length * 512,), offsets=(page * main_page + row * 512,))
+                                src_rope = tla.view(rope_ptr, (length * 64,), offsets=(page * rope_page + row * 64,))
                                 ub_main = tla.subview(main, (begin * 512,), (length * 512,))
                                 ub_rope = tla.subview(rope, (begin * 64,), (length * 64,))
                                 if PACK:
-                                    tla.load_gm_to_ub(field_main, ub_main)
-                                    tla.load_gm_to_ub(field_rope, ub_rope)
+                                    tla.load_gm_to_ub(src_main, ub_main)
+                                    tla.load_gm_to_ub(src_rope, ub_rope)
                                 else:
-                                    tla.store_ub_to_gm(ub_main, field_main)
-                                    tla.store_ub_to_gm(ub_rope, field_rope)
+                                    tla.store_ub_to_gm(ub_main, src_main)
+                                    tla.store_ub_to_gm(ub_rope, src_rope)
                             begin = i
                             first = slot
-                else:
-                    # Independent fixed-size transfers avoid dynamic DMA
-                    # lengths and loop-carried dependencies for sparse hits.
-                    for j in range(0, n):
-                        index = tla.load_scalar(tla.subview(indices, (j,), (1,)))
-                        if (index >= 0) & (index < capacity):
-                            if DENSE:
-                                main_row = tla.cast(index, tla.int64) * 512
-                                rope_row = tla.cast(index, tla.int64) * 64
-                            else:
-                                block = tla.cast(index >> 7, tla.int64)
-                                main_row = block * main_page + (index & 127) * 512
-                                rope_row = block * rope_page + (index & 127) * 64
-                            row_main = tla.view(main_ptr, (512,), offsets=(main_row,))
-                            row_rope = tla.view(rope_ptr, (64,), offsets=(rope_row,))
-                            buf_main = tla.subview(main, (j * 512,), (512,))
-                            buf_rope = tla.subview(rope, (j * 64,), (64,))
-                            if PACK:
-                                tla.load_gm_to_ub(row_main, buf_main)
-                                tla.load_gm_to_ub(row_rope, buf_rope)
-                            else:
-                                tla.store_ub_to_gm(buf_main, row_main)
-                                tla.store_ub_to_gm(buf_rope, row_rope)
                 if PACK:
                     tla.store_ub_to_gm(
                         tla.subview(main, (0,), (count * 512,)),
@@ -189,6 +147,5 @@ def try_copy_split(
         programs,
         _BATCH,
         pack,
-        main.is_contiguous() and rope.is_contiguous(),
     )
     return True
