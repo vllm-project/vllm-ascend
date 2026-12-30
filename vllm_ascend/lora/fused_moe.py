@@ -94,7 +94,7 @@ def prepare_lora_indices(
 def _permute_lora_indices(indices: torch.Tensor, reversed_permutation_mapping: torch.Tensor) -> torch.Tensor:
     # AllToAll dispatch keeps every routed row. The reverse map already gives
     # the destination of each slot, so there is no need to sort it for a gather.
-    destinations = reversed_permutation_mapping.reshape(-1).long()
+    destinations = reversed_permutation_mapping.reshape(-1).to(device=indices.device, dtype=torch.long)
     return indices.new_empty(destinations.shape).scatter_(0, destinations, indices)
 
 
