@@ -16,46 +16,9 @@ def routed_clamped_relu2(x, limit):
     return F.relu(clamped).square()
 
 
-def causal_conv(x, history, weight):
-    """Filter real tokens before expanding the Householder steps."""
-    inputs = torch.cat((history.T, x))
-    width = weight.size(1)
-    windows = inputs.unfold(0, width, 1)
-    output = (windows.float() * weight.float()).sum(-1)
-    return F.silu(output).to(x.dtype), inputs[1 - width :].T
-
-
-def batch_causal_conv(x, history, weight, num_decodes, prefill_offsets):
-    """Update raw token history. Prefill offsets are relative to the prefill suffix."""
-    output = torch.empty_like(x)
-    if num_decodes:
-        inputs = torch.cat((history[:num_decodes], x[:num_decodes, :, None]), dim=-1)
-        values = (inputs.float() * weight.float()).sum(-1)
-        output[:num_decodes] = F.silu(values)
-        history[:num_decodes].copy_(inputs[..., 1:])
-    for row, (start, end) in enumerate(zip(prefill_offsets, prefill_offsets[1:]), start=num_decodes):
-        span = slice(num_decodes + start, num_decodes + end)
-        values, tail = causal_conv(x[span], history[row], weight)
-        output[span] = values
-        history[row].copy_(tail)
-    return output
-
-
 def _normalize(x):
     x = x.float()
     return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
-
-
-def gdp_decode(q, k, v, log_decay, beta, state):
-    """One token per request. State is [requests, heads, value_dim, key_dim]."""
-    state = state * log_decay.exp()[..., None, None]
-    for step in range(k.size(2)):
-        key = _normalize(k[:, :, step])
-        prediction = (state * key.unsqueeze(-2)).sum(-1)
-        error = (v[:, :, step].float() - prediction) * beta[:, :, step, None]
-        state = state + error.unsqueeze(-1) * key.unsqueeze(-2)
-    output = (state * _normalize(q).unsqueeze(-2)).sum(-1) * (q.size(-1) ** -0.5)
-    return output.to(q.dtype), state
 
 
 def verify_gdp_window(q, k, v, decay, beta, state, width):
