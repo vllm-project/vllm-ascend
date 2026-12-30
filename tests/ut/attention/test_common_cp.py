@@ -12,6 +12,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     use_dcp_q_replicate,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestCommonCP(unittest.TestCase):
@@ -108,6 +109,8 @@ class TestDCPQReplicationConfig(unittest.TestCase):
             (True, None, 1, 1, "dense", False),
             (True, None, 2, 2, "dense", False),
             (True, None, 1, 2, "compressed", True),
+            (False, None, 1, 2, "sparse", False),
+            (False, None, 1, 2, "lora", False),
             *((True, legacy, 1, 2, model, False) for legacy in (None, True) for model in ("sparse", "lora")),
         ):
             with (
@@ -130,3 +133,17 @@ class TestDCPQReplicationConfig(unittest.TestCase):
                     lora_config=object() if model == "lora" else None,
                 )
                 self.assertIs(use_dcp_q_replicate(config), expected)
+                if not vllm_version_is("0.36.0") and dcp == 2 and pcp == 1:
+                    from vllm.config import ParallelGroup
+
+                    for q_tp in (1, 2):
+                        parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] = q_tp
+                        with patch.object(
+                            common_cp, "get_tp_group", return_value=SimpleNamespace(world_size=q_tp)
+                        ) as get_tp:
+                            if model in ("sparse", "lora"):
+                                self.assertFalse(use_dcp_q_replicate(config))
+                                get_tp.assert_not_called()
+                            else:
+                                self.assertIs(use_dcp_q_replicate(config), q_tp == 1)
+                                get_tp.assert_called_once_with(ParallelGroup.Q_PROJ)

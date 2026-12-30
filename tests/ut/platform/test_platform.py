@@ -138,6 +138,7 @@ def _dcp_kv_transfer_config(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            max_dcp_size=dcp_size,
             pipeline_parallel_size=1,
             cp_kv_cache_interleave_size=1 if interleave is None else interleave,
             dcp_kv_cache_interleave_size=legacy_interleave,
@@ -172,6 +173,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     worker.vllm_config.cache_config.block_size = 384
     draft_parallel_config = deepcopy(worker.vllm_config.parallel_config)
     draft_parallel_config.decode_context_parallel_size = draft_dcp_size
+    draft_parallel_config.max_dcp_size = draft_dcp_size
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(
             vllm_config=deepcopy(worker.vllm_config),
@@ -1585,7 +1587,17 @@ class TestNPUPlatform(TestBase):
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_without_parser(self, mock_quant_config, mock_adapt_patch):
-        self.platform.pre_register_and_update(None)
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP, GlmMoeDsaForCausalLM
+
+        arch = "GlmMoeDsaForCausalLM"
+        with patch.dict(MODELS_CONFIG_MAP, {arch: GlmMoeDsaForCausalLM}):
+            self.platform.pre_register_and_update(None)
+            if vllm_version_is("0.36.0"):
+                self.assertIs(MODELS_CONFIG_MAP[arch], GlmMoeDsaForCausalLM)
+            else:
+                from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
+                self.assertIs(MODELS_CONFIG_MAP[arch], AscendGlmMoeDsaConfig)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
 

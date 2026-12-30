@@ -25,6 +25,8 @@ AscendMergedColumnParallelLinear, AscendMergedColumnParallelLinear,
 AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn as nn
 from torch.nn.parameter import Parameter
@@ -58,8 +60,12 @@ from vllm_ascend.utils import (
     _should_trans_nz,
     is_internal_npu_format,
     maybe_trans_nz,
+    vllm_version_is,
 )
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelGroup
 
 
 def unquantized_gemm(
@@ -226,7 +232,15 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: "ParallelGroup | None" = None,
     ):
+        if not vllm_version_is("0.36.0") and parallel_group is not None and not disable_tp:
+            from vllm.distributed import get_tp_group_override
+
+            # Llama and Qwen3 pass Q_PROJ even for regular TP. A smaller QKV
+            # group requires upstream FlashAttention's replicated-query layout.
+            if get_tp_group_override(parallel_group) is not None:
+                raise ValueError("-tp.q_proj is not supported by Ascend QKV attention.")
         self.v_head_size = v_head_size if v_head_size is not None else head_size
         self.custom_op, _, tp_size = get_parallel_op(disable_tp, prefix, self, "column")
         # TODO(realliujiaxu): Replace the initialization code below with super().__init__ after

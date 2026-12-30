@@ -108,9 +108,12 @@ def _rank_segments(batch, world, *, decode_sharded=False, dcp=1):
         return None
     manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=decode_sharded, dcp_world_size=dcp)
     prefilling = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
-    segments, _ = manager._build_batch_layout(
+    _, counts = manager._build_batch_layout(
         batch.num_scheduled_tokens, batch.num_computed_tokens_np, prefilling, batch.query_start_loc_np
     )
+    segments = manager._segments_by_rank
+    assert segments is not None
+    assert [sum(s.num_tokens for s in rank) for rank in segments] == counts
     return segments
 
 

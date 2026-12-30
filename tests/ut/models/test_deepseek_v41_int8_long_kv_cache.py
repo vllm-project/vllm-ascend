@@ -258,6 +258,7 @@ def _plan_int8_long_kv(pcp, tp):
             pipeline_parallel_size=1,
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             tensor_parallel_size=tp,
         ),
         cache_config=CacheConfig(prefix_cache_retention_interval=None),

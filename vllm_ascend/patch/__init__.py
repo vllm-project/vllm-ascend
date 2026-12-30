@@ -266,8 +266,8 @@
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes
 #       a routing-result contract for IDs already mapped by the backend.
-#       Select an Ascend MoE config for non-gated ReLU-squared experts until
-#       upstream permits this activation through its platform validation.
+#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
+#       Remove that override when the release supports the platform hook in vLLM #78471.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend-specific MoE runner integration.
 #    Future Plan:
