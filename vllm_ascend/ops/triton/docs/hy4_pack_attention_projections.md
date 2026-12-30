@@ -15,6 +15,7 @@ Public host interfaces, including optional defaults and keyword-only controls:
 ```text
 pack_attention_projections(query, kv, rope_dim)
 pack_decode_rotary_inputs(query, key)
+pack_prolog_qk(q, kv)
 ```
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
@@ -23,12 +24,14 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | --- | --- | --- | --- | --- |
 | query | Input | Prefill [T,H,D_nope+R], or Decode rotary [T,H,64] | Floating / BF16 for Decode fusion | ND; Decode source strides passed |
 | kv, key | Input | Prefill [T,D_latent+R], or Decode rotary [T,64] | Floating / matching BF16 for Decode | ND |
+| q, kv (Prolog) | Input | Absorbed query and scratch KV with split rotary halves | BF16 | [T,64,576], [T,576], unit last stride |
+| pack_prolog_qk result | Output | Fresh query and key with interleaved rotary pairs | BF16 | [T,64,576], [T,64] |
 | rope_dim | Attribute | Trailing rotary field width | Host int | N/A |
 | return | Output | Four fresh Prefill fields; two packed Decode rotary fields, or None when Decode fusion is ineligible | Input dtypes / tuple / None | Native contiguous field layouts |
 
 ## Constraints
 
-Prefill expects dense projection storage and positive compatible split widths. Decode requires matching NPU BF16 Q/K, nonempty rows, 64 rotary channels, head count within the wrapper constant, matching devices and both source views noncontiguous. Ineligible Decode inputs return None, preserving caller-managed aliases/copies. It deliberately does not repack latent/non-rotary views or change RMSNorm strides. Inputs are read-only.
+Prefill expects dense projection storage and positive compatible split widths. The separate pack_decode_rotary_inputs path requires matching NPU BF16 Q/K, nonempty rows, 64 rotary channels, head count within the wrapper constant, matching devices and both source views noncontiguous. Ineligible Decode inputs return None, preserving caller-managed aliases/copies. It deliberately does not repack latent/non-rotary views or change RMSNorm strides. Inputs are read-only.
 
 ### JIT specialization and graph lifetime
 
@@ -36,6 +39,7 @@ Prefill expects dense projection storage and positive compatible split widths. D
 | --- | --- | --- |
 | `_split_rope_projection` | `MAIN`, `ROPE`, `BLOCK` | `triton.jit` |
 | `_pack_attention_projections` | `HEADS`, `NOPE`, `LATENT`, `ROPE`, `Q_TILE`, `KV_TILE` | `triton.jit(do_not_specialize=['rows', 'q_programs'])` |
+| `_pack_prolog_qk` | `Q_ROW`, `Q_HEAD`, `K_ROW` | `triton.jit` |
 | `_pack_decode_rotary_inputs` | `ROWS`, `HEADS`, `WIDTH`, `Q_ROW`, `Q_HEAD`, `Q_COL`, `K_ROW`, `K_COL`, `HEAD_BLOCK` | `triton.jit` |
 
 Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
@@ -50,7 +54,11 @@ There is no new standalone warmup registration in this file. Use the same public
 
 ## Test Cases
 
-Standalone NPU coverage: N/A; this module has no separately named single-operator nightly test in this PR. The model-level CPU tests below exercise host dispatch/composition, not the Triton arithmetic. Hardware qualification for every exported entry therefore remains a gap; do not treat this document or a passing CPU test as a new operator-accuracy result.
+The SWA Decode caller in [QuantMLAProlog](../../../models/hy_v4_flash/quant_mla_prolog.py) uses split rotary halves internally and adjacent pairs at the attention boundary. Compare both layouts against CPU indexing on A5:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_model.py -k swa_prolog_mrope_layout
+```
 
 Host/model regression entry:
 
@@ -58,4 +66,8 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+## Example
+
+```python
+query, key = pack_prolog_qk(q, kv)
+```

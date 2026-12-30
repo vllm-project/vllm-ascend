@@ -14,7 +14,7 @@ Public host interfaces, including optional defaults and keyword-only controls:
 
 ```text
 mrope_channel_bits(section)
-gather_mrope_factors(cache, positions, channel_bits)
+gather_mrope_factors(cache, positions, channel_bits, *, prolog=False)
 ```
 
 The table groups parameters shared by the interfaces above; a parameter belongs only to the signatures that declare it. Private JIT arguments are implementation details, not additional host API parameters.
@@ -26,7 +26,8 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 | channel_bits | Attribute | Height/width selection masks returned by mrope_channel_bits | Pair of host ints | N/A |
 | section | Attribute | Three multiaxis section sizes | Tuple of ints | N/A |
 | linear, req, is_prefill, row, absolute, delta, mask, use_table | Input/Attribute | Device-helper request/position sources and validity flags | Device expressions/pointers | Triton helper arguments |
-| return from gather_mrope_factors | Output | Cosine/sine pair with each tensor [1,T,1,64] | Cache floating dtype | Contiguous ND |
+| prolog | Attribute | Select repeated halves for SWA Decode instead of adjacent pairs | bool | N/A |
+| return from gather_mrope_factors | Output | Cosine/sine pair with each tensor [T,64] for Prolog or [1,T,1,64] otherwise | Cache floating dtype | Contiguous ND |
 
 ## Constraints
 
@@ -38,7 +39,7 @@ Rotary width is fixed at 64; channel bit masks cover 32 rotary pairs. Position I
 | --- | --- | --- |
 | `has_prefill_rope_row` | N/A; device helper | `triton.jit` |
 | `prefill_rope_position` | N/A; device helper | `triton.jit` |
-| `_gather_mrope_factors` | `POS_SIZE`, `POS_AXIS`, `POS_ROW`, `HEIGHT_BITS`, `WIDTH_BITS`, `BLOCK` | `triton.jit(do_not_specialize=['rows'])` |
+| `_gather_mrope_factors` | `POS_SIZE`, `POS_AXIS`, `POS_ROW`, `HEIGHT_BITS`, `WIDTH_BITS`, `BLOCK`, `PROLOG` | `triton.jit(do_not_specialize=['rows'])` |
 
 Tensor pointer dtypes, optional-Tensor presence and effective compiler options also contribute to compilation. Runtime scalar alignment/value classes retain Triton's normal behavior unless explicitly suppressed by the decorators above. A grid change alone is not a new specialization; dimensions/strides passed as constexpr are. Source/compiler changes invalidate old cached artifacts. N/A for observed cold-compile counts: no new measurement was made for this documentation patch.
 
@@ -52,7 +53,11 @@ There is no new standalone warmup registration in this file. Use the same public
 
 ## Test Cases
 
-Standalone NPU coverage: N/A; this module has no separately named single-operator nightly test in this PR. The model-level CPU tests below exercise host dispatch/composition, not the Triton arithmetic. Hardware qualification for every exported entry therefore remains a gap; do not treat this document or a passing CPU test as a new operator-accuracy result.
+The SWA Decode caller in [QuantMLAProlog](../../../models/hy_v4_flash/quant_mla_prolog.py) uses split rotary halves internally and adjacent pairs at the attention boundary. Compare both layouts against CPU indexing on A5:
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_native_model.py -k swa_prolog_mrope_layout
+```
 
 Host/model regression entry:
 
@@ -60,4 +65,8 @@ Host/model regression entry:
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/models/test_hy_v4_flash.py
 ```
 
-Model accuracy, throughput and ITL: N/A for this documentation change. Operator/CPU checks do not establish an end-to-end score or a performance improvement. Retained integration evidence and its scope are described in [the overview](hy4_flash_cache.md).
+## Example
+
+```python
+cos, sin = gather_mrope_factors(cache, positions, mrope_channel_bits((12, 10, 10)), prolog=True)
+```

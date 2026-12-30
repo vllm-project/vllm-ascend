@@ -1,0 +1,9 @@
+pr: 28002
+entries:
+  - category: performance
+    text: >-
+      HY4 Flash on Ascend 950DT now applies rotary embeddings during sliding-window
+      attention projection for MXFP8 graph decoding. In a single-layer graph replay
+      with 48 tokens, median projection and rotation time fell from 48.27 to 38.14
+      microseconds (21.0%) and to 34.80 microseconds (27.9%) when reusing rotation
+      factors across layers.

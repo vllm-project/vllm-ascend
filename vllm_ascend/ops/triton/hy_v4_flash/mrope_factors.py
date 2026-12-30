@@ -37,15 +37,19 @@ def _gather_mrope_factors(
     HEIGHT_BITS: tl.constexpr,
     WIDTH_BITS: tl.constexpr,
     BLOCK: tl.constexpr,
+    PROLOG: tl.constexpr,
 ):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     lane = tl.arange(0, 64)
-    channel = lane // 2
+    # Prolog rotates split halves, while prefill rotates adjacent pairs.
+    channel = lane % 32 if PROLOG else lane // 2
     hbits = tl.full((), HEIGHT_BITS, tl.uint32)
     wbits = tl.full((), WIDTH_BITS, tl.uint32)
     axis = ((hbits >> channel) & 1) + 2 * ((wbits >> channel) & 1)
     position = tl.load(positions + axis[None, :] * POS_AXIS + row[:, None] * POS_ROW, row[:, None] < rows, other=0)
     position = tl.where(position < 0, position + POS_SIZE, position).to(tl.int32)
+    if PROLOG:
+        position = tl.where((position >= 0) & (position < POS_SIZE), position, 0)
     index = position * 64 + channel[None, :]
     cos = tl.load(cache + index, row[:, None] < rows, other=0)
     sin = tl.load(cache + index + 32, row[:, None] < rows, other=0)
@@ -58,7 +62,8 @@ def mrope_channel_bits(section):
     return tuple(sum(1 << col for col in range(32) if col % 3 == axis and col < section[axis] * 3) for axis in (1, 2))
 
 
-def gather_mrope_factors(cache, positions, channel_bits):
+def gather_mrope_factors(cache, positions, channel_bits, *, prolog=False):
+    """Gather adjacent pairs for prefill or repeated halves for SWA Prolog."""
     rows = positions.shape[1]
     cosine = torch.empty((1, rows, 1, 64), dtype=cache.dtype, device=cache.device)
     sine = torch.empty_like(cosine)
@@ -73,5 +78,8 @@ def gather_mrope_factors(cache, positions, channel_bits):
         *positions.stride(),
         *channel_bits,
         block,
+        prolog,
     )
+    if prolog:
+        return cosine.view(rows, 64), sine.view(rows, 64)
     return cosine, sine

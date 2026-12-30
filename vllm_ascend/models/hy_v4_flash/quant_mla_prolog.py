@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fuse HY4 SWA decode projections and leave rotary and C8 writes to the normal path."""
+"""Fuse HY4 SWA decode projections and optional MRoPE before the normal C8 write."""
 
 import torch
 import torch_npu
+from vllm.forward_context import get_forward_context
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.logger import init_logger_ascend
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
@@ -76,7 +78,37 @@ def prepare(layer, previous=None):
     )
 
 
-def project(layer, hidden):
+def prolog_factors(rope, hidden, positions):
+    """Share MRoPE factors only within one forward and one NPU stream."""
+    if (
+        not HAS_TRITON
+        or positions.shape != (3, hidden.shape[0])
+        or positions.dtype != torch.int64
+        or positions.device != hidden.device
+        or not getattr(rope, "mrope_interleaved", False)
+        or rope.is_neox_style
+        or rope.rotary_dim != 64
+        or rope.head_size != 64
+        or not rope.mrope_section
+    ):
+        return None
+    table = rope._match_cos_sin_cache_dtype(hidden)
+    if table.ndim != 2 or table.shape[1] != 64 or not table.is_contiguous():
+        return None
+
+    from vllm_ascend.ops.triton.hy_v4_flash.mrope_factors import gather_mrope_factors, mrope_channel_bits
+
+    cache = get_forward_context().additional_kwargs.setdefault("hy4_swa_mrope", {})
+    key = (id(table), id(positions), tuple(rope.mrope_section), torch.npu.current_stream(hidden.device).npu_stream)
+    if key not in cache:
+        factors = gather_mrope_factors(table, positions, mrope_channel_bits(rope.mrope_section), prolog=True)
+        # Retain the inputs so Python cannot recycle their identities in this forward.
+        cache[key] = (table, positions, factors)
+    return cache[key][2]
+
+
+def project(layer, hidden, factors=None):
+    """Return a complete query and no separate Q_pe when Prolog applies MRoPE."""
     state = layer._hy4_quant_prolog
     n = hidden.shape[0]
     x, scale = torch_npu.npu_dynamic_mx_quant(hidden.contiguous(), dst_type=torch.float8_e4m3fn, scale_alg=0)
@@ -92,9 +124,16 @@ def project(layer, hidden):
         state["slots"][:n],
         1,
         0,
-        rope_mode=0,
+        rope_mode=1 if factors is not None else 0,
+        rope_cos=factors[0] if factors is not None else None,
+        rope_sin=factors[1] if factors is not None else None,
         return_qr=False,
         norm_eps=state["eps"],
     )
     kv = state["cache"].reshape(-1, 576)[:n]
+    if factors is not None:
+        from vllm_ascend.ops.triton.hy_v4_flash.pack_attention_projections import pack_prolog_qk
+
+        query, key = pack_prolog_qk(q, kv)
+        return query, None, kv[:, :512], key
     return q[:, :, :512], q[:, :, 512:], kv[:, :512], kv[:, 512:]
