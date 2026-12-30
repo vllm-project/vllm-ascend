@@ -11,6 +11,8 @@ FULL decode graphs sized for both the 16-token draft forward and the
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from vllm import SamplingParams
 from vllm.v1.metrics.reader import Counter, Vector
@@ -50,7 +52,7 @@ EXPECTED_BOXED_ANSWERS = ("18", "380", "240", "5")
 
 # Same shape as the online deployment on one A5 device, with the sequence
 # length and token budget bounded for CI.
-RUNNER_KWARGS = dict(
+RUNNER_KWARGS: dict[str, Any] = dict(
     dtype="bfloat16",
     block_size=128,
     max_model_len=2048,
@@ -83,7 +85,6 @@ def test_dflash_megatree_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
     # flat list[dict] as one multi-turn conversation instead of requests.
     prompts = [[{"role": "user", "content": prompt}] for prompt in PROMPTS]
     sampling_params = SamplingParams(temperature=0, max_tokens=256)
-    chat_kwargs = {"chat_template_kwargs": {"enable_thinking": False}}
 
     with VllmRunner(
         TARGET_MODEL,
@@ -96,14 +97,16 @@ def test_dflash_megatree_acceptance(monkeypatch: pytest.MonkeyPatch) -> None:
         additional_config={"tree_spec_config": {"budget": TREE_BUDGET, "candidate_size": 64}},
         **RUNNER_KWARGS,
     ) as runner:
-        outputs = runner.model.chat(prompts, sampling_params, **chat_kwargs)
+        outputs = runner.model.chat(
+            prompts, sampling_params, chat_template_kwargs={"enable_thinking": False}
+        )
         metrics = runner.model.get_metrics()
 
     for output, expected in zip(outputs, EXPECTED_BOXED_ANSWERS):
         assert f"\\boxed{{{expected}}}" in output.outputs[0].text
 
-    num_drafts = 0
-    num_accepted_tokens = 0
+    num_drafts: float = 0.0
+    num_accepted_tokens: float = 0.0
     accepted_per_pos = [0] * NUM_SPECULATIVE_TOKENS
     for metric in metrics:
         if metric.name == "vllm:spec_decode_num_drafts":
