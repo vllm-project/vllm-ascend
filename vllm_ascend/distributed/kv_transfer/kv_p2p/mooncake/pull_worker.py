@@ -47,6 +47,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadata,
     MooncakeTransferMetadataGroups,
     ReqMeta,
+    validate_ml4_flashmla,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
@@ -434,6 +435,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         one outer entry per required remote head/TP piece and one inner list of
         replica candidates (DCP=1) or participating DCP shards (DCP>1).
         """
+        validate_ml4_flashmla(self.local_metadata, remote_metadata)
         if remote_metadata.use_kv_pp and (
             remote_metadata.dcp_size != 1
             or any(size > 1 for pp in remote_metadata.metadata_by_pp_rank.values() for size in pp.layer_dcp_sizes)

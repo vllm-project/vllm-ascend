@@ -52,6 +52,9 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
     nhd_layers: tuple[str, ...] = ()
+    # Empty for the existing protocol. A non-empty tuple identifies the
+    # checked BF16 [128, 1, 512 + 64] token-interleaved DSpARK pages.
+    ml4_flashmla_layers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -93,6 +96,14 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
                         f"Mooncake transfer metadata for layer {layer_name!r} "
                         f"has {len(values)} {field_name}, expected {num_addrs}."
                     )
+
+
+def validate_ml4_flashmla(local: MooncakeTransferMetadata, remote: "MooncakeTransferMetadataGroups") -> None:
+    # This opt-in has PP=1 and identical draft ownership on each rank.
+    expected = local.ml4_flashmla_layers
+    actual = {rank: pp.ml4_flashmla_layers for rank, pp in remote.metadata_by_pp_rank.items()}
+    if (expected or any(actual.values())) and actual != {0: expected}:
+        raise ValueError(f"Mooncake ML4 FlashMLA layout mismatch: local={expected}, remote={actual}")
 
 
 @dataclass(frozen=True)
@@ -137,6 +148,7 @@ class MooncakePPTransferMetadata:
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
     nhd_layers: tuple[str, ...] = ()
+    ml4_flashmla_layers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)

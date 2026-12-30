@@ -362,6 +362,8 @@ class MemcacheBackend(Backend):
         use_hybrid: bool,
         grouped_block_size: list[int],
     ) -> LayerwiseKeyBuilder:
+        from vllm_ascend.core.ml4_flashmla_pool import ML4_POOL_LAYOUT, ml4_pool_requested
+
         num_groups = len(grouped_block_size)
         parallel = vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
@@ -394,6 +396,11 @@ class MemcacheBackend(Backend):
             else ""
         )
         namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
+
+        # The scheduler and workers must never reuse equal-size FIA objects.
+        # LayerwiseKeyBuilder applies this to lookups, full keys and partial saves.
+        if ml4_pool_requested(vllm_config):
+            namespace = f"{namespace}:{ML4_POOL_LAYOUT}" if namespace else ML4_POOL_LAYOUT
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
