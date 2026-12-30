@@ -1,25 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3 P/D adapter for FlashInfer Ascend #242.
-
-The paired path preserves E8M0 scales through PCP and Mooncake. The
-standalone legacy adapter still converts to native C8. Use local output
-slots until the connector wait and the ordered PCP gather are complete.
-"""
+"""Project into rank-local MX buffers before the standard PCP gather and cache write."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.flashinfer_qli import is_glm53
-
 _MAX_ROWS = 4096
 
 
 def _fallback(reason):
-    logger.info_once("GLM53 QLIProlog242 fallback: %s", reason, scope="process")
+    logger.info_once("GLM53 QLIProlog fallback: %s", reason, scope="process")
     return None
 
 
@@ -32,7 +26,7 @@ def _nd(t):
 
 
 def _pack_q(weight):
-    # Ascend stores [K,N] (possibly ACL_FORMAT_FRACTAL_NZ). #242 expects a
+    # Ascend stores [K,N] (possibly ACL_FORMAT_FRACTAL_NZ). QLIProlog expects a
     # contiguous ND tensor with explicit [N/32,K/16,16,32] tile axes.
     return (
         _nd(weight)
@@ -45,7 +39,7 @@ def _pack_q(weight):
 
 
 def _rope_hadamard(had):
-    # Native non-NeoX Triton stores [lo0,hi0,lo1,hi1,...]. #242 produces
+    # Native non-NeoX Triton stores [lo0,hi0,lo1,hi1,...]. QLIProlog produces
     # [lo0,...,lo31,hi0,...,hi31]. Fold the inverse permutation into H.
     return torch.cat((had[:64:2], had[1:64:2], had[64:]), dim=0).contiguous()
 
@@ -64,18 +58,10 @@ def _signature(layer):
     )
 
 
-def prepare(layer, vc, *, pcp_overlap=False):
+def prepare(layer, vc):
     mc, pc = vc.model_config, vc.parallel_config
-    hf = mc.hf_text_config
-    transfer = getattr(vc, "kv_transfer_config", None)
-    direct = layer._mx_cache
-    if direct and getattr(hf, "model_type", None) != "glm_moe_dsa":
-        target = getattr(getattr(vc, "speculative_config", None), "target_model_config", None)
-        hf = getattr(target, "hf_text_config", hf)
     if (
-        not is_glm53(hf)
-        or (not direct and (not mc.enforce_eager or getattr(transfer, "is_kv_consumer", False)))
-        or mc.dtype != torch.bfloat16
+        mc.dtype != torch.bfloat16
         or getattr(mc, "enable_sleep_mode", False)
         or vc.lora_config is not None
         or pc.decode_context_parallel_size != 1
@@ -84,7 +70,7 @@ def prepare(layer, vc, *, pcp_overlap=False):
         or not layer.enable_sparse_li_c8
         or layer.enable_sparse_li_c4
         or layer.c8_k_cache_dtype != torch.float8_e4m3fn
-        or layer.c8_k_scale_cache_dtype != (torch.float8_e8m0fnu if direct else torch.float32)
+        or layer.c8_k_scale_cache_dtype != torch.float8_e8m0fnu
         or (layer.n_head, layer.head_dim, layer.qk_rope_head_dim, layer.q_lora_rank, layer.topk_tokens)
         != (32, 128, 64, 2048, 2048)
     ):
@@ -114,22 +100,9 @@ def prepare(layer, vc, *, pcp_overlap=False):
         or layer.q_hadamard.dtype != torch.bfloat16
     ):
         return _fallback("projection, LayerNorm or MX scale layout")
-    try:
-        from catlass import tla  # noqa: F401
-        from flashinfer import config
-        from flashinfer.glm_v5 import qli_prolog
-    except (ImportError, OSError, AttributeError) as exc:
-        return _fallback(str(exc))
-    if config.jit_disabled():
-        return _fallback("FlashInfer JIT is disabled")
-    bridge = _prepare(layer, qli_prolog)
-    bridge.pcp_overlap = (
-        pcp_overlap
-        and getattr(pc, "prefill_context_parallel_size", 1) == 8
-        and getattr(pc, "tensor_parallel_size", 1) == 1
-        and not getattr(transfer, "is_kv_consumer", False)
-    )
-    return bridge
+    from flashinfer.glm_v5 import qli_prolog
+
+    return _prepare(layer, qli_prolog)
 
 
 def _prepare(layer, op):
@@ -138,12 +111,6 @@ def _prepare(layer, op):
     if wk.shape == (160, 6144):
         wk = wk.t()
     ln = layer.k_norm
-    # E8M0 is an unsigned biased exponent, including code zero = 2**-127.
-    scales = None
-    if not layer._mx_cache:
-        scales = torch.tensor(
-            [2.0 ** (i - 127) for i in range(255)] + [math.nan], dtype=torch.float32, device="cpu"
-        ).to(dev)
     return Adapter(
         op,
         _signature(layer),
@@ -155,13 +122,12 @@ def _prepare(layer, op):
         float(ln.eps),
         _rope_hadamard(layer.q_hadamard),
         torch.arange(_MAX_ROWS, device=dev, dtype=torch.int32),
-        scales,
     )
 
 
 @dataclass
 class Adapter:
-    op: object
+    op: Callable
     sources: tuple
     wk: torch.Tensor
     wq: torch.Tensor
@@ -171,60 +137,6 @@ class Adapter:
     eps: float
     hadamard: torch.Tensor
     slots: torch.Tensor
-    scales: torch.Tensor | None
-    pcp_overlap: bool = False
-
-    def can_stage(self, layer, hidden, k_hidden, metadata):
-        # Only the fresh FI plan can supply MX Q. Keep mixed decode, empty
-        # ranks and unsupported indexers on their regular forward path.
-        if (
-            not self.pcp_overlap
-            or metadata is None
-            or hidden is not k_hidden
-            or getattr(metadata, "flashinfer_qli_plan", None) is None
-            or not metadata.pcp_partitioned
-            or metadata.num_decode_tokens
-            or not 0 < metadata.num_actual_tokens <= hidden.shape[0] <= _MAX_ROWS
-            or metadata.slot_mapping.shape[0] <= hidden.shape[0]
-            or metadata.kv_gather_block_ids is not None
-            or getattr(metadata, "topk_selector", None) is not None
-            or layer.pcp_size != 8
-            or not layer.enable_sparse_li_c8
-            or layer.enable_sparse_li_c4
-        ):
-            return False
-        stream, fuse_cache, fuse_store = layer._select_execution_paths(k_hidden, metadata, True)
-        return stream is None and not fuse_cache and not fuse_store
-
-    def stage_pcp(self, layer, hidden, q_c, k_hidden, metadata, packed, group, gather, scatter):
-        # All three collectives retain their original order and byte layouts.
-        # No pending work or activation is stored on the module or shared metadata.
-        gathered, main_work = gather(packed, group)
-        try:
-            projected = self.run(layer, hidden, q_c, k_hidden, metadata)
-        finally:
-            if main_work is not None:
-                main_work.wait()
-        if projected is None:
-            scatter(gathered)
-            return None
-        _, key, scale, _ = projected
-        pending = layer._gather_cache_inputs(key, scale, metadata)
-        try:
-            scatter(gathered)
-        finally:
-            # finish() owns send buffers and waits for both K and scale.
-            ready = pending() if callable(pending) else pending
-        logger.info_once("GLM53 QLIProlog PCP overlap: main KV / QK, index KV / scatter", scope="process")
-        return projected, ready
-
-    def c8(self, codes, mx):
-        """Re-encode one 128-wide C8 row from four independent MX scales."""
-        if self.scales is None:
-            raise RuntimeError("C8 conversion is disabled for the MX cache")
-        scales = self.scales.index_select(0, mx.view(torch.uint8).reshape(-1).long())
-        values = codes.reshape(-1, 32).float().mul_(scales.view(-1, 1)).reshape(-1, 128)
-        return torch_npu.npu_dynamic_quant(values.to(torch.bfloat16), dst_type=torch.float8_e4m3fn)
 
     def run(self, layer, hidden, q_c, k_hidden, metadata):
         t = hidden.shape[0]
@@ -234,12 +146,10 @@ class Adapter:
             or len(q_c) != 2
             or not 1 <= metadata.num_actual_tokens <= t <= _MAX_ROWS
             or metadata.kv_gather_block_ids is not None
-            or getattr(metadata, "topk_selector", None) is not None
             or hidden.shape != (t, 6144)
             or hidden.dtype != torch.bfloat16
             or hidden.device != self.wq.device
             or self.sources != _signature(layer)
-            or (not layer._mx_cache and hidden.device.type == "npu" and torch.npu.is_current_stream_capturing())
         ):
             return _fallback("unsupported rows, activation, graph or changed weights")
         q, sq = q_c
@@ -283,19 +193,5 @@ class Adapter:
             or weights.shape != (t, 32)
             or weights.dtype != torch.float32
         ):
-            raise RuntimeError("Unexpected FlashInfer #242 outputs")
-        if layer._mx_cache:
-            logger.info_once("GLM53 QLIProlog242 direct MX cache", scope="process")
-            return (
-                (query, sq, query.shape),
-                key.view(torch.float8_e4m3fn),
-                sk.view(torch.float8_e8m0fnu).view(t, 2, 2),
-                weights,
-            )
-        k, k_scale = self.c8(key.view(torch.float8_e4m3fn), sk)
-        shape = query.shape
-        mx = getattr(metadata, "flashinfer_qli_plan", None) is not None
-        if not mx:
-            query, sq = self.c8(query, sq)
-        logger.info_once("GLM53 QLIProlog242 hit role=P direct_mx_query=%s", mx, scope="process")
-        return (query, sq, shape), k, k_scale.view(t, 1), weights
+            raise RuntimeError("Unexpected FlashInfer QLIProlog outputs")
+        return query, sq, key.view(torch.float8_e4m3fn), sk.view(torch.float8_e8m0fnu), weights

@@ -4,12 +4,13 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 
-from vllm_ascend.attention import glm53_mx_indexer as mx
+from vllm_ascend.models.glm53 import mx_cache as mx
+from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
 
 pytestmark = pytest.mark.cpu_test
 
@@ -23,7 +24,7 @@ def test_store_preserves_four_scale_bytes_and_shared_page_stride():
     # Each physical page holds 128 keys followed by their four-byte scales.
     slab = torch.empty((2, 128 * (128 + 4)), dtype=torch.uint8)
     keys = slab[:, : 128 * 128].view(2, 128, 1, 128).view(mx.FP8)
-    scales = slab[:, 128 * 128 :].view(2, 128, 1, 2, 2).view(mx.MX)
+    scales = slab[:, 128 * 128 :].view(2, 128, 1, 4).view(mx.MX)
     bits = torch.tensor([[0, 1, 127, 254], [128, 129, 130, 131]], dtype=torch.uint8)
     slots = torch.tensor([2, 129])
     k = torch.empty((2, 128), dtype=mx.FP8)
@@ -48,14 +49,15 @@ def test_prefill_chunk_preserves_causal_context_and_padding(monkeypatch):
         query_start_loc=cu, actual_seq_lengths_key=torch.tensor([5000]), block_table=pages, num_actual_tokens=4097
     )
     common = SimpleNamespace(query_start_loc_cpu=cu, num_input_tokens=4098)
-    plan = _plans(decode=False).build("prefill", common, meta, short_prefill=False)
+    plan = _plans(decode=False).build("prefill", common, meta)
     query = torch.empty((4098, 32, 128), dtype=mx.FP8)
     sq = torch.empty((4098, 32, 2, 2), dtype=mx.MX)
-    cache = torch.empty((40, 128, 1, 128), dtype=mx.FP8), torch.empty((40, 128, 1, 2, 2), dtype=mx.MX)
+    cache = torch.empty((40, 128, 1, 128), dtype=mx.FP8), torch.empty((40, 128, 1, 4), dtype=mx.MX)
     calls = []
 
     def select(q, key, weights, q_scale, k_scale, offsets, used, table, *, topk):
-        assert key is cache[0] and k_scale is cache[1] and torch.equal(table, pages)
+        assert key is cache[0] and torch.equal(table, pages)
+        assert k_scale.shape == (40, 128, 1, 2, 2) and k_scale.data_ptr() == cache[1].data_ptr()
         assert len(q) == len(weights) == len(q_scale) == offsets[-1].item()
         calls.append((offsets.tolist(), used.item()))
         return torch.tensor(len(calls), dtype=torch.int32).expand(len(q), 1, topk), None
@@ -78,7 +80,7 @@ def test_decode_reuses_buffers_per_slot_and_clears_stale_rows():
             actual_seq_lengths_key=torch.tensor(lengths),
             block_table=torch.tensor(pages),
         )
-        return plans.build(slot, SimpleNamespace(num_input_tokens=batch), meta, short_prefill=False)
+        return plans.build(slot, SimpleNamespace(num_input_tokens=batch), meta)
 
     first = build("main", [12, 35], [[4], [7]])
     draft = build("draft", [25], [[3]])
@@ -90,3 +92,43 @@ def test_decode_reuses_buffers_per_slot_and_clears_stale_rows():
     assert draft.used.tolist() == [25] and draft.table.tolist() == [[3]]
     with pytest.raises(RuntimeError, match="width"):
         build("main", [129], [[7, 9]])
+
+
+def test_mx_rejects_missing_plan_before_projection_or_write():
+    backend = Glm53MXIndexerBackend.__new__(Glm53MXIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.prolog = Mock()
+    backend.write_cache = Mock()
+    meta = SimpleNamespace(topk_selector=None, num_actual_tokens=1)
+    with pytest.raises(RuntimeError, match="matching FlashInfer plan"):
+        backend.forward(None, None, None, meta)
+    backend.prolog.run.assert_not_called()
+    backend.write_cache.assert_not_called()
+
+
+def test_mx_fused_projection_gathers_and_writes_once_before_selection(monkeypatch):
+    backend = Glm53MXIndexerBackend.__new__(Glm53MXIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.n_head, backend.head_dim = 32, 128
+    backend.k_cache = SimpleNamespace(kv_cache=(Mock(), Mock()))
+    backend.prolog = Mock()
+    query = torch.empty(1, 32, 128, dtype=mx.FP8)
+    scales = torch.empty(1, 32, 2, 2, dtype=mx.MX)
+    weights = torch.empty(1, 32)
+    key, key_scale, slots = Mock(), Mock(), Mock()
+    backend.prolog.run.return_value = (query, scales, key, key_scale, weights)
+    events = []
+
+    def finish():
+        events.append("wait")
+        return key, key_scale, slots
+
+    backend._gather_cache_inputs = Mock(return_value=finish)
+    backend.write_cache = Mock(side_effect=lambda *_: events.append("write"))
+    plan = mx.MXPlan(torch.tensor([0, 1]), torch.tensor([1]), torch.tensor([[0]]), 1)
+    meta = SimpleNamespace(topk_selector=plan, num_actual_tokens=1, cache_scatter_indices=None)
+    monkeypatch.setattr(mx, "select_mx", lambda *_: events.append("select"))
+    backend.forward(None, None, None, meta)
+    backend._gather_cache_inputs.assert_called_once_with(key, key_scale, meta)
+    backend.write_cache.assert_called_once_with(key, key_scale, slots, None)
+    assert events == ["wait", "write", "select"]

@@ -378,7 +378,7 @@ def test_push_rejects_native_peer_for_mxfp8_indexer(worker):
     pp.block_lens[0] = [16384, 512]
     with pytest.raises(ValueError, match="indexer scale mismatch"):
         worker._get_transfer_partitions(remote, (0, 0, 0))
-    pp.block_shapes[0][1] = (128, 1, 2, 2)
+    pp.block_shapes[0][1] = (128, 1, 4)
     assert worker._get_transfer_partitions(remote, (0, 0, 0)) == {"model.layers.0.attn": (0, 0, 1)}
 
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ascend 950, GLM-5.3 only. Keep the native Prolog V3 ABI outside the adapter."""
+"""Bridge GLM-5.3 MXFP8 weights and the native Prolog V3 call to FlashInfer."""
 
 from functools import lru_cache
 
@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.flashinfer_qli import is_glm53
+from vllm_ascend.models.glm53 import is_glm53
 
 KERNEL = "catlass_dsl/attention/mla_prolog_opt/Ascend950"
 SCALE_NAMES = ("weight_dq_scale", "weight_uq_qr_scale", "weight_dkv_kr_scale")
@@ -25,7 +25,7 @@ def _load():
             cap, updates = graph_requirements(KERNEL)
             return mla_prolog_opt, cap == GraphCapability.CAPTURE_SAFE and not updates
     except (ImportError, AttributeError, OSError, RuntimeError, KeyError, ValueError) as exc:
-        logger.warning_once("GLM53 MLA231 unavailable, using native Prolog V3: %s", str(exc))
+        logger.warning_once("GLM-5.3 FlashInfer MLAProlog unavailable, using native Prolog V3: %s", str(exc))
     return None, False
 
 
@@ -49,8 +49,8 @@ def _glm53(hf):
     )
 
 
-def prepare(layer, opts):
-    """Run after creating native weights and before disposal of the source projections."""
+def prepare(layer, src, uq):
+    """Validate native projections and pack the original MX scale views."""
     vc = layer.vllm_config
     pc, mc = vc.parallel_config, vc.model_config
     draft = getattr(layer, "_is_mtp_layer", False)
@@ -87,8 +87,10 @@ def prepare(layer, opts):
     elif decode:
         if pc.prefill_context_parallel_size != 1:
             return None
+        # A graph must be warmed for its exact shape before capture. Keep
+        # eager dispatch available when JIT warmup is disabled.
         if not mc.enforce_eager and (
-            not opts.fusion_ops_flashinfer_mla_prolog_graph
+            not getattr(getattr(vc, "kernel_config", None), "enable_jit_warmup", True)
             or getattr(vc.compilation_config.cudagraph_mode, "name", "") not in ("FULL_DECODE_ONLY", "FULL")
         ):
             return None
@@ -106,8 +108,6 @@ def prepare(layer, opts):
         return None
     if layer.W_UK_T.dtype != torch.bfloat16 or layer.W_UK_T.shape != (n, 192, 512):
         return None
-    src = layer.fused_qkv_a_proj.weight_scale.detach()
-    uq = layer.q_proj.weight_scale.detach()
     logical = tuple(getattr(layer, name) for name in SCALE_NAMES)
     if src.shape != (96, 2624, 2) or uq.shape != (32, n * 256, 2):
         return None
@@ -120,7 +120,7 @@ def prepare(layer, opts):
         t.view(torch.uint8).contiguous().view(torch.float8_e8m0fnu) for t in (src[:, :2048], uq, src[:, 2048:])
     )
     role = "P" if prefill else ("MTP" if draft else "D")
-    logger.info_once("GLM53 MLA231 prepared role=%s local_heads=%d", role, n)
+    logger.info_once("GLM-5.3 FlashInfer MLAProlog prepared role=%s local_heads=%d", role, n)
     return Adapter(op, role, packed, logical, not mc.enforce_eager)
 
 
@@ -132,6 +132,21 @@ class Adapter:
         self.graph = graph
         self.warmed = {}
         self.captured = False
+
+    def __call__(self, layer, native, **kwargs):
+        """Keep the original keyword arguments intact for a pre-launch fallback."""
+        result = self.run(
+            layer,
+            kwargs["token_x"],
+            kwargs["dequant_scale_x"],
+            kwargs["kv_cache"],
+            kwargs["kr_cache"],
+            kwargs["cache_index"],
+            kwargs["rope_sin"],
+            kwargs["rope_cos"],
+            kwargs,
+        )
+        return native(**kwargs) if result is None else result
 
     def run(self, layer, x, sx, kv, kr, slots, sin, cos, common):
         # All rejection paths precede the first cache write. Never retry a failed launch.
@@ -181,7 +196,9 @@ class Adapter:
                 common["query_norm_flag"],
             )
             if capturing and self.warmed.get(t) != key:
-                logger.warning_once("GLM53 MLA231 native fallback for unwarmed graph role=%s T=%d", self.role, t)
+                logger.warning_once(
+                    "GLM-5.3 FlashInfer MLAProlog native fallback for unwarmed graph role=%s T=%d", self.role, t
+                )
                 return None
         args = (
             x,
@@ -198,13 +215,13 @@ class Adapter:
             self.op(*args, **options, compile_only=True)
         result = self.op(*args, **options)
         if len(result) != 7 or result[2] is not kv or result[3] is not kr:
-            raise RuntimeError("GLM53 MLA231 returned an unexpected result after launch")
+            raise RuntimeError("GLM-5.3 FlashInfer MLAProlog returned an unexpected result after launch")
         if self.graph:
             if capturing:
                 self.captured = True
             else:
                 self.warmed[t] = key
-        logger.info_once("GLM53 MLA231 hit role=%s capture=%s", self.role, capturing)
+        logger.info_once("GLM-5.3 FlashInfer MLAProlog hit role=%s capture=%s", self.role, capturing)
         q, rope, _, _, qscale, norm, norm_scale = result
         if not common["query_norm_flag"]:
             norm = norm_scale = None

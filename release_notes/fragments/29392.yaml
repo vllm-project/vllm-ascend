@@ -2,10 +2,11 @@ pr: 29392
 entries:
   - category: feature
     text: >-
-      GLM-5.3 deployments on Ascend 950 can opt in to FlashInfer Ascend
-      MLAProlog, QLIProlog, QLI and QSFA through `ascend_fusion_config`.
-      To use MXFP8 indexer pages, enable `fusion_ops_flashinfer_qli_mx_cache`
-      with QLIProlog and QLI on all prefill and decode workers and start
-      with fresh cache pages.
+      GLM-5.3 on Ascend 950 supports FlashInfer Ascend MLAProlog and QSFA
+      through `attention_config.backend_per_kind.mla_attention=FLASHINFER_MLA_SPARSE`.
+      With FP8 indexer storage, `--sparse-indexer-topk-backend flashinfer`
+      selects QLIProlog and QLI with MXFP8 pages. Use the same indexer
+      backend on prefill and decode workers and restart with fresh pages
+      when switching backends.
     model: GLM-5.3
     hardware: [A5]

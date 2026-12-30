@@ -488,8 +488,8 @@ def test_pull_checks_each_indexer_scale_layout_before_reusing_rank_groups(mx):
     names = ["index.0", "index.1"]
     thread = make_thread(layer_names=names, spec_indices=[0, 0], kv_cache_specs=[spec])
     key = (128, 1, 128)
-    native, grouped = (128, 1, 1), (128, 1, 2, 2)
-    scale = grouped if mx else native
+    native, flat = (128, 1, 1), (128, 1, 4)
+    scale = flat if mx else native
     pp = make_pp_metadata(
         layer_names=names,
         block_shapes=[[key, scale], [key, scale]],
@@ -499,7 +499,10 @@ def test_pull_checks_each_indexer_scale_layout_before_reusing_rank_groups(mx):
     groups = make_metadata_groups(pp_metadata=pp)
     _, pairs = thread._build_remote_transfer_layout(groups)
     assert pairs == {0: [(0, 0), (1, 1)]}
-    pp.block_shapes[1][1] = native if mx else grouped
+    if mx:
+        pp.block_shapes[1][1] = (128, 1, 2, 2)
+        assert thread._build_remote_transfer_layout(groups)[1] == pairs
+    pp.block_shapes[1][1] = native if mx else flat
     with pytest.raises(ValueError, match="indexer scale mismatch.*index.1"):
         thread._build_remote_transfer_layout(groups)
 

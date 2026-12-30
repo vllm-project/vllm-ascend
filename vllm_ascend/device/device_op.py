@@ -82,6 +82,11 @@ class BaseDeviceAdaptor:
     _hc_post_pre_norm = None
 
     @staticmethod
+    def get_sparse_mla_backends(vllm_config):
+        """Return optional SFA and indexer overrides at layer construction."""
+        return None, None
+
+    @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":
         return None
 
@@ -1486,6 +1491,73 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             if ssmax is not None:
                 query = _mistral_ssmax(query, ssmax)
             return apply_indexer_rope(query, cos, sin, rope_dim, is_neox_style=False), weights
+
+    @staticmethod
+    def get_sparse_mla_backends(vllm_config):
+        """Resolve explicit sparse MLA and indexer choices before allocating any pages."""
+        attention = vllm_config.attention_config
+        backend = getattr(attention, "backend_per_kind", {}).get("mla_attention")
+        use_sfa = getattr(backend, "name", None) == "FLASHINFER_MLA_SPARSE"
+        kernel = getattr(vllm_config, "kernel_config", None)
+        use_mx = getattr(kernel, "sparse_indexer_topk_backend", None) == "flashinfer"
+        if not (use_sfa or use_mx):
+            return None, None
+
+        from vllm_ascend.models.glm53 import matches_model
+
+        if not matches_model(vllm_config):
+            return None, None
+
+        # The model backends import DeviceOperator. Resolve them only in a
+        # worker that explicitly requested the corresponding implementation.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        pc = vllm_config.parallel_config
+        if (
+            pc.decode_context_parallel_size != 1
+            or attention.hisparse_config is not None
+            or get_ascend_config().sparse_kv_offload_config.enabled
+        ):
+            raise ValueError("GLM-5.3 FlashInfer requires DCP1 without HiSparse or sparse KV offload")
+
+        sfa = indexer = None
+        if use_sfa:
+            from vllm_ascend.models.glm53.sfa import Glm53SFABackend
+
+            if vllm_config.cache_config.cache_dtype != "fp8":
+                raise ValueError("GLM-5.3 FlashInfer sparse MLA requires an FP8 attention cache")
+            sfa = Glm53SFABackend
+        if use_mx:
+            from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
+
+            if (
+                attention.indexer_kv_dtype != "fp8"
+                or pc.tensor_parallel_size != 1
+                or pc.prefill_context_parallel_size not in (1, 8)
+            ):
+                raise ValueError("GLM-5.3 FlashInfer indexer requires indexer_kv_dtype=fp8, TP1 and PCP1/8")
+            if (
+                not vllm_config.model_config.enforce_eager
+                and getattr(vllm_config.compilation_config.cudagraph_mode, "name", "") != "FULL_DECODE_ONLY"
+            ):
+                raise ValueError("Use eager or FULL_DECODE_ONLY for the MX indexer cache")
+            A5DeviceAdaptor._check_flashinfer_indexer()
+            indexer = Glm53MXIndexerBackend
+        return sfa, indexer
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _check_flashinfer_indexer() -> None:
+        # Both endpoints must implement the same scale format. Do not silently
+        # choose native C8 on a worker with an incomplete FlashInfer install.
+        try:
+            from catlass import tla  # noqa: F401
+            from flashinfer import config, quant_lightning_indexer
+            from flashinfer.glm_v5 import qli_prolog
+        except (ImportError, OSError, AttributeError) as exc:
+            raise RuntimeError("The MX indexer requires FlashInfer Ascend and CATLASS DSL") from exc
+        if not HAS_TRITON or config.jit_disabled() or not callable(quant_lightning_indexer) or not callable(qli_prolog):
+            raise RuntimeError("The MX indexer requires Triton, FlashInfer QLI and QLIProlog with JIT enabled")
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

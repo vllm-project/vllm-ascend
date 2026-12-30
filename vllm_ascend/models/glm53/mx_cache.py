@@ -6,40 +6,10 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention.flashinfer_qli import is_glm53, short_kv_bound
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 
 FP8 = torch.float8_e4m3fn
 MX = torch.float8_e8m0fnu
-
-
-def matches_qli_model(vc) -> bool:
-    target = getattr(getattr(vc, "speculative_config", None), "target_model_config", None)
-    return is_glm53(getattr(vc.model_config, "hf_text_config", None)) or is_glm53(
-        getattr(target, "hf_text_config", None)
-    )
-
-
-def use_mx_cache(vc, fusion) -> bool:
-    """Ignore a shared GLM preset on unrelated indexers before validating the cache ABI."""
-    return getattr(fusion, "fusion_ops_flashinfer_qli_mx_cache", False) is True and matches_qli_model(vc)
-
-
-def check_config(vc, fusion):
-    pc, mc = vc.parallel_config, vc.model_config
-    if not matches_qli_model(vc):
-        raise ValueError("MX indexer cache requires GLM-5.3 or its MTP draft")
-    if fusion.fusion_ops_flashinfer_qli_prolog is not True or fusion.fusion_ops_flashinfer_qli is not True:
-        raise ValueError("MX indexer cache requires both QLIProlog and QLI")
-    if (
-        pc.decode_context_parallel_size != 1
-        or pc.tensor_parallel_size != 1
-        or pc.prefill_context_parallel_size not in (1, 8)
-        or getattr(vc.attention_config, "hisparse_config", None) is not None
-    ):
-        raise ValueError("MX indexer cache requires TP1, DCP1, PCP1/8 without HiSparse")
-    if not mc.enforce_eager and getattr(vc.compilation_config.cudagraph_mode, "name", "") != "FULL_DECODE_ONLY":
-        raise ValueError("Use eager or FULL_DECODE_ONLY for the MX indexer cache")
 
 
 def store_mx(cache, k, scale, slots):
@@ -50,10 +20,10 @@ def store_mx(cache, k, scale, slots):
         key.dtype != FP8
         or key.shape[1:] != (128, 1, 128)
         or sk.dtype != MX
-        or sk.shape != (*key.shape[:3], 2, 2)
+        or sk.shape != (*key.shape[:3], 4)
         or key.stride(-1) != 1
         or key.stride(1) != 128
-        or sk.stride()[-2:] != (2, 1)
+        or sk.stride(-1) != 1
         or sk.stride(1) != 4
         or sk.stride(0) % 4
         or sk.storage_offset() % 4
@@ -68,7 +38,7 @@ def store_mx(cache, k, scale, slots):
         return
     # These are bitwise int32 views, never FP32 scale values. Preserve page
     # strides even when a shared slab backs both component planes.
-    dst = sk.view(torch.uint8).view(*sk.shape[:3], 4).view(torch.int32)
+    dst = sk.view(torch.uint8).view(torch.int32)
     src = scale.view(torch.uint8).contiguous().view(n, 4).view(torch.int32)
     store_indexer_key_scale(
         k.view(torch.uint8).contiguous().view(n, 128),
@@ -87,24 +57,27 @@ class MXPlan:
     cu: torch.Tensor
     used: torch.Tensor
     table: torch.Tensor
-    bound: int | None
     live: int
     # Only needed for eager PCP batches exceeding the FI request/token limit.
     boundaries: tuple[int, ...] | None = None
+
+    def __call__(self, query, weights, indexer, metadata, scale):
+        """Use the native indexer's topk_selector contract for either projection path."""
+        query = query.view(-1, indexer.n_head, indexer.head_dim)
+        return select_mx(self, query, scale, weights, indexer.k_cache.kv_cache)
 
 
 class MXPlans:
     """Keep replay addresses stable across steps, independently per draft slot."""
 
-    def __init__(self, vc, max_reqs, *, shorten=False):
-        self.shorten = shorten
+    def __init__(self, vc, max_reqs):
         self.max_reqs = max_reqs
         self.buffers = {}
         self.decode = not vc.model_config.enforce_eager or bool(
             getattr(getattr(vc, "kv_transfer_config", None), "is_kv_consumer", False)
         )
 
-    def build(self, key, common, metadata, short_prefill):
+    def build(self, key, common, metadata):
         cu, used, table = metadata.query_start_loc, metadata.actual_seq_lengths_key, metadata.block_table
         b = used.numel()
         if (
@@ -138,7 +111,7 @@ class MXPlans:
                 q[b + 1 :].copy_(cu[-1:].expand(self.max_reqs - b))
                 k[b:].zero_()
                 pages[b:].zero_()
-            return MXPlan(q[: b + 1], k[:b], pages[:b], None, common.num_input_tokens)
+            return MXPlan(q[: b + 1], k[:b], pages[:b], common.num_input_tokens)
 
         live = metadata.num_actual_tokens
         host = common.query_start_loc_cpu
@@ -151,11 +124,8 @@ class MXPlans:
             or int(host[b]) != live
         ):
             raise RuntimeError("Invalid PCP query boundaries for MX QLI")
-        bound = None
-        if self.shorten and short_prefill:
-            bound = short_kv_bound(getattr(common, "seq_lens_cpu_upper_bound", None), b, table.shape[1])
         cuts = tuple(host[: b + 1].tolist()) if b > 256 or live > 4096 else None
-        return MXPlan(cu.int().contiguous(), used.int().contiguous(), table.int().contiguous(), bound, live, cuts)
+        return MXPlan(cu.int().contiguous(), used.int().contiguous(), table.int().contiguous(), live, cuts)
 
 
 def select_mx(plan, query, sq, weights, cache):
@@ -173,9 +143,12 @@ def select_mx(plan, query, sq, weights, cache):
         or sq.shape != (rows, 32, 2, 2)
         or key.dtype != FP8
         or sk.dtype != MX
-        or sk.shape != (*key.shape[:3], 2, 2)
+        or sk.shape != (*key.shape[:3], 4)
     ):
         raise RuntimeError("Cannot dispatch a non-MX tensor with the MX indexer ABI")
+
+    # The worker owns a flat four-byte scale component. Only the kernel needs pairs.
+    sk = sk.unflatten(-1, (2, 2))
 
     def run(start, end, cu, used, table):
         indices, _ = quant_lightning_indexer(
@@ -188,7 +161,6 @@ def select_mx(plan, query, sq, weights, cache):
             used,
             table,
             topk=2048,
-            **({"max_kv_len": plan.bound} if plan.bound is not None else {}),
         )
         return indices
 

@@ -130,26 +130,19 @@ class MooncakeTransferAddressMixin:
 
     @staticmethod
     def _validate_indexer_scales(spec: KVCacheSpec, peer: MooncakePPTransferMetadata, index: int) -> None:
-        # A native FP32 scale and four MXFP8 E8M0 scales occupy the same four
-        # bytes per key. Check their physical shapes before caching the P/D map.
-        if not (
-            isinstance(spec, AscendSFAIndexerCacheSpec)
-            and spec.cache_sparse_li_c8
-            and spec.dtype == torch.float8_e4m3fn
-            and spec.head_size == 128
-        ):
+        if not isinstance(spec, AscendSFAIndexerCacheSpec) or not spec.cache_sparse_li_c8:
             return
         shapes = peer.block_shapes[index]
-        # C4 can also have [2, 2] scales, but packs each 128-value key into 64 bytes.
-        if len(shapes) != 2 or shapes[0][1:] != (1, 128):
+        # Compare like-sized keys only. Packed C4 keys have a different width.
+        if len(shapes) != 2 or shapes[0][1:] != (spec.num_kv_heads, spec.head_size):
             return
-        peer_scale = shapes[1][2:]
-        if (spec.scale_dtype == torch.float32 and peer_scale == (2, 2)) or (
-            spec.scale_dtype == torch.float8_e8m0fnu and peer_scale == (1,)
-        ):
+        # Equal byte lengths can encode different numbers of scales per key.
+        # Ignore the page and head axes and allow equivalent grouped views.
+        peer_scale_dim = math.prod(shapes[1][2:])
+        if peer_scale_dim != spec.scale_dim:
             raise ValueError(
-                f"Mooncake SFA indexer scale mismatch for layer {peer.layer_names[index]!r}. "
-                "Use the same native FP32 or MXFP8 indexer cache format on both P and D."
+                f"Mooncake SFA indexer scale mismatch for layer {peer.layer_names[index]!r}: "
+                f"local={spec.scale_dim}, remote={peer_scale_dim} scales per key"
             )
 
     def _validate_nhd_tp(

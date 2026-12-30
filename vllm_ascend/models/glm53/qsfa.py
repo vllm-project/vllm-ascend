@@ -8,7 +8,7 @@ from itertools import pairwise
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.attention.flashinfer_qli import is_glm53
+from vllm_ascend.models.glm53 import is_glm53
 
 
 @lru_cache(maxsize=1)

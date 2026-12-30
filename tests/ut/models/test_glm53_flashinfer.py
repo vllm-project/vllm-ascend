@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU checks for GLM-5.3 backend selection and kernel contracts."""
+
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
+from vllm_ascend.models import glm53
+from vllm_ascend.models.glm53 import mla_prolog as mla
+from vllm_ascend.models.glm53 import mx_cache as mx
+from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
+from vllm_ascend.models.glm53.qsfa import FlashInferQSFA, supports_qsfa
+from vllm_ascend.models.glm53.sfa import Glm53SFABackend
+
+pytestmark = pytest.mark.cpu_test
+
+
+@pytest.fixture
+def config(monkeypatch):
+    hf = SimpleNamespace(
+        model_type="glm_moe_dsa",
+        num_hidden_layers=78,
+        hidden_size=6144,
+        num_attention_heads=64,
+        q_lora_rank=2048,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        qk_nope_head_dim=192,
+        index_topk=2048,
+    )
+    ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: ascend)
+    return SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf, enforce_eager=True, dtype=torch.bfloat16),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=8
+        ),
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        attention_config=SimpleNamespace(indexer_kv_dtype="fp8", hisparse_config=None, backend_per_kind={}),
+        kernel_config=SimpleNamespace(sparse_indexer_topk_backend="auto"),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=False),
+    )
+
+
+@pytest.mark.parametrize("model_type", ["kimi_k31", "deepseek_v32", "glm_loop_text", "glm_moe_dsa"])
+def test_backend_selection_is_opt_in_and_model_scoped(config, model_type, monkeypatch):
+    # Use identical dimensions to exercise the model gate independently.
+    config.model_config.hf_text_config.model_type = model_type
+    probe = Mock()
+    monkeypatch.setattr(A5DeviceAdaptor, "_check_flashinfer_indexer", probe)
+    select = A5DeviceAdaptor.get_sparse_mla_backends
+    assert select(config) == (None, None)
+    config.attention_config.backend_per_kind["mla_attention"] = SimpleNamespace(name="FLASHINFER_MLA_SPARSE")
+    target = model_type == "glm_moe_dsa"
+    assert select(config) == ((Glm53SFABackend if target else None), None)
+    assert supports_qsfa(config, 128) == target
+    probe.assert_not_called()
+    config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
+    assert BaseDeviceAdaptor.get_sparse_mla_backends(config) == (None, None)
+    for consumer in (False, True):
+        config.kv_transfer_config.is_kv_consumer = consumer
+        expected = (Glm53SFABackend, Glm53MXIndexerBackend) if target else (None, None)
+        assert select(config) == expected
+    assert not supports_qsfa(config, 128)
+    config.attention_config.backend_per_kind.clear()
+    assert select(config) == (None, Glm53MXIndexerBackend if target else None)
+    if not target:
+        probe.assert_not_called()
+
+
+def test_mx_requires_consistent_cache_and_parallel_layout(config):
+    config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
+    config.attention_config.indexer_kv_dtype = "int8"
+    with pytest.raises(ValueError, match="indexer_kv_dtype=fp8"):
+        A5DeviceAdaptor.get_sparse_mla_backends(config)
+    config.attention_config.indexer_kv_dtype = "fp8"
+    config.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP1"):
+        A5DeviceAdaptor.get_sparse_mla_backends(config)
+
+
+def test_mx_rejects_unavailable_jit_before_backend_construction(config, monkeypatch):
+    config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
+    monkeypatch.setitem(sys.modules, "catlass", SimpleNamespace(tla=Mock()))
+    monkeypatch.setitem(
+        sys.modules,
+        "flashinfer",
+        SimpleNamespace(config=SimpleNamespace(jit_disabled=lambda: True), quant_lightning_indexer=Mock()),
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer.glm_v5", SimpleNamespace(qli_prolog=Mock()))
+    A5DeviceAdaptor._check_flashinfer_indexer.cache_clear()
+    with pytest.raises(RuntimeError, match="JIT"):
+        A5DeviceAdaptor.get_sparse_mla_backends(config)
+
+
+def test_mla_rejects_replaced_scale_storage_before_launch():
+    scales = tuple(torch.zeros(1) for _ in mla.SCALE_NAMES)
+    layer = SimpleNamespace(**dict(zip(mla.SCALE_NAMES, scales)))
+    op = Mock()
+    adapter = mla.Adapter(op, "P", (), scales, False)
+    layer.weight_dq_scale = layer.weight_dq_scale.clone()
+    rope = torch.empty(1, 64)
+    assert (
+        adapter.run(
+            layer,
+            torch.empty(1, 6144),
+            torch.empty(1, 192),
+            torch.empty(1, 128, 1, 656, dtype=mx.FP8),
+            torch.empty(0, dtype=torch.bfloat16),
+            torch.zeros(1, dtype=torch.int64),
+            rope,
+            rope,
+            {},
+        )
+        is None
+    )
+    op.assert_not_called()
+
+
+def test_glm_target_does_not_opt_an_unrelated_draft_into_mx_cache():
+    target = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type="glm_moe_dsa", num_hidden_layers=78, hidden_size=6144)
+    )
+    draft = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_k31"))
+    spec = SimpleNamespace(method="mtp", target_model_config=target, draft_model_config=draft)
+    vc = SimpleNamespace(model_config=draft, speculative_config=spec)
+    assert not glm53.matches_model(vc)
+    draft.hf_text_config.model_type = "deepseek_mtp"
+    assert glm53.matches_model(vc)
+    spec.method = "dflash"
+    assert not glm53.matches_model(vc)
+
+
+@pytest.mark.parametrize("offsets,uniform", [([0, 2, 4], True), ([0, 1, 4], False)])
+def test_qsfa_uses_offsets_only_for_nonuniform_queries(offsets, uniform):
+    cu = torch.tensor(offsets, dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_table=torch.ones(2, 2, dtype=torch.int32),
+        seq_lens=torch.tensor([95, 190], dtype=torch.int32),
+        query_start_loc=cu,
+        num_actual_tokens=4,
+    )
+    plan = FlashInferQSFA.prepare(meta, cu)
+    assert plan is not None
+    if uniform:
+        assert plan.offsets is None
+    else:
+        assert torch.equal(plan.offsets, cu)
+    assert FlashInferQSFA.prepare(meta, cu[:-1]) is None
