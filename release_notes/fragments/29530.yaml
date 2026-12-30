@@ -1,0 +1,8 @@
+pr: 29530
+entries:
+  - category: hardware
+    text: >-
+      Users can now deploy DeepSeek-V4.1-Flash on 28-core Ascend 950DT (A5) devices with
+      DeepGEMM MegaMHC/MegaMoE (both standard and optimized backends), FlashMLA fused output
+      projection, and DeepEP Engram host offloading over L0 full-mesh interconnects.
+    hardware: [A5]
