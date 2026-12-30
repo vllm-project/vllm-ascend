@@ -108,7 +108,7 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 
 ### Reference implementations
 
-- [cpu_reference](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L119) evaluates the forward GDN recurrence on CPU in FP64. Tests compare
+- [cpu_reference](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L119) evaluates the forward GDN recurrence on CPU in FP64. Tests compare
   the token output and the correction, effective key, and decay fields.
 - The AscendC comparison runs `recurrent_gated_delta_rule` one token at a
   time on the same pre-normalized BF16 Q/K, with internal normalization
@@ -116,7 +116,7 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 
 ### Accuracy criteria
 
-[check_accuracy](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L31) checks shape and finiteness, then computes error on
+[check_accuracy](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/gdn_recoverssm_test_utils.py#L31) checks shape and finiteness, then computes error on
 CPU in FP64. Tolerances use the actual output's storage dtype.
 
 | Output dtype | rtol | atol | Fixed floor for the maximum absolute error limit |
@@ -136,12 +136,12 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 
 | Test function | Cases | Verification performed |
 | --- | ---: | --- |
-| [test_accuracy_gates](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L31) | 3 | Self-tests the 99% boundary and worst-element limit for FP16, BF16, and FP32. |
-| [test_verify_preserves_head_padding](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L45) | 1 | Padded head strides, strided source indices, and exact checkpoint and replay padding checks. |
-| [test_verify_ragged_tiles_and_small_norms](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L72) | 6 | Ragged K/V tiles, small and zero Q/K norms, custom gates, strided INT64 offsets and supplied output. |
-| [test_verify_small_norms_against_ascendc](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
-| [test_verify_empty_and_null_rows](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
-| [test_verify_configured_window_dispatch](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
+| [test_accuracy_gates](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L31) | 3 | Self-tests the 99% boundary and worst-element limit for FP16, BF16, and FP32. |
+| [test_verify_preserves_head_padding](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L45) | 1 | Padded head strides, strided source indices, and exact checkpoint and replay padding checks. |
+| [test_verify_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L72) | 6 | Ragged K/V tiles, small and zero Q/K norms, custom gates, strided INT64 offsets and supplied output. |
+| [test_verify_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L112) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
+| [test_verify_empty_and_null_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L119) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
+| [test_verify_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L134) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
 
 The 23 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
@@ -152,7 +152,7 @@ Run from the repository root with the Ascend NPU test stack.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py \
   --junitxml=gdn_recoverssm_verify.xml
 ```
 

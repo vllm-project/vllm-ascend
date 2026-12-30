@@ -12,10 +12,10 @@ pytest.importorskip("torch_npu")
 
 from vllm.v1.worker.workspace import WorkspaceManager  # noqa: E402
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (  # noqa: E402
+from tests.e2e.pull_request.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (  # noqa: E402
     assert_accuracy,
 )
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (
+from tests.e2e.pull_request.ops.singlecard_ops.triton.test_kda_recoverssm_npu import (
     reference as fp64_reference,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402

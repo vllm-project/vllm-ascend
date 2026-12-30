@@ -11,7 +11,7 @@ from vllm.config import LoRAConfig
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.utils import from_layer
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.test_deepseek_v4_compressor_from_projected import (
+from tests.e2e.pull_request.ops.singlecard_ops.triton.test_deepseek_v4_compressor_from_projected import (
     projected_reference,
 )
 from vllm_ascend.device.device_config import get_ascend_device_type
