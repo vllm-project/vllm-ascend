@@ -281,6 +281,9 @@ class InstanceInfo:
 
 
 TAINT_PRIORITY = 1e15
+# Adding and releasing several loads can leave a balance a few rounding steps
+# below the released load; only a larger excess is reported as an over-release.
+LOAD_ROUNDING_TOLERANCE = 1e-6
 
 
 def extract_cached_tokens(response_json: dict) -> int | None:
@@ -558,7 +561,15 @@ class SharedProxyScheduler:
             return
         entry = self._pool(role).servers[key]
         if active_tokens:
-            entry.active_tokens -= load
+            if load > entry.active_tokens + LOAD_ROUNDING_TOLERANCE:
+                # The clamp hides the over-release from the balance, so report it.
+                logger.warning(
+                    "%s %s released %.1f more load than it holds; a release is probably duplicated",
+                    role.value,
+                    key,
+                    load - entry.active_tokens,
+                )
+            entry.active_tokens = max(0.0, entry.active_tokens - load)
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
