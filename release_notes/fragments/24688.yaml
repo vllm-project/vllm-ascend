@@ -1,0 +1,5 @@
+pr: 24688
+entries:
+  - category: other
+    text: A3 workloads with CANN 9.3.0 B076 use the official fused grouped matmul and SwiGLU quantization implementation for supported W4A8 inputs with zero clipping.
+    hardware: [A3]
