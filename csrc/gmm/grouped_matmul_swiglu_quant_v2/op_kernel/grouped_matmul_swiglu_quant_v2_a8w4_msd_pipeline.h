@@ -92,6 +92,11 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Init(GM_ADDR x, G
 template <class mmType>
 __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
 {
+    // Only the counts in groupList describe valid rows. All cores see the same total.
+    if (workspaceSplitConfig.M == 0) {
+        return;
+    }
+    const bool singleSlice = workspaceSplitConfig.loopCount == 1;
     // 1.对每次workspace切分做大循环。
     preProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams);
     midProcess.Init(gmAddrParams, gmmSwigluQuantV2BaseParams);
@@ -102,7 +107,13 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
     for (int64_t workspaceSplitLoopIdx = 0; workspaceSplitLoopIdx < workspaceSplitConfig.loopCount;
          workspaceSplitLoopIdx++) {
         // 更新workspaceSplitConfig
-        UpdateWorkSpaceSplitConfig(workspaceSplitConfig, workspaceSplitLoopIdx);
+        if (singleSlice) {
+            // All experts fit. There is no boundary to find or next slice to schedule.
+            workspaceSplitConfig.rightMatrixExpertEndIndex = gmmSwigluQuantV2->groupListLen - 1;
+            workspaceSplitConfig.isLastLoop = true;
+        } else {
+            UpdateWorkSpaceSplitConfig(workspaceSplitConfig, workspaceSplitLoopIdx);
+        }
         if ASCEND_IS_AIV {
             pipe->Reset();
         }
@@ -110,6 +121,11 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
         SyncAll<false>();
         // 2.第n次中处理 && 第n+1次前处理 && 第n-1次后处理 并行
         midProcess.Process(workspaceSplitConfig, workspaceSplitLoopIdx);
+        if (singleSlice) {
+            // AIVs can resolve their expert and allocate queues while AICs execute the GEMM.
+            postProcess.PrepareSingleSlice(workspaceSplitConfig, pipe);
+            break;
+        }
 
         preProcess.Process(workspaceSplitConfig, workspaceSplitLoopIdx + 1, pipe);
         if ASCEND_IS_AIV {
@@ -126,9 +142,11 @@ __aicore__ inline void GMMSwigluQuantPipelineSchedule<mmType>::Process()
         SyncAll<false>();
         // 3.前一次后处理 && 后一次MM 并行
     }
-    // reset
+    // The single-slice postprocess queues are live across this barrier.
     if ASCEND_IS_AIV {
-        pipe->Reset();
+        if (!singleSlice) {
+            pipe->Reset();
+        }
     }
     SyncAll<false>();
     // // 4.最后一次后处理

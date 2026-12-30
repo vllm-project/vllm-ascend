@@ -126,7 +126,8 @@ __aicore__ inline void GMMA8W4PreProcess::Process(WorkSpaceSplitConfig &workspac
                                                   int64_t workspaceSplitLoopIdx, TPipe *pipe)
 {
     if ASCEND_IS_AIV {
-        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount) {
+        if (workspaceSplitLoopIdx >= workspaceSplitConfig.loopCount ||
+            (workspaceSplitConfig.loopCount == 1 && GetBlockIdx() >= workspaceSplitConfig.M)) {
             return;
         }
         yGm = (workspaceSplitLoopIdx % 2 == 0 ? yGm1 : yGm2);

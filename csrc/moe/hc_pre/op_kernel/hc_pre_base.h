@@ -552,7 +552,7 @@ __aicore__ inline void ReduceSumARAPerf(const LocalTensor<float> &output, const 
 }
 
 // Sinkhorn 的列归约固定为 4x4。专用路径保持与通用归约相同的
-// 左到右累加顺序，但省去首行 DataCopy 和每个加数后的 barrier。
+// 左到右累加顺序，省去首行 DataCopy，保留写后读依赖的 barrier。
 __aicore__ inline void ReduceSum4x4Perf(const LocalTensor<float> &output,
                                         const LocalTensor<float> &input,
                                         const uint32_t dim0)
@@ -563,7 +563,9 @@ __aicore__ inline void ReduceSum4x4Perf(const LocalTensor<float> &output,
         const uint32_t inOffset = i * dim2 * dim2Align;
         const uint32_t outOffset = i * dim2Align;
         Add(output[outOffset], input[inOffset], input[inOffset + dim2Align], dim2);
+        PipeBarrier<PIPE_V>();
         Add(output[outOffset], output[outOffset], input[inOffset + 2 * dim2Align], dim2);
+        PipeBarrier<PIPE_V>();
         Add(output[outOffset], output[outOffset], input[inOffset + 3 * dim2Align], dim2);
     }
     PipeBarrier<PIPE_V>();

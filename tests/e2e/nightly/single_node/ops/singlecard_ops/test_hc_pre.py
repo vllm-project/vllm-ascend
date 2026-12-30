@@ -38,6 +38,10 @@ AUX_REQUIRED_PASS_RATE = 0.995
 A3_ONLY = pytest.mark.skipif(
     get_ascend_device_type() != AscendDeviceType.A3, reason="Exercises the optimized A3 HC pre kernel"
 )
+A2_A3_ONLY = pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
+    reason="Exercises the A2/A3 small-batch split-K kernel",
+)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -206,6 +210,8 @@ def test_npu_hc_pre_v2_bf16_extended_hidden_size():
     [
         pytest.param((2, HC_MULT, HIDDEN_SIZE), True, id="external-pre-mix"),
         pytest.param((65, HC_MULT, 1464), True, id="unaligned-bf16-row", marks=A3_ONLY),
+        pytest.param((8, HC_MULT, 1465), False, id="split-k-partial-c0", marks=A2_A3_ONLY),
+        pytest.param((17, HC_MULT, 4097), True, id="split-k-partial-c0-external", marks=A2_A3_ONLY),
         pytest.param((65, HC_MULT, SECOND_HIDDEN_SIZE), False, id="internal-pre-mix", marks=A3_ONLY),
     ],
 )
@@ -561,3 +567,34 @@ def test_npu_hc_pre_v3_matches_cpu_reference() -> None:
             required_pass_rate=required_pass_rate,
         )
     torch.npu.empty_cache()
+
+
+@A2_A3_ONLY
+@pytest.mark.parametrize(
+    "num_tokens,hidden_size,use_pre_mix",
+    [
+        (8, DSV4_FLASH_HIDDEN_SIZE, False),
+        (8, 1464, True),  # The final split-K tile is shorter than a full wide tile.
+        (17, SECOND_HIDDEN_SIZE, True),  # Cross the 16-row diagonal wrap.
+        (20, DSV4_FLASH_HIDDEN_SIZE, False),
+        (21, DSV4_FLASH_HIDDEN_SIZE, True),
+        (24, DSV4_FLASH_HIDDEN_SIZE, False),
+        (25, DSV4_FLASH_HIDDEN_SIZE, True),
+        (32, EXTENDED_HIDDEN_SIZE, False),
+    ],
+)
+@torch.inference_mode()
+def test_hc_pre_small_batch_matches_individual_rows(num_tokens: int, hidden_size: int, use_pre_mix: bool):
+    """Pairing workers or widening complete L0 tiles must not change any output."""
+    x, fn, scale, base = _make_hc_pre_inputs((num_tokens, HC_MULT, hidden_size))
+    x = x.npu()
+    fn, scale, base = fn.npu(), scale.npu(), base.npu()
+    pre_mix = torch.rand(num_tokens, HC_MULT).npu() if use_pre_mix else None
+    op = torch.ops._C_ascend.npu_hc_pre_v3
+    batch = op(x, fn, scale, base, pre_mix)
+    single_rows = []
+    for offset in range(num_tokens):
+        row = slice(offset, offset + 1)
+        single_rows.append(op(x[row], fn, scale, base, pre_mix[row] if pre_mix is not None else None))
+    for result, rows in zip(batch, zip(*single_rows)):
+        assert torch.equal(result.view(torch.uint8), torch.cat(rows).view(torch.uint8))
