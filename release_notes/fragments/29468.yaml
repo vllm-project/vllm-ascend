@@ -1,0 +1,8 @@
+pr: 29468
+entries:
+  - category: bugfix
+    text: >-
+      Chat and text completions through the disaggregated prefill and decode proxies
+      no longer exceed `max_tokens` or `max_completion_tokens` after recomputation.
+      If the proxy cannot determine the remaining token budget or the budget is
+      exhausted, it returns an error instead of retrying.
