@@ -1,0 +1,5 @@
+pr: 29527
+entries:
+  - category: bugfix
+    text: Users running W4A4 models with `deep_gemm_mega_moe_opt` on Ascend 950 no longer hit deferred first-step compilation above 32 tokens or MXFP4 activation scale mismatches on non-fused-mHC MoE paths.
+    hardware: [A5]
