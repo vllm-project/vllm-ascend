@@ -57,6 +57,7 @@ class _IndexerKVFormat(NamedTuple):
 _INDEXER_KV_FORMATS = {
     "fp8": _IndexerKVFormat(torch.float8_e4m3fn, 1),
     "mxfp4": _IndexerKVFormat(torch.uint8, 5),
+    "hif4": _IndexerKVFormat(torch.uint8, 6),
     "int8": _IndexerKVFormat(torch.int8, 2),
 }
 
@@ -1567,8 +1568,12 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         from vllm_ascend.attention.indexer import QLIMetadataConfig
 
         if getattr(cache_spec, "cache_sparse_li_c4", False):
+            quant_mode = 6 if getattr(cache_spec, "scale_dtype", None) == torch.float32 else 5
             return QLIMetadataConfig(
-                hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
+                hf_config.index_n_heads,
+                hf_config.index_head_dim,
+                quant_mode,
+                topk=getattr(hf_config, "index_topk", 2048),
             )
         if not getattr(cache_spec, "cache_sparse_li_c8", False):
             return None
@@ -2003,7 +2008,11 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
     @staticmethod
     def indexer_quantize_query(q, indexer_kv_format: str = "fp8"):
-        """Quantize and prepare indexer query for QLI. A5: FP8 by default, packed MXFP4 when format is mxfp4."""
+        """Quantize the query for QLI in the cache format."""
+        if indexer_kv_format == "hif4":
+            from vllm_ascend.device import indexer_c4
+
+            return indexer_c4.quantize(q)
         if indexer_kv_format == "mxfp4":
             q_quant, q_scale = torch_npu.npu_dynamic_mx_quant(q, dst_type=torch_npu.float4_e2m1fn_x2)
             return q_quant.view(torch.float4_e2m1fn_x2), _pack_mxfp4_scale(q_scale)
@@ -2022,6 +2031,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         indexer_kv_format: str = "fp8",
     ):
         """Quantize q and publish the KV rows into the packed indexer cache."""
+        if indexer_kv_format == "hif4":
+            from vllm_ascend.device import indexer_c4
+
+            q, q_scale = indexer_c4.quantize(q)
+            kv_out = None
+            kv_scale = None
+            if kv is not None:
+                kv_out, kv_scale = indexer_c4.quantize(kv)
+                indexer_c4.scatter_rows(indexer_k_cache, indexer_scale_cache, slot_mapping, kv_out, kv_scale)
+            return q, q_scale, kv_out, kv_scale
         q, q_scale = A5DeviceAdaptor.indexer_quantize_query(q, indexer_kv_format)
         A5DeviceAdaptor.indexer_quant_scatter_part1(
             kv,
@@ -2048,17 +2067,31 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         and ``None`` is returned as the KV scale."""
         if kv is None:
             return None, None
+        if indexer_kv_format == "hif4":
+            from vllm_ascend.device import indexer_c4
+
+            kv_out, kv_scale = indexer_c4.quantize(kv)
+            indexer_c4.scatter_rows(indexer_k_cache, None, slot_mapping, kv_out, None)
+            return kv_out, kv_scale
         _write_index_key(indexer_kv_format, kv, slot_mapping, indexer_k_cache, indexer_scale_cache)
         return kv, None
 
     @staticmethod
-    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping):
+    def dsa_indexer_scatter_scale_part3(kv_scale, indexer_scale_cache, slot_mapping, indexer_kv_format: str = "fp8"):
         """Part3 of multi-stream indexer scatter. A5: the Part1 writer already handled scale."""
-        pass
+        if indexer_kv_format == "hif4" and kv_scale is not None:
+            from vllm_ascend.device import indexer_c4
+
+            indexer_c4.scatter_scales(indexer_scale_cache, slot_mapping, kv_scale)
 
     @staticmethod
     def warmup_indexer_quant_scatter(hidden_states, slot_mapping):
         """Warm up the packaged FP8 indexer cache writer with one dummy cache row."""
+        from vllm_ascend.device import indexer_c4
+
+        if indexer_c4.hif4_enabled():
+            indexer_c4.quantize(hidden_states)
+            return
         key = hidden_states.new_zeros((1, 1, 1, hidden_states.shape[-1]), dtype=torch.float8_e4m3fn)
         scale = hidden_states.new_zeros((1, 1, 1, 1), dtype=torch.float32)
         A5DeviceAdaptor.indexer_quant_scatter_part1(
@@ -2073,8 +2106,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return weights.float()
 
     @staticmethod
-    def prepare_dsa_indexer_key_scale(indexer_scale_cache):
-        """A5: FP32 per-token key scale for FP8, packed (D/64, 2) E8M0 for MXFP4."""
+    def prepare_dsa_indexer_key_scale(indexer_scale_cache, indexer_kv_format: str = "fp8"):
+        """A5: FP32 key scale for FP8, paired E8M0 for MXFP4, float32 blocks for HiFloat4."""
+        if indexer_kv_format == "hif4":
+            return indexer_scale_cache
         if indexer_scale_cache.dtype == torch.uint8:
             return _pack_mxfp4_scale(indexer_scale_cache)
         return indexer_scale_cache.squeeze(-2).float()
@@ -2314,6 +2349,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             assert len(kv_cache) == 2
             assert q_li_shape_ori is not None
             assert q_li_scale is not None
+            # Mode 5 is packed E2M1 with E8M0 scales; mode 6 is packed
+            # HiFloat4 (uint8) with float32 block scales.
+            quant_mode = 6 if q_li.dtype == torch.uint8 else 5
 
             # C4 uses cann_ops_transformer.quant_lightning_indexer (V2 API)
             # with quant_mode=5: q/k=float4_e2m1, scale=float8_e8m0, w=float32.
@@ -2330,7 +2368,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
-                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk),
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 metadata_op,
@@ -2347,7 +2385,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 q_li_scale,
                 key_dequant_scale,
                 topk=inputs.config.topk,
-                quant_mode=5,
+                quant_mode=quant_mode,
                 cu_seqlens_q=inputs.query_start_loc,
                 seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,
