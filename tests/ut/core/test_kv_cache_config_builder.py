@@ -30,6 +30,7 @@ from vllm.v1.core.kv_cache_planning import (
     _max_memory_usage_bytes_from_groups,
     _pool_bytes_per_block_from_builder,
 )
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -46,23 +47,19 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     get_group_layout,
     register_all_kvcache_specs,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSFAIndexerCacheSpec,
-    AscendSlidingWindowMLASpec,
-)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.hisparse.layout import get_hisparse_layout
+from vllm_ascend.models.deepseek_v4.cache_config import place_deepseek_v4_cache
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
     SLOT_BYTES,
@@ -100,7 +97,7 @@ def make_hisparse_runtime(model_type="mixed_sparse_model", layout=None):
     runtime.speculative_config = None
     runtime.kv_transfer_config = None
     runtime.max_in_flight_tokens = 1024
-    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
+    runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1)
     runtime.cache_config = SimpleNamespace(
         kv_cache_layout=layout,
         mamba_cache_mode="align",
@@ -235,7 +232,11 @@ def _make_pooled_hisparse_fixture(monkeypatch, *, dtype_mode: str = "fp8", tp_si
     config.kv_transfer_config = None
     config.model_config.hf_text_config = SimpleNamespace(index_kpool=4, qk_rope_head_dim=0, index_topk=2048)
     config.parallel_config = SimpleNamespace(
-        pipeline_parallel_size=1, data_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1
+        pipeline_parallel_size=1,
+        data_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        max_dcp_size=1,
     )
     config.compilation_config = SimpleNamespace(static_forward_context={})
     monkeypatch.setattr(kv_cache, "get_current_vllm_config", lambda: config)
@@ -930,37 +931,30 @@ def test_ascend_layout_takes_precedence_over_kimi_dspark(monkeypatch):
 
 
 def test_turboquant_groups_use_packed_pool_bytes():
-    from vllm.v1.kv_cache_interface import KVCacheGroup
-
-    tq_spec = AscendSlidingWindowMLASpec(
+    tq_spec = AscendMLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
         head_size=SLOT_BYTES,
         dtype=torch.uint8,
-        sliding_window=128,
         cache_dtype_str=TURBOQUANT_CACHE_DTYPE,
         model_version="deepseek_v4",
     )
-    uniform = UniformTypeKVCacheSpecs.from_specs({"l0": tq_spec, "l1": tq_spec})
-    groups = [KVCacheGroupSpec(layer_names=["l0", "l1"], kv_cache_spec=uniform)]
+    lc = SlidingWindowManager.layer_config(tq_spec, sliding_window=128)
+    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
+    groups = [KVCacheGroup.from_layers({"l0": lc, "l1": lc})]
     builder = AscendKVCacheConfigBuilder()
     assert tq_cache.uses_turboquant_groups(groups)
     pool_bytes = builder._get_pool_bytes_per_block(make_runtime(), groups)
     assert pool_bytes == tq_cache.pool_bytes_per_block(groups)
-    assert pool_bytes >= sum(spec.page_size_bytes for spec in uniform.kv_cache_specs.values())
+    assert pool_bytes >= sum(spec.page_size_bytes for spec in groups[0].kv_cache_specs.values())
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(prefix_cache_retention_interval=4096)
-    config = builder_module._get_kv_cache_config_deepseek_v4_main(runtime, groups, num_blocks=3)
+    config = place_deepseek_v4_cache(runtime, groups, num_blocks=3)
     assert config.num_blocks == 3 and config.prefix_cache_retention_interval == 4096
     assert config.kv_cache_tensors == tq_cache.cache_config(groups, num_blocks=3)[1]
-
-    # A PP rank with only identical SWA layers has a single distinct layout and no MLA group.
-    native_groups = [KVCacheGroup.from_layers(make_layer_cache_configs(uniform.kv_cache_specs))]
-    assert tq_cache.uses_turboquant_groups(native_groups)
-    assert builder._get_pool_bytes_per_block(runtime, native_groups) == pool_bytes
-    native_config = builder.get_kv_cache_config_from_groups(runtime, native_groups, num_blocks=3)
+    native_config = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
     assert native_config.kv_cache_tensors == config.kv_cache_tensors
-    assert native_config.kv_cache_groups == native_groups
+    assert native_config.kv_cache_groups == groups
 
 
 @pytest.mark.parametrize("override", [None, 11])
@@ -973,7 +967,7 @@ def test_core_applies_capacity_and_converges_worker_layouts(monkeypatch, overrid
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
     config.parallel_config = SimpleNamespace(
-        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=1
+        tensor_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1, pipeline_parallel_size=1
     )
     spec = LegacyMLAAttentionSpec(
         block_size=16, num_kv_heads=1, head_size=16, dtype=torch.bfloat16, model_version="deepseek_v4"
@@ -1017,7 +1011,7 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
     config.model_config.original_max_model_len = config.model_config.max_model_len = 16
     config.max_in_flight_tokens = config.model_config.max_model_len
     config.parallel_config = SimpleNamespace(
-        tensor_parallel_size=1, decode_context_parallel_size=1, pipeline_parallel_size=2
+        tensor_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1, pipeline_parallel_size=2
     )
     attention = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float32)
     mamba = MambaSpec(block_size=16, shapes=((2, 16),), dtypes=(torch.float32,))

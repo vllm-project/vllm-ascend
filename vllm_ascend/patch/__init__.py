@@ -266,8 +266,8 @@
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes
 #       a routing-result contract for IDs already mapped by the backend.
-#       Select an Ascend MoE config for non-gated ReLU-squared experts until
-#       upstream permits this activation through its platform validation.
+#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
+#       Remove that override when the release supports the platform hook in vLLM #78471.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend-specific MoE runner integration.
 #    Future Plan:
@@ -1099,23 +1099,6 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** 34. File: worker/patch_worker_profiler.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
-#      `vllm.v1.worker.gpu_worker.validate_worker_profiler_config`
-#    Why:
-#       The upstream profiler support table has no NPU entry, so enabled
-#       profiling prevents NPUWorker from using the parent constructor.
-#    How:
-#       Rebind the validator and its GPUWorker import before parent construction.
-#       Accept disabled/torch profiling on NPU and preserve upstream validation
-#       for other platforms. Elastic EP initialization remains upstream-owned.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65565
-#    Future Plan:
-#       Once #65565 is included in all supported vLLM versions, remove this
-#       patch and implement the NPUWorker profiler-validation hook instead.
-#
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
@@ -1149,6 +1132,16 @@
 #    Future Plan:
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
+#
+#   3. Target: `ParallelConfig.apply_deprecated_dcp_q_replicate`
+#    Why: Legacy Q replication and explicit -tp.q_proj can produce the same
+#       group size. Only the former should fall back on SFA and LoRA.
+#    How: Record only a smaller group added by the upstream conversion. Consume
+#       this marker during platform configuration, before process groups exist.
+#    Related PR: https://github.com/vllm-project/vllm/pull/71466
+#    Future plan: Remove the wrapper and cleanup when upstream retires the
+#       legacy options or checks platform support before converting them.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29479
 #
 
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.

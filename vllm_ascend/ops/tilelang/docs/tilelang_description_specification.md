@@ -50,7 +50,7 @@
 > [!NOTE]
 > **Test Case Instructions**
 >
-> - Place new single-operator accuracy tests under `tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
+> - Place new single-operator accuracy tests under `tests/e2e/pull_request/ops/tilelang/test_<operator>.py`, outside the shared `singlecard_ops/` suite.
 > - Guard each test module with `pytestmark = pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950")` and import `tilelang` inside the test or a fixture.
 > - For inference scenarios, use the actual shapes and parameter combinations adopted by target models rather than arbitrarily constructed ones.
 > - Specify the reference implementation and apply the [reference accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). Check copied data, indices and untouched state exactly.
@@ -58,7 +58,7 @@
 > - For stateful updates, check the next call using the state written by the first call. Resetting the state between calls only tests independent executions.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_<operator>.py
+pytest -sv tests/e2e/pull_request/ops/tilelang/test_<operator>.py
 ```
 
 ## Example

@@ -5,8 +5,9 @@
 | Request | Attention path |
 | --- | --- |
 | BF16 prefill with a request plan | Union GBSA |
-| MXFP8 prefill on a dedicated KV producer with a request plan | [Restore history and overlay current BF16 rows](union_cache.md), then run Union GBSA |
-| MXFP4 prefill on a dedicated KV producer on Ascend 950 | Restore selected historical K/V pages, overlay the current BF16 rows, then run Union GBSA |
+| INT8 C8 on a dedicated producer, D256 with FP16 or BF16 queries and outputs and no PCP | Read INT8 pages with Union GBSA mode 7 and static V and probability scales |
+| MXFP8 prefill on a dedicated KV producer with a request plan | Read the original MXFP8 pages with Union GBSA mode 6 |
+| MXFP4 prefill on a dedicated KV producer on Ascend 950 | Read the original packed MXFP4 pages with Union GBSA mode 4 |
 | MXFP4 or MXFP8 on a consumer, combined role or standalone engine | Read packed pages directly with GBSA mode 4 or 6 respectively, including prompt tails and local prefill |
 | Direct attention, including decode-only graph replay | Standard GBSA with BF16, [A5 MXFP8](qsa.md), or Ascend 950 MXFP4 inputs |
 
@@ -93,22 +94,27 @@ Finite FP16 maxima that overflow during division use the exponent of 2^16.
 `store_qsa_mxfp4_kv` quantizes K and V directly into the cache in one launch. Each iteration handles one
 token and KV head, skips invalid slots, and writes packed K, packed V and E8M0 key scales using each
 destination's strides. V uses the checkpoint's per-channel inverse scale and rounds E2M1 midpoint ties
-away from zero. The original floating-point rows remain available to Union prefill.
+away from zero.
 `store_mxfp4_indexer_keys` uses the same key rounding to write compressed D128 keys and four E8M0
 scales per row in one launch. It writes to the original pages even when the reader combines page pairs.
 
-Union prefill uses BF16/FP16 pages. `materialize_prepared_pages` uses the physical page ID and
-the K and V tensors' independent page strides to read either dense or interleaved C4 history.
-It applies each local KV head's K group scales and V channel scales. The scatter reads the
-token, head and channel strides of the original K and V projections independently.
-Mode 4 uses `residual_block_mode=1` for metadata and execution, just like mode 6.
+MXFP4 and MXFP8 Union prefill read both history and current tokens from the physical cache.
+Each Union batch quantizes its own Q rows. C4 uses CANN `npu_dynamic_mx_quant` for both
+BF16 and FP16 queries. K/V and their
+scales retain the original page strides and page IDs. Metadata and softmax scaling use the
+logical head dimension, twice the packed byte width for MXFP4. Union uses `mask_mode=3`,
+`block_shape=[8,4]` and `residual_block_mode=0` because the exact mask includes the tail.
+Decode spans use ordinary GBSA with `residual_block_mode=1`, including in mixed batches.
+Both GBSA and Metadata must support the selected Union quantization mode (4, 6 or 7).
+For a custom CANN package put its vendor directory first in `ASCEND_CUSTOM_OPP_PATH`
+and its `op_api/lib` first in `LD_LIBRARY_PATH` before launching the producer.
+
 The indexer budget of 2048 tokens covers 512 complete groups. GBSA adds the final
 one to three visible tokens without evicting a selected group, even at capacity.
 The compressed key writer requires one slot per row. For the main cache, the live
 slot map selects a prefix of possibly padded K/V projections. Neither writer may
 drop a live row because a source tensor or slot map is too short.
 On Ascend 950, `test_qwen4_exp_qsa.py` checks packed bytes and CANN mode 4 decode on dense and interleaved pages.
-`test_qwen4_exp_union_cache.py` checks selected-page restoration and current tokens at both head dimensions.
 
 ### MXFP4 decode reference
 
@@ -178,7 +184,7 @@ pytest -q tests/ut/models/qwen4_exp/test_attention_dispatch.py tests/ut/models/q
 Run the native kernel and integration tests on A2, A3 or A5 with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py
 ```
 
 The file includes independent PyTorch expectations for packing and GBSA preparation, covering residual boundaries, invalid holes, ragged requests, and a non-contiguous block table. Sorting regressions cover shuffled selections at widths 31/128/511/512, both ordering modes, strided columns, and exact INT32/INT64 group IDs above `2^24`; these tests apply to A2, A3 and A5. Incomplete KV-store and ragged-table tests marked `Requires Ascend A2/A3` skip on A5. Integer indices, counts, and effective visible lengths require exact equality. Local A3 evidence does not establish A5 execution coverage.
@@ -186,7 +192,7 @@ The file includes independent PyTorch expectations for packing and GBSA preparat
 Run the saved-tail MTP regression separately with:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qsa_gbsa_preparation_reuses_saved_mtp_tail
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qsa_gbsa_preparation_reuses_saved_mtp_tail
 ```
 
 The test checks that complete-group indices, sparse counts, and effective visible lengths follow the saved compact selection during MTP reuse.
@@ -197,15 +203,15 @@ integer reference above.
 
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py -k mxfp8_packed_query_length_dispatch
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k packed_used_q_replay_with_padding
 ```
 
 The production QSA-to-CANN GBSA integration path is covered by:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_matches_dense_reference \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_npugraph_replays_updated_input
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_matches_dense_reference \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py::test_qwen4_exp_gbsa_npugraph_replays_updated_input
 ```
 
 These tests pass compact LI-v2 indices through

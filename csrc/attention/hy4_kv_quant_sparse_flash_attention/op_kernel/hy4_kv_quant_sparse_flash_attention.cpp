@@ -17,13 +17,13 @@ extern "C" __global__ __aicore__ void hy4_kv_quant_sparse_flash_attention(
             data.scale, sinks, nullptr, qsfa_a5_bsnd::RecordBytes, qsfa_a5_bsnd::Heads,
             blockTable, data.physicalPages, data.tableColumns, data.pageSize, data.pageMultiplier);
     } else if (TILING_KEY_IS(3)) {
-        qsfa_a5_bsnd::Run<true, false, qsfa_a5_bsnd::Heads, 2054, 1, true>(
-            query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user, data.batch, 1, data.kvRows,
+        qsfa_a5_bsnd::Run<true, false, qsfa_a5_bsnd::Heads, qsfa_a5_bsnd::MaxPagedIndexWidth, 1, true>(
+            query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user, data.batch, data.queryRows, data.kvRows,
             data.scale, sinks, nullptr, qsfa_a5_bsnd::RecordBytes, qsfa_a5_bsnd::Heads,
-            blockTable, data.physicalPages);
+            blockTable, data.physicalPages, data.tableColumns, data.pageSize, data.pageMultiplier, data.indexWidth);
     } else if (TILING_KEY_IS(5)) {
         qsfa_a5_bsnd::Run<true, false, qsfa_a5_bsnd::Heads, 512, 2>(
-            query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user, data.batch, 1, data.kvRows,
+            query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user, data.batch, data.queryRows, data.kvRows,
             data.scale, sinks);
     } else if (TILING_KEY_IS(2)) {
         if (data.queryHeads == qsfa_a5_bsnd::Heads) {
@@ -36,7 +36,7 @@ extern "C" __global__ __aicore__ void hy4_kv_quant_sparse_flash_attention(
         }
     } else if (TILING_KEY_IS(1)) {
         qsfa_a5_bsnd::Run<true>(query, kv, sparseIndices, actualSeqLengthsKV, attentionOut, user,
-                              data.batch, 1, data.kvRows, data.scale, sinks);
+                              data.batch, data.queryRows, data.kvRows, data.scale, sinks);
     } else if (TILING_KEY_IS(0)) {
         qsfa_a5_bsnd::Run<false>(query, kv, sparseIndices, nullptr, attentionOut, user,
                                1, data.queryRows, data.kvRows, data.scale, sinks);

@@ -257,27 +257,21 @@ class MappedHostTensor:
         self._urma_pool = None
 
 
-class _UrmaCleanupError(RuntimeError):
-    """Raised when cleaning up a partially initialized AICPU pool fails."""
-
-
 def _checked_cleanup(fn, *args) -> None:
     try:
         status = fn(*args)
     except Exception as exc:
         name = getattr(fn, "__name__", repr(fn))
-        raise _UrmaCleanupError(f"AICPU pool cleanup failed in {name}: {exc}") from exc
+        raise RuntimeError(f"AICPU pool cleanup failed in {name}: {exc}") from exc
     # Offload.free returns an integer status, uninitialize returns None.
     if status is not None and status != 0:
         name = getattr(fn, "__name__", repr(fn))
-        raise _UrmaCleanupError(f"AICPU pool cleanup failed in {name}: status={status}")
+        raise RuntimeError(f"AICPU pool cleanup failed in {name}: status={status}")
 
 
 def allocate_urma_host(size: int) -> MappedHostTensor:
     """Allocate an AICPU arena with an alias for ordinary AIV gathers."""
     from vllm.v1.hisparse.runtime import check_hisparse_host_memory
-
-    from vllm_ascend.hisparse.urma_prefetch import _device_builder
 
     if size <= 0:
         raise ValueError("HiSparse Host KV size must be positive")
@@ -296,11 +290,6 @@ def allocate_urma_host(size: int) -> MappedHostTensor:
         config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
     except (ImportError, AttributeError) as exc:
         raise RuntimeError("HiSparse URMA prefetch requires a compatible MemFabric AICPU executor") from exc
-    # Check cleanup hooks before acquiring resources, and copy/DVA hooks before publishing or capture.
-    for method in ("uninitialize", "free", "sparse_copy", "get_dva"):
-        if not callable(getattr(arena, method, None)):
-            raise AttributeError(f"MemFabric Offload requires a callable {method}")
-    _device_builder()
     page = mmap.PAGESIZE
     # Reserve a separate zero row for misses with an out-of-range Host index.
     # The SDK's suballocation may start at an offset within a page.
@@ -403,29 +392,16 @@ def _uses_memfabric(transfer: KVTransferConfig | None) -> bool:
     )
 
 
-def memfabric_pd_options(transfer: KVTransferConfig | None) -> tuple[bool, dict | None]:
-    """Return whether this is MemFabric PD and the Decode options, if any."""
-    if transfer is None or transfer.kv_connector != "MultiConnector":
-        return False, None
-    producer = False
-    for child in (transfer.kv_connector_extra_config or {}).get("connectors", []):
-        if child.get("kv_connector") != "MooncakeConnectorV2":
-            continue
-        extra = child.get("kv_connector_extra_config") or {}
-        role = child.get("kv_role")
-        if role in ("kv_consumer", "kv_both"):
-            if extra.get("transfer_backend") == "memfabric":
-                return True, extra
-            if extra.get("hisparse_shared_urma") is True:
-                raise ValueError("hisparse_shared_urma=true requires transfer_backend=memfabric")
-        elif role == "kv_producer" and extra.get("transfer_backend") == "memfabric":
-            producer = True
-    return producer, None
-
-
 def uses_memfabric_pd(transfer: KVTransferConfig | None) -> bool:
-    _, consumer = memfabric_pd_options(transfer)
-    return consumer is not None
+    """Whether a Mooncake consumer needs a MemFabric-backed Decode pool."""
+    if transfer is None or transfer.kv_connector != "MultiConnector":
+        return False
+    return any(
+        child.get("kv_connector") == "MooncakeConnectorV2"
+        and child.get("kv_role") in ("kv_consumer", "kv_both")
+        and (child.get("kv_connector_extra_config") or {}).get("transfer_backend") == "memfabric"
+        for child in (transfer.kv_connector_extra_config or {}).get("connectors", [])
+    )
 
 
 def uses_shared_memfabric_host_pool(transfer: KVTransferConfig | None) -> bool:
@@ -451,9 +427,7 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(
-        self, size: int, *, shared: bool, singleton_urma: bool = False, allow_urma_fallback: bool = False
-    ) -> None:
+    def __init__(self, size: int, *, shared: bool, singleton_urma: bool = False) -> None:
         from vllm.distributed import get_tp_group
 
         if size <= 0:
@@ -462,45 +436,21 @@ class AscendHiSparseOffloadManager:
             raise ValueError("A SHARED singleton cannot back a TP-shared HiSparse layout")
         group = get_tp_group() if shared else None
         self.is_host_writer = group is None or group.rank_in_group == 0
-        registration = None
-        fell_back = False
         if singleton_urma:
             # TransferEngine retains its first MR until process exit. Never replace a live owner.
             if _pd_urma_owners:
                 raise RuntimeError("Restart the D worker before replacing a registered SHARED AICPU pool")
-            try:
-                registration = allocate_urma_host(size)
-            except _UrmaCleanupError:
-                raise
-            except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
-                if not allow_urma_fallback or _pd_urma_owners:
-                    raise
-                fell_back = True
-                logger.warning(
-                    "HiSparse PD SHARED+AICPU pool unavailable (%s: %s); falling back to SHARED+MTE.",
-                    type(exc).__name__,
-                    exc,
-                )
-        if registration is not None:
+            registration = allocate_urma_host(size)
             self.shared_region = None  # Core TP sharing is disabled for independent DP requests.
             assert registration._memfabric_cleanup is not None
             _pd_urma_owners.append((registration.tensor, registration._memfabric_cleanup))
             registration._memfabric_cleanup = None
-            logger.info(
-                "HiSparse PD SHARED+AICPU pool ready (mode=%s): world_size=1 rank_id=0 payload=%d",
-                "auto" if allow_urma_fallback else "explicit",
-                size,
-            )
+            logger.info("HiSparse PD SHARED+AICPU pool ready (world_size=1, rank_id=0, payload=%d).", size)
         else:
             region = MemFabricSharedHostRegion([size], group=group)
             self.shared_region = region if group is not None else None
             registration = region.base_tensor._hisparse_registration
-            logger.info(
-                "HiSparse PD SHARED+MTE pool ready (mode=%s): shared=%s payload=%d",
-                "auto_fallback" if fell_back else "mte",
-                shared,
-                size,
-            )
+            logger.info("HiSparse SHARED+MTE pool ready (shared=%s, payload=%d).", shared, size)
         self.source = registration.tensor[:size]
         self.source._hisparse_registration = registration
         registration.offload_manager = self
@@ -551,61 +501,31 @@ def install() -> None:
         shared = pool.kv_cache_config.hisparse_shared_host_pool
         if pool.backing is not None or not isinstance(get_hisparse_backend(), AscendHiSparseBackend):
             return original(pool, size)
-        from vllm_ascend.hisparse.urma_group import UrmaMode, profiled_urma_bank_state, resolve_urma_mode
+        from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
-        mode = resolve_urma_mode(pool.vllm_config)
-        if mode.enabled:
-            profiled, total_groups, ready_groups = profiled_urma_bank_state(pool.vllm_config)
-            if profiled and ready_groups == 0:
-                if mode.explicit:
-                    raise RuntimeError("hisparse_shared_urma=true has no URMA-ready HiSparse decode groups")
-                if mode is UrmaMode.PD_URMA_AUTO:
-                    logger.info(
-                        "HiSparse PD URMA auto skipped (0/%d profiled groups ready); using SHARED+MTE.",
-                        total_groups,
-                    )
-                    mode = UrmaMode.PD_MTE
-                else:
-                    logger.info(
-                        "HiSparse collocated URMA skipped (0/%d profiled groups ready); using mapped host memory.",
-                        total_groups,
-                    )
-                    mode = UrmaMode.DISABLED
-        if not shared and mode is UrmaMode.COLLOCATED:
-            try:
-                registration = allocate_urma_host(size)
-            except _UrmaCleanupError:
-                raise
-            except (ImportError, OSError, RuntimeError, MemoryError, ValueError, AttributeError, TypeError) as exc:
-                if size <= 0:
-                    raise
-                # Core retries with the original size, without URMA's GiB rounding.
-                logger.warning(
-                    "HiSparse URMA host pool unavailable (%s: %s); falling back to mapped host memory.",
-                    type(exc).__name__,
-                    exc,
-                )
-                return original(pool, size)
+        enabled = is_urma_prefetch_enabled(pool.vllm_config)
+        pd = uses_memfabric_pd(getattr(pool.vllm_config, "kv_transfer_config", None))
+        if enabled and shared:
+            raise ValueError(
+                "enable_hisparse_urma_prefetch=true cannot use a TP-shared HiSparse host pool. "
+                "For colocated TP > 1, remove transfer_backend=memfabric from the standalone "
+                "HiSparseConnector to use a private pool per rank, or disable URMA prefetch."
+            )
+        # MemFabric P/D needs a manager even with a private TP1 pool and URMA disabled.
+        if shared or pd:
+            manager = AscendHiSparseOffloadManager(size, shared=shared, singleton_urma=pd and enabled)
+            registration = manager.source._hisparse_registration
+            registered = registration.tensor.view(torch.int8)
+            pool.shared_region = manager.shared_region
+        elif enabled:
+            registration = allocate_urma_host(size)
             registered = registration.tensor
-            registered._hisparse_registration = registration
-            pool.registered = registered
-            pool.pinned = [registered]
-            pool.backing = registered[:size]
-            return pool.backing
-        if not shared and mode is UrmaMode.DISABLED:
+        else:
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(
-            size,
-            shared=shared,
-            singleton_urma=mode.is_pd_urma,
-            allow_urma_fallback=mode is UrmaMode.PD_URMA_AUTO,
-        )
-        registration = manager.source._hisparse_registration
-        registered = registration.tensor.view(torch.int8)
+
         registered._hisparse_registration = registration
         pool.registered = registered
         pool.pinned = [registered]
-        pool.shared_region = manager.shared_region
         pool.backing = registered[:size]
         return pool.backing
 
