@@ -19,6 +19,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from vllm_ascend.observability.runtime_guard import processor as processor_mod
 from vllm_ascend.observability.runtime_guard import state as state_mod
 from vllm_ascend.observability.runtime_guard.action.queue import ActionQueue
@@ -133,15 +135,22 @@ def test_action_queue_full_light_runs_inline_heavy_drops():
         q.stop()
 
 
-def test_reused_req_id_keeps_its_reaped_mark(monkeypatch):
+@pytest.mark.parametrize("reuse", ["late_append", "mark_finished"])
+def test_reused_req_id_keeps_its_reaped_mark(monkeypatch, reuse):
     monkeypatch.setattr(state_mod, "REAPED_RING_MAX", 3)
     store = RequestGuardStore()
     store.get_or_create("a")
     store.clear("a")
     store.get_or_create("b")
     store.clear("b")
-    store.append_output_ids("a", [1])  # late append revives "a"
-    store.clear("a")
+    if reuse == "late_append":
+        store.append_output_ids("a", [1])
+    else:
+        store.mark_finished(["a"], wave=1)  # finish before the first sample
+    assert store.kv_dump_allowed("a") is True
+    reapable = store.list_reapable(current_wave=1)
+    assert reapable == ["a"]
+    store.clear_many(reapable)
     for rid in ("c", "d"):
         store.get_or_create(rid)
         store.clear(rid)
@@ -169,6 +178,27 @@ def test_drain_probe_runs_outside_store_lock():
     store.set_drain_probe(_probe)
     assert store.list_reapable(current_wave=1) == ["a"]
     assert lock_free == [True, True]
+
+
+def test_drain_probe_rechecks_forced_reap_after_id_reuse():
+    store = RequestGuardStore()
+    wave = 1 + store.max_deferred_waves
+    store.mark_finished(["reused", "expired"], wave=1)
+    store.mark_finished(["probe"], wave=wave)
+
+    def _probe(rid):
+        # Simulate a concurrent reap and reuse while the store lock is released.
+        store.clear("reused")
+        store.mark_finished(["reused"], wave=wave)
+        return False
+
+    store.set_drain_probe(_probe)
+    reapable = store.list_reapable(current_wave=wave)
+    replacement = store.get_state("reused")
+    assert replacement is not None and replacement.finish_mark_wave == wave
+    assert set(reapable) == {"expired", "probe"}
+    store.clear_many(reapable)
+    assert store.get_state("reused") is replacement
 
 
 def test_reap_failure_does_not_skip_end_of_wave(monkeypatch):

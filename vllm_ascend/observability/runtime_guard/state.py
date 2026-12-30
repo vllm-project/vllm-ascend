@@ -477,6 +477,8 @@ class RequestGuardStore:
                 rid = str(raw)
                 state = self._by_req.get(rid)
                 if state is None:
+                    # Finish can be the first event for a reused request id.
+                    self._discard_reaped_locked(rid)
                     state = RequestGuardState(req_id=rid)
                     self._by_req[rid] = state
                 state.finished = True
@@ -595,7 +597,7 @@ class RequestGuardStore:
         Drain probes run outside the store lock.
         """
         w = int(current_wave)
-        out: list[str] = []
+        candidates: list[RequestGuardState] = []
         to_probe: list[RequestGuardState] = []
         with self._lock:
             probe = self._drain_probe
@@ -605,10 +607,10 @@ class RequestGuardStore:
                 if ready is None:
                     to_probe.append(state)
                 elif ready:
-                    out.append(rid)
-        if probe is None or not to_probe:
-            return out
-        drained: list[RequestGuardState] = []
+                    candidates.append(state)
+            if probe is None or not to_probe:
+                return [state.req_id for state in candidates]
+
         for state in to_probe:
             try:
                 pending = probe(state.req_id)
@@ -616,15 +618,15 @@ class RequestGuardStore:
                 logger.debug("[runtime_guard reap] drain probe failed for %s", state.req_id, exc_info=True)
                 pending = False
             if not pending:
-                drained.append(state)
+                candidates.append(state)
         with self._lock:
-            # Skip requests replaced or newly pinned while the lock was released.
-            for state in drained:
-                if self._by_req.get(state.req_id) is state and (
-                    self._ready_to_reap_locked(state, current_wave=w) is not False
-                ):
-                    out.append(state.req_id)
-        return out
+            # Even requests past the defer cap may have been replaced during a probe.
+            return [
+                state.req_id
+                for state in candidates
+                if self._by_req.get(state.req_id) is state
+                and self._ready_to_reap_locked(state, current_wave=w) is not False
+            ]
 
     def clear(
         self,
