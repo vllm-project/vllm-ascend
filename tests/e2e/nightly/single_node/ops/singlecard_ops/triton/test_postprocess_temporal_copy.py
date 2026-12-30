@@ -419,3 +419,81 @@ def test_kimi_k3_full_recurrent_layer_grid(tp):
     for data, (size, _, _, _), (source, guard) in zip(storage, state_specs_per_layer, expected):
         assert torch.equal(data[0, :size].cpu(), source)
         assert torch.equal(data[0, size:].cpu(), guard)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("tiles", [1, 4])
+def test_postprocess_ds_width4_vectorized_shift_and_full_copy(tiles):
+    """Exercise CONV_STATE_DIM_FIRST=True with conv_width=4 (row_stride=8) across >4096 u16 lanes.
+
+    Covers all three vectorized DS conv paths in one multi-tile launch:
+    - req 0: cross-block zero-bias full copy (src != dst, bias == 0 -> uint64 burst)
+    - req 1: cross-block shifted copy (src != dst, bias == 2 -> 8 KiB uint16 lane-masked tile)
+    - req 2: in-place shifted self-copy (src == dst, bias == 1 -> overlap-safe uint16 tile + reset)
+    """
+    num_reqs, num_blocks = 3, 6
+    conv_width, conv_dims, temporal_elements = 4, 3072, 16384
+    conv_bytes, temporal_bytes = conv_width * conv_dims * 2, temporal_elements * 4
+    conv = torch.randint(0, 256, (num_reqs * num_blocks, conv_bytes + 64), dtype=torch.uint8, device="npu")
+    temporal = torch.randint(0, 256, (num_reqs * num_blocks, temporal_bytes + 64), dtype=torch.uint8, device="npu")
+    initial_conv, initial_temporal = conv.cpu(), temporal.cpu()
+    expected_conv, expected_temporal = initial_conv.clone(), initial_temporal.clone()
+    cpu_table = torch.arange(num_reqs * num_blocks, dtype=torch.int32).reshape(num_reqs, num_blocks)
+    table = cpu_table.to("npu")
+
+    def tensor(values, dtype=torch.int64):
+        return torch.tensor(values, dtype=dtype, device="npu")
+
+    accept_counts = [1, 3, 2]
+    new_counts = [128, 128, 128]
+    src_columns = [2, 2, 0]
+    accepted_out = tensor([-99] * num_reqs, torch.int32)
+
+    for req in range(num_reqs):
+        running = new_counts[req] - accept_counts[req] + 1
+        aligned = (new_counts[req] // 128) * 128
+        bias = aligned - running
+        src, dst = src_columns[req], aligned // 128 - 1
+        src_block, dst_block = int(cpu_table[req, src]), int(cpu_table[req, dst])
+        for dim in range(conv_dims):
+            row_start = dim * conv_width * 2
+            copy_bytes = (conv_width - bias) * 2
+            expected_conv[dst_block, row_start : row_start + copy_bytes] = initial_conv[
+                src_block, row_start + bias * 2 : row_start + bias * 2 + copy_bytes
+            ]
+        temporal_src = int(cpu_table[req, src + bias])
+        expected_temporal[dst_block, :temporal_bytes] = initial_temporal[temporal_src, :temporal_bytes]
+
+    postprocess_mamba_fused_kernel[(num_reqs, 2, tiles)](
+        tensor(accept_counts, torch.int32),
+        tensor(src_columns, torch.int32),
+        None,
+        tensor(new_counts, torch.int32),
+        None,
+        tensor([table.data_ptr()]),
+        num_blocks,
+        tensor([conv.data_ptr(), temporal.data_ptr()]),
+        tensor([conv.stride(0), temporal.stride(0)]),
+        tensor([2, 4]),
+        tensor([1, temporal_elements]),
+        tensor([conv_width, 0], torch.int32),
+        tensor([0, 0], torch.int32),
+        tensor([conv_dims, 0], torch.int32),
+        tensor([conv_width * 2, 0]),
+        accepted_out,
+        None,
+        num_reqs,
+        block_size=128,
+        COPY_BLOCK_SIZE=1024,
+        CONV_STATE_DIM_FIRST=True,
+        HAS_IDX_MAPPING=False,
+        PRECOMPUTED_NEW_COMPUTED=True,
+        TEMPORAL_TILES=tiles,
+    )
+    torch.npu.synchronize()
+    assert torch.equal(conv.cpu(), expected_conv)
+    assert torch.equal(temporal.cpu(), expected_temporal)
+    assert accepted_out.cpu().tolist() == [-99, -99, 1]
