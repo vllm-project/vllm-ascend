@@ -1378,24 +1378,79 @@ presets:
 
 guide_sections:
   ascend: |
-    ### GLM-5.3-Flash on Ascend
+    ## Ascend deployment
 
-    The [deployment guide](https://github.com/vllm-project/vllm-ascend/blob/ce59f5c5777074c25d0ed974e6c08d40a7748f50/docs/source/tutorials/models/GLM5.3-Flash.md#L104-L211)
-    lists the container settings for each platform. These presets use the RC1 images for A2, A3 and 950DT
-    with Model Runner V2 and the Python frontend. The separate 950PR native FP8 example retains its original image.
+    ### 1. Prerequisites
 
-    Download [W8A8 for A2 and A3](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8)
-    or [W8A8 MXFP8 for 950DT](https://modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8).
-    Use the same checkpoint on all engine hosts. For local weights mount the host directory at
-    `/models` and pass `/models` to `vllm serve`. Send requests to the service or proxy with model `glm`.
+    Select your hardware (for example `ascend_910b`), then the Preset for that hardware (each preset sets its own hardware, variant and strategy — do not change Variant/Strategy after picking it; see the Preset column in the Prerequisites table below).
+    Without a preset (for example `ascend_950pr_8x`), select your hardware, then the Variant (for example `default`; see the Prerequisites table below), then the Strategy (for example `pd_cluster`).
 
-    The generated A2 and A3 Docker commands mount `/etc/hccn.conf` read-only.
-    On A2 they also mount `/usr/local/Ascend/firmware` and `/usr/local/sbin` read-only.
+    | Hardware | Variant | Weights | Preset | Image |
+    |---|---|---|---|---|
+    | ascend_910b | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | `4 nodes PD 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1` |
+    |  | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | `4 nodes PD Memcache 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1` |
+    | ascend_910c | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | `1 node Colocated 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` |
+    |  | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | `2 nodes PD 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` |
+    |  | `ascend_w8a8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8) | `2 nodes PD Memcache 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3` |
+    | ascend_950dt | `ascend_w8a8_mxfp8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | `1 node Colocated 130K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` |
+    |  | `ascend_w8a8_mxfp8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | `2 nodes PD 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` |
+    |  | `ascend_w8a8_mxfp8` | [Weights](https://www.modelscope.cn/models/Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8) | `2 nodes PD Memcache 1024K` | `quay.io/ascend/vllm-ascend:v0.34.0rc1-a5` |
 
-    For multi-host deployments, run `route -n` and `ifconfig -a` from `net-tools`
-    in each container. Use the peer route's `Iface` for `NIC_NAME` on A3 or
-    `IFACE_NAME` on A2 and 950DT. Use that interface's peer-reachable IPv4
-    address for the local node so `HCCL_IF_IP` and `VLLM_HOST_IP` agree.
+    ### 2. Set Cluster env
 
-    The presets follow the MTP examples in section 5. The optional A3 DFlash2 configuration
-    requires a separate draft checkpoint and is outside these presets.
+    Fill in the Cluster env (the Env button) before you start: each field is a shell variable that the commands rendered for your preset reference. The page substitutes the values into every command; a field left empty stays a shell variable you export yourself.
+    - PD Colocated: multi-node colocated asks for `NODE_IP` (this node's IP), `HEAD_IP` (first node's IP) and `IFACE_NAME`; single-node colocated asks for `VLLM_HOST` (the host clients call) and `VLLM_PORT` (the serve port).
+    - PD disaggregation: `PREFILL_NODE_1` and `DECODE_NODE_1` (host IPs), `ROUTER_PORT`.
+    - KV cache pool: `HOST_P` and `HOST_D` (host IPs), `NIC_NAME`, `MEMCACHE_CONFIG_DIR`, `MODEL_PATH`.
+
+    Other presets add fields of the same kind (extra node IPs, `IFACE_NAME`, pool paths) — take the exact names from the Env panel.
+
+    ### 3. Start the container
+
+    Start one container on every node with the image for your hardware in §1. For the container commands, see the model tutorial's Installation section: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/GLM5.3-Flash.html#4-installation. If you deploy on multiple nodes, set up the environment on every node.
+
+    ### 4. Start the vLLM server
+
+    Pick the mode that matches your page selection: colocated (Prefill and Decode on the same host), PD disaggregation (separate Prefill and Decode pools with the router), KV cache pool (the pool service plus Prefill and Decode). Run only the commands under your mode, exactly as the page generates them. Copy every command and file content from the page with its Copy button.
+
+
+    #### 4.1 PD Colocated Deployment
+
+    Prefill and Decode share one vLLM deployment, on a single node or across nodes.
+
+    1\) Pick the checkpoint for your hardware in §1 and note its path as `MODEL_PATH`.
+
+    2\) Start the server with the `vllm serve` command rendered for your preset on this page (the vLLM Serve tab).
+
+    3\) For multi-node colocated, start the first node, then the other nodes with the same command and the first node as the DP address.
+
+
+    #### 4.2 PD Disaggregation Deployment
+
+    Prefill and Decode run as separate instances behind a proxy.
+
+    1\) Pick the checkpoint for your hardware in §1 and note its path as `MODEL_PATH`.
+
+    2\) Start the Prefill instance(s) with the Prefill command rendered for your preset on this page (the Prefill tab).
+
+    3\) Start the Decode instance(s) with the Decode command rendered for your preset on this page (the Decode tab).
+
+    4\) Start the proxy with the router command rendered on this page once every Prefill and Decode endpoint is healthy, and send client requests to the proxy.
+
+
+    #### 4.3 KV Cache Pool Deployment
+
+    Prefill and Decode share a KV cache pool behind the proxy.
+
+    1\) Pick the checkpoint for your hardware in §1 and note its path as `MODEL_PATH`; turn on the KV offload option on the page and install the backend package it lists in every container.
+
+    2\) Start the pool before any vLLM instance:
+    - Container tab: pick the host and run its command to start the Memcache container. Choose `Prepare new pool` for a fresh pool (the page then gives the configuration files to write and the service command to start); choose `Use existing pool` when the pool already runs and you only attach to it (the page then only checks the existing configuration paths and endpoints).
+    - Pool Config tab: create each configuration file the page lists with the content it shows, on the host it names.
+    - Pool Service tab: run the service command on the host it names to start the Memcache service.
+
+    See the KV Cache Pool Deployment Guide for Memcache backend setup: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/user_guide/feature_guide/kv_cache_pool_ascend_store.html
+
+    3\) Start the Prefill and Decode instances with the commands rendered for your preset and pool (the Prefill and Decode tabs), copying each from the page.
+
+    4\) Start the Ascend Router with the router command rendered on this page once every Prefill and Decode endpoint is healthy, then repeat a long shared prefix and check for Prefill cache hits.
