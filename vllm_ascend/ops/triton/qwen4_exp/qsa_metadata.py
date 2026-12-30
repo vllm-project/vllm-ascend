@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import torch
-from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.triton_utils import HAS_TRITON as HAS_TRITON
+from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -62,10 +63,9 @@ def _build_qsa_token_metadata_kernel(
         request_idx = tl.where(advance, candidate, request_idx)
 
     query_ptr = query_start_loc_ptr + request_idx * query_stride
-    query_start = tl.load(query_ptr, mask=mapped, other=0).to(tl.int64)
     query_end = tl.load(query_ptr + query_stride, mask=mapped, other=0).to(tl.int64)
     seq_len = tl.load(seq_lens_ptr + request_idx * seq_stride, mask=mapped, other=0).to(tl.int64)
-    logical_position = seq_len - (query_end - query_start) + token_idx.to(tl.int64) - query_start
+    logical_position = seq_len - query_end + token_idx.to(tl.int64)
     logical_position = tl.where(mapped, logical_position, -1)
 
     tl.store(
@@ -78,12 +78,8 @@ def _build_qsa_token_metadata_kernel(
         logical_position,
         mask=store_mask,
     )
-    pos_plus_1 = tl.maximum(logical_position + 1, 0)
-    safe_seq_len = tl.maximum(seq_len, 0)
-    visible_blocks = tl.minimum(
-        pos_plus_1 // compress_ratio,
-        safe_seq_len // compress_ratio,
-    ).to(tl.int32)
+    visible = tl.maximum(tl.minimum(logical_position + 1, seq_len), 0)
+    visible_blocks = (visible // compress_ratio).to(tl.int32)
     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
 
     if circular_buffer_size > 0:
@@ -231,7 +227,7 @@ def _prepare_ple_ngram_context_kernel(
         mask=valid,
         other=eos_token_id,
     ).to(tl.int32)
-    tl.store(out_ptr, tl.where(valid, tok, eos_token_id), mask=col_mask)
+    tl.store(out_ptr, tok, mask=col_mask)
 
 
 def prepare_ple_ngram_context_ascend(
@@ -250,42 +246,22 @@ def prepare_ple_ngram_context_ascend(
     if num_rows == 0:
         return context
     use_segment_starts = seq_lens is not None and query_start_loc is not None
-    if context.device.type == "npu" and HAS_TRITON:
-        block_c = max(16, triton.next_power_of_2(context_len))
-        _prepare_ple_ngram_context_kernel[(num_rows,)](
-            idx_mapping,
-            num_computed_tokens if num_computed_tokens is not None else idx_mapping,
-            seq_lens if seq_lens is not None else idx_mapping,
-            query_start_loc if query_start_loc is not None else idx_mapping,
-            all_token_ids,
-            context,
-            all_token_ids.stride(0),
-            num_reqs,
-            eos_token_id,
-            USE_SEGMENT_STARTS=use_segment_starts,
-            CONTEXT_LEN=context_len,
-            BLOCK_C=block_c,
-            num_warps=1,
-        )
-        return context
-
-    # CPU / non-Triton exact 1D index_select fallback (also avoids 2D Index).
-    context.fill_(eos_token_id)
-    if num_reqs <= 0:
-        return context
-    reqs = idx_mapping[:num_reqs].to(torch.int64)
-    if use_segment_starts:
-        assert seq_lens is not None and query_start_loc is not None
-        starts = (seq_lens[:num_reqs] - query_start_loc[: num_reqs + 1].diff()).to(torch.int64)
-    else:
-        assert num_computed_tokens is not None
-        starts = num_computed_tokens.index_select(0, reqs).to(torch.int64)
-    offsets = torch.arange(-context_len, 0, dtype=torch.int64, device=context.device)
-    token_indices = starts.unsqueeze(1) + offsets.unsqueeze(0)
-    valid = token_indices >= 0
-    flat_idx = reqs.unsqueeze(1) * all_token_ids.stride(0) + token_indices.clamp_min(0)
-    gathered = all_token_ids.reshape(-1).index_select(0, flat_idx.reshape(-1)).view(num_reqs, context_len)
-    context[:num_reqs].copy_(torch.where(valid, gathered.to(context.dtype), eos_token_id))
+    block_c = max(16, triton.next_power_of_2(context_len))
+    _prepare_ple_ngram_context_kernel[(num_rows,)](
+        idx_mapping,
+        num_computed_tokens if num_computed_tokens is not None else idx_mapping,
+        seq_lens if seq_lens is not None else idx_mapping,
+        query_start_loc if query_start_loc is not None else idx_mapping,
+        all_token_ids,
+        context,
+        all_token_ids.stride(0),
+        num_reqs,
+        eos_token_id,
+        USE_SEGMENT_STARTS=use_segment_starts,
+        CONTEXT_LEN=context_len,
+        BLOCK_C=block_c,
+        num_warps=1,
+    )
     return context
 
 
@@ -332,33 +308,22 @@ def prepare_gbsa_visible_and_counts(
     compress_ratio: int,
     num_kv_heads: int,
 ) -> None:
-    """Compute GBSA visible KV lengths and clamped group counts in one kernel."""
-    if rows <= 0:
-        return
-    if logical_positions.device.type == "npu" and HAS_TRITON:
-        block = 128
-        _prepare_gbsa_visible_and_counts_kernel[(cdiv(rows, block),)](
-            logical_positions,
-            seq_lens,
-            token_to_req,
-            visible_out,
-            sparse_count_out,
-            logical_positions.stride(0),
-            seq_lens.stride(0),
-            token_to_req.stride(0),
-            rows,
-            seq_lens.shape[0],
-            max_groups,
-            COMPRESS_RATIO=compress_ratio,
-            KV_HEADS=num_kv_heads,
-            BLOCK=block,
-            num_warps=1,
-        )
-        return
-
-    req = token_to_req[:rows].to(torch.int64)
-    pos = logical_positions[:rows]
-    vis = torch.minimum(pos.add(1).clamp_min(0), seq_lens[req]).to(torch.int32)
-    cnt = vis.floor_divide(compress_ratio).clamp_max(max_groups)
-    visible_out[:rows].copy_(vis)
-    sparse_count_out[:, :rows].copy_(cnt.unsqueeze(0).expand(num_kv_heads, -1))
+    """Launch the GBSA metadata kernel for nonempty NPU inputs selected by the adapter."""
+    block = 128
+    _prepare_gbsa_visible_and_counts_kernel[(cdiv(rows, block),)](
+        logical_positions,
+        seq_lens,
+        token_to_req,
+        visible_out,
+        sparse_count_out,
+        logical_positions.stride(0),
+        seq_lens.stride(0),
+        token_to_req.stride(0),
+        rows,
+        seq_lens.shape[0],
+        max_groups,
+        COMPRESS_RATIO=compress_ratio,
+        KV_HEADS=num_kv_heads,
+        BLOCK=block,
+        num_warps=1,
+    )

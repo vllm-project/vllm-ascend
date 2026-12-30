@@ -738,12 +738,7 @@ class Qwen4ExpPreparedInputAdapter:
                 if (full_graph and used_q is not None)
                 else used_q
             )
-            if request_layout:
-                req_i64 = token_to_req.to(torch.int64)
-                req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
-                has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
-            else:
-                has_visible = (visible > 0).view(-1, 1, 1)
+            has_visible = (visible > 0).view(-1, 1, 1)
             cached_has_visible = (
                 self._persistent_metadata(("gbsa_has_visible", rows), has_visible) if full_graph else has_visible
             )

@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from vllm_ascend.models.qwen4_exp import qsa
-from vllm_ascend.models.qwen4_exp.input_adapter import Qwen4ExpPreparedInputAdapter
+from vllm_ascend.models.qwen4_exp import input_adapter, qsa
+from vllm_ascend.models.qwen4_exp.c8_formats import QSAKVCacheFormat
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 
@@ -148,26 +148,23 @@ def test_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments: bool,
     q_start[1:] = torch.cumsum(q_lens, dim=0)
     seq_lens = q_lens + torch.tensor([0, 1] + [20] * (max_reqs - 2), dtype=torch.int32)[:max_reqs]
 
-    got_ctx = torch.empty((max_reqs, context_len), dtype=torch.int32)
-    if use_pcp_segments:
-        qsa_metadata.prepare_ple_ngram_context_ascend(
-            got_ctx,
-            idx_mapping,
-            all_token_ids,
-            num_reqs=num_reqs,
-            eos_token_id=eos_id,
-            seq_lens=seq_lens,
-            query_start_loc=q_start,
-        )
-    else:
-        qsa_metadata.prepare_ple_ngram_context_ascend(
-            got_ctx,
-            idx_mapping,
-            all_token_ids,
-            num_reqs=num_reqs,
-            eos_token_id=eos_id,
-            num_computed_tokens=num_computed,
-        )
+    state = object.__new__(AscendQwen4ExpModelState)
+    state.ngram_context = torch.empty((max_reqs, context_len), dtype=torch.int32)
+    state.ngram_context_offsets = torch.arange(-context_len, 0, dtype=torch.int64)
+    state.ngram_eos_token_id = eos_id
+    batch = SimpleNamespace(
+        pcp=object() if use_pcp_segments else None,
+        num_reqs=num_reqs,
+        num_reqs_after_padding=max_reqs,
+        idx_mapping=idx_mapping,
+        seq_lens=seq_lens,
+        query_start_loc=q_start,
+    )
+    req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=all_token_ids),
+        num_computed_tokens=SimpleNamespace(gpu=num_computed),
+    )
+    got_ctx = state._prepare_ngram_context(batch, req_states)
 
     ref_ctx = torch.full((max_reqs, context_len), eos_id, dtype=torch.int32)
     if num_reqs > 0:
@@ -187,20 +184,15 @@ def test_ple_ngram_context_1d_gather_matches_2d_indexing(use_pcp_segments: bool,
 
 
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
-def test_gbsa_scratch_reuse_and_counts_parity(num_kv_heads: int):
-    adapter = Qwen4ExpPreparedInputAdapter([], max_num_tokens=300)
-    generator = torch.Generator().manual_seed(300 + num_kv_heads)
-    requests = 20
+def test_gbsa_scratch_reuse(num_kv_heads: int):
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=300)
     max_groups = 512
-    compress_ratio = 4
-    seq_lens = torch.randint(0, 4096, (requests,), dtype=torch.int32, generator=generator)
     previous = None
     # Shrink, exceed the initial 256-row allocation, then shrink again.
     for rows in (80, 5, 300, 40):
-        token_to_req = torch.randint(-1, requests, (rows,), dtype=torch.int32, generator=generator)
-        logical_positions = torch.randint(-1, 4096, (rows,), dtype=torch.int64, generator=generator)
-        scratch = adapter._get_gbsa_scratch(seq_lens.device, num_kv_heads, rows, max_groups)
+        scratch = adapter._get_gbsa_scratch(torch.device("cpu"), num_kv_heads, rows, max_groups)
         vis, cnt, indices, cu_q = scratch
+        assert vis.shape == (rows,) and cnt.shape == (num_kv_heads, rows)
         if previous is not None and rows < previous[0].numel():
             assert all(old.data_ptr() == new.data_ptr() for old, new in zip(previous, scratch))
         previous = scratch
@@ -209,18 +201,37 @@ def test_gbsa_scratch_reuse_and_counts_parity(num_kv_heads: int):
         assert indices.count_nonzero() == 0
         torch.testing.assert_close(cu_q, torch.arange(rows + 1))
 
-        qsa_metadata.prepare_gbsa_visible_and_counts(
-            logical_positions,
-            seq_lens,
-            token_to_req,
-            vis,
-            cnt,
-            rows=rows,
-            max_groups=max_groups,
-            compress_ratio=compress_ratio,
-            num_kv_heads=num_kv_heads,
-        )
-        ref_vis = torch.minimum(logical_positions.add(1).clamp_min(0), seq_lens[token_to_req.long()]).to(torch.int32)
-        ref_cnt = ref_vis.floor_divide(compress_ratio).clamp_max(max_groups).expand(num_kv_heads, -1)
-        torch.testing.assert_close(vis, ref_vis)
-        torch.testing.assert_close(cnt, ref_cnt)
+
+@pytest.mark.parametrize("request_layout", [False, True])
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_gbsa_c8_visibility_and_counts(monkeypatch, request_layout, num_kv_heads):
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter([], max_num_tokens=5)
+    layer = SimpleNamespace(
+        num_heads=4,
+        head_dim=256,
+        kv_cache=(torch.empty(1, 128, num_kv_heads, 256, device="meta"),),
+        indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
+    )
+    raw = SimpleNamespace(
+        token_to_req=torch.tensor([0, 0, 1, 2, -1], dtype=torch.int32),
+        logical_positions=torch.tensor([-1, 0, 5, 12, 2052]),
+        seq_lens=torch.tensor([1, 0, 9, 2053], dtype=torch.int32),
+    )
+    main = SimpleNamespace(
+        num_actual_tokens=5,
+        max_query_len=2,
+        block_table=torch.zeros((4, 17), dtype=torch.int32),
+        qsa_request_cu_q=torch.tensor([0, 2, 3, 4, 5]) if request_layout else None,
+    )
+    # Inspect the prepared inputs at the CANN boundary.
+    metadata = Mock(return_value=torch.zeros(1, dtype=torch.int32))
+    monkeypatch.setattr(input_adapter, "generic_block_sparse_attention_metadata", metadata)
+    adapter._prepare_gbsa(
+        layer, main, raw, full_graph=False, kv_format=QSAKVCacheFormat.INT8_C8, prepared_this_step={}
+    )
+
+    assert metadata.call_args.args[1].tolist() == [[0, 0, 0, 2, 512]] * num_kv_heads
+    lengths = metadata.call_args.kwargs["seqused_kv"]
+    assert lengths.tolist() == (raw.seq_lens.tolist() if request_layout else [0, 1, 0, 9, 2053])
+    expected_mask = torch.tensor([False, True, False, True, True]).view(-1, 1, 1)
+    torch.testing.assert_close(main.qsa_c8_has_visible, expected_mask)

@@ -15,7 +15,7 @@ The metadata kernels implement the Qwen4Exp QSA indexer, GBSA and PLE step prepa
 ## Origin and fallback
 
 The reference implementations are the upstream QSA Torch builder and Ascend's tensor-based GBSA and PLE preparation.
-GBSA and PLE use Triton automatically on supported NPU inputs. PLE keeps the flat history lookup for dummy batches, CPU inputs and environments without Triton to support pinned host token tables.
+The model state and input adapter select the Triton kernels for supported NPU inputs and own the Torch fallback. The adapter skips GBSA when there are no local rows. For dummy batches, CPU inputs or environments without Triton, the model state gathers PLE history with a flat lookup that supports pinned host token tables.
 
 The Ascend QSA indexer compresses keys directly from raw token coordinates and compressed cache slots. Its local and PCP write builders return an empty `[0, 2]` work list and keep `visible_blocks` for MTP row selection. Explicit requests for nonempty work buffers use the upstream builders.
 
