@@ -41,6 +41,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
+from vllm_ascend.ops.fused_moe.deepep_mega_moe import deepep_device_supported
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
@@ -90,7 +91,11 @@ def setup_moe_comm_method(
             and packed_weights.mma_type != "fp8xfp4"
         )
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
-        and (is_deepep_mega_moe_requested() or deepgemm_device_supported(moe_config.ep_group))
+        and (
+            deepep_device_supported(moe_config.ep_group)
+            if is_deepep_mega_moe_requested()
+            else deepgemm_device_supported(moe_config.ep_group)
+        )
     )
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)

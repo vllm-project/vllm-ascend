@@ -21,7 +21,7 @@ from vllm_ascend.ascend_config import (
     is_fused_mega_moe_requested,
     is_optimized_deepgemm_mega_moe_requested,
 )
-from vllm_ascend.ops.fused_moe import deepep_mega_moe, mega_moe_base, moe_comm_method
+from vllm_ascend.ops.fused_moe import deepep_mega_moe, moe_comm_method
 from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGemmPackedWeights
 from vllm_ascend.platform import NPUPlatform
@@ -138,7 +138,7 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
         enable_force_eplb=False,
         force_eplb_peak_to_mean=1.0,
     )
-    group = SimpleNamespace(world_size=4, device_group="dev", cpu_group="cpu")
+    group = SimpleNamespace(world_size=4, device_group="dev", cpu_group="cpu", _deepep_supported=True)
     modules: dict[str, Any] = {
         "deep_ep_experimental": pkg,
         "deep_ep_experimental.megamoe": mm,
@@ -147,10 +147,10 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
     with (
         patch.dict(sys.modules, modules),
         patch("vllm.platforms.current_platform", NPUPlatform),
-        patch.object(mega_moe_base, "get_current_vllm_config", return_value=cfg),
-        patch.object(mega_moe_base, "get_ep_group", return_value=group),
-        patch.object(mega_moe_base, "get_tensor_model_parallel_world_size", return_value=1),
-        patch.object(mega_moe_base, "get_ascend_config", return_value=ascend_cfg),
+        patch.object(deepep_mega_moe, "get_current_vllm_config", return_value=cfg),
+        patch.object(deepep_mega_moe, "get_ep_group", return_value=group),
+        patch.object(deepep_mega_moe, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(deepep_mega_moe, "get_ascend_config", return_value=ascend_cfg),
         patch.object(
             deepep_mega_moe, "load_deepgemm_for_flashmla", return_value=SimpleNamespace(bf16_mega_gate=MagicMock())
         ),
@@ -184,17 +184,61 @@ def test_platform_registers_deepep_backends_and_config_predicates():
 
 
 @pytest.mark.parametrize(
-    ("backend_name", "quant_type", "mma_type", "dg_supported", "expected_enabled"),
+    ("counts", "expected"),
     [
-        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True),
-        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True),
-        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, False),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, False),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, True),
+        ([28, 28, 28, 28], True),
+        ([32, 32, 32, 32], True),
+        ([36, 36, 36, 36], True),
+        ([28, 32, 28, 32], False),
+        ([32, 36], False),
+        ([None, None], False),
+        ([28, None], False),
+        ([0, 0], False),
+        ([-1, -1], False),
+        ([24, 24], False),
     ],
 )
-def test_setup_moe_comm_method_peer_routing(backend_name, quant_type, mma_type, dg_supported, expected_enabled):
+def test_deepep_device_supported(counts, expected):
+    group = SimpleNamespace(world_size=len(counts), cpu_group="cpu")
+
+    def fake_all_gather(output, _obj, group=None):
+        output[:] = counts
+
+    with (
+        patch.object(deepep_mega_moe, "get_npu_cube_core_num", return_value=counts[0]),
+        patch("torch.distributed.all_gather_object", side_effect=fake_all_gather) as gather_mock,
+    ):
+        assert deepep_mega_moe.deepep_device_supported(group) is expected
+        assert deepep_mega_moe.deepep_device_supported(group) is expected
+        assert gather_mock.call_count == 1
+
+
+def test_deepep_experts_rejects_unsupported_cube_cores():
+    with (
+        _deepep_env() as (mm, _),
+        patch.object(deepep_mega_moe, "deepep_device_supported", return_value=False),
+    ):
+        mm.SymmBuffer = MagicMock()
+        with pytest.raises(RuntimeError, match="homogeneous EP ranks"):
+            DeepEpMegaMoEExperts(_make_layer())
+        mm.SymmBuffer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("backend_name", "quant_type", "mma_type", "dg_supported", "deepep_supported", "expected_enabled"),
+    [
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True, True),
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, False, False),
+        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True, True),
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, True, False),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, False, True),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True, False),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, False, True),
+    ],
+)
+def test_setup_moe_comm_method_peer_routing(
+    backend_name, quant_type, mma_type, dg_supported, deepep_supported, expected_enabled
+):
     cfg = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend=backend_name))
     moe_config = SimpleNamespace(
         ep_size=4,
@@ -209,6 +253,7 @@ def test_setup_moe_comm_method_peer_routing(backend_name, quant_type, mma_type, 
         patch("vllm.platforms.current_platform", NPUPlatform),
         patch.object(moe_comm_method, "get_current_hardware_profile") as profile,
         patch.object(moe_comm_method, "deepgemm_device_supported", return_value=dg_supported),
+        patch.object(moe_comm_method, "deepep_device_supported", return_value=deepep_supported),
         patch.object(moe_comm_method, "AlltoAllCommImpl", side_effect=lambda c: ("a2a", c)),
         patch.object(moe_comm_method, "AllGatherCommImpl", side_effect=lambda c: ("ag", c)),
         patch.object(moe_comm_method, "MC2CommImpl", side_effect=lambda c: ("mc2", c)),
@@ -274,13 +319,16 @@ def test_deepep_buffer_base_reuse_and_masked_apply(backend_name, kernel_name, ex
         assert getattr(mm, kernel_name).call_args.args[0].shape == (1, 128)
 
 
-def test_w4a8_mxfp4_process_weights_uses_resolved_experts_cls():
-    custom_cls = MagicMock(return_value="custom-experts")
+def test_w4a8_mxfp4_process_weights_selects_deepep_experts():
     layer = SimpleNamespace(
         _mxfp4_transformed=False,
-        moe_config=SimpleNamespace(deepgemm_mega_moe=True, mega_moe_experts_cls=custom_cls),
+        moe_config=SimpleNamespace(deepgemm_mega_moe=True),
     )
-    AscendW4A8MXFPDynamicFusedMoEMethod.process_weights_after_loading(MagicMock(), layer)
-    custom_cls.assert_called_once_with(layer)
-    assert layer._deepgemm_mega_moe == "custom-experts"
+    with (
+        patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=True),
+        patch.object(deepep_mega_moe, "DeepEpMegaMoEExperts", return_value="deepep-experts") as experts_cls,
+    ):
+        AscendW4A8MXFPDynamicFusedMoEMethod.process_weights_after_loading(MagicMock(), layer)
+    experts_cls.assert_called_once_with(layer)
+    assert layer._deepgemm_mega_moe == "deepep-experts"
     assert layer._mxfp4_transformed is True

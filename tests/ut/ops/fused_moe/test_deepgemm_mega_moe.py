@@ -14,7 +14,6 @@ import pytest
 import torch
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 
-from vllm_ascend.ops.fused_moe import mega_moe_base
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 
@@ -49,6 +48,9 @@ def context(backend_module):
     )
     group = SimpleNamespace(world_size=8, device_group=object(), cpu_group=object())
     backend.get_current_vllm_config = lambda: config
+    backend.get_ascend_config = lambda: config
+    backend.get_ep_group = lambda: group
+    backend.get_tensor_model_parallel_world_size = lambda: 1
     dependency = MagicMock()
     dependency._C.get_dry_run.return_value = False
     dependency.transform_weights_for_mega_moe.side_effect = lambda a, b: (a, b)
@@ -67,10 +69,6 @@ def context(backend_module):
 
     dependency.SymmBuffer.side_effect = buffer
     with (
-        patch.object(mega_moe_base, "get_current_vllm_config", return_value=config),
-        patch.object(mega_moe_base, "get_ascend_config", return_value=config),
-        patch.object(mega_moe_base, "get_ep_group", return_value=group),
-        patch.object(mega_moe_base, "get_tensor_model_parallel_world_size", return_value=1),
         patch.object(backend, "load_deepgemm", return_value=dependency),
         patch.object(torch, "npu", SimpleNamespace(synchronize=MagicMock()), create=True),
         patch.object(torch.distributed, "all_reduce"),
@@ -206,7 +204,7 @@ def test_eplb_records_fresh_counts_for_physical_slots(context):
     dependency.fp8_fp4_mega_moe.side_effect = accumulate
     result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
     with (
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         for tokens in (2, 1, 0):
@@ -377,15 +375,7 @@ def test_unsupported_config_fails_before_weight_conversion(context, mode):
     if mode == "missing_layout":
         item.moe_config.deepgemm_packed_weights = None
     if mode == "tp":
-        with (
-            patch.object(mega_moe_base, "get_tensor_model_parallel_world_size", return_value=2),
-            patch.object(backend, "load_deepgemm") as load,
-            pytest.raises(ValueError),
-        ):
-            backend.DeepGemmExperts(item)
-        load.assert_not_called()
-        dependency.transform_weights_for_mega_moe.assert_not_called()
-        return
+        backend.get_tensor_model_parallel_world_size = lambda: 2
     if mode == "input_weight":
         item.apply_router_weight_on_input = True
     if mode == "activation":
@@ -582,7 +572,7 @@ def test_apply_fuses_shared_once_and_scales_only_routed_weights(context, scaling
 
     with (
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda: stream), create=True),
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         result = adapter.apply(item, x, weights, indices)
@@ -621,7 +611,7 @@ def test_compile_and_apply_use_pd_mega_moe_mode(context, role, capacity, force_l
     expected = {"low_latency": True} if force_low_latency else {}
     assert {k: v for k, v in dependency.fp8_fp4_mega_moe.call_args.kwargs.items() if k == "low_latency"} == expected
     with (
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu),
         patch.dict(
             sys.modules,
             {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
@@ -718,7 +708,7 @@ def test_mega_gate_writes_routing_directly_before_mega_moe(
     dependency.bf16_mega_gate.side_effect = write_gate
     dependency.fp8_fp4_mega_moe.side_effect = lambda *a, **kw: calls.append("moe")
     with (
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize),
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize),
         patch.dict(
             sys.modules,
             {
@@ -792,7 +782,7 @@ def test_mega_gate_reuses_updated_eplb_table_with_fp8_handoff(context):
     dependency.fp8_fp4_mega_moe.side_effect = launch
     result_module = SimpleNamespace(FusedExpertsResult=SimpleNamespace)
     with (
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant") as quantize,
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant") as quantize,
         patch.dict(sys.modules, {"vllm_ascend.ops.fused_moe.moe_comm_method": result_module}),
     ):
         first = adapter.apply(target, x, None, None, gate=gate, prequantized_mx=mx, image_token_mask=mask)
@@ -858,7 +848,7 @@ def test_mega_mhc_fp8_handoff_follows_backend(selected, monkeypatch):
     layer = SimpleNamespace(tp_size=1, is_sequence_parallel=False, experts=runner)
     combined = MagicMock()
     monkeypatch.setattr(model, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(model, "is_fused_mega_moe_requested", lambda: selected)
+    monkeypatch.setattr(model, "is_deepgemm_mega_moe_requested", lambda: selected)
     monkeypatch.setattr(model, "mega_mhc_moe", combined)
 
     x = torch.empty((2, 64), dtype=torch.bfloat16)
@@ -1093,7 +1083,7 @@ def test_large_prefill_does_not_synchronize_host(context, tokens):
 
     with (
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda: stream), create=True),
-        patch.object(mega_moe_base.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu) as quant,
+        patch.object(backend.torch_npu, "npu_dynamic_mx_quant", side_effect=_quantize_on_cpu) as quant,
         patch.dict(
             sys.modules,
             {"vllm_ascend.ops.fused_moe.moe_comm_method": SimpleNamespace(FusedExpertsResult=SimpleNamespace)},
