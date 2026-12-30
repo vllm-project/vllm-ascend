@@ -1128,7 +1128,12 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
         # consistency is enabled, so it does not depend on this field.
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        if getattr(att_config, "backend", None) not in (None, AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41):
+        backend = getattr(att_config, "backend", None)
+        if backend not in (
+            None,
+            AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41,
+            AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41,
+        ):
             logger.info(
                 "User specified attention backend '%s'. Note that Ascend NPU "
                 "will use its registered plugin backend instead. Resetting to None.",
@@ -1254,6 +1259,8 @@ def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
     ascend_config,
 ) -> None:
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
     from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 
     # Select worker class and refresh block size.
@@ -1301,6 +1308,13 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
+    backend = getattr(getattr(vllm_config, "attention_config", None), "backend", None)
+    if backend is AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41:
+        from vllm_ascend.models.deepseek_v41.flashinfer.runtime import validate_flashinfer_config
+
+        if _get_deepseek_v4_variant(vllm_config.model_config) != "V4.1":
+            raise ValueError("FLASHINFER_MLA_SPARSE_DSV41 requires DeepSeek V4.1")
+        validate_flashinfer_config(vllm_config)
 
 
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
