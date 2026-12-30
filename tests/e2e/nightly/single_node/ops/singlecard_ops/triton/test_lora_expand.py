@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import vllm.envs as envs
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -101,9 +102,11 @@ def test_small_bgmv_linear_slices(dtype):
                 expected[row, : sum(widths)] = (0.125 + sign * 0.5 * delta).to(dtype)
         aa = [v.npu() for v in a]
         bb = [(sign * v).npu() for v in b]
-        y.fill_(0.125)
-        assert try_bgmv_linear(x.npu(), aa, bb, y, ids.npu(), 0.5, widths)
-        torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
+        for invariant in (False, True):
+            y.fill_(0.125)
+            with patch.object(envs, "VLLM_BATCH_INVARIANT", invariant):
+                assert try_bgmv_linear(x.npu(), aa, bb, y, ids.npu(), 0.5, widths)
+            torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
         # An invalid last slice must reject the entire call before the first write.
         assert not try_bgmv_linear(x.npu(), aa, [bb[0], bb[1].float()], y, ids.npu(), 0.5, widths)
         torch.testing.assert_close(y.cpu(), expected, atol=0, rtol=0)
@@ -242,3 +245,47 @@ def test_logits_warmup_covers_small_decode(rank, rows):
             triton_ops.bgmv_shrink(x[:rows], a, z[:rows], ids)
             triton_ops.bgmv_expand(z[:rows], b, logits[:rows], ids)
     torch.testing.assert_close(logits[:rows], torch.full_like(logits[:rows], x.size(1) * rank + 5), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rank,width,slots", [(8, 257, 2), (8, 4352, 2), (16, 257, 2), (16, 1024, 4), (32, 513, 2)])
+def test_batch_invariant_split_and_reorder(rank, width, slots):
+    if get_ascend_device_type() not in (AscendDeviceType.A3, AscendDeviceType.A5):
+        pytest.skip("Only A3 and A5 select the Triton backend")
+    # The small request crosses the vector/dot thresholds when batched.
+    # Random inputs expose changes in FP32 reduction order.
+    gen = torch.Generator().manual_seed(26187)
+    x = torch.randn(64, 1024, generator=gen).half().npu()
+    a = torch.randn(slots, 1, rank, 1024, generator=gen).half().npu()
+    b = torch.randn(slots, 1, width, rank, generator=gen).half().npu()
+    z = torch.randn(64, rank, generator=gen).npu()
+    ids = torch.tensor([0] * 4 + [slots - 1] * 60, device="npu")
+    lengths = torch.tensor([4, 60], device="npu")
+    segments = (torch.tensor([0, 4], device="npu"), lengths, torch.tensor([0, slots - 1], device="npu"), 2, 60, 64)
+    shrink = torch.full((4, 64, rank), 0.25, device="npu", dtype=torch.float32)
+    expand = torch.full((4, 64, width), 0.25, device="npu", dtype=torch.float32)
+    with (
+        patch.object(envs, "VLLM_BATCH_INVARIANT", True),
+        patch.object(triton_ops, "_torch_project", side_effect=AssertionError("unexpected Torch fallback")),
+    ):
+        triton_ops.sgmv_shrink(x, a, shrink[0], *segments, 0.5)
+        triton_ops.sgmv_expand_slice(z, b, expand[0], *segments, 0, width, True)
+        for index, part in [(1, slice(None)), (2, slice(4, 64)), (2, slice(4))]:
+            triton_ops.bgmv_shrink(x[part], a, shrink[index, part], ids[part], 0.5)
+            triton_ops.bgmv_expand_slice(z[part], b, expand[index, part], ids[part], 0, width, True)
+        for i, part in [(1, slice(4, 64)), (0, slice(4))]:
+            size = x[part].size(0)
+            meta = (segments[0][:1], lengths[i : i + 1], segments[2][i : i + 1], 1, size, size)
+            triton_ops.sgmv_shrink(x[part], a, shrink[3, part], *meta, 0.5)
+            triton_ops.sgmv_expand_slice(z[part], b, expand[3, part], *meta, 0, width, True)
+        if rank == 8:
+            # The fused Eager result must match the separate segmented projections.
+            fused = x.new_full((4, width), 0.25)
+            separate = x.new_full((64, width), 0.25)
+            assert triton_ops.lora_expand.try_bgmv_linear(x[:4], (a,), (b,), fused, ids[:4], 0.5, (width,))
+            triton_ops.sgmv_expand_slice(shrink[0], b, separate, *segments, 0, width, True)
+            assert torch.equal(fused.cpu().view(torch.int16), separate[:4].cpu().view(torch.int16))
+    for result in (shrink, expand):
+        full, decode, split, segmented_split = result.cpu().view(torch.int32)
+        assert torch.equal(full, decode)
+        assert torch.equal(full, split)
+        assert torch.equal(full, segmented_split)
