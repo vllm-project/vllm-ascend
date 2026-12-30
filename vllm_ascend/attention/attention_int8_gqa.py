@@ -30,14 +30,15 @@ import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
-    is_pcp_enabled,
     notify_kv_cache_written,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource
@@ -121,6 +122,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
       quantization (``npu_dynamic_quant``), V static per-head
       (layer.v_cache_scale, the fa_v.scale calibration channel), scattered
       into the packet views by the triton kernels in ``qfa_kv_scatter``.
+      For PCP, quantize the KV packet before one AllGather and
+      reuse the same scatter kernels for the gathered rows.
     - Read path: one QFA call per step for the whole batch (decode and
       prefill alike).
 
@@ -152,12 +155,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         actionable startup error instead of a cryptic operator or numerics
         failure later in the serve path.
         """
-        if is_pcp_enabled(self.vllm_config):
-            raise NotImplementedError(
-                "A3 QFA INT8 does not support prefill context parallelism: the "
-                "packed write path scatters only the local rank's K/V, while the "
-                "regular GQA path gathers the other ranks' K/V first."
-            )
         if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
             raise NotImplementedError(
                 "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
@@ -289,6 +286,22 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # ------------------------------------------------------------------
     # write path
     # ------------------------------------------------------------------
+    def _gather_pcp_int8_kv(self, key, value, descale, attn_metadata: AscendMetadata):
+        """Exchange quantized rows once, keeping replicated decode rows local."""
+        rows, heads, dim = key.shape
+        slots = attn_metadata.slot_mapping
+        prefix = get_pcp_num_replicated_tokens(attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded)
+        if prefix == rows:
+            return key, value, descale, slots[:rows]
+
+        # Reinterpret FP32 scales as bytes to preserve their bits in the INT8 collective.
+        scale_bytes = descale.view(torch.int8)
+        packet = torch.cat((key.flatten(1), value.flatten(1), scale_bytes), dim=1)
+        (gathered,), slots = _gather_prefill_cache_inputs((packet,), slots, prefix)
+        width = heads * dim
+        k, v, scale = gathered.split((width, width, scale_bytes.shape[1]), dim=1)
+        return k.view(-1, heads, dim), v.view(-1, heads, dim), scale.view(torch.float32), slots
+
     def reshape_and_cache(  # type: ignore[override]
         self,
         query: torch.Tensor,
@@ -304,8 +317,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (``self.reshape_and_cache(q, k, v, kv_cache, meta, output)``), so it
         # lands in ``*args`` here, not ``kwargs``.
         output = args[0] if args else kwargs.get("output")
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        if key is None or value is None or num_actual_tokens == 0:
+        if key is None or value is None:
+            return query, key, value, output
+
+        num_tokens = attn_metadata.num_actual_tokens
+        if attn_metadata.pcp_partitioned:
+            # Even ranks without local queries must contribute their padded KV rows.
+            assert attn_metadata.pcp_local_num_input_tokens is not None
+            num_tokens = attn_metadata.pcp_local_num_input_tokens
+            if key.shape[0] < num_tokens or value.shape[0] < num_tokens:
+                raise ValueError("PCP QFA requires padded K/V inputs on each rank")
+
+        if num_tokens == 0:
             return query, key, value, output
 
         if len(kv_cache) != 3:
@@ -315,7 +338,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         k_nz, k_descale, v_nz = kv_cache
 
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
-        k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_actual_tokens], dst_type=torch.int8)
+        k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_tokens], dst_type=torch.int8)
         # V static per-head scale: the calibrated fa_v.scale channel
         # (layer.v_cache_scale, ones fallback for uncalibrated weights). The
         # fused npu_quantize replaces the manual round/clamp/cast chain
@@ -326,10 +349,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         v_scale = kwargs.get("v_scale")
         if v_scale is None:
             v_scale = self._layer_v_scale(None)
-        v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
+        v_int8 = torch_npu.npu_quantize(value[:num_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
 
-        slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
-        pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
+        if attn_metadata.pcp_partitioned:
+            k_int8, v_int8, k_descale_tok, slot_mapping = self._gather_pcp_int8_kv(
+                k_int8, v_int8, k_descale_tok, attn_metadata
+            )
+        else:
+            slot_mapping = attn_metadata.slot_mapping[:num_tokens]
+        slot_index = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
 
         # Padded rows arrive clamped to slot 0 (null block), keeping shapes
         # static for aclgraph capture.
@@ -338,9 +366,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             scatter_kv_payload,
         )
 
-        scatter_kv_payload(k_int8, k_nz, (pages, pos))
-        scatter_kv_payload(v_int8, v_nz, (pages, pos))
-        scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
+        scatter_kv_payload(k_int8, k_nz, slot_index)
+        scatter_kv_payload(v_int8, v_nz, slot_index)
+        scatter_k_descale(k_descale_tok, k_descale, slot_index)
 
         notify_kv_cache_written()
         return query, key, value, output
@@ -390,11 +418,17 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
         num_tokens = attn_metadata.num_actual_tokens
-        if num_tokens <= 0:
-            # The window contract holds on an idle step too: a layer that
-            # returns without recording its load gate leaves the layerwise
-            # pool waiting for it. attention_v1.forward_impl() enters the
-            # window before its own zero-token return for the same reason.
+        has_queries = num_tokens > 0
+
+        # PCP ranks without local queries still participate in the KV gather.
+        if has_queries or attn_metadata.pcp_partitioned:
+            v_scale = self._layer_v_scale(layer)
+            # KV-sharing consumers must not overwrite the producer's cache.
+            if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+                self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
+
+        if not has_queries:
+            # Record the load gate even on idle steps so the layerwise pool can advance.
             with attention_transfer_window():
                 return output
 
@@ -402,15 +436,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
         # singleton exists only for Mooncake's per-block shape dispatch.
         k_descale = k_descale_4d.squeeze(-1)
-
-        # One resolution per step: the write path and the attention call
-        # consume the same per-layer V scale.
-        v_scale = self._layer_v_scale(layer)
-
-        # KV-sharing consumer layers reuse another layer's cache; writing
-        # their (dummy) K/V would corrupt the shared slots.
-        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
-            self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
 
         # Attention on the quantized cache.
         import flashinfer

@@ -211,7 +211,7 @@ def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
 def shard_gdn_heads_over_pcp(
     layer: nn.Module, parallel_config, *, head_parallel_group: GroupCoordinator | None = None
 ) -> None:
-    """Configure the Qwen4Exp GDN layer before checkpoint weights are loaded."""
+    """Shard Qwen GDN projections and recurrent parameters before loading weights."""
     from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 
     from vllm_ascend.ops.head_parallel import (
@@ -222,7 +222,10 @@ def shard_gdn_heads_over_pcp(
         get_head_parallel_size,
     )
 
-    layer.tp_size = get_head_parallel_size(parallel_config)
+    size = get_head_parallel_size(parallel_config)
+    if layer.num_k_heads % size or layer.num_v_heads % size:
+        raise ValueError(f"GDN key and value head counts must be divisible by the head parallel size ({size})")
+    layer.tp_size = size
     layer.tp_rank = get_head_parallel_rank()
     prefix = layer.prefix
     qkv_sizes = [layer.key_dim, layer.key_dim, layer.value_dim]
@@ -248,6 +251,8 @@ def shard_gdn_heads_over_pcp(
         quant_config=layer.quant_config,
         prefix=f"{prefix}.in_proj_ba",
     )
+    # The replacement BA projection already produces rank-local heads.
+    layer.disable_tp_for_ba_proj = False
     loader = mamba_v2_sharded_weight_loader([(layer.num_v_heads, 0, False)], layer.tp_size, layer.tp_rank)
     local_heads = layer.num_v_heads // layer.tp_size
     for name in ("dt_bias", "A_log"):

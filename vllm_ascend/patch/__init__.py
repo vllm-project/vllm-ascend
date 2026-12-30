@@ -649,6 +649,18 @@
 #       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
 #
 # ** 14. File: worker/patch_qwen3_5.py**
+#   Target: Qwen3_5DecoderLayer.__init__ and Qwen3_5MoeForCausalLM.get_model_state_cls.
+#   Why: the upstream projections only partition heads over TP.
+#   How: reuse the GDN head sharder for PCP-only Qwen3.5 MoE before weight loading.
+#        Select the global GDN batch through the V2 model state hook for PCP.
+#   Future plan: remove these hooks once upstream GDN supports PCP head sharding and global metadata.
+#   Target: Qwen3_5DecoderLayer.__init__ and forward.
+#   Qwen3.5 MoE enables packed GDN for local BA heads before PP stage setup.
+#   Why: the legacy full-token PP runner cannot consume TP token shards.
+#   How: FlashComm1 shards both stage inputs, reduces the
+#        attention projection directly into shards and restores both outputs.
+#   Related PR: https://github.com/vllm-project/vllm/pull/66866
+#   Future plan: remove this patch once native PP SP covers the Ascend runner.
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
 #    Why:

@@ -7,6 +7,7 @@ import pytest
 import torch
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.qwen3_5_vl import AscendQwen3_5MoeForConditionalGeneration
 from vllm_ascend.patch.worker import patch_qwen3_5
 
 
@@ -199,3 +200,52 @@ def test_qwen3_5_mtp_forward_returns_intermediate_tensors_on_non_last_pp_rank():
     assert torch.equal(output["hidden_states"], torch.full((1, 4), 3.0))
     assert torch.equal(output["residual"], torch.full((1, 4), 4.0))
     predictor.norm.assert_not_called()
+
+
+@pytest.mark.parametrize("tp,pcp", [(1, 4), (4, 1)])
+def test_qwen35_moe_pcp_model_state(tp, pcp):
+    parallel = SimpleNamespace(tensor_parallel_size=tp, prefill_context_parallel_size=pcp)
+    resolve = AscendQwen3_5MoeForConditionalGeneration.get_model_state_cls
+    assert resolve(SimpleNamespace(language_model=None)) is None
+    text = object.__new__(patch_qwen3_5.Qwen3_5MoeForCausalLM)
+    text.vllm_config = SimpleNamespace(parallel_config=parallel)
+    state_cls = resolve(SimpleNamespace(language_model=text))
+    assert state_cls is text.get_model_state_cls()
+    if pcp > 1:
+        assert state_cls is not None
+        assert object.__new__(state_cls)._uses_global_mamba_pcp()
+    else:
+        assert state_cls is None
+
+
+def test_qwen35_moe_pcp_state_matches_tp_head_partition():
+    size = 4
+    text = SimpleNamespace(
+        model_type="qwen3_5_moe_text",
+        linear_num_key_heads=16,
+        linear_num_value_heads=64,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+    parallel = SimpleNamespace(tensor_parallel_size=size, prefill_context_parallel_size=1)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=text),
+        parallel_config=parallel,
+        lora_config=None,
+        cache_config=SimpleNamespace(use_replayssm=False),
+        speculative_config=None,
+    )
+    shape = AscendQwen3_5MoeForConditionalGeneration.get_mamba_state_shape_from_config
+    text_shape = patch_qwen3_5.Qwen3_5MoeForCausalLM.get_mamba_state_shape_from_config
+    expected = shape(config)
+    assert text_shape(config) == expected
+    parallel.tensor_parallel_size = 1
+    replicated = shape(config)
+    parallel.prefill_context_parallel_size = size
+    assert shape(config) == text_shape(config) == expected
+    assert replicated != expected
+    for tag in ("dflash_head", "dspark_head"):
+        with patch("vllm.compilation.backends.model_tag", tag):
+            assert shape(config) == text_shape(config) == replicated
+    assert parallel.tensor_parallel_size == 1

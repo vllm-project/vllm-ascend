@@ -25,6 +25,7 @@ def _make_vllm_config(
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tensor_parallel_size,
             pipeline_parallel_size=pipeline_parallel_size,
+            prefill_context_parallel_size=1,
             use_sequence_parallel_moe=use_sequence_parallel_moe,
         ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
@@ -126,6 +127,21 @@ def _run_layer_init(layer, vllm_config, layer_type, dense_sp: bool):
 
 
 class TestDenseSpLayerInit:
+    @pytest.mark.parametrize("tp,pcp", [(4, 1), (1, 4)])
+    def test_moe_gdn_without_sp(self, tp, pcp):
+        config = _make_vllm_config(model_type="qwen3_5_moe_text", tensor_parallel_size=tp, enable_flashcomm1=False)
+        config.parallel_config.prefill_context_parallel_size = pcp
+        layer = _make_layer("linear_attention", mlp=MagicMock(spec=patch_qwen3_5.Qwen3NextSparseMoeBlock))
+        gdn = layer.linear_attn
+        gdn.use_packed_gdn = False
+        with patch.object(patch_qwen3_5, "shard_gdn_heads_over_pcp") as shard:
+            _run_layer_init(layer, config, "linear_attention", dense_sp=False)
+        assert gdn.use_packed_gdn is True
+        if pcp > 1:
+            shard.assert_called_once_with(gdn, config.parallel_config)
+        else:
+            shard.assert_not_called()
+
     def test_full_attention_layer_flips_to_sequence_parallel(self):
         layer = _make_layer("full_attention")
         _run_layer_init(layer, _make_vllm_config(), "full_attention", dense_sp=True)
@@ -138,6 +154,7 @@ class TestDenseSpLayerInit:
         _run_layer_init(layer, _make_vllm_config(), "linear_attention", dense_sp=True)
         assert layer.use_attn_reduce_scatter_for_moe is True
         assert layer.linear_attn.out_proj.reduce_results is False
+        assert not hasattr(layer.linear_attn, "use_packed_gdn")
         assert layer.mlp.down_proj.reduce_results is False
 
     def test_noop_without_dense_sp(self):
@@ -380,3 +397,82 @@ class TestPatchInstallation:
             patch_qwen3_5.Qwen3_5DecoderLayer.__init__(layer, config, "full_attention", prefix="model.layers.0")
 
         assert calls == [(config, "full_attention", "model.layers.0")]
+
+
+class TestPipelineStageSp:
+    @pytest.fixture
+    def stage_config(self):
+        cfg = _make_vllm_config(
+            model_type="qwen3_5_moe_text",
+            pipeline_parallel_size=4,
+            tensor_parallel_size=4,
+            use_sequence_parallel_moe=True,
+        )
+        cfg.model_config.hf_text_config.num_hidden_layers = 60
+        return cfg
+
+    @pytest.mark.parametrize(
+        "pp_size,mlp_sp,custom_op",
+        [(1, True, False), (4, False, False), (4, True, True)],
+    )
+    def test_skip_stage_sp(self, stage_config, pp_size, mlp_sp, custom_op):
+        stage_config.parallel_config.pipeline_parallel_size = pp_size
+        mlp = SimpleNamespace(is_sequence_parallel=mlp_sp)
+        layer = _make_layer("full_attention", mlp=mlp, upstream_sp=True)
+        if custom_op:
+            layer.self_attn.o_proj.custom_op = object()
+        _run_layer_init(layer, stage_config, "full_attention", dense_sp=False)
+        assert layer.use_attn_reduce_scatter_for_moe
+        assert layer.self_attn.o_proj.reduce_results
+        assert not hasattr(layer, "_pp_sp_tp_size")
+
+    @pytest.mark.parametrize(
+        "layer_type,idx", [("linear_attention", 15), ("full_attention", 16), ("linear_attention", 29)]
+    )
+    def test_local_stage_flags(self, layer_type, idx, stage_config):
+        cfg = stage_config
+        mlp = MagicMock(spec=patch_qwen3_5.Qwen3NextSparseMoeBlock, is_sequence_parallel=True)
+        layer = _make_layer(layer_type, mlp=mlp)
+        layer.layer_idx = idx
+        layer.use_attn_reduce_scatter_for_moe = True
+        with (
+            patch.object(patch_qwen3_5, "get_pp_group", return_value=SimpleNamespace(rank_in_group=1, world_size=4)),
+            patch.object(patch_qwen3_5, "get_pp_indices", return_value=(15, 30)) as indices,
+        ):
+            _run_layer_init(layer, cfg, layer_type, dense_sp=False)
+        indices.assert_called_once_with(60, 1, 4)
+        assert not layer.use_attn_reduce_scatter_for_moe
+        assert layer._pp_sp_first == (idx == 15)
+        assert layer._pp_sp_last == (idx == 29)
+        assert layer._pp_sp_tp_size == 4
+        if layer_type == "linear_attention":
+            assert layer.linear_attn.use_packed_gdn
+        proj = layer.linear_attn.out_proj if layer_type == "linear_attention" else layer.self_attn.o_proj
+        assert not proj.reduce_results
+
+    @pytest.mark.parametrize("rows", [3, 4, 7])
+    def test_stage_shape_and_small_step_fallback(self, rows):
+        class Moe:
+            def __call__(self, x, already_sequence_parallel=False):
+                assert already_sequence_parallel == (rows >= 4)
+                return x
+
+        layer = _make_forward_layer("linear_attention", use_sp=False, mlp=Moe())
+        layer._pp_sp_first = layer._pp_sp_last = True
+        layer._pp_sp_tp_size = 4
+        layer.linear_attn.return_value = torch.ones(rows, 2)
+        local_rows = (rows + 3) // 4
+        with (
+            patch.object(patch_qwen3_5, "Qwen3NextSparseMoeBlock", Moe),
+            patch.object(patch_qwen3_5, "sp_shard", side_effect=lambda t: t[:local_rows]) as shard,
+            patch.object(patch_qwen3_5, "sp_all_gather", side_effect=lambda t: t.repeat(4, 1)) as ag,
+            patch.object(patch_qwen3_5, "sp_reduce_scatter", side_effect=lambda t: t[:local_rows]) as rs,
+            patch.object(patch_qwen3_5, "tensor_model_parallel_all_reduce", side_effect=lambda t: t) as ar,
+        ):
+            x, residual = layer.forward(torch.ones(rows, 2), torch.full((rows, 2), 9.0), torch.arange(rows))
+        assert x.shape == residual.shape == (rows, 2)
+        assert torch.all(residual == 9)
+        assert layer.linear_attn.call_args.kwargs["hidden_states"].shape == (rows, 2)
+        assert (shard.call_count, ag.call_count, rs.call_count, ar.call_count) == (
+            (2, 3, 1, 0) if rows >= 4 else (0, 0, 0, 1)
+        )
