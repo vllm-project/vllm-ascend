@@ -72,7 +72,9 @@ def should_use_unfused_quant_moe_for_lora(lora_context, quant_type) -> bool:
     """Keep wrapped quantized MoE layers on their unfused BF16 boundary when LoRA is active, capturing, or DP>1."""
     if lora_context is None:
         return False
-    if not has_lora(lora_context) and not is_npu_stream_capturing() and getattr(lora_context, "dp_size", 1) <= 1:
+    dp_size = getattr(lora_context, "dp_size", 1)
+    dp_gt_one = isinstance(dp_size, int) and dp_size > 1
+    if not has_lora(lora_context) and not is_npu_stream_capturing() and not dp_gt_one:
         return False
     from vllm_ascend.lora.quant_moe import has_quant_moe_lora_impl
 

@@ -4,18 +4,18 @@
 
 - **Function**: Fuses routed-expert MoE `w13` (`gate_up_proj`) LoRA shrink + expand, SwiGLU activation (with optional clamp limit), and per-row symmetric dynamic INT8 quantization into a single 48-AIV persistent Triton kernel launch, eliminating intermediate `gate_up_out` HBM write-backs and `shrink_out` round-trips.
 - **Formula**:
-  - For each active row $r < \text{active\_rows}$ with adapter slots $(s_a, s_b)$:
+    - For each active row $r < \text{active\_rows}$ with adapter slots $(s_a, s_b)$:
     - If $0 \le s_a < N_a$ and $0 \le s_b < N_b$:
-      - $z_0 = x_r A_{0, s_a}^\top$ (FP32); $z_1 = z_0$ when `shared_a=True`, else $z_1 = x_r A_{1, s_a}^\top$ (FP32).
-      - $g = \text{cast}_{\text{dtype}}(g_{\text{base}, r} + z_0 B_{0, s_b}^\top)$, $u = \text{cast}_{\text{dtype}}(u_{\text{base}, r} + z_1 B_{1, s_b}^\top)$.
+            - $z_0 = x_r A_{0, s_a}^\top$ (FP32); $z_1 = z_0$ when `shared_a=True`, else $z_1 = x_r A_{1, s_a}^\top$ (FP32).
+            - $g = \text{cast}_{\text{dtype}}(g_{\text{base}, r} + z_0 B_{0, s_b}^\top)$, $u = \text{cast}_{\text{dtype}}(u_{\text{base}, r} + z_1 B_{1, s_b}^\top)$.
     - Else: $g = g_{\text{base}, r}$, $u = u_{\text{base}, r}$.
     - Optional clamp when `swiglu_limit > 0`: $g = \min(g, L)$, $u = \text{clip}(u, -L, L)$.
     - $a_r = \text{cast}_{\text{dtype}}(g \cdot \sigma(g) \cdot u)$ stored to `act_out[r]` (reused by `w2` LoRA).
     - $\text{scale}_r = \max_j |a_{r, j}| / 127.0$, $q_{r, j} = \text{clip}(\text{nearbyint}(a_{r, j} / \max(\text{scale}_r, \mathbb{1}_{\text{scale}_r = 0})), -127, 127) \in \text{int8}$.
 - **Algorithm flow** (processed row by row, independently across 48 persistent AIV programs):
-  1. Derive `active_rows` on-device from `group_list` (`cumsum` for `group_list_type=0` or `sum(counts)` for `group_list_type=1`) with zero host synchronization.
-  2. Stream `hidden_states[r]` in `BLOCK_H` tiles (`512` when `shared_a=True` or `rank <= 8`, else `256`) to accumulate FP32 shrink vectors `s0` (and `s1` when `not shared_a`).
-  3. Load `gate` and `up` halves of `gate_up_out[r]` into UB, apply LoRA expand + dtype-parity rounding, compute SwiGLU, store `act_out[r]`, and compute symmetric dynamic INT8 quantization + scale in-register without re-reading `act_out` from HBM.
+    1. Derive `active_rows` on-device from `group_list` (`cumsum` for `group_list_type=0` or `sum(counts)` for `group_list_type=1`) with zero host synchronization.
+    2. Stream `hidden_states[r]` in `BLOCK_H` tiles (`512` when `shared_a=True` or `rank <= 8`, else `256`) to accumulate FP32 shrink vectors `s0` (and `s1` when `not shared_a`).
+    3. Load `gate` and `up` halves of `gate_up_out[r]` into UB, apply LoRA expand + dtype-parity rounding, compute SwiGLU, store `act_out[r]`, and compute symmetric dynamic INT8 quantization + scale in-register without re-reading `act_out` from HBM.
 - **Supported modes**: Atlas A2 and Atlas A3.
 
 ## Parameters
@@ -53,9 +53,9 @@
 
 - **Origin**: Developed from scratch for `vllm-ascend` quantized MoE LoRA (`W4A8` / `W8A8`).
 - **Differences**:
-  - Replaces 6 sequential launches (`2x bgmv_shrink` + `2x bgmv_expand_slice` + `npu_swiglu` + `npu_dynamic_quant`) with 1 persistent 48-AIV kernel launch;
-  - Supports both 1-slice 3D shared-A (`SHARED_A=True`) and 2-slice 2D (`SHARED_A=False`) MoE LoRA layouts;
-  - Keeps `gate_up_out` read-only and computes dynamic INT8 quantization directly in UB.
+    - Replaces 6 sequential launches (`2x bgmv_shrink` + `2x bgmv_expand_slice` + `npu_swiglu` + `npu_dynamic_quant`) with 1 persistent 48-AIV kernel launch;
+    - Supports both 1-slice 3D shared-A (`SHARED_A=True`) and 2-slice 2D (`SHARED_A=False`) MoE LoRA layouts;
+    - Keeps `gate_up_out` read-only and computes dynamic INT8 quantization directly in UB.
 
 ## Test Cases
 

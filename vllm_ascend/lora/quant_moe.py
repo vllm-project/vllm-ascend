@@ -302,22 +302,49 @@ def _try_fused_w13_swiglu_quant(
         return None
 
     num_experts = max(experts_a, experts_b)
-    expert_idx = expert_per_row.view(-1).to(torch.long)
-    lora_map = lora_per_row.view(-1).to(torch.long)
-    lora_idx_safe = lora_map.clamp(min=0)
-    enabled = (lora_map >= 0) & adapter_enabled[lora_idx_safe].bool()
-    combined_idx = torch.where(
-        enabled,
-        lora_idx_safe * num_experts + expert_idx,
-        torch.full_like(lora_map, -1),
-    ).contiguous()
-    shrink_idx = expand_idx = combined_idx
-    if experts_a != experts_b:
-        shared_idx = torch.where(enabled, lora_idx_safe, -1).contiguous()
-        if experts_a == 1:
-            shrink_idx = shared_idx
-        else:
-            expand_idx = shared_idx
+    shrink_idx: torch.Tensor | None = None
+    expand_idx: torch.Tensor | None = None
+    precomputed = getattr(lora_context, "precomputed_moe_lora_indices", None)
+    if (
+        isinstance(precomputed, tuple)
+        and len(precomputed) == 4
+        and precomputed[3] == num_experts
+        and isinstance(precomputed[0], torch.Tensor)
+        and precomputed[0].numel() == num_rows
+    ):
+        per_expert_idx, precomp_shared_idx, _, _ = precomputed
+        cand_shrink = precomp_shared_idx if experts_a == 1 else per_expert_idx
+        cand_expand = precomp_shared_idx if experts_b == 1 else per_expert_idx
+        if (
+            isinstance(cand_shrink, torch.Tensor)
+            and isinstance(cand_expand, torch.Tensor)
+            and cand_shrink.dtype == torch.int64
+            and cand_expand.dtype == torch.int64
+            and cand_shrink.is_contiguous()
+            and cand_expand.is_contiguous()
+            and cand_shrink.numel() == num_rows
+            and cand_expand.numel() == num_rows
+        ):
+            shrink_idx = cand_shrink
+            expand_idx = cand_expand
+
+    if shrink_idx is None or expand_idx is None:
+        expert_idx = expert_per_row.view(-1).to(torch.long)
+        lora_map = lora_per_row.view(-1).to(torch.long)
+        lora_idx_safe = lora_map.clamp(min=0)
+        enabled = (lora_map >= 0) & adapter_enabled[lora_idx_safe].bool()
+        combined_idx = torch.where(
+            enabled,
+            lora_idx_safe * num_experts + expert_idx,
+            torch.full_like(lora_map, -1),
+        ).contiguous()
+        shrink_idx = expand_idx = combined_idx
+        if experts_a != experts_b:
+            shared_idx = torch.where(enabled, lora_idx_safe, -1).contiguous()
+            if experts_a == 1:
+                shrink_idx = shared_idx
+            else:
+                expand_idx = shared_idx
 
     _ensure_w13_triton_op()
     return torch.ops.vllm.moe_lora_w13_fused_swiglu_quant(
@@ -397,6 +424,8 @@ def _apply_dynamic_int8_moe_lora(
             if quant_method is not None and mlp_compute_input.layer is not None
             else mlp_compute_input.weights
         )
+        if isinstance(weights, tuple):
+            raise NotImplementedError("Quantized MoE LoRA does not support tuple MLP weights.")
         if weights.w1_scale_bias is not None or weights.w2_scale_bias is not None:
             raise NotImplementedError("Quantized MoE LoRA does not support fused scale-bias.")
         if weights.w1_offset is not None or weights.w2_offset is not None:

@@ -151,3 +151,45 @@ def test_register_moe_lora_w13_warmup_from_runner(
     assert calls[0]["num_local_experts"] == 48
     assert calls[0]["ranks"] == (1, 2, 4, 8)
     assert calls[0]["has_limit_variants"] == expected_limits
+
+
+def test_try_fused_w13_reuses_precomputed_indices_without_rebuild(monkeypatch) -> None:
+    from vllm_ascend.lora import quant_moe
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def _fake_op(x, gate_up, a0, a1, b0, b1, shrink_idx, expand_idx, gl, gl_type, swiglu_limit, shared_a):
+        captured["shrink_idx"] = shrink_idx
+        captured["expand_idx"] = expand_idx
+        return x, x.to(torch.int8), torch.ones((x.shape[0],), dtype=torch.float32)
+
+    monkeypatch.setattr(quant_moe, "_is_w13_triton_device_ready", lambda _t: True)
+    monkeypatch.setattr(quant_moe, "_has_default_punica_moe_ops", lambda _pw: True)
+    monkeypatch.setattr(quant_moe, "_ensure_w13_triton_op", lambda: None)
+    monkeypatch.setattr(quant_moe.torch.ops.vllm, "moe_lora_w13_fused_swiglu_quant", _fake_op, raising=False)
+
+    num_rows, hidden, inter, experts, rank = 6, 32, 64, 4, 8
+    per_expert_idx = torch.tensor([0, 1, 2, 3, -1, 1], dtype=torch.int64)
+    ctx = SimpleNamespace(
+        fully_sharded=False,
+        tp_size=1,
+        top_k=2,
+        punica_wrapper=SimpleNamespace(),
+        w13_lora_a_stacked=(torch.zeros((1, experts, rank, hidden), dtype=torch.bfloat16),),
+        w13_lora_b_stacked=(torch.zeros((1, experts, 2 * inter, rank), dtype=torch.bfloat16),),
+        adapter_enabled=torch.tensor([1], dtype=torch.int64),
+        precomputed_moe_lora_indices=(per_expert_idx, None, None, experts),
+    )
+    # Simulate write_expert_lora=False where expert_out == lora_out == per_expert_idx.
+    res = quant_moe._try_fused_w13_swiglu_quant(
+        ctx,
+        torch.zeros((num_rows, hidden), dtype=torch.bfloat16),
+        torch.zeros((num_rows, 2 * inter), dtype=torch.bfloat16),
+        (per_expert_idx, per_expert_idx),
+        torch.tensor([2, 2, 1, 1], dtype=torch.int64),
+        1,
+        0.0,
+    )
+    assert res is not None
+    assert captured["shrink_idx"] is per_expert_idx
+    assert captured["expand_idx"] is per_expert_idx
