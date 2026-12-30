@@ -42,6 +42,7 @@ def qsa_gbsa_attention(
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
     saved_row_lengths: bool = False,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -217,7 +218,7 @@ def qsa_gbsa_attention(
         is_consistent_topk=False,
     )
     if is_int8:
-        q_input, q_scale = quantize_qsa_query(query)
+        q_input, q_scale = prequantized_c8_query if prequantized_c8_query is not None else quantize_qsa_query(query)
     else:
         q_input = query.contiguous()
     metadata = prepared_metadata
@@ -292,6 +293,7 @@ def qsa_int8_c8_attention(
     p_scale: torch.Tensor,
     *,
     key_scales: torch.Tensor,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     prefill_kv_length: int | None = None,
     layer: object = None,
     attn_metadata: object = None,
@@ -361,6 +363,7 @@ def qsa_int8_c8_attention(
         query_start_loc=cu_q,
         max_query_len=max_q,
         saved_row_lengths=saved_row_lengths,
+        prequantized_c8_query=prequantized_c8_query,
         k_scale=key_scales,
         v_scale=v_scale,
         p_scale=p_scale,
