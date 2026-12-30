@@ -4,7 +4,6 @@
 
 import os
 import sys
-from collections.abc import Callable
 from functools import cache
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, distribution
@@ -103,13 +102,3 @@ def load_deepgemm_for_flashmla() -> ModuleType:
         raise
     logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
-
-
-@cache
-def load_deepgemm_mega_gate() -> Callable:
-    """Load Ascend DeepGEMM's bf16_mega_gate without requiring native DeepGEMM MegaMoE ops."""
-    module = load_deepgemm_for_flashmla()
-    mega_gate = getattr(module, "bf16_mega_gate", None)
-    if not callable(mega_gate):
-        raise RuntimeError("Ascend MegaGate requires deep_gemm exporting bf16_mega_gate")
-    return mega_gate

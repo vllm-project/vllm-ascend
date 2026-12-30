@@ -119,7 +119,6 @@ def clear_deepgemm_cache():
         deepgemm._deepgemm_module_name,
         deepgemm._get_deepgemm,
         deepgemm.load_deepgemm_for_flashmla,
-        deepgemm.load_deepgemm_mega_gate,
         adapter._get_flashinfer_mega_mhc,
         adapter._resolve_mega_mhc_backend,
     )
@@ -248,21 +247,6 @@ def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache
             adapter.load_flashinfer_mega_mhc()
     find_spec.assert_called_once_with("flashinfer")
     load.assert_not_called()
-
-
-def test_mega_gate_reuses_flashmla_deepgemm_loader(clear_deepgemm_cache, a5_npu):
-    gate = MagicMock()
-    module = SimpleNamespace(bf16_mega_gate=gate)
-    with patch.object(deepgemm, "load_deepgemm_for_flashmla", return_value=module) as load:
-        assert deepgemm.load_deepgemm_mega_gate() is gate
-        load.assert_called_once_with()
-
-    deepgemm.load_deepgemm_mega_gate.cache_clear()
-    with (
-        patch.object(deepgemm, "load_deepgemm_for_flashmla", return_value=SimpleNamespace()),
-        pytest.raises(RuntimeError, match="bf16_mega_gate"),
-    ):
-        deepgemm.load_deepgemm_mega_gate()
 
 
 @pytest.fixture

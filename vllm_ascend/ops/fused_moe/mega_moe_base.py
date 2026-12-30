@@ -9,7 +9,11 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 
-from vllm_ascend.ascend_config import get_ascend_config, is_activation_4bit_mega_moe_requested
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_activation_4bit_mega_moe_requested,
+    is_deepep_mega_moe_requested,
+)
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
@@ -303,3 +307,14 @@ class _BaseMegaMoEExperts:
             gate_ids = map_to_physical_for_ascend(gate_ids, table)
         if gate_ids is not routed_ids:
             routed_ids.copy_(gate_ids)
+
+
+def create_mega_moe_experts(layer) -> _BaseMegaMoEExperts:
+    """Instantiate the configured fused MegaMoE experts backend for a layer."""
+    if is_deepep_mega_moe_requested():
+        from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
+
+        return DeepEpMegaMoEExperts(layer)
+    from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+    return DeepGemmExperts(layer)

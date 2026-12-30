@@ -11,7 +11,7 @@ from vllm.distributed.parallel_state import get_node_count, in_the_same_node_as
 from vllm.logger import logger
 
 from vllm_ascend.ops.fused_moe.mega_moe_base import _BaseMegaMoEExperts
-from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
+from vllm_ascend.third_party.deepgemm import load_deepgemm_for_flashmla
 
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -44,7 +44,7 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
         from deep_ep_experimental import megamoe as mm  # type: ignore[import-not-found]
 
         a4 = self.use_activation_4bit
-        self.mega_gate = load_deepgemm_mega_gate()
+        self.mega_gate = load_deepgemm_for_flashmla().bf16_mega_gate
         self.kernel = mm.fp4_fp4_mega_moe if a4 else mm.fp8_fp4_mega_moe
 
         # Target layers load before DSpark. Same-shape layers share one buffer;

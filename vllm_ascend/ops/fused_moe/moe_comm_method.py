@@ -41,12 +41,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInp
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dispatch_input
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import (
-    DeepGemmExperts,
-    DeepGemmPackedWeights,
-    deepgemm_device_supported,
-)
-from vllm_ascend.ops.fused_moe.mega_moe_base import _BaseMegaMoEExperts
+from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights, deepgemm_device_supported
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,
@@ -80,43 +75,35 @@ def get_moe_comm_method(
     return _MoECommMethods.get(_moe_config_key(moe_comm_type, moe_config))
 
 
-def _resolve_mega_moe_experts_cls(
-    moe_config, quant_type: QuantType, packed_weights: DeepGemmPackedWeights | None
-) -> type[_BaseMegaMoEExperts] | None:
+def _is_mega_moe_enabled(moe_config, quant_type: QuantType, packed_weights: DeepGemmPackedWeights | None) -> bool:
     if not (
         moe_config.ep_size > 1
         and quant_type in (QuantType.W4A8MXFP, QuantType.W8A8MXFP)
         and packed_weights is not None
         and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
     ):
-        return None
+        return False
     if is_deepep_mega_moe_requested():
         if packed_weights.mma_type != "fp8xfp4":
             logger.warning_once(
                 "Disabling DeepEP MegaMoE for mma_type=%s: only fp8xfp4 weights are supported.",
                 packed_weights.mma_type,
             )
-            return None
-        from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
-
-        return DeepEpMegaMoEExperts
-    if (
+            return False
+        return True
+    return (
         is_deepgemm_mega_moe_requested()
         and not (is_optimized_deepgemm_mega_moe_requested() and packed_weights.mma_type != "fp8xfp4")
         and deepgemm_device_supported(moe_config.ep_group)
-    ):
-        return DeepGemmExperts
-    return None
+    )
 
 
 def setup_moe_comm_method(
     moe_config, quant_type=QuantType.NONE, *, packed_weights: DeepGemmPackedWeights | None = None
 ):
-    experts_cls = _resolve_mega_moe_experts_cls(moe_config, quant_type, packed_weights)
     moe_config.deepgemm_packed_weights = packed_weights
-    moe_config.mega_moe_experts_cls = experts_cls
     # The weight loader and the model's communication snapshot must agree per layer.
-    moe_config.deepgemm_mega_moe = experts_cls is not None
+    moe_config.deepgemm_mega_moe = _is_mega_moe_enabled(moe_config, quant_type, packed_weights)
     if moe_config.ep_size > 1:
         _MoECommMethods[_moe_config_key(MoECommType.ALLTOALL, moe_config)] = AlltoAllCommImpl(moe_config)
         _MoECommMethods[_moe_config_key(MoECommType.ALLGATHER, moe_config)] = AllGatherCommImpl(moe_config)

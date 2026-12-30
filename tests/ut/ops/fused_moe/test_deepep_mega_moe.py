@@ -151,7 +151,9 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
         patch.object(mega_moe_base, "get_ep_group", return_value=group),
         patch.object(mega_moe_base, "get_tensor_model_parallel_world_size", return_value=1),
         patch.object(mega_moe_base, "get_ascend_config", return_value=ascend_cfg),
-        patch.object(deepep_mega_moe, "load_deepgemm_mega_gate", return_value=MagicMock()),
+        patch.object(
+            deepep_mega_moe, "load_deepgemm_for_flashmla", return_value=SimpleNamespace(bf16_mega_gate=MagicMock())
+        ),
         patch.object(deepep_mega_moe, "get_node_count", return_value=1),
     ):
         yield mm, layouts
@@ -182,17 +184,17 @@ def test_platform_registers_deepep_backends_and_config_predicates():
 
 
 @pytest.mark.parametrize(
-    ("backend_name", "quant_type", "mma_type", "dg_supported", "expected_cls"),
+    ("backend_name", "quant_type", "mma_type", "dg_supported", "expected_enabled"),
     [
-        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, DeepEpMegaMoEExperts),
-        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, DeepEpMegaMoEExperts),
-        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, None),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, DeepGemmExperts),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, None),
-        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, DeepGemmExperts),
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, True),
+        (DEEPEP_MEGA_MOE_OPT_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True),
+        (DEEPEP_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, False),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", True, True),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W4A8MXFP, "fp8xfp4", False, False),
+        (DEEPGEMM_MEGA_MOE_BACKEND, QuantType.W8A8MXFP, "fp8xfp8", True, True),
     ],
 )
-def test_setup_moe_comm_method_peer_routing(backend_name, quant_type, mma_type, dg_supported, expected_cls):
+def test_setup_moe_comm_method_peer_routing(backend_name, quant_type, mma_type, dg_supported, expected_enabled):
     cfg = SimpleNamespace(kernel_config=SimpleNamespace(moe_backend=backend_name))
     moe_config = SimpleNamespace(
         ep_size=4,
@@ -217,8 +219,7 @@ def test_setup_moe_comm_method_peer_routing(backend_name, quant_type, mma_type, 
         profile.return_value.supports.return_value = True
         moe_comm_method.setup_moe_comm_method(moe_config, quant_type=quant_type, packed_weights=packed)
 
-    assert moe_config.mega_moe_experts_cls is expected_cls
-    assert moe_config.deepgemm_mega_moe is (expected_cls is not None)
+    assert moe_config.deepgemm_mega_moe is expected_enabled
 
 
 @pytest.mark.parametrize(
