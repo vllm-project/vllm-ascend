@@ -8,10 +8,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.attention import gdn
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
+from vllm_ascend.utils import vllm_version_is
 
 
 def chunk_metadata():
@@ -63,7 +65,8 @@ def test_checkpoint_normalizes_inputs_preserving_write_buffer(monkeypatch):
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_checkpoint, use_replayssm):
     initial = torch.zeros(1, 2, 8, 4)
     final = torch.zeros(1, 2, 4, 8)
     output = torch.empty(1)
@@ -74,16 +77,29 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
         prefill_query_start_loc=torch.tensor([0, 128]),
         non_spec_prefill_metadata=SimpleNamespace(chunk=chunk_metadata()),
     )
+    kv_cache: tuple = (torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16))
+    trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
+    if trackers is not None:
+        kv_cache = kv_cache + (trackers,)
     layer = SimpleNamespace(
         _ascend_checkpoint_workspace=workspace,
-        kv_cache=(torch.empty(2, 3, 4), torch.empty(2, 2, 8, 4, dtype=torch.bfloat16)),
+        use_replayssm=use_replayssm,
+        kv_cache=kv_cache,
         _checkpoint_exporter=SimpleNamespace(export=Mock()),
     )
     backend = Mock(return_value=(output, final))
     monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
     raw = torch.empty(128, 4)
     result, state = gdn_checkpoint.run_gdn_checkpoint_prefill(
-        layer, metadata, raw, *(torch.empty(1) for _ in range(5)), initial
+        layer,
+        metadata,
+        raw,
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+        initial,
     )
     assert result is output
     torch.testing.assert_close(state, final.transpose(-1, -2))
@@ -94,7 +110,14 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
     assert (args[8] is None) == (checkpoint is None)
     assert layer._checkpoint_exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
-        assert layer._checkpoint_exporter.export.call_args.kwargs["raw_qkv"] is raw
+        export_kwargs = layer._checkpoint_exporter.export.call_args.kwargs
+        assert export_kwargs["raw_qkv"] is raw
+        if vllm_version_is("0.36.0"):
+            assert "trackers" not in export_kwargs
+        elif use_replayssm:
+            assert export_kwargs["trackers"] is trackers
+        else:
+            assert export_kwargs["trackers"] is None
 
 
 def producer_config():
@@ -173,28 +196,33 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
     assert layer._checkpoint_exporter.state_len == 3
 
 
-def test_initialize_gdn_checkpoints_skips_nonstandard_adaptor(monkeypatch):
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("available", [True, False])
+def test_chunk32_checkpoint_requires_fla_on_producer(monkeypatch, available, tp_size):
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
     monkeypatch.setattr(
-        gdn_checkpoint,
-        "get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A5),
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
+    monkeypatch.setattr(gdn, "_get_fla_gdn_prefill_op", lambda: Mock() if available else None)
     layer = torch.nn.Module()
-    layer.vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, use_ubatching=False),
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096),
-        kv_transfer_config=None,
-    )
+    layer.vllm_config = producer_config()
+    layer.tp_size = tp_size
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
-
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
+    assert getattr(layer, "_ascend_checkpoint_chunk32", False) is available
+    assert getattr(layer, "_ascend_internal_checkpoint_enabled", False) is available
 
-    assert not getattr(layer, "_ascend_internal_checkpoint_enabled", False)
+
+@pytest.mark.parametrize(
+    "offsets,decodes,sizes", [([64], 0, [64, 11]), ([0], 0, [75]), ([64], 1, [75]), ([0, 64], 0, [75])]
+)
+def test_chunk32_projection_preserves_single_prefill_boundary(offsets, decodes, sizes):
+    metadata = SimpleNamespace(checkpoint=SimpleNamespace(offsets=offsets), num_decodes=decodes, num_spec_decodes=0)
+    x = torch.arange(75).view(-1, 1)
+    result = gdn_checkpoint.project_checkpoint_output(lambda t: (t + len(t), None), x, metadata)
+    torch.testing.assert_close(result, torch.cat([part + size for part, size in zip(x.split(sizes), sizes)]))
 
 
 @pytest.mark.parametrize("offsets", [[64], [64, 0, 128]])

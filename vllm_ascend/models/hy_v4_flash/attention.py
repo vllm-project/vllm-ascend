@@ -11,7 +11,6 @@ import torch
 import torch.distributed as dist
 import torch_npu
 from torch import nn
-from torch.nn import functional as F
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -108,6 +107,14 @@ def _encode_prefill_indexpool_fp8(vectors, *, output_dtype=torch.float32):
     return encode_indexpool_fp8_ops.round_prefill_fp8_rows(transformed, output_dtype=output_dtype).view_as(vectors)
 
 
+def _supports_eager_indexpool(indexer):
+    return indexer.use_eager_fp8_encoding and indexer.ratio == 4 and indexer.rope_dim == 64
+
+
+def _supports_indexpool_rope_positions(positions, sections):
+    return positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] == 3 and bool(sections))
+
+
 class FlashIndexPool(nn.Module):
     _decode_inverse_frequency: torch.Tensor | None
     _decode_rope_axis: torch.Tensor | None
@@ -194,11 +201,10 @@ class FlashIndexPool(nn.Module):
             and vectors.device.type == "npu"
             and (vectors.dtype == torch.bfloat16 or normalization is not None)
             and vectors.is_contiguous()
-            and vectors.shape[-1] == INDEX_DIM == 128
+            and vectors.shape[-1] == INDEX_DIM
             and self.rope_dim == 64
             and 0 < vectors.shape[0] <= 4096
-            and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and self.sections))
+            and _supports_indexpool_rope_positions(positions, self.sections)
         ):
             stream = torch.npu.current_stream(vectors.device).npu_stream
             sections = tuple(self.sections) if self.sections else None
@@ -382,6 +388,19 @@ class FlashIndexPool(nn.Module):
         )
         return self._encode_fp8(rotated, full_graph=full_graph, output_dtype=output_dtype), weight
 
+    def _supports_eager_keypool(self, raw, group_map):
+        return (
+            HAS_TRITON
+            and _supports_eager_indexpool(self)
+            and (raw.dtype == torch.bfloat16 or (group_map is not None and raw.dtype == torch.float32))
+            and self.key_norm.weight.dtype == torch.float32
+            and self.key_norm.weight.is_contiguous()
+            and 128 <= raw.shape[0] <= 1024
+            and keypool_enabled()
+            and self.key_projection.weight.is_contiguous()
+            and self.intra_group_ape.is_contiguous()
+        )
+
     def encode_keys(
         self,
         raw,
@@ -400,74 +419,41 @@ class FlashIndexPool(nn.Module):
         if not groups:
             return raw.new_empty((0, INDEX_DIM), dtype=torch.float32)
         decode_pool = is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-        if decode_pool:
-            if (
-                self.rope_dim == 64
-                and group_map is None
-                and supports_decode_keypool(raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight)
-            ):
+        value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
+        normalization = None
+        if decode_pool and supports_decode_keypool(
+            raw, self.key_projection.weight, self.intra_group_ape, self.key_norm.weight
+        ):
+            factors = None
+            if self.rope_dim == 64 and group_map is None:
                 # Each completed group uses its first token's position, including all MRoPE axes.
                 group_positions = positions[..., : groups * self.ratio : self.ratio]
                 factors = self._get_position_factors(
                     group_positions, head_axis=False, decode=True, decode_factor_cache=decode_factor_cache
                 )
-                wk, gate = self.key_projection.weight.split(INDEX_DIM, dim=0)
-                pooled = pool_complete_groups(
-                    raw, wk, gate, self.intra_group_ape, gamma=self.key_norm.weight, eps=self.eps, rope=factors
-                )
-                return self._encode_fp8(pooled, full_graph=full_graph)
-            pooled = pool_norm_ops.pool_norm(
+            pooled = pool_complete_groups(
                 raw,
-                self.key_projection.weight,
+                value_weight,
+                gate_weight,
                 self.intra_group_ape,
-                self.key_norm.weight,
-                self.eps,
+                gamma=self.key_norm.weight,
+                eps=self.eps,
+                rope=factors,
             )
+            if factors is not None:
+                return self._encode_fp8(pooled, full_graph=full_graph)
+        elif eager_prefill and not decode_pool and not full_graph and self._supports_eager_keypool(raw, group_map):
+            pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
+            normalization = (self.key_norm.weight, pool_norm_ops.token_key_norm_inverse(pooled, self.eps))
         else:
-            value_weight, gate_weight = self.key_projection.weight.split(INDEX_DIM, dim=0)
-        normalization = None
-        if (
-            not decode_pool
-            and HAS_TRITON
-            and eager_prefill
-            and self.use_eager_fp8_encoding
-            and not full_graph
-            and (group_map is not None or raw.dtype == torch.bfloat16)
-            and self.ratio == 4
-            and self.rope_dim == 64
-            and raw.device.type == "npu"
-            and raw.dtype in (torch.bfloat16, torch.float32)
-            and self.key_norm.weight.dtype == torch.float32
-            and self.key_norm.weight.is_contiguous()
-            and 128 <= groups <= 1024
-        ):
-            if (
-                keypool_enabled()
-                and is_950()
-                and value_weight.is_contiguous()
-                and gate_weight.is_contiguous()
-                and self.intra_group_ape.is_contiguous()
-            ):
-                pooled = pool_complete_groups(raw, value_weight, gate_weight, self.intra_group_ape)
-                inverse_norm = pool_norm_ops.token_key_norm_inverse(pooled, self.eps)
-                normalization = (self.key_norm.weight, inverse_norm)
-            else:
-                raw_fp32 = raw.float()
-                values = F.linear(raw_fp32, value_weight)
-                probabilities = (F.linear(raw_fp32, gate_weight) + self.intra_group_ape).softmax(dim=1)
-                if values.is_contiguous() and probabilities.is_contiguous():
-                    pooled, inverse_norm = pool_norm_ops.pool_with_inverse_norm(values, probabilities, self.eps)
-                    normalization = (self.key_norm.weight, inverse_norm)
-        if not decode_pool and normalization is None:
-            # Both projections consume the same FP32 input. Materialize it once in prefill.
             pooled = pool_norm_ops.pooled_keys(
-                raw.float() if eager_prefill else raw,
+                raw.float() if eager_prefill and not decode_pool else raw,
                 value_weight,
                 gate_weight,
                 self.intra_group_ape,
                 self.key_norm.weight,
                 self.eps,
-            ).to(torch.bfloat16 if group_map is not None else raw.dtype)
+            ).to(torch.bfloat16 if group_map is not None and not decode_pool else raw.dtype)
         if group_map is None:
             positions = positions[..., : groups * self.ratio : self.ratio]
         pooled = self.rotate(
@@ -1030,6 +1016,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
             )
         )
+        # Batched sparse decode supplies FP8 KV and a 32-head IndexPool layer.
+        self.use_paged_qsfa = self.native_decode_attention and self.cache_width == 1000
         requested_decode_li = (
             self.use_pd_decode
             and self.indexer is not None
@@ -1483,54 +1471,32 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 write_packed(self, meta, kv)
         return keys
 
-    def attend_paged_c8(self, query, cache, table, block_size, selected, seq_lens):
-        """Read 656-byte records directly from IndexPool pages or defer to compact attention."""
-        if not (
-            self.use_pd_decode and self.native_decode_attention and self.use_fp8_cache and self.indexer is not None
-        ):
+    def attend_paged_c8(self, query, cache, table, block_size, selected):
+        """Try the raw-page kernel for the batch produced by batched sparse decode."""
+        # Batched sparse decode supplies one or six queries and 2048 candidates per query.
+        batch, slots, _ = selected.shape
+        rows = batch * slots
+        if rows > 768 or query.dtype != torch.bfloat16:
+            return None
+        if block_size not in range(64, 4097, 64):
+            return None
+        if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
             return None
         sink = self.learnable_sink_param
-        if selected.ndim != 3 or not (64 <= block_size <= 4096 and block_size % 64 == 0) or not is_950():
+        if not query.device == cache.device == table.device == selected.device == sink.device:
             return None
-        batch, slots, width = selected.shape
-        if not (
-            slots in (1, 6)
-            and 0 < batch * slots <= 768
-            and width == 2048
-            and query.shape == (batch * slots, 32, 576)
-            and query.dtype == torch.bfloat16
-            and query.device.type == "npu"
-            and cache.ndim == 2
-            and cache.shape[1] == 1000
-            and cache.shape[0] % block_size == 0
-            and 0 < cache.shape[0] <= 2**31 - 1
-            and cache.dtype == torch.uint8
-            and cache.is_contiguous()
-            and selected.dtype in (torch.int32, torch.int64)
-            and table.ndim == 2
-            and table.shape[0] == batch
-            and 0 < table.shape[1] <= 16384
-            and table.dtype == torch.int32
-            and sink is not None
-            and sink.shape == (32,)
-            and sink.dtype == torch.float32
-            and query.device == cache.device == table.device == selected.device == sink.device
-        ):
-            return None
-        # select_pages already encoded causal visibility and padding in the IDs. Passing
-        # sequence lengths as compact lengths would incorrectly discard live slots after holes.
-        if selected.dtype == torch.int64:  # Legacy selection only. PKI already returns INT32.
-            selected = selected.int()
+        # PKI produces INT32 directly. Legacy integer selections may need a cast.
+        # IDs already encode visibility, including holes within a selected row.
         context = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
             query.reshape(batch, slots, 32, 576),
-            cache.view(-1, block_size, 1, 1000),
-            selected.unsqueeze(2),
+            cache.view(-1, block_size, 1, self.cache_width),
+            selected.int().unsqueeze(2),
             sink,
             self.scale,
             None,
             block_table=table.contiguous(),
         )
-        return context.view(batch * slots, 32, 512)
+        return context.view(rows, 32, 512)
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
         # Keep small reads fused, including shared sliding-window histories.
@@ -1601,6 +1567,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         ratio = indexer.ratio
         segments = []
         eager_prefill = self.use_cann_prefill and is_prefill_batch(meta)
+        total_groups = 0
+        input_end = 0
+        history_end: int | None = None
         for request, seq_len in enumerate(meta.seq_lens):
             start, stop = meta.query_start_loc[request : request + 2]
             if start == stop:
@@ -1613,40 +1582,36 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             first_token = first_group * ratio
             past = max(0, context_len - first_token)
             first_new = start + max(0, first_token - context_len)
-            segments.append((request, first_token, past, first_new, (end_group - first_group) * ratio))
+            groups = end_group - first_group
+            rows = groups * ratio
+            segments.append((request, first_token, past, first_new, rows))
+            if eager_prefill:
+                total_groups += groups
+                input_end = max(input_end, first_new + rows - past)
+                if past:
+                    end = first_token + past
+                    history_end = end if history_end is None else max(history_end, end)
         if not segments:
             return
 
         _, _, first_past, first_new, _ = segments[0]
         shared = eager_prefill and len(segments) == 1 and first_past == 0
-        if (
+        assemble = (
             # Limit the mapped path to partial groups. Computing a full shared
             # factor table on a cache miss can add latency to a no-history batch.
             eager_prefill
-            and any(past for _, _, past, _, _ in segments)
-            and indexer.use_eager_fp8_encoding
-            and self.use_fp8_cache
-            and ratio == 4
-            and indexer.rope_dim == 64
-            and keys.shape[1] == INDEX_DIM == 128
-            and keys.dtype is torch.bfloat16
+            and history_end is not None
+            and total_groups <= 4096
+            and _supports_eager_indexpool(indexer)
             and keys.is_contiguous()
             and keys.device == cache.device == positions.device
             and positions.dtype == torch.int64
-            and positions.ndim in (1, 2)
-            and (positions.ndim == 1 or (positions.shape[0] == 3 and indexer.sections))
-            and sum(count // ratio for _, _, _, _, count in segments) <= 4096
-            and self.kv_storage_width % 8 == 0
+            and _supports_indexpool_rope_positions(positions, indexer.sections)
             and cache.storage_offset() % 8 == 0
-            and all(
-                new + count - past <= min(keys.shape[0], positions.shape[-1])
-                and (not past or first + past <= meta.block_table.shape[-1] * block_size)
-                for _, first, past, new, count in segments
-            )
-        ):
-            assemble = supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
-        else:
-            assemble = False
+            and input_end <= min(keys.shape[0], positions.shape[-1])
+            and history_end <= meta.block_table.shape[-1] * block_size
+            and supports_paged_cache_copy(cache, meta.block_table[segments[0][0]], block_size)
+        )
 
         if assemble:
             from vllm_ascend.ops.triton.hy_v4_flash.indexpool_cache import assemble_index_pool_groups
@@ -1830,7 +1795,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             assert self._decode_value_projection is not None
             self._decode_key_projection.copy_(wk)
             self._decode_value_projection.copy_(wv)
-        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer and is_950():
+        if self.use_pd_decode and self.native_decode_attention and self.is_window_layer:
             from .quant_mla_prolog import prepare
 
             self._hy4_quant_prolog = prepare(self, self._hy4_quant_prolog)

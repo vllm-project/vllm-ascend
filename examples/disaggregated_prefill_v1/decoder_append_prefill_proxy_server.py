@@ -71,6 +71,9 @@ from starlette.requests import ClientDisconnect
 logger = logging.getLogger(__name__)
 SSE_DONE = b"data: [DONE]\n\n"
 TAINT_PRIORITY = 1e15
+# Adding and releasing several loads can leave a balance a few rounding steps
+# below the released load; only a larger excess is reported as an over-release.
+LOAD_ROUNDING_TOLERANCE = 1e-6
 # Match the admission Scheduler's wire values in this standalone proxy.
 # User stop strings retain their JSON type and valid token IDs are nonnegative.
 DECODER_CACHE_MISS = -1
@@ -358,7 +361,15 @@ class LoadBalanceScheduler:
             return
         entry = self._pool(role).servers[key]
         if active_tokens:
-            entry.active_tokens -= load
+            if load > entry.active_tokens + LOAD_ROUNDING_TOLERANCE:
+                # The clamp hides the over-release from the balance, so report it.
+                logger.warning(
+                    "%s %s released %.1f more load than it holds; a release is probably duplicated",
+                    role.value,
+                    key,
+                    load - entry.active_tokens,
+                )
+            entry.active_tokens = max(0.0, entry.active_tokens - load)
         if kv_cache:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)

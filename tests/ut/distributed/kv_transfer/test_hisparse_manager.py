@@ -125,6 +125,8 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
     "connector, tp_size, shared",
     [
         ("standalone", 2, False),
+        ("standalone_memfabric", 2, True),
+        ("standalone_memfabric", 1, False),
         ("pd_default", 2, False),
         ("pd_memfabric", 2, True),
         ("pd_memfabric", 8, True),
@@ -154,15 +156,18 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
-    use_private_memfabric = connector == "ascendstore_memfabric"
+    use_private_memfabric = connector in ("ascendstore_memfabric", "standalone_memfabric") and not shared
     if connector in ("pd_shared_urma", "pd_shared_fallback"):
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
         child["kv_connector_extra_config"]["hisparse_shared_urma"] = True
     elif connector == "pd_memfabric_false":
         child = config.kv_transfer_config.kv_connector_extra_config["connectors"][1]
         child["kv_connector_extra_config"]["hisparse_shared_urma"] = False
-    if connector == "standalone":
+    if connector in ("standalone", "standalone_memfabric"):
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
+        config.kv_transfer_config.kv_connector_extra_config = (
+            {"transfer_backend": "memfabric"} if connector == "standalone_memfabric" else {}
+        )
     elif connector == "pd_default":
         config.kv_transfer_config.kv_connector_extra_config["connectors"][1].pop("kv_connector_extra_config")
     elif connector in ("ascendstore", "ascendstore_memfabric"):

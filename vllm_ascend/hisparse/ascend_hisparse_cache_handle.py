@@ -84,6 +84,9 @@ class AscendHiSparseCacheHandle:
         group.use_c8_overlap = active
         return active
 
+    def enable_gather_plan(self) -> None:
+        self.cache.runtime.index_group._ascend_gather_plan = True
+
     def all_hit_inputs(self, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self._all_hit_plan
         if not 0 < rows <= plan.shape[0]:
@@ -118,7 +121,7 @@ class AscendHiSparseCacheHandle:
             first_request = cache.forward.request_offset
         shared = group.shared_topk
         physical = shared.physical_topk_indices[shared_rows]
-        plan_width = topk + HOST_PLAN_BITMAP_WORDS
+        plan_width = ops.workspace.plan_width(topk)
         plan = ops.workspace.first_refs[: rows * plan_width].view(rows, plan_width)
         host_block_table = get_host_block_table(cache)
         assert host_block_table is not None

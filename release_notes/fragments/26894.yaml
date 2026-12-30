@@ -1,0 +1,7 @@
+pr: 26894
+entries:
+  - category: bugfix
+    text: >-
+      FP16 Gated DeltaNet models such as Qwen3.5 can now decode on Ascend
+      without passing FP16 queries to a BF16-only recurrent operator. This
+      also fixes decoding with an FP16 target and a BF16 DFlash draft.

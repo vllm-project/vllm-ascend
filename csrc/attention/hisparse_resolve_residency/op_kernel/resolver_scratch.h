@@ -19,6 +19,12 @@ constexpr bool is_overlap_bitmap_width(int64_t topk, int64_t width) {
            width == topk + kOverlapBitmapSuffix;
 }
 
+// A gather plan appends two dense TopK matrices and one count per query
+// after the native bitmap plan. The native prefix remains usable for fallback.
+constexpr bool is_gather_plan_width(int64_t topk, int64_t width) {
+    return topk == 2048 && width == 3 * topk + kOverlapBitmapSuffix + 1;
+}
+
 // SIMT kernels must reserve DCache space out of the UB capacity reported by
 // GetCoreMemSize before declaring local memory via SetLocalMemorySize (the
 // same pattern as scatter_nd_update_sk on this target).

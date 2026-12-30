@@ -7,6 +7,7 @@ from weakref import proxy
 
 import torch
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import async_tensor_h2d
 
 _MAX_REFILL_GRID_PROGRAMS = 65535
 
@@ -271,7 +272,7 @@ class MXFPScalePages:
 
     def refill(self, block_ids: list[int]) -> None:
         for (device, ratio), states in self.layouts.items():
-            indices = torch.tensor(block_ids, dtype=torch.long, device=device)
+            indices = async_tensor_h2d(block_ids, device=device, dtype=torch.long)
             if ratio != 1:
                 indices = (indices[:, None] * ratio + torch.arange(ratio, device=device)).flatten()
             for state in states:

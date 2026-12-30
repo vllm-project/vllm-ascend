@@ -615,7 +615,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and isinstance(moe_comm_method, AllGatherCommImpl)
             and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             and not self.moe_config.is_sequence_parallel
-            and moe_comm_method.prepare_finalize.can_use_flat_ep()
+            and moe_comm_method.prepare_finalize.can_use_owner_routes()
             and type(self.router) is AscendFusedTopKRouter
             and self.router.eplb_state is None
             and self.router.capture_fn is None
@@ -627,6 +627,45 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and not get_ascend_config().enable_force_eplb
             and self.moe_config.num_experts < 2**24
         )
+
+    def apply_routed_experts(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor | None,
+        topk_ids: torch.Tensor | None,
+        *,
+        pertoken_scale: torch.Tensor | None = None,
+        mc2_mask: torch.Tensor | None = None,
+        mega_gate: torch.nn.Module | None = None,
+        prequantized_mx: tuple[torch.Tensor, ...] | None = None,
+        image_token_mask: torch.Tensor | None = None,
+    ) -> FusedExpertsResult:
+        """Apply routed experts while scoping per-step scale and mask attributes."""
+        self.ascend_pertoken_scale = pertoken_scale
+        self.ascend_mc2_mask = mc2_mask
+        try:
+            if mega_gate is None:
+                return self.quant_method.apply(
+                    layer=self,
+                    x=hidden_states,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    shared_experts=None,
+                    shared_experts_input=None,
+                )
+            assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
+            return self._deepgemm_mega_moe.apply(
+                self,
+                hidden_states,
+                None,
+                None,
+                gate=mega_gate,
+                prequantized_mx=prequantized_mx,
+                image_token_mask=image_token_mask,
+            )
+        finally:
+            self.ascend_pertoken_scale = None
+            self.ascend_mc2_mask = None
 
     def can_use_mega_gate(self, backend, gate, hidden_states, image_token_mask=None):
         return (
@@ -772,32 +811,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                 topk_weights, topk_ids, topk_done = self._select_experts_with_overlap(
                     hidden_states, router_logits, enable_force_load_balance, topk_after
                 )
-        self.ascend_pertoken_scale = pertoken_scale
-        self.ascend_mc2_mask = mc2_mask
-        try:
-            if mega_gate is None:
-                fused_experts_results: FusedExpertsResult = self.quant_method.apply(
-                    layer=self,
-                    x=hidden_states,
-                    topk_weights=topk_weights,
-                    topk_ids=topk_ids,
-                    shared_experts=None,
-                    shared_experts_input=None,
-                )
-            else:
-                assert self.moe_config.deepgemm_mega_moe and _EXTRA_CTX.moe_comm_type is MoECommType.FUSED_MC2
-                fused_experts_results = self._deepgemm_mega_moe.apply(
-                    self,
-                    hidden_states,
-                    None,
-                    None,
-                    gate=mega_gate,
-                    prequantized_mx=prequantized_mx,
-                    image_token_mask=image_token_mask,
-                )
-        finally:
-            self.ascend_pertoken_scale = None
-            self.ascend_mc2_mask = None
+        fused_experts_results = self.apply_routed_experts(
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            pertoken_scale=pertoken_scale,
+            mc2_mask=mc2_mask,
+            mega_gate=mega_gate,
+            prequantized_mx=prequantized_mx,
+            image_token_mask=image_token_mask,
+        )
 
         eplb_state = self.router.eplb_state
         if eplb_state is not None:
