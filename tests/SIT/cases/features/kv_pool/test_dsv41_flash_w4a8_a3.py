@@ -10,6 +10,7 @@ import random
 import shutil
 import time
 import urllib.request
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from typing import Any
 from unittest.mock import patch
@@ -89,7 +90,7 @@ PD_ENV_COMMON = {
     "ASCEND_RT_VISIBLE_DEVICES": "${VISIBLE_DEVICES}",
 }
 
-PD_PREFILL_ARGS = [
+PD_COMMON_ARGS = [
     "--host",
     "0.0.0.0",
     "--port",
@@ -107,18 +108,20 @@ PD_PREFILL_ARGS = [
     "--prefill-context-parallel-size",
     "${CP_SIZE}",
     "--enable-expert-parallel",
-    "--distributed-executor-backend",
-    "${DISTRIBUTED_EXECUTOR_BACKEND}",
     "--seed",
     "1024",
     "--served-model-name",
     "dsv41",
     "--max-model-len",
     str(PD_MAX_MODEL_LEN),
-    "--max-num-batched-tokens",
-    "16384",
-    "--max-num-seqs",
-    "16",
+]
+
+PD_EXECUTOR_ARGS = [
+    "--distributed-executor-backend",
+    "${DISTRIBUTED_EXECUTOR_BACKEND}",
+]
+
+PD_MODEL_ARGS = [
     "--speculative-config",
     '{"num_speculative_tokens": 5, "method": "dspark"}',
     "--trust-remote-code",
@@ -133,6 +136,15 @@ PD_PREFILL_ARGS = [
     "--enable-auto-tool-choice",
     "--safetensors-load-strategy",
     "lazy",
+]
+
+PD_PREFILL_ARGS_BASE = [
+    *PD_COMMON_ARGS,
+    "--max-num-batched-tokens",
+    "16384",
+    "--max-num-seqs",
+    "16",
+    *PD_MODEL_ARGS,
     "--gpu-memory-utilization",
     "0.9",
     "--quantization",
@@ -147,51 +159,14 @@ PD_PREFILL_ARGS = [
     '"enable_shared_expert_dp": true, "multistream_overlap_shared_expert": false}',
 ]
 
-PD_DECODE_ARGS = [
-    "--host",
-    "0.0.0.0",
-    "--port",
-    "${PORT}",
-    "--data-parallel-size",
-    "${DP_SIZE}",
-    "--data-parallel-rank",
-    "${DP_RANK}",
-    "--data-parallel-address",
-    "${DP_ADDRESS}",
-    "--data-parallel-rpc-port",
-    "${DP_RPC_PORT}",
-    "--tensor-parallel-size",
-    "${TP_SIZE}",
-    "--prefill-context-parallel-size",
-    "${CP_SIZE}",
-    "--enable-expert-parallel",
-    "--distributed-executor-backend",
-    "${DISTRIBUTED_EXECUTOR_BACKEND}",
-    "--seed",
-    "1024",
-    "--served-model-name",
-    "dsv41",
-    "--max-model-len",
-    str(PD_MAX_MODEL_LEN),
+PD_DECODE_ARGS_BASE = [
+    *PD_COMMON_ARGS,
     "--max-num-batched-tokens",
     "512",
     "--max-num-seqs",
     "72",
     "--async-scheduling",
-    "--speculative-config",
-    '{"num_speculative_tokens": 5, "method": "dspark"}',
-    "--trust-remote-code",
-    "--block-size",
-    str(PD_BLOCK_SIZE),
-    "--tokenizer-mode",
-    "deepseek_v41",
-    "--reasoning-parser",
-    "deepseek_v41",
-    "--tool-call-parser",
-    "deepseek_v41",
-    "--enable-auto-tool-choice",
-    "--safetensors-load-strategy",
-    "lazy",
+    *PD_MODEL_ARGS,
     "--gpu-memory-utilization",
     "0.95",
     "--quantization",
@@ -208,9 +183,26 @@ PD_DECODE_ARGS = [
     '"recompute_scheduler_enable": true}',
 ]
 
+PD_PREFILL_ARGS = [*PD_PREFILL_ARGS_BASE, *PD_EXECUTOR_ARGS]
+PD_DECODE_ARGS = [*PD_DECODE_ARGS_BASE, *PD_EXECUTOR_ARGS]
 
-def _transfer_config(role: str, kv_port: str, *, attach_store: bool = True) -> str:
-    """Keep the P->D layerwise push connector plus an optional memcache pool store."""
+
+PD_MEMCACHE_STORE_EXTRA = {
+    "backend": "memcache",
+    "lookup_rpc_port": "0",
+    "use_layerwise": True,
+    "use_scheduler_lookup": True,
+}
+
+
+def _transfer_config(
+    role: str,
+    kv_port: str,
+    *,
+    store_extra: dict[str, Any] | None = None,
+    kv_load_failure_policy: str | None = None,
+) -> str:
+    """Keep the P->D layerwise push connector plus an optional store connector."""
     connectors: list[dict[str, Any]] = [
         {
             "kv_connector": "MooncakeConnectorV2",
@@ -219,41 +211,49 @@ def _transfer_config(role: str, kv_port: str, *, attach_store: bool = True) -> s
             "kv_connector_extra_config": {"use_layerwise": True},
         }
     ]
-    if attach_store:
+    if store_extra is not None:
         connectors.append(
             {
                 "kv_connector": "AscendStoreConnector",
                 "kv_role": role,
-                "kv_connector_extra_config": {
-                    "backend": "memcache",
-                    "lookup_rpc_port": "0",
-                    "use_layerwise": True,
-                    "use_scheduler_lookup": True,
-                },
+                "kv_connector_extra_config": store_extra,
             }
         )
-    return json.dumps(
-        {
-            "kv_connector": "MultiConnector",
-            "kv_role": role,
-            "engine_id": "0" if role == "kv_producer" else "1",
-            "kv_load_failure_policy": "fail",
-            "kv_connector_extra_config": {"connectors": connectors},
-        }
-    )
+    payload: dict[str, Any] = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "engine_id": "0" if role == "kv_producer" else "1",
+    }
+    if kv_load_failure_policy is not None:
+        payload["kv_load_failure_policy"] = kv_load_failure_policy
+    payload["kv_connector_extra_config"] = {"connectors": connectors}
+    return json.dumps(payload)
 
 
-def _pd_commands() -> tuple[list[str], list[str]]:
+def _pd_commands(
+    *,
+    store_extra: dict[str, Any] | None,
+    kv_load_failure_policy: str | None = None,
+) -> tuple[list[str], list[str]]:
     prefill = [
         *PD_PREFILL_ARGS,
         "--kv-transfer-config",
-        _transfer_config("kv_producer", "30000"),
+        _transfer_config(
+            "kv_producer",
+            "30000",
+            store_extra=store_extra,
+            kv_load_failure_policy=kv_load_failure_policy,
+        ),
     ]
     decode = [
         *PD_DECODE_ARGS,
         "--kv-transfer-config",
         # Decode intentionally has no AscendStoreConnector: P opens the pool.
-        _transfer_config("kv_consumer", "31100", attach_store=False),
+        _transfer_config(
+            "kv_consumer",
+            "31100",
+            kv_load_failure_policy=kv_load_failure_policy,
+        ),
     ]
     return prefill, decode
 
@@ -309,19 +309,42 @@ def _ssd_pressure_prompt(index: int) -> list[int]:
     return [POOL_PROMPT_TOKEN_BASE + rng.randrange(POOL_PROMPT_TOKEN_SPAN) for _ in range(PD_PERF_PROMPT_TOKENS)]
 
 
-def _pd_config_mapping() -> dict[str, Any]:
+def _pd_nodes(*, distributed_executor_backend: str | None = None) -> list[dict[str, Any]]:
     """Two-node PD deployment: node 0 prefill (DP2 x TP2 x CP4), node 1 decode (DP8 x TP2)."""
+
+    def node(node_index: int, dp_size: int, cp_size: int, dp_address: str) -> dict[str, Any]:
+        node_config: dict[str, Any] = {
+            "node_index": node_index,
+            "port_start": 17100,
+            "dp_rpc_port": 19321,
+            "dp_size": dp_size,
+            "dp_size_local": dp_size,
+            "dp_rank_start": 0,
+            "tp_size": 2,
+            "cp_size": cp_size,
+        }
+        if distributed_executor_backend is not None:
+            node_config["distributed_executor_backend"] = distributed_executor_backend
+        node_config["dp_address"] = dp_address
+        return node_config
+
+    return [node(0, 2, 4, "${NODE_0_IP}"), node(1, 8, 1, "${NODE_1_IP}")]
+
+
+def _pd_config_mapping(
+    *,
+    test_name: str,
+    kv_pool: dict[str, Any],
+    prefill_envs: dict[str, str],
+    decode_envs: dict[str, str],
+    prefill_cmd: list[str],
+    decode_cmd: list[str],
+    distributed_executor_backend: str | None = None,
+) -> dict[str, Any]:
     hosts = os.environ.get("KV_POOL_CLUSTER_HOSTS", "")
     cluster_hosts = [host.strip() for host in hosts.split(",") if host.strip()] or None
-    prefill_envs = {
-        **PD_ENV_COMMON,
-        "HCCL_BUFFSIZE": "1024",
-        "HCCL_OP_EXPANSION_MODE": "AIV",
-    }
-    decode_envs = {**PD_ENV_COMMON, "HCCL_BUFFSIZE": "4096"}
-    prefill_cmd, decode_cmd = _pd_commands()
     return {
-        "test_name": "DSv41-Flash-PD-Memcache-KVPool",
+        "test_name": test_name,
         "model": PD_MODEL,
         "num_nodes": 2,
         "npu_per_node": 16,
@@ -331,33 +354,8 @@ def _pd_config_mapping() -> dict[str, Any]:
             "proxy_script": ("examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py"),
             "groups": {"prefiller": [0], "decoder": [1]},
         },
-        "config": [
-            {
-                "node_index": 0,
-                "port_start": 17100,
-                "dp_rpc_port": 19321,
-                "dp_size": 2,
-                "dp_size_local": 2,
-                "dp_rank_start": 0,
-                "tp_size": 2,
-                "cp_size": 4,
-                "distributed_executor_backend": "mp",
-                "dp_address": "${NODE_0_IP}",
-            },
-            {
-                "node_index": 1,
-                "port_start": 17100,
-                "dp_rpc_port": 19321,
-                "dp_size": 8,
-                "dp_size_local": 8,
-                "dp_rank_start": 0,
-                "tp_size": 2,
-                "cp_size": 1,
-                "distributed_executor_backend": "mp",
-                "dp_address": "${NODE_1_IP}",
-            },
-        ],
-        "kv_pool": _pd_kv_pool(),
+        "config": _pd_nodes(distributed_executor_backend=distributed_executor_backend),
+        "kv_pool": kv_pool,
         "templates": [
             {"node_index": 0, "envs": prefill_envs, "server_cmd_template": prefill_cmd},
             {"node_index": 1, "envs": decode_envs, "server_cmd_template": decode_cmd},
@@ -366,12 +364,73 @@ def _pd_config_mapping() -> dict[str, Any]:
     }
 
 
+def _memcache_pd_config() -> dict[str, Any]:
+    prefill_envs = {
+        **PD_ENV_COMMON,
+        "HCCL_BUFFSIZE": "1024",
+        "HCCL_OP_EXPANSION_MODE": "AIV",
+    }
+    decode_envs = {**PD_ENV_COMMON, "HCCL_BUFFSIZE": "4096"}
+    prefill_cmd, decode_cmd = _pd_commands(
+        store_extra=PD_MEMCACHE_STORE_EXTRA,
+        kv_load_failure_policy="fail",
+    )
+    return _pd_config_mapping(
+        test_name="DSv41-Flash-PD-Memcache-KVPool",
+        kv_pool=_pd_kv_pool(),
+        prefill_envs=prefill_envs,
+        decode_envs=decode_envs,
+        prefill_cmd=prefill_cmd,
+        decode_cmd=decode_cmd,
+        distributed_executor_backend="mp",
+    )
+
+
+def _tier3_readback(*, runner: Any, prompt_ids: list[int], case_name: str) -> tuple[float, str]:
+    expected = expected_hit_token_count(len(prompt_ids), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE)
+    before = snapshot_metrics(runner)
+    outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+    after = snapshot_metrics(runner)
+    hits = assert_hit_tokens_at_least(before, after, minimum=expected, tag=f"{case_name} tier3-readback")
+    answer = extract_pool_answer(outputs[0][1])
+    assert answer == POOL_SECRET, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {POOL_SECRET!r}"
+    return hits, answer
+
+
+def _pd_pool_case(
+    *,
+    case_name: str,
+    control_port: int,
+    after_perf: Callable[[Any], None],
+    perf_wave_hits: bool = False,
+) -> PoolABCase:
+    """Shared A/B settings for the DSV4.1-Flash two-node PD cases."""
+    return PoolABCase(
+        case_name=case_name,
+        prompt_tokens=PD_ACCURACY_TOKENS,
+        lcm_block_size=PD_LCM_BLOCK_SIZE,
+        control_port=control_port,
+        block_size=PD_BLOCK_SIZE,
+        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
+        secret=POOL_SECRET,
+        check_output=False,
+        token_identity=False,
+        perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
+        perf_shared_tokens=PD_PERF_SHARED_TOKENS,
+        perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
+        trim_perf_waves=True,
+        pool_first=False,
+        perf_wave_hits=perf_wave_hits,
+        after_perf=after_perf,
+    )
+
+
 def _run_pd_case(case_name: str) -> None:
     # Both nodes run this helper: materialize the per-node SSD directory before
     # the standalone provider reads it (UBSIO rejects a missing root_path).
     shutil.rmtree(PD_SSD_ROOT, ignore_errors=True)
     os.makedirs(PD_SSD_ROOT, exist_ok=True)
-    config = ExternalDPConfigLoader.from_mapping(_pd_config_mapping())
+    config = ExternalDPConfigLoader.from_mapping(_memcache_pd_config())
     kv_pool = config.kv_pool
     assert kv_pool is not None, "the PD memcache case requires a kv_pool block"
     metrics_url = str(kv_pool.config["meta"]["ock.mmc.meta_service.metrics_url"])
@@ -441,18 +500,7 @@ def _run_pd_case(case_name: str) -> None:
         # eviction moved it to SSD. A fresh request may only hit via rewarm.
         tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(PD_MODEL), trust_remote_code=True)
         prompt_ids = build_pool_accuracy_prompt(tokenizer, PD_ACCURACY_TOKENS, PD_MAX_MODEL_LEN, secret=secret)
-        expected = expected_hit_token_count(len(prompt_ids), PD_BLOCK_SIZE, PD_LCM_BLOCK_SIZE)
-        hits_before = snapshot_metrics(runner)
-        outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
-        hits_after = snapshot_metrics(runner)
-        hits = assert_hit_tokens_at_least(
-            hits_before,
-            hits_after,
-            minimum=expected,
-            tag=f"{case_name} tier3-readback",
-        )
-        answer = extract_pool_answer(outputs[0][1])
-        assert answer == secret, f"[kv_pool_tier3] case={case_name} readback answer {answer!r} != {secret}"
+        hits, answer = _tier3_readback(runner=runner, prompt_ids=prompt_ids, case_name=case_name)
         after = _memcache_summary(metrics_url)
         rewarm_before = _memcache_summary_int(summary, "rewarm_bytes_total")
         rewarm_after = _memcache_summary_int(after, "rewarm_bytes_total")
@@ -478,25 +526,11 @@ def _run_pd_case(case_name: str) -> None:
             flush=True,
         )
 
-    case = PoolABCase(
+    case = _pd_pool_case(
         case_name=case_name,
-        # Accuracy/hit uses the natural-language prompt; perf is constructed.
-        prompt_tokens=PD_ACCURACY_TOKENS,
-        lcm_block_size=PD_LCM_BLOCK_SIZE,
         control_port=PD_CONTROL_PORT,
-        block_size=PD_BLOCK_SIZE,
-        accuracy_max_tokens=SECRET_ACC_MAX_TOKENS,
-        secret=secret,
-        # DSpark cold/hit generation is not bit-identical across legs.
-        check_output=False,
-        token_identity=False,
-        perf_prompt_tokens=PD_PERF_PROMPT_TOKENS,
-        perf_shared_tokens=PD_PERF_SHARED_TOKENS,
-        perf_seed_block_tokens=PD_PERF_SEED_BLOCK_TOKENS,
-        trim_perf_waves=True,
-        pool_first=False,
-        perf_wave_hits=True,
         after_perf=verify_tier3,
+        perf_wave_hits=True,
     )
     run_pool_ab_case(config, case)
 
