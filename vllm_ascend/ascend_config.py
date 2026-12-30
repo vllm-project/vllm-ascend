@@ -1256,7 +1256,11 @@ class AscendConfig:
             )
         if self.enable_mxfp8_qbmm_nk_layout:
             kv_transfer_config = vc.kv_transfer_config
-            if kv_transfer_config is None or not kv_transfer_config.is_kv_consumer:
+            if (
+                kv_transfer_config is None
+                or not getattr(kv_transfer_config, "is_kv_consumer", False)
+                or getattr(kv_transfer_config, "is_kv_producer", False)
+            ):
                 raise ValueError(
                     "enable_mxfp8_qbmm_nk_layout requires a PD decode consumer "
                     "(kv_transfer_config.kv_role='kv_consumer')."

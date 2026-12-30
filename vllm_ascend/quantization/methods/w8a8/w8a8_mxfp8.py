@@ -136,7 +136,9 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
         )
         kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
         is_decode_consumer = bool(
-            kv_transfer_config is not None and getattr(kv_transfer_config, "is_kv_consumer", False)
+            kv_transfer_config is not None
+            and getattr(kv_transfer_config, "is_kv_consumer", False)
+            and not getattr(kv_transfer_config, "is_kv_producer", False)
         )
         self.enable_mxfp8_qbmm_nk_layout = is_decode_consumer and nk_layout_enabled
 

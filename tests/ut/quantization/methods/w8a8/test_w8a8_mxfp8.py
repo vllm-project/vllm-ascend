@@ -114,14 +114,20 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
 
     def test_qbmm_nk_layout_opt_in_is_limited_to_decode_consumers(self):
         cases = (
-            (False, True, False),
-            ("false", True, False),
-            ("true", True, True),
-            (True, False, False),
+            (False, True, False, False),
+            ("false", True, False, False),
+            ("true", True, False, True),
+            (True, False, False, False),
+            (True, True, True, False),
         )
-        for enabled, is_consumer, expected in cases:
-            with self.subTest(enabled=enabled, is_consumer=is_consumer):
-                vllm_config = create_mock_vllm_config(kv_transfer_config=SimpleNamespace(is_kv_consumer=is_consumer))
+        for enabled, is_consumer, is_producer, expected in cases:
+            with self.subTest(enabled=enabled, is_consumer=is_consumer, is_producer=is_producer):
+                vllm_config = create_mock_vllm_config(
+                    kv_transfer_config=SimpleNamespace(
+                        is_kv_consumer=is_consumer,
+                        is_kv_producer=is_producer,
+                    )
+                )
                 vllm_config.additional_config = {"enable_mxfp8_qbmm_nk_layout": enabled}
                 with (
                     patch(
