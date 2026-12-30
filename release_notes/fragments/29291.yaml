@@ -1,0 +1,6 @@
+pr: 29291
+entries:
+  - category: performance
+    text: >-
+      Mistral Large 4 serves eligible long-context FP8 prefill faster on Ascend 950DT.
+      Mean time to first token fell by 18.5% for a single cold 128K request on TP8.
