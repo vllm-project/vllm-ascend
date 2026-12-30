@@ -17,7 +17,7 @@ def can_skip_rearrangement(
     """Require a complete, balanced load window for every registered model.
 
     Pass the EP-reduced (sum of peak-to-mean ratios, valid count) from
-    _compute_model_window_ratio_stats for each model. Finish all reductions
+    _window_ratio_stats for each model. Finish all reductions
     before testing the result so a short circuit cannot skip a collective.
     """
     if not num_moe_layers or window_size <= 0 or not math.isfinite(threshold):

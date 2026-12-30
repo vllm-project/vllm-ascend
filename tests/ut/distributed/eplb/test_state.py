@@ -335,10 +335,19 @@ def test_sync_rearrange_refreshes_all_model_routing_tables(monkeypatch):
 
 @pytest.mark.parametrize("custom_policy", [False, True])
 @pytest.mark.parametrize(
-    "case, skip",
-    [("balanced", True), ("skewed_draft", False), ("remote_veto", False), ("warmup", False), ("dynamic", False)],
+    "case, skip, expected_reductions",
+    [
+        ("balanced", True, 4),
+        ("skewed_draft", False, 4),
+        ("remote_veto", False, 4),
+        ("remote_fresh", True, 4),
+        ("missing_peer_sample", False, 1),
+        ("warmup", False, 1),
+        ("no_fresh", True, 1),
+        ("dynamic", False, 1),
+    ],
 )
-def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case, skip):
+def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case, skip, expected_reductions):
     group = SimpleNamespace(size=lambda: 2)
     ep = SimpleNamespace(cpu_group=group, device_group=group, world_size=2, rank_in_group=0)
     monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
@@ -349,11 +358,12 @@ def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case,
     state.is_async = True
     state.policy = SimpleNamespace(prepare_local_load_stats=MagicMock()) if custom_policy else None
     state.auto_threshold = None if case == "dynamic" else 1.05
-    state._has_fresh_recorded_load = True
+    state._has_fresh_recorded_load = case not in ("no_fresh", "remote_fresh")
     state.expert_load_window_size = 2
     state.model_states = {}
-    for key, layers in (("target", 8), ("draft", 1)):
-        window = torch.full((2, layers, 2), 10, dtype=torch.int32)
+    for key, layers, experts in (("target", 8, 2), ("draft", 1, 4)):
+        window = torch.zeros((2, layers, experts), dtype=torch.int32)
+        window[:, :, 0] = 10
         ms = SimpleNamespace(model=SimpleNamespace(num_moe_layers=layers), expert_load_window=window)
         state.model_states[key] = ms
         state._initialize_load_stats_state(ms)
@@ -361,23 +371,32 @@ def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case,
     state._num_recorded_load_steps = steps
     state._local_load_collection_mask[:steps] = 1
     state._physical_load_sample_slots[:steps] = torch.arange(steps)
-    if case == "balanced":
+    if case in ("balanced", "skewed_draft"):
         state._exporter = SimpleNamespace(is_stage_leader=True, publish_evaluation=MagicMock())
         state._placement_model_roles = {"target": "target", "draft": "draft"}
 
-    # Simulate an equal peer or one with a hot draft. The peer can also
-    # veto an otherwise balanced cycle if its own sampling mask is incomplete.
+    # The remote rank can supply the only fresh load, miss a sample, or
+    # veto a skip even with full masks and locally balanced ratios.
     reductions = []
 
     def reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=None):
+        reductions.append(op)
         if tensor.dtype == torch.int32:
-            if case == "remote_veto" and tensor.numel() == 1:
+            if tensor.numel() == 3:
+                tensor.mul_(2)
+                if case == "remote_fresh":
+                    tensor[-1] = 1
+                if case == "missing_peer_sample":
+                    tensor[0] = 1
+            elif case == "remote_veto":
                 tensor.fill_(1)
             return
-        peer = 30 if case == "skewed_draft" and tensor.shape[1] == 1 else 10
-        reductions.append(op)
+        assert tensor.shape == (2, 9)
+        peer = torch.full_like(tensor, 10)
+        if case == "skewed_draft":
+            peer[:, -1] = 30
         if op == torch.distributed.ReduceOp.MAX:
-            tensor.clamp_min_(peer)
+            torch.maximum(tensor, peer, out=tensor)
         else:
             tensor.add_(peer)
 
@@ -392,11 +411,38 @@ def test_auto_rearrange_gates_the_shared_cycle(monkeypatch, custom_policy, case,
     assert not state._has_fresh_recorded_load
     assert collect.called == publish.called == (custom_policy and not skip)
     assert upstream.called == (not custom_policy and not skip)
-    assert len(reductions) == (0 if case in ("dynamic", "warmup") else 4)
-    if case == "balanced":
+    # Dynamic STAIR reduces the step mask separately from the freshness flag.
+    assert len(reductions) == expected_reductions + int(case == "dynamic" and custom_policy)
+    if case in ("balanced", "skewed_draft"):
+        draft_sum = 2.0 if case == "balanced" else 3.0
         state._exporter.publish_evaluation.assert_called_once_with(
-            target_stats=(16.0, 16), draft_stats=(2.0, 2), target_entry=None, draft_entry=None
+            target_stats=(16.0, 16), draft_stats=(draft_sum, 2), target_entry=None, draft_entry=None
         )
+
+
+def test_window_ratio_stats_aligns_ring_offsets_and_missing_samples(monkeypatch):
+    ep = SimpleNamespace(world_size=2, rank_in_group=1, cpu_group=object())
+    monkeypatch.setattr(eplb_state, "get_ep_group", lambda: ep)
+    monkeypatch.setattr(eplb_state, "get_eplb_group", lambda: ep)
+    state = AscendEplbState.__new__(AscendEplbState)
+    state._physical_load_sample_slots = torch.tensor([-1, 0, 1])
+    state.model_states = {
+        "target": SimpleNamespace(expert_load_window=torch.tensor([[[0, 8]], [[0, 16]], [[0, 99]]])),
+        "draft": SimpleNamespace(expert_load_window=torch.tensor([[[0, 0, 1, 3]], [[0, 0, 5, 15]], [[0, 0, 9, 9]]])),
+    }
+
+    def reduce(tensor, op, group):
+        peer = torch.tensor([[16, 20], [3, 0], [8, 12]], dtype=tensor.dtype)
+        if op == torch.distributed.ReduceOp.MAX:
+            torch.maximum(tensor, peer, out=tensor)
+        else:
+            tensor.add_(peer)
+
+    monkeypatch.setattr(eplb_state, "all_reduce", reduce)
+    # Local rows in shared order are [16, 20], [0, 0], [8, 4]. The middle
+    # row has a valid target on the peer but no draft load on either rank.
+    stats = state._window_ratio_stats(torch.tensor([2, 0, 1]))
+    assert stats == {"target": (4.0, 3), "draft": (2.5, 2)}
 
 
 def test_async_rearrange_defers_routing_refresh_to_workspace_hook(monkeypatch):
@@ -757,15 +803,10 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         assert probe._endpoint == ("10.0.0.5", writer_endpoint[1])
 
         def eval_stage(idx: int, target_ratio: float, draft_ratio: float | None = None) -> None:
-            def fake_stats(ms, _steps=None):
-                if ms is stages[idx].model_states.get("t"):
-                    return (target_ratio, 1)
-                if ms is stages[idx].model_states.get("d") and draft_ratio is not None:
-                    return (draft_ratio, 1)
-                return None
-
-            monkeypatch.setattr(stages[idx], "_compute_model_window_ratio_stats", fake_stats)
-            stages[idx]._maybe_evaluate_and_export_placement()
+            stats = {"t": (target_ratio, 1)}
+            if draft_ratio is not None:
+                stats["d"] = (draft_ratio, 1)
+            stages[idx]._maybe_evaluate_and_export_placement(window_stats=stats)
 
         # 1. Baseline requires all active PP stages (1.4 and 1.8 -> global 1.6); no file written.
         eval_stage(1, 1.8, 1.5)
