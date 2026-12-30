@@ -130,6 +130,73 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
+guide_sections:
+  coordinator: |
+    ## MindIE-Motor Coordinator on Ascend
+
+    Follow the [GLM-5.2 deployment guide](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/GLM5.2.html) to start the workers. Once their HTTP endpoints are healthy, run the matching command in place of the Ascend Router. The shared GLM tutorial includes GLM-5.3 examples. These commands describe endpoint layouts only. Use them only when your worker topology and ports match. Set each `P*_IP` and `D*_IP` to the corresponding API host address.
+
+    ### 950DT with two Prefill instances
+
+    P0 and P2 serve independent Prefill APIs. P1 and P3 run headless.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --prefill "${P2_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
+    ### A3 with one Prefill instance
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
+    ### A2 with four Decode hosts, with or without MemCache
+
+    Only P0 serves Prefill requests.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:10010,10011,10012,10013;${D1_IP}:10010,10011,10012,10013;${D2_IP}:10010,10011,10012,10013;${D3_IP}:10010,10011,10012,10013"
+    ```
+
+    ### 950DT with layerwise transfer and MemCache
+
+    This example uses one PP2 Prefill instance across P0 and P1. Only P0 serves HTTP. Run on a separate host and set `PROXY_IP` to an address reachable from all four nodes.
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host "$PROXY_IP" --port 8000 --dispatch-mode cdp \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
+    ```
+
+    ### 950DT with 1M context
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:18320" \
+        --decode "${D0_IP}:8000;${D1_IP}:8000"
+    ```
+
+    ### A3 with 1M context
+
+    ```bash
+    unset ftp_proxy FTP_PROXY http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY
+    python3 -m coord --host 0.0.0.0 --port 8000 \
+        --prefill "${P0_IP}:8077" \
+        --decode "${D0_IP}:8000,8001;${D1_IP}:8000,8001"
+    ```
+
 presets:
   ascend_a2_w8a8c8_pd:
     label: W8A8C8 PD (1P + 1D)
