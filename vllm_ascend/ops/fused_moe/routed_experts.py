@@ -698,6 +698,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
                     topk_after,
                     mega_gate=mega_gate,
                     prequantized_mx=prequantized_mx,
+                    pre_quantized_w8a8=pre_quantized_w8a8,
                     image_token_mask=image_token_mask,
                 )
         return self._forward_with_preselected_comm(
@@ -707,6 +708,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             topk_after,
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
+            pre_quantized_w8a8=pre_quantized_w8a8,
             image_token_mask=image_token_mask,
         )
 
@@ -719,6 +721,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         *,
         mega_gate: torch.nn.Module | None,
         prequantized_mx: tuple[torch.Tensor, ...] | None,
+        pre_quantized_w8a8: tuple[torch.Tensor, torch.Tensor, torch.npu.Event | None] | None = None,
         image_token_mask: torch.Tensor | None = None,
     ):
         forward_context = get_forward_context()
