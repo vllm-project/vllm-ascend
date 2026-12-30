@@ -1083,3 +1083,4 @@ strategy_overrides:
     decode:
       tp:
         ascend_910b: 1
+# upstream mismatch for fingerprint test 20261230b
