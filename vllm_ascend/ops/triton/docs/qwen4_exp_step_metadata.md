@@ -15,10 +15,10 @@ The metadata kernels implement the Qwen4Exp QSA indexer, GBSA and PLE step prepa
 ## Origin and fallback
 
 The reference implementations are the upstream QSA Torch builder and Ascend's tensor-based GBSA and PLE preparation.
-Dummy batches and requests with fused metadata disabled read PLE history using a flat index to support pinned host token tables.
+GBSA and PLE use Triton automatically on supported NPU inputs. PLE keeps the flat history lookup for dummy batches, CPU inputs and environments without Triton to support pinned host token tables.
 For FULL graph padding, the QSA work list includes the compression groups assigned to dummy requests by the Torch builder.
 
-Within the HiSparse indexer scope, uniform decode uses the upstream Triton builder and masks padded MTP rows. Other batches in this scope keep its Torch fallback. Outside that scope, the Ascend QSA builder requires NPU output buffers, Triton and `qwen4_exp.fused_step_metadata`. Turning off that option preserves the upstream dispatch.
+Within the HiSparse indexer scope, uniform decode uses the upstream Triton builder and masks padded MTP rows. Other batches in this scope keep its Torch fallback. Outside that scope, the Ascend QSA builder runs automatically when Triton is available, the output buffer is on NPU and the device offsets describe at least one request. Other inputs use the Torch builder.
 
 ## Test cases
 
