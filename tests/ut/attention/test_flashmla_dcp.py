@@ -143,9 +143,6 @@ def runtime(monkeypatch):
         monkeypatch.setitem(sys.modules, name, module)
         return module
 
-    def load(name, relative):
-        return install(name, **runpy.run_path(str(ROOT / relative), run_name=name))
-
     install("vllm_ascend")
     install("vllm.triton_utils", HAS_TRITON=False)
     utils = install(
@@ -183,8 +180,41 @@ def runtime(monkeypatch):
         return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
 
     install("vllm_ascend.ops.rotary_embedding", get_cos_and_sin_mla=rope, gather_mla_rope=gather_rope)
-    load("vllm_ascend.attention.a3_mla_sink", "vllm_ascend/attention/a3_mla_sink.py")
-    api = load("vllm_ascend.attention.flashmla", "vllm_ascend/attention/flashmla.py")
+
+    # Load only the shared device scheduler and the operator wrappers. Backend
+    # classes inherit vLLM types that are absent from this CPU-only environment.
+    def load_symbols(module, filename, *, start=None, stop):
+        path = ROOT / "vllm_ascend/attention" / filename
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        body = []
+        for node in tree.body:
+            name = getattr(node, "name", None)
+            if name == stop:
+                break
+            if isinstance(node, ast.Import) and node.names[0].name == "torch_npu":
+                continue
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("vllm"):
+                continue
+            if start and not isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == start:
+                    start = None
+                else:
+                    continue
+            body.append(node)
+        exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), vars(module))
+
+    a3 = install("vllm_ascend.attention.flash_attention_v3_mla")
+    load_symbols(a3, "flash_attention_v3_mla.py", stop="AscendFlashAttnV3MLABackend")
+    api = install(
+        "vllm_ascend.attention.mla_v1",
+        get_dcp_local_seq_lens=local_lengths,
+        MLA_FLASH_SUPPORTED_Q_HEADS=utils.MLA_FLASH_SUPPORTED_Q_HEADS,
+        gather_mla_rope=gather_rope,
+        get_cos_and_sin_mla=rope,
+        apply_prefill_as_decode_mask=utils.apply_prefill_as_decode_mask,
+    )
+    load_symbols(api, "mla_v1.py", start="FLASHMLA_QK_DIM", stop="AscendMLABackend")
+    load_symbols(api, "flashmla.py", stop="AscendFlashMLABackend")
 
     def schedule(lengths, *, cu_seqlens_q, seqused_q, **kwargs):
         return torch.cat((lengths, cu_seqlens_q, seqused_q))
@@ -197,11 +227,9 @@ def runtime(monkeypatch):
         return paged_attention(query, cache, **kwargs)
 
     attention_op = Mock(side_effect=attention)
-    monkeypatch.setattr(
-        api.FlashMLAImpl,
-        "load",
-        classmethod(lambda cls, config: cls(config, attention_op, metadata_op)),
-    )
+    # HY V4 Flash imports the public adapter directly and calls FlashMLAImpl.load.
+    api.get_flashmla_ops = lambda: (attention_op, metadata_op)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.flashmla", api)
 
     def builder(
         *,
@@ -222,13 +250,13 @@ def runtime(monkeypatch):
         a3_adapter=None,
     ):
         impl = SimpleNamespace(
-            a3_mla_adapter=a3_adapter,
             num_heads=heads,
             scale=0.125,
             dtype=dtype,
             use_mla_rope=use_rope,
             rope_metadata_source=rope_source,
             use_quant_flashmla=quantized,
+            use_a3_mla_sink=a3_adapter is not None,
             sliding_window=window if window is not None else sliding_window,
             dcp_size=size,
             dcp_rank=rank,
@@ -241,7 +269,7 @@ def runtime(monkeypatch):
                 else None,
             ),
         )
-        adapter = None
+        adapter = a3_adapter
         if quantized:
 
             @dataclass(frozen=True)
@@ -255,6 +283,15 @@ def runtime(monkeypatch):
                     return metadata_op(lengths, cu_seqlens_q=cu, seqused_q=used, **bounds)
 
             adapter = MetadataAdapter(api.FlashMLAConfig(heads, 0.125, return_softmax_lse=True))
+        elif adapter is None:
+            config = api.FlashMLAConfig(
+                heads,
+                0.125,
+                mask_mode=4 if sliding_window is not None else 3,
+                sliding_window=sliding_window,
+                return_softmax_lse=size > 1,
+            )
+            adapter = api.FlashMLAImpl(config, attention_op, metadata_op)
         return api.FlashMLAMetadataBuilder(
             impl,
             torch.device("cpu"),
@@ -389,13 +426,11 @@ def configure_dspark_metadata(spec, provider):
     spec._prepare_draft_dcp_metadata_inputs = lambda *args: None
 
 
-@pytest.mark.parametrize("initial_scale", [0.0625, 0.125])
-def test_a3_builder_uses_final_layer_scale(runtime, initial_scale):
-    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
-    original = a3.A3MLAAdapter(a3.A3MLAConfig(8, initial_scale), object(), object())
+def test_a3_dcp_preserves_final_layer_scale(runtime):
+    # The per-layer builder binds the YaRN-adjusted scale before DCP derives both schedules.
+    a3 = sys.modules["vllm_ascend.attention.flash_attention_v3_mla"]
+    original = a3.A3MLAAdapter(a3.A3MLAConfig(8, 0.125), object(), object())
     builder = runtime.builder(size=2, a3_adapter=original)
-    assert (builder.current_adapter is original) == (initial_scale == 0.125)
-    assert original.config.softmax_scale == initial_scale
     for adapter in (builder.current_adapter, *builder.adapters.values()):
         assert adapter.config.softmax_scale == 0.125
         assert adapter.attention_op is original.attention_op
@@ -407,7 +442,7 @@ def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypat
     """Regression: target + propose + replay previously submitted six schedules."""
     if size > 1 and not hasattr(runtime.api.FlashMLACurrent, "allocate_split"):
         pytest.skip("requires split-query DCP support")
-    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    a3 = sys.modules["vllm_ascend.attention.flash_attention_v3_mla"]
     calls = []
     monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
 
@@ -930,7 +965,7 @@ def test_forward_matches_dense_with_strided_history_and_empty_ranks(
 def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch, causal):
     if not hasattr(runtime.api.FlashMLACurrent, "allocate_split"):
         pytest.skip("requires split-query DCP support")
-    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    a3 = sys.modules["vllm_ascend.attention.flash_attention_v3_mla"]
     monkeypatch.setattr(a3.A3MLAAdapter, "_check_lengths", lambda self, lengths, cu, used: lengths.numel())
 
     def provider(q, *args, **kwargs):

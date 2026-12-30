@@ -1,38 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU selection, cache layout and draft attention checks.
+"""CPU selection, cache layout and MLA attention checks.
 
 These checks execute framework code without calling an attention kernel.
 """
 
 import ast
-import importlib.util
 import math
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[3]
-
-
-def load_source(path, name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-sink = load_source("vllm_ascend/attention/a3_mla_sink.py", "a3_mla_cpu_contract")
 
 
 def ast_symbols(path, names, scope):
@@ -63,6 +49,25 @@ def ast_method(path, owner, name, scope):
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(ROOT / path), "exec"), scope)
     return scope[name]
 
+
+def load_a3_operator():
+    """Run the real adapter in isolation from vLLM backend classes and NPU imports."""
+    path = ROOT / "vllm_ascend/attention/flash_attention_v3_mla.py"
+    module = ModuleType("a3_mla_cpu_contract")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    body = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "AscendFlashAttnV3MLABackend":
+            break
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("vllm"):
+            continue
+        body.append(node)
+    ast_symbols("vllm_ascend/attention/utils.py", {"is_k3_target"}, vars(module))
+    exec(compile(ast.Module(body=body, type_ignores=[]), str(path), "exec"), vars(module))
+    return module
+
+
+sink = load_a3_operator()
 
 supports_component_major_mla_pd = ast_symbols(
     "vllm_ascend/core/kv_cache_interface.py",
@@ -154,11 +159,16 @@ def selection_impl():
     )
 
 
-@pytest.mark.parametrize("is_a3,is_draft", [(False, False), (False, True), (True, False), (True, True)])
-def test_selection_is_hardware_and_model_scoped(is_a3, is_draft):
-    assert sink.supports_a3_mla(
-        selection_impl(), is_a3=is_a3, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout
-    ) is (is_a3 and is_draft)
+def supports_a3_mla(impl, **kwargs):
+    return sink.a3_mla_unsupported_reason(impl, **kwargs) is None
+
+
+@pytest.mark.parametrize("is_draft", [False, True])
+def test_selection_is_model_scoped(is_draft):
+    assert (
+        supports_a3_mla(selection_impl(), is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout)
+        is is_draft
+    )
 
 
 @pytest.mark.parametrize("version, eligible", [("0.5.0", False), ("0.5.1.post1", True)])
@@ -166,13 +176,148 @@ def test_dflash_window_requires_compatible_provider(monkeypatch, version, eligib
     impl = selection_impl()
     impl.vllm_config.speculative_config.method = "dflash"
     monkeypatch.setattr(sink, "version", lambda name: version)
-    assert (
-        sink.supports_a3_mla(
-            impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
-        )
-        is eligible
+    assert supports_a3_mla(impl, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True) is eligible
+    assert not supports_a3_mla(impl, is_draft=True, supports_pd_layout=lambda _: True)
+
+
+def k3_target_impl():
+    impl = selection_impl()
+    impl.use_dcp = impl.supports_split_query_dcp = True
+    impl.sliding_window = None
+    impl.vllm_config.model_config.hf_config.model_type = "kimi_linear"
+    impl.vllm_config.model_config.architecture = "KimiK3ForConditionalGeneration"
+    impl.vllm_config.speculative_config = SimpleNamespace(method="dspark")
+    return impl
+
+
+@pytest.mark.parametrize(
+    "architecture,method,is_draft,expected",
+    [
+        ("KimiK3ForConditionalGeneration", "dspark", False, True),
+        ("KimiK3ForConditionalGeneration", "dspark", True, True),
+        ("KimiK3ForConditionalGeneration", None, False, True),
+        ("KimiK3ForConditionalGeneration", "mtp", False, True),
+        ("KimiK31ForConditionalGeneration", "dspark", True, False),
+        ("DeepseekV2ForCausalLM", "dspark", False, False),
+    ],
+)
+def test_k3_target_decode_is_independent_of_speculation(monkeypatch, architecture, method, is_draft, expected):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    cfg = impl.vllm_config
+    cfg.model_config.architecture = architecture
+    cfg.speculative_config = SimpleNamespace(method=method) if method else None
+    assert supports_a3_mla(impl, is_draft=is_draft, supports_pd_layout=use_component_major_mla_pd_layout) is expected
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_k3_target_automatic_block_size(monkeypatch, dcp, explicit):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.use_dcp = dcp
+    cfg = impl.vllm_config
+    cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=explicit)
+    assert supports_a3_mla(impl, is_draft=False, supports_pd_layout=lambda _: True) is (not explicit)
+
+
+@pytest.mark.parametrize("pp,pcp", [(1, 2), (2, 1), (2, 2), (1, 1)])
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("draft", [False, True])
+def test_k3_dspark_parallel_decode(monkeypatch, pp, pcp, draft, dcp):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.vllm_config.parallel_config.pipeline_parallel_size = pp
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = pcp
+    impl.use_pcp = pcp > 1 and not draft
+    impl.use_dcp = dcp
+    assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=lambda _: True)
+    impl.vllm_config.speculative_config.method = "mtp"
+    assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=lambda _: True) is (not draft)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"supports_split_query_dcp": False},
+        {"num_kv_heads": 2},
+        {"kv_lora_rank": 256},
+        {"qk_rope_head_dim": 32},
+        {"sliding_window": 256},
+        {"fa_quant_layer": True},
+        {"dtype": torch.float32},
+    ],
+)
+@pytest.mark.parametrize("draft", [False, True])
+def test_dcp_rejects_unsupported_layouts(monkeypatch, override, draft):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    vars(impl).update(override)
+    assert not supports_a3_mla(impl, is_draft=draft, supports_pd_layout=use_component_major_mla_pd_layout)
+
+
+def test_dcp_requires_a3_split_query_provider_and_compatible_cache(monkeypatch):
+    impl = k3_target_impl()
+    kwargs = dict(is_draft=False, supports_pd_layout=use_component_major_mla_pd_layout)
+    monkeypatch.setattr(sink, "version", lambda _: "0.5.0")
+    assert not supports_a3_mla(impl, **kwargs)
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl.vllm_config.cache_config.block_size = 192
+    assert not supports_a3_mla(impl, **kwargs)
+    impl.vllm_config.cache_config.block_size = 128
+    assert supports_a3_mla(impl, **kwargs)
+
+
+@pytest.mark.parametrize("pp", [1, 2])
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_k3_target_pd_selection(monkeypatch, pp, dcp, role, connector, wrapped):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    impl.use_dcp = dcp
+    cfg = impl.vllm_config
+    cfg.parallel_config.pipeline_parallel_size = pp
+    child = {"kv_connector": connector}
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_role=role,
+        **(
+            {"kv_connector": "MultiConnector", "kv_connector_extra_config": {"connectors": [child]}}
+            if wrapped
+            else child
+        ),
     )
-    assert not sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=lambda _: True)
+    kwargs = dict(supports_pd_layout=lambda config: use_component_major_mla_pd_layout(config, impl=impl))
+    assert use_component_major_mla_pd_layout(cfg)
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
+    impl.use_pcp = True
+    cfg.parallel_config.prefill_context_parallel_size = 2
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
+    cfg.speculative_config.target_model_config = cfg.model_config
+    cfg.model_config = SimpleNamespace(architecture="K3DSparkModel")
+    impl.use_pcp = False  # The replicated draft has local queries.
+    assert use_component_major_mla_pd_layout(cfg, impl=impl) == use_component_major_mla_pd_layout(cfg)
+    assert use_component_major_mla_pd_layout(cfg) is (not wrapped)
+    assert supports_a3_mla(impl, is_draft=True, **kwargs) is (not wrapped)
+
+
+def test_k3_decode_reads_separate_pd_components(monkeypatch):
+    monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
+    impl = k3_target_impl()
+    cfg = impl.vllm_config
+    cfg.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "MooncakeConnectorV2"}, {"kv_connector": "AscendStoreConnector"}]
+        },
+    )
+    assert not use_component_major_mla_pd_layout(cfg)
+    for draft in (False, True):
+        assert supports_a3_mla(impl, is_draft=draft, supports_pd_layout=use_component_major_mla_pd_layout) is (
+            not draft
+        )
 
 
 def k3_impl():
@@ -190,10 +335,10 @@ def test_k3_dspark_selection(monkeypatch):
     impl = k3_impl()
     cfg = impl.vllm_config
     cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=False)
-    kwargs = dict(is_a3=True, supports_pd_layout=use_component_major_mla_pd_layout)
-    assert sink.supports_a3_mla(impl, is_draft=True, **kwargs)
-    assert not sink.supports_a3_mla(impl, is_draft=False, **kwargs)
-    assert not sink.supports_a3_mla(impl, is_draft=True, dflash_draft_window=True, **kwargs)
+    kwargs = dict(supports_pd_layout=use_component_major_mla_pd_layout)
+    assert supports_a3_mla(impl, is_draft=True, **kwargs)
+    assert supports_a3_mla(impl, is_draft=False, **kwargs)
+    assert not supports_a3_mla(impl, is_draft=True, dflash_draft_window=True, **kwargs)
     for obj, key, value in (
         (cfg.cache_config, "user_specified_block_size", True),
         (impl, "use_pcp", True),
@@ -204,7 +349,7 @@ def test_k3_dspark_selection(monkeypatch):
     ):
         with monkeypatch.context() as patcher:
             patcher.setattr(obj, key, value)
-            assert not sink.supports_a3_mla(impl, is_draft=True, **kwargs), key
+            assert not supports_a3_mla(impl, is_draft=True, **kwargs), key
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -223,17 +368,15 @@ def test_k3_dspark_pd_selection(monkeypatch, wrapped, pcp):
     def layer_layout(config):
         return use_component_major_mla_pd_layout(config, impl=impl)
 
-    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=layer_layout) is runner_layout
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=layer_layout) is runner_layout
 
 
 def test_multi_rank_selection_requires_split_dcp_implementation():
     impl = selection_impl()
     impl.use_dcp = True
-    assert not sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout
-    )
+    assert not supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
     impl.supports_split_query_dcp = True
-    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
 
 
 def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
@@ -242,9 +385,7 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
     impl.supports_split_query_dcp = True
     impl.vllm_config.speculative_config.method = "dflash"
     monkeypatch.setattr(sink, "version", lambda _: "0.5.1.post1")
-    assert not sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True
-    )
+    assert not supports_a3_mla(impl, is_draft=True, dflash_draft_window=True, supports_pd_layout=lambda _: True)
 
 
 @pytest.mark.parametrize(
@@ -263,7 +404,7 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
         "kv_heads",
     ],
 )
-def test_unsupported_config_retains_fia(reason):
+def test_unsupported_config_rejects_fa3(reason):
     impl = selection_impl()
     cfg = impl.vllm_config
     if reason == "model":
@@ -288,9 +429,7 @@ def test_unsupported_config_retains_fia(reason):
         impl.qk_rope_head_dim = 0
     else:
         impl.num_kv_heads = 2
-    assert not sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout
-    )
+    assert not supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
 
 
 @pytest.mark.parametrize("eager", [False, True])
@@ -300,7 +439,7 @@ def test_uses_existing_execution_config_and_page_capacity(eager):
     impl.vllm_config.speculative_config.enforce_eager = eager
     impl.vllm_config.model_config.max_model_len = 131072
     impl.vllm_config.cache_config.block_size = 1536
-    assert sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
     adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 192**-0.5), None, None).for_capacity(1024, 16)
     assert adapter.config.max_seqlen_k == 131072
     assert adapter.config.max_seqlen_q == 16
@@ -465,17 +604,15 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
         Any=Any,
         Iterator=Iterator,
         contextmanager=contextmanager,
-        FlashMLAImpl=type("UnusedA5", (), {}),
-        QuantFlashMLAImpl=type("UnusedQuant", (), {}),
-        A3MLAAdapter=sink.A3MLAAdapter,
+        cast=cast,
         get_dcp_local_seq_lens=lambda lengths, **kwargs: (lengths + 1) // 2,
     )
-    ast_symbols("vllm_ascend/attention/flashmla.py", names, scope)
+    ast_symbols("vllm_ascend/attention/mla_v1.py", names, scope)
     if dcp_size > 1 and not hasattr(scope["FlashMLACurrent"], "allocate_split"):
         pytest.skip("requires split-query DCP support")
     impl = SimpleNamespace(
         use_quant_flashmla=False,
-        a3_mla_adapter=sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), None, metadata_op),
+        use_a3_mla_sink=True,
         num_heads=8,
         scale=0.125,
         dtype=torch.bfloat16,
@@ -488,7 +625,8 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
             parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
         ),
     )
-    builder = scope["FlashMLAMetadataBuilder"](impl, torch.device("cpu"), 4, torch.empty(0))
+    adapter = sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), None, metadata_op)
+    builder = scope["FlashMLAMetadataBuilder"](impl, torch.device("cpu"), 4, None, adapter=adapter)
     inputs = common()
     inputs.causal = causal
     first = builder.build(inputs, 2, 3, False, retain_for_graph=True)
@@ -584,8 +722,8 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
     q_pe = torch.zeros(2, 8, 64, dtype=torch.bfloat16)
     if path == "ordinary":
         forward = ast_method(
-            "vllm_ascend/attention/mla_v1.py",
-            "AscendMLAImpl",
+            "vllm_ascend/attention/flash_attention_v3_mla.py",
+            "AscendFlashAttnV3MLAImpl",
             "_forward_external_flashmla",
             {"torch": torch},
         )
@@ -596,7 +734,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         assert torch.all(out == 0)
     else:
         current = ast_symbols(
-            "vllm_ascend/attention/flashmla.py", {"FlashMLACurrent"}, dict(dataclass=dataclass, Any=Any, torch=torch)
+            "vllm_ascend/attention/mla_v1.py", {"FlashMLACurrent"}, dict(dataclass=dataclass, Any=Any, torch=torch)
         )["FlashMLACurrent"]
         if not hasattr(current, "allocate_split"):
             pytest.skip("requires split-query DCP support")
@@ -665,10 +803,7 @@ def test_pd_selection_uses_transfer_gate(role, connector, module, expected):
     transfer = SimpleNamespace(kv_connector=connector, kv_connector_module_path=module, kv_role=role)
     impl = selection_impl()
     impl.vllm_config.kv_transfer_config = transfer
-    assert (
-        sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
-        is expected
-    )
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout) is expected
 
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
@@ -698,10 +833,7 @@ def test_single_child_multi_pd_selection(role, children, module, expected):
     )
     impl = selection_impl()
     impl.vllm_config.kv_transfer_config = transfer
-    assert (
-        sink.supports_a3_mla(impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout)
-        is expected
-    )
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout) is expected
     # Inspecting child capability must not replace the user's connector config.
     assert transfer.kv_connector == "MultiConnector"
     assert transfer.kv_connector_extra_config["connectors"] is children
@@ -721,9 +853,7 @@ def test_mooncake_layerwise_retains_legacy_layout(wrapped, layerwise):
     impl = selection_impl()
     impl.vllm_config.kv_transfer_config = transfer
     assert supports_component_major_mla_pd(impl.vllm_config) is (not layerwise)
-    assert sink.supports_a3_mla(
-        impl, is_a3=True, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout
-    ) is (not layerwise)
+    assert supports_a3_mla(impl, is_draft=True, supports_pd_layout=use_component_major_mla_pd_layout) is (not layerwise)
 
 
 @pytest.mark.parametrize("dcp", [False, True])

@@ -10,31 +10,29 @@ import pytest
 import torch
 
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
-from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention import utils as flashmla
-from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
-from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention import flashmla
+from vllm_ascend.attention import utils as attn_utils
+from vllm_ascend.attention.flashmla import AscendFlashMLABackend, FlashMLAConfig
+from vllm_ascend.attention.mla_v1 import MLADecodeLayer, prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.device.hardware_profile import HardwareCapability
 
 
 def _selector_impl(**attrs):
-    impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.sliding_window = None
-    vars(impl).update(attrs)
-    return impl
+    attrs.setdefault("sliding_window", None)
+    return MLADecodeLayer(**attrs)
 
 
 def test_flashmla_api_detection_distinguishes_absence_from_broken_import(monkeypatch):
-    monkeypatch.setattr(flashmla, "_has_flashmla_module", lambda: True)
+    monkeypatch.setattr(attn_utils, "_has_flashmla_module", lambda: True)
 
     def missing_package(_name):
         raise ModuleNotFoundError("No module named 'cann_ops_transformer'", name="cann_ops_transformer")
 
-    monkeypatch.setattr(flashmla, "import_module", missing_package)
-    assert flashmla.get_flashmla_ops() is None
+    monkeypatch.setattr(attn_utils, "import_module", missing_package)
+    assert attn_utils.get_flashmla_ops() is None
 
-    monkeypatch.setattr(flashmla, "import_module", lambda _name: SimpleNamespace(flash_mla=lambda: None))
-    assert flashmla.get_flashmla_ops() is None
+    monkeypatch.setattr(attn_utils, "import_module", lambda _name: SimpleNamespace(flash_mla=lambda: None))
+    assert attn_utils.get_flashmla_ops() is None
 
     def attention_op():
         return None
@@ -43,31 +41,31 @@ def test_flashmla_api_detection_distinguishes_absence_from_broken_import(monkeyp
         return None
 
     monkeypatch.setattr(
-        flashmla,
+        attn_utils,
         "import_module",
         lambda _name: SimpleNamespace(
             flash_mla=attention_op,
             flash_mla_metadata=metadata_op,
         ),
     )
-    assert flashmla.get_flashmla_ops() == (attention_op, metadata_op)
+    assert attn_utils.get_flashmla_ops() == (attention_op, metadata_op)
 
     def broken_dependency(_name):
         raise ModuleNotFoundError("No module named 'installed_package_dependency'", name="installed_package_dependency")
 
-    monkeypatch.setattr(flashmla, "import_module", broken_dependency)
+    monkeypatch.setattr(attn_utils, "import_module", broken_dependency)
     with pytest.raises(ModuleNotFoundError, match="installed_package_dependency"):
-        flashmla.get_flashmla_ops()
+        attn_utils.get_flashmla_ops()
 
 
 def test_flashmla_module_precheck_skips_absent_cann_import(monkeypatch):
-    flashmla._has_flashmla_module.cache_clear()
-    monkeypatch.setattr(flashmla, "find_spec", lambda _name: None)
-    monkeypatch.setattr(flashmla, "import_module", lambda _name: pytest.fail("absent package must not be imported"))
+    attn_utils._has_flashmla_module.cache_clear()
+    monkeypatch.setattr(attn_utils, "find_spec", lambda _name: None)
+    monkeypatch.setattr(attn_utils, "import_module", lambda _name: pytest.fail("absent package must not be imported"))
     try:
-        assert flashmla.get_flashmla_ops() is None
+        assert attn_utils.get_flashmla_ops() is None
     finally:
-        flashmla._has_flashmla_module.cache_clear()
+        attn_utils._has_flashmla_module.cache_clear()
 
 
 @pytest.fixture
@@ -80,7 +78,6 @@ def flashmla_impl(monkeypatch):
     impl = _selector_impl(
         vllm_config=config,
         num_heads=8,
-        num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         fa_quant_layer=False,
@@ -89,44 +86,44 @@ def flashmla_impl(monkeypatch):
         sliding_window=None,
     )
     monkeypatch.setattr(
-        mla_v1,
+        flashmla,
         "get_current_hardware_profile",
         lambda: SimpleNamespace(supports=lambda capability: capability is HardwareCapability.MLA_FLASH),
     )
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _config: True)
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
-    monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(flashmla, "use_component_major_mla_pd_layout", lambda _config: True)
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
+    monkeypatch.setattr(flashmla, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     return impl
 
 
 def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypatch, flashmla_impl):
     impl = flashmla_impl
     config = impl.vllm_config
-    assert AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl)
 
-    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: True)
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    monkeypatch.setattr(flashmla, "enable_sfa", lambda _config: True)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     config.speculative_config = SimpleNamespace(method="dspark")
-    assert AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl)
     impl.sliding_window = 2048
     config.parallel_config.decode_context_parallel_size = 8
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     config.parallel_config.decode_context_parallel_size = 1
     impl.sliding_window = None
     config.speculative_config = None
-    monkeypatch.setattr(mla_v1, "enable_sfa", lambda _config: False)
+    monkeypatch.setattr(flashmla, "enable_sfa", lambda _config: False)
 
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: None)
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: None)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
-    assert AscendMLAImpl._can_use_flashmla(impl)
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: (lambda: None, lambda: None))
+    assert AscendFlashMLABackend.select_kernels(impl)
 
     config.use_v2_model_runner = True
     impl.num_heads = 16
-    assert AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl)
     impl.use_pcp = True
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
 
 @pytest.mark.parametrize(
@@ -150,7 +147,7 @@ def test_flashmla_selection_requires_operator_and_supported_mla_config(monkeypat
 def test_flashmla_selection_checks_local_and_gathered_q_heads(flashmla_impl, num_heads, dcp_size, expected):
     flashmla_impl.num_heads = num_heads
     flashmla_impl.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
-    assert flashmla_impl._can_use_flashmla() is expected
+    assert (AscendFlashMLABackend.select_kernels(flashmla_impl) is not None) is expected
 
 
 @pytest.mark.parametrize("num_heads", [0, 129])
@@ -167,44 +164,42 @@ def test_quant_flashmla_selection_is_k3_dspark_c8(monkeypatch):
     )
     impl = _selector_impl(
         vllm_config=config,
-        _is_k3_dspark_draft=False,
-        support_fp8_attention=True,
         num_heads=8,
-        num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
         use_pcp=False,
     )
-    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
-    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
+    monkeypatch.setattr(flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(flashmla, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(flashmla, "get_quant_flashmla_ops", lambda: (object(), object()))
 
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    monkeypatch.setattr(flashmla, "is_k3_dspark_draft", lambda _: False)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     config.model_config.hf_config.model_type = "kimi_k3"
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
     config.speculative_config = SimpleNamespace(method="dspark")
-    impl._is_k3_dspark_draft = True
-    assert AscendMLAImpl._can_use_quant_flashmla(impl)
+    monkeypatch.setattr(flashmla, "is_k3_dspark_draft", lambda _: True)
+    assert AscendFlashMLABackend.select_kernels(impl)
     impl.num_heads = 7
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     impl.num_heads = 8
     impl.use_pcp = True
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     impl.use_pcp = False
     impl.fa_quant_layer = False
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     impl.fa_quant_layer = True
     config.parallel_config.decode_context_parallel_size = 2
-    assert AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl)
     impl.num_heads = 96
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
     impl.num_heads = 8
     config.parallel_config.decode_context_parallel_size = 1
-    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: None)
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    monkeypatch.setattr(flashmla, "get_quant_flashmla_ops", lambda: None)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
 
 def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
@@ -215,25 +210,23 @@ def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
     )
     impl = _selector_impl(
         vllm_config=config,
-        _is_k3_dspark_draft=True,
-        support_fp8_attention=True,
         num_heads=96,
-        num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.float8_e4m3fn,
         use_pcp=False,
     )
-    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
-    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
-    assert AscendMLAImpl._can_use_quant_flashmla(impl)
+    monkeypatch.setattr(flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(flashmla, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(flashmla, "get_quant_flashmla_ops", lambda: (object(), object()))
+    monkeypatch.setattr(flashmla, "is_k3_dspark_draft", lambda _: True)
+    assert AscendFlashMLABackend.select_kernels(impl)
 
     # K3.1 target SFA remains on its sparse attention path. Only a DSpark
     # draft is allowed to use the dense 576-wide QuantFlashMLA cache.
-    impl._is_k3_dspark_draft = False
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    monkeypatch.setattr(flashmla, "is_k3_dspark_draft", lambda _: False)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
 
 @pytest.mark.parametrize("dcp_size", [1, 8])
@@ -261,7 +254,6 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
     impl = _selector_impl(
         vllm_config=config,
         num_heads=8,
-        num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         fa_quant_layer=False,
@@ -269,21 +261,21 @@ def test_flashmla_dspark_target_model_gate(monkeypatch, dcp_size, pcp_size, mode
         use_pcp=False,
         sliding_window=None,
     )
-    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
-    monkeypatch.setattr(mla_v1, "get_flashmla_ops", lambda: (object(), object()))
-    monkeypatch.setattr(mla_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp_size))
+    monkeypatch.setattr(flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(flashmla, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: (object(), object()))
+    monkeypatch.setattr(flashmla, "get_pcp_group", lambda: SimpleNamespace(world_size=pcp_size))
     if model_type == "kimi_k31":
         # K3.1 has 96 global Q heads: TP8 yields 12 local heads, and
         # DCP8 consumes all 96 for history attention.
         impl.num_heads = 96 if pcp_size > 1 else 12
-    assert AscendMLAImpl._can_use_flashmla(impl) is expected_flashmla
+    assert (AscendFlashMLABackend.select_kernels(impl) is not None) is expected_flashmla
     if model_type == "kimi_k31":
-        monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
-        assert not AscendMLAImpl._can_use_flashmla(impl)
-        monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+        monkeypatch.setattr(flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
+        assert AscendFlashMLABackend.select_kernels(impl) is None
+        monkeypatch.setattr(flashmla, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
     config.speculative_config.method = "eagle"
-    assert not AscendMLAImpl._can_use_flashmla(impl)
+    assert AscendFlashMLABackend.select_kernels(impl) is None
 
 
 def _band_flashmla_api(*, win_left=-1, win_right=-1):
@@ -302,7 +294,6 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     impl = _selector_impl(
         vllm_config=config,
         num_heads=12,
-        num_kv_heads=1,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         fa_quant_layer=False,
@@ -313,32 +304,34 @@ def test_flashmla_window_requires_a5_and_flashmla_ops(monkeypatch):
     has_mla_flash = True
     ops_available = True
     monkeypatch.setattr(
-        mla_v1,
+        flashmla,
         "get_current_hardware_profile",
         lambda: SimpleNamespace(
             supports=lambda capability: has_mla_flash and capability is HardwareCapability.MLA_FLASH
         ),
     )
-    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(flashmla, "use_component_major_mla_pd_layout", lambda _: True)
     monkeypatch.setattr(
-        mla_v1, "get_flashmla_ops", lambda: (_band_flashmla_api, _band_flashmla_api) if ops_available else None
+        flashmla,
+        "get_flashmla_ops",
+        lambda: (_band_flashmla_api, _band_flashmla_api) if ops_available else None,
     )
 
-    assert impl._can_use_flashmla()
+    assert AscendFlashMLABackend.select_kernels(impl)
     impl.sliding_window = 1024
-    assert impl._can_use_flashmla(dflash_draft_window=True)
-    assert not impl._can_use_flashmla()  # A target layer cannot use the draft lengths.
+    assert AscendFlashMLABackend.select_kernels(impl, dflash_draft_window=True)
+    assert AscendFlashMLABackend.select_kernels(impl) is None  # A target layer cannot use the draft lengths.
     has_mla_flash = False  # A3.
-    assert not impl._can_use_flashmla(dflash_draft_window=True)
+    assert AscendFlashMLABackend.select_kernels(impl, dflash_draft_window=True) is None
     has_mla_flash = True
     ops_available = False
-    assert not impl._can_use_flashmla(dflash_draft_window=True)
+    assert AscendFlashMLABackend.select_kernels(impl, dflash_draft_window=True) is None
     ops_available = True
     config.parallel_config.decode_context_parallel_size = 8
-    assert not impl._can_use_flashmla(dflash_draft_window=True)
+    assert AscendFlashMLABackend.select_kernels(impl, dflash_draft_window=True) is None
     config.parallel_config.decode_context_parallel_size = 1
     impl.use_pcp = True
-    assert not impl._can_use_flashmla(dflash_draft_window=True)
+    assert AscendFlashMLABackend.select_kernels(impl, dflash_draft_window=True) is None
 
 
 @pytest.mark.parametrize("prefilling", [[True, False, True], [False, False, False]])
@@ -391,7 +384,7 @@ def test_request_order_preserves_fields_and_real_prefill_graph_gate(prefilling, 
     prefill_runs_as_decode = getattr(result, "prefill_runs_as_decode_np", None)
     common = SimpleNamespace(
         is_prefilling=torch.from_numpy(
-            flashmla.apply_prefill_as_decode_mask(result.is_prefilling_np, prefill_runs_as_decode)
+            attn_utils.apply_prefill_as_decode_mask(result.is_prefilling_np, prefill_runs_as_decode)
         ),
         query_start_loc_cpu=torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32),
         num_reqs=4,

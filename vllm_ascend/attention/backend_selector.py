@@ -21,6 +21,8 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
 
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend, MLADecodeKernels
+
 _STEP3P5_ARCHITECTURES = frozenset(
     {
         "Step3p5ForCausalLM",
@@ -407,6 +409,101 @@ def _validate_fa3_backend(key, _attn_selector_config):
         "In training-inference consistency scenario, FA3 will be enabled, which may cause performance degradation."
     )
     return True
+
+
+def select_mla_decode_backend(
+    config: VllmConfig,
+    *,
+    layer_name: str,
+    num_heads: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    cache_config,
+    quant_config,
+    sliding_window: int | None,
+    dflash_draft_window: bool,
+) -> tuple[type[AscendMLABackend] | None, MLADecodeKernels | None]:
+    """Resolve dense MLA per layer, before attention grouping and KV allocation.
+
+    The platform selector caches by attention shape. Equally shaped target and
+    draft layers can have different loader tags, quantization and windows.
+    """
+    # Keep importing the platform independent of model and worker initialization.
+    from vllm.compilation import backends
+    from vllm.model_executor.models.utils import extract_layer_index
+    from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+    from vllm.v1.attention.selector import get_attn_backend
+
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend, MLADecodeLayer, is_k3_dspark_draft
+    from vllm_ascend.attention.utils import is_k3_target, is_pcp_enabled, is_replicated_draft_model_tag
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.quantization.utils import enable_fa_quant
+
+    model = config.model_config
+    device = get_ascend_device_type()
+    a3 = device == AscendDeviceType.A3
+    if a3:
+        if is_replicated_draft_model_tag():
+            if not is_k3_target(config) and getattr(model.hf_config, "model_type", None) != "kimi_k31":
+                return None, None
+        elif not is_k3_target(config) or model.runner_type == "draft" or backends.model_tag == "eagle_head":
+            return None, None
+    elif device != AscendDeviceType.A5:
+        return None, None
+
+    # Preserve platform overrides and the layer's effective KV dtype.
+    cache_dtype = cache_config.cache_dtype if cache_config is not None else "auto"
+    if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
+        if str(extract_layer_index(layer_name)) in cache_config.kv_cache_dtype_skip_layers:
+            cache_dtype = "auto"
+    backend = get_attn_backend(
+        kv_lora_rank + qk_rope_head_dim,
+        torch.get_default_dtype(),
+        cache_dtype,
+        use_mla=True,
+        num_heads=num_heads,
+        has_sliding_window=sliding_window is not None,
+    )
+    if backend is not AscendMLABackend:
+        return None, None
+
+    draft = model.runner_type == "draft" or backends.model_tag == "eagle_head" or is_replicated_draft_model_tag()
+    use_draft_quant = draft if a3 else is_k3_dspark_draft(config)
+    quant = enable_fa_quant(
+        config, layer_name, draft_quant_config=quant_config if use_draft_quant else None, kv_cache_dtype=cache_dtype
+    )
+    dtype = kv_cache_dtype_str_to_dtype(cache_dtype, model) if quant else model.dtype
+    layer = MLADecodeLayer(
+        config,
+        num_heads,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        sliding_window,
+        quant,
+        dtype,
+        is_pcp_enabled(config),
+        supports_split_query_dcp=AscendMlaDCPImpl.supports_split_query_dcp,
+    )
+    if a3:
+        from vllm_ascend.attention.flash_attention_v3_mla import AscendFlashAttnV3MLABackend
+
+        kernels = AscendFlashAttnV3MLABackend.select_kernels(
+            layer, draft=draft, dflash_draft_window=dflash_draft_window
+        )
+        if kernels is not None:
+            return AscendFlashAttnV3MLABackend, kernels
+    else:
+        from vllm_ascend.attention.flashmla import AscendFlashMLABackend
+
+        kernels = AscendFlashMLABackend.select_kernels(layer, dflash_draft_window=dflash_draft_window)
+        if kernels is not None:
+            return AscendFlashMLABackend, kernels
+
+    if quant:
+        raise ValueError("Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported.")
+    return None, None
 
 
 def _select_attn_backend_cls(attn_selector_config) -> str:

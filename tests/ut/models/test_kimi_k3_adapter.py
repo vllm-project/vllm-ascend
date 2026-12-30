@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
@@ -11,7 +12,9 @@ from torch import nn
 from vllm.config import CUDAGraphMode
 
 import vllm_ascend.attention.mla_v1 as mla_v1
-from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention import flash_attention_v3_mla
+from vllm_ascend.attention.flash_attention_v3_mla import A3MLAAdapter
+from vllm_ascend.attention.mla_v1 import AscendMLAImpl, MLADecodeKernels
 from vllm_ascend.attention.utils import mark_fused_preprocess_weights
 from vllm_ascend.models import quarot_utils
 from vllm_ascend.models.kimi_k3 import kimi_k3, kimi_k3_dspark
@@ -1039,3 +1042,45 @@ def test_kimi_mla_attention_kv_cache_is_assignable():
     attn.kv_cache = replacement
 
     assert inner.kv_cache is replacement
+
+
+@pytest.mark.parametrize("factor", [32, 1])
+def test_kimi_dspark_yarn_scale(monkeypatch, factor):
+    base = 192**-0.5
+    impl = SimpleNamespace(
+        scale=base, num_heads=8, dtype=torch.bfloat16, decode_kernels=MLADecodeKernels((MagicMock(), MagicMock()))
+    )
+
+    def init_mla(self, **kwargs):
+        nn.Module.__init__(self)
+        self.scaling = base
+        self.mla_attn = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl))
+
+    monkeypatch.setattr(kimi_k3.UpstreamKimiMLAAttention, "__init__", init_mla)
+    monkeypatch.setattr(kimi_k3, "get_rope", MagicMock())
+    layer = kimi_k3.AscendKimiMLAAttention(
+        config=SimpleNamespace(
+            rope_parameters={"rope_type": "yarn", "factor": factor, "mscale_all_dim": 1.0},
+            max_position_embeddings=131072,
+        ),
+        hidden_size=1024,
+        num_heads=8,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        q_lora_rank=512,
+        kv_lora_rank=512,
+        use_output_gate=False,
+        use_rope=True,
+        non_causal_multi_token_decode=True,
+    )
+    assert impl.scale == pytest.approx(base * (1 + 0.1 * math.log(factor)) ** 2)
+    assert layer._attention_layer.scale == impl.scale
+    cls = flash_attention_v3_mla.AscendFlashAttnV3MLAMetadataBuilder
+    builder = cls.__new__(cls)
+    builder.decode_threshold = 8
+    with patch.object(flash_attention_v3_mla, "FlashMLAMetadataBuilder") as build:
+        builder._make_decode_state(impl, torch.device("cpu"), 16)
+    adapter = build.call_args.kwargs["adapter"]
+    assert isinstance(adapter, A3MLAAdapter)
+    assert adapter.config.softmax_scale == impl.scale

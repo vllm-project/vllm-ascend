@@ -12,6 +12,11 @@ from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
 
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+from vllm_ascend.attention.flash_attention_v3_mla import (
+    AscendFlashAttnV3MLADCPMetadataBuilder,
+    AscendFlashAttnV3MLAMetadataBuilder,
+)
+from vllm_ascend.attention.mla_v1 import AscendMLAMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.models.kimi_k3.model_state import AscendKimiModelState
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
@@ -59,6 +64,20 @@ def runner():
     return runner
 
 
+def test_k3_requires_all_target_mla_layers_to_use_fa3(runner):
+    runner.model_config.architecture = "KimiK3ForConditionalGeneration"
+    builders = runner.attn_groups[0][0].metadata_builders
+    for builder, skip in (
+        (None, False),
+        (AscendFlashAttnV3MLADCPMetadataBuilder, True),
+        (AscendMLAMetadataBuilder, False),
+    ):
+        if builder is not None:
+            builders.append(object.__new__(builder))
+        NPUModelRunner.initialize_spec_cpu_length_sync(runner)
+        assert runner._can_skip_spec_cpu_length_sync() is skip
+
+
 def use_gqa_draft(runner):
     runner.speculative_config.draft_model_config.architectures = ["Qwen3DSparkModel"]
     runner.speculator.use_a3_mla_sink = False
@@ -67,7 +86,7 @@ def use_gqa_draft(runner):
     runner.model_state.device_metadata = object()
 
 
-@pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True)])
+@pytest.mark.parametrize("draft,recover", [("mla", False), ("mla", True), ("gqa", True), ("k3", False), ("k3", True)])
 @pytest.mark.parametrize("dcp", [1, 8])
 @pytest.mark.parametrize("supported", [True, False])
 def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp, supported):
@@ -80,8 +99,12 @@ def test_copy_and_wait_after_rejection(runner, monkeypatch, draft, recover, dcp,
         if not recover:
             runner.model_state.recoverssm = None
             runner.attn_groups[0][0].metadata_builders = [object.__new__(KimiKDAHostMetadataBuilder)]
-        sfa = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
-        runner.attn_groups[0][0].metadata_builders.append(object.__new__(sfa))
+        if draft == "k3":
+            runner.model_config.architecture = "KimiK3ForConditionalGeneration"
+            builder = AscendFlashAttnV3MLAMetadataBuilder if dcp == 1 else AscendFlashAttnV3MLADCPMetadataBuilder
+        else:
+            builder = AscendSFAMetadataBuilder if dcp == 1 else AscendSFADCPMetadataBuilder
+        runner.attn_groups[0][0].metadata_builders.append(object.__new__(builder))
         runner.speculator.use_a3_mla_sink = supported
     NPUModelRunner.initialize_spec_cpu_length_sync(runner)
     assert runner._can_skip_spec_cpu_length_sync() is supported

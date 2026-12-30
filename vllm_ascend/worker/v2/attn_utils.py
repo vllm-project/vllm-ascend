@@ -788,6 +788,13 @@ def _allocate_sparse_c8_indexer_tensors(
     return dsa_k_tensor, dsa_k_scale_tensor
 
 
+def _uses_quantized_cache_components(vllm_config: VllmConfig, spec: KVCacheSpec) -> bool:
+    # The legacy split allocator and its reader must agree on skipped FP8 layers.
+    if isinstance(spec, AscendMLAAttentionSpec) and spec.dtype in (torch.bfloat16, torch.float16):
+        return False
+    return enable_fa_quant(vllm_config)
+
+
 def _uses_single_raw_mla_cache(
     vllm_config: VllmConfig,
     layer_name: str,
@@ -1073,7 +1080,7 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
         else:
             k_dim, v_dim = _get_attention_kv_cache_dims(example_layer_name, example_spec)
-            if enable_fa_quant(vllm_config):
+            if _uses_quantized_cache_components(vllm_config, example_spec):
                 k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(
                     example_layer_name, [k_dim, v_dim]
                 )
@@ -1893,7 +1900,7 @@ def _reshape_kv_cache_v2(
             if (
                 isinstance(kv_cache_spec, AscendMLAAttentionSpec)
                 and not enable_sfa(vllm_config)
-                and enable_fa_quant(vllm_config)
+                and _uses_quantized_cache_components(vllm_config, kv_cache_spec)
             ):
                 k_dtype, v_dtype = vllm_config.quant_config.get_kv_quant_dtype(
                     layer_name,

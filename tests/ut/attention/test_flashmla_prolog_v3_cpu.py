@@ -12,6 +12,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 MLA = "vllm_ascend/attention/mla_v1.py"
+FLASH_MLA = "vllm_ascend/attention/flashmla.py"
 
 
 def load(path, name, scope, owner=None):
@@ -182,7 +183,7 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
 
         scope["torch_npu"].npu_transpose_batchmatmul = transpose_batchmatmul
         impl._v_up_proj = MethodType(load(MLA, "_v_up_proj", scope, "AscendMLAImpl"), impl)
-        external = load(MLA, "_forward_external_flashmla", scope, "AscendMLAImpl")
+        external = load(FLASH_MLA, "_forward_external_flashmla", scope, "AscendFlashMLAImpl")
         impl._forward_external_flashmla = Mock(wraps=MethodType(external, impl))
     impl._forward_decode = Mock(side_effect=AssertionError("external decode must not call FIA"))
     output = torch.empty(tokens, heads * 128)
@@ -492,8 +493,9 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     )
     for name in ("_quantize_flashmla_query", "_quantize_flashmla_kv_rows"):
         load(MLA, name, scope)
+    external = load(FLASH_MLA, "_forward_external_flashmla", scope, "AscendFlashMLAImpl")
+    impl._forward_external_flashmla = MethodType(external, impl)
     for name in (
-        "_forward_external_flashmla",
         "_unpack_prolog_decode_q",
         "_preprocess_quant_flashmla_with_prolog",
         "_prolog_v3_writer_workspace",
