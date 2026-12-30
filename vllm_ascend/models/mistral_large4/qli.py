@@ -3,6 +3,7 @@
 
 """Distribute Mistral Large 4's replicated FP8 prefill indexer across TP ranks."""
 
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 from functools import partial
 from typing import cast
@@ -75,36 +76,45 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
                 or common.query_start_loc_cpu[:3].tolist() != [0, tokens // 2, tokens]
             ):
                 return
-        elif common.num_reqs != 1:
-            return
 
         # Registration requires QLI buffers. The base builder fills them for nonempty batches.
         qli_inputs = cast(QLIMetadata, metadata.qli_inputs)
         rows = tokens // tp_size
         rank = group.rank_in_group
-        # DualChunkSwap produces two local segments regardless of PCP group size.
-        ranks_per_segment = tp_size // common.num_reqs
-        segment, rank_in_segment = divmod(rank, ranks_per_segment)
-        # Each PCP segment has its own causal KV end and block-table row.
-        query_ends = qli_inputs.query_start_loc.new_full((1,), rows)
-        trailing = (ranks_per_segment - rank_in_segment - 1) * rows
-        key_lengths = qli_inputs.seq_lens[segment : segment + 1] - trailing
+        start, end = rank * rows, (rank + 1) * rows
+        if use_pcp or common.num_reqs == 1:
+            ranks_per_segment = tp_size // common.num_reqs
+            segment, rank_in_segment = divmod(rank, ranks_per_segment)
+            stop = segment + 1
+            query_ends = qli_inputs.query_start_loc.new_full((1,), rows)
+            trailing = (ranks_per_segment - rank_in_segment - 1) * rows
+            key_lengths = qli_inputs.seq_lens[segment:stop] - trailing
+        else:
+            # Keep the cached prefix and remove only the last request's unowned suffix.
+            ends = common.query_start_loc_cpu[: common.num_reqs + 1].tolist()
+            segment = bisect_right(ends, start) - 1
+            stop = bisect_left(ends, end)
+            query_ends = (qli_inputs.query_start_loc[segment + 1 : stop + 1] - start).clamp_max(rows)
+            key_lengths = qli_inputs.seq_lens[segment:stop].clone()
+            key_lengths[-1:] -= ends[stop] - end
         local_inputs = get_qli_metadata(
             None, qli_inputs.config, query_ends, key_lengths, DeviceOperator.get_indexer_metadata_op()
         )
         local_metadata = replace(
             metadata,
-            block_table=metadata.block_table[segment : segment + 1],
+            block_table=metadata.block_table[segment:stop],
             actual_seq_lengths_query=query_ends,
             actual_seq_lengths_key=key_lengths,
             qli_inputs=local_inputs,
         )
-        shard = slice(rank * rows, (rank + 1) * rows)
+        shard = slice(start, end)
 
         def select_topk(query, weights, indexer, full_metadata, query_scale):
-            query = query.reshape(tokens, indexer.n_head, indexer.head_dim)
+            query = query.reshape(-1, indexer.n_head, indexer.head_dim)
             use_shard = query.dtype == torch.float8_e4m3fn and query_scale is not None
-            if use_shard:
+            if use_shard and query.shape[0] == rows:
+                query_scale = query_scale.reshape(query.shape[:-1])
+            elif use_shard:
                 query_scale = query_scale.reshape(query.shape[:-1])[shard]
                 query, weights = query[shard], weights[shard]
             active = local_metadata if use_shard else full_metadata
@@ -130,4 +140,15 @@ class MistralQLIMetadataBuilder(AscendSFAIndexerMetadataBuilder):
             torch.distributed.all_gather_into_tensor(output, indices.contiguous(), group=group.device_group)
             return output
 
+        if not use_pcp:
+
+            def project_local(indexer, hidden, cos, sin, weights):
+                positions = indexer._step_log_positions(tokens)[shard] if indexer.ssmax is not None else None
+                query, scores = indexer._prepare_indexer_query(
+                    hidden[shard], cos[shard], sin[shard], weights[shard], positions
+                )
+                quant, scale = indexer._quantize_li_tensor(query)
+                return quant, scale, query.shape, scores
+
+            metadata.project_local_query = project_local
         metadata.topk_selector = select_topk

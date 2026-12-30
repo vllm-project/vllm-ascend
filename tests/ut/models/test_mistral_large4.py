@@ -1187,8 +1187,51 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     torch.testing.assert_close(result.flatten(), torch.arange(8192, dtype=torch.int32))
 
     metadata.topk_selector = None
-    common.num_reqs = num_segments + 1
-    assert builder._build(common, None, False, False).topk_selector is None
+    if pcp == 1:
+        assert metadata.project_local_query is not None
+        start = rank * rows
+        local = weights[start : start + rows]
+
+        def project(hidden, cos, sin, scores, positions):
+            for tensor in (hidden, cos, sin, scores, positions):
+                torch.testing.assert_close(tensor, local)
+            return query[:rows], scores
+
+        indexer.ssmax = True
+        indexer._step_log_positions = lambda n: weights[:n]
+        indexer._prepare_indexer_query = project
+        indexer._quantize_li_tensor = lambda q: (q, torch.empty(rows * 32))
+        q, scales, shape, scores = metadata.project_local_query(indexer, weights, weights, weights, weights)
+        assert shape == (rows, 32, 128)
+        torch.testing.assert_close(scores, local)
+        common.num_reqs = 3
+        common.query_start_loc_cpu = torch.tensor([0, 512, 7680, 8192])
+        metadata.block_table = torch.arange(3).view(3, 1)
+        metadata.qli_inputs = QLIMetadata(
+            config, common.query_start_loc_cpu.int(), torch.tensor([612, 7368, 812], dtype=torch.int32), torch.empty(0)
+        )
+        builder._build(common, None, False, False)
+
+        def check_batch(
+            query, scales, shape, weights, cache, k_slot, scale_slot, local_meta, q_len, k_len, *flags, topk
+        ):
+            if rank == 0:
+                assert q_len.tolist() == [512, rows]
+                assert k_len.tolist() == [612, 200 + rows - 512]
+                assert local_meta.block_table.flatten().tolist() == [0, 1]
+            else:
+                assert q_len.tolist() == [rows - 512, rows]
+                assert k_len.tolist() == [7368, 812]
+                assert local_meta.block_table.flatten().tolist() == [1, 2]
+            return weights[:, 0].int().view(-1, 1, 1)
+
+        monkeypatch.setattr(qli.DeviceOperator, "indexer_select_post_process", check_batch)
+        metadata.topk_selector(q, scores, indexer, metadata, scales)
+        metadata.topk_selector = None
+    else:
+        assert metadata.project_local_query is None
+        common.num_reqs = num_segments + 1
+        assert builder._build(common, None, False, False).topk_selector is None
 
     common.num_reqs = num_segments
     metadata.pcp_partitioned = not metadata.pcp_partitioned

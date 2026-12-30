@@ -523,11 +523,16 @@ class AscendMistralIndexerBackend(AscendSFAIndexerBackend):
         cos: torch.Tensor,
         sin: torch.Tensor,
         weights: torch.Tensor | None,
+        positions: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         q = self.wq_b(self.q_input_norm(hidden_states))[0].view(-1, self.n_head, self.head_dim)
         ssmax_inputs = None
         if self.ssmax is not None:
-            ssmax_inputs = (self._step_log_positions(q.shape[0]), self.ssmax.s, self.ssmax.b)
+            ssmax_inputs = (
+                positions if positions is not None else self._step_log_positions(q.shape[0]),
+                self.ssmax.s,
+                self.ssmax.b,
+            )
 
         return DeviceOperator.mistral_indexer_query(
             q,

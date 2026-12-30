@@ -227,10 +227,11 @@ class AscendSFAIndexerMetadata:
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     pcp_partitioned: bool = False
     # Optional selection supplied by the owning attention implementation.
-    # Projection, rope and cache writes continue to use this backend.
+    # A selector may also project only its local query rows. K writes remain global.
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
     # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
     topk_selector: Any | None = None
+    project_local_query: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Size, torch.Tensor]] | None = None
     local_visible_lengths: torch.Tensor | None = None
     # Shared verbatim by the A5 metadata producer and QLI consumer.
     qli_dcp_args: dict[str, Any] | None = None
@@ -1218,7 +1219,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 weights = kw[:, self.head_dim :]
 
             if q_result is None:
-                q_li, q_li_scale, q_li_shape_ori, weights = self._forward_q(hidden_states, q_c, cos, sin, weights)
+                project = getattr(indexer_metadata, "project_local_query", None)
+                if project is not None and self.enable_sparse_li_c8 and self.c8_k_cache_dtype == torch.float8_e4m3fn:
+                    q_li, q_li_scale, q_li_shape_ori, weights = project(self, hidden_states, cos, sin, weights)
+                else:
+                    q_li, q_li_scale, q_li_shape_ori, weights = self._forward_q(hidden_states, q_c, cos, sin, weights)
             else:
                 q_li, q_li_scale, q_li_shape_ori = q_result
 
