@@ -2,18 +2,6 @@ pr: 28465
 entries:
   - category: bugfix
     text: >-
-      Fixed async EPLB under fault tolerance: a failed worker or a fault
-      recovery could leave ranks waiting for a rearrangement that would never
-      arrive, or consume a stale result after recovery. Worker failures and
-      interrupted rearrangements are now reported consistently across ranks,
-      so EPLB can recover and continue.
-  - category: bugfix
-    text: >-
-      Fixed Elastic EP scale-up and scale-down expert resharding failing on
-      Ascend during EPLB rearrangement; resharding now uses the last recorded
-      expert load as requested. No configuration change is required.
-  - category: bugfix
-    text: >-
       Fixed STAIR EPLB planner subprocesses surviving shutdown or blocking
       close indefinitely when planning stalled; shutdown now terminates the
       planner and planning waits fail cleanly after a bounded deadline. No

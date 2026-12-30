@@ -31,7 +31,6 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     _mark_hixl_session_failed,
 )
 from vllm_ascend.distributed.eplb.placement import ACTIVE_STATIC_CONTROLLER
-from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 _ASCEND_EPLB_POLICIES = ("default", "stair")
@@ -391,27 +390,13 @@ def _patch_changed_layer_transfer() -> None:
     def _transfer_cycle(state, stream, is_profile, *args, **kwargs):
         if not isinstance(state, AscendEplbState) or is_profile:
             return original(state, stream, is_profile, *args, **kwargs)
-        if vllm_version_is("0.36.0"):
-            # v0.36.0 release only passes the first three arguments. Its event
-            # adapter keeps the publication snapshot with the device signal.
-            publication = state.rearrange_event.take_waited_publication()
-            assert publication is not None, "release EPLB wait completed without a publication snapshot"
-            epoch, group = publication
-        else:
-            # Main captures the publication epoch and group before consuming
-            # the device signal and passes them to the cycle.
-            epoch = args[0] if args else kwargs["reset_epoch"]
-            group = args[1] if len(args) > 1 else kwargs["eplb_cpu_group"]
+        epoch = args[0] if args else kwargs.get("reset_epoch", state.ft_reset_epoch)
+        group = args[1] if len(args) > 1 else kwargs.get("eplb_cpu_group")
         if group is None:
             group = get_eplb_group().cpu_group
         try:
             return transfer_cycle(state, stream, epoch, group)
         except Exception as error:
-            if vllm_version_is("0.36.0"):
-                # v0.36.0's worker loop logs and continues after a recoverable
-                # transfer error under FT without recording it. Keep an
-                # epoch-tagged copy so the foreground readiness vote reports it.
-                state._record_release_cycle_error(error, epoch)
             _mark_hixl_session_failed(state, error)
             raise
 

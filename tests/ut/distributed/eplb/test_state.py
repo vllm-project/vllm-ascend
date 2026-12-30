@@ -798,8 +798,6 @@ def test_rearrange_saved_load_profile_and_startup_guards(monkeypatch):
     assert state.rearrange(use_last_expert_load=True) is sentinel
     assert calls == [(False, None, True)]
     state.collect_global_load_stats.assert_not_called()
-    if eplb_state.vllm_version_is("0.36.0"):
-        assert state.rearrange_epoch == 2
 
     # Profile rearrange must not read the EPLB group or touch async publication.
     monkeypatch.setattr(eplb_state, "get_eplb_group", MagicMock(side_effect=AssertionError("must not read EPLB group")))
@@ -870,21 +868,14 @@ def _stair_stats(model):
     )
 
 
-def _gloo_ack(model, rank: int, *, reset_state=None):
+def _gloo_ack(model, rank: int):
     class _Ack:
         def wait(self, stream=None, timeout=None):
-            if reset_state is not None:
-                if rank == 1:
-                    reset_state.ft_reset_epoch += 1
-                    model.rebalanced = False
-                model.pending_result = None
-            else:
-                model._move_to_workspace(rank)
+            model._move_to_workspace(rank)
             return True
 
         def record(self):
-            if reset_state is None:
-                assert model.pending_result is None
+            assert model.pending_result is None
 
     return _Ack
 
@@ -934,38 +925,6 @@ def _run_ft_readiness_rank(rank: int, path: str) -> None:
             assert not state._all_ranks_result_ready(model)
             model.pending_result = object()
             assert state._all_ranks_result_ready(model)
-
-            # 3. Release 0.36.0 recoverable error recovery + device-wait failure propagation.
-            with patch.object(eplb_state, "vllm_version_is", lambda v: v == "0.36.0"):
-                state, model = fresh()
-                if rank == 0:
-                    model.pending_result = None
-                    state.async_worker_recoverable_error = (RuntimeError("transfer failed"), state.ft_reset_epoch)
-                with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
-                    state._all_ranks_result_ready(model)
-                state.ft_reset_epoch += 1
-                model.pending_result = object()
-                assert state._all_ranks_result_ready(model)
-
-                state, model = fresh()
-                state.rearrange_epoch, state.rearrange_cpu_group = state.ft_reset_epoch, None
-                err = RuntimeError("device wait failed") if rank == 0 else None
-                wait_ev = SimpleNamespace(
-                    _recorded=SimpleNamespace(is_set=lambda: False, wait=lambda timeout=None: True),
-                    record=lambda: None,
-                    wait=lambda stream=None, timeout=None: (_ for _ in ()).throw(err) if err is not None else True,
-                )
-                adapter = eplb_state._ReleaseRearrangeEvent(wait_ev, state)
-                adapter.record()
-                if rank == 0:
-                    model.pending_result = None
-                    with pytest.raises(RuntimeError, match="device wait failed"):
-                        adapter.wait(stream=None, timeout=0.1)
-                    assert state.async_worker_recoverable_error == (err, state.ft_reset_epoch)
-                else:
-                    assert adapter.wait(stream=None, timeout=0.1) is True
-                with pytest.raises(RuntimeError, match="Async EPLB worker failed"):
-                    state._all_ranks_result_ready(model)
     finally:
         dist.destroy_process_group()
 
@@ -1022,18 +981,9 @@ def _check_gloo_reset_and_stop(group, rank: int) -> None:
     assert not stop_model.rebalanced
 
 
-def _check_gloo_planning_failures(group, rank: int) -> None:
-    def fail_on_rank0(call, msg):
-        def wrapped(*args, **kwargs):
-            if rank == 0:
-                raise RuntimeError(msg)
-            return call(*args, **kwargs)
-
-        return wrapped
-
+def _check_gloo_policy_failure_and_stair_order(group, rank: int) -> None:
     for unchanged in (True, False):
         state, model = _two_rank_cycle_state()
-        model.eplb_stats = object()
         target = model.physical_to_logical_map if unchanged else model.physical_to_logical_map.flip(1)
 
         def planner(*_a, target=target):
@@ -1047,58 +997,6 @@ def _check_gloo_planning_failures(group, rank: int) -> None:
         ):
             transfer_cycle(state, MagicMock(), 0, group.cpu_group)
 
-    for ft in (False, True):
-        state, model = _two_rank_cycle_state(ft=ft)
-        policy = StairEplbPolicy(StairConfig())
-        state.policy, model.eplb_stats = policy, _stair_stats(model)
-        with (
-            patch.object(policy, "_plan_in_subprocess", fail_on_rank0(policy._plan_in_subprocess, "planner failed")),
-            pytest.raises(RuntimeError, match="planning failed on at least one rank"),
-        ):
-            transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-        assert model.pending_result is None
-
-        for stage_name in ("staging", "prepare", "set_stream"):
-            state, model = _two_rank_cycle_state(ft=ft)
-            policy = StairEplbPolicy(StairConfig())
-            state.policy, model.eplb_stats = policy, _stair_stats(model)
-            obj, attr = {
-                "staging": (async_transfer, "_stage_inputs"),
-                "prepare": (policy, "prepare_worker_plan"),
-                "set_stream": (model.communicator, "set_stream"),
-            }[stage_name]
-            expected = (
-                "set_stream failed"
-                if stage_name == "set_stream" and rank == 0
-                else "planning failed on at least one rank"
-            )
-            with (
-                patch.object(obj, attr, fail_on_rank0(getattr(obj, attr), f"{stage_name} failed")),
-                patch.object(
-                    policy, "plan_sharded_rebalance", side_effect=AssertionError("entered collective")
-                ) as coll,
-                pytest.raises(RuntimeError, match=expected),
-            ):
-                transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-            coll.assert_not_called()
-            assert model.pending_result is None
-
-    state, model = _two_rank_cycle_state()
-    model.eplb_stats = object()
-    with (
-        patch.object(async_worker, "run_rebalance_experts", lambda *_a: model.physical_to_logical_map.flip(1)),
-        patch.object(
-            async_transfer,
-            "_prepare_commit_maps",
-            fail_on_rank0(async_transfer._prepare_commit_maps, "mapping preparation failed"),
-        ),
-        pytest.raises(RuntimeError, match="planning failed on at least one rank"),
-    ):
-        transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-    assert model.pending_result is None
-
-
-def _check_gloo_stair_order_and_transfer_failure(group, rank: int) -> None:
     state, model = _two_rank_cycle_state(ft=False)
     policy = StairEplbPolicy(StairConfig())
     state.policy, model.eplb_stats = policy, _stair_stats(model)
@@ -1130,42 +1028,9 @@ def _check_gloo_stair_order_and_transfer_failure(group, rank: int) -> None:
         patch.object(async_worker, "CpuGpuEvent", _gloo_ack(model, rank)),
     ):
         transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-    assert [c[0] for c in calls] == ["all_reduce", "all_reduce", "all_reduce", "all_gather", "all_gather", "all_reduce"]
-    assert calls[0][1] == (3,) and calls[1][1] == (4,) and calls[2][2] == dist.ReduceOp.MIN and calls[-1][1] == (4,)
+    assert [c[0] for c in calls] == ["all_reduce", "all_reduce", "all_gather", "all_gather", "all_reduce"]
+    assert calls[0][1] == (3,) and calls[1][2] == dist.ReduceOp.MIN and calls[-1][1] == (2,)
     assert model.pending_result is None and not model.rebalanced
-
-    for fail_mode in ("transfer", "publish", "post_publish"):
-        state, model = _two_rank_cycle_state(num_layers=2, ft=True)
-        error, orig_publish = RuntimeError(f"{fail_mode} failed"), async_transfer._publish_layer_result
-
-        def transfer_layer(*_a, fail_mode=fail_mode, error=error, **kw):
-            if fail_mode == "transfer" and rank == 0 and kw.get("layer_idx") == 0:
-                raise error
-
-        def publish_layer(ms_arg, m_arg, res, epoch, stream, fail_mode=fail_mode, error=error, orig=orig_publish):
-            if fail_mode == "publish" and rank == 0 and res.layer_idx == 0:
-                raise error
-            out = orig(ms_arg, m_arg, res, epoch, stream)
-            if fail_mode == "post_publish" and rank == 0 and res.layer_idx == 0:
-                raise error
-            return out
-
-        transfer = MagicMock(side_effect=transfer_layer)
-        with (
-            patch.object(async_worker, "run_rebalance_experts", lambda *_a, m=model: m.physical_to_logical_map.flip(1)),
-            patch.object(async_worker, "transfer_layer", transfer),
-            patch.object(async_worker, "CpuGpuEvent", _gloo_ack(model, rank, reset_state=state)),
-            patch.object(async_transfer, "_publish_layer_result", publish_layer),
-            patch.object(eplb_state._eplb_state, "move_from_buffer"),
-            patch.object(eplb_state, "refresh_model_routing_tables"),
-        ):
-            if rank == 0:
-                with pytest.raises(RuntimeError, match=f"{fail_mode} failed"):
-                    transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-                assert state.async_worker_recoverable_error == (error, 0)
-            else:
-                transfer_cycle(state, MagicMock(), 0, group.cpu_group)
-            assert transfer.call_count == 1 and model.pending_result is None and not model.rebalanced
 
 
 def _run_owner_collectives_rank(rank: int, path: str) -> None:
@@ -1177,8 +1042,7 @@ def _run_owner_collectives_rank(rank: int, path: str) -> None:
             patch.object(eplb_state, "get_eplb_group", return_value=group),
         ):
             _check_gloo_reset_and_stop(group, rank)
-            _check_gloo_planning_failures(group, rank)
-            _check_gloo_stair_order_and_transfer_failure(group, rank)
+            _check_gloo_policy_failure_and_stair_order(group, rank)
     finally:
         dist.destroy_process_group()
 
