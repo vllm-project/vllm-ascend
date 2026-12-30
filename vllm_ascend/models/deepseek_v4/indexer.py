@@ -42,6 +42,11 @@ from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
+from vllm_ascend.attention.indexer_row_shard import (
+    IndexerPrefillRowShardPolicy,
+    declare_indexer_prefill_row_shard,
+    exchange_prefill_shard_topk,
+)
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata, Compressor
@@ -258,7 +263,24 @@ class AscendIndexerOps:
         metadata: typing.Any,
     ) -> torch.Tensor:
         """Run QLI on query operands already quantized/prepared by indexer_quantize_query."""
-        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(metadata.qli_metadata))
+        prefill_row_shard = getattr(metadata, "prefill_row_shard", None)
+        op_metadata = metadata
+        if prefill_row_shard is not None:
+            num_decode_tokens = prefill_row_shard.num_decode_tokens
+
+            def pack_decode_and_local_prefill(value: torch.Tensor) -> torch.Tensor:
+                local_prefill = value[prefill_row_shard.start : prefill_row_shard.stop]
+                if num_decode_tokens == 0:
+                    return local_prefill.contiguous()
+                return torch.cat((value[:num_decode_tokens], local_prefill), dim=0)
+
+            # Decode rows stay replicated and precede this rank's prefill
+            # slice; the QLI metadata swaps to the rank-local, rebased copy.
+            query = pack_decode_and_local_prefill(query)
+            weights = pack_decode_and_local_prefill(weights)
+            query_scale = pack_decode_and_local_prefill(query_scale)
+            op_metadata = prefill_row_shard
+        wait_for_device_metadata(DeviceMetadataStage.INDEXER, id(op_metadata.qli_metadata))
         topk_idxs, _ = self.device_operator.get_dsa_lightning_indexer_op()(
             query=query,
             key=key_cache,
@@ -267,17 +289,24 @@ class AscendIndexerOps:
             key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
             topk=self.index_topk,
             quant_mode=self.quant_mode,
-            cu_seqlens_q=metadata.qli_cu_seqlens_q,
-            seqused_k=metadata.qli_seqused_k,
-            cmp_residual_k=metadata.qli_cmp_residual_k,
-            block_table=metadata.block_table,
-            metadata=metadata.qli_metadata,
+            cu_seqlens_q=op_metadata.qli_cu_seqlens_q,
+            seqused_k=op_metadata.qli_seqused_k,
+            cmp_residual_k=op_metadata.qli_cmp_residual_k,
+            block_table=op_metadata.block_table,
+            metadata=op_metadata.qli_metadata,
             layout_q="TND",
             layout_k="PA_BBND",
             mask_mode=3,
             cmp_ratio=4,
             return_value=0,
         )
+        if prefill_row_shard is not None:
+            num_decode_tokens = prefill_row_shard.num_decode_tokens
+            return exchange_prefill_shard_topk(
+                topk_idxs[num_decode_tokens:],
+                prefill_row_shard.sizes,
+                leading_topk=topk_idxs[:num_decode_tokens] if num_decode_tokens else None,
+            )
         return topk_idxs
 
     def quantize_update_cache_and_select_topk(
@@ -310,6 +339,15 @@ class AscendIndexerOps:
         )
 
 
+# Opts DeepSeek V4 in to TP prefill-row sharding, so each TP rank scores
+# only its slice of the prefill rows (1/TP of the work) and the TopK indices
+# are gathered afterwards. Safe because ``wq_b``/``weights_proj`` are
+# replicated and every rank holds the full indexer K cache. Floors measured
+# on 910B: 512 rows/rank, 16Mi scored pairs (~275 GFLOP).
+@declare_indexer_prefill_row_shard(
+    "deepseek_v4",
+    IndexerPrefillRowShardPolicy(min_rows_per_rank=512, min_scored_pairs=16 * 1024 * 1024),
+)
 class DeepseekV4Indexer(nn.Module):
     def __init__(
         self,

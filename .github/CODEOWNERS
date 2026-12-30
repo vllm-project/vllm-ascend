@@ -106,6 +106,7 @@
 /vllm_ascend/attention/flashmla.py @hust17yixuan @Dawn952
 /vllm_ascend/attention/indexer.py @weijinqian0 @lijiahang226
 /vllm_ascend/attention/indexer_kpool.py @weijinqian0 @lijiahang226
+/vllm_ascend/attention/indexer_row_shard.py @weijinqian0 @lcfenglinwan @GDzhu01 @linfeng-yuan @lijiahang226
 /vllm_ascend/attention/mixed_quant_sparse_flash_mla.py @kunpengW-code
 /vllm_ascend/attention/mla_v1.py @hust17yixuan @Dawn952
 # /vllm_ascend/attention/sfa_kv_offload.py
