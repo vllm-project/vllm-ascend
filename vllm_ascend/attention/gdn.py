@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # typ
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend.attention import gdn_sp_projection  # noqa: F401
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNFusedAttentionBackend, AscendGDNPCPBackend
 from vllm_ascend.attention.gdn_recoverssm_metadata import AscendGDNRecoverSSMAttentionBackend
 from vllm_ascend.attention.utils import (
@@ -585,6 +586,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         self,
         hidden_states: torch.Tensor,
         output: torch.Tensor = None,
+        sp_positions: torch.Tensor | None = None,
     ):
         """
         Forward pass with three parts:
@@ -619,7 +621,14 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             a = a.contiguous()
         else:
             if not self.gqa_interleaved_layout and getattr(self, "use_packed_gdn", False):
-                if torch.compiler.is_compiling():
+                if getattr(self, "packed_input_projection", None) is not None:
+                    projection = self.packed_input_projection
+                    if sp_positions is None:
+                        packed_qkvz, packed_ba = projection(hidden_states)
+                    else:
+                        packed = torch.ops.vllm.ascend_gdn_sp_projection(hidden_states, projection.weight, sp_positions)
+                        packed_qkvz, packed_ba = packed.split((projection.qkvz_width, projection.ba_width), dim=-1)
+                elif torch.compiler.is_compiling():
                     # Stream/event lifetime operations are eager-only and cannot
                     # be represented in the FX graph used for ACLGraph capture.
                     packed_qkvz, _ = self.in_proj_qkvz(hidden_states)
