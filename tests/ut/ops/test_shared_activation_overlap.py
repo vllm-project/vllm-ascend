@@ -8,6 +8,8 @@ are mocked. Kernel accuracy and actual Cube/Vector overlap require Ascend NPU.
 import ast
 import sys
 import unittest
+from collections import Counter
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -178,6 +180,7 @@ class TestSharedActivationOverlap(unittest.TestCase):
         self.load_ast(source, [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SharedExpertMLPPath"])
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
         names = {
+            "forward",
             "_run_a8_int_mlp",
             "_run_a8_mxfp_mlp",
             "_block_fp8_down_mx_scheme",
@@ -288,6 +291,240 @@ class TestSharedActivationOverlap(unittest.TestCase):
                         bias=None,
                         output_dtype=submitted.hidden_states.dtype,
                     )
+
+    def test_mc2_local_down_keeps_activation_and_joins_before_returning_the_shard(self):
+        shared = self.make_shared_executor()
+        routed = self.run_routed("MC2CommImpl", quant_type=self.quant_type.W4A8)
+        Mode = Enum("Mode", "SHARED_EXPERT_DATA_PARALLEL_ONLY SEQUENCE_PARALLEL_ONLY FINE_GRAINED_TENSOR_PARALLEL")
+        self.namespace.update(
+            SharedExpertParallelMode=Mode,
+            shared_experts_calculation_stream=lambda: object(),
+            npu_stream_switch=lambda *a, **kw: nullcontext(),
+        )
+        shared._megamoe_shared_weights_disposed = False
+        shared.parallel_mode = lambda: Mode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+        shared.wait_for_output = self.order.join
+        shard = SimpleNamespace(record_stream=self.order.record_stream)
+        shared._apply_output_gate.return_value = shard
+        submitted = SimpleNamespace(
+            hidden_states=SimpleNamespace(dtype="bf16"),
+            gate_up="gate_up",
+            gate_up_input_scale="scale",
+            path=self.namespace["SharedExpertMLPPath"].A8_INT_FUSED,
+            local_dp_metadata=(6, 0),
+            routed_output=None,
+        )
+        stages = SimpleNamespace(
+            has_fine_grained_stage_events=True,
+            shared_activation_overlap_start=routed.shared_activation_overlap_start_evt,
+            routed_combine_start=routed.before_combine_evt,
+        )
+        self.order.reset_mock()
+        self.assertIs(shared.forward(None, stages, submitted_gate_up=submitted, defer_tp_gather=True), shard)
+        self.assertEqual(
+            [op[0] for op in self.order.mock_calls],
+            [
+                "wait_event",
+                "npu_dequant_swiglu_quant",
+                "quant_down",
+                "output_gate",
+                "join",
+                "record_stream",
+            ],
+        )
+        self.stream.wait_event.assert_called_once_with(routed.before_gmm2_evt)
+        shard.record_stream.assert_called_once_with(self.stream)
+
+    def test_local_gather_requires_a_compatible_mc2_dispatcher(self):
+        source = self.root / "vllm_ascend/ops/fused_moe/routed_experts.py"
+        methods = [
+            n
+            for n in ast.walk(ast.parse(source.read_text()))
+            if isinstance(n, ast.FunctionDef) and n.name == "supports_mc2_local_gather"
+        ]
+        self.load_ast(source, methods)
+
+        class Dispatcher:
+            global_bs = 0
+            fault_tolerance_enabled = False
+
+        cfg = SimpleNamespace(tp_group=SimpleNamespace(rank_in_group=0))
+        layout = SimpleNamespace(tp_size=2, tp_rank=0, moe_config=cfg)
+        comm = SimpleNamespace(prepare_finalize=layout, token_dispatcher=Dispatcher())
+        experts = SimpleNamespace(moe_config=cfg, enable_npugraph_ex_static_kernel=False)
+        self.namespace.update(
+            get_moe_comm_method=lambda *args: comm,
+            MC2CommImpl=type(comm),
+            MoECommType=SimpleNamespace(MC2=object()),
+            PrepareAndFinalizeWithMC2=type(layout),
+            TokenDispatcherWithMC2=Dispatcher,
+        )
+        eligible = self.namespace["supports_mc2_local_gather"]
+        self.assertTrue(eligible(experts))
+        comm.token_dispatcher = Dispatcher()
+        comm.token_dispatcher.global_bs = 4
+        self.assertFalse(eligible(experts))
+        comm.token_dispatcher = Dispatcher()
+        comm.token_dispatcher.fault_tolerance_enabled = True
+        self.assertFalse(eligible(experts))
+        comm.token_dispatcher = object()
+        self.assertFalse(eligible(experts))
+
+    def assert_mc2_local_forward(self, runner, x):
+        # Strings make the order of the local addition observable without torch.
+        lookup = Mock(return_value=runner)
+        gather = Mock()
+        self.namespace.update(get_layer_from_name=lookup, _unpack=lambda pair: pair)
+        self.namespace["torch"].compiler = SimpleNamespace(is_compiling=lambda: False)
+        for name in ("_can_join_local_experts", "_maybe_fused_muls_add", "_combine_shared_and_routed_output"):
+            setattr(runner, name, self.namespace[name].__get__(runner))
+        runner.ascend_shared_experts = SimpleNamespace(_finalize_local_dp_output=gather)
+        runner._quant_method = SimpleNamespace(has_unpadded_output=False)
+        runner._maybe_pad_hidden_states = lambda _, hidden: (hidden, None, None)
+        runner._encode_layer_name = lambda: "from_forward_context"
+        runner._forward_impl = Mock(return_value=("shared", "+routed"))
+        runner._forward_entry = Mock(return_value=(None, "full"))
+        runner._fused_output_is_reduced = runner._explicit_muls_add = False
+        runner._plain_tail_add = True
+        runner.routed_output_transform = None
+        runner._maybe_reduce_routed_output_before_transform = lambda y, reduced: (y, reduced)
+        runner._maybe_reduce_shared_expert_output = lambda y, _: y
+        runner._maybe_apply_routed_scale_to_output = lambda shared, routed: (shared, routed)
+        runner.apply_routed_output_transform = runner._maybe_add_zero_expert_output = lambda y: y
+        runner._maybe_reduce_final_output = lambda y, *_: y
+
+        forward = self.namespace["forward"]
+        self.assertIs(forward(runner, x, x, shared_experts_input=x), gather.return_value)
+        lookup.assert_called_once_with("from_forward_context")
+        self.assertEqual(forward(runner, x, x, input_ids=object(), shared_experts_input=x), "full")
+        runner._forward_entry.assert_called_once()
+        runner._forward_impl.assert_called_once_with(
+            x, x, x, None, prequantized_mx=None, image_token_mask=None, join_local_outputs=True
+        )
+        gather.assert_called_once_with("shared+routed", (6, 0))
+        self.assertEqual(runner._mc2_join_trace, [("target", 6)])
+
+    def test_mc2_capture_agrees_on_unambiguous_uniform_graphs_and_clears_the_plan(self):
+        """Reject mismatched TP plans and scope a valid one to capture, even on errors."""
+        self.namespace["contextmanager"] = contextmanager
+        for path, names in (
+            ("models/qwen4_exp/model_state.py", {"local_expert_gather_capture"}),
+            (
+                "ops/fused_moe/fused_moe.py",
+                {"_can_join_local_experts", "forward", "_maybe_fused_muls_add", "_combine_shared_and_routed_output"},
+            ),
+        ):
+            source = self.root / "vllm_ascend" / path
+            methods = [
+                n for n in ast.walk(ast.parse(source.read_text())) if isinstance(n, ast.FunctionDef) and n.name in names
+            ]
+            self.load_ast(source, methods)
+        Mode = Enum("Mode", "FULL FULL_DECODE_ONLY")
+        Comm = Enum("Comm", "MC2 FUSED_MC2 ALLTOALL")
+        torch = self.namespace["torch"]
+        torch.npu.is_current_stream_capturing = lambda: True
+        torch.distributed = Mock()
+
+        def agree(peers, plan, group):
+            peers[:] = [plan, plan]
+
+        torch.distributed.all_gather_object.side_effect = agree
+        extra = SimpleNamespace(
+            capturing=True,
+            moe_comm_type=Comm.MC2,
+            is_draft_model=False,
+            draft_moe_comm_types=None,
+            in_profile_run=False,
+            num_tokens=6,
+            padded_num_tokens=6,
+            mc2_mask=SimpleNamespace(shape=(6,)),
+        )
+        self.namespace.update(
+            Counter=Counter,
+            CUDAGraphMode=Mode,
+            MoECommType=Comm,
+            _EXTRA_CTX=extra,
+            get_tp_group=lambda: SimpleNamespace(world_size=2, cpu_group=object()),
+            get_forward_context=lambda: SimpleNamespace(cudagraph_runtime_mode=Mode.FULL),
+            select_moe_comm_method=lambda n, *a, **kw: Comm.MC2 if n < 30 else Comm.FUSED_MC2,
+        )
+        runner = SimpleNamespace(
+            layer_name="target",
+            _allow_local_expert_join=True,
+            supports_mc2_local_gather=lambda: True,
+            _megamoe_shared_expert_fused=False,
+            _shared_gate_add_enabled=False,
+            moe_config=SimpleNamespace(hidden_dim=16),
+            _mc2_join_graph_rows=frozenset(),
+        )
+        cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                cudagraph_mode=Mode.FULL_DECODE_ONLY, static_forward_context={"target": runner}
+            ),
+            model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(num_hidden_layers=1)),
+            parallel_config=SimpleNamespace(enable_eplb=False),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            speculative_config=SimpleNamespace(
+                method="mtp", enable_adaptive_verification=False, uses_dynamic_speculative_decoding=lambda: False
+            ),
+            uniform_decode_query_len=3,
+            lora_config=None,
+            kv_transfer_config=None,
+            additional_config={},
+        )
+
+        def desc(n):
+            return SimpleNamespace(
+                cg_mode=Mode.FULL,
+                num_tokens=n,
+                num_reqs=n // 3,
+                uniform_token_count=3,
+                num_active_loras=0,
+                num_ubatches=1,
+            )
+
+        scope = self.namespace["local_expert_gather_capture"]
+        eligible = self.namespace["_can_join_local_experts"]
+        x = SimpleNamespace(ndim=2, shape=(6, 16), dtype=torch.bfloat16)
+        with scope(cfg, [desc(6), desc(9), desc(12), desc(12), desc(30)]):
+            self.assertEqual(runner._mc2_join_graph_rows, {6})
+            self.assert_mc2_local_forward(runner, x)
+            for key, value in (
+                ("is_draft_model", True),
+                ("capturing", False),
+                ("padded_num_tokens", 8),
+                ("mc2_mask", None),
+                ("moe_comm_type", Comm.ALLTOALL),
+            ):
+                with self.subTest(key=key):
+                    old = getattr(extra, key)
+                    setattr(extra, key, value)
+                    self.assertFalse(eligible(runner, x))
+                    setattr(extra, key, old)
+        exchange = torch.distributed.all_gather_object
+        self.assertEqual(exchange.call_count, 2)
+        self.assertIsNone(runner._mc2_join_trace)
+        self.assertFalse(eligible(runner, x))
+        with self.assertRaisesRegex(ValueError, "aborted"), scope(cfg, [desc(6)]):
+            self.assertTrue(eligible(runner, x))
+            raise ValueError("aborted")
+        self.assertFalse(eligible(runner, x))
+        self.assertIsNone(runner._mc2_join_trace)
+        self.assertEqual(exchange.call_count, 3)
+
+        def diverge(peers, trace, group):
+            peers[:] = [trace, []]
+
+        exchange.side_effect = lambda peers, plan, group: peers.__setitem__(0, plan)
+        with scope(cfg, [desc(6)]):
+            self.assertFalse(eligible(runner, x))
+        self.assertEqual(exchange.call_count, 4)
+        exchange.side_effect = agree
+        with self.assertRaisesRegex(RuntimeError, "different MC2"), scope(cfg, [desc(6)]):
+            self.assert_mc2_local_forward(runner, x)
+            exchange.side_effect = diverge
+        self.assertIsNone(runner._mc2_join_trace)
+        self.assertFalse(eligible(runner, x))
 
     def test_shared_mxfp_activation_quant_waits_for_gmm2_and_down_waits_for_combine(self):
         shared = self.make_shared_executor()

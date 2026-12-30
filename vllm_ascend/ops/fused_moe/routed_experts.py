@@ -51,13 +51,18 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     DeepGemmFusedMC2CommImpl,
     FusedExpertsResult,
+    MC2CommImpl,
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
-from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
+from vllm_ascend.ops.fused_moe.prepare_finalize import (
+    PrepareAndFinalizeWithAllGather,
+    PrepareAndFinalizeWithMC2,
+)
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
 from vllm_ascend.ops.fused_moe.router.pluggable import AscendBiasRouter, AscendGroupedRouter, AscendTopKRouter
+from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -723,6 +728,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None = None,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        defer_tp_gather: bool = False,
     ):
         routes = getattr(_EXTRA_CTX, "draft_moe_comm_types", None)
         if routes and self.layer_name in routes:
@@ -744,6 +750,24 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mega_gate=mega_gate,
             prequantized_mx=prequantized_mx,
             image_token_mask=image_token_mask,
+            **({"defer_tp_gather": True} if defer_tp_gather else {}),
+        )
+
+    def supports_mc2_local_gather(self) -> bool:
+        comm = get_moe_comm_method(MoECommType.MC2, self.moe_config)
+        if type(comm) is not MC2CommImpl:
+            return False
+        layout = comm.prepare_finalize
+        return (
+            type(layout) is PrepareAndFinalizeWithMC2
+            and layout.tp_size == 2
+            and layout.tp_rank == self.moe_config.tp_group.rank_in_group
+            and layout.moe_config.tp_group is self.moe_config.tp_group
+            and isinstance(comm.token_dispatcher, TokenDispatcherWithMC2)
+            and comm.token_dispatcher.global_bs == 0
+            and not comm.token_dispatcher.fault_tolerance_enabled
+            and getattr(self, "_ascend_moe_lora_context", None) is None
+            and not self.enable_npugraph_ex_static_kernel
         )
 
     def _forward_with_preselected_comm(
@@ -756,6 +780,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         mega_gate: torch.nn.Module | None,
         prequantized_mx: tuple[torch.Tensor, ...] | None,
         image_token_mask: torch.Tensor | None = None,
+        defer_tp_gather: bool = False,
     ):
         forward_context = get_forward_context()
         # When static kernels are enabled, the forward pass runs twice
@@ -883,11 +908,31 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             )
 
         assert _EXTRA_CTX.moe_comm_method is not None
-        routed_out = _EXTRA_CTX.moe_comm_method.finalize(
-            hidden_states=fused_experts_results.routed_out,
-            reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
-            padded_hidden_states_shape=padded_hidden_states_shape,
-        )
+        if defer_tp_gather:
+            # Expert combine and inverse permutation have already completed.
+            # With equal MC2 shards, finalize would only gather these rows.
+            layout = moe_comm_method.prepare_finalize
+            if (
+                type(moe_comm_method) is not MC2CommImpl
+                or type(layout) is not PrepareAndFinalizeWithMC2
+                or layout.replace_allreduce
+                or layout.tp_size != 2
+                or layout.tp_rank != self.moe_config.tp_group.rank_in_group
+                or layout.num_tokens != num_source_tokens
+                or num_source_tokens != _EXTRA_CTX.padded_num_tokens
+                or hidden_states.shape[0] * 2 != num_source_tokens
+                or mc2_mask is None
+                or mc2_mask.shape != (hidden_states.shape[0],)
+                or fused_experts_results.routed_out.shape != hidden_states.shape
+            ):
+                raise RuntimeError("Expected a TP-local expert output shard")
+            routed_out = fused_experts_results.routed_out
+        else:
+            routed_out = _EXTRA_CTX.moe_comm_method.finalize(
+                hidden_states=fused_experts_results.routed_out,
+                reduce_results=isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl),
+                padded_hidden_states_shape=padded_hidden_states_shape,
+            )
 
         # Clear per-forward LoRA state from long-lived singletons.
         if lora_context is not None:

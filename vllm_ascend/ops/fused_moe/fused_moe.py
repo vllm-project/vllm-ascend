@@ -21,13 +21,14 @@ import weakref
 import torch
 import torch.nn.functional as F
 from vllm import envs
+from vllm.config import CUDAGraphMode
 from vllm.distributed import (
     get_dp_group,
     get_ep_group,
     get_tp_group,
     tensor_model_parallel_all_reduce,
 )
-from vllm.forward_context import ForwardContext
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoERouter
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
@@ -58,10 +59,12 @@ from vllm_ascend.ops.fused_moe.routed_experts_capture import collect_local_routi
 from vllm_ascend.ops.fused_moe.shared_experts import (
     AscendSharedExperts,
     PreparedSharedExpertExecution,
+    SharedExpertMLPPath,
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
     shared_expert_gate_add_is_local,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import super_kernel_scope
 
 
@@ -148,6 +151,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
     # construct runners via ``__new__`` to exercise single helpers); ``__init__``
     # overrides it with the mode resolved from the compilation config.
     _plain_tail_add: bool = False
+    _allow_local_expert_join: bool = False
+    _mc2_join_graph_rows: frozenset[int] = frozenset()
+    _mc2_join_trace: list[tuple[str, int]] | None = None
     _explicit_muls_add: bool = False
     # The value the router's gating kernel was constructed with; ``None`` when
     # the router does not take a routed_scaling_factor at all.
@@ -304,6 +310,56 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             return None
         return backend.mx_activation_output(x)
 
+    def supports_mc2_local_gather(self) -> bool:
+        """Require complete rows on the same TP rank in both expert branches."""
+        shared = self.ascend_shared_experts
+        return (
+            self._allow_local_expert_join
+            and self.quant_type is QuantType.W4A8
+            and self.moe_config.tp_group.world_size == self.moe_config.ep_size == 2
+            and self.moe_config.dp_size == self.moe_config.pcp_size == 1
+            and not self.moe_config.is_sequence_parallel
+            and not self.moe_config.skip_final_all_reduce
+            and self.moe_config.hidden_dim_unpadded in (0, self.moe_config.hidden_dim)
+            and self._plain_tail_add
+            and self.routed_scaling_factor == 1
+            and self.routed_input_transform is None
+            and self.routed_output_transform is None
+            and not isinstance(self.router, ZeroExpertRouter)
+            and self.router.eplb_state is None
+            and shared is not None
+            and shared.multistream_overlap
+            and shared.lora_context is None
+            and shared.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+            and shared.situ_activation is None
+            and shared._select_mlp_path() is SharedExpertMLPPath.A8_INT_FUSED
+            and shared.layer.gate_up_proj.weight.dtype == shared.layer.down_proj.weight.dtype == torch.int8
+            and self.routed_experts.supports_mc2_local_gather()
+        )
+
+    def _can_join_local_experts(self, x: torch.Tensor) -> bool:
+        # Dummy rows and a final prompt token may share this graph. The
+        # physical partition stays fixed regardless of the mask contents.
+        return (
+            bool(self._mc2_join_graph_rows)
+            and _EXTRA_CTX.capturing
+            and _EXTRA_CTX.moe_comm_type is MoECommType.MC2
+            and not _EXTRA_CTX.is_draft_model
+            and not _EXTRA_CTX.draft_moe_comm_types
+            and not _EXTRA_CTX.in_profile_run
+            and get_forward_context().cudagraph_runtime_mode is CUDAGraphMode.FULL
+            and torch.npu.is_current_stream_capturing()
+            and not self._megamoe_shared_expert_fused
+            and not self._shared_gate_add_enabled
+            and x.ndim == 2
+            and x.dtype == torch.bfloat16
+            and x.shape[1] == self.moe_config.hidden_dim
+            and x.shape[0] in self._mc2_join_graph_rows
+            and x.shape[0] == _EXTRA_CTX.num_tokens == _EXTRA_CTX.padded_num_tokens
+            and _EXTRA_CTX.mc2_mask is not None
+            and _EXTRA_CTX.mc2_mask.shape == (x.shape[0],)
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -354,7 +410,19 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             hidden_dim_unpadded = self.moe_config.hidden_dim_unpadded if self._quant_method.has_unpadded_output else 0
 
         layer_name = self._encode_layer_name()
-        if prequantized_mx is None:
+        # Local rows must not cross the opaque moe_forward_shared boundary:
+        # its fake implementation promises two full-length outputs.
+        join_local = (
+            prequantized_mx is None
+            and input_ids is None
+            and image_token_mask is None
+            and not torch.compiler.is_compiling()
+            and bool(self._mc2_join_graph_rows)
+            and not can_defer_add
+            and shared_experts_input is hidden_states
+            and self._can_join_local_experts(hidden_states)
+        )
+        if prequantized_mx is None and not join_local:
             result = self._forward_entry(
                 hidden_states,
                 router_logits,
@@ -364,9 +432,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 hidden_dim_unpadded,
             )
         else:
-            # The enclosing mHC+MoE custom op already owns these scratch
-            # views. Keep them within that op instead of exposing them in FX.
-            # Match the ordinary entry point's ordinal advance for mixed paths.
+            # Both the local MC2 path and mHC scratch views bypass the
+            # ordinary entry point. Consume its layer ordinal exactly once.
             if isinstance(layer_name, str) and layer_name == "from_forward_context":
                 if get_layer_from_name(layer_name) is not self:
                     raise RuntimeError(f"Unexpected MoE layer order for {self.layer_name}")
@@ -377,6 +444,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                 input_ids,
                 prequantized_mx=prequantized_mx,
                 image_token_mask=image_token_mask,
+                join_local_outputs=join_local,
             )
 
         #
@@ -435,6 +503,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         result = self._maybe_fused_muls_add(shared_output, fused_output, defer_add_input=defer_add_input)
         if isinstance(result, tuple):
             return result
+
+        if join_local:
+            assert self.ascend_shared_experts is not None
+            result = self.ascend_shared_experts._finalize_local_dp_output(result, (hidden_states.shape[0], 0))
+            assert self._mc2_join_trace is not None
+            self._mc2_join_trace.append((self.layer_name, hidden_states.shape[0]))
 
         result = self._maybe_reduce_final_output(result, og_hidden_dim_post_xform, fused_output_is_reduced)
 
@@ -865,6 +939,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         *,
         prequantized_mx: tuple[torch.Tensor, ...] | None = None,
         image_token_mask: torch.Tensor | None = None,
+        join_local_outputs: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
         # Runs inside the ``moe_forward`` / ``ascend_moe_forward_shared_sp``
@@ -928,10 +1003,12 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
+            local_kwargs = {"defer_tp_gather": True} if join_local_outputs else {}
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
+                **local_kwargs,
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready
@@ -963,6 +1040,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
                 ):
                     gate_add_kwargs["routed_output_is_reduced"] = True
+            elif join_local_outputs:
+                gate_add_kwargs["defer_tp_gather"] = True
 
             if self._megamoe_shared_expert_fused:
                 # The shared expert GMM1 + activation + GMM2 runs inside the
@@ -985,6 +1064,18 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     submitted_gate_up=submitted_gate_up,
                     **gate_add_kwargs,
                 )
+            if join_local_outputs:
+                assert shared_out is not None
+                rows, width = hidden_states.shape
+                if (
+                    shared_out.shape != (rows // 2, width)
+                    or routed_out.shape != shared_out.shape
+                    or shared_out.dtype != hidden_states.dtype
+                    or routed_out.dtype != hidden_states.dtype
+                    or shared_out.device != hidden_states.device
+                    or routed_out.device != hidden_states.device
+                ):
+                    raise RuntimeError("Unexpected shared or routed MC2 token shard")
             if latent_width is not None:
                 routed_out = routed_out[..., :latent_width]
             if fuse_gate_add:

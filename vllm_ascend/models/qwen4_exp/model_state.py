@@ -16,20 +16,26 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_tp_group
 from vllm.models.qwen4_exp.amd.model_state import Qwen4ExpModelState
 from vllm.utils.math_utils import round_up
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.models.qwen4_exp.input_adapter import (
     Qwen4ExpPreparedInputAdapter,
@@ -96,6 +102,81 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 if isinstance(embedding, AscendPLEHostEmbedding):
                     embedding.bind_preparation()
                     self._remote_ple_layers.append(layer)
+
+    @staticmethod
+    @contextmanager
+    def local_expert_gather_capture(config: VllmConfig, descs: Sequence[BatchExecutionDescriptor]) -> Iterator[None]:
+        """Agree on the target graph's collective sequence before recording any layers."""
+        tp = get_tp_group()
+        if tp.world_size != 2:
+            yield
+            return
+
+        compilation = config.compilation_config
+        spec = config.speculative_config
+        eligible = (
+            compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+            and spec is not None
+            and spec.method == "mtp"
+            and not spec.enable_adaptive_verification
+            and not spec.uses_dynamic_speculative_decoding()
+            and "tree_spec_config" not in (config.additional_config or {})
+            and config.lora_config is None
+            and config.kv_transfer_config is None
+            and not config.cache_config.enable_prefix_caching
+            and not config.parallel_config.enable_eplb
+            and config.model_config.dtype == torch.bfloat16
+        )
+        runners = [
+            runner
+            for runner in compilation.static_forward_context.values()
+            if eligible and getattr(runner, "_allow_local_expert_join", False) and runner.supports_mc2_local_gather()
+        ]
+        # FULL forward exposes the physical width, not the descriptor. Only
+        # admit unambiguous uniform widths with two equal TP shards.
+        widths = Counter(d.num_tokens for d in descs)
+        rows = frozenset(
+            d.num_tokens
+            for d in descs
+            if runners
+            and d.cg_mode is CUDAGraphMode.FULL
+            and d.uniform_token_count == config.uniform_decode_query_len
+            and d.num_reqs is not None
+            and d.num_tokens == d.num_reqs * config.uniform_decode_query_len
+            and d.num_tokens > 0
+            and d.num_tokens % tp.world_size == 0
+            and d.num_active_loras == 0
+            and d.num_ubatches == 1
+            and widths[d.num_tokens] == 1
+            and select_moe_comm_method(d.num_tokens, config, cudagraph_runtime_mode=d.cg_mode) is MoECommType.MC2
+        )
+        # A rank with a different dispatcher or unsupported layers must also
+        # participate in the preflight exchange before the first HCCL op.
+        plan = None
+        if rows and len(runners) == config.model_config.hf_text_config.num_hidden_layers:
+            plan = (tuple(descs), rows, tuple(r.layer_name for r in runners))
+        peers: list[Any] = [None] * tp.world_size
+        torch.distributed.all_gather_object(peers, plan, group=tp.cpu_group)
+        if plan is None or any(peer != plan for peer in peers):
+            yield
+            return
+
+        trace: list[tuple[str, int]] = []
+        try:
+            for runner in runners:
+                runner._mc2_join_trace = trace
+                runner._mc2_join_graph_rows = rows
+            yield
+        finally:
+            for runner in runners:
+                runner._mc2_join_graph_rows = frozenset()
+                runner._mc2_join_trace = None
+
+        # A forward-time fallback changes the number of TP gathers. Compare
+        # the recorded joins once, outside all FULL graphs, before any replay.
+        torch.distributed.all_gather_object(peers, trace, group=tp.cpu_group)
+        if any(peer != trace for peer in peers):
+            raise RuntimeError("TP ranks captured different MC2 expert gathers. Refusing to replay.")
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)

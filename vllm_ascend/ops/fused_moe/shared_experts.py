@@ -1248,6 +1248,8 @@ class AscendSharedExperts:
         self,
         submitted_gate_up: SubmittedSharedExpertGateUp,
         milestones: RoutedMoEMilestones,
+        *,
+        overlap_mc2_down: bool = False,
     ) -> torch.Tensor:
         """Finish the fused W8A8/W4A8 INT-activation shared MLP.
 
@@ -1297,11 +1299,14 @@ class AscendSharedExperts:
                     else {"glu_alpha": self.swiglu_alpha, "glu_bias": self.swiglu_beta}
                 ),
             )
-        self._wait_for_routed_stage(
-            milestones,
-            milestones.routed_combine_start,
-            "routed_combine_start",
-        )
+        # Down reads only the preceding activation and shared weights. The
+        # main stream waits for the gated output before adding both shards.
+        if not overlap_mc2_down:
+            self._wait_for_routed_stage(
+                milestones,
+                milestones.routed_combine_start,
+                "routed_combine_start",
+            )
         shared_out = torch_npu.npu_quant_matmul(
             quantized_x,
             self.layer.down_proj.weight,
@@ -1590,6 +1595,7 @@ class AscendSharedExperts:
         early_reduce_scatter: bool = False,
         routed_output: torch.Tensor | None = None,
         routed_output_is_reduced: bool = False,
+        defer_tp_gather: bool = False,
     ) -> torch.Tensor:
         if self._megamoe_shared_weights_disposed:
             raise RuntimeError(
@@ -1638,7 +1644,15 @@ class AscendSharedExperts:
             submitted_gate_up = replace(submitted_gate_up, routed_output=(routed_output, routed_ready))
         local_dp_metadata = submitted_gate_up.local_dp_metadata
         with npu_stream_switch(shared_experts_calculation_stream(), enabled=self.multistream_overlap):
-            shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
+            if (
+                defer_tp_gather
+                and milestones.shared_activation_overlap_start is not None
+                and milestones.routed_combine_start is not None
+            ):
+                assert submitted_gate_up.path is SharedExpertMLPPath.A8_INT_FUSED
+                shared_out = self._run_a8_int_mlp(submitted_gate_up, milestones, overlap_mc2_down=True)
+            else:
+                shared_out = self._finish_shared_mlp(submitted_gate_up, milestones)
             if self.multistream_overlap and mode in (
                 SharedExpertParallelMode.SEQUENCE_PARALLEL_ONLY,
                 SharedExpertParallelMode.FINE_GRAINED_TENSOR_PARALLEL,
@@ -1662,6 +1676,10 @@ class AscendSharedExperts:
 
         if mode is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
             assert local_dp_metadata is not None
+            if defer_tp_gather:
+                # The main stream consumes this local tensor after the wait above.
+                shared_out.record_stream(torch.npu.current_stream())
+                return shared_out
             shared_out = self._finalize_local_dp_output(shared_out, local_dp_metadata)
         elif (
             mode
