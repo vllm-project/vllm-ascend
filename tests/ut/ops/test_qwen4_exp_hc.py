@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -463,6 +464,188 @@ def test_hc_mix_trace(monkeypatch, hidden):
     else:
         assert out is None
         op.assert_not_called()
+
+
+@pytest.fixture
+def mix_launchers(monkeypatch):
+    profile = SimpleNamespace(qwen4exp_hc_prefill_tile=(32, 16, 16), qwen4exp_hc_recompute_norm=False)
+    monkeypatch.setattr(hc_prefill, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    target = object()
+
+    def specialize(tensor, *, align):
+        assert align
+        return "D" if tensor.data_ptr() % 16 == 0 else ""
+
+    monkeypatch.setattr(hc_prefill, "_launcher_context", lambda device: (device, target, specialize))
+    monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda compiled: compiled is not None)
+
+    def install(name, count):
+        names = [f"arg{i}" for i in range(count)]
+        kernel = MagicMock(arg_names=names, pre_run_hooks=[])
+        native = kernel.__getitem__.return_value
+        compiled = native.return_value
+        compiled.metadata.target = target
+
+        def launch(*args, enable_fp_fusion, **kwargs):
+            # Optional pointers are constexpr None. Only the projections take a runtime row count.
+            signature = {}
+            constants = {}
+            for i, arg in enumerate((*args, *kwargs.values())):
+                if isinstance(arg, torch.Tensor):
+                    signature[names[i]] = "*bf16" if arg.dtype == torch.bfloat16 else "*fp32"
+                elif i == 6 and name != "_hc_prefill_combine_kernel":
+                    signature[names[i]] = "i32"
+                else:
+                    signature[names[i]] = "constexpr"
+                    constants[i,] = arg
+            compiled.src.signature = signature
+            compiled.src.constants = constants
+            compiled.metadata.enable_fp_fusion = enable_fp_fusion
+            return compiled
+
+        native.side_effect = launch
+        monkeypatch.setattr(hc_prefill, name, kernel)
+        return SimpleNamespace(
+            jit=kernel, native=native, bind=compiled.__getitem__, run=compiled.__getitem__.return_value
+        )
+
+    return (
+        install("_hc_prefill_combine_kernel", 9),
+        install("_hc_down_project_kernel", 14),
+        install("_hc_up_mix_kernel", 12),
+    )
+
+
+def _launch_test_mix(rows=33, *, final=False, eps=1e-6, offset=0):
+    def tensor(*shape):
+        return torch.empty(shape, dtype=torch.bfloat16)
+
+    residual = tensor(rows * 128 + offset)[offset:].view(rows, 128)
+    down = tensor(16 if final else 32, 128)
+    inputs = (residual, tensor(rows, 32), tensor(rows, 4), torch.empty(128), down, tensor(128, 16))
+    return inputs, hc_prefill._launch_mix(*inputs, eps)
+
+
+def test_hc_prefill_rebinds_current_tensors(mix_launchers):
+    _, old = _launch_test_mix()
+    inputs, outputs = _launch_test_mix()
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(old, outputs))
+    for kernel in mix_launchers:
+        assert kernel.native.call_count == kernel.run.call_count == 1
+    assert [k.bind.call_args.args[0] for k in mix_launchers] == [(33, 1, 1), (2, 1, 1), (2, 2, 1)]
+    ca, da, ua = (k.run.call_args.args for k in mix_launchers)
+    assert ca[0] is inputs[0] and ca[3] is outputs[0]
+    assert da[0] is ca[5] and da[3] is inputs[4] and da[5] is outputs[2]
+    assert ua[0] is da[4] and ua[1] is inputs[5] and ua[5] is outputs[1]
+    assert da[6] == ua[6] == 33
+
+
+def test_hc_standalone_combine_keeps_native_dispatch(mix_launchers):
+    inputs, _ = _launch_test_mix()
+    for _ in range(2):
+        hc_prefill._launch_combine(*inputs[:3])
+    _launch_test_mix()
+    combine = mix_launchers[0]
+    assert combine.native.call_count == 3
+    assert combine.bind.call_count == combine.run.call_count == 1
+
+
+def test_hc_prefill_keeps_last_signature_per_launcher(mix_launchers):
+    for final in (False, True, False, True):
+        _, outputs = _launch_test_mix(final=final)
+        assert outputs[2].shape == (33, 0 if final else 4)
+    assert [k.native.call_count for k in mix_launchers] == [1, 2, 1]
+    # The two row counts share a projection grid. A previous tail must not be reused.
+    _launch_test_mix(rows=34)
+    _launch_test_mix(rows=33)
+    assert [k.native.call_count for k in mix_launchers] == [3, 4, 3]
+    _launch_test_mix(eps=1e-5)
+    _launch_test_mix(eps=1e-5, offset=1)
+    assert [k.native.call_count for k in mix_launchers] == [5, 4, 3]
+
+
+@pytest.mark.parametrize("failure", ["native", "run"])
+def test_hc_prefill_launch_failure_does_not_retry(mix_launchers, failure):
+    warm = int(failure == "run")
+    if warm:
+        _launch_test_mix()
+    getattr(mix_launchers[1], failure).side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        _launch_test_mix()
+    assert [k.native.call_count + k.run.call_count for k in mix_launchers] == [warm + 1, warm + 1, warm]
+
+
+@pytest.mark.parametrize("failure", ["missing", "reordered", "target", "row_type", "constant", "binding"])
+def test_hc_prefill_unusable_launcher_falls_back_once(mix_launchers, failure):
+    down = mix_launchers[1]
+    launch = down.native.side_effect
+
+    def incompatible(*args, **kwargs):
+        compiled = launch(*args, **kwargs)
+        if failure == "missing":
+            return None
+        if failure == "reordered":
+            compiled.src.signature = dict(reversed(compiled.src.signature.items()))
+        elif failure == "target":
+            compiled.metadata.target = object()
+        elif failure == "row_type":
+            compiled.src.signature["arg6"] = "constexpr"
+        elif failure == "constant":
+            compiled.src.constants[7,] += 1
+        else:
+            down.bind.side_effect = TypeError("incompatible grid ABI")
+        return compiled
+
+    down.native.side_effect = incompatible
+    _launch_test_mix()
+    _launch_test_mix()
+    assert down.native.call_count == 2 and not down.run.called
+    assert down.bind.called == (failure == "binding")
+
+
+def test_hc_prefill_missing_runtime(monkeypatch):
+    monkeypatch.setitem(sys.modules, "acl", None)
+    assert hc_prefill._launcher_context(SimpleNamespace(type="npu", index=0)) is None
+
+
+@pytest.mark.parametrize("bypass", ["compile", "capture", "no_capture_api", "hook", "unsupported"])
+def test_hc_prefill_bypass_preserves_cached_launchers(monkeypatch, mix_launchers, bypass):
+    _launch_test_mix()
+    with monkeypatch.context() as m:
+        if bypass == "compile":
+            m.setattr(torch.compiler, "is_compiling", lambda: True)
+            m.setattr(torch.npu, "is_current_stream_capturing", Mock(side_effect=AssertionError("device query")))
+        elif bypass == "capture":
+            m.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+        elif bypass == "no_capture_api":
+            m.delattr(torch.npu, "is_current_stream_capturing")
+        elif bypass == "hook":
+            m.setattr(mix_launchers[1].jit, "pre_run_hooks", [Mock()])
+        else:
+            m.setattr(hc_prefill, "_launcher_context", lambda device: None)
+        _launch_test_mix()
+        _launch_test_mix(rows=34)
+    _launch_test_mix()
+    for kernel in mix_launchers:
+        assert kernel.native.call_count == 3
+        assert kernel.bind.call_count == kernel.run.call_count == 1
+
+
+def test_hc_prefill_launchers_isolated_by_thread_and_context(monkeypatch, mix_launchers):
+    _launch_test_mix()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        worker.submit(_launch_test_mix).result()
+        worker.submit(_launch_test_mix).result()
+    _launch_test_mix()
+    for kernel in mix_launchers:
+        assert kernel.native.call_count == kernel.run.call_count == 2
+    with monkeypatch.context() as m:
+        context = hc_prefill._launcher_context
+        m.setattr(hc_prefill, "_launcher_context", lambda device: context(torch.device("cpu:1")))
+        _launch_test_mix()
+    _launch_test_mix()
+    assert all(k.native.call_count == 4 for k in mix_launchers)
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):

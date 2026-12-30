@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import os
+import threading
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -248,6 +251,115 @@ def supports_mix_rows(rows: int, width: int, rank: int) -> bool:
     return _fits_int32_rows(padded_rows, max(width, rank))
 
 
+# One current context per thread. Entries contain compiled code and scalar
+# signatures only, never a tensor, an input address or a stream.
+_mix_state = threading.local()
+
+
+def _launcher_context(device):
+    """Admit only the Ascend driver and specialization policy used by the full-argument ABI."""
+    try:
+        import acl  # type: ignore[import-not-found, import-untyped]
+        from triton.backends.ascend.compiler import AscendBackend  # type: ignore[import-not-found, import-untyped]
+
+        driver = triton.runtime.driver.active
+        if device.type != "npu" or device.index != driver.get_current_device():
+            return None
+        target = driver.get_current_target()
+        if target.backend != "npu" or not AscendBackend.supports_target(target):
+            return None
+        runtime = triton.knobs.runtime
+        if (
+            runtime.debug
+            or runtime.interpret
+            or runtime.jit_cache_hook
+            or runtime.jit_post_compile_hook
+            or runtime.add_stages_inspection_hook
+            or runtime.launch_enter_hook.calls
+            or runtime.launch_exit_hook.calls
+            or triton.knobs.compilation.instrumentation_mode
+            or AscendBackend.instrumentation
+        ):
+            return None
+        context, status = acl.rt.get_context()
+        if status or not context:
+            return None
+        return (os.getpid(), device, driver, context), target, AscendBackend.get_tensor_specialization
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _mix_launchers(device, capturing):
+    if capturing:
+        return None
+    kernels = (_hc_prefill_combine_kernel, _hc_down_project_kernel, _hc_up_mix_kernel)
+    if any(getattr(kernel, "pre_run_hooks", None) for kernel in kernels):
+        return None
+    context = _launcher_context(device)
+    if context is None:
+        return None
+    if getattr(_mix_state, "context", None) != context:
+        _mix_state.entries = {}
+        _mix_state.context = context
+    return _mix_state.entries, context[1], context[2]
+
+
+def _supported_compiled(compiled):
+    # Both runners resolve the active device stream on each invocation.
+    from triton.backends.ascend.block_batching import BatchKernel  # type: ignore[import-not-found, import-untyped]
+    from triton.compiler import CompiledKernel  # type: ignore[import-not-found, import-untyped]
+
+    return type(compiled) in (CompiledKernel, BatchKernel)
+
+
+def _bind_launcher(kernel, compiled, grid, tensors, params, target, fusion):
+    """Validate the ordered signature, including optional pointers and the dynamic row count."""
+    if compiled is None or not _supported_compiled(compiled):
+        return None
+    if compiled.metadata.target != target or compiled.metadata.enable_fp_fusion != fusion:
+        return None
+    types = {torch.bfloat16: "*bf16", torch.float32: "*fp32"}
+    expected = ["constexpr" if t is None else types[t.dtype] for t in tensors]
+    # Only the two projections take rows as a runtime scalar.
+    runtime = int(kernel is not _hc_prefill_combine_kernel)
+    expected.extend(["i32"] * runtime + ["constexpr"] * (len(params) - runtime))
+    signature = compiled.src.signature
+    if list(signature) != list(kernel.arg_names) or list(signature.values()) != expected:
+        return None
+    args = tensors + params
+    if compiled.src.constants != {(i,): args[i] for i, ty in enumerate(expected) if ty == "constexpr"}:
+        return None
+    runner = compiled[grid + (1,) * (3 - len(grid))]
+    return runner if callable(runner) else None
+
+
+def _launch_mix_kernel(launchers, slot, kernel, grid, tensors, params, fusion):
+    """Dispatch once, binding the returned executable only after a successful native launch."""
+    if launchers is None:
+        kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
+        return
+    entries, target, specialize = launchers
+    try:
+        layouts = tuple(None if t is None else (t.dtype, specialize(t, align=True)) for t in tensors)
+    except (AttributeError, TypeError, RuntimeError, ValueError):
+        kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
+        return
+    key = kernel, grid, layouts, params, fusion
+    entry = entries.get(slot)
+    if entry is not None and entry[0] == key:
+        entry[1](*tensors, *params)
+        return
+
+    compiled = kernel[grid](*tensors, *params, enable_fp_fusion=fusion)
+    try:
+        runner = _bind_launcher(kernel, compiled, grid, tensors, params, target, fusion)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError, RuntimeError, IndexError):
+        # An unsupported binding cannot invalidate the launch that already ran.
+        return
+    if runner is not None:
+        entries[slot] = key, runner
+
+
 def _launch_combine(
     residual: torch.Tensor,
     block_output: torch.Tensor,
@@ -294,10 +406,17 @@ def _launch_mix(
     profile = get_current_hardware_profile()
     recompute = profile.qwen4exp_hc_recompute_norm
     block_m, block_n, block_k = _projection_tile(hidden, profile.qwen4exp_hc_prefill_tile)
+    capturing = False
+    launchers = None
+    if not torch.compiler.is_compiling():
+        is_capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+        if callable(is_capturing):
+            capturing = is_capturing()
+            launchers = _mix_launchers(residual.device, capturing)
     # In a graph, shorten the reuse distance for combined rows to one Down wave.
     # In eager execution the extra host launches cost more than the saved reads.
     chunk = rows
-    if recompute and (streams, hidden, rank) == (4, 2048, 256) and torch.npu.is_current_stream_capturing():
+    if recompute and (streams, hidden, rank) == (4, 2048, 256) and capturing:
         # Load Ascend-specific Triton extensions only on the device path.
         from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
 
@@ -320,36 +439,35 @@ def _launch_mix(
             updated, mixed_out, injection_out = combined[part], mixed[part], next_injection[part]
         # All three kernels use the live count as the scale stride on the tail.
         # The next group reuses norm and activated on the same stream.
-        _launch_combine(x, block, inj, gamma=None if recompute else gamma, norm=norm, eps=eps, out=updated)
+        _launch_mix_kernel(
+            launchers,
+            "combine",
+            _hc_prefill_combine_kernel,
+            (count,),
+            (x, block, inj, updated, None if recompute else gamma, norm),
+            (streams, hidden, float(eps)),
+            False,
+        )
         norm_args = (updated, norm, gamma) if recompute else (norm, None, None)
         row_tiles = triton.cdiv(count, block_m)
-        _hc_down_project_kernel[(row_tiles,)](
-            *norm_args,
-            down,
-            activated,
-            injection_out if gate_cols else None,
-            count,
-            WIDTH=width,
-            STREAMS=streams,
-            RANK=rank,
-            # At most eight live streams fit in one Cube tile irrespective of weight padding.
-            GATE_COLS=_CUBE_ALIGN if gate_cols else 0,
-            INJECTION_SCALE=INJECTION_SIGMOID_SCALE,
-            BLOCK_M=block_m,
-            BLOCK_K=block_k,
-            enable_fp_fusion=not recompute,
+        # At most eight live streams fit in a single Cube tile.
+        gates = _CUBE_ALIGN if gate_cols else 0
+        _launch_mix_kernel(
+            launchers,
+            "down" if gates else "final_down",
+            _hc_down_project_kernel,
+            (row_tiles,),
+            (*norm_args, down, activated, injection_out if gates else None),
+            (count, width, streams, rank, gates, INJECTION_SIGMOID_SCALE, block_m, block_k),
+            not recompute,
         )
-        _hc_up_mix_kernel[(row_tiles, hidden // block_n)](
-            activated,
-            up,
-            *norm_args,
-            mixed_out,
-            count,
-            STREAMS=streams,
-            HIDDEN=hidden,
-            RANK=rank,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            enable_fp_fusion=not recompute,
+        _launch_mix_kernel(
+            launchers,
+            "up",
+            _hc_up_mix_kernel,
+            (row_tiles, hidden // block_n),
+            (activated, up, *norm_args, mixed_out),
+            (count, streams, hidden, rank, block_m, block_n),
+            not recompute,
         )
     return combined, mixed, next_injection
