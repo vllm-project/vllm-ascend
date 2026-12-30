@@ -85,6 +85,30 @@ def free_bytes_at(path: Path) -> int | None:
         return None
 
 
+def kv_dump_skipped_path(
+    dump_root: str | Path,
+    *,
+    incident_type: str | None,
+    req_id: str | None,
+    wave: int | None = None,
+    rank_tag: str = "",
+) -> Path:
+    """Path of the ``dump_skipped.json`` that ``write_kv_dump_skipped`` writes."""
+    return (
+        kv_dump_wave_dir(dump_root, incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag)
+        / "dump_skipped.json"
+    )
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    """Best-effort read of a JSON object file; ``{}`` when it is missing or damaged."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write_kv_dump_skipped(
     dump_root: str | Path,
     *,
@@ -106,15 +130,14 @@ def write_kv_dump_skipped(
     ``dump_skipped`` means incomplete / failed — ``request_info`` or earlier
     successful ``.pt`` shards may already exist beside it. A mid-write
     ``torch.save`` failure never leaves a truncated final ``.pt`` (writes go
-    through a sibling ``.pt.part`` then ``os.replace``); removing that
-    ``.pt.part`` is best-effort, so a ``torch_save_failed`` marker records
-    what actually happened in ``detail.partial_removed`` and names a leftover
-    in ``detail.partial_path``.
+    through a sibling ``.pt.part`` then ``os.replace``). This helper rewrites
+    the whole file, so a marker that accumulates over several writes
+    (``torch_save_failed``) merges the content already on disk before calling.
     """
     if not req_id:
         return None
-    out_dir = kv_dump_wave_dir(dump_root, incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag)
-    path = out_dir / "dump_skipped.json"
+    path = kv_dump_skipped_path(dump_root, incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag)
+    out_dir = path.parent
     payload: dict[str, Any] = {
         "reason": str(reason or "unknown"),
         "req_id": str(req_id),
@@ -856,6 +879,146 @@ class KvDumpSnapshot:
     payload: dict[str, Any]
 
 
+@dataclass
+class _ShardSaveFailure:
+    """One shard whose ``torch.save`` failed in ``KvCacheReader.write_snapshots``."""
+
+    # Final ``.pt`` that was not produced.
+    path: Path
+    error: str
+    layer: Any
+    # A ``.pt.part`` had been written before the save failed.
+    partial_existed: bool
+    # ``.pt.part`` that is still on disk, or ``None`` when nothing is left.
+    leftover: Path | None
+    remove_error: str | None
+    # ``write_kv_dump_skipped`` arguments that address the dump's skip marker.
+    marker: tuple[str, str, str, str, int | None]
+
+
+def _remove_partial(part_path: Path) -> tuple[bool, Path | None, str | None]:
+    """Remove the ``.pt.part`` a failed save leaves behind.
+
+    Returns ``(partial_existed, leftover, remove_error)``. The removal exists
+    for the disk-full case: it gives back the space of the failed write, so the
+    skip marker written next (same filesystem; the default dump root is under
+    the report directory) and later reports still fit.
+
+    It only ever names the ``.pt.part`` of this very save: ``torch.save`` opens
+    that path with truncation and every save of a process runs on its single
+    action worker, so the file holds nothing but this save's bytes.
+
+    ``FileNotFoundError`` means the save failed before the temp file was
+    created, which keeps "nothing was written" apart from "a partial file was
+    removed" in the marker.
+    """
+    try:
+        part_path.unlink()
+    except FileNotFoundError:
+        return False, None, None
+    except OSError as exc:
+        logger.warning("[runtime_guard dump_kv] could not remove partial shard path=%s: %s", part_path, exc)
+        return True, part_path, f"{type(exc).__name__}: {exc}"
+    return True, None, None
+
+
+def _torch_save_failed_detail(failed: list[_ShardSaveFailure]) -> dict[str, Any]:
+    """``detail`` of a ``torch_save_failed`` marker: the aggregate of ``failed``."""
+    first, last = failed[0], failed[-1]
+    # Name every leftover so an operator knows what to delete.
+    leftover_paths: list[str] = []
+    remove_error: str | None = None
+    for failure in failed:
+        if failure.leftover is not None:
+            leftover_paths.append(str(failure.leftover))
+            remove_error = remove_error or failure.remove_error
+    detail: dict[str, Any] = {
+        # The first failure stays the headline, with the keys a single-shard
+        # reader expects; ``last_error`` is the newest.
+        "error": first.error,
+        "path": str(first.path),
+        "layer": first.layer,
+        "last_error": last.error,
+        "failed_shards": len(failed),
+        "failed_paths": [str(failure.path) for failure in failed],
+        # Distinguishes "a half-written file was removed" from "the save
+        # failed before a temp file existed".
+        "partial_existed": any(failure.partial_existed for failure in failed),
+        # True when no partial file is left, including when none was written.
+        "partial_removed": not leftover_paths,
+    }
+    if leftover_paths:
+        detail["partial_paths"] = leftover_paths
+        detail["partial_remove_error"] = remove_error
+    return detail
+
+
+def _merge_torch_save_failed_detail(earlier: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
+    """Fold the failures of a later flush into the marker an earlier flush wrote.
+
+    Shards are keyed by their final ``.pt`` path. A later flush that saved the
+    same shard again replaces what was recorded for it (that attempt
+    overwrote its ``.pt.part``, so an earlier leftover may be gone), while
+    shards of other flushes keep their record.
+    """
+    merged = dict(later)
+    for key in ("error", "path", "layer"):
+        merged[key] = earlier[key]
+    saved_again = set(later["failed_paths"])
+    merged["failed_paths"] = [*[p for p in earlier["failed_paths"] if p not in saved_again], *later["failed_paths"]]
+    merged["failed_shards"] = len(merged["failed_paths"])
+    merged["partial_existed"] = bool(earlier["partial_existed"]) or bool(later["partial_existed"])
+    kept_leftovers = [p for p in earlier.get("partial_paths", []) if str(Path(p).with_suffix("")) not in saved_again]
+    # Clean only when no shard left a partial file behind.
+    merged["partial_removed"] = not kept_leftovers and bool(later["partial_removed"])
+    leftovers = [*kept_leftovers, *later.get("partial_paths", [])]
+    for key in ("partial_paths", "partial_remove_error"):
+        merged.pop(key, None)
+    if leftovers:
+        merged["partial_paths"] = leftovers
+        # Why the first leftover that is still reported could not be removed.
+        merged["partial_remove_error"] = (
+            earlier.get("partial_remove_error") if kept_leftovers else later.get("partial_remove_error")
+        )
+    return merged
+
+
+def _record_torch_save_failures(failed: list[_ShardSaveFailure]) -> None:
+    """Write one ``torch_save_failed`` skip marker per dump for all of ``failed``.
+
+    A dump whose shard batch was split into several flushes (full action queue)
+    gets here once per flush. Each flush folds its failures into the marker the
+    earlier flushes left on disk, so the last flush can neither hide a leftover
+    nor shrink the failure count.
+    """
+    markers: dict[tuple[str, str, str, str, int | None], list[_ShardSaveFailure]] = {}
+    for failure in failed:
+        markers.setdefault(failure.marker, []).append(failure)
+    for (dump_root, req_id, incident_type, rank_tag, wave), group in markers.items():
+        detail = _torch_save_failed_detail(group)
+        earlier = _read_json_object(
+            kv_dump_skipped_path(dump_root, incident_type=incident_type, req_id=req_id, wave=wave, rank_tag=rank_tag)
+        )
+        earlier_detail = earlier.get("detail")
+        if (
+            # An earlier flush of this dump left an aggregated marker behind.
+            earlier.get("reason") == "torch_save_failed"
+            and isinstance(earlier_detail, dict)
+            and isinstance(earlier_detail.get("failed_shards"), int)
+        ):
+            detail = _merge_torch_save_failed_detail(earlier_detail, detail)
+        write_kv_dump_skipped(
+            dump_root,
+            req_id=req_id,
+            incident_type=incident_type,
+            reason="torch_save_failed",
+            stage="drain",
+            rank_tag=rank_tag,
+            wave=wave,
+            detail=detail,
+        )
+
+
 class KvCacheReader:
     def __init__(self, runner: Any) -> None:
         self._runner = runner
@@ -1046,10 +1209,12 @@ class KvCacheReader:
 
         A mid-write failure (ENOSPC, I/O error) therefore never leaves a
         truncated final ``.pt`` next to ``dump_skipped.json`` for offline globs
-        to pick up. Removing the ``.pt.part`` is best-effort; the skip marker
-        records whether it is really gone.
+        to pick up. The ``.pt.part`` of a failed save is removed again, and
+        one ``torch_save_failed`` skip marker per dump reports every failed
+        shard and any partial file that could not be removed.
         """
         written: list[str] = []
+        failed: list[_ShardSaveFailure] = []
         for snap in snapshots:
             # ``.pt.part`` keeps the original suffix visible to operators.
             part_path = snap.path.with_suffix(snap.path.suffix + ".part")
@@ -1059,43 +1224,35 @@ class KvCacheReader:
                 os.replace(part_path, snap.path)
                 written.append(str(snap.path))
             except Exception as exc:
-                # Best-effort cleanup: only claim the partial file is gone once
-                # it really is (read-only dir, EPERM, ... can keep it around).
-                try:
-                    part_path.unlink(missing_ok=True)
-                    part_removed = True
-                    part_remove_error: str | None = None
-                except OSError as unlink_exc:
-                    part_removed = not part_path.exists()
-                    part_remove_error = f"{type(unlink_exc).__name__}: {unlink_exc}"
                 logger.exception(
                     "[runtime_guard dump_kv] torch.save failed path=%s",
                     snap.path,
                 )
+                partial_existed, leftover, remove_error = _remove_partial(part_path)
                 payload = snap.payload if isinstance(snap.payload, dict) else {}
                 dump_root = payload.get("dump_root")
                 req_id = str(payload.get("req_id") or "")
                 if dump_root and req_id:
-                    detail: dict[str, Any] = {
-                        "error": f"{type(exc).__name__}: {exc}",
-                        "path": str(snap.path),
-                        "layer": payload.get("layer"),
-                        "partial_removed": part_removed,
-                    }
-                    if not part_removed:
-                        # Name the leftover so an operator knows what to delete.
-                        detail["partial_path"] = str(part_path)
-                        detail["partial_remove_error"] = part_remove_error
-                    write_kv_dump_skipped(
-                        dump_root,
-                        req_id=req_id,
-                        incident_type=str(payload.get("incident_type") or "unknown"),
-                        reason="torch_save_failed",
-                        stage="drain",
-                        rank_tag=str(payload.get("rank_tag") or ""),
-                        wave=parse_dump_arm_wave(payload.get("dump_arm_wave")),
-                        detail=detail,
+                    failed.append(
+                        _ShardSaveFailure(
+                            path=snap.path,
+                            error=f"{type(exc).__name__}: {exc}",
+                            layer=payload.get("layer"),
+                            partial_existed=partial_existed,
+                            leftover=leftover,
+                            remove_error=remove_error,
+                            marker=(
+                                str(dump_root),
+                                req_id,
+                                str(payload.get("incident_type") or "unknown"),
+                                str(payload.get("rank_tag") or ""),
+                                parse_dump_arm_wave(payload.get("dump_arm_wave")),
+                            ),
+                        )
                     )
+        if failed:
+            # One marker per dump after the loop, merged with earlier flushes.
+            _record_torch_save_failures(failed)
         if written:
             req_id = str(snapshots[0].payload.get("req_id") or "")
             logger.info(

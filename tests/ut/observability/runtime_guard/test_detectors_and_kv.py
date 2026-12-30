@@ -34,9 +34,11 @@ from vllm_ascend.observability.runtime_guard.detector.token_repeat import (
     TokenRepeatState,
     push_token_repeat,
 )
-from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, _slice_blocks
+from vllm_ascend.observability.runtime_guard.dump import KvCacheReader, KvDumpSnapshot, _slice_blocks
 from vllm_ascend.observability.runtime_guard.io import RequestIoSnapshotManager
 from vllm_ascend.observability.runtime_guard.state import Incident, RequestGuardStore
+
+from ._helpers import fail_saves_after_partial_write
 
 
 def _dump_rc(tmp_path: Path, **extra) -> SimpleNamespace:
@@ -1237,101 +1239,112 @@ def test_write_snapshots_torch_save_failure_writes_dump_skipped(tmp_path: Path, 
     assert data["reason"] == "torch_save_failed"
     assert data["stage"] == "drain"
     assert "OSError" in data["detail"]["error"]
-    assert data["detail"].get("partial_removed") is True
-    assert "partial_path" not in data["detail"]  # nothing left behind, nothing to name
+    # The save failed before any temp file existed: nothing is left, and
+    # ``partial_existed`` says that nothing was written (let alone removed).
+    assert data["detail"]["partial_removed"] is True
+    assert data["detail"]["partial_existed"] is False
+    assert data["detail"]["failed_shards"] == 1
+    assert "partial_paths" not in data["detail"]
     # Pre-write failure: neither final .pt nor .part should remain.
     assert list((tmp_path / "out").glob("*.pt")) == []
     assert list((tmp_path / "out").glob("*.pt.part")) == []
 
 
+def _kv_dump_snapshot(out_dir: Path, layer: str, *, wave: int = 7) -> KvDumpSnapshot:
+    """One shard of request ``r1`` on rank ``dp0_tp0_pp0_pcp0_dcp0`` under ``out_dir``."""
+    return KvDumpSnapshot(
+        path=out_dir / f"r1_{layer}_req.pt",
+        payload={
+            "req_id": "r1",
+            "incident_type": "token_repeat",
+            "dump_root": str(out_dir.parent / "dump"),
+            "dump_arm_wave": wave,
+            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
+            "layer": layer,
+            "tensor": torch.zeros(1),
+        },
+    )
+
+
+def _skip_marker(tmp_path: Path, *, wave: int = 7) -> Path:
+    """``dump_skipped.json`` addressed by shards built with ``_kv_dump_snapshot``."""
+    return tmp_path / "dump" / "token_repeat" / "r1" / f"wave_{wave}" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
+
+
 def test_write_snapshots_partial_write_removes_truncated_pt(tmp_path: Path, monkeypatch):
     """Mid-write OSError must not leave a truncated final ``.pt`` for globs."""
-    from vllm_ascend.observability.runtime_guard.dump import KvDumpSnapshot
-
-    dump_root = tmp_path / "dump"
     out_dir = tmp_path / "out"
-    snap = KvDumpSnapshot(
-        path=out_dir / "r1_L0_req.pt",
-        payload={
-            "req_id": "r1",
-            "incident_type": "token_repeat",
-            "dump_root": str(dump_root),
-            "dump_arm_wave": 7,
-            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
-            "layer": "L0",
-            "tensor": torch.zeros(1),
-        },
-    )
+    fail_saves_after_partial_write(monkeypatch, refused_part_layers=set())
 
-    def _partial_then_boom(_obj, path, *_a, **_k):
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"partial-not-a-valid-pt")
-        raise OSError("disk full")
+    assert KvCacheReader.write_snapshots([_kv_dump_snapshot(out_dir, "L0")]) == []
 
-    monkeypatch.setattr(
-        "vllm_ascend.observability.runtime_guard.dump.torch.save",
-        _partial_then_boom,
-    )
-    assert KvCacheReader.write_snapshots([snap]) == []
     assert list(out_dir.rglob("*.pt")) == []
     assert list(out_dir.rglob("*.pt.part")) == []
-    marker = dump_root / "token_repeat" / "r1" / "wave_7" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
-    assert marker.is_file()
-    data = json.loads(marker.read_text(encoding="utf-8"))
-    assert data["reason"] == "torch_save_failed"
-    assert data["detail"].get("partial_removed") is True
-    assert "partial_path" not in data["detail"]
+    detail = json.loads(_skip_marker(tmp_path).read_text(encoding="utf-8"))["detail"]
+    assert "OSError" in detail["error"]
+    # A partial file had been written and is really gone.
+    assert detail["partial_removed"] is True
+    assert detail["partial_existed"] is True
+    assert "partial_paths" not in detail
 
 
-def test_write_snapshots_partial_remove_failure_names_leftover_part(tmp_path: Path, monkeypatch):
-    """If ``.pt.part`` cannot be unlinked, the marker must say so and name it."""
-    from vllm_ascend.observability.runtime_guard.dump import KvDumpSnapshot
+@pytest.mark.parametrize(
+    # Per flush, per shard: (layer, whether its partial file stays on disk).
+    "flushes",
+    [
+        # One flush, two shards: the first shard's partial file cannot be
+        # unlinked, the second one's can.
+        pytest.param([[("L0", True), ("L1", False)]], id="one-flush-first-shard-left-behind"),
+        # Split batch (queue full) with disjoint chunks: the leftover of the
+        # first flush survives a second flush that cleaned up after itself.
+        pytest.param([[("L0", True), ("L1", False)], [("L2", False)]], id="split-first-flush-leftover"),
+        pytest.param([[("L0", False)], [("L1", True)]], id="split-last-flush-leftover"),
+        # The same shard saved again by a later flush: that attempt replaced
+        # its partial file, so the earlier leftover is no longer reported.
+        pytest.param([[("L0", True)], [("L0", False)]], id="split-retried-shard-supersedes-earlier-result"),
+    ],
+)
+def test_write_snapshots_marker_reports_every_failed_shard_and_leftover(tmp_path: Path, monkeypatch, flushes: list):
+    """One ``torch_save_failed`` marker per dump, aggregated over all shards and flushes.
 
-    dump_root = tmp_path / "dump"
+    The marker used to be rewritten per failed shard and per flush, so the
+    last write alone was on disk: it dropped the failed shards before it and
+    even claimed a complete cleanup while an earlier ``.pt.part`` was still
+    there.
+    """
     out_dir = tmp_path / "out"
-    snap = KvDumpSnapshot(
-        path=out_dir / "r1_L0_req.pt",
-        payload={
-            "req_id": "r1",
-            "incident_type": "token_repeat",
-            "dump_root": str(dump_root),
-            "dump_arm_wave": 7,
-            "rank_tag": "dp0_tp0_pp0_pcp0_dcp0",
-            "layer": "L0",
-            "tensor": torch.zeros(1),
-        },
-    )
+    refused: set[str] = set()
+    fail_saves_after_partial_write(monkeypatch, refused)
+    failed_paths: list[str] = []
+    leftover_of: dict[str, str] = {}  # final ``.pt`` -> ``.pt.part`` still on disk
 
-    def _partial_then_boom(_obj, path, *_a, **_k):
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"partial-not-a-valid-pt")
-        raise OSError("disk full")
+    for flush in flushes:
+        refused.clear()
+        refused.update(layer for layer, left_behind in flush if left_behind)
+        shards = [_kv_dump_snapshot(out_dir, layer) for layer, _left_behind in flush]
+        assert KvCacheReader.write_snapshots(shards) == []
+        for shard, (_layer, left_behind) in zip(shards, flush):
+            final = str(shard.path)
+            if final not in failed_paths:
+                failed_paths.append(final)
+            leftover_of.pop(final, None)
+            if left_behind:
+                leftover_of[final] = final + ".part"
+    refused.clear()
 
-    real_unlink = Path.unlink
-
-    def _unlink_refuses_part(self, *args, **kwargs):
-        if self.suffix == ".part":
-            raise PermissionError("read-only directory")
-        return real_unlink(self, *args, **kwargs)
-
-    monkeypatch.setattr(
-        "vllm_ascend.observability.runtime_guard.dump.torch.save",
-        _partial_then_boom,
-    )
-    monkeypatch.setattr(Path, "unlink", _unlink_refuses_part)
-    assert KvCacheReader.write_snapshots([snap]) == []
-    part = out_dir / "r1_L0_req.pt.part"
-    assert part.is_file()  # could not be removed ...
-    assert list(out_dir.rglob("*.pt")) == []  # ... but the final .pt is still never truncated
-    marker = dump_root / "token_repeat" / "r1" / "wave_7" / "dp0_tp0_pp0_pcp0_dcp0" / "dump_skipped.json"
-    assert marker.is_file()
-    data = json.loads(marker.read_text(encoding="utf-8"))
-    assert data["reason"] == "torch_save_failed"
-    assert data["detail"]["partial_removed"] is False  # ... and the evidence does not claim otherwise
-    assert data["detail"]["partial_path"] == str(part)
-    assert "PermissionError" in data["detail"]["partial_remove_error"]
+    leftovers = list(leftover_of.values())
+    assert sorted(str(p) for p in out_dir.rglob("*.pt.part")) == sorted(leftovers)
+    assert list(out_dir.rglob("*.pt")) == []  # the final .pt is never truncated
+    detail = json.loads(_skip_marker(tmp_path).read_text(encoding="utf-8"))["detail"]
+    assert detail["failed_paths"] == failed_paths
+    assert detail["failed_shards"] == len(failed_paths)
+    assert detail["error"].endswith(f"r1_{flushes[0][0][0]}_req.pt.part")  # the first failure ...
+    assert detail["last_error"].endswith(f"r1_{flushes[-1][-1][0]}_req.pt.part")  # ... and the newest one
+    assert detail["partial_existed"] is True
+    # Clean only when no shard left a partial file behind.
+    assert detail["partial_removed"] is (not leftovers)
+    assert detail.get("partial_paths", []) == leftovers
+    assert ("PermissionError" in detail["partial_remove_error"]) if leftovers else "partial_remove_error" not in detail
 
 
 def test_free_bytes_at_walks_to_existing_ancestor(tmp_path: Path):

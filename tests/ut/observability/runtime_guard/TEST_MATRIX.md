@@ -38,7 +38,7 @@ Priorities: **P0** every PR / smoke; **P1** full suite; **P2** env-dependent.
 | T4b | spec_acceptance low accept rate | alert — `test_v17e_*` |
 | R1–R6 | block_ids / sensitive ids / truncate | `test_report_sanitize.py` (+ dump request_info) |
 | D1–D5 | dump_kv scope=request, quota, cooldown | Files only for armed req; quota respected |
-| D6 | `.pt` shard write | `.pt.part` + `os.replace`: a mid-write failure leaves no truncated `.pt`; the `torch_save_failed` marker's `partial_removed` reflects the real cleanup outcome (`test_write_snapshots_*`) |
+| D6 | `.pt` shard write | `.pt.part` + `os.replace`: a mid-write failure leaves no truncated `.pt`; one `torch_save_failed` marker per dump lists every failed shard and names each `.pt.part` that is still on disk (`test_write_snapshots_*`, `test_v23g_*`) |
 | C1–C4 | v1 vs v2 runner hook parity | Same report fields / detector hits |
 | M1 | `iter_local_request_rows` fallbacks | `test_manual_rows.py` |
 | U1 | io token helpers + Store prompt + snapshot cache | `test_io.py` |
@@ -95,7 +95,7 @@ Throughput / µs budgets need Ascend hardware and are not gated here.
 | V21* | — | default-path merge | Missing JSON keys fall back to `_DEFAULTS` |
 | V23* | — | dump_root / ReportWriter dump_dir | JSON / startup seed / root passed by the caller |
 | V23f | — | Arm-time dump_root, one read | Job, arm-time `request_info.json`, drain shards / skip marker and report `dump_dir` all use the first `dump_root()` read of the arm chain (`test_v23f_arm_chain_reads_dump_root_once`) |
-| V23e | — | Arm-time dump_root | Drain (shards + skip markers) lands under the `dump_root` frozen on the job, not the live config; the job carries it as `str` (`test_dump_kv_job_freezes_dump_root_as_str`) |
+| V23g | — | Queue-full split flush | A dump flushed in several chunks gets one `torch_save_failed` marker that still reports the first chunk's leftover (`test_v23g_queue_full_split_flush_keeps_every_failed_shard_in_one_marker`) |
 | V23e | — | Arm-time dump_root | Drain (shards + skip markers) lands under the `dump_root` frozen on the job, not the live config; the job carries it as `str` (`test_dump_kv_job_freezes_dump_root_as_str`) |
 | V25* | — | rank gate TP0-only | last PP + TP0 detect; leftover exec_scope / detector_placement ignored |
 

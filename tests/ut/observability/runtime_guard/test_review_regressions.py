@@ -53,6 +53,7 @@ from vllm_ascend.observability.runtime_guard.report import dumps_report_json
 from vllm_ascend.observability.runtime_guard.state import WaveTracker
 
 from ._helpers import bare_processor as _bare_processor
+from ._helpers import fail_saves_after_partial_write
 
 # ---------------------------------------------------------------- V2 (P0-5)
 
@@ -1556,6 +1557,46 @@ def test_v23f_arm_chain_reads_dump_root_once(tmp_path: Path):
     assert marker.is_file()
     assert json.loads(marker.read_text(encoding="utf-8"))["reason"] == "empty_block_ids"
     assert not reloaded_root.exists()
+
+
+def test_v23g_queue_full_split_flush_keeps_every_failed_shard_in_one_marker(tmp_path: Path, monkeypatch):
+    """A queue-full drain splits one dump into several flushes; the marker covers them all.
+
+    ``_enqueue`` retries a rejected whole-batch submit as single-shard chunks,
+    so one dump reaches ``write_snapshots`` once per chunk. The marker used to
+    be rewritten per flush, which left only the last chunk's result on disk.
+    """
+    from vllm_ascend.observability.runtime_guard import processor_dump
+    from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
+    from vllm_ascend.observability.runtime_guard.rank_gate import dump_rank_tag
+
+    monkeypatch.setattr(processor_dump, "_DUMP_SAVE_CHUNK_SHARDS", 1)
+    refused: set[str] = set()
+    fail_saves_after_partial_write(monkeypatch, refused)
+    submits: list = []
+
+    def _whole_batch_rejected(job) -> bool:
+        submits.append(job)
+        return len(submits) > 1  # no room for the batch, room for every single-shard chunk
+
+    runner = _drainable_runner(layers=("L0", "L1"))
+    proc = _drain_proc(runner, _drain_rc(dump_root=lambda: tmp_path / "live"), submit_heavy=_whole_batch_rejected)
+    # The first chunk leaves its partial file behind, the second one is cleaned up.
+    refused.add("L0")
+    RuntimeGuardProcessor._run_kv_dumps(
+        proc,
+        [{"req_id": "r1", "incident_type": "token_repeat", "manager_block_ids_by_group": [[0]], "wave": 5}],
+    )
+    assert len(submits) == 3  # the whole batch, then one flush per shard
+    for flush in submits[1:]:
+        flush()
+
+    shard_dir = tmp_path / "live" / "token_repeat" / "r1" / "wave_5" / dump_rank_tag(runner)
+    assert sorted(path.name for path in shard_dir.iterdir()) == ["dump_skipped.json", "r1_L0_req.pt.part"]
+    detail = json.loads((shard_dir / "dump_skipped.json").read_text(encoding="utf-8"))["detail"]
+    assert detail["failed_shards"] == 2
+    assert detail["partial_removed"] is False
+    assert detail["partial_paths"] == [str(shard_dir / "r1_L0_req.pt.part")]
 
 
 def test_v18e_local_stash_drops_when_dump_inactive():

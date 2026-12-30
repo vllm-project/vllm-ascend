@@ -22,6 +22,7 @@ import io
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -66,6 +67,31 @@ def bare_processor(*, boom_detectors: bool = False) -> RuntimeGuardProcessor:
     p.runtime_config.is_fully_off.return_value = False
     p.end_of_wave = MagicMock()  # type: ignore[method-assign]
     return p
+
+
+def fail_saves_after_partial_write(monkeypatch, refused_part_layers: set[str]) -> None:
+    """Make ``KvCacheReader.write_snapshots`` fail in the middle of a write.
+
+    ``torch.save`` (as called by ``dump.py``) leaves a few bytes in the
+    ``.pt.part`` and raises ``OSError``. The partial files of the layers named
+    in ``refused_part_layers`` cannot be unlinked afterwards (a directory that
+    refuses removal); the set may be changed between flushes.
+    """
+    real_unlink = Path.unlink
+
+    def _partial_then_boom(_obj, path, *_args, **_kwargs) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"partial-not-a-valid-pt")
+        raise OSError(f"disk full: {target.name}")
+
+    def _unlink(self: Path, *args, **kwargs):
+        if self.name.endswith(".part") and any(f"_{layer}_req.pt.part" in self.name for layer in refused_part_layers):
+            raise PermissionError("read-only directory")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("vllm_ascend.observability.runtime_guard.dump.torch.save", _partial_then_boom)
+    monkeypatch.setattr(Path, "unlink", _unlink)
 
 
 @contextmanager
