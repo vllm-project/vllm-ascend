@@ -166,7 +166,8 @@ def test_mixed_draft_updates_only_fia_and_reuses_target_lengths():
     prefill = speculator.build_fia_params(2, metadata, True)
     assert [(p["layer_name"], p["actual_seq_lengths"]) for p in prefill] == [("swa", [2, 5])]
 
-    speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True):
+        speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
     assert fia.seq_lens_cpu.tolist() == [8, 19, 0]
     assert fia.seq_lens_list == [8, 19, 0]
     assert not hasattr(metadata["full"], "seq_lens_cpu")
@@ -203,7 +204,8 @@ def test_all_fia_draft_reuses_fixed_target_lengths():
         block_tables=torch.arange(6, 12).reshape(3, 2),
     )
     metadata = {"full": full, "swa": swa}
-    speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
+    with patch.object(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), create=True):
+        speculator._update_decode_attn_metadata(metadata, step=2, num_reqs=2)
     assert full.seq_lens_cpu.tolist() == [9, 18, 0]
     assert swa.seq_lens_cpu.tolist() == [9, 18, 0]
     decode = speculator.build_fia_params(3, metadata, False)
