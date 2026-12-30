@@ -32,6 +32,44 @@ def _resolve_batch_arrays_fn(engine: Any, method_name: str) -> Callable[..., int
     return array_fn if callable(array_fn) else None
 
 
+def coalesce_transfer_ranges(
+    src_addrs: npt.NDArray[np.uint64],
+    dst_addrs: npt.NDArray[np.uint64],
+    lengths: npt.NDArray[np.uint64],
+) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+    """Losslessly coalesce adjacent contiguous (src, dst, length) uint64 ranges.
+
+    Two descriptors merge iff src[i] + len[i] == src[j] and dst[i] + len[i] == dst[j].
+    Sorting by src_addrs groups contiguous layer/block descriptors across BLHNC/LBHNC
+    layouts into maximally large RDMA/HCCS reads in O(N log N) NumPy (<1 ms for 20K).
+    """
+    n = lengths.size
+    if n <= 1:
+        return src_addrs, dst_addrs, lengths
+
+    if np.all(src_addrs[:-1] <= src_addrs[1:]):
+        s, d, ln = src_addrs, dst_addrs, lengths
+    else:
+        order = np.argsort(src_addrs, kind="mergesort")
+        s = src_addrs[order]
+        d = dst_addrs[order]
+        ln = lengths[order]
+
+    contig = (s[:-1] + ln[:-1] == s[1:]) & (d[:-1] + ln[:-1] == d[1:])
+    if not np.any(contig):
+        return src_addrs, dst_addrs, lengths
+
+    starts = np.empty(n, dtype=np.bool_)
+    starts[0] = True
+    starts[1:] = ~contig
+    idx = np.flatnonzero(starts)
+    return (
+        np.ascontiguousarray(s[idx], dtype=np.uint64),
+        np.ascontiguousarray(d[idx], dtype=np.uint64),
+        np.ascontiguousarray(np.add.reduceat(ln, idx), dtype=np.uint64),
+    )
+
+
 def _batch_transfer_sync(
     engine: Any,
     session_id: str,
@@ -42,6 +80,8 @@ def _batch_transfer_sync(
 ) -> int:
     if validate_uint64_transfer_columns(src_addrs, dst_addrs, lengths) == 0:
         return 0
+    if lengths.size > 1:
+        src_addrs, dst_addrs, lengths = coalesce_transfer_ranges(src_addrs, dst_addrs, lengths)
     array_fn = _resolve_batch_arrays_fn(engine, f"{method_name}_arrays")
     if array_fn is not None:
         return array_fn(session_id, src_addrs, dst_addrs, lengths)
