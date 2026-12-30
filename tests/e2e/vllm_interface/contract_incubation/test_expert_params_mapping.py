@@ -72,12 +72,15 @@ def test_param_names_route_gate_up_to_w13_and_down_to_w2(prefix):
 @pytest.mark.cpu_test
 def test_redundant_experts_map_to_logical_checkpoint_names():
     mapping = _make_mapping(num_experts=4, num_redundant_experts=3, prefix="")
-    logical_of: dict[int, int] = {}
-    for _, weight_name, expert_id, _ in mapping:
-        logical_of.setdefault(expert_id, int(weight_name.split(".")[1]))
     # Documented initial EPLB placement: [logical experts, round-robin
-    # replicas]. Changing the initial placement must update this consciously.
-    assert [logical_of[e] for e in range(7)] == [0, 1, 2, 3, 0, 1, 2]
+    # replicas]. Check every shard entry so a physical expert cannot mix
+    # shards from different logical experts.
+    expected = [0, 1, 2, 3, 0, 1, 2]
+    assert {expert_id for _, _, expert_id, _ in mapping} == set(range(len(expected)))
+    for _, weight_name, expert_id, shard_id in mapping:
+        assert int(weight_name.split(".")[1]) == expected[expert_id], (
+            f"physical expert {expert_id} shard {shard_id} mapped to {weight_name}"
+        )
 
 
 @pytest.mark.cpu_test
