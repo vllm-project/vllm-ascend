@@ -35,8 +35,9 @@ except ImportError:
 
 from vllm_ascend.compilation.compiler_interface import (  # noqa: E402
     AscendCompiler,
-    _compute_static_kernel_sizes,
+    _compute_decode_cudagraph_batch_sizes,
     _configure_backend,
+    _decode_token_sizes_by_prefix,
     npugraph_ex_compile,
 )
 
@@ -47,36 +48,29 @@ for _name in _installed_stub_names:
     sys.modules.pop(_name, None)
 
 
-def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False, **split_sizes):
+def _run_configure_backend(mode, capture_sizes, enable_super_kernel=False):
     vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=mode,
             cudagraph_capture_sizes=capture_sizes,
-            **split_sizes,
         ),
-        speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
     )
     ascend_compilation_config = SimpleNamespace(
-        enable_npugraph_ex=True,
         enable_static_kernel=True,
         enable_super_kernel=enable_super_kernel,
     )
-    compiler = AscendCompiler()
-    with patch("vllm_ascend.compilation.compiler_interface.get_ascend_config") as get_config:
-        get_config.return_value.ascend_compilation_config = ascend_compilation_config
-        compiler.compile_factors(vllm_config)
-    with patch("vllm_ascend.compilation.compiler_interface.initialize_static_kernel_runtime"):
-        compiler.initialize_cache("", prefix="backbone")
     options = {}
 
     def process_kwargs_options(config, payload):
         options.update(payload["options"])
 
-    _configure_backend(SimpleNamespace(), ascend_compilation_config, compiler._token_sizes, process_kwargs_options)
-    torchair = MagicMock()
-    _configure_backend(torchair, ascend_compilation_config, compiler._token_sizes)
-    return options, torchair.experimental_config.aclgraph._aclnn_static_shape_kernel_sym_value_range
+    _configure_backend(
+        SimpleNamespace(),
+        ascend_compilation_config,
+        vllm_config,
+        process_kwargs_options,
+    )
+    return options
 
 
 @pytest.mark.parametrize(
@@ -90,11 +84,10 @@ def test_sym_range_uses_cudagraph_capture_sizes_under_piecewise(mode):
     """PIECEWISE pieces are captured and replayed exactly at the cudagraph
     capture sizes, so those sizes must form the static kernel sym_range."""
     capture_sizes = [16, 1024, 2048, 4096, 6400, 8192]
-    options, torchair_sizes = _run_configure_backend(mode, capture_sizes)
+    options = _run_configure_backend(mode, capture_sizes)
 
     assert options["static_kernel_compile"] is True
     assert options["_vllm_aclnn_static_kernel_sym_range"] == capture_sizes
-    assert torchair_sizes == []
 
 
 @pytest.mark.parametrize(
@@ -107,8 +100,14 @@ def test_sym_range_uses_cudagraph_capture_sizes_under_piecewise(mode):
 )
 def test_sym_range_uses_decode_batch_sizes_otherwise(mode):
     """Non-piecewise routes keep the original decode batch-size sym_range."""
-    options, torchair_sizes = _run_configure_backend(mode, [1, 2, 4, 16, 1024])
-    assert options["_vllm_aclnn_static_kernel_sym_range"] == torchair_sizes == [1, 2, 4]
+    with patch(
+        "vllm_ascend.compilation.compiler_interface._compute_decode_cudagraph_batch_sizes",
+        return_value=[1, 2, 4],
+    ) as mock_compute:
+        options = _run_configure_backend(mode, [16, 1024])
+
+    assert options["_vllm_aclnn_static_kernel_sym_range"] == [1, 2, 4]
+    mock_compute.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -164,21 +163,18 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
     ascend = SimpleNamespace(enable_npugraph_ex=True, enable_static_kernel=True, enable_super_kernel=False)
     monkeypatch.setattr(ci, "get_ascend_config", lambda: SimpleNamespace(ascend_compilation_config=ascend))
     monkeypatch.setattr(ci, "initialize_static_kernel_runtime", MagicMock())
-    compute = MagicMock(wraps=_compute_static_kernel_sizes)
-    monkeypatch.setattr(ci, "_compute_static_kernel_sizes", compute)
     compiler = AscendCompiler()
-    sizes = compiler.compile_factors(config)["static_kernel_sizes"]
+    factors = compiler.compile_factors(config)
     compiler.initialize_cache("", disable_cache=True, prefix=prefix)
 
-    assert sizes.get(prefix, sizes["default"]) == expected
+    assert factors["decode_token_sizes_by_prefix"].get(prefix, factors["decode_token_sizes"]) == expected
 
     options = {}
 
-    def compile_graph(graph, inputs, compiler_config, token_sizes, *args):
+    def compile_graph(*args, **kwargs):
         _configure_backend(
-            SimpleNamespace(), ascend, token_sizes, lambda _, payload: options.update(payload["options"])
+            SimpleNamespace(), ascend, config, lambda _, payload: options.update(payload["options"]), **kwargs
         )
-        assert token_sizes.torchair == expected
         return None, None
 
     monkeypatch.setattr(ci, "npugraph_ex_compile", compile_graph)
@@ -188,7 +184,6 @@ def test_split_decode_static_kernel_grid(monkeypatch, prefix, query_lens, budget
     options.clear()
     compiler.load(("key", None), MagicMock(), [], 0, MagicMock())
     assert options["_vllm_aclnn_static_kernel_sym_range"] == expected
-    compute.assert_called_once_with(config)
 
 
 def test_initialize_cache_before_compile_factors():
@@ -211,16 +206,14 @@ def test_mtp5_uses_resolved_token_sizes():
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=16),
         speculative_config=SimpleNamespace(num_speculative_tokens=5),
-        uniform_decode_query_len=6,
     )
-    assert _compute_static_kernel_sizes(config) == {"default": [6, 8, 10, 12, 14, 16, 48, 56, 60, 64]}
+    assert _compute_decode_cudagraph_batch_sizes(config) == [6, 8, 10, 12, 14, 16, 48, 56, 60, 64]
 
 
 def test_adaptive_target_with_eager_draft():
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-            cudagraph_capture_sizes=[1, 3, 4, 6, 8],
             max_cudagraph_capture_size=8,
             max_decode_cudagraph_capture_tokens=8,
         ),
@@ -231,27 +224,35 @@ def test_adaptive_target_with_eager_draft():
         get_varlen_decode_cudagraph_token_sizes=MagicMock(return_value=[1, 3, 6, 8]),
     )
     # A legacy unified grid has no separate target override.
-    assert _compute_static_kernel_sizes(config) == {"default": [4, 6, 8]}
+    assert _decode_token_sizes_by_prefix(config) == {}
     config.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2]
-    assert _compute_static_kernel_sizes(config) == {"default": [4, 6, 8], "backbone": [1, 3, 6, 8]}
+    assert _decode_token_sizes_by_prefix(config) == {"backbone": [1, 3, 6, 8]}
     config.get_varlen_decode_cudagraph_token_sizes.assert_called_once_with(4)
 
 
 def test_sym_range_covers_split_prefill_and_decode_grids():
     """Newer vllm resolves prefill token sizes and decode request sizes
     separately; under PIECEWISE both grids must enter the sym_range."""
-    options, torchair_sizes = _run_configure_backend(
-        CUDAGraphMode.PIECEWISE,
-        [1, 8, 4096],
-        prefill_cudagraph_capture_token_sizes=[1024, 2048],
-        decode_cudagraph_capture_request_sizes=[16, 2048],
+    vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE,
+            cudagraph_capture_sizes=[4096],
+            prefill_cudagraph_capture_token_sizes=[1024, 2048],
+            decode_cudagraph_capture_request_sizes=[16, 2048],
+        ),
     )
-    assert options["_vllm_aclnn_static_kernel_sym_range"] == [1024, 2048, 16]
-    assert torchair_sizes == [1, 8]
+    ascend_compilation_config = SimpleNamespace(enable_static_kernel=True, enable_super_kernel=False)
+    captured = {}
+
+    def process_kwargs_options(config, payload):
+        captured.update(payload["options"])
+
+    _configure_backend(SimpleNamespace(), ascend_compilation_config, vllm_config, process_kwargs_options)
+    assert captured["_vllm_aclnn_static_kernel_sym_range"] == [1024, 2048, 16]
 
 
 def test_super_kernel_options_enabled():
-    options, _ = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
+    options = _run_configure_backend(CUDAGraphMode.PIECEWISE, [16], enable_super_kernel=True)
 
     assert options["super_kernel_optimize"] is True
 
@@ -281,7 +282,7 @@ def test_patch_restored_after_compile_failure(monkeypatch, cache_dir):
             graph=MagicMock(),
             example_inputs=[],
             compiler_config={},
-            token_sizes=None,
+            vllm_config=MagicMock(),
             ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
             compile_range=MagicMock(),
             key="backbone",
