@@ -3370,7 +3370,7 @@ Select the tab for the target hardware.
 
     This recipe uses Prefill DP4/PCP2/TP1, Decode DP8/TP1, and
     the same W4A8 checkpoint. Pooling keeps its own serving path: Decode uses
-    `--no-enable-prefix-caching` and does not use `--async-scheduling`.
+    `--enable-prefix-caching` and does not use `--async-scheduling`.
 
     ##### 5.4.3.1 Prepare Memcache
 
@@ -3483,10 +3483,9 @@ Select the tab for the target hardware.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=36000
-    export HCCL_BUFFSIZE=1024
+    export HCCL_BUFFSIZE=128
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_INTRA_ROCE_ENABLE=1
-    export HCCL_OP_EXPANSION_MODE="AIV"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export ASCEND_RT_VISIBLE_DEVICES=$1
 
@@ -3519,14 +3518,13 @@ Select the tab for the target hardware.
         --tool-call-parser deepseek_v41 \
         --enable-auto-tool-choice \
         --safetensors-load-strategy lazy \
-        --gpu-memory-utilization 0.97 \
-        --kv-cache-memory-bytes 4900000000 \
+        --gpu-memory-utilization 0.96 \
         --quantization ascend \
+        --enforce-eager \
         --swa-bounded-replay \
         --enable-prefix-caching \
         --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
         --additional-config '{
-            "enable_cpu_binding":true,
             "enable_flashcomm1":false,
             "enable_fused_mc2":0,
             "enable_shared_expert_dp":true
@@ -3585,7 +3583,7 @@ Select the tab for the target hardware.
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_USE_V2_MODEL_RUNNER=1
     export VLLM_ENGINE_READY_TIMEOUT_S=36000
-    export HCCL_BUFFSIZE=1800
+    export HCCL_BUFFSIZE=1024
     export HCCL_CONNECT_TIMEOUT=1200
     export HCCL_INTRA_ROCE_ENABLE=1
     export HCCL_OP_EXPANSION_MODE="AIV"
@@ -3614,7 +3612,7 @@ Select the tab for the target hardware.
         --max-num-batched-tokens 512 \
         --max-num-seqs 72 \
         --block-size 128 \
-        --no-enable-prefix-caching \
+        --enable-prefix-caching \
         --no-swa-bounded-replay \
         --trust-remote-code \
         --tokenizer-mode deepseek_v41 \
@@ -3622,8 +3620,7 @@ Select the tab for the target hardware.
         --tool-call-parser deepseek_v41 \
         --enable-auto-tool-choice \
         --safetensors-load-strategy lazy \
-        --gpu-memory-utilization 0.97 \
-        --kv-cache-memory-bytes 4600000000 \
+        --gpu-memory-utilization 0.96 \
         --quantization ascend \
         --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
         --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
@@ -3657,7 +3654,6 @@ Select the tab for the target hardware.
                 "enable_npugraph_ex":true,
                 "enable_static_kernel":false
             },
-            "enable_cpu_binding":true,
             "enable_flashcomm1":false,
             "multistream_overlap_shared_expert":true,
             "recompute_scheduler_enable":true
