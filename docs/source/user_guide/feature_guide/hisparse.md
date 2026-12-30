@@ -151,8 +151,11 @@ NPU for follower layers. You can use cross-node KV transfer without enabling it.
   [HComm multi-channel URMA fix](https://gitcode.com/cann/hcomm/pull/7934).
   We tested CANN `9.3.0.P035` and `9.3.0.P036`.
 - **MemFabric.** Use the paired `memfabric-hybrid` and `memcache-hybrid`
-  versions pinned by your vLLM Ascend revision. Run `mfcli kernel info` to
-  check the AICPU kernel. For UBoE, see the [P/D requirements](#prefill-and-decode-disaggregation).
+  versions pinned by your vLLM Ascend revision. The MemFabric AICPU kernel
+  comes preinstalled in official A5 nightly images. After manually upgrading
+  `memfabric-hybrid`, run `mfcli kernel install` in the same environment to
+  reinstall the matching kernel. Verify the installation with `mfcli kernel info`.
+  For UBoE, see the [P/D requirements](#prefill-and-decode-disaggregation).
 
 Use an [A5 nightly image](../../developer_guide/contribution/nightly_ci_test.md)
 that contains this option. Check the actual revisions before launching.
