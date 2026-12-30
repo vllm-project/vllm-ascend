@@ -1039,6 +1039,7 @@ def _describe_artifacts(root: Path, artifact_paths: Sequence[str]) -> list[dict]
 def _validate_artifacts(root: Path, artifacts: Sequence[dict]) -> bool:
     # Restore copies only listed paths. Check every hop, even if an unlisted
     # target still exists in the cache and the link resolves there.
+    root = Path(os.path.abspath(root))
     required = set()
     for artifact in artifacts:
         if not _validate_artifact(root, artifact):
@@ -1098,6 +1099,8 @@ def _atomic_publish_artifact(
 
     if kind not in ("file", "symlink"):
         raise RuntimeError(f"unsupported artifact kind: {kind!r}")
+    if kind == "symlink" and not isinstance(artifact.get("target"), str):
+        raise RuntimeError("invalid symlink artifact target")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{destination.name}.build-cache-", suffix=".tmp", dir=destination.parent)
@@ -1105,11 +1108,8 @@ def _atomic_publish_artifact(
     temp = Path(name)
     try:
         if kind == "symlink":
-            target = artifact.get("target")
-            if not isinstance(target, str):
-                raise RuntimeError("invalid symlink artifact target")
             temp.unlink()
-            temp.symlink_to(target)
+            temp.symlink_to(artifact["target"])
         else:
             shutil.copy2(source, temp)
         os.replace(temp, destination)

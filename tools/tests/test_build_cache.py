@@ -819,6 +819,39 @@ def test_third_party_symlink_restores_link_and_internal_target(tmp_path: Path):
     assert os.access(protoc, os.X_OK)
 
 
+def test_multihop_symlink_validation_and_restore(tmp_path: Path, monkeypatch):
+    engine = _load_engine("build_cache_multihop_test")
+    monkeypatch.chdir(tmp_path)
+    entry = Path("entry")
+    root = entry / "artifacts"
+    root.mkdir(parents=True)
+    (root / "lib.so").symlink_to("lib.so.1")
+    (root / "lib.so.1").symlink_to("lib.so.1.2")
+    (root / "lib.so.1.2").write_bytes(b"library")
+
+    paths = engine._collect_artifacts(root, {}, ["lib.so"])
+    artifacts = engine._describe_artifacts(root, paths)
+    assert engine._validate_artifacts(root, artifacts)
+    output = tmp_path / "out"
+    engine._restore_entry(entry, output, {"artifacts": artifacts})
+    assert (output / "lib.so").read_bytes() == b"library"
+    assert os.readlink(output / "lib.so") == "lib.so.1"
+    assert os.readlink(output / "lib.so.1") == "lib.so.1.2"
+
+    incomplete = [item for item in artifacts if item["path"] != "lib.so.1"]
+    for base in (root, tmp_path / "entry" / ".." / root):
+        assert not engine._validate_artifacts(base, incomplete)
+
+
+def test_invalid_symlink_target_leaves_output_untouched(tmp_path: Path):
+    engine = _load_engine("build_cache_invalid_target_test")
+    output = tmp_path / "out"
+    artifact = {"path": "bin/protoc", "kind": "symlink", "target": None}
+    with pytest.raises(RuntimeError, match="invalid symlink artifact target"):
+        engine._atomic_publish_artifact(tmp_path, output, artifact)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("damage", ["retarget", "missing-record", "missing-hop", "cycle"])
 def test_corrupted_cached_symlink_rebuilds(tmp_path: Path, damage: str):
     build = _third_party_build(tmp_path, "protobuf.cc")
