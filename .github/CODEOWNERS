@@ -306,6 +306,7 @@
 /vllm_ascend/models/glm5next/recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/glm5next/recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/models/glm5_dspark.py @lijiahang226 @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
+/vllm_ascend/models/hy_v4_flash/ @LostFox11
 /vllm_ascend/models/kimi_k3 @Dawn952 @hust17yixuan
 /vllm_ascend/models/kimi_k3/kimi_k3_dspark.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
 /vllm_ascend/models/kimi_k3/kimi_k3_mtp.py @Dawn952 @hust17yixuan @drslark @slippersss @zhenwenqi2024 @jiajinzhu2 @lilinsiman
