@@ -79,3 +79,76 @@ def test_dspark_draft_partition_isolation(
     assert patch_dspark.model_utils.get_draft_quant_config is get_quant_config
     assert patch_dspark.dspark_utils.get_pp_group is get_pp_group
     assert "_should_share" not in vars(patch_dspark.dspark_utils)
+
+
+@pytest.mark.parametrize(
+    "model_quant_type",
+    [
+        "W4A4_HIFP4",
+        "W4A4_HIF4",
+        "W4A8_HIF4",
+        "W4A8_HIF4_MXFP8",
+        "W4A8_HIFP4_MXFP8",
+    ],
+)
+def test_hif4_draft_quant_config_drops_only_target_group_size(model_quant_type):
+    target_quant_config = SimpleNamespace(
+        quant_description={
+            "model_quant_type": model_quant_type,
+            "group_size": 64,
+            "mtp.0.ffn.experts.0.w1.group_size": 32,
+        },
+        packed_modules_mapping={"experts": ["experts.0.w1"]},
+    )
+
+    draft_quant_config = patch_dspark._get_inherited_quant_config(target_quant_config)
+
+    assert draft_quant_config is not target_quant_config
+    assert draft_quant_config.quant_description is not target_quant_config.quant_description
+    assert "group_size" not in draft_quant_config.quant_description
+    assert draft_quant_config.quant_description["mtp.0.ffn.experts.0.w1.group_size"] == 32
+    assert draft_quant_config.packed_modules_mapping == target_quant_config.packed_modules_mapping
+    assert target_quant_config.quant_description["group_size"] == 64
+
+
+@pytest.mark.parametrize(
+    "quant_description",
+    [
+        {"model_quant_type": "W4A8_MXFP", "group_size": 64},
+        {"model_quant_type": "W4A4_HIFP4"},
+    ],
+)
+def test_non_hif4_or_non_global_group_size_config_is_unchanged(quant_description):
+    target_quant_config = SimpleNamespace(quant_description=quant_description)
+    assert patch_dspark._get_inherited_quant_config(target_quant_config) is target_quant_config
+
+
+def test_hif4_same_checkpoint_draft_uses_stripped_quant_config(monkeypatch):
+    target_quant_config = SimpleNamespace(
+        quant_description={
+            "model_quant_type": "W4A4_HIFP4",
+            "group_size": 64,
+            "mtp.0.ffn.experts.0.w1.group_size": 32,
+        },
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        model_config=SimpleNamespace(model="target", architecture="GlmMoeDsaForCausalLM"),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(model="target", architectures=["Glm5DSparkForCausalLM"])
+        ),
+        quant_config=target_quant_config,
+    )
+    seen = {}
+
+    def load(target, received_config):
+        seen["draft"] = patch_dspark.model_utils.get_draft_quant_config(received_config)
+        return target
+
+    monkeypatch.setattr(patch_dspark, "_original_load_dspark_model", load)
+    target = object()
+    assert patch_dspark._load_dspark_model_with_target_quant(target, config) is target
+    assert seen["draft"] is not target_quant_config
+    assert "group_size" not in seen["draft"].quant_description
+    assert target_quant_config.quant_description["group_size"] == 64
+    assert patch_dspark.model_utils.get_draft_quant_config is patch_dspark._original_get_draft_quant_config
