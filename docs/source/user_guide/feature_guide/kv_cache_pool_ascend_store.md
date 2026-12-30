@@ -37,7 +37,7 @@ KV Cache supports the following three external storage backends, choose the stor
 
     | Category | Constraints |
     | :--- | :--- |
-    | Software Dependencies | • Mooncake >= 0.3.14.post1.<br>• Mooncake wheel requires glibc >= 2.35. |
+    | Software Dependencies | • Mooncake >= 0.3.14.post1.<br>• Mooncake wheel requires Glibc >= 2.35. |
     | Deployment | Supports both the PD Disaggregation and PD-Mixed scenarios, Store/PD traffic separation applies to A3 and 950PR&950DT Products. |
 
 === "Memcache backend"
@@ -131,7 +131,7 @@ You can optionally use [kvpool_envcheck](https://github.com/vllm-project/vllm-as
 
 #### Step 1: Software Installation
 
-1. Check the Mooncake wheel dependency (for the glibc version requirement, see Software Dependencies in Constraints and Limitations):
+1. Check the Mooncake wheel dependency (for the Glibc version requirement, see Software Dependencies in Constraints and Limitations):
 
     ```shell
     ldd --version
@@ -754,7 +754,7 @@ For host transports, use `host_rdma` with a CX NIC, `host_tcp` over TCP/IP or `h
 
 For `ock.mmc.local_service.protocol = device_rdma`, choose the settings for your hardware:
 
-- **A2 and A3:** The default AICPU path does not require these exports. If you opt into HCOMM (CANN 9.1 or later), set both variables below. On A2, HCOMM stages dynamically registered KV cache through pre-registered host DRAM.
+- **A2 and A3:** The default AI CPU path does not require these exports. If you opt into HCOMM (CANN 9.1 or later), set both variables below. On A2, HCOMM stages dynamically registered KV cache through pre-registered host DRAM.
 - **A5 with 1825 RoCE:** With MemFabric 1.5.0 or later, enable HCOMM. Remote transfers require a nonzero swap size. Direct host RoCE transfers require CANN 9.3 or later.
 
 For these HCOMM deployments, run the following in each launch shell before starting vLLM or a standalone Memcache provider:
@@ -876,7 +876,7 @@ Find the installation path:
 pip show memcache_hybrid
 ```
 
-Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. MemCache 1.5+ ships a unified `mmc.conf` template in `{INSTALL_PATH}/memcache_hybrid/config/mmc.conf` (replacing the separate `mmc-meta.conf` and `mmc-local.conf` templates shipped in 1.3.x); custom separated configuration files remain supported.
+Replace `{INSTALL_PATH}` in the launchers with the `Location` from `pip show`. Memcache 1.5+ ships a unified `mmc.conf` template in `{INSTALL_PATH}/memcache_hybrid/config/mmc.conf` (replacing the separate `mmc-meta.conf` and `mmc-local.conf` templates shipped in 1.3.x); custom separated configuration files remain supported.
 
 For standalone deployments or a custom configuration directory, copy the packaged template (or create separate `mmc-meta.conf` and `mmc-local.conf` files directly from the examples below), edit the keys, and export the appropriate path before starting each process. If you copy from unified `mmc.conf` on MemCache 1.5+, make sure `ock.mmc.meta_service.config_store_url` and `ock.mmc.local_service.config_store_url` stay identical because MemCache 1.5 prefers the MetaService key when both are present.
 
