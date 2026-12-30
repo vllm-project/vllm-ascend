@@ -82,3 +82,79 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## Prometheus metrics
+
+`load_balance_proxy_server_example.py` exposes Prometheus text format on
+`GET /metrics`, and it is the only target Prometheus needs for the PD pool: the
+response carries the proxy's own signals plus the merged `vllm:*` metrics of
+every registered prefiller and decoder.
+
+```bash
+curl -s http://localhost:9000/metrics | grep '^pd_proxy_'
+```
+
+The values live in the shared scheduler, so `--workers N` reports one
+consistent set of series and no `PROMETHEUS_MULTIPROC_DIR` setup is needed.
+
+`pd_proxy_requests_total` counts every request the proxy admits exactly once,
+including one that fails before its decode stream starts, so
+`sum by (result) (rate(pd_proxy_requests_total[5m]))` is the real request rate
+and `result="error"` gives the failure ratio. Failures also report the pipeline
+stage they stopped in via `pd_proxy_requests_failed_total{stage}`: `prefill`,
+`decode_pick`, `decode_status`, `decode_connect`, `decode_stream`,
+`decode_incomplete`, and `proxy_error` for an unexpected proxy-side error. A
+client disconnect is reported as `result="cancelled"` and is not a stage
+failure.
+
+`pd_proxy_request_seconds` measures every admitted request, failures included,
+so use `pd_proxy_requests_total` for the outcome split; the histogram is left
+unlabeled on purpose to keep its series count low.
+
+### Backend `vllm:*` metrics through the proxy
+
+Prometheus does not have to know how many prefiller/decoder instances exist or
+where they are. A background job in the process owning the scheduler scrapes
+`/metrics` from every registered prefiller and decoder every
+`--metrics-scrape-interval` seconds (default `5`), merges the series and appends
+them to the same `/metrics` response with two labels attached:
+
+- `role="prefill"` or `role="decode"`;
+- `instance="<host>:<port>"`.
+
+Instances added or removed at runtime join or leave the merged output on the
+next round. Series are not summed by the proxy: `sum by (role, model_name)
+(vllm:num_requests_running)` or any other PromQL aggregation works as usual and
+per-instance attribution stays intact. HELP/TYPE are preserved, so histograms
+such as `vllm:e2e_request_latency_seconds` still work with
+`histogram_quantile`. If a backend already emits `role` or `instance`, its value
+is kept as `exported_role` / `exported_instance`.
+
+Hardware and runtime namespaces are dropped before merging (default prefixes:
+`npu_`, `node_`, `dcgm_`, `dcmi_`, `container_`, `machine_`, `process_`,
+`python_`, `pd_proxy_`). Override them with
+`--metrics-exclude-prefix PREFIX [PREFIX ...]`, or pass the flag with no value to
+keep every backend metric. `*_created` samples and duplicate series within one
+backend are dropped. NPU, RoCE and optical-module metrics still come from
+`npu-exporter` (port `8082`) on each node.
+
+Scrape health is exported alongside the merged series:
+`pd_proxy_backend_up{role,instance}` is `1` when the last scrape of that backend
+succeeded and `0` otherwise (including a malformed exposition),
+`pd_proxy_backend_scrape_timestamp_seconds` is when the last round finished, and
+`pd_proxy_backend_scrape_seconds` is how long it took. One failing backend only
+marks itself down: proxy series and the remaining backends are still served. The
+backend section is one atomic snapshot of the last round, so an instance added
+or removed at runtime joins or leaves it (including its `pd_proxy_backend_up`
+point) on the next round, at most `--metrics-scrape-interval` seconds later.
+
+```promql
+sum by (role) (vllm:num_requests_running)     # load per pool across all instances
+pd_proxy_backend_up == 0                      # backends whose /metrics is failing
+time() - pd_proxy_backend_scrape_timestamp_seconds   # staleness of the merge
+```
+
+Set `--metrics-scrape-interval 0` to disable backend aggregation and expose only
+the proxy's own `pd_proxy_*` series; `--metrics-scrape-timeout` (default `3`)
+bounds each backend request. Backend `/metrics` requests carry
+`Authorization: Bearer $OPENAI_API_KEY`, like the inference calls.

@@ -1,0 +1,15 @@
+pr: 26295
+entries:
+  - category: feature
+    text: >-
+      The non-layerwise PD example proxy (`load_balance_proxy_server_example.py`)
+      now serves Prometheus metrics on `GET /metrics`: per-instance scheduler
+      load and drain state, in-flight requests, request outcomes, recompute
+      fallbacks, and histograms for the prefiller leg, the KV-transfer leg and
+      end-to-end proxy time. The same endpoint also merges the `vllm:*` metrics of
+      every registered prefiller and decoder (relabelled with `role` and
+      `instance`, refreshed in the background), so Prometheus only needs the proxy
+      as a single target and no longer has to track backend instances that change
+      at runtime; hardware namespaces such as `npu_*` are not re-exported and NPU
+      scraping via `npu-exporter` is unchanged. The series stay consistent with
+      `--workers N` without setting `PROMETHEUS_MULTIPROC_DIR`.
