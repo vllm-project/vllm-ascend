@@ -2907,9 +2907,30 @@ at::Tensor restore_tensor(uintptr_t ptr_val, const std::vector<int64_t>& shape,
 } // namespace vllm_ascend
 
 #ifdef ASCEND_PLATFORM_310P
+#include <hccl/hccl.h>
+
+// Submit through the same host queue as the producer during ACL graph capture.
+static void tp_all_reduce_310(const at::Tensor& input, at::Tensor output, int64_t handle)
+{
+    TORCH_CHECK(handle && input.scalar_type() == at::kHalf && output.scalar_type() == at::kHalf &&
+                input.device() == output.device() && input.sizes() == output.sizes() &&
+                input.is_contiguous() && output.is_contiguous(), "Invalid 310P TP reduction");
+    const auto stream = c10_npu::getCurrentNPUStream(input.get_device());
+    auto submit = [input, output, handle, stream]() -> int {
+        const auto status = HcclAllReduce(input.data_ptr(), output.data_ptr(), input.numel(),
+                                          HCCL_DATA_TYPE_FP16, HCCL_REDUCE_SUM,
+                                          reinterpret_cast<HcclComm>(handle), stream.stream(false));
+        TORCH_CHECK(status == HCCL_SUCCESS, "310P TP AllReduce failed: ", status);
+        return 0;
+    };
+    at_npu::native::OpCommand::RunOpApiV2("TpAllReduce310", submit);
+}
+
 // Pybind on Ascend 310P
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
+    ops.def("_tp_all_reduce_310(Tensor input, Tensor(a!) output, int handle) -> ()");
+    ops.impl("_tp_all_reduce_310", c10::DispatchKey::PrivateUse1, &tp_all_reduce_310);
     ops.def("get_npu_view_from_cpu_tensor(Tensor cpu_tensor) -> Tensor?");
     ops.impl("get_npu_view_from_cpu_tensor", c10::DispatchKey::CompositeExplicitAutograd,
              &vllm_ascend::get_npu_view_from_cpu_tensor);

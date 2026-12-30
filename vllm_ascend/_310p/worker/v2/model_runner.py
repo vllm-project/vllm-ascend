@@ -189,6 +189,70 @@ class NPUModelRunner310V2(NPUModelRunner):
             pin_memory=pin_memory,
         )
 
+    _decode_comm = None
+
+    def _use_stream_all_reduce(self) -> bool:
+        pc = self.parallel_config
+        return (
+            self.ascend_config.enable_310p_stream_all_reduce
+            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and pc.tensor_parallel_size in (2, 4)
+            and pc.world_size == pc.tensor_parallel_size
+            and pc.nnodes_within_dp == 1
+            and pc.data_parallel_size == 1
+            and not pc.enable_expert_parallel
+            and not pc.enable_dbo
+            and not self.ascend_config.multistream_overlap_shared_expert
+            and not self.vllm_config.speculative_config
+        )
+
+    def capture_model(self, *, profile_only: bool = False) -> int:
+        if profile_only or not self._use_stream_all_reduce():
+            return super().capture_model(profile_only=profile_only)
+
+        from vllm.distributed import get_tp_group
+
+        from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+
+        tp = get_tp_group()
+        comm = tp.device_communicator
+        if comm is None or comm.quantized_ar is not None:
+            return super().capture_model()
+
+        # Create collectively before capture. Graph replay retains the handle.
+        if self._decode_comm is None:
+            self._decode_comm = PyHcclCommunicator(tp.cpu_group, self.device)
+            if self._decode_comm.disabled:
+                raise RuntimeError("310P stream all-reduce requires HCCL")
+        comm.capture_all_reduce = self._stream_all_reduce
+        try:
+            return super().capture_model()
+        finally:
+            comm.capture_all_reduce = None
+
+    def _stream_all_reduce(self, x: torch.Tensor, *, inplace: bool) -> torch.Tensor | None:
+        if (
+            x.dtype != torch.float16
+            or x.ndim != 2
+            or not 0 < x.shape[0] <= 128
+            or x.shape[1] != self.model_config.get_hidden_size()
+            or not x.is_contiguous()
+            or not torch.npu.is_current_stream_capturing()
+        ):
+            return None
+        out = x if inplace else torch.empty_like(x)
+        torch.ops._C_ascend._tp_all_reduce_310(x, out, self._decode_comm.comm.value)
+        return out
+
+    def shutdown(self) -> None:
+        try:
+            super().shutdown()
+        finally:
+            if self._decode_comm is not None:
+                torch.npu.synchronize()
+                self._decode_comm.close()
+                self._decode_comm = None
+
     @staticmethod
     def _validate_config(vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config

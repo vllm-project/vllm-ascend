@@ -151,6 +151,9 @@ class _NpuAll2AllManager:
 
 
 class NPUCommunicator(DeviceCommunicatorBase):
+    # Installed by the 310P runner only while capturing decode graphs.
+    capture_all_reduce = None
+
     def __init__(
         self,
         cpu_group: dist.ProcessGroup,
@@ -224,5 +227,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
             return input_
         if self.quantized_ar is not None and self.world_size > 1:
             return self.quantized_ar.all_reduce(input_)
+        if self.capture_all_reduce is not None:
+            output = self.capture_all_reduce(input_, inplace=False)
+            if output is not None:
+                return output
         # vLLM registers all_reduce as an out-of-place custom op.
         return super().all_reduce(input_.clone())

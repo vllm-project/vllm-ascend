@@ -952,3 +952,31 @@ def test_adjust_kernel_block_sizes_respects_physical_blocks(block_sizes, head_si
 def test_adjust_kernel_block_sizes_rejects_incompatible_physical_blocks():
     with pytest.raises(NotImplementedError, match="divides every attention cache block size"):
         _adjust_kernel_block_sizes([96], [128])
+
+
+@pytest.mark.parametrize("rows", [0, 129])
+def test_stream_reduce_falls_back_outside_decode_range(rows):
+    assert (
+        NPUModelRunner310V2._stream_all_reduce(None, torch.empty(rows, 16, dtype=torch.float16), inplace=False) is None
+    )
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_stream_reduce_preserves_output_contract(monkeypatch, inplace):
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(get_hidden_size=lambda: 16),
+        _decode_comm=SimpleNamespace(comm=SimpleNamespace(value=7)),
+    )
+    x = torch.ones(128, 16, dtype=torch.float16)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+
+    def reduce(src, dst, handle):
+        assert handle == 7
+        dst.copy_(src * 2)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "_tp_all_reduce_310", reduce, raising=False)
+    out = NPUModelRunner310V2._stream_all_reduce(runner, x, inplace=inplace)
+    assert (out is x) == inplace
+    assert torch.all(out == 2)
+    if not inplace:
+        assert torch.all(x == 1)

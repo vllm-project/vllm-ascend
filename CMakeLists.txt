@@ -195,6 +195,7 @@ else()
 endif()
 
 if(SOC_VERSION MATCHES "ascend310p.*")
+    target_link_libraries(vllm_ascend_C PRIVATE hccl)
     target_compile_definitions(vllm_ascend_C PRIVATE -DASCEND_PLATFORM_310P -DVLLM_ENABLE_LORA_DIRECT_KERNELS)
 endif()
 
