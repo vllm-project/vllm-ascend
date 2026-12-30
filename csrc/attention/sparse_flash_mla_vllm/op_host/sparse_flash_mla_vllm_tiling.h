@@ -228,6 +228,8 @@ public:
     uint32_t bSize = 0;
     uint32_t n1Size = 0;
     uint32_t n2Size = 0;
+    uint32_t oriKvN2Size = 0;
+    uint32_t cmpKvN2Size = 0;
     uint32_t s1Size = 0;
     int64_t s2Size = 0;
     int64_t cmpS2Size = 0; // A5
@@ -374,6 +376,8 @@ private:
     uint32_t bSize_ = 0;
     uint32_t n1Size_ = 0;
     uint32_t n2Size_ = 0;
+    uint32_t oriKvN2Size_ = 0;
+    uint32_t cmpKvN2Size_ = 0;
     uint32_t gSize_ = 0;
     uint32_t s1Size_ = 0;
     int64_t s2Size_ = 0;
@@ -478,6 +482,8 @@ public:
     uint32_t bSize_ = 0;
     uint32_t n1Size_ = 0;
     uint32_t n2Size_ = 0;
+    uint32_t oriKvN2Size_ = 0;
+    uint32_t cmpKvN2Size_ = 0;
     uint32_t gSize_ = 0;
     uint32_t s1Size_ = 0;
     int64_t s2Size_ = 0;

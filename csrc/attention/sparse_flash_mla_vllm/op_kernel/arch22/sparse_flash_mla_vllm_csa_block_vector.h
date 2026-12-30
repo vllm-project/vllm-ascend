@@ -1050,118 +1050,66 @@ __aicore__ inline void SMLAVectorBlock<SMLAT>::DealBmm2ResBaseBlock(const RunInf
     LocalTensor<T> bmm2ResUb = tmpBuff1.Get<T>();
     bmm2ResUb.SetSize(vec2ComputeSize);
     DataCopy(bmm2ResUb, tmpBmm2ResUb, vec2ComputeSize);
+    PipeBarrier<PIPE_V>();
     SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
     pingpongFlag ^= 1; // pingpong 0 1切换
 
     uint32_t inOutBaseOffset = mStart * columnCount;
     uint32_t baseOffset = mSplitInfo.nBufferStartM / 2 + startRow;
 
-    if constexpr (!HEAD_RATIO_ONE) {
-        if (!info.isFirstSInnerLoop) {
-            event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
-            SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-            WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
+    // Always accumulate across S2 loops in vec2ResGm rather than reusing mm2ResGm:
+    // PreloadPipeline launches Vec1(loop+1) -> MM2(loop+1) before Vec2(loop), so
+    // MM2(loop+1) writes mm2ResGm[(loop+1)%2] == mm2ResGm[(loop-1)%2] concurrently
+    // while Vec2(loop) reads the previous loop's accumulator.
+    if (!info.isFirstSInnerLoop) {
+        event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+        SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
+        WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
 
-            LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff1.Get<MM2_OUT_T>();
-            bmm2ResPreUb = bmm2ResPreUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-            WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
+        LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff1.Get<MM2_OUT_T>();
+        bmm2ResPreUb = bmm2ResPreUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
+        WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
 
-            uint64_t vec2ResGmOffset =
-                ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(bmm2ResPreUb, vec2ResGm[vec2ResGmOffset], vec2ComputeSize);
+        uint64_t vec2ResGmOffset =
+            ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
+        DataCopy(bmm2ResPreUb, vec2ResGm[vec2ResGmOffset], vec2ComputeSize);
 
-            SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
+        SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
+        WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
 
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384];
-            Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-                 {1, 8});
-            PipeBarrier<PIPE_V>();
+        uint32_t idx = info.loop % (constInfo.preLoadNum);
+        LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384];
+        Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
+             {1, 8});
+        PipeBarrier<PIPE_V>();
 
-            RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
-            AscendC::PipeBarrier<PIPE_V>();
-            Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
-            AscendC::PipeBarrier<PIPE_V>();
+        RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
+        AscendC::PipeBarrier<PIPE_V>();
+        Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
+        AscendC::PipeBarrier<PIPE_V>();
 
-            SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-            pingpongFlag ^= 1;
-        }
+        SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
+        pingpongFlag ^= 1;
+    }
 
-        if (info.isLastS2Loop) {
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384];
-            Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset],
-                 (dealRowCount + 7) / 8, {1, 8});
-            PipeBarrier<PIPE_V>();
-            RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
-            PipeBarrier<PIPE_V>();
-            Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
-        } else {
-            LocalTensor<T> outUb = outputBuff1.Get<T>();
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
-            SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            uint64_t vec2ResGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(vec2ResGm[vec2ResGmOffset], outUb, vec2ComputeSize);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        }
+    if (info.isLastS2Loop) {
+        uint32_t idx = info.loop % (constInfo.preLoadNum);
+        LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384];
+        Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset],
+             (dealRowCount + 7) / 8, {1, 8});
+        PipeBarrier<PIPE_V>();
+        RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
+        PipeBarrier<PIPE_V>();
+        Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
     } else {
-        // 除第一个循环外，均需要更新中间计算结果
-        if (!info.isFirstSInnerLoop) {
-            event_t eventIdMte2WaitMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
-            SetFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-            WaitFlag<HardEvent::MTE3_MTE2>(eventIdMte2WaitMte3);
-
-            LocalTensor<MM2_OUT_T> bmm2ResPreUb = inputBuff1.Get<MM2_OUT_T>();
-            bmm2ResPreUb = bmm2ResPreUb[pingpongFlag * INPUT1_BUFFER_OFFSET / sizeof(MM2_OUT_T)];
-            WaitFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-
-            uint64_t accumGmOffset =
-                ((info.loop - 1) % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(bmm2ResPreUb, mm2ResGm[accumGmOffset], vec2ComputeSize);
-
-            SetFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE2_V>(SYNC_INPUT_BUF1_FLAG);
-
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> expUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-            Brcb(expUb, softmaxExpUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset], (dealRowCount + 7) / 8,
-                 {1, 8});
-            PipeBarrier<PIPE_V>();
-
-            RowMuls(bmm2ResPreUb, bmm2ResPreUb, expUb, dealRowCount, columnCount, actualColumnCount);
-            AscendC::PipeBarrier<PIPE_V>();
-            Add(bmm2ResUb, bmm2ResUb, bmm2ResPreUb, vec2ComputeSize);
-            AscendC::PipeBarrier<PIPE_V>();
-
-            SetFlag<AscendC::HardEvent::V_MTE2>(SYNC_INPUT_BUF1_FLAG + pingpongFlag);
-            pingpongFlag ^= 1; // pingpong 0 1 切换
-        }
-
-        // 最后一次输出计算结果，否则将中间结果暂存至workspace
-        if (info.isLastS2Loop) {
-            uint32_t idx = info.loop % (constInfo.preLoadNum);
-            LocalTensor<T> tmpSumUb = v0ValidSizeBuff.Get<T>()[384]; // sumUb用临时内存 16 * 32B  = 512B
-            Brcb(tmpSumUb, softmaxSumUb[idx * SOFTMAX_TMP_BUFFER_OFFSET / sizeof(T) + baseOffset],
-                 (dealRowCount + 7) / 8, {1, 8});
-            PipeBarrier<PIPE_V>();
-            RowDivs(bmm2ResUb, bmm2ResUb, tmpSumUb, dealRowCount, columnCount, actualColumnCount);
-            PipeBarrier<PIPE_V>();
-            Bmm2ResCopyOut(info, bmm2ResUb, mStart, dealRowCount, columnCount, actualColumnCount);
-        } else if (!info.isFirstSInnerLoop) {
-            LocalTensor<T> outUb = outputBuff1.Get<T>();
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
-            SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
-            uint64_t accumGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
-            DataCopy(mm2ResGm[accumGmOffset], outUb, vec2ComputeSize);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-            SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
-        }
+        LocalTensor<T> outUb = outputBuff1.Get<T>();
+        WaitFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
+        DataCopy(outUb, bmm2ResUb, dealRowCount * columnCount);
+        SetFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
+        WaitFlag<AscendC::HardEvent::V_MTE3>(SYNC_OUTPUT_BUF1_FLAG);
+        uint64_t vec2ResGmOffset = (info.loop % constInfo.preLoadNum) * constInfo.bmm2ResUbSize + inOutBaseOffset;
+        DataCopy(vec2ResGm[vec2ResGmOffset], outUb, vec2ComputeSize);
+        SetFlag<AscendC::HardEvent::MTE3_V>(SYNC_OUTPUT_BUF1_FLAG);
     }
 }
 
