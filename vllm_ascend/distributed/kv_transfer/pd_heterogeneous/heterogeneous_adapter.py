@@ -6,8 +6,10 @@ from dataclasses import dataclass
 
 import msgspec
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.planning import TransferPlanner
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import HeterogeneousStagingConfig
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.strategies.registry import BUILTIN_TRANSFER_STRATEGIES
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
     CacheTransferStrategy,
@@ -32,8 +34,13 @@ class HeterogeneousStagingAllocation:
 class MooncakeHeterogeneousAdapter:
     """Bridge Mooncake lifecycle hooks to backend-neutral cache strategies."""
 
-    def __init__(self, strategies: tuple[CacheTransferStrategy, ...] = BUILTIN_TRANSFER_STRATEGIES) -> None:
+    def __init__(
+        self,
+        strategies: tuple[CacheTransferStrategy, ...] = BUILTIN_TRANSFER_STRATEGIES,
+        staging: HeterogeneousStagingConfig | None = None,
+    ) -> None:
         self.strategies = strategies
+        self.staging_config = staging or HeterogeneousStagingConfig()
         self.staging: HeterogeneousStagingAllocation | None = None
         self.strategy: CacheTransferStrategy | None = None
         self.converter = None
@@ -75,10 +82,23 @@ class MooncakeHeterogeneousAdapter:
                 self.strategy = matches[0]
                 first = caches[names[0]]
                 device = first[0].device if isinstance(first, (tuple, list)) else first.device
-                self.staging = self.allocate_staging(device, *self.strategy.workspace(self.target))
+                # One effective batch size sizes the buffers and drives the
+                # conversion, so allocation and batching can never disagree.
+                batch_blocks = self.staging_config.effective_batch_blocks
+                staging_size = self.strategy.workspace(self.target, batch_blocks)
+                self.staging = self.allocate_staging(device, staging_size, self.staging_config.buffer_count)
                 regions.ptrs.append(self.staging.registered_base_addr)
                 regions.lengths.append(self.staging.registered_size_bytes)
-                self.converter = self.strategy.create_converter(engine, caches, self.target, self.staging.buffers)
+                self.converter = self.strategy.create_converter(
+                    engine, caches, self.target, self.staging.buffers, batch_blocks
+                )
+                logger.info(
+                    "Heterogeneous KV staging: buffers=%d, batch_blocks=%d, per_buffer=%.2f MiB, per_worker=%.2f MiB",
+                    self.staging_config.buffer_count,
+                    batch_blocks,
+                    staging_size / 2**20,
+                    self.staging.registered_size_bytes / 2**20,
+                )
         return msgspec.msgpack.encode(self.target)
 
     def resolve_peer_plan(

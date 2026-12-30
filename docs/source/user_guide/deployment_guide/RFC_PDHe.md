@@ -50,6 +50,8 @@ P_MODEL 和 D_MODEL 是 shell 命令中的模型路径占位符，不是 vLLM-As
 
 enable_heterogeneous_kv_transfer 是 kv_connector_extra_config 中的 JSON boolean，不是环境变量。两侧都设置为 true 才会进行版本化布局协商。配置只在一侧开启时，metadata 不完整或不匹配会导致拒绝，不会静默按原始字节格式传输。
 
+可选的 `heterogeneous` 子对象只调整 D 侧 staging 池，不参与握手：`staging_buffer_count`（默认 8，范围 1–32）和 `staging_batch_blocks`（默认 64，范围 1–512）。缺省即保持原有行为；`staging_buffer_count` 为 1 时有效批量降为 1（串行慢路径）。producer 接受并忽略该子对象；类型错误、未知 key 或越界值在启动阶段直接失败；开关未开启时配置被忽略并打印 warning。
+
 ## 领域模型设计
 
 领域对象可以分成模型语义、wire descriptor、协商规划和执行四层。下面的图给出它们之间的主要关联。
@@ -473,6 +475,8 @@ Hook 对应当前代码边界如下。
 | F | pull_worker.py 的 _execute_tp_transfer_bucket() | 通过 TransferPlanExecutor 执行计划，隔离原 direct READ 路径 |
 
 需要转换的 payload 先 READ 到 D 侧已注册的 staging buffer，再由 materializer 写入目标 cache。通过策略校验的 FP32 state 或同 dtype BF16 payload 可以直接 READ 到目标 cache。无论采用哪种方式，converter 返回前都必须确保目标写入完成，V2 才能按原有逻辑报告请求完成。转换错误通过 V2 transfer future 传播并进入既有错误/invalid block 处理，不允许把异构请求回退成 direct DMA。
+
+staging 池的 buffer 数量和每批 block 数由 `kv_connector_extra_config.heterogeneous` 提供，默认保持 8 / 64。adapter 用同一个有效批量同时计算 workspace 和创建 converter，materializer 在构造时校验单个 buffer 能容纳一个 batch，因此配置与分配不会不一致。
 
 同布局路径没有 plan，V2 继续走原有地址组装和 READ。未知 layout、没有 converter 或 geometry 不匹配时，不进入 E/F 的转换执行路径。
 

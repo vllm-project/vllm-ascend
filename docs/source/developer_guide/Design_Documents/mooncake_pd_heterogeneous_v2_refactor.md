@@ -96,6 +96,8 @@ Wire contract 需有显式 schema version/migration。旧 peer 仅可进入经�
 
 复用已有 `kv_connector_extra_config.enable_heterogeneous_kv_transfer` 严格 boolean 和默认关闭行为；不增加 environment variable 或第二套 connector config。新部署使用 `MooncakeConnectorV2`。开关是 negotiation opt-in，不强制同 layout peer 转换。开关开启但所选 V2 execution backend 暂不支持时，启动阶段报清楚错误。
 
+staging 池大小通过同一 `kv_connector_extra_config` 下的 `heterogeneous` 子对象配置（`staging_buffer_count` 默认 8、`staging_batch_blocks` 默认 64），不新增独立配置文件，也不进入 wire 契约。buffer 数量属于 adapter 的资源策略，策略只声明「每 buffer 需要多少字节」；adapter 用同一个有效批量驱动 workspace 分配和 converter 构造，materializer 构造时校验容量，避免分配与分批不一致。
+
 移除独立文件后，同步更新 connector factory registration/class-name alias、metrics handler、feature guide、相关 source-level tests 和 release note。旧 connector name 的存留只由是否曾经进入 release artifact 决定，不要默认为必须永久保留。V2 的普通 pull/push、SFA selection、MemFabric selection 均须保持原测试覆盖与既有职责边界。
 
 ## 8. 实施顺序与验收

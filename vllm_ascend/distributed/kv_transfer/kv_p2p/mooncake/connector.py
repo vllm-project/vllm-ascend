@@ -277,8 +277,14 @@ class MooncakePullConnector(MooncakeBaseConnector):
             from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
                 MooncakeHeterogeneousAdapter,
             )
+            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
+                HeterogeneousStagingConfig,
+            )
 
-            worker.transfer_policy = MooncakeHeterogeneousAdapter()
+            staging = HeterogeneousStagingConfig.from_extra_config(transfer.kv_connector_extra_config or {})
+            if not transfer.is_kv_consumer:
+                logger.warning("Heterogeneous staging configuration has no effect on a KV producer")
+            worker.transfer_policy = MooncakeHeterogeneousAdapter(staging=staging)
         return worker
 
 
@@ -364,10 +370,25 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
 
     @staticmethod
     def _get_connector_cls(transfer: KVTransferConfig, *, use_hisparse: bool = False) -> type[MooncakeBaseConnector]:
+        from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
+            HETEROGENEOUS_CONFIG_KEY,
+            HeterogeneousStagingConfig,
+        )
+
         extra_config = transfer.kv_connector_extra_config or {}
         enabled = extra_config.get("enable_heterogeneous_kv_transfer", False)
         if not isinstance(enabled, bool):
             raise ValueError("enable_heterogeneous_kv_transfer must be a JSON boolean")
+        if enabled:
+            # Fail while the engine is still starting rather than on the first
+            # remote READ.
+            HeterogeneousStagingConfig.from_extra_config(extra_config)
+        elif extra_config.get(HETEROGENEOUS_CONFIG_KEY) is not None:
+            logger.warning(
+                "kv_connector_extra_config.%s is ignored because "
+                "enable_heterogeneous_kv_transfer is not enabled",
+                HETEROGENEOUS_CONFIG_KEY,
+            )
         if enabled and (
             extra_config.get("use_layerwise", False)
             or extra_config.get("transfer_backend") == "memfabric"

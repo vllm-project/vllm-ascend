@@ -51,6 +51,44 @@ Add the normal deployment-specific `kv_port`, engine ID, network settings, and
 model arguments to each service. These snippets show the connector fields
 relevant to route selection.
 
+### Staging Pool Sizing
+
+The consumer allocates one staging pool per worker before the first transfer.
+Both keys are optional and default to the values that were previously
+hard-coded, so omitting the section keeps the existing behaviour:
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `staging_buffer_count` | `8` | `1`–`32` | Number of staging buffers, each with its own NPU stream. `1` falls back to the serialized path that converts one block per batch. |
+| `staging_batch_blocks` | `64` | `1`–`512` | Blocks converted per batch. Ignored when `staging_buffer_count` is `1`. |
+
+```json
+"kv_connector_extra_config": {
+  "enable_heterogeneous_kv_transfer": true,
+  "heterogeneous": {
+    "staging_buffer_count": 4,
+    "staging_batch_blocks": 32
+  }
+}
+```
+
+Constraints:
+
+- Only the consumer allocates staging. A producer accepts the section and
+  ignores it, so P and D can share one template.
+- Both values must be JSON integers. Unknown keys, wrong types, and
+  out-of-range values fail during startup instead of being clamped.
+- The section is ignored with a warning when
+  `enable_heterogeneous_kv_transfer` is not enabled.
+- Memory per worker is
+  `staging_buffer_count × max(group block sizes) × staging_batch_blocks × 1154`
+  bytes, where 1154 covers one BF16 canonical row plus the INT8 indexer key and
+  its FP16 scale, plus a 2 MiB alignment scratch. The startup log prints the
+  effective values and the resulting size.
+- More buffers overlap writeback better but increase memory and AIV contention.
+  Larger batches reduce the number of READs and events but lengthen each
+  conversion burst, which can disturb decode latency.
+
 ## Route Selection
 
 The consumer resolves the route using the P `layout_kind`, its local D

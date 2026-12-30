@@ -18,6 +18,11 @@ import torch
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
     MooncakeHeterogeneousAdapter,
 )
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
+    DEFAULT_STAGING_BATCH_BLOCKS,
+    DEFAULT_STAGING_BUFFER_COUNT,
+    HeterogeneousStagingConfig,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler import (
     GET_META_MSG,
@@ -52,7 +57,7 @@ class _Engine:
         return self.ret
 
 
-def _staging(count: int = 1, size: int = 4096) -> list[torch.Tensor]:
+def _staging(count: int = 1, size: int = 1 << 20) -> list[torch.Tensor]:
     return [torch.empty(size, dtype=torch.uint8) for _ in range(count)]
 
 
@@ -209,12 +214,14 @@ class _Strategy:
     def __init__(self, target_kind: str) -> None:
         self.target_kind = target_kind
         self.created = None
+        self.workspace_calls: list[int] = []
 
-    def workspace(self, target: WorkerLayout) -> tuple[int, int]:
-        return 1024, 2
+    def workspace(self, target: WorkerLayout, batch_blocks: int) -> int:
+        self.workspace_calls.append(batch_blocks)
+        return 1024 * batch_blocks
 
-    def create_converter(self, engine, caches, target, buffers):
-        self.created = (engine, caches, target, buffers)
+    def create_converter(self, engine, caches, target, buffers, batch_blocks: int):
+        self.created = (engine, caches, target, buffers, batch_blocks)
         return object()
 
 
@@ -286,6 +293,125 @@ def test_adapter_rejects_multiple_strategies_for_one_target_kind():
             engine=_Engine(),
             **inputs,
         )
+
+
+def test_adapter_sizes_staging_from_the_configured_pool():
+    strategy = _Strategy("deepseek_v4_flash.dsa.bf16.v1")
+    adapter = MooncakeHeterogeneousAdapter(
+        strategies=(strategy,), staging=HeterogeneousStagingConfig(buffer_count=4, batch_blocks=32)
+    )
+    cache_config, inputs = _adapter_inputs()
+    regions = SimpleNamespace(ptrs=[], lengths=[])
+
+    adapter.register(_adapter_config(consumer=True), cache_config, regions=regions, engine=_Engine(), **inputs)
+
+    assert len(adapter.staging.buffers) == 4
+    assert regions.lengths == [adapter.staging.registered_size_bytes]
+    # The workspace and the converter must agree on the batch size.
+    assert strategy.workspace_calls == [32]
+    assert strategy.created[3] == adapter.staging.buffers
+    assert strategy.created[4] == 32
+
+
+def test_adapter_collapses_a_single_buffer_to_one_block_per_batch():
+    strategy = _Strategy("deepseek_v4_flash.dsa.bf16.v1")
+    adapter = MooncakeHeterogeneousAdapter(
+        strategies=(strategy,), staging=HeterogeneousStagingConfig(buffer_count=1, batch_blocks=64)
+    )
+    cache_config, inputs = _adapter_inputs()
+
+    adapter.register(
+        _adapter_config(consumer=True),
+        cache_config,
+        regions=SimpleNamespace(ptrs=[], lengths=[]),
+        engine=_Engine(),
+        **inputs,
+    )
+
+    assert len(adapter.staging.buffers) == 1
+    assert strategy.workspace_calls == [1]
+    assert strategy.created[4] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Staging configuration
+# --------------------------------------------------------------------------- #
+
+
+def test_staging_config_defaults_match_the_previous_constants():
+    config = HeterogeneousStagingConfig.from_extra_config(None)
+
+    assert config == HeterogeneousStagingConfig()
+    assert config.buffer_count == DEFAULT_STAGING_BUFFER_COUNT == 8
+    assert config.batch_blocks == DEFAULT_STAGING_BATCH_BLOCKS == 64
+    assert config.effective_batch_blocks == 64
+
+
+def test_staging_config_reads_the_heterogeneous_section():
+    config = HeterogeneousStagingConfig.from_extra_config(
+        {"heterogeneous": {"staging_buffer_count": 4, "staging_batch_blocks": 32}}
+    )
+
+    assert (config.buffer_count, config.batch_blocks) == (4, 32)
+    assert config.effective_batch_blocks == 32
+
+
+def test_staging_config_accepts_the_documented_bounds():
+    for buffer_count, batch_blocks in ((1, 1), (32, 512)):
+        config = HeterogeneousStagingConfig.from_extra_config(
+            {"heterogeneous": {"staging_buffer_count": buffer_count, "staging_batch_blocks": batch_blocks}}
+        )
+        assert (config.buffer_count, config.batch_blocks) == (buffer_count, batch_blocks)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"staging_buffer_count": "8"},
+        {"staging_buffer_count": 8.0},
+        {"staging_buffer_count": True},
+        {"staging_buffer_count": 0},
+        {"staging_buffer_count": -1},
+        {"staging_buffer_count": 33},
+        {"staging_batch_blocks": "64"},
+        {"staging_batch_blocks": 64.0},
+        {"staging_batch_blocks": False},
+        {"staging_batch_blocks": 0},
+        {"staging_batch_blocks": 513},
+        {"staging_buffer_counts": 8},
+    ],
+)
+def test_staging_config_rejects_malformed_values(section):
+    with pytest.raises(ValueError):
+        HeterogeneousStagingConfig.from_extra_config({"heterogeneous": section})
+
+
+def test_staging_config_rejects_a_non_object_section():
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        HeterogeneousStagingConfig.from_extra_config({"heterogeneous": 8})
+
+
+def test_staging_config_single_buffer_batches_one_block():
+    config = HeterogeneousStagingConfig.from_extra_config({"heterogeneous": {"staging_buffer_count": 1}})
+
+    assert config.batch_blocks == DEFAULT_STAGING_BATCH_BLOCKS
+    assert config.effective_batch_blocks == 1
+
+
+def test_materializer_uses_the_batch_blocks_it_was_built_with():
+    materializer = DeepSeekV4CacheMaterializer(_Engine(), {}, [4], _staging(), batch_blocks=2)
+
+    assert materializer._batch_blocks == 2
+
+
+def test_materializer_rejects_a_batch_larger_than_its_buffer():
+    with pytest.raises(ValueError, match="staging buffer holds"):
+        DeepSeekV4CacheMaterializer(_Engine(), {}, [4], _staging(size=4096), batch_blocks=64)
+
+
+def test_materializer_rejects_a_non_positive_batch_size():
+    with pytest.raises(ValueError, match="batch_blocks must be positive"):
+        DeepSeekV4CacheMaterializer(_Engine(), {}, [4], _staging(), batch_blocks=0)
 
 
 # --------------------------------------------------------------------------- #

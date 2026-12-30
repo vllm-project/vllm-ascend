@@ -19,6 +19,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.layout_compatibility import KVCacheConverter
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import DEFAULT_STAGING_BATCH_BLOCKS
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import KVCacheTensorLayout
@@ -30,11 +31,12 @@ if TYPE_CHECKING:
 
 
 DSA_CANONICAL_KV_DIM = 512
+INDEXER_KEY_DIM = 128
 COMPRESSOR_STATE_ELEMENT_BYTES = 4
-# Give each staging buffer an independent NPU stream. This overlaps cache
-# writeback for independent layers/batches while an event protects reuse.
-HETEROGENEOUS_STAGING_BUFFER_COUNT = 8
-HETEROGENEOUS_STAGING_BATCH_BLOCKS = 64
+# Bytes staged per token: the BF16 canonical row plus the INT8 indexer key and
+# its FP16 scale.  This is the upper bound of both conversion branches, and the
+# staging workspace is sized from it.
+STAGING_ROW_BYTES = DSA_CANONICAL_KV_DIM * 2 + INDEXER_KEY_DIM + 2
 
 
 def state_transfer_span(
@@ -151,6 +153,7 @@ class DeepSeekV4CacheMaterializer(KVCacheConverter):
         kv_caches: dict[str, Any],
         group_block_sizes: list[int],
         staging_buffer: torch.Tensor | list[torch.Tensor],
+        batch_blocks: int = DEFAULT_STAGING_BATCH_BLOCKS,
     ) -> None:
         self.engine = engine
         self.kv_caches = kv_caches
@@ -158,9 +161,12 @@ class DeepSeekV4CacheMaterializer(KVCacheConverter):
         buffers = list(staging_buffer) if isinstance(staging_buffer, (list, tuple)) else [staging_buffer]
         if not buffers:
             raise ValueError("At least one heterogeneous staging buffer is required")
+        if batch_blocks < 1:
+            raise ValueError(f"batch_blocks must be positive, got {batch_blocks}")
         self.heterogeneous_staging_buffers = buffers
         self.heterogeneous_staging_buffer = buffers[0]
-        self._batch_blocks = 1 if len(buffers) == 1 else HETEROGENEOUS_STAGING_BATCH_BLOCKS
+        self._batch_blocks = batch_blocks
+        self._validate_staging_capacity(buffers)
         # The free list is guarded by a condition so that a thread waiting for
         # a buffer never owns one, and so that every released buffer wakes a
         # waiter.
@@ -171,6 +177,23 @@ class DeepSeekV4CacheMaterializer(KVCacheConverter):
             self._staging_free.append(_StagingBufferState(buffer, stream=stream))
         self._staging_lock = threading.Lock()
         self._event_query_unsupported_logged = False
+
+    def _validate_staging_capacity(self, buffers: list[torch.Tensor]) -> None:
+        """Reject a pool that cannot hold one batch, before any transfer runs.
+
+        The workspace is sized by the adapter from the same batch size, so a
+        mismatch here means the buffers and the conversion disagree; reading
+        into an undersized buffer would silently corrupt the staging region.
+        """
+        if not self.group_block_sizes:
+            return
+        required = max(self.group_block_sizes) * self._batch_blocks * STAGING_ROW_BYTES
+        smallest = min(int(buffer.numel()) for buffer in buffers)
+        if required > smallest:
+            raise ValueError(
+                f"Heterogeneous staging buffer holds {smallest} bytes but one batch of "
+                f"{self._batch_blocks} block(s) needs {required} bytes"
+            )
 
     @staticmethod
     def _stream_context(stream: Any | None):
@@ -187,7 +210,7 @@ class DeepSeekV4CacheMaterializer(KVCacheConverter):
             with self._staging_lock:
                 self._transfer_deepseek_v4_groups_locked(req_meta, peer)
             return
-        self._transfer_deepseek_v4_groups_locked(req_meta, peer, batch_blocks=HETEROGENEOUS_STAGING_BATCH_BLOCKS)
+        self._transfer_deepseek_v4_groups_locked(req_meta, peer)
 
     def _acquire_staging_buffer(self) -> _StagingBufferState:
         # The event protects a device-to-device writeback that was enqueued on

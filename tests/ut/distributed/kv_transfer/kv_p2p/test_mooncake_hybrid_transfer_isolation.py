@@ -42,6 +42,13 @@ class HandshakeMetadata(msgspec.Struct):
     engine_id: str
 
 
+def staging_buffer(name: str | None = None) -> MagicMock:
+    """A staging buffer mock that satisfies the constructor capacity check."""
+    buffer = MagicMock(name=name) if name else MagicMock()
+    buffer.numel.return_value = 1 << 22
+    return buffer
+
+
 def load_transfer_definitions():
     namespace = {
         "__name__": __name__,
@@ -99,6 +106,10 @@ def load_transfer_definitions():
         physical_encoding="int8_bf16",
     )
     namespace["BUILTIN_CACHE_LAYOUT_REGISTRY"] = registry.freeze()
+    # The staging defaults live in a standard-library-only module, so the real
+    # source is executed instead of duplicating the constants here.
+    staging_path = PD_HETEROGENEOUS / "staging_config.py"
+    exec(compile(staging_path.read_text(encoding="utf-8"), str(staging_path), "exec"), namespace)
     tree = ast.parse(CONVERTER.read_text(encoding="utf-8"))
     tree.body = [node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.Assign))]
     exec(compile(tree, str(CONVERTER), "exec"), namespace)
@@ -122,13 +133,15 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         self.torch.float16.itemsize = 2
         self.engine = MagicMock()
         self.engine.batch_transfer_sync_read.return_value = 0
-        self.staging = MagicMock()
+        self.staging = staging_buffer()
         self.staging.__getitem__.side_effect = lambda span: MagicMock(
             **{"data_ptr.return_value": 1000 + (span.start or 0)}
         )
         self.cache = MagicMock(shape=(100, 16, 1, 608), dtype="torch.float8_e4m3fn")
+        # A single buffer keeps the serial one-block-per-batch behaviour that
+        # these control-flow tests were written against.
         self.converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], self.staging
+            self.engine, {"layer.k_cache": self.cache}, [16], self.staging, batch_blocks=1
         )
         self.peer = self.ns["DeepSeekV4PeerPayload"](
             base_addrs=[100000],
@@ -205,8 +218,8 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             def synchronize(self):
                 self.synchronize_calls += 1
 
-        ready_buffer = MagicMock()
-        busy_buffer = MagicMock()
+        ready_buffer = staging_buffer()
+        busy_buffer = staging_buffer()
         converter = self.ns["DeepSeekV4CacheMaterializer"](
             self.engine, {"layer.k_cache": self.cache}, [16], [busy_buffer, ready_buffer]
         )
@@ -225,7 +238,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         self.torch.npu.Stream.side_effect = streams
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
 
         first = converter._staging_free.pop(0)
@@ -233,7 +246,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
         self.assertIs(first.stream, streams[0])
         self.assertIs(second.stream, streams[1])
-        self.assertEqual(converter._batch_blocks, self.ns["HETEROGENEOUS_STAGING_BATCH_BLOCKS"])
+        self.assertEqual(converter._batch_blocks, self.ns["DEFAULT_STAGING_BATCH_BLOCKS"])
 
         converter._release_staging_buffer(first, writeback_submitted=True)
         self.torch.npu.Event.return_value.record.assert_called_once_with(streams[0])
@@ -247,7 +260,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
             self.engine,
             {"layer.k_cache": self.cache, "layer2.k_cache": second_cache},
             [16],
-            [MagicMock(), MagicMock()],
+            [staging_buffer(), staging_buffer()],
         )
         peer = self.ns["DeepSeekV4PeerPayload"](
             base_addrs=[100000, 300000],
@@ -285,7 +298,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
                 self.synchronize_calls += 1
 
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
         first_event = Event()
         second_event = Event()
@@ -303,7 +316,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         self.assertEqual(converter._staging_free, [second_state])
 
     def test_concurrent_acquire_release_never_pins_or_duplicates_buffers(self):
-        buffers = [MagicMock(name=f"buffer-{index}") for index in range(8)]
+        buffers = [staging_buffer(f"buffer-{index}") for index in range(8)]
         converter = self.ns["DeepSeekV4CacheMaterializer"](self.engine, {"layer.k_cache": self.cache}, [16], buffers)
         # ``torch.npu.Event()`` is a MagicMock here, so ``query()`` reports a
         # completed writeback and no thread has to wait on a device event.
@@ -344,7 +357,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         streams = [MagicMock(name="stream-0"), MagicMock(name="stream-1")]
         self.torch.npu.Stream.side_effect = streams
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
         state = converter._staging_free.pop(0)
         converter._staging_free.pop(0)
@@ -365,7 +378,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
         streams[0].synchronize.side_effect = RuntimeError("sync failed")
         self.torch.npu.Stream.side_effect = streams
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
         state = converter._staging_free.pop(0)
         remaining = list(converter._staging_free)
@@ -377,7 +390,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
     def test_event_query_separates_unsupported_from_pending(self):
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
 
         self.assertIs(converter._event_query(SimpleNamespace(query=lambda: True)), True)
@@ -392,7 +405,7 @@ class TestHeterogeneousTransfer(unittest.TestCase):
 
     def test_unqueryable_event_blocks_acquire_instead_of_reusing_the_buffer(self):
         converter = self.ns["DeepSeekV4CacheMaterializer"](
-            self.engine, {"layer.k_cache": self.cache}, [16], [MagicMock(), MagicMock()]
+            self.engine, {"layer.k_cache": self.cache}, [16], [staging_buffer(), staging_buffer()]
         )
         first, second = converter._staging_free
         first_event = SimpleNamespace(synchronize=MagicMock())

@@ -14,8 +14,8 @@ from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.deepseek
 )
 from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.strategies.deepseek_v4_executor import (
     DSA_CANONICAL_KV_DIM,
-    HETEROGENEOUS_STAGING_BATCH_BLOCKS,
-    HETEROGENEOUS_STAGING_BUFFER_COUNT,
+    INDEXER_KEY_DIM,
+    STAGING_ROW_BYTES,
     DeepSeekV4CacheMaterializer,
     DeepSeekV4PeerPayload,
 )
@@ -30,7 +30,6 @@ from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract impo
     WorkerLayout,
 )
 
-INDEXER_KEY_DIM = 128
 PACKED_KV_BYTES = 608
 
 
@@ -159,16 +158,13 @@ class DeepSeekV4TransferStrategy(CacheTransferStrategy):
     target_kind: str = DEEPSEEK_V4_FLASH_FP8_PACKED
     converter_key: str = DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
 
-    def workspace(self, target: WorkerLayout) -> tuple[int, int]:
-        row_bytes = DSA_CANONICAL_KV_DIM * torch.bfloat16.itemsize + INDEXER_KEY_DIM + torch.float16.itemsize
-        return max(
-            target.group_sizes
-        ) * HETEROGENEOUS_STAGING_BATCH_BLOCKS * row_bytes, HETEROGENEOUS_STAGING_BUFFER_COUNT
+    def workspace(self, target: WorkerLayout, batch_blocks: int) -> int:
+        return max(target.group_sizes) * batch_blocks * STAGING_ROW_BYTES
 
-    def create_converter(self, engine, caches, target, buffers):
+    def create_converter(self, engine, caches, target, buffers, batch_blocks: int):
         if not callable(getattr(engine, "batch_transfer_sync_read", None)):
             raise RuntimeError("DSA conversion requires synchronous Mooncake READ")
-        return DeepSeekV4CacheMaterializer(engine, caches, target.group_sizes, buffers)
+        return DeepSeekV4CacheMaterializer(engine, caches, target.group_sizes, buffers, batch_blocks)
 
     def build_plan(self, peer: PeerLayout, converter: DeepSeekV4CacheMaterializer) -> DeepSeekV4TransferPlan:
         payloads = {}

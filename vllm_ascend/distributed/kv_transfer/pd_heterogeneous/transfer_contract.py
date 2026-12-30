@@ -159,10 +159,17 @@ class CacheTransferStrategy(Protocol):
     target_kind: str
     converter_key: str
 
-    def workspace(self, target: WorkerLayout) -> tuple[int, int]: ...
+    def workspace(self, target: WorkerLayout, batch_blocks: int) -> int:
+        """Bytes required by one staging buffer for ``batch_blocks`` blocks."""
+        ...
 
     def create_converter(
-        self, engine: Any, caches: dict[str, Any], target: WorkerLayout, buffers: list[torch.Tensor]
+        self,
+        engine: Any,
+        caches: dict[str, Any],
+        target: WorkerLayout,
+        buffers: list[torch.Tensor],
+        batch_blocks: int,
     ) -> Any: ...
 
     def build_plan(self, peer: PeerLayout, converter: Any) -> TransferPlan: ...
