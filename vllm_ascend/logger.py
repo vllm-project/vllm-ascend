@@ -319,10 +319,6 @@ class AscendRotatingFileHandler(RotatingFileHandler):
         )
 
 
-_file_logging_dir = ""
-_file_handler: logging.Handler | None = None
-
-
 class AscendConsoleHandler(logging.StreamHandler):
     """Marks the console handler ``configure_ascend_logging`` installs.
 
@@ -330,6 +326,10 @@ class AscendConsoleHandler(logging.StreamHandler):
     without mistaking a handler another component attached to ``vllm_ascend``
     for "already configured".
     """
+
+
+_file_logging_dir = ""
+_file_handler: logging.Handler | None = None
 
 
 def _setup_file_logging(log_dir: str) -> logging.Handler:
