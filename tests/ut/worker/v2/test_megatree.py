@@ -510,7 +510,24 @@ def test_build_tree_frontier_exhaustion_clamped_slot_and_parent_stride_on_npu(np
     )
     assert tokens_buf[0, :budget].tolist() == list(range(budget))
     assert tokens_buf[1, :budget].tolist() == list(range(128, 128 + budget))
+    assert tokens_buf[0, budget:].tolist() == [-7] * (32 - budget)
+    assert tokens_buf[1, budget:].tolist() == [-7] * (32 - budget)
     assert parents_buf[0, 1 : budget + 1].tolist() == [0] * budget
     assert parents_buf[1, 1 : budget + 1].tolist() == [0] * budget
     assert parents_buf[0, budget + 1 :].tolist() == [-7] * (32 - budget - 1)
     assert parents_buf[1, budget + 1 :].tolist() == [-7] * (32 - budget - 1)
+
+    # 4) Reject non-unit inner column stride so strided views cannot overwrite untouched columns.
+    strided_parents_buf = torch.full((2, 18), -7, dtype=torch.int32, device=npu)
+    with pytest.raises(ValueError, match="unit inner stride"):
+        build_tree_from_sorted_child_scores(
+            ids_nc, scores_nc, slots_nc, tokens_buf[:, :budget], strided_parents_buf[:, ::2]
+        )
+    assert strided_parents_buf.tolist() == [[-7] * 18, [-7] * 18]
+
+    strided_tokens_buf = torch.full((2, 16), -7, dtype=torch.int64, device=npu)
+    with pytest.raises(ValueError, match="unit inner stride"):
+        build_tree_from_sorted_child_scores(
+            ids_nc, scores_nc, slots_nc, strided_tokens_buf[:, ::2], parents_buf[:, : budget + 1]
+        )
+    assert strided_tokens_buf.tolist() == [[-7] * 16, [-7] * 16]

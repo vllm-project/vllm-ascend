@@ -150,6 +150,13 @@ def _build_tree_best_first_kernel(
 def build_tree_from_sorted_child_scores(
     candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
 ):
+    if tokens.ndim != 2 or parents.ndim != 2:
+        raise ValueError(f"tokens and parents must be 2D tensors, got {tokens.ndim}D and {parents.ndim}D")
+    if tokens.stride(1) != 1 or parents.stride(1) != 1:
+        raise ValueError(
+            "tokens and parents must have unit inner stride, "
+            f"got tokens.stride()={tokens.stride()} and parents.stride()={parents.stride()}"
+        )
     requests, depth, candidates = candidate_token_ids.shape
     budget = tokens.shape[1]
     _build_tree_best_first_kernel[(requests,)](
