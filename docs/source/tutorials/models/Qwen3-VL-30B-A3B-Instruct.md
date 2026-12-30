@@ -390,7 +390,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q1: Why does the service report OOM during startup?
 
