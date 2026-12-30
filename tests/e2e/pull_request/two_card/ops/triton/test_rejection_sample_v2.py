@@ -737,6 +737,24 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     assert num_sampled.cpu().tolist() == [1, 1]
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
 
+    if not vllm_version_is("0.36.0"):
+        # Force rejection with p == q and equal support in separate vocabulary blocks.
+        logits = torch.full((2048,), float("-inf"), device=device)
+        logits[7] = logits[1031] = 0.0
+        inputs = _build_rejection_sample_inputs(
+            logits, logits, num_speculative_steps=1, temperature=1.0, num_trials=256
+        )
+        sampled, num_sampled = rejection_sample(
+            **inputs,
+            num_speculative_steps=1,
+            synthetic_conditional_rates=torch.zeros(1, device=device),
+            use_entropy_verify=False,
+        )
+        assert (num_sampled == 1).all()
+        tokens = sampled[:, 0].cpu()
+        assert ((tokens == 7) | (tokens == 1031)).all()
+        assert 0.35 < (tokens == 7).float().mean().item() < 0.65
+
 
 @pytest.mark.skipif(vllm_version_is("0.36.0"), reason="NaN draft-logit fallback is main-only")
 @pytest.mark.skipif(

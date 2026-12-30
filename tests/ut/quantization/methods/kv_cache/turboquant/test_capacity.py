@@ -175,7 +175,7 @@ def test_common_stride_uses_largest_group_without_page_bin_fragmentation():
 def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
         max_in_flight_tokens=8192,

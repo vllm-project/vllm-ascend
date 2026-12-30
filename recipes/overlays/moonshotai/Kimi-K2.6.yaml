@@ -8,7 +8,7 @@ meta:
   default_variant:
     ascend_910c: w4a8_ascend
   hardware:
-    ascend_950dt: supported
+    ascend_950dt: verified
     ascend_910c: verified
 hardware_notes:
   ascend_910c:
