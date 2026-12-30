@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from heapq import merge
 from operator import itemgetter
@@ -40,6 +40,7 @@ from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_reques
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import (
     is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
@@ -428,6 +429,14 @@ class AscendPCPManager(PCPManager):
     ) -> AscendInputBatch:
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
+        if vllm_version_is("0.36.0"):
+            # v0.36.0's upstream partition_batch resets the local draft metadata;
+            # main keeps the target verification width on every PCP rank.
+            local_batch = replace(  # type: ignore[call-arg]
+                local_batch,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                num_draft_tokens_per_req=input_batch.num_draft_tokens_per_req,
+            )
         self._global_batch = input_batch
 
         prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
@@ -975,9 +984,9 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
         try:
             max_tokens = 0
             max_rows = 1
-            for rank in range(self.pcp_world_size):
+            for chunks in self._get_rank_chunks(counts, prefilling):
                 tokens = rows = 0
-                for _, _, chunk_len in self._iter_rank_chunks(rank, counts, prefilling):
+                for _, _, chunk_len in chunks:
                     tokens += chunk_len
                     rows += 1
                 max_tokens = max(max_tokens, tokens)
@@ -1088,8 +1097,8 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
         prefill_tokens = [0] * self.pcp_world_size
         prefill_rows = [0] * self.pcp_world_size
         if bool(prefilling.any()):
-            for rank in range(self.pcp_world_size):
-                for req_idx, _, query_len in self._iter_rank_chunks(rank, counts, prefilling):
+            for rank, chunks in enumerate(self._get_rank_chunks(counts, prefilling)):
+                for req_idx, _, query_len in chunks:
                     if prefilling[req_idx]:
                         prefill_tokens[rank] += query_len
                         prefill_rows[rank] += 1
@@ -1161,6 +1170,36 @@ class AscendPCPDecodeBalanceManager(AscendPCPManager):
         if peak >= baseline_peak or peak > guard_limit:
             return round_robin
         return owners
+
+    def _get_rank_chunks(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> Sequence[Sequence[tuple[int, int, int]]]:
+        """Return per-rank (req_idx, offset, length) segments across vLLM versions."""
+        if hasattr(pcp_manager, "QuerySegment"):
+            return self._partition_queries(num_scheduled_tokens, is_prefilling)
+        return [
+            list(self._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling))
+            for rank in range(self.pcp_world_size)
+        ]
+
+    def _partition_queries(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> list[list[PCPSegment]]:
+        """Preserve prefill segments and apply planned PCP decode owners on vLLM main."""
+        owners = self._decode_owner_ranks
+        if self.dcp_world_size > 1 or owners is None:
+            return super()._partition_queries(num_scheduled_tokens, is_prefilling)
+
+        prefills_by_rank: list[list[PCPSegment]] = [[] for _ in range(self.pcp_world_size)]
+        if is_prefilling.any():
+            for rank, segments in enumerate(super()._partition_queries(num_scheduled_tokens, is_prefilling)):
+                prefills_by_rank[rank] = [segment for segment in segments if is_prefilling[segment.request_index]]
+        return [
+            [
+                PCPSegment(int(req_idx), 0, int(num_scheduled_tokens[req_idx]))
+                for req_idx in np.flatnonzero(owners == rank)
+            ]
+            + prefills_by_rank[rank]
+            for rank in range(self.pcp_world_size)
+        ]
 
     def _iter_planned_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray, owners: np.ndarray

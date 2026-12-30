@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from vllm.config import CUDAGraphMode
+from vllm.v1.worker.gpu import pcp_manager as vllm_pcp_manager
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
@@ -162,18 +163,28 @@ class TestDecodeBalance(TestCase):
                 plan = manager._decode_partition_plan
                 assert plan is not None
                 np.testing.assert_array_equal(plan.owner_ranks, owners)
+                has_query_segment = hasattr(vllm_pcp_manager, "QuerySegment")
                 with patch.object(manager, "_decode_owner_ranks", plan.owner_ranks):
-                    prefill_chunks = [
-                        [
-                            (offset, length)
-                            for req_idx, offset, length in manager._iter_rank_chunks(
-                                rank, batch.num_scheduled_tokens, batch.is_prefilling_np
-                            )
-                            if req_idx == 0
+                    if has_query_segment:
+                        rank_chunks = manager._partition_queries(batch.num_scheduled_tokens, batch.is_prefilling_np)
+                    else:
+                        rank_chunks = [
+                            list(manager._iter_rank_chunks(rank, batch.num_scheduled_tokens, batch.is_prefilling_np))
+                            for rank in range(manager.pcp_world_size)
                         ]
-                        for rank in range(manager.pcp_world_size)
+                    prefill_chunks = [
+                        [(offset, length) for req_idx, offset, length in chunks if req_idx == 0]
+                        for chunks in rank_chunks
                     ]
+                    decode_owners = [[req_idx for req_idx, _, _ in chunks if req_idx > 0] for chunks in rank_chunks]
                 self.assertEqual(prefill_chunks, [[(0, 1)], []])
+                self.assertEqual(
+                    decode_owners,
+                    [np.flatnonzero(plan.owner_ranks == rank).tolist() for rank in range(manager.pcp_world_size)],
+                )
+                if has_query_segment:
+                    # Upstream vLLM main partitions decodes before prefills on each rank.
+                    self.assertEqual(rank_chunks[0][-1], (0, 0, 1))
                 self.assertEqual((plan.max_num_tokens, plan.max_num_local_rows), (9, 3))
 
     def test_changed_phase_mask_invalidates_the_snapshot(self):

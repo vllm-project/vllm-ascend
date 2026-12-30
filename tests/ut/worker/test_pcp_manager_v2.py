@@ -43,6 +43,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import iter_pcp_segment_ranges
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.utils import vllm_version_is
@@ -680,10 +681,11 @@ def test_load_balance_real_partition_and_restore_with_corrected_lengths(query_le
         assert manager._decode_owner_ranks is None
         context = manager.build_attention_context()
         assert context.segments_by_rank is not None
-        assert [[segment.global_batch_req_idx for segment in segments] for segments in context.segments_by_rank] == [
-            [0, 1],
-            [2, 3],
-        ]
+        assert context.has_unique_rows
+        assert [
+            [req_idx for req_idx, _, _, _ in iter_pcp_segment_ranges(segments, batch.query_start_loc_np)]
+            for segments in context.segments_by_rank
+        ] == [[0, 1], [2, 3]]
         assert int(context.gathered_kv_write_mask.sum()) == batch.num_tokens
         locals_by_rank.append(local.input_ids.clone())
     with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
@@ -1163,12 +1165,11 @@ class TestReplicatedSpeculativeDecode(TestCase):
                     self.assertFalse(local.is_prefilling_np.any())
                     self.assertEqual(batch.num_draft_tokens, 3)
                     np.testing.assert_array_equal(batch.num_draft_tokens_per_req, drafts)
-                    if vllm_version_is("0.36.0"):
-                        self.assertEqual(local.num_draft_tokens, 0)
-                        self.assertIsNone(local.num_draft_tokens_per_req)
-                    else:
-                        self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
-                        np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
+                    # Ascend restores the target verification width on every PCP
+                    # rank; v0.36.0's upstream partition resets it, so the
+                    # manager copies it back from the global batch.
+                    self.assertEqual(local.num_draft_tokens, batch.num_draft_tokens)
+                    np.testing.assert_array_equal(local.num_draft_tokens_per_req, drafts)
                     self.assertEqual(local.attn_state, batch.attn_state)
                     self.assertEqual(local.attn_state, AscendAttentionState.ChunkedPrefill)
                     self.assertEqual(

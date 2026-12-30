@@ -28,7 +28,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-from vllm.v1.worker.gpu.pcp_manager import RankSegment
 
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
@@ -305,13 +304,38 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
     np.testing.assert_array_equal(batch.is_prefilling_np, [False, True])
 
 
-def test_c2_metadata_reuses_load_balanced_segments():
+@pytest.mark.parametrize("relative", [False, True])
+def test_c2_metadata_reuses_load_balanced_segments(relative):
     """C2 must follow decode owners [0, 1, 1] instead of round-robin [0, 1, 0]."""
     batch = SimpleNamespace(is_dummy=False, num_reqs=3, num_tokens=3, query_start_loc_np=np.arange(4))
-    segments = [
-        [RankSegment(0, slice(0, 1), slice(0, 1))],
-        [RankSegment(1, slice(1, 2), slice(0, 1)), RankSegment(2, slice(2, 3), slice(1, 2))],
-    ]
+    segments: list[list[Any]]
+    if relative:
+        segments = [[(0, 0, 1)], [(1, 0, 1), (2, 0, 1)]]
+    else:
+        segments = [
+            [
+                SimpleNamespace(
+                    global_batch_req_idx=0,
+                    global_batch_slice=slice(0, 1),
+                    rank_local_batch_slice=slice(0, 1),
+                    num_tokens=1,
+                )
+            ],
+            [
+                SimpleNamespace(
+                    global_batch_req_idx=1,
+                    global_batch_slice=slice(1, 2),
+                    rank_local_batch_slice=slice(0, 1),
+                    num_tokens=1,
+                ),
+                SimpleNamespace(
+                    global_batch_req_idx=2,
+                    global_batch_slice=slice(2, 3),
+                    rank_local_batch_slice=slice(1, 2),
+                    num_tokens=1,
+                ),
+            ],
+        ]
     plans = [_c2_metadata(batch, segments, rank) for rank in range(2)]
     assert [int(plan.send_valid_mask.sum()) for plan in plans] == [1, 2]
     sent_rows = []
