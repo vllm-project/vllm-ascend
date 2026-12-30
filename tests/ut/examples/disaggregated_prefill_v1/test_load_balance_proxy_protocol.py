@@ -29,7 +29,7 @@ class Body(httpx.AsyncByteStream):
         self.closed = True
 
 
-def wire(api, obj, streaming, *, omit_final_output=False, sequence_start=0):
+def wire(api, obj, streaming, *, omit_final_output=False, sequence_start=0, include_response_id=False):
     obj = dict(obj)
     text = obj.pop("text", None)
     if text is not None:
@@ -94,6 +94,8 @@ def wire(api, obj, streaming, *, omit_final_output=False, sequence_start=0):
         events.append({"type": terminal, "response": final})
         for sequence_number, event in enumerate(events, sequence_start):
             event["sequence_number"] = sequence_number
+            if include_response_id and "response" not in event:
+                event["response_id"] = response_id
     # Preserve comments, IDs, event names, multiline data, and CRLF framing.
     frames = []
     for event in events:
@@ -116,6 +118,27 @@ def sse_events(body: bytes) -> list[dict]:
         for frame in body.replace(b"\r\n", b"\n").split(b"\n\n")
         if b"data:" in frame
     ]
+
+
+def assert_recompute_error(response, api, reason):
+    events = sse_events(response.content)
+    last = events[-1]
+    name = "error" if api == "/messages" else "response.failed"
+    assert response.content.splitlines().count(f"event: {name}".encode()) == 1
+    assert last["type"] == name
+    assert not any(event["type"] in ("message_stop", "response.completed", "response.incomplete") for event in events)
+    if api == "/messages":
+        assert last["error"]["type"] == "api_error"
+        assert reason in last["error"]["message"]
+    else:
+        failed = last["response"]
+        assert last["sequence_number"] == events[-2]["sequence_number"] + 1
+        assert failed["id"] == events[0]["response"]["id"]
+        assert failed["status"] == "failed"
+        assert failed["completed_at"] is None and failed["incomplete_details"] is None
+        assert failed["error"]["code"] == "server_error"
+        assert reason in failed["error"]["message"]
+        assert "stop_reason" not in failed
 
 
 def response_text(api, response, streaming):
@@ -597,6 +620,7 @@ def test_multiple_recomputes_preserve_history_and_accumulate_text(exchange, api,
                     streaming,
                     omit_final_output=api == "/responses" and i == 0 and array_content,
                     sequence_start=first_sequence if i == 0 else 0,
+                    include_response_id=array_content,
                 )
             ),
         )
@@ -636,6 +660,13 @@ def test_multiple_recomputes_preserve_history_and_accumulate_text(exchange, api,
         if api == "/responses":
             assert events[0]["sequence_number"] == first_sequence
             assert final["id"] == events[0]["response"]["id"] == "reply-0"
+            for event in events[1:-1]:
+                if array_content:
+                    assert event["response_id"] == "reply-0"
+                else:
+                    assert "response_id" not in event
+                item_id = event["item"]["id"] if "item" in event else event["item_id"]
+                assert item_id == f"item-{event['output_index']}"
     else:
         final = response.json()
     # The last decode attempt uses the newly selected prefiller's cache count (3).
@@ -692,8 +723,7 @@ def test_recompute_requires_usage_for_explicit_budget(exchange, caplog, api, str
     assert len(calls["prefill"]) == len(calls["decode"]) == 1
     assert "valid output_tokens count" in caplog.text
     if streaming:
-        assert b"message_stop" not in response.content
-        assert b"response.completed" not in response.content
+        assert_recompute_error(response, api, "valid output_tokens count")
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -735,25 +765,31 @@ def test_responses_recompute_with_empty_input(exchange, streaming, response_inpu
 
 
 @pytest.mark.parametrize(
-    "first_item",
+    "first_item, streaming",
     [
-        {"type": "function_call_output", "call_id": "call", "output": "ok"},
-        {
-            "type": "reasoning",
-            "id": "reasoning",
-            "summary": [],
-            "content": [{"type": "reasoning_text", "text": "context"}],
-        },
+        ({"type": "function_call_output", "call_id": "call", "output": "ok"}, False),
+        ({"type": "function_call_output", "call_id": "call", "output": "ok"}, True),
+        (
+            {
+                "type": "reasoning",
+                "id": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": "context"}],
+            },
+            False,
+        ),
     ],
 )
-def test_responses_recompute_does_not_append_text_to_non_message_input(exchange, caplog, first_item):
+def test_responses_recompute_does_not_append_text_to_non_message_input(exchange, caplog, first_item, streaming):
     response, calls = exchange(
         "/responses",
-        {"input": [first_item]},
-        [httpx.Response(200, content=wire("/responses", {"text": "prefix", "stop_reason": "recomputed"}, False))],
+        {"input": [first_item], "stream": streaming},
+        [httpx.Response(200, content=wire("/responses", {"text": "prefix", "stop_reason": "recomputed"}, streaming))],
         raise_app_exceptions=False,
     )
-    assert response.status_code == 500
+    assert response.status_code == (200 if streaming else 500)
+    if streaming:
+        assert_recompute_error(response, "/responses", "first input message with content")
     assert "first input message with content" in caplog.text
     assert len(calls["decode"]) == 1
 
@@ -775,22 +811,39 @@ def test_recompute_stops_on_nontext_output(exchange, caplog, api, streaming):
     assert response.status_code == (200 if streaming else 500)
     assert "text-only" in caplog.text
     if streaming:
-        assert b"message_stop" not in response.content
-        assert b"response.completed" not in response.content
+        assert_recompute_error(response, api, "text-only output")
     assert len(calls["decode"]) == 1
 
 
 def test_recompute_stops_after_streamed_reasoning_with_empty_output(exchange, caplog):
+    first = wire(
+        "/responses", {"id": "original", "text": "prefix", "stop_reason": "recomputed"}, True, sequence_start=7
+    )
     result = {
+        "id": "retry",
+        "model": "test-model",
         "status": "incomplete",
+        "incomplete_details": {"reason": "max_output_tokens"},
         "stop_reason": "recomputed",
         "output": [{"type": "reasoning", "id": "reasoning", "summary": []}],
     }
     reply = httpx.Response(200, content=wire("/responses", result, True, omit_final_output=True))
-    response, calls = exchange("/responses", {"stream": True}, [reply])
-    assert len(calls["prefill"]) == len(calls["decode"]) == 1
+    response, calls = exchange("/responses", {"stream": True}, [httpx.Response(200, content=first), reply])
+    assert len(calls["prefill"]) == len(calls["decode"]) == 2
     assert "text-only output" in caplog.text
-    assert sse_events(response.content)[-1]["type"] == "response.output_item.done"
+    events = sse_events(response.content)
+    assert events[-2]["type"] == "response.output_item.done"
+    assert events[-1]["response"]["model"] == "test-model"
+    assert_recompute_error(response, "/responses", "text-only output")
+
+
+def test_recompute_error_without_response_id(exchange):
+    # A backend may omit the opening event as well as the ID on the terminal event.
+    raw = b'data: {"type":"response.incomplete","response":{"stop_reason":"recomputed"}}\n\n'
+    response, _ = exchange("/responses", {"stream": True, "max_output_tokens": 10}, [httpx.Response(200, content=raw)])
+    (event,) = sse_events(response.content)
+    assert event["type"] == "error" and event["code"] == "server_error"
+    assert "output_tokens" in event["message"] and event["sequence_number"] == 0
 
 
 @pytest.mark.parametrize("streaming", [False, True])

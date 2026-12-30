@@ -316,6 +316,10 @@ def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
 
 
+class RecomputeError(ValueError):
+    """A proxy validation error whose message is safe to send to the client."""
+
+
 class IncompleteNonStreamResponseError(RuntimeError):
     """Raised when a non-streaming decode backend ends its response without a
     complete JSON document (empty, sentinel-only or truncated body)."""
@@ -1513,11 +1517,22 @@ async def handle_completions_impl(api: str, request: Request):
                                     used_tokens = usage.get("output_tokens")
 
                             elif api == "/responses":
-                                result = chunk_json.get("response", chunk_json)
-                                if event_type in ("response.created", "response.in_progress"):
-                                    response_id = response_id or result.get("id")
-                                    if retry_count:
-                                        continue
+                                response_obj = chunk_json.get("response")
+                                result = response_obj if isinstance(response_obj, dict) else chunk_json
+                                if retry_count and event_type in ("response.created", "response.in_progress"):
+                                    continue
+                                if is_sse and not response_id:
+                                    response_id = chunk_json.get("response_id")
+                                    if isinstance(response_obj, dict):
+                                        response_id = response_obj.get("id") or response_id
+                                if retry_count and response_id:
+                                    # Some backends also include a response ID on individual item events.
+                                    if "response_id" in chunk_json:
+                                        chunk_json["response_id"] = response_id
+                                        rewrite = True
+                                    if isinstance(response_obj, dict):
+                                        result["id"] = response_id
+                                        rewrite = True
                                 if event_type == "response.output_text.delta":
                                     attempt_text += chunk_json.get("delta", "")
                                 elif event_type in ("response.output_item.added", "response.output_item.done"):
@@ -1549,8 +1564,6 @@ async def handle_completions_impl(api: str, request: Request):
                                     used_tokens = usage.get("output_tokens")
                                     if retry_count and (is_sse or "output" in result):
                                         result["output"] = previous_items + attempt_items
-                                        if response_id:
-                                            result["id"] = response_id
                                         rewrite = True
 
                             else:
@@ -1584,10 +1597,10 @@ async def handle_completions_impl(api: str, request: Request):
                             generated_token += content
                             if stop_reason == "recomputed":
                                 if structured_output:
-                                    raise ValueError("Recompute continuation requires text-only output.")
+                                    raise RecomputeError("Recompute continuation requires text-only output.")
                                 if native and origin_max_tokens is not None:
                                     if type(used_tokens) is not int or used_tokens < 0:
-                                        raise ValueError(
+                                        raise RecomputeError(
                                             "Recompute requires a valid output_tokens count to update the token budget."
                                         )
                                     completion_tokens += used_tokens
@@ -1603,7 +1616,9 @@ async def handle_completions_impl(api: str, request: Request):
                                             response_input[0].get("type", "message") != "message"
                                             or "content" not in response_input[0]
                                         ):
-                                            raise ValueError("Recompute requires a first input message with content.")
+                                            raise RecomputeError(
+                                                "Recompute requires a first input message with content."
+                                            )
                                         response_input[0]["content"] = (
                                             origin_prompt
                                             + (
@@ -1722,6 +1737,31 @@ async def handle_completions_impl(api: str, request: Request):
                     # an empty 200 when the response never started. Let the
                     # caller surface the upstream status code or a 5xx instead.
                     raise
+                if isinstance(exc, RecomputeError):
+                    # HTTP 200 is committed. Replace the intercepted stop with a native terminal error.
+                    event: dict[str, Any]
+                    if api == "/messages":
+                        event = {"type": "error", "error": {"type": "api_error", "message": str(exc)}}
+                    elif not response_id:
+                        # A Responses stream without an ID cannot identify a failed Response object.
+                        event = {
+                            "type": "error",
+                            "code": "server_error",
+                            "message": str(exc),
+                            "param": None,
+                            "sequence_number": sequence_number,
+                        }
+                    else:
+                        result.pop("stop_reason", None)
+                        result.update(
+                            id=response_id,
+                            status="failed",
+                            completed_at=None,
+                            incomplete_details=None,
+                            error={"code": "server_error", "message": str(exc)},
+                        )
+                        event = {"type": "response.failed", "sequence_number": sequence_number, "response": result}
+                    yield f"event: {event['type']}\n".encode() + encode_response_chunk(event, True)
             finally:
                 with CancelScope(shield=True):
                     try:
