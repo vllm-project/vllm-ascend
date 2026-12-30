@@ -16,12 +16,9 @@ from vllm_ascend.ops.triton.qwen4_exp.c8_utils import (
     get_qsa_c8_vector_cores,
     round_c8_symmetric,
 )
-from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_q_gate import (
-    _load_mrope_row,
-    _rmsnorm_neox_mrope,
-    launch_qsa_main_q_gate,
-)
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_q_gate import _rmsnorm_neox_mrope, launch_qsa_main_q_gate
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE, resolve_qsa_kv_layout
+from vllm_ascend.ops.triton.triton_utils import extract_slice
 
 _MAIN_KV_TILE_TOKENS = 8
 _MAIN_KV_SMALL_BATCH_ROWS = 256
@@ -81,14 +78,6 @@ def _quantize_c8_kv_tile(
 
 
 @triton.jit
-def _load_slots(slots_ptr, idx, mask, s_slot, SLOT_CONTIG: tl.constexpr):
-    offs = idx
-    if not SLOT_CONTIG:
-        offs = idx * s_slot
-    return tl.load(slots_ptr + offs, mask=mask, other=-1).to(tl.int64)
-
-
-@triton.jit
 def _preload_v_scales(v_scale_ptr, d_offs, NUM_KV_HEADS: tl.constexpr, HEAD_SIZE: tl.constexpr, PRELOAD: tl.constexpr):
     vs_0 = tl.zeros((HEAD_SIZE,), dtype=tl.float32)
     vs_1 = vs_0
@@ -101,105 +90,14 @@ def _preload_v_scales(v_scale_ptr, d_offs, NUM_KV_HEADS: tl.constexpr, HEAD_SIZE
 
 
 @triton.jit
-def _prepare_kv_head(
-    in_k_ptr,
-    in_v_ptr,
-    out_k_ptr,
-    out_v_ptr,
-    k_w,
-    cos_m,
-    sin_m,
-    row_ids,
-    load_mask,
-    bf16_mask,
-    kv_h,
-    k_stride,
-    v_stride,
-    s_k_head,
-    s_v_head,
-    d_offs,
-    N_ROWS: tl.constexpr,
-    KV_SIZE: tl.constexpr,
-    HEAD_SIZE: tl.constexpr,
-    HALF_ROPE: tl.constexpr,
-    MAIN_EPS: tl.constexpr,
-    APPLY_K_NORM_ROPE: tl.constexpr,
-    WRITE_BF16_QKV: tl.constexpr,
+def _select_v_scale(
+    v_scale_ptr, vs_0, vs_1, kv_h, d_offs, d_mask, NUM_KV_HEADS: tl.constexpr, DIM: tl.constexpr, EVEN_DIM: tl.constexpr
 ):
-    """Load ``(N_ROWS, HEAD_SIZE)`` K/V rows, optionally apply RMSNorm+MRoPE, and optionally write BF16 outputs."""
-    k_src = tl.load(
-        in_k_ptr + row_ids[:, None] * k_stride + kv_h * s_k_head + d_offs[None, :], mask=load_mask, other=0.0
-    ).to(tl.float32)
-    in_v = tl.load(
-        in_v_ptr + row_ids[:, None] * v_stride + kv_h * s_v_head + d_offs[None, :], mask=load_mask, other=0.0
-    )
-    if APPLY_K_NORM_ROPE:
-        k_src = _rmsnorm_neox_mrope(k_src, k_w, cos_m, sin_m, N_ROWS, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
-    if WRITE_BF16_QKV:
-        kv_off = row_ids[:, None] * KV_SIZE + kv_h * HEAD_SIZE + d_offs[None, :]
-        tl.store(out_k_ptr + kv_off, k_src, mask=bf16_mask)
-        tl.store(out_v_ptr + kv_off, in_v, mask=bf16_mask)
-    return k_src, in_v
-
-
-@triton.jit
-def _store_c8_kv_head(
-    kc_ptr,
-    vc_ptr,
-    ks_ptr,
-    v_scale_ptr,
-    vs_0,
-    vs_1,
-    k_src,
-    in_v,
-    page,
-    ptok0,
-    ptoks,
-    kv_h,
-    d_offs,
-    d_mask,
-    s_kc_p,
-    s_kc_t,
-    s_kc_h,
-    s_vc_p,
-    s_vc_t,
-    s_vc_h,
-    s_ks_p,
-    s_ks_h,
-    N_ROWS: tl.constexpr,
-    NUM_KV_HEADS: tl.constexpr,
-    HEAD_SIZE: tl.constexpr,
-    DIM: tl.constexpr,
-    EVEN_DIM: tl.constexpr,
-    KV_CONTIG_HEAD_PAGE: tl.constexpr,
-    QUANT_MAX: tl.constexpr,
-    VALUE_MIN: tl.constexpr,
-    SCALE_MIN: tl.constexpr,
-    ROUND_K_BF16: tl.constexpr,
-) -> None:
-    """Quantize ``(N_ROWS, HEAD_SIZE)`` K/V rows and burst-write INT8 K, INT8 V, and FP32 K scales."""
     if NUM_KV_HEADS == 1 and EVEN_DIM:
-        vs_h = vs_0
-    elif NUM_KV_HEADS == 2 and EVEN_DIM:
-        vs_h = vs_0 if kv_h == 0 else vs_1
-    else:
-        vs_h = tl.load(v_scale_ptr + kv_h * DIM + d_offs, mask=d_mask, other=1.0).to(tl.float32)
-    k_q, v_q, k_sc = _quantize_c8_kv_tile(
-        k_src, in_v, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN, ROUND_K_BF16=ROUND_K_BF16
-    )
-    kc_base = kc_ptr + page * s_kc_p + kv_h * s_kc_h
-    vc_base = vc_ptr + page * s_vc_p + kv_h * s_vc_h
-    if KV_CONTIG_HEAD_PAGE:
-        flat_offs = ptok0 * HEAD_SIZE + tl.arange(0, N_ROWS * HEAD_SIZE)
-        tl.store(kc_base + flat_offs, k_q.reshape(N_ROWS * HEAD_SIZE))
-        tl.store(vc_base + flat_offs, v_q.reshape(N_ROWS * HEAD_SIZE))
-    else:
-        col_mask = None
-        if not EVEN_DIM:
-            col_mask = d_mask[None, :]
-        tl.store(kc_base + ptoks[:, None] * s_kc_t + d_offs[None, :], k_q, mask=col_mask)
-        tl.store(vc_base + ptoks[:, None] * s_vc_t + d_offs[None, :], v_q, mask=col_mask)
-    tl.store(ks_ptr + page * s_ks_p + kv_h * s_ks_h + ptoks, k_sc)
+        return vs_0
+    if NUM_KV_HEADS == 2 and EVEN_DIM:
+        return vs_0 if kv_h == 0 else vs_1
+    return tl.load(v_scale_ptr + kv_h * DIM + d_offs, mask=d_mask, other=1.0).to(tl.float32)
 
 
 @triton.jit(
@@ -288,9 +186,7 @@ def _qsa_main_kv_c8_kernel(
     m_offs = tl.arange(0, BM_KV)
     d_offs = tl.arange(0, HEAD_SIZE)
     d_mask = d_offs < DIM
-    one_off = tl.arange(0, 1)
 
-    k_w = zero64
     if APPLY_K_NORM_ROPE:
         k_w = tl.load(k_weight_ptr + d_offs)
         k_w = (k_w.to(tl.float32) + 1.0).to(k_w.dtype)
@@ -305,16 +201,25 @@ def _qsa_main_kv_c8_kernel(
         k_h_stride, v_h_stride = HEAD_SIZE, HEAD_SIZE
 
     num_tiles = tl.cdiv(total_rows, BM_KV)
-
     for tile in range(pid, num_tiles, nprog):
         tok_base = (tile + zero64) * BM_KV
         tok_ids = tok_base + m_offs
         tok_mask = tok_ids < total_rows
+        io_mask = tok_mask[:, None]
+        if not EVEN_DIM:
+            io_mask = io_mask & d_mask[None, :]
+
         slot0 = zero64
         fast_tile = True
+        run_tile = True
         if FUSE_KV_STORE:
-            slots_m = _load_slots(slots_ptr, tok_ids, tok_ids < num_store_rows, s_slot, SLOT_CONTIG)
-            slot0 = _load_slots(slots_ptr, tok_base, tok_base < num_store_rows, s_slot, SLOT_CONTIG)
+            store_mask = tok_ids < num_store_rows
+            slot_offs, slot0_off = tok_ids, tok_base
+            if not SLOT_CONTIG:
+                slot_offs, slot0_off = tok_ids * s_slot, tok_base * s_slot
+            slots_m = tl.load(slots_ptr + slot_offs, mask=store_mask, other=-1).to(tl.int64)
+            slot0 = tl.load(slots_ptr + slot0_off, mask=tok_base < num_store_rows, other=-1).to(tl.int64)
+            valid_slots = store_mask & (slots_m >= 0) & (slots_m < main_cap)
             fast_tile = (
                 EVEN_DIM
                 & (tok_base + BM_KV <= num_store_rows)
@@ -323,9 +228,10 @@ def _qsa_main_kv_c8_kernel(
                 & ((slot0 // MAIN_PAGE_SIZE) == ((slot0 + BM_KV - 1) // MAIN_PAGE_SIZE))
                 & (tl.sum((slots_m != (slot0 + m_offs)).to(tl.int32), axis=0) == 0)
             )
+            if not WRITE_BF16_QKV:
+                run_tile = tl.sum(valid_slots.to(tl.int32), axis=0) > 0
 
-        if fast_tile:
-            c_m, s_m = zero64, zero64
+        if run_tile:
             if APPLY_K_NORM_ROPE:
                 c_m, s_m = _load_mrope_cos_sin_bm(
                     tok_ids,
@@ -338,165 +244,70 @@ def _qsa_main_kv_c8_kernel(
                     HALF_ROPE,
                     SINGLE_POS_AXIS,
                 )
-            page0 = slot0 // MAIN_PAGE_SIZE
-            ptok0 = slot0 % MAIN_PAGE_SIZE
-            ptoks_c = ptok0 + m_offs
             for kv_h in range(NUM_KV_HEADS):
-                k_src_h, in_v_h = _prepare_kv_head(
-                    in_k_ptr,
-                    in_v_ptr,
-                    out_k_ptr,
-                    out_v_ptr,
-                    k_w,
-                    c_m,
-                    s_m,
-                    tok_ids,
-                    tok_mask[:, None],
-                    tok_mask[:, None],
-                    kv_h,
-                    k_stride,
-                    v_stride,
-                    k_h_stride,
-                    v_h_stride,
-                    d_offs,
-                    BM_KV,
-                    KV_SIZE,
-                    HEAD_SIZE,
-                    HALF_ROPE,
-                    MAIN_EPS,
-                    APPLY_K_NORM_ROPE,
-                    WRITE_BF16_QKV,
+                k_src = tl.load(
+                    in_k_ptr + tok_ids[:, None] * k_stride + kv_h * k_h_stride + d_offs[None, :],
+                    mask=io_mask,
+                    other=0.0,
+                ).to(tl.float32)
+                in_v = tl.load(
+                    in_v_ptr + tok_ids[:, None] * v_stride + kv_h * v_h_stride + d_offs[None, :],
+                    mask=io_mask,
+                    other=0.0,
                 )
+                if APPLY_K_NORM_ROPE:
+                    k_src = _rmsnorm_neox_mrope(k_src, k_w, c_m, s_m, BM_KV, HEAD_SIZE, HALF_ROPE, MAIN_EPS)
+                if WRITE_BF16_QKV:
+                    kv_off = tok_ids[:, None] * KV_SIZE + kv_h * HEAD_SIZE + d_offs[None, :]
+                    tl.store(out_k_ptr + kv_off, k_src, mask=tok_mask[:, None])
+                    tl.store(out_v_ptr + kv_off, in_v, mask=tok_mask[:, None])
                 if FUSE_KV_STORE:
-                    _store_c8_kv_head(
-                        kc_ptr,
-                        vc_ptr,
-                        ks_ptr,
-                        v_scale_ptr,
-                        vs_0,
-                        vs_1,
-                        k_src_h,
-                        in_v_h,
-                        page0,
-                        ptok0,
-                        ptoks_c,
-                        kv_h,
-                        d_offs,
-                        d_mask,
-                        s_kc_p,
-                        s_kc_t,
-                        s_kc_h,
-                        s_vc_p,
-                        s_vc_t,
-                        s_vc_h,
-                        s_ks_p,
-                        s_ks_h,
-                        BM_KV,
-                        NUM_KV_HEADS,
-                        HEAD_SIZE,
-                        DIM,
-                        EVEN_DIM,
-                        KV_CONTIG_HEAD_PAGE,
-                        QUANT_MAX,
-                        VALUE_MIN,
-                        SCALE_MIN,
-                        APPLY_K_NORM_ROPE,
+                    vs_h = _select_v_scale(v_scale_ptr, vs_0, vs_1, kv_h, d_offs, d_mask, NUM_KV_HEADS, DIM, EVEN_DIM)
+                    k_q, v_q, k_sc = _quantize_c8_kv_tile(
+                        k_src, in_v, vs_h[None, :], QUANT_MAX, VALUE_MIN, SCALE_MIN, ROUND_K_BF16=APPLY_K_NORM_ROPE
                     )
-        else:
-            t_end = tl.minimum(tok_base + BM_KV, total_rows + zero64)
-            for tok in range(tok_base, t_end):
-                tid = tok + zero64
-                sl_i = _load_slots(slots_ptr, tid, tid < num_store_rows, s_slot, SLOT_CONTIG)
-                can_store = (tid < num_store_rows) & (sl_i >= 0) & (sl_i < main_cap)
-                run_row = True
-                if not WRITE_BF16_QKV:
-                    run_row = can_store
-                if run_row:
-                    ch, sh = zero64, zero64
-                    if APPLY_K_NORM_ROPE:
-                        ch, sh = _load_mrope_row(
-                            tid,
-                            positions_ptr,
-                            cos_sin_ptr,
-                            pos_stride_axis,
-                            rotary_rows,
-                            rotary_stride,
-                            HALF_ROPE,
-                            SINGLE_POS_AXIS,
-                        )
-                    pg_i, pt_i = sl_i // MAIN_PAGE_SIZE, sl_i % MAIN_PAGE_SIZE
-                    row_1, ptok_1 = tid + one_off, pt_i + one_off
-                    for kv_h in range(NUM_KV_HEADS):
-                        k_src_1, in_v_1 = _prepare_kv_head(
-                            in_k_ptr,
-                            in_v_ptr,
-                            out_k_ptr,
-                            out_v_ptr,
-                            k_w,
-                            ch,
-                            sh,
-                            row_1,
-                            d_mask[None, :],
-                            None,
-                            kv_h,
-                            k_stride,
-                            v_stride,
-                            k_h_stride,
-                            v_h_stride,
-                            d_offs,
-                            1,
-                            KV_SIZE,
-                            HEAD_SIZE,
-                            HALF_ROPE,
-                            MAIN_EPS,
-                            APPLY_K_NORM_ROPE,
-                            WRITE_BF16_QKV,
-                        )
-                        if can_store:
-                            _store_c8_kv_head(
-                                kc_ptr,
-                                vc_ptr,
-                                ks_ptr,
-                                v_scale_ptr,
-                                vs_0,
-                                vs_1,
-                                k_src_1,
-                                in_v_1,
-                                pg_i,
-                                pt_i,
-                                ptok_1,
-                                kv_h,
-                                d_offs,
-                                d_mask,
-                                s_kc_p,
-                                s_kc_t,
-                                s_kc_h,
-                                s_vc_p,
-                                s_vc_t,
-                                s_vc_h,
-                                s_ks_p,
-                                s_ks_h,
-                                1,
-                                NUM_KV_HEADS,
-                                HEAD_SIZE,
-                                DIM,
-                                EVEN_DIM,
-                                KV_CONTIG_HEAD_PAGE,
-                                QUANT_MAX,
-                                VALUE_MIN,
-                                SCALE_MIN,
-                                APPLY_K_NORM_ROPE,
-                            )
+                    if fast_tile:
+                        page0, ptok0 = slot0 // MAIN_PAGE_SIZE, slot0 % MAIN_PAGE_SIZE
+                        ptoks_c = ptok0 + m_offs
+                        kc_base = kc_ptr + page0 * s_kc_p + kv_h * s_kc_h
+                        vc_base = vc_ptr + page0 * s_vc_p + kv_h * s_vc_h
+                        if KV_CONTIG_HEAD_PAGE:
+                            flat_offs = ptok0 * HEAD_SIZE + tl.arange(0, BM_KV * HEAD_SIZE)
+                            tl.store(kc_base + flat_offs, k_q.reshape(BM_KV * HEAD_SIZE))
+                            tl.store(vc_base + flat_offs, v_q.reshape(BM_KV * HEAD_SIZE))
+                        else:
+                            tl.store(kc_base + ptoks_c[:, None] * s_kc_t + d_offs[None, :], k_q)
+                            tl.store(vc_base + ptoks_c[:, None] * s_vc_t + d_offs[None, :], v_q)
+                        tl.store(ks_ptr + page0 * s_ks_p + kv_h * s_ks_h + ptoks_c, k_sc)
+                    else:
+                        col_m = None
+                        if not EVEN_DIM:
+                            col_m = d_mask
+                        one_off = tl.arange(0, 1)
+                        k_sc_2d = k_sc.reshape(BM_KV, 1)
+                        for m in range(BM_KV):
+                            tid_m = tok_base + m
+                            sl_off_m = tid_m
+                            if not SLOT_CONTIG:
+                                sl_off_m = tid_m * s_slot
+                            sl_m = tl.load(slots_ptr + sl_off_m, mask=tid_m < num_store_rows, other=-1).to(tl.int64)
+                            if (sl_m >= 0) & (sl_m < main_cap):
+                                pg_m, pt_m = sl_m // MAIN_PAGE_SIZE, sl_m % MAIN_PAGE_SIZE
+                                k_row = extract_slice(k_q, (m, 0), (1, HEAD_SIZE), (1, 1)).reshape(HEAD_SIZE)
+                                v_row = extract_slice(v_q, (m, 0), (1, HEAD_SIZE), (1, 1)).reshape(HEAD_SIZE)
+                                ks_row = extract_slice(k_sc_2d, (m, 0), (1, 1), (1, 1)).reshape(1)
+                                tl.store(
+                                    kc_ptr + pg_m * s_kc_p + kv_h * s_kc_h + pt_m * s_kc_t + d_offs, k_row, mask=col_m
+                                )
+                                tl.store(
+                                    vc_ptr + pg_m * s_vc_p + kv_h * s_vc_h + pt_m * s_vc_t + d_offs, v_row, mask=col_m
+                                )
+                                tl.store(ks_ptr + pg_m * s_ks_p + kv_h * s_ks_h + pt_m + one_off, ks_row)
 
 
 def launch_qsa_main_kv_c8(
     k_in: torch.Tensor,
     v_in: torch.Tensor,
-    k_weight: torch.Tensor,
-    cos_sin: torch.Tensor,
-    positions: torch.Tensor,
-    out_k: torch.Tensor,
-    out_v: torch.Tensor,
     kc_view: torch.Tensor,
     vc_view: torch.Tensor,
     ks_view: torch.Tensor,
@@ -504,20 +315,27 @@ def launch_qsa_main_kv_c8(
     slots_flat: torch.Tensor,
     total_rows: int,
     num_store_rows: int,
-    pos_stride_axis: int,
-    main_eps: float,
-    write_bf16_qkv: bool,
-    fuse_main_c8_kv: bool,
-    core_num: int,
     *,
-    apply_k_norm_rope: bool = True,
+    k_weight: torch.Tensor | None = None,
+    cos_sin: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    out_k: torch.Tensor | None = None,
+    out_v: torch.Tensor | None = None,
+    pos_stride_axis: int = 0,
+    main_eps: float = 0.0,
+    write_bf16_qkv: bool = False,
+    fuse_main_c8_kv: bool = True,
+    core_num: int | None = None,
     input_row_size: int = 0,
 ) -> None:
     """Launch ``_qsa_main_kv_c8_kernel`` on normalized 3D ``(rows, num_kv_heads, dim)`` K/V views."""
+    apply_k_norm_rope = k_weight is not None
+    cores = get_qsa_c8_vector_cores() if core_num is None else core_num
     num_kv_heads, dim = k_in.shape[1], k_in.shape[2]
     block_dim = max(32, triton.next_power_of_2(dim))
-    bm_kv = _MAIN_KV_TILE_TOKENS if (total_rows > _MAIN_KV_SMALL_BATCH_ROWS and dim == block_dim) else 1
-    grid = (min(core_num, max(triton.cdiv(total_rows, bm_kv), 1)),)
+    active_rows = total_rows if write_bf16_qkv else num_store_rows
+    bm_kv = _MAIN_KV_TILE_TOKENS if (active_rows > _MAIN_KV_SMALL_BATCH_ROWS and dim == block_dim) else 1
+    grid = (min(cores, max(triton.cdiv(active_rows, bm_kv), 1)),)
     s_slot = slots_flat.stride(0) if fuse_main_c8_kv else 1
     page_sz = kc_view.shape[1] if fuse_main_c8_kv else GBSA_PAGE_SIZE
     main_cap = kc_view.shape[0] * page_sz if fuse_main_c8_kv else 0
@@ -527,25 +345,26 @@ def launch_qsa_main_kv_c8(
     row_w = input_row_size if apply_k_norm_rope else num_kv_heads * dim
     row_contig = apply_k_norm_rope and k_in.stride(0) == row_w and v_in.stride(0) == row_w
     head_contig = dim == block_dim and k_in.stride(1) == block_dim and v_in.stride(1) == block_dim
+    cs_buf = cos_sin if cos_sin is not None else k_in
     _qsa_main_kv_c8_kernel[grid](
         k_in,
         v_in,
-        k_weight,
-        cos_sin,
-        positions,
-        out_k,
-        out_v,
+        k_weight if k_weight is not None else k_in,
+        cs_buf,
+        positions if positions is not None else slots_flat,
+        out_k if out_k is not None else k_in,
+        out_v if out_v is not None else v_in,
         kc_view,
         vc_view,
         ks_view,
         v_scale_flat,
         slots_flat,
-        total_rows,
+        active_rows,
         num_store_rows,
         main_cap,
         pos_stride_axis,
-        cos_sin.shape[0] if apply_k_norm_rope else 1,
-        cos_sin.stride(0) if apply_k_norm_rope else 1,
+        cs_buf.shape[0] if apply_k_norm_rope else 1,
+        cs_buf.stride(0) if apply_k_norm_rope else 1,
         k_in.stride(0),
         v_in.stride(0),
         k_in.stride(1),
@@ -595,11 +414,7 @@ def qsa_c8_main_prepare(
     main_key_scale_cache: torch.Tensor | None = None,
     main_v_scale: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
-) -> tuple[
-    torch.Tensor | None,
-    torch.Tensor | None,
-    tuple[torch.Tensor, torch.Tensor] | None,
-]:
+) -> tuple[torch.Tensor | None, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
     """Launch UB-double-buffered main Q/Gate split, INT8 C8 query quantization, and C8 KV page writes."""
     dev = projection.device
     total_rows = projection.shape[0]
@@ -681,11 +496,6 @@ def qsa_c8_main_prepare(
         launch_qsa_main_kv_c8(
             k_in,
             v_in,
-            kw_in,
-            cs_in,
-            pos_in,
-            k_out,
-            v_out,
             kc_view,
             vc_view,
             ks_view,
@@ -693,11 +503,16 @@ def qsa_c8_main_prepare(
             slots_flat,
             total_rows,
             num_live_tokens if fuse_kv else 0,
-            pos_s,
-            main_eps,
-            write_bf16_qkv,
-            fuse_kv,
-            cores,
+            k_weight=kw_in,
+            cos_sin=cs_in,
+            positions=pos_in,
+            out_k=k_out,
+            out_v=v_out,
+            pos_stride_axis=pos_s,
+            main_eps=main_eps,
+            write_bf16_qkv=write_bf16_qkv,
+            fuse_main_c8_kv=fuse_kv,
+            core_num=cores,
             input_row_size=proj_in.shape[1],
         )
     return q_out, kv_out, c8_q_out

@@ -3132,22 +3132,27 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         result, _ = self.o_proj(flat)
         return result
 
-    def _qsa_projection_widths(self) -> tuple[int, int]:
-        idx = self.indexer
-        return 2 * (self.q_size + self.kv_size), (idx.index_n_heads + idx.index_kv_heads) * idx.index_head_dim
-
     def _has_native_qsa_impl(self) -> bool:
         impl_d = getattr(self.impl, "__dict__", {})
         return type(self.impl) is AscendQSAImpl and "forward" not in impl_d and "do_kv_cache_update" not in impl_d
 
-    def _can_fuse_fp8_main_prepare(
+    def _can_fuse_c8_main_prepare(
         self,
+        fused_projection: torch.Tensor | None,
         positions: torch.Tensor,
         side_metadata: Any,
         plan: QSARequestPlan | None,
         num_tokens: int,
         metadata: dict[str, Any],
     ) -> bool:
+        """Check eligibility for fused INT8 C8 / A5 MXFP8 main QSA preparation."""
+        kv_kind = layer_kv_format(self)
+        if not (num_tokens > 0 and use_qsa_hotpath() and self._fused_prepare_rope_eligible(positions)):
+            return False
+        if kv_kind is QSAKVCacheFormat.INT8_C8:
+            return True
+        if kv_kind is not QSAKVCacheFormat.MXFP8_C8 or fused_projection is None or not self.fuse_indexer_projection:
+            return False
         comp_meta = metadata.get(self.indexer.compressed_key_cache.prefix)
         return (
             self._has_native_qsa_impl()
@@ -3157,34 +3162,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             and comp_meta is not None
             and self.indexer._can_fuse_indexer_prepare(positions, side_metadata, comp_meta, allow_fp8=True)
         )
-
-    def _can_fuse_c8_main_prepare(
-        self,
-        projection: torch.Tensor,
-        index_projection: torch.Tensor | None,
-        positions: torch.Tensor,
-        side_metadata: Any,
-        plan: QSARequestPlan | None,
-        num_tokens: int,
-        metadata: dict[str, Any],
-    ) -> bool:
-        """Check eligibility for fused INT8 C8 / A5 MXFP8 main QSA preparation."""
-        kv_kind = layer_kv_format(self)
-        fp8 = kv_kind is QSAKVCacheFormat.MXFP8_C8
-        if (
-            kv_kind not in (QSAKVCacheFormat.INT8_C8, QSAKVCacheFormat.MXFP8_C8)
-            or not use_qsa_hotpath()
-            or not (0 < num_tokens <= projection.shape[0])
-            or self.head_dim != 256
-            or getattr(self, "q_rot", None) is not None
-            or not self._fused_prepare_rope_eligible(positions)
-            or (fp8 and not self._can_fuse_fp8_main_prepare(positions, side_metadata, plan, num_tokens, metadata))
-        ):
-            return False
-        main_w, idx_w = self._qsa_projection_widths()
-        if index_projection is not None:
-            return projection.shape[-1] == main_w and index_projection.shape == (projection.shape[0], idx_w)
-        return projection.shape[-1] in ((main_w + idx_w,) if fp8 else (main_w, main_w + idx_w))
 
     def _run_fused_c8_main_prepare(
         self,
@@ -3204,13 +3181,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         bool,
     ]:
         """Execute fused INT8 C8 / A5 MXFP8 main Q/Gate split, C8 query quantization, and C8 KV page writes."""
-        main_w, idx_w = self._qsa_projection_widths()
+        main_w = 2 * (self.q_size + self.kv_size)
         raw_index_qk = (
             index_projection
             if index_projection is not None
-            else (projection[:, main_w : main_w + idx_w] if projection.shape[-1] == main_w + idx_w else None)
+            else (projection[:, main_w:] if projection.shape[-1] > main_w else None)
         )
-        store_kv = layer_kv_format(self) is QSAKVCacheFormat.INT8_C8 and self._has_native_qsa_impl()
+        store_kv = (
+            layer_kv_format(self) is QSAKVCacheFormat.INT8_C8
+            and self._has_native_qsa_impl()
+            and getattr(self, "q_rot", None) is None
+        )
         fuse_q = plan is None and store_kv
         q_out, kv_out, c8_q_out = qsa_c8_main_prepare(
             projection,
@@ -3303,7 +3284,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 and not use_dcp
                 and pcp_context is None
                 and self._can_fuse_c8_main_prepare(
-                    packed_proj, idx_proj, positions, side_metadata, plan, num_tokens, metadata
+                    fused_projection, positions, side_metadata, plan, num_tokens, metadata
                 )
             ):
                 query, key, value, raw_index_qk, prequantized_c8_query, c8_main_kv_stored = (

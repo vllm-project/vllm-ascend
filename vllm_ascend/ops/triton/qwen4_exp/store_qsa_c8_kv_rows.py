@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import torch
 
-from vllm_ascend.ops.triton.qwen4_exp.c8_utils import get_qsa_c8_vector_cores
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import (
     launch_qsa_main_kv_c8,
     validate_qsa_c8_kv_cache_and_scales,
@@ -33,28 +32,7 @@ def store_qsa_c8_kv_rows(
         return
     k_src = keys if keys.stride(-1) == 1 else keys.contiguous()
     v_src = values if values.stride(-1) == 1 else values.contiguous()
-    launch_qsa_main_kv_c8(
-        k_src,
-        v_src,
-        k_src,
-        k_src,
-        slots_flat,
-        k_src,
-        v_src,
-        kc_view,
-        vc_view,
-        ks_view,
-        v_scale_flat,
-        slots_flat,
-        updates,
-        updates,
-        0,
-        0.0,
-        False,
-        True,
-        get_qsa_c8_vector_cores(),
-        apply_k_norm_rope=False,
-    )
+    launch_qsa_main_kv_c8(k_src, v_src, kc_view, vc_view, ks_view, v_scale_flat, slots_flat, updates, updates)
 
 
 __all__ = ["store_qsa_c8_kv_rows", "validate_qsa_c8_kv_cache_and_scales"]

@@ -41,28 +41,6 @@ def _round_c8_1d_scale(x, scale_1d):
 
 
 @triton.jit
-def _load_mrope_row(
-    tid,
-    positions_ptr,
-    cos_sin_ptr,
-    pos_stride_axis,
-    rotary_rows,
-    rotary_stride,
-    HALF_ROPE: tl.constexpr,
-    SINGLE_POS_AXIS: tl.constexpr,
-):
-    """Load one token's ``(1, HALF_ROPE)`` interleaved MRoPE ``(cos, sin)`` pair."""
-    pbase = positions_ptr + tid
-    p0 = tl.load(pbase)
-    p1, p2 = p0, p0
-    if not SINGLE_POS_AXIS:
-        p1 = tl.load(pbase + pos_stride_axis)
-        p2 = tl.load(pbase + 2 * pos_stride_axis)
-    c1d, s1d = _mrope_cos_sin_scalar(p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS)
-    return c1d.reshape(1, HALF_ROPE), s1d.reshape(1, HALF_ROPE)
-
-
-@triton.jit
 def _rmsnorm_neox_mrope(
     x,
     weight,
@@ -154,16 +132,16 @@ def _qsa_main_q_gate_kernel(
         q_end = tl.minimum(t_end, num_live)
     for tok in range(t_start, q_end):
         tid = tok + zero64
-        ch, sh = _load_mrope_row(
-            tid,
-            positions_ptr,
-            cos_sin_ptr,
-            pos_stride_axis,
-            rotary_rows,
-            rotary_stride,
-            HALF_ROPE,
-            SINGLE_POS_AXIS,
+        pbase = positions_ptr + tid
+        p0 = tl.load(pbase)
+        p1, p2 = p0, p0
+        if not SINGLE_POS_AXIS:
+            p1 = tl.load(pbase + pos_stride_axis)
+            p2 = tl.load(pbase + 2 * pos_stride_axis)
+        c1d, s1d = _mrope_cos_sin_scalar(
+            p0, p1, p2, cos_sin_ptr, rotary_rows, rotary_stride, HALF_ROPE, SINGLE_POS_AXIS
         )
+        ch, sh = c1d.reshape(1, HALF_ROPE), s1d.reshape(1, HALF_ROPE)
         in_row = in_qkv_ptr + tid * in_stride
         gate_row = out_gate_ptr + tid * gate_stride
         for qc in range(NUM_Q_CHUNKS):
