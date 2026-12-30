@@ -1,5 +1,7 @@
 # KV Cache CPU Offload Guide
 
+This document introduces KV Cache CPU Offload for vLLM on Ascend NPU, covering the configuration parameters of the OffloadingConnector and the NPU-to-CPU transfer workflow. It is intended for users who need longer contexts or more concurrent requests when NPU memory is limited.
+
 ## Overview
 
 KV Cache CPU Offload enables offloading inactive KV cache blocks from NPU memory to CPU memory, allowing vLLM to handle longer contexts or more concurrent requests when NPU memory is limited. When a prefix cache miss occurs on the NPU but the data exists in CPU memory, the KV cache is asynchronously loaded back to the NPU, reducing recomputation latency.

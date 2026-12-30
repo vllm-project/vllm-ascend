@@ -115,12 +115,6 @@ msgstr "（可选）如果网络状况不佳，请替换 go install 的 URL。"
 msgid "Install MPI."
 msgstr "安装 MPI。"
 
-msgid ""
-"If you want to run \"2P1D\" (two Prefiller and one Decoder), please set "
-"ASCEND_RT_VISIBLE_DEVICES and port to different values for each P process."
-msgstr ""
-"如果您想运行“2P1D”（两个预填充进程和一个解码进程），请为每个 P 进程设置不同的 ASCEND_RT_VISIBLE_DEVICES 和端口值。"
-
 msgid "| --port | Proxy port |"
 msgstr "| --port | 代理端口 |"
 
@@ -295,3 +289,10 @@ msgstr "### 8.1 在没有 Prefill 服务时进行 Decode 健康探测"
 
 msgid "### 8.2 Normal PD inference"
 msgstr "### 8.2 正常 PD 推理"
+
+msgid ""
+"If you want to run \"2P1D\" (two Prefiller and one Decoder), please set "
+"`ASCEND_RT_VISIBLE_DEVICES` and port to different values for each P process."
+msgstr ""
+"如果要运行“2P1D”（两个 Prefiller 和一个 Decoder），请为每个 P 进程设置不同的 "
+"`ASCEND_RT_VISIBLE_DEVICES` 和端口值。"

@@ -1,5 +1,7 @@
 # Mooncake Layerwise KV Cache Pooling
 
+This document introduces Mooncake layerwise KV cache pooling, which transfers KV caches between Ascend NPUs and a shared Mooncake Store one layer at a time to reuse cached prefixes across requests and vLLM instances. It is intended for deployments with long shared prefixes or multiple serving instances sharing one Mooncake Store.
+
 ## Feature Introduction
 
 Mooncake layerwise KV cache pooling transfers KV caches between Ascend NPUs and
@@ -27,7 +29,7 @@ multiple cache groups, see [Mooncake Layerwise Hybrid Attention](mooncake_hybrid
 | --- | --- |
 | Software | Requires a Mooncake NPU client with session and range transfer APIs; use Mooncake 0.3.14 or later. Required interfaces are checked at startup. |
 | Deployment | Use the corresponding producer/consumer role on each P/D node. Decode pool reads and writes are controlled separately by `enable_lookup` and `save_decode_cache`. Lookup defaults to enabled on Prefill and disabled on Decode. |
-| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. PCP and DCP cannot be enabled together. TP mismatch is not supported. |
+| Parallelism | Instances sharing layerwise objects must use matching TP, PP, PCP, and DCP sizes and the same PP layer partition. Models with `use_mla=True` support stacked PCP and DCP with matching KV interleave sizes. |
 | PP | Uneven layer partitions are supported, but each stage must own layers in every cache group. Empty stage-local cache groups are not supported. |
 | Cache layout | Readers and writers must agree on model weights, cache format, block sizes, and transfer mode. Use separate pool namespaces for incompatible configurations. |
 | Buffer reuse | Mooncake layerwise transfer does not enable cross-layer reuse of NPU cache buffers. |
@@ -57,7 +59,7 @@ physical layer and entries with different sizes.
 
 For a single cache group and pipeline stage, `B` blocks, `L` layers, and `R`
 storing ranks require approximately `B × R` objects, compared with `B × L × R`
-objects in a per-layer object layout. This reduces metadata and lookup work;
+objects in a per-layer object layout. This reduces metadata and lookup work,
 the total KV payload remains the same.
 
 ### Computation and Transfer Overlap
@@ -164,19 +166,25 @@ to the corresponding model deployment guide.
 Mooncake block-key layerwise pooling supports standalone DCP
 (`prefill_context_parallel_size=1`, `decode_context_parallel_size>1`) with the
 same TP/PP/DCP topology and PP layer partition on both sides. See the
-[Context Parallel Guide](context_parallel.md#decode-context-parallel) for the
+[Context Parallel Guide](context_parallel.md#dcp-usage) for the
 topology constraints. Keys append `@dcp_size:N@dcp_rank:R`; DCP=1 keys are
 unchanged. A block is a hit only after every PP stage and DCP rank committed it.
 
-PCP and DCP cannot be combined. Every cache group must be DCP-sharded;
-sliding-window, recurrent/align-state, circular-buffer and other non-DCP-scaled
-groups must keep DCP disabled. The smallest cacheable block size must divide
-the others; `--prefix-match-unit` must be unset with DCP.
+Stacked PCP and DCP require a model with `use_mla=True`, including sparse MLA
+models that use SFA. With `DCP = PCP`, one TP replica writes each shard. With
+`DCP = PCP × TP`, each rank writes the shard it owns. The
+layout namespace includes the topology and KV interleave size. See
+[Combining PCP and DCP](context_parallel.md#combining-pcp-and-dcp).
+
+Every cache group must be DCP-sharded. Sliding-window, recurrent/align-state
+and circular-buffer groups require DCP to be disabled. The smallest cacheable
+block size must divide all others. Leave `--prefix-match-unit` unset with DCP.
 GQA/MQA models do not support DCP.
 
-In P/D disaggregation both sides must use the same DCP size; set
-`prefill_dcp_size` / `decode_dcp_size` in `kv_connector_extra_config` so the
-worker can verify it. See the
+In P/D disaggregation, when both sides share layerwise Store objects, both
+sides must use the same PCP and DCP sizes. For the worker's peer DCP check,
+set `prefill_dcp_size` on the consumer and `decode_dcp_size` on the
+producer, in `kv_connector_extra_config`. See the
 [hybrid guide](mooncake_hybrid_attention.md#decode-context-parallelism-dcp).
 
 ### Use Cached Prefixes
@@ -206,7 +214,8 @@ repeated on one instance may instead hit its local prefix cache.
 
 ## Configuration Parameters
 
-Set these options in `kv_transfer_config.kv_connector_extra_config`.
+Set these options in the `AscendStoreConnector`'s `kv_connector_extra_config`.
+When using `MultiConnector`, place them under the Store connector entry.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -227,6 +236,9 @@ For roles, placement, tenancy, and other pool options, see
 
 - Start with the default prefetch distance of `2`. Increase it if layers wait
   for remote loads; reduce it if early transfers contend with other communication.
+- For large prefill batches, see the
+  [Mooncake Store deployment guide](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
+  for read lease tuning.
 - Evaluate time to first token and throughput with representative prompt lengths
   and prefix hit rates. Benefits depend on how much transfer the attention
   computation can hide and on contention with HCCL or expert-parallel traffic.

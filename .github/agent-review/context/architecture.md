@@ -2,7 +2,7 @@
 
 Orientation for the reviewing agent: what this repository is, where things
 live, and which upstream surfaces the plugin inherits from. This file is
-context, not rules — rules live in the L1/L2 checklists with citable IDs.
+background for the L0, L1 and L2 rules with citable IDs.
 
 ## What this repository is
 

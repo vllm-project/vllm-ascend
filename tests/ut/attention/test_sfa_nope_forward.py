@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 import vllm_ascend.attention.sfa_v1 as sparse_mla
 from tests.ut.models.test_glm5next_kda_input_projection_tp import CollectiveReference
@@ -17,9 +18,160 @@ from vllm_ascend import ascend_forward_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, AscendSFADCPMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, PreprocessType
+from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
+from vllm_ascend.models.glm5next.attention import Glm5NextMLAAttention
 from vllm_ascend.models.kimi_k3.kimi_k3 import _make_dsa_gate_projection
 from vllm_ascend.ops import linear_op
-from vllm_ascend.ops.linear import AscendRowParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendRowParallelLinear, AscendUnquantizedLinearMethod
+from vllm_ascend.ops.tilelang.mla_preprocess import nope_decode_preprocess as nope_decode_norm
+from vllm_ascend.quantization.methods import AscendFp8BlockLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
+
+
+@pytest.fixture
+def decode_norm_layer(monkeypatch):
+    def executor(*_):
+        pytest.fail("dispatch must defer execution")
+
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    norm = nope_decode_norm.NoPEDecodeNorm.__new__(nope_decode_norm.NoPEDecodeNorm)
+    norm.quantize_q = False
+    norm._get_executor = lambda *_: executor
+    impl._decode_norm = norm
+    impl.sfa_qsfa_packed_kv_head_dim = get_sfa_qsfa_packed_head_dim(512, 0)
+    context = SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL, additional_kwargs={})
+    monkeypatch.setattr(sparse_mla, "get_forward_context", lambda: context)
+    return impl, context
+
+
+def test_decode_norm_accepts_padded_graph_with_fewer_live_slots(decode_norm_layer):
+    impl, _ = decode_norm_layer
+    qkv = torch.empty(6, 2048, dtype=torch.bfloat16)
+    slots = torch.tensor([127], dtype=torch.int32)
+    cache = torch.empty(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+    assert callable(impl._select_decode_norm(qkv, slots, cache))
+
+
+@pytest.mark.parametrize(
+    "mode,rows,extra,enabled",
+    [
+        (CUDAGraphMode.FULL, 6, {}, True),
+        (CUDAGraphMode.PIECEWISE, 6, {}, False),
+        (CUDAGraphMode.NONE, 6, {}, False),
+        (CUDAGraphMode.NONE, 2, {"capturing": True, "is_draft_model": True}, True),
+        (CUDAGraphMode.NONE, 2, {"is_draft_model": True}, False),
+        (CUDAGraphMode.NONE, 2, {"capturing": True}, False),
+        (CUDAGraphMode.NONE, 2, dict(capturing=True, is_draft_model=True, is_draft_model_prefill=True), False),
+    ],
+)
+def test_decode_norm_graph_dispatch(decode_norm_layer, mode, rows, extra, enabled):
+    impl, context = decode_norm_layer
+    context.cudagraph_runtime_mode = mode
+    context.additional_kwargs = extra
+    qkv = torch.empty(rows, 2048, dtype=torch.bfloat16)
+    slots = torch.full((max(1, rows),), -1, dtype=torch.int64)
+    slots[0] = 127
+    cache = torch.empty(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+    assert (impl._select_decode_norm(qkv, slots, cache) is not None) == enabled
+
+
+@pytest.mark.parametrize("hit", [True, False])
+def test_decode_norm_forward_waits_for_connector_before_writing(monkeypatch, decode_norm_layer, hit):
+    impl, _ = decode_norm_layer
+    impl._parallel_o_proj = impl.g_proj = impl.o_proj = None
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = impl.has_indexer = False
+    impl.skip_topk = True
+    impl.layer_name = "layer"
+    impl.qk_rope_head_dim = 0
+    impl.q_lora_rank, impl.kv_lora_rank = 1536, 512
+    impl.preprocess_type = PreprocessType.NATIVE
+    impl.q_a_layernorm = MagicMock(weight=torch.ones(1536, dtype=torch.bfloat16), side_effect=lambda q: q)
+    impl.kv_a_layernorm = SimpleNamespace(weight=torch.ones(512, dtype=torch.bfloat16))
+    impl.exec_kv = MagicMock(return_value=(None, None, None))
+
+    hidden = torch.empty(2, 1, dtype=torch.bfloat16)
+    qkv = torch.empty(2, 2048, dtype=torch.bfloat16)
+    slots = torch.tensor([127, -1], dtype=torch.int32)
+    cache_bytes = torch.full((1, 128, 1, 528), 0x5A, dtype=torch.uint8)
+    cache = cache_bytes.view(torch.float8_e4m3fn)
+    expected = cache_bytes.clone()
+    expected.view(torch.int32)[0, 127, 0, 0] = 1
+    lengths = torch.tensor([2], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        cos=None,
+        sin=None,
+        pcp_partitioned=False,
+        slot_mapping=slots,
+        cum_query_lens=lengths,
+        seq_lens=lengths,
+        num_actual_tokens=2,
+    )
+    impl.fused_qkv_a_proj = lambda _: (qkv,)
+    impl._get_indexcache_topk_indices = lambda _: torch.zeros(2, 1, 1, dtype=torch.int32)
+    impl._execute_sparse_flash_attention_process = lambda *_: hidden
+    impl._v_up_proj = lambda value: value
+    impl._finalize_o_proj = lambda value, output: output.copy_(value)
+
+    trace = []
+
+    def wait_for_connector(layer_name):
+        assert layer_name == impl.layer_name
+        assert cache_bytes.eq(0x5A).all()
+        trace.append("wait_for_connector")
+
+    def write_cache(_qkv, _gamma_q, _gamma_kv, write_slots, _norm, cache_rows, codes, _scales, *_dims):
+        trace.append("write_cache")
+        cache_rows[write_slots[write_slots >= 0], 0] = 1
+        codes.view(torch.uint8)[0, 0] = 42
+
+    def store_native(*_):
+        trace.append("native_store")
+        assert cache_bytes.eq(0x5A).all()
+        cache_bytes.view(torch.int32)[0, 127, 0, 0] = 1
+
+    impl._store_packed_kv_cache = store_native
+
+    def project(_, activation, *, bias):
+        assert isinstance(activation, PreparedLinearInput)
+        assert activation.quantized.view(torch.uint8)[0, 0] == 42
+        assert bias is None
+        trace.append("project")
+        return hidden
+
+    projection = SimpleNamespace(
+        custom_op=None,
+        bias=None,
+        skip_bias_add=False,
+        gather_output=False,
+        return_bias=True,
+        quant_method=SimpleNamespace(apply=project),
+    )
+
+    def project_query(activation):
+        if hit:
+            return AscendColumnParallelLinear.forward(projection, activation)
+        assert activation.data_ptr() == qkv.data_ptr()
+        trace.append("project")
+        return hidden, None
+
+    impl._q_proj_and_k_up_proj = project_query
+    impl.layerwise_kv_cache_hook = SimpleNamespace(wait_for_layer=lambda _: trace.append("wait_for_layer"))
+    impl._decode_norm.quantize_q = True
+    impl._decode_norm._get_executor = lambda *_: write_cache if hit else None
+
+    monkeypatch.setattr(sparse_mla, "wait_for_kv_layer_from_connector", wait_for_connector)
+    monkeypatch.setattr(sparse_mla, "attention_transfer_window", nullcontext)
+    monkeypatch.setattr(sparse_mla, "notify_kv_cache_written", lambda _: trace.append("notify"))
+    monkeypatch.setattr(sparse_mla, "maybe_save_kv_layer_to_connector", lambda *_: trace.append("save"))
+
+    output = torch.empty_like(hidden)
+    assert impl.forward(impl.layer_name, hidden, (cache,), metadata, output) is output
+    operations = ["write_cache", "project"] if hit else ["project", "native_store"]
+    assert trace == ["wait_for_connector", "wait_for_layer", *operations, "notify", "save"]
+    assert impl.q_a_layernorm.call_count == impl.exec_kv.call_count == int(not hit)
+    torch.testing.assert_close(cache_bytes, expected, rtol=0, atol=0)
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +185,58 @@ def mock_scatter_nd_update(monkeypatch):
         return cache
 
     monkeypatch.setattr(sparse_mla.torch_npu, "npu_scatter_nd_update_", scatter, raising=False)
+
+
+@pytest.mark.parametrize("a5", [False, True])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_nope_attention_bounds_dummy_query_lengths_to_query_capacity(monkeypatch, a5, return_lse):
+    query = torch.zeros(6, 2, 128)
+    cache = torch.zeros(1, 128, 1, 128)
+    indices = torch.full((6, 1, 2051), -1, dtype=torch.int32)
+    metadata = SimpleNamespace(
+        dcp_context=SimpleNamespace(),
+        block_size=128,
+        block_table=torch.zeros(2, 1, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6, 12], dtype=torch.int32),
+        seq_lens=torch.zeros(2, dtype=torch.int32),
+        smla_metadata=torch.zeros(1024, dtype=torch.int32) if a5 else None,
+        smla_topk_length=torch.zeros(6, 1, dtype=torch.int32),
+        smla_valid_mask=torch.ones(6, 1, dtype=torch.bool),
+        smla_sinks=torch.ones(2),
+    )
+    metadata.smla_valid_mask[-1] = False
+    output = torch.full_like(query, torch.nan)
+    operator = MagicMock(
+        return_value=(output, torch.zeros(1, 6, 2)) if a5 else (output, torch.zeros(2, 6, 1), torch.ones(2, 6, 1))
+    )
+    plan = MagicMock()
+    monkeypatch.setattr(sparse_mla, "build_smla_metadata", plan)
+    if a5:
+        monkeypatch.setattr(sparse_mla, "_get_sparse_flash_mla_ops", lambda: (operator, None))
+    else:
+        monkeypatch.setattr(torch.ops._C_ascend, "npu_sparse_flash_attention", operator, raising=False)
+    for query_ends in ([6, 12], [3, 12]):
+        metadata.query_start_loc[1:].copy_(torch.tensor(query_ends))
+        original_lengths = metadata.query_start_loc.clone()
+        result = sparse_mla.sparse_mla(query, cache, indices, metadata, 1.0, return_lse=return_lse, sparse_mode=0)
+        kwargs = operator.call_args.kwargs
+        expected = torch.tensor([query_ends[0], 6], dtype=torch.int32)
+        if a5:
+            assert kwargs["ori_mask_mode"] == 0
+            torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.cat((torch.zeros(1, dtype=torch.int32), expected)))
+            assert plan.call_args.args[-2] is kwargs["cu_seqlens_q"]
+        else:
+            assert kwargs["sparse_mode"] == 0
+            torch.testing.assert_close(kwargs["actual_seq_lengths_query"], expected)
+        torch.testing.assert_close(metadata.query_start_loc, original_lengths)
+        if return_lse:
+            assert result[0].eq(0).all()
+            if a5:
+                torch.testing.assert_close(result[1], torch.ones(6, 2, 1))
+            else:
+                assert result[1].isneginf().all()
+        else:
+            assert result[-1].eq(0).all()
 
 
 @pytest.mark.parametrize("block_size", [128, 640])
@@ -51,7 +255,7 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
         if slot >= 0:
             expected[1 + slot // block_size, slot % block_size, 0] = value
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=dim,
         kv_a_layernorm=lambda x: x,
@@ -61,7 +265,9 @@ def test_nope_exec_kv_preserves_padding_and_special_values(block_size, dtype, sl
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     native = sparse_mla.torch_npu.npu_scatter_nd_update_
     with patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_", wraps=native) as scatter:
-        result = AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+        result = AscendSFAImpl.exec_kv(
+            impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False)
+        )
     assert result == (None, None)
     scatter.assert_called_once()
     indices = scatter.call_args.args[1]
@@ -76,7 +282,7 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
     values = torch.randn(2, 8, dtype=torch.float32)
     slots = torch.tensor([1, 4, 7], dtype=torch.int32)
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=8,
         kv_a_layernorm=lambda x: x,
@@ -84,21 +290,21 @@ def test_nope_exec_kv_trims_unused_slots_and_converts_values():
         enable_sparse_sfa_hif8=False,
     )
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
-    AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+    AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False))
     expected = torch.zeros_like(cache)
     expected[0, 1, 0] = values[0].to(cache.dtype)
     expected[1, 0, 0] = values[1].to(cache.dtype)
     assert torch.equal(cache, expected)
 
 
-def test_nope_exec_kv_rejects_unmergeable_pages():
+def test_nope_exec_kv_uses_write_dsa_cache_for_strided_pages():
     backing = torch.randn(3, 5, 1, 8)
     cache = backing[:, :4]
     before = backing.clone()
     values = torch.randn(1, 8)
     slots = torch.tensor([4], dtype=torch.int32)
     impl = SimpleNamespace(
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         qk_rope_head_dim=0,
         kv_lora_rank=8,
         kv_a_layernorm=lambda x: x,
@@ -108,10 +314,18 @@ def test_nope_exec_kv_rejects_unmergeable_pages():
     impl._exec_kv_local = AscendSFAImpl._exec_kv_local.__get__(impl)
     with (
         patch.object(sparse_mla.torch_npu, "npu_scatter_nd_update_") as scatter,
-        pytest.raises(RuntimeError, match="view size is not compatible"),
+        patch("vllm_ascend.attention.dsa_attn_kv_plan.write_dsa_cache") as write_dsa,
     ):
-        AscendSFAImpl.exec_kv(impl, values, None, None, (cache,), slots, None)
+        result = AscendSFAImpl.exec_kv(
+            impl, values, None, None, (cache,), slots, SimpleNamespace(pcp_partitioned=False)
+        )
+    assert result == (None, None)
     scatter.assert_not_called()
+    write_dsa.assert_called_once()
+    call_cache, call_values, call_slots = write_dsa.call_args.args
+    assert call_cache.data_ptr() == cache.data_ptr()
+    assert torch.equal(call_values, values)
+    assert torch.equal(call_slots, slots)
     assert torch.equal(backing, before)
 
 
@@ -263,6 +477,9 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         seq_lens_cpu=torch.tensor([3, 2], dtype=torch.int32),
         cum_query_lens=torch.tensor([2, 3], dtype=torch.int32),
         num_actual_tokens=num_tokens,
+        # Row ``num_tokens`` is graph padding; the mask is built from
+        # num_actual_tokens exactly like SparseMLAMetadataState.prepare does.
+        smla_valid_mask=torch.tensor([[True], [True], [True], [False]]),
         # One two-token prefill and one one-token decode share this TND call.
         num_prefills=2,
         max_query_len=2,
@@ -383,10 +600,10 @@ def test_sparse_mla_full_forward_uses_real_rows_and_latent_values(graph_mode, em
         if prefetch:
             prepare_pcp_hidden.assert_called_once()
 
-    impl._start_o_proj_weight_gather = MagicMock(side_effect=start_o_proj_gather)
+    impl._prefetch_o_proj_in_preprocess = MagicMock(side_effect=start_o_proj_gather)
 
     def project_after_launch(q_c):
-        impl._start_o_proj_weight_gather.assert_called_once()
+        impl._prefetch_o_proj_in_preprocess.assert_called_once()
         return project_query(q_c)
 
     impl._q_proj_and_k_up_proj = project_after_launch
@@ -538,7 +755,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
     impl._sharded_indexer = False
     impl._local_topk = False
     impl.use_rope = False
-    impl.pcp_enabled = True
+    impl.use_pcp = True
     impl._parallel_o_proj = SimpleNamespace(
         batch=lambda **kwargs: nullcontext(), uses_full_weight=False, all_gather_weights=MagicMock()
     )
@@ -561,7 +778,7 @@ def test_nope_pcp_forward_preserves_collective_rows_on_empty_and_uneven_ranks(
         sin=None,
         num_actual_tokens=actual_tokens,
         num_input_tokens=4,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         slot_mapping=torch.tensor([0, 1, 2, -1]),
         pcp_has_global_prefill=global_prefill,
         attn_state=AscendAttentionState.ChunkedPrefill if global_prefill else AscendAttentionState.DecodeOnly,
@@ -728,7 +945,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.o_proj = o_proj
         impl._parallel_o_proj = None
-        impl.pcp_enabled = False
+        impl.is_pcp_decode_sharded = False
         impl.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
         impl.qk_rope_head_dim = 0
         impl.q_lora_rank = impl.kv_lora_rank = impl.v_head_dim = head_dim
@@ -760,6 +977,7 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
             metadata = None
             if count or step > 0 or graph_mode == CUDAGraphMode.FULL:
                 metadata = SimpleNamespace(
+                    pcp_partitioned=False,
                     cos=None,
                     sin=None,
                     num_actual_tokens=count,
@@ -785,3 +1003,68 @@ def test_sfa_oproj_tp_aligns_uneven_and_idle_owners(monkeypatch, graph_mode, gat
 
     with ThreadPoolExecutor(max_workers=group_size) as executor:
         list(executor.map(worker, range(group_size)))
+
+
+@pytest.mark.parametrize(
+    "scenario,quantized",
+    [
+        ("mxfp8", True),
+        ("block_mxfp8", True),
+        ("block_dense", False),
+        ("other_scale", False),
+        ("eager", None),
+        ("no_extension", None),
+        ("no_warmup", True),
+    ],
+)
+def test_decode_norm_prepares_input_only_for_compatible_projection(monkeypatch, scenario, quantized):
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.is_kv_consumer = impl.enable_sparse_sfa_c8 = True
+    impl.is_kv_producer = False
+    impl.preprocess_type = PreprocessType.NATIVE
+    impl.use_pcp = False
+    mode = CUDAGraphMode.NONE if scenario == "eager" else CUDAGraphMode.FULL_DECODE_ONLY
+    impl.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        lora_config=None,
+        kernel_config=SimpleNamespace(enable_jit_warmup=scenario != "no_warmup"),
+    )
+    impl.c8_cache_dtype = torch.float8_e4m3fn
+    impl.q_lora_rank, impl.kv_lora_rank = 1536, 512
+    impl.qk_rope_head_dim = 0
+    impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(1536, dtype=torch.bfloat16), variance_epsilon=1e-5)
+    kv_weight = torch.ones(512, dtype=torch.bfloat16)
+    impl.kv_a_layernorm = SimpleNamespace(weight=kv_weight, variance_epsilon=1e-6)
+    scheme = object.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    scheme.group_size = 32
+    scheme.dynamic_mx_quant_scale_alg = (
+        DynamicMXQuantScaleAlg.CEIL if scenario == "other_scale" else DynamicMXQuantScaleAlg.MAX_EXPONENT
+    )
+    if scenario.startswith("block_"):
+        block = object.__new__(AscendFp8BlockLinearMethod)
+        block.use_mxfp8 = scenario == "block_mxfp8"
+        block.mxfp8_method = scheme
+        scheme = block
+    layer = Glm5NextMLAAttention.__new__(Glm5NextMLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.q_lora_rank, layer.qk_rope_head_dim = impl.q_lora_rank, impl.qk_rope_head_dim
+    layer.vllm_config = impl.vllm_config
+    layer.q_b_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=scheme))
+    layer.mla_attn = SimpleNamespace(mla_attn=SimpleNamespace(impl=impl, act_dtype=torch.bfloat16))
+    hardware = SimpleNamespace(supports=lambda _: True)
+    monkeypatch.setattr(sparse_mla, "get_current_hardware_profile", lambda: hardware)
+    monkeypatch.setattr(sparse_mla, "is_ascend_tilelang_available", lambda: scenario != "no_extension")
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    factory = MagicMock()
+    monkeypatch.setattr(nope_decode_norm, "get_nope_decode_norm", factory)
+
+    finalize_model_weights(layer)
+    kernel = impl._decode_norm
+    if quantized is None:
+        assert kernel is None
+        factory.assert_not_called()
+    else:
+        assert kernel is factory.return_value
+        factory.assert_called_once_with(0, 1e-5, 1e-6, quantized)
+        assert kernel.register_warmup.call_count == int(scenario != "no_warmup")

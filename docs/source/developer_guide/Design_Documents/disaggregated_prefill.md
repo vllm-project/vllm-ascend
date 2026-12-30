@@ -1,5 +1,7 @@
 # Disaggregated-prefill
 
+This document introduces the disaggregated-prefill feature, which forwards prefill to P nodes and decode to D nodes and exchanges KV cache between them through the Mooncake connector modes, to optimize TTFT and TPOT for PD disaggregation deployment on A2 and A3 hardware.
+
 ## Why disaggregated-prefill?
 
 This feature addresses the need to optimize the **Time Per Output Token (TPOT)** and **Time To First Token (TTFT)** in large-scale inference tasks. The motivation is two-fold:
@@ -80,6 +82,15 @@ Set `kv_connector` to `MooncakeConnectorV2` and
 Explicit `MooncakePushConnector` and `MooncakePullConnector` names remain
 supported and always select their respective modes. When using `MultiConnector`,
 set `use_layerwise` in the Mooncake child's `kv_connector_extra_config`.
+
+Set `kv_connector_extra_config.kv_transform` to `c8_to_tq4`, `bf16_to_tq4` or
+`bf16_to_c8` on both sides to convert SFA packed pages between the producer and
+decoder cache formats. It applies to both V2 modes: pull converts on the
+decoder and push converts on the producer. The selected mode is exchanged per
+layer; a layer whose layout does not match the selected mode fails instead of
+falling back to a same-format copy, and indexer or same-format layers keep
+their normal transfer path. With `MultiConnector`, set the key in the Mooncake
+child's `kv_connector_extra_config`; a value on the parent is ignored.
 
 Use
 `examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py`

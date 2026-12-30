@@ -53,7 +53,7 @@ class _ByteBackend:
         self.calls.append(("info", tuple(keys)))
         return [_KeyInfo(self.buffers[key], key in self.readable) if key in self.buffers else None for key in keys]
 
-    def batch_alloc(self, keys, sizes, ttl):
+    def batch_alloc(self, keys, sizes, ttl, session_ids=None):
         self.calls.append(("alloc", tuple(keys)))
         addresses = []
         for key, size in zip(keys, sizes, strict=True):
@@ -117,6 +117,7 @@ def _cache_case():
     }
     cache.register(tensors, {"draft.a": 0, "draft.b": 1}, [4, 4], num_blocks=6)
     request = SimpleNamespace(
+        req_id="draft-req-1",
         num_prompt_tokens=12,
         target_token_len=12,
         block_hashes=["h0", "h1", "h2"],
@@ -160,6 +161,16 @@ def test_draft_prefix_roundtrip_remaps_independent_group_blocks_and_keeps_partia
         "copy",
         "release",
     ]
+
+
+def test_draft_prefix_probe_shape_error_skips_save():
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
+
+    cache, backend, _, request = _cache_case()
+
+    with patch.object(backend, "batch_is_readable", side_effect=BatchResultShapeError("invalid metadata")):
+        cache.save(request, 8, {0: (0, 1), 1: (0, 1)})
+    assert not backend.calls and not backend.leases
 
 
 def test_complete_draft_prefix_is_not_overwritten_by_a_second_request():
@@ -207,12 +218,10 @@ def test_allocation_failure_and_ssd_hit_never_copy_or_publish(gva):
     backend.exists = Mock(return_value=[0])
     cache.copy_fn = Mock(return_value=0)
 
+    assert cache.save(request, 4, {0: (0,), 1: (0,)}) is None
     if gva == 0:
-        with pytest.raises(RuntimeError, match="allocation failed"):
-            cache.save(request, 4, {0: (0,), 1: (0,)})
         backend.exists.assert_called_once()
     else:
-        assert cache.save(request, 4, {0: (0,), 1: (0,)}) is None
         backend.exists.assert_not_called()
 
     cache.copy_fn.assert_not_called()
@@ -227,7 +236,7 @@ def test_mixed_ssd_hit_only_copies_and_publishes_owned_memory(ssd_index):
     memory_index = 1 - ssd_index
     keys = [cache.keys.make_key(f"h{index}", 2) for index in range(2)]
 
-    def allocate_mixed(requested, sizes, ttl):
+    def allocate_mixed(requested, sizes, ttl, session_ids=None):
         assert requested == keys
         gvas = [_SSD_HIT_GVA] * len(requested)
         gvas[memory_index] = allocate([requested[memory_index]], [sizes[memory_index]], ttl)[0]
@@ -247,11 +256,20 @@ def test_mixed_ssd_hit_only_copies_and_publishes_owned_memory(ssd_index):
     assert not backend.leases
 
 
+def test_lease_cleanup_errors_do_not_mask_copy_results():
+    cache, backend, _, request = _cache_case()
+    blocks = {0: (0,), 1: (0,)}
+    backend.batch_remove_lease = Mock(return_value=-1)
+    cache.save(request, 4, blocks)
+    cache.copy_fn = Mock(return_value=-1)
+    assert cache.restore(request, 4, blocks) == 4
+    cache.copy_fn.assert_called_once()
+
+
 def test_failed_draft_copy_is_not_published_and_releases_only_owned_write_lease():
     cache, backend, _, request = _cache_case()
     cache.copy_fn = Mock(return_value=-1)
-    with pytest.raises(RuntimeError, match="copy failed"):
-        cache.save(request, 4, {0: (0,), 1: (0,)})
+    cache.save(request, 4, {0: (0,), 1: (0,)})
     assert not backend.readable
     assert not backend.leases
     assert ("finish", (-1,)) in backend.calls
@@ -284,8 +302,7 @@ def test_failed_prefix_restore_does_not_copy_unvalidated_pages(failure):
         backend.lease_error = True
     backend.calls.clear()
     cache.copy_fn = Mock(return_value=0)
-    with pytest.raises(RuntimeError, match="missing|layout|lease"):
-        cache.restore(request, 4, {0: (1,), 1: (1,)})
+    assert cache.restore(request, 4, {0: (1,), 1: (1,)}) == 4
     cache.copy_fn.assert_not_called()
     assert not backend.leases
 
@@ -308,8 +325,7 @@ def test_partial_or_unknown_read_lease_never_releases_another_owners_keys(status
 
     backend.batch_add_lease = add_partial_lease
     cache.copy_fn = Mock(return_value=0)
-    with pytest.raises(RuntimeError, match="lease"):
-        cache.restore(request, 8, blocks)
+    assert cache.restore(request, 8, blocks) == 8
     cache.copy_fn.assert_not_called()
     assert backend.leases == {other_owner_key}
     releases = [call[1] for call in backend.calls if call[0] == "release"]
@@ -364,8 +380,7 @@ def test_prefix_restore_refreshes_addresses_under_lease_before_copy():
 def test_prefix_restore_requires_matching_scheduler_hit(can_load, extent):
     cache, backend, _, request = _cache_case()
     request.load_spec = SimpleNamespace(can_load=can_load, kvpool_cached_tokens=extent)
-    with pytest.raises(RuntimeError, match="validated pool hit"):
-        cache.restore(request, 4, {0: (0,), 1: (0,)})
+    assert cache.restore(request, 4, {0: (0,), 1: (0,)}) == 4
     assert backend.calls == []
 
 

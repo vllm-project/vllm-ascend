@@ -1,0 +1,6 @@
+pr: 24500
+entries:
+  - category: bugfix
+    text: Fixed async EPLB expert rearrangement crashing or corrupting expert weights on models that mix quantization formats across MoE layers (e.g. W4A8 + W8A8).
+  - category: bugfix
+    text: Fixed MiniMax-M3 producing garbled output when EPLB runs with redundant experts, by loading the replicated experts into the redundant physical slots instead of leaving them uninitialized. With EP > 1 the redundant slots are spread across the ranks, so the other ranks also loaded the wrong experts into their non-redundant slots.

@@ -10,9 +10,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     ReqMeta,
+    affinity_session_id_of,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import (
     block_hash_to_str,
     get_block_hashes,
 )
@@ -165,7 +170,7 @@ class DSparkPrefixCache:
 
     def _copy(
         self, indices: Sequence[int], gvas: Sequence[int], blocks_by_group: Mapping[int, Sequence[int]], direction: int
-    ) -> None:
+    ) -> bool:
         remote, local, sizes = [], [], []
         for index, gva in zip(indices, gvas, strict=True):
             offset = 0
@@ -186,19 +191,24 @@ class DSparkPrefixCache:
             )
             != 0
         ):
-            raise RuntimeError("DSpark prefix KV copy failed")
+            logger.error("DSpark prefix KV copy failed, direction=%d blocks=%d", direction, len(indices))
+            return False
+        return True
 
     def _gvas(self, keys: list[str]) -> list[int]:
         infos = self.backend.batch_get_key_info(keys)
         if infos is None or len(infos) != len(keys):
-            raise RuntimeError("DSpark prefix key metadata response is incomplete")
+            logger.error("DSpark prefix key metadata response is incomplete")
+            return []
         result = []
-        for info in infos:
+        for key, info in zip(keys, infos, strict=True):
             if info is None or info.size() != self.page_bytes:
-                raise RuntimeError("DSpark prefix KV object is missing or has a different page layout")
+                logger.error("DSpark prefix KV object is missing or has a different page layout: key=%s", key)
+                return []
             addresses = info.gva_list()
-            if not addresses or addresses[0] <= 0:
-                raise RuntimeError("DSpark prefix KV object is not readable")
+            if not addresses or not 0 < addresses[0] < _SSD_HIT_GVA:
+                logger.error("DSpark prefix KV object is not readable: key=%s", key)
+                return []
             result.append(addresses[0])
         return result
 
@@ -208,32 +218,42 @@ class DSparkPrefixCache:
             return offset
         load_spec = request.load_spec
         if load_spec is None or not load_spec.can_load or load_spec.kvpool_cached_tokens < offset:
-            raise RuntimeError("DSpark prefix restoration requires the scheduler's validated pool hit")
+            logger.error("No validated DSpark prefix hit for request %s", request.req_id)
+            return offset
         for start in range(0, len(keys), _RPC_BLOCKS):
             chunk = keys[start : start + _RPC_BLOCKS]
-            self._gvas(chunk)
+            if not self._gvas(chunk):
+                continue
             leased: list[str] = []
             try:
                 statuses = self.backend.batch_add_lease(chunk, _LEASE_TTL_MS)
                 if statuses is not None:
                     leased = [key for key, result in zip(chunk, statuses) if result == 0]
                 if statuses is None or len(statuses) != len(chunk) or any(result != 0 for result in statuses):
-                    raise RuntimeError("DSpark prefix read lease failed")
+                    logger.error("DSpark prefix read lease failed for request %s", request.req_id)
+                    continue
                 # Refresh the addresses after the lease pins the allocation.
                 gvas = self._gvas(chunk)
-                self._copy(range(start, start + len(chunk)), gvas, blocks_by_group, 1)
+                if gvas:
+                    self._copy(range(start, start + len(chunk)), gvas, blocks_by_group, 1)
             finally:
                 if leased and self.backend.batch_remove_lease(leased) != 0:
-                    raise RuntimeError("DSpark prefix read lease release failed")
+                    logger.error("DSpark prefix read lease release failed for request %s", request.req_id)
+        # Preserve the scheduled chunk offset even when some draft pages are missing.
         return offset
 
     def save(self, request: ReqMeta, through_tokens: int, blocks_by_group: Mapping[int, Sequence[int]]) -> None:
         keys = self._block_keys(request, through_tokens, exact=False)
         for start in range(0, len(keys), _RPC_BLOCKS):
             chunk = keys[start : start + _RPC_BLOCKS]
-            readable = self.backend.batch_is_readable(chunk)
-            if len(readable) != len(chunk) or any(type(result) is not bool for result in readable):
-                raise RuntimeError("DSpark prefix readability response is incomplete")
+            try:
+                readable = self.backend.batch_is_readable(chunk)
+            except BatchResultShapeError as exc:
+                logger.error("DSpark prefix readability probe failed for request %s: %s", request.req_id, exc)
+                continue
+            if readable is None or len(readable) != len(chunk) or any(type(result) is not bool for result in readable):
+                logger.error("DSpark prefix readability response is incomplete for request %s", request.req_id)
+                continue
             # Existing objects need no write. They may be evicted after this
             # probe; only restore needs to validate and lease their metadata.
             indices = [start + index for index, hit in enumerate(readable) if not hit]
@@ -241,8 +261,16 @@ class DSparkPrefixCache:
             if not missing:
                 continue
             allocated: list[str] = []
+            published = False
             try:
-                gvas = self.backend.batch_alloc(missing, [self.page_bytes] * len(missing), _LEASE_TTL_MS)
+                # Session-affinity placement: the draft prefix blocks of this
+                # request share one session id and land on the same node.
+                gvas = self.backend.batch_alloc(
+                    missing,
+                    [self.page_bytes] * len(missing),
+                    _LEASE_TTL_MS,
+                    [affinity_session_id_of(request)] * len(missing),
+                )
                 if gvas is not None:
                     allocated = [
                         key
@@ -255,12 +283,14 @@ class DSparkPrefixCache:
                     or len(gvas) != len(missing)
                     or any(type(address) is not int and not isinstance(address, np.integer) for address in gvas)
                 ):
-                    raise RuntimeError("DSpark prefix allocation response is incomplete")
+                    logger.error("DSpark prefix allocation response is incomplete for request %s", request.req_id)
+                    continue
                 collisions = [key for key, address in zip(missing, gvas, strict=True) if address <= 0]
                 if collisions:
                     exists = self.backend.exists(collisions)
                     if exists is None or len(exists) != len(collisions) or any(result != 1 for result in exists):
-                        raise RuntimeError("DSpark prefix allocation failed")
+                        logger.error("DSpark prefix allocation failed for request %s", request.req_id)
+                        continue
                     # Another DP writer owns these objects, possibly still WRITING.
                     # Joint prefix lookup will remain a miss until they are readable.
                 owned_indices = [
@@ -270,15 +300,18 @@ class DSparkPrefixCache:
                 if not allocated:
                     continue
                 # WRITING objects need not expose readable metadata until publication.
-                self._copy(owned_indices, owned_gvas, blocks_by_group, 0)
+                if not self._copy(owned_indices, owned_gvas, blocks_by_group, 0):
+                    continue
                 statuses = self.backend.batch_write_finish(allocated, [0] * len(allocated))
                 if statuses is None or len(statuses) != len(allocated) or any(result != 0 for result in statuses):
-                    raise RuntimeError("DSpark prefix publication failed")
-            except Exception:
-                # Never invalidate a colliding object owned by another writer.
-                if allocated:
-                    self.backend.batch_write_finish(allocated, [-1] * len(allocated))
-                raise
+                    logger.error("DSpark prefix publication failed for request %s", request.req_id)
+                else:
+                    published = True
             finally:
-                if allocated and self.backend.batch_remove_lease(allocated) != 0:
-                    raise RuntimeError("DSpark prefix write lease release failed")
+                try:
+                    # Only roll back objects allocated by this writer.
+                    if allocated and not published:
+                        self.backend.batch_write_finish(allocated, [-1] * len(allocated))
+                finally:
+                    if allocated and self.backend.batch_remove_lease(allocated) != 0:
+                        logger.error("DSpark prefix write lease release failed for request %s", request.req_id)

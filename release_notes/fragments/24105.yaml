@@ -1,0 +1,10 @@
+# Release note fragment for PR 24105.
+pr: 24105
+entries:
+  - category: performance
+    text: >-
+      Categorical sampling now runs in a single fused Triton kernel on
+      A2/A3 for vocabulary sizes up to 524288, regardless of batch size,
+      collapsing the two-kernel prepare/sample pair into one launch and
+      removing intermediate workspace allocations from the sampling path.
+      Larger vocabularies and A5 retain the optimized two-kernel path.

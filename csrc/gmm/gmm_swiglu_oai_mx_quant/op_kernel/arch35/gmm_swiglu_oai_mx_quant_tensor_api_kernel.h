@@ -33,6 +33,74 @@
 #include "gmm_swiglu_oai_mx_quant_epilogue.h"
 #include "gmm_swiglu_oai_mx_quant_tiling_data.h"
 
+namespace GmmSwigluOaiMxQuantTensorApi {
+
+__aicore__ inline void ZeroPaddingScale(GM_ADDR groupList, GM_ADDR yScale, int64_t m, int64_t n,
+                                        uint32_t groupNum, uint8_t groupListType)
+{
+    if ASCEND_IS_AIC {
+        return;
+    }
+    if (groupNum == 0 || m <= 0) {
+        return;
+    }
+
+    const auto* groups = reinterpret_cast<__gm__ int64_t*>(groupList);
+    int64_t validRows = 0;
+    if (groupListType == 0) {
+        validRows = groups[groupNum - 1];
+    } else {
+        for (uint32_t group = 0; group < groupNum; ++group) {
+            const int64_t count = groups[group];
+            if (count < 0 || count > m - validRows) {
+                return;
+            }
+            validRows += count;
+        }
+    }
+    if (validRows < 0 || validRows >= m) {
+        return;
+    }
+
+    // N contains both gate and up. Each 64 output values have two E8M0 bytes.
+    const uint64_t scalePairsPerRow = n / (2 * ::Blaze::Gemm::MXFP_DIVISOR_SIZE);
+    const uint64_t tailPairs = (m - validRows) * scalePairsPerRow;
+    const uint64_t vectorCores = AscendC::GetBlockNum() * AscendC::GetTaskRation();
+    constexpr uint64_t pairsPerBlock = AscendC::ONE_BLK_SIZE / sizeof(uint16_t);
+    const uint64_t pairsPerCore = ::Blaze::Gemm::CeilAlign(
+        ::Blaze::Gemm::CeilDiv(tailPairs, vectorCores), pairsPerBlock);
+    const uint64_t start = AscendC::GetBlockIdx() * pairsPerCore;
+    if (start >= tailPairs) {
+        return;
+    }
+    const uint64_t remaining = tailPairs - start;
+    const uint64_t count = remaining < pairsPerCore ? remaining : pairsPerCore;
+    AscendC::GlobalTensor<uint16_t> dst;
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(yScale) + validRows * scalePairsPerRow + start);
+
+    // Reuse the epilogue's post-Fixpipe output UB region after its destructor has drained MTE3 copies.
+    constexpr uint32_t zeroBufferUbOffset =
+        Constant::SWIGLU_HALF_COUNT * Constant::MAX_SINGLE_MN * sizeof(float);
+    constexpr uint32_t zeroBufferPairs = 2048;
+    AscendC::LocalTensor<uint16_t> zeros(AscendC::TPosition::VECOUT, zeroBufferUbOffset, zeroBufferPairs);
+    AscendC::Duplicate(zeros, static_cast<uint16_t>(0), zeroBufferPairs);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+
+    // Copy the exact byte range even when a padding row starts inside a 32-byte block.
+    for (uint64_t offset = 0; offset < count; offset += zeroBufferPairs) {
+        const uint64_t left = count - offset;
+        const auto bytes = static_cast<uint32_t>(
+            (left < zeroBufferPairs ? left : zeroBufferPairs) * sizeof(uint16_t));
+        const AscendC::DataCopyExtParams copy{1, bytes, 0, 0, 0};
+        AscendC::DataCopyPad(dst[offset], zeros, copy);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+}
+
+} // namespace GmmSwigluOaiMxQuantTensorApi
+
 template <typename layoutA, typename layoutB, bool EnableSwigluAttrs = false>
 __aicore__ inline void GmmSwigluOaiMxQuantTensorApiKernel(GM_ADDR x, GM_ADDR weight, GM_ADDR weightScale,
                                                           GM_ADDR xScale, GM_ADDR weightAssistanceMatrix,
@@ -127,8 +195,14 @@ __aicore__ inline void GmmSwigluOaiMxQuantTensorApiKernel(GM_ADDR x, GM_ADDR wei
                      groupListDataAddr,
                      gmmParams};
 
-    SwigluKernel op;
-    op(params);
+    {
+        SwigluKernel op;
+        op(params);
+    }
+    if constexpr (!BlockEpilogue::DIRECT_BF16_OUTPUT) {
+        GmmSwigluOaiMxQuantTensorApi::ZeroPaddingScale(
+            groupListDataAddr, yScaleDataAddr, gmmParams.m, gmmParams.n, gmmParams.groupNum, gmmParams.groupListType);
+    }
 }
 
 #endif // VLLM_ASCEND_GMM_SWIGLU_OAI_MX_QUANT_TENSOR_API_KERNEL_H

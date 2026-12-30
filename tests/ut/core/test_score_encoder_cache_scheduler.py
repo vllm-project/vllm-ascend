@@ -12,7 +12,11 @@ from vllm.v1.engine import FinishReason
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from tests.ut.kv_offload.utils import create_model_runner_output, create_scheduler, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    create_model_runner_output,
+    create_scheduler,
+    create_vllm_config,
+)
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
 
 

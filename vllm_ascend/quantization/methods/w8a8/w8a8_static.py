@@ -20,6 +20,8 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticTensorSym
 from vllm.model_executor.utils import refill_derived, replace_parameter
 
 from vllm_ascend.utils import (
@@ -105,12 +107,16 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor | PreparedLinearInput,
+        x: torch.Tensor | PreparedLinearInput | QuantizedActivation,
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
+        qa = as_quantized_activation(x, self.input_quant_key())
+
         if isinstance(x, PreparedLinearInput):
             x = x.quantized
+        elif qa is not None:
+            x = qa.data
         elif x.dtype != torch.int8:
             # quant
             x = torch.ops.vllm.quantize(
@@ -133,6 +139,9 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
             output_dtype=layer.params_dtype,
         )
         return output
+
+    def input_quant_key(self):
+        return kInt8StaticTensorSym
 
     def process_weights_after_loading(self, layer):
         expanding_factor = layer.weight.data.shape[1]

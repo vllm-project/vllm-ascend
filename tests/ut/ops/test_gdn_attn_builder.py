@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
@@ -37,6 +38,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
 from vllm_ascend.models.kimi_k3.recoverssm_metadata import AscendKimiKDARecoverSSMMetadataBuilder
+from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
 from vllm_ascend.ops.triton.fla import utils as fla_utils
 from vllm_ascend.ops.triton.fla.utils import (
     prepare_chunk_indices as runtime_prepare_chunk_indices,
@@ -120,7 +122,15 @@ def _assert_reused_gdn_metadata_matches(actual, expected):
         assert actual == expected
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize(
+    "builder_cls",
+    [
+        AscendGDNAttentionMetadataBuilder,
+        AscendGDNHostMetadataBuilder,
+        KimiKDAHostMetadataBuilder,
+        Glm5NextGDNHostMetadataBuilder,
+    ],
+)
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
 @pytest.mark.parametrize(
     ("seq_lens", "query_lens", "draft_tokens", "full_graph"),
@@ -130,6 +140,7 @@ def _assert_reused_gdn_metadata_matches(actual, expected):
         ([32, 12], [1, 12], None, False),
         ([24, 48], [4, 4], [3, 3], False),
         ([24, 48, 8], [4, 7, 1], [3, -1, -1], False),
+        ([17, 34, 24], [5, 1, 3], [-1, 0, 2], False),  # Prefill, zero draft, then MTP.
         ([24, 48], [1, 1], [0, 0], False),
         ([24, 48, 0, 0], [4, 4, 0, 0], [3, 3, -1, -1], True),
         ([24, 48, 0, 0], [1, 1, 0, 0], [0, 0, -1, -1], True),
@@ -174,11 +185,30 @@ def test_rebind_gdn_group_matches_full_build(
             ascend_gdn_attn_builder, "_build_actual_seq_lengths", side_effect=AssertionError("Must reuse lengths")
         ),
     ):
-        actual = builders[1].update_block_table(source, other_table, common.slot_mapping)
+        glm = builder_cls is Glm5NextGDNHostMetadataBuilder
+        updates: list | None = [] if glm or builder_cls is KimiKDAHostMetadataBuilder else None
+        actual = builders[1].update_block_table(
+            source,
+            other_table,
+            common.slot_mapping,
+            graph_state_updates=updates,
+            conv_index_updates=[] if glm else None,
+            defer_finalize=glm,
+        )
+        if updates is not None:
+            if glm:
+                updates.append(lambda: builders[1].finalize_followers([(builders[1], actual)]))
+            builders[0].graph_state_updater.apply(updates)
     _assert_reused_gdn_metadata_matches(actual, expected)
     assert actual is not source
+    if source.num_prefills:
+        assert actual.non_spec_prefill_metadata.chunk is source.non_spec_prefill_metadata.chunk
+    if builder_cls is KimiKDAHostMetadataBuilder and source.num_spec_decodes:
+        indices = actual.spec_decode_metadata.spec_causal_conv1d.cache_indices
+        assert torch.equal(indices, actual.spec_state_indices_tensor[:, 0])
     for name, states in source_states.items():
         torch.testing.assert_close(getattr(source, name), states)
+    assert actual.non_spec_query_start_loc is source.non_spec_query_start_loc
     for name in ("spec_token_indx", "non_spec_token_indx", "spec_query_start_loc", "num_accepted_tokens"):
         value = getattr(actual, name)
         assert value is getattr(source, name)
@@ -366,11 +396,31 @@ def test_batched_spec_group_reuses_view_with_current_table(mamba_cache_mode):
         assert torch.all(actual.spec_state_indices_tensor[count:] == owner._SPEC_GRAPH_PAD_SLOT_ID)
 
 
+def test_kda_spec_conv_finalize_accepts_equivalent_views():
+    builder = _make_builder(
+        device=torch.device("cpu"), num_heads=32, builder_cls=KimiKDAHostMetadataBuilder, num_speculative_tokens=3
+    )
+    builder._ensure_conv_index_buffers()
+    view = builder._queue_spec_conv_indices([], [], 2)
+    conv = SimpleNamespace(cache_indices=view.view_as(view))
+    metadata = SimpleNamespace(
+        num_prefills=0, num_spec_decodes=2, spec_decode_metadata=SimpleNamespace(spec_causal_conv1d=conv)
+    )
+    assert not builder._requires_post_update_finalize(metadata)
+
+    states = builder.spec_state_indices_tensor[:2]
+    for indices in (states, states[:, 0]):
+        conv.cache_indices = indices
+        assert builder._requires_post_update_finalize(metadata)
+
+
 @pytest.mark.parametrize("draft_count", [None, 0, 3])
 @pytest.mark.parametrize("mamba_cache_mode", ["none", "align"])
-def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, mamba_cache_mode):
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, KimiKDAHostMetadataBuilder])
+def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, mamba_cache_mode, builder_cls):
     builders = [
         _make_builder(
+            builder_cls=builder_cls,
             device=torch.device("cpu"),
             num_heads=32,
             num_speculative_tokens=3,
@@ -380,7 +430,9 @@ def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, m
         )
         for _ in range(25)
     ]
+    use_conv = builder_cls is KimiKDAHostMetadataBuilder
     owner, reference, *others = builders
+    captured_conv = None
     addresses = [(b.spec_state_indices_tensor.data_ptr(), b.non_spec_state_indices_tensor.data_ptr()) for b in others]
     width = 1 if draft_count is None else draft_count + 1
     for step, count in enumerate([4, 2, 1, 0, 4]):
@@ -394,17 +446,23 @@ def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, m
         accepted = torch.full((4,), 2, dtype=torch.int32) if drafts is not None else None
         source = owner.build(0, common, accepted, drafts, num_actual_reqs=count)
         updates: list = []
+        conv_updates: list = []
         actual: list = []
         for i, other in enumerate(others):
             other.spec_state_indices_tensor.fill_(-99)
             other.non_spec_state_indices_tensor.fill_(-99)
+            table = common.block_table_tensor + (i + 1) * 100
             actual.append(
-                other.update_block_table(source, common.block_table_tensor + (i + 1) * 100, graph_state_updates=updates)
+                other.update_block_table(source, table, graph_state_updates=updates, conv_index_updates=conv_updates)
             )
             assert torch.all(other.spec_state_indices_tensor == -99)
             assert torch.all(other.non_spec_state_indices_tensor == -99)
-        assert len(updates) == 23
+        assert sum(callable(update) for update in updates) == int(use_conv)
+        assert len(updates) == len(others) + int(use_conv)
+        assert len(conv_updates) == (len(others) if use_conv else 0)
         owner.graph_state_updater.apply(updates)
+        if use_conv and step == 0 and draft_count is not None:
+            captured_conv = [m.spec_decode_metadata.spec_causal_conv1d.cache_indices for m in actual]
         for i, (other, metadata) in enumerate(zip(others, actual)):
             # Separate storage prevents the reference from overwriting and
             # concealing an incorrect batched write.
@@ -412,6 +470,11 @@ def test_batched_gdn_graph_updates_match_individual_group_updates(draft_count, m
             _assert_reused_gdn_metadata_matches(metadata, expected)
             if count == 0 or draft_count is None:
                 assert torch.all(other.spec_state_indices_tensor[:4] == PAD_SLOT_ID)
+            if captured_conv is not None:
+                torch.testing.assert_close(captured_conv[i], other.spec_state_indices_tensor[:4, 0])
+                if count:
+                    conv = metadata.spec_decode_metadata.spec_causal_conv1d.cache_indices
+                    assert conv.is_contiguous() and conv.data_ptr() == captured_conv[i].data_ptr()
         assert addresses == [
             (b.spec_state_indices_tensor.data_ptr(), b.non_spec_state_indices_tensor.data_ptr()) for b in others
         ]
@@ -485,10 +548,20 @@ def test_shared_gdn_graph_inputs_refresh_without_repeated_public_staging(builder
             assert pointers == captured
 
 
-def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
+@pytest.mark.parametrize(
+    "builder_cls, query_len, queued",
+    [
+        (AscendGDNAttentionMetadataBuilder, 1, False),
+        (KimiKDAHostMetadataBuilder, 1, False),
+        (KimiKDAHostMetadataBuilder, 1, True),
+        (KimiKDAHostMetadataBuilder, 8, True),
+    ],
+)
+def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state(builder_cls, query_len, queued):
     device = torch.device("cpu")
     builders = [
         _make_builder(
+            builder_cls=builder_cls,
             device=device,
             num_heads=32,
             num_speculative_tokens=3,
@@ -525,23 +598,54 @@ def test_rebound_gdn_graph_keeps_addresses_and_clears_inactive_state():
     assert torch.all(rebound.spec_state_indices_tensor[1:] == NULL_BLOCK_ID)
     torch.testing.assert_close(rebound.spec_state_indices_tensor[0], replay.block_table_tensor[0] + 100)
 
-    decode = create_common_attn_metadata(BatchSpec([64, 0, 0, 0], [1, 0, 0, 0]), 16, device)
-    decode.block_table_tensor = replay.block_table_tensor
-    source = builders[0].build(0, decode, accepted, torch.full((4,), -1, dtype=torch.int32), num_actual_reqs=1)
-    builders[1].update_block_table(source, decode.block_table_tensor + 100, decode.slot_mapping)
+    # One live request must clear all four captured rows, including padding.
+    batch = create_common_attn_metadata(BatchSpec([64, 0, 0, 0], [query_len, 0, 0, 0]), 16, device)
+    batch.block_table_tensor = replay.block_table_tensor
+    source = builders[0].build(0, batch, accepted, torch.full((4,), -1, dtype=torch.int32), num_actual_reqs=1)
+    assert source.num_prefills == int(query_len > 1)
+    conv_indices = captured.spec_decode_metadata.spec_causal_conv1d.cache_indices
+    table = batch.block_table_tensor + 100
+    if queued:
+        updates: list = []
+        builders[1].update_block_table(source, table, graph_state_updates=updates, conv_index_updates=[])
+        if not source.num_prefills:
+            assert conv_indices[0] == replay.block_table_tensor[0, 0] + 100
+        builders[0].graph_state_updater.apply(updates)
+    else:
+        builders[1].update_block_table(source, table, batch.slot_mapping)
     assert torch.all(builders[1].spec_state_indices_tensor[:4] == PAD_SLOT_ID)
     assert torch.all(captured.spec_query_start_loc == 0)
     assert torch.all(captured.spec_decode_metadata.actual_seq_lengths == 0)
+    assert torch.all(conv_indices == PAD_SLOT_ID)
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+@pytest.mark.parametrize(
+    "builder_cls",
+    [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder],
+)
 @pytest.mark.parametrize("pcp_size", [1, 2])
 def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
     config = _make_vllm_config(num_speculative_tokens=3)
     config.parallel_config.prefill_context_parallel_size = pcp_size
     spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
-    builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
+    with patch("vllm_ascend.ops.recurrent_pcp.get_pcp_group", return_value=SimpleNamespace(rank_in_group=0)):
+        builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     assert builder.supports_update_block_table is (pcp_size == 1)
+
+
+@pytest.mark.parametrize("hisparse_enabled", [False, True])
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_glm5next_gdn_block_table_reuse_requires_hisparse_and_non_pcp(hisparse_enabled, pcp_size):
+    from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
+
+    config = _make_vllm_config(num_speculative_tokens=3)
+    config.parallel_config.prefill_context_parallel_size = pcp_size
+    if hisparse_enabled:
+        config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+    spec = LegacyMambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    builder = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    assert builder.supports_update_block_table is (hisparse_enabled and pcp_size == 1)
+    assert builder.batch_follower_finalize is (hisparse_enabled and pcp_size == 1)
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -690,6 +794,8 @@ def _make_vllm_config(
         ),
         speculative_config=speculative_config,
         num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
+        num_scheduled_spec_tokens=num_speculative_tokens,
         use_replayssm_trackers=False,
         num_hash_lookahead_tokens=0,
         scheduler_config=SimpleNamespace(
@@ -845,7 +951,19 @@ def _make_builder(
         mamba_cache_mode=mamba_cache_mode,
         num_speculative_blocks=num_speculative_blocks,
     )
-    return builder_cls(spec, ["layer0"], vllm_config, device)
+    if builder_cls is Glm5NextGDNHostMetadataBuilder:
+        vllm_config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+        vllm_config.compilation_config.static_forward_context["layer0"] = SimpleNamespace(
+            use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8
+        )
+    builder = builder_cls(spec, ["layer0"], vllm_config, device)
+    if builder_cls is KimiKDAHostMetadataBuilder:
+        builder.compilation_config.static_forward_context["layer0"] = SimpleNamespace(use_contiguous_conv_indices=True)
+    if builder_cls in (KimiKDAHostMetadataBuilder, Glm5NextGDNHostMetadataBuilder):
+        if device.type == "cpu" and mamba_cache_mode == "align":
+            # Use the portable APC path for the leader. Follower writes still run on CPU.
+            builder._build_fused_metadata = Mock(return_value=None)
+    return builder
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -1239,7 +1357,11 @@ def test_fla_prefill_supports_host_metadata(monkeypatch):
     assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
 
 
-def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
+def test_host_metadata_skips_unused_chunk_helpers(monkeypatch, device_type):
+    monkeypatch.setattr(
+        ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: get_hardware_profile(device_type)
+    )
     builder = _make_builder(
         device=torch.device("cpu"),
         num_heads=32,
@@ -1258,18 +1380,26 @@ def test_host_metadata_skips_unused_chunk_helpers(monkeypatch):
             lambda *args, _name=helper_name, **kwargs: pytest.fail(f"unexpected {_name} call"),
         )
     original_prepare_indices = ascend_gdn_attn_builder.prepare_chunk_indices
+    chunk_sizes = []
 
-    def prepare_indices_once(cu, chunk_size):
-        assert chunk_size == ascend_gdn_attn_builder._GDN_CHUNK_SIZE
+    def record_prepare_indices(cu, chunk_size):
+        chunk_sizes.append(chunk_size)
         return original_prepare_indices(cu, chunk_size)
 
-    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", prepare_indices_once)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "prepare_chunk_indices", record_prepare_indices)
     chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
         builder,
         cu_seqlens,
         torch.device("cpu"),
         build_device_metadata=False,
     )
+
+    assert chunk_sizes == ([64, 32] if device_type == AscendDeviceType.A5 else [64])
+    if device_type == AscendDeviceType.A5:
+        expected_chunk32 = original_prepare_indices(cu_seqlens, 32)
+        assert chunk_meta.chunk_indices_chunk32_host == tuple(expected_chunk32.to(torch.int64).flatten().tolist())
+    else:
+        assert chunk_meta.chunk_indices_chunk32_host is None
 
     assert chunk_meta.chunk_indices_chunk64 is None
     assert chunk_meta.chunk_offsets_chunk64 is None
@@ -1342,19 +1472,17 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
     builder.checkpoint_builder.build.assert_called_once_with(common, [0])
 
 
-def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
+@pytest.mark.parametrize("builder_cls", [AscendGDNHostMetadataBuilder, KimiKDAHostMetadataBuilder])
+def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch, builder_cls):
     _patch_missing_runtime_cdiv(monkeypatch)
     config = _make_vllm_config(mamba_cache_mode="align")
     config.cache_config.hash_block_size = 16
     config.cache_config.cache_hit_alignment_tokens = 128
     checkpoint_alignment: dict[str, object]
-    if vllm_version_is("0.34.0"):
-        checkpoint_alignment = {"get_kv_cache_checkpoint_alignment": lambda _: 16}
-    else:
-        checkpoint_alignment = {
-            "get_cache_checkpoint_alignment": lambda: 16,
-            "requires_grid_checkpoint_alignment": False,
-        }
+    checkpoint_alignment = {
+        "get_cache_checkpoint_alignment": lambda: 16,
+        "requires_grid_checkpoint_alignment": False,
+    }
     config.compilation_config.static_forward_context = {
         name: Mock(
             spec=AscendGatedDeltaNetAttention,
@@ -1363,19 +1491,14 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch):
         )
         for name in ("g0", "g1")
     }
-    spec = LegacyMambaSpec(
-        block_size=128,
-        shapes=((1,), (1,)),
-        dtypes=(torch.float32,),
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=16,
-    )
+    spec = MambaSpec(block_size=128, shapes=((1,), (1,)), dtypes=(torch.float32,))
     offsets = []
     for name, page in (("g0", NULL_BLOCK_ID), ("g1", 42)):
-        builder = AscendGDNHostMetadataBuilder(spec, [name], config, torch.device("cpu"))
+        builder = builder_cls(spec, [name], config, torch.device("cpu"))
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
+        common.mamba_prefill_checkpoints = {0: (128, page)}
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())
@@ -1812,6 +1935,13 @@ def test_varlen_graph_capability_requires_adaptive_recurrent_path(builder_cls, a
     assert builder_cls.get_varlen_cudagraph_max_query_len(config, None) == (4 if adaptive else None)
 
 
+def test_gdn_verification_width_on_prefill_only_node():
+    config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
+    config.num_spec_tokens_for_verification = 0
+    width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
+    assert width == 1
+
+
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder = AscendGDNHostMetadataBuilder.__new__(AscendGDNHostMetadataBuilder)
     builder._spec_conv_indices = torch.empty(3, dtype=torch.int32)
@@ -1823,7 +1953,9 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder.num_spec = 3
     builder.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
     with patch.object(ascend_gdn_attn_builder, "prepare_gdn", side_effect=AssertionError("CPU layout is unsafe")):
-        assert builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, ()) is None
+        assert (
+            builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, (0, 0, 0, 0, 0, None)) is None
+        )
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -2866,15 +2998,27 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     assert not spec.use_native_2d_state_indices
 
 
-def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
-    """The target branch's fused builder must select the migrated kernels too."""
-    builder = SimpleNamespace(
-        _USE_COMMON_KERNEL_METADATA=True,
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_spec=8,
-        use_full_cuda_graph=True,
-        spec_actual_seq_lengths=torch.empty(3, dtype=torch.int32),
+@pytest.mark.parametrize(
+    "builder_cls,adaptive,expect_conv,expect_upstream,expect_native,expect_lengths",
+    [
+        (AscendGDNAttentionMetadataBuilder, False, False, False, True, True),
+        (AscendGDNAttentionMetadataBuilder, True, True, True, False, False),
+        (GDNAttentionMetadataBuilder310, True, False, False, False, False),
+    ],
+)
+def test_fp16_fused_descriptors_keep_builder_route(
+    builder_cls, adaptive, expect_conv, expect_upstream, expect_native, expect_lengths
+):
+    """FP16 keeps the distinct route and prepared lengths of each builder."""
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=8,
+        enable_adaptive_verification=adaptive,
+        builder_cls=builder_cls,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
+    builder.vllm_config.model_config.dtype = torch.float16
     metadata = SimpleNamespace(
         spec_sequence_masks=torch.tensor([True, False]),
         spec_query_start_loc=torch.tensor([0, 9, 9], dtype=torch.int32),
@@ -2887,20 +3031,29 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     prepared_conv_indices = torch.tensor([1, 0], dtype=torch.int32)
     native_lengths = torch.tensor([0, 9, 0], dtype=torch.int32)
 
-    AscendGDNAttentionMetadataBuilder._attach_spec_decode_metadata(
-        builder, metadata, native_lengths, prepared_conv_indices
-    )
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile):
+        builder._attach_spec_decode_metadata(metadata, native_lengths, prepared_conv_indices)
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_conv and spec.use_upstream_recurrent
-    assert spec.actual_seq_lengths is None
+    assert spec.use_upstream_conv is expect_conv
+    assert spec.use_upstream_recurrent is expect_upstream
+    assert spec.use_native_2d_state_indices is expect_native
+    if expect_lengths:
+        assert spec.actual_seq_lengths.data_ptr() == native_lengths.data_ptr()
+        assert spec.actual_seq_lengths.tolist() == [0, 9, 0]
+    else:
+        assert spec.actual_seq_lengths is None
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == prepared_conv_indices.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc is metadata.spec_query_start_loc
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 1]
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(
+    monkeypatch, creates_checkpoint, use_replayssm
+):
     from vllm_ascend.ops import gdn_checkpoint
 
     builder = _make_builder(device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0)
@@ -2913,6 +3066,10 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     expected_output = torch.ones_like(q)
     expected_state = torch.ones_like(initial)
     exporter = Mock()
+    kv_cache: tuple = (torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16))
+    trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
+    if trackers is not None:
+        kv_cache = kv_cache + (trackers,)
     layer = SimpleNamespace(
         prefix="gdn",
         _ascend_internal_checkpoint_enabled=True,
@@ -2923,8 +3080,9 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
         num_v_heads=1,
         tp_size=1,
         activation=True,
+        use_replayssm=use_replayssm,
         conv1d=SimpleNamespace(bias=None),
-        kv_cache=(torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16)),
+        kv_cache=kv_cache,
         _ascend_checkpoint_workspace=torch.empty_like(initial),
         _checkpoint_exporter=exporter,
         A_log=torch.empty(1),
@@ -2941,9 +3099,8 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
     monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
     monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    monkeypatch.setattr(
-        ascend_gdn.DeviceOperator, "fused_gdn_gating", lambda *args: (torch.zeros(1, 4, 1), torch.ones(1, 4, 1))
-    )
+    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
@@ -2954,17 +3111,26 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", alternative)
     output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
 
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
+    AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
+    gating.assert_called_once()
+    assert gating.call_args.kwargs["output_raw_beta"] is False
     backend.assert_called_once()
     assert backend.call_args.args[6] is metadata.prefill_query_start_loc
     assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16
     assert (backend.call_args.args[8] is None) == (not creates_checkpoint)
     assert exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
-        raw = exporter.export.call_args.kwargs["raw_qkv"]
+        export_kwargs = exporter.export.call_args.kwargs
+        raw = export_kwargs["raw_qkv"]
         assert raw.data_ptr() == qkv.data_ptr()
         torch.testing.assert_close(raw, qkv)
+        if vllm_version_is("0.36.0"):
+            assert "trackers" not in export_kwargs
+        elif use_replayssm:
+            assert export_kwargs["trackers"] is trackers
+        else:
+            assert export_kwargs["trackers"] is None
     scatter.assert_called_once()
     alternative.assert_not_called()
     torch.testing.assert_close(output, expected_output.squeeze(0))
@@ -3004,3 +3170,87 @@ def test_checkpoint_rows_match_non_spec_prefill_inputs(speculative):
     assert metadata.num_prefills == len(expected_rows)
     assert metadata.prefill_state_indices.numel() == len(expected_rows)
     assert metadata.prefill_query_start_loc.tolist() == expected_starts
+
+
+def test_spec_padding_keeps_existing_token_limit() -> None:
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
+    builder.decode_cudagraph_max_bs = 4
+    assert builder._can_pad_spec_decode(4, 4)
+    assert not builder._can_pad_spec_decode(4, 16)
+
+
+@pytest.mark.parametrize("queue_indices", [True, False])
+def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
+    config = _make_vllm_config(max_num_seqs=8, num_speculative_tokens=3, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config.attention_config = SimpleNamespace(hisparse_config=SimpleNamespace())
+    config.cache_config.mamba_cache_mode = "none"
+    config.model_config.dtype = torch.bfloat16
+    names = ("layer0", "layer1", "layer2")
+    config.compilation_config.static_forward_context = {
+        n: SimpleNamespace(use_contiguous_conv_indices=True, use_shared_conv_output=True, local_projection_size=8)
+        for n in names
+    }
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,))
+    leader = Glm5NextGDNHostMetadataBuilder(spec, ["layer0"], config, torch.device("cpu"))
+    followers = [Glm5NextGDNHostMetadataBuilder(spec, [n], config, torch.device("cpu")) for n in names[1:]]
+    common = create_common_attn_metadata(BatchSpec([24, 48, 0, 0], [4, 4, 4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(64, dtype=torch.int32).view(4, 16) + 1
+    source = leader.build(
+        0, common, torch.ones(4, dtype=torch.int32), torch.full((4,), 3, dtype=torch.int32), num_actual_reqs=2
+    )
+
+    updates: list = []
+    tables = [common.block_table_tensor + 1000 * i for i in range(1, len(names))]
+    conv_indices: list | None = [] if queue_indices else None
+    results = [
+        f.update_block_table(
+            source, tbl, graph_state_updates=updates, conv_index_updates=conv_indices, defer_finalize=True
+        )
+        for f, tbl in zip(followers, tables)
+    ]
+    updates.append(lambda: leader.finalize_followers(list(zip(followers, results))))
+    for f in followers:
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
+        f.spec_state_indices_tensor.fill_(-99)
+        f._conv_output_buffer.fill_(7)
+        f._spec_conv_indices.fill_(-1)
+    with patch.object(torch, "_foreach_zero_", wraps=torch._foreach_zero_) as batch_zero:
+        leader.graph_state_updater.apply(updates)
+    batch_zero.assert_called_once()
+    for f, res, tbl in zip(followers, results, tables):
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
+        conv = res.spec_decode_metadata.spec_causal_conv1d
+        assert conv.output_buffer is f._conv_output_buffer and torch.count_nonzero(f._conv_output_buffer) == 0
+        assert conv.cache_indices.data_ptr() == f._spec_conv_indices.data_ptr()
+        assert conv.cache_indices.tolist() == [tbl[0, 0].item(), tbl[1, 0].item(), NULL_BLOCK_ID, NULL_BLOCK_ID]
+
+
+def test_fixed_window_native_lengths_are_built_for_fp16():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder.vllm_config.model_config.dtype = torch.float16
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).view(2, 6)
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with (
+        patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile),
+        patch.object(
+            ascend_gdn_attn_builder,
+            "_build_actual_seq_lengths",
+            wraps=ascend_gdn_attn_builder._build_actual_seq_lengths,
+        ) as build_lengths,
+    ):
+        meta = builder.build_for_cudagraph_capture(common)
+    spec = meta.spec_decode_metadata
+    assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, 4, 8]
+    assert not spec.use_upstream_conv
+    torch.testing.assert_close(meta.spec_state_indices_tensor, common.block_table_tensor[:, :4])
+    build_lengths.assert_called_once()
+    assert not spec.use_upstream_recurrent and spec.use_native_2d_state_indices
+    assert spec.actual_seq_lengths.tolist() == [0, 4, 4]

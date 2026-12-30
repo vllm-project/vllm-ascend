@@ -1,0 +1,10 @@
+pr: 25743
+entries:
+  - category: performance
+    text: >-
+      Accelerated W4A8 MoE prefill on Ascend A2/A3 by adding a double-buffered
+      256x128 PreNZ path to the custom grouped_matmul_swiglu_quant_v2 A8W4 MSD
+      operator (1.18x-1.20x operator speedup on M=24K-49K, +1.5%-2.8% end-to-end
+      DeepSeek-V4.1-Flash prefill throughput on 8x Ascend A2 with zero extra KV
+      cache overhead).
+    hardware: [A2, A3]

@@ -29,7 +29,6 @@ template <int8_t TRANS_B, int8_t TRANS_A, int8_t BACKEND>
 __global__ __aicore__ void gmm_swiglu_oai_mx_quant(GM_ADDR x, GM_ADDR xScale, GM_ADDR groupList, GM_ADDR weight,
                                                        GM_ADDR weightScale, GM_ADDR y, GM_ADDR yScale,
                                                        GM_ADDR workspace, GM_ADDR tiling) {
-  TPipe pipe;
   REGISTER_TILING_DEFAULT(GmmSwigluOaiMxQuantTilingData);
   constexpr int kFloatOverflowMode = 60;
   const auto overflowMode = GetCtrlSpr<kFloatOverflowMode, kFloatOverflowMode>();

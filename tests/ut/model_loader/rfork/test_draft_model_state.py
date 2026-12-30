@@ -95,6 +95,7 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
         namespace["AscendDeepseekV4ForCausalLM"] = SimpleNamespace(hf_to_vllm_mapper=namespace.pop("hf_to_vllm_mapper"))
         definitions.add("hf_to_vllm_mapper")
     if family == "deepseek_v41":
+        namespace["AttentionBackendEnum"] = SimpleNamespace(FLASHMLA_MEGA_ATTN_DSV41=object())
         definitions.add("_remap_checkpoint_name")
     _exec_source_definitions(MODELS_ROOT / family / "dspark.py", definitions, namespace, class_name)
 
@@ -108,6 +109,7 @@ def deepseek_dspark(request, monkeypatch, eagle_utils):
             self.rotation_path = rotation_path
             self.config = SimpleNamespace(num_attention_heads=1, num_hidden_layers=3)
             self.model = Module()
+            self.model.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(backend=None))
             self.model.num_dspark_layers = layers
             self.model.get_expert_mapping = lambda **kwargs: []
             self.model.embed_tokens = torch.nn.Embedding(2, 2)

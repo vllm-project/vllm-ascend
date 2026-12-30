@@ -88,49 +88,6 @@ class _W8A8Layer(SimpleNamespace):
 
 
 class TestApplyMoEMLP310(TestBase):
-    def test_fused_activation_path_dispatches_to_fused_hook(self):
-        quant_method = MagicMock()
-        quant_method.supports_fused_activation.return_value = True
-        quant_method.apply_gmm1_act_quant.return_value = (torch.randn(4, 8), None)
-        quant_method.apply_gmm2.return_value = torch.randn(4, 8)
-        mlp_compute_input = build_mlp_compute_input_fixture(
-            hidden_states=torch.randn(4, 8),
-            w1=torch.randn(2, 8, 16),
-            w2=torch.randn(2, 16, 8),
-            group_list=torch.tensor([4], dtype=torch.int64),
-            with_quant=True,
-        )
-
-        output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
-
-        quant_method.apply_gmm1_act_quant.assert_called_once_with(mlp_compute_input)
-        quant_method.apply_gmm1.assert_not_called()
-        quant_method.apply_act_quant.assert_not_called()
-        quant_method.apply_gmm2.assert_called_once()
-        self.assertIsNotNone(before_gmm2_evt)
-
-    def test_only_fused_path_is_used_for_supported_activation(self):
-        quant_method = MagicMock()
-        quant_method.supports_fused_activation.return_value = True
-        quant_method.apply_gmm1_act_quant.return_value = (torch.randn(4, 8), None)
-        quant_method.apply_gmm2.return_value = torch.randn(4, 8)
-        mlp_compute_input = build_mlp_compute_input_fixture(
-            hidden_states=torch.randn(4, 8),
-            w1=torch.randn(2, 8, 16),
-            w2=torch.randn(2, 16, 8),
-            group_list=torch.tensor([4], dtype=torch.int64),
-            with_quant=True,
-        )
-
-        output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
-
-        quant_method.apply_gmm1_act_quant.assert_called_once_with(mlp_compute_input)
-        # The separate gmm1 / act_quant hooks are no longer reachable on 310P.
-        quant_method.apply_gmm1.assert_not_called()
-        quant_method.apply_act_quant.assert_not_called()
-        quant_method.apply_gmm2.assert_called_once()
-        self.assertIsNotNone(before_gmm2_evt)
-
     def test_unsupported_activation_is_rejected(self):
         quant_method = MagicMock()
         # 310P MoE only supports swiglu; the method reports no support for the

@@ -14,33 +14,20 @@
 constexpr uint32_t PING_PONG_STAGES = 2;
 constexpr uint32_t BYTE_SIZE_16_BIT = 2;
 
-template <typename T>
-CATLASS_DEVICE T AlignUp(T a, T b) {
-    return (b == 0) ? 0 : (a + b - 1) / b * b;
-}
-
-template <typename T>
-CATLASS_DEVICE T Min(T a, T b) {
-    return (a > b) ? b : a;
-}
-
-template <typename T>
-CATLASS_DEVICE T Max(T a, T b) {
-    return (a > b) ? a : b;
-}
-
 namespace Catlass::Gemm::Block {
 
 
 struct GDNFwdOOffsets {
-    uint32_t qkOffset;
-    uint32_t ovOffset;
-    uint32_t hOffset;
-    uint32_t gOffset;
+    uint64_t qkOffset;
+    uint64_t ovOffset;
+    uint64_t hOffset;
+    uint64_t gOffset;
     uint32_t attnWorkOffset;
     uint32_t hvWorkOffset;
     bool isFinalState;
     uint32_t blockTokens;
+    uint32_t vTileStart;
+    uint32_t vTileDim;
     uint32_t batchIdx;
     uint32_t headIdx;
     uint32_t chunkIdx;
@@ -69,7 +56,6 @@ struct BlockSchedulerGdnFwdO {
 
     bool isRunning;
     bool processNewTask {true};
-    bool firstLoop {true};
     bool lastLoop {false};
     GDNFwdOOffsets offsets[PING_PONG_STAGES];
     int32_t currStage{PING_PONG_STAGES - 1};
@@ -111,6 +97,7 @@ struct BlockSchedulerGdnFwdO {
         vNumHead = gdnFwdOTilingData->vNumHead;
         kHeadDim = gdnFwdOTilingData->kHeadDim;
         vHeadDim = gdnFwdOTilingData->vHeadDim;
+        vBlockSize = gdnFwdOTilingData->vTileDim;
         chunkSize = gdnFwdOTilingData->chunkSize;
         isVariedLen = gdnFwdOTilingData->isVariedLen;
         tokenBatch = gdnFwdOTilingData->tokenBatch;
@@ -128,52 +115,60 @@ struct BlockSchedulerGdnFwdO {
 
         cubeCoreIdx = coreIdx;
         cubeCoreNum = coreNum;
-        vLoops = vHeadDim / vBlockSize;
+        vLoops = (vHeadDim + vBlockSize - 1) / vBlockSize;
         taskNum = vLoops * shapeBatch * numChunks * vNumHead;
         headGroups = vNumHead / kNumHead;
-        taskIdx = cubeCoreIdx * PING_PONG_STAGES;
+        taskIdx = cubeCoreIdx;
         isRunning = taskIdx < taskNum;
 
     }
 
     CATLASS_DEVICE
     void InitTask() {
-        if (processNewTask) {
-            if (unlikely(taskIdx >= taskNum)) {
-                isRunning = false;
-            }
-            vIdx = taskIdx / (shapeBatch * numChunks * vNumHead);
-            shapeBatchIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead) / (numChunks * vNumHead);
-            chunkIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
-            baseHeadIdx = taskIdx % vNumHead;
-            tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
-            batchChunkIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx + 1) : chunkIdx;
-            batchChunkStartIdx = chunkIdx - batchChunkIdx;
-            tokenOffset = isVariedLen ? gmSeqlen.GetValue(tokenBatchIdx) : 0;
-            batchTokens = isVariedLen ? (gmSeqlen.GetValue(tokenBatchIdx + 1) - tokenOffset) : seqlen;
-            headInnerIdx = 0;
-        } else {
-            headInnerIdx = (headInnerIdx + 1) % PING_PONG_STAGES;
+        if (unlikely(taskIdx >= taskNum)) {
+            isRunning = false;
+            // Drain the prior stage without reading metadata for a nonexistent task.
+            currStage = (currStage + 1) % PING_PONG_STAGES;
+            return;
         }
-        
-        vHeadIdx = baseHeadIdx + headInnerIdx;
+        vIdx = taskIdx / (shapeBatch * numChunks * vNumHead);
+        shapeBatchIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead) / (numChunks * vNumHead);
+        chunkIdx = (taskIdx - vIdx * shapeBatch * numChunks * vNumHead - shapeBatchIdx * numChunks * vNumHead) / vNumHead;
+        vHeadIdx = taskIdx % vNumHead;
+        tokenBatchIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx) : 0;
+        batchChunkIdx = isVariedLen ? gmChunkOffsets.GetValue(2 * chunkIdx + 1) : chunkIdx;
+        batchChunkStartIdx = chunkIdx - batchChunkIdx;
+        tokenOffset = isVariedLen ? gmSeqlen.GetValue(tokenBatchIdx) : 0;
+        batchTokens = isVariedLen ? (gmSeqlen.GetValue(tokenBatchIdx + 1) - tokenOffset) : seqlen;
         kHeadIdx = vHeadIdx / headGroups;
-        offsets[currStage].qkOffset = (shapeBatchIdx * kNumHead * seqlen + kHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize) * kHeadDim;
-        offsets[currStage].ovOffset = (shapeBatchIdx * vNumHead * seqlen + vHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize) * vHeadDim;
-        offsets[currStage].hOffset = (shapeBatchIdx * vNumHead * numChunks + vHeadIdx * numChunks + chunkIdx) * kHeadDim * vHeadDim;
-        offsets[currStage].gOffset = shapeBatchIdx * vNumHead * seqlen + vHeadIdx * seqlen + tokenOffset + batchChunkIdx * chunkSize;
+        uint64_t qkSeqBase = static_cast<uint64_t>(shapeBatchIdx) * kNumHead * seqlen
+            + static_cast<uint64_t>(kHeadIdx) * seqlen
+            + tokenOffset
+            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
+        uint64_t ovSeqBase = static_cast<uint64_t>(shapeBatchIdx) * vNumHead * seqlen
+            + static_cast<uint64_t>(vHeadIdx) * seqlen
+            + tokenOffset
+            + static_cast<uint64_t>(batchChunkIdx) * chunkSize;
+        offsets[currStage].qkOffset = qkSeqBase * kHeadDim;
+        offsets[currStage].ovOffset = ovSeqBase * vHeadDim;
+        offsets[currStage].hOffset = (
+            static_cast<uint64_t>(shapeBatchIdx) * vNumHead * numChunks
+            + static_cast<uint64_t>(vHeadIdx) * numChunks
+            + chunkIdx
+        ) * kHeadDim * vHeadDim;
+        offsets[currStage].gOffset = ovSeqBase;
         offsets[currStage].attnWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * chunkSize;
         offsets[currStage].hvWorkOffset = (cubeCoreIdx * PING_PONG_STAGES + currStage) * chunkSize * vHeadDim;
         offsets[currStage].isFinalState = chunkIdx == (numChunks - 1) || (isVariedLen && gmChunkOffsets.GetValue(2 * chunkIdx + 3) == 0);
         offsets[currStage].blockTokens = offsets[currStage].isFinalState ? (batchTokens - batchChunkIdx * chunkSize) : chunkSize;
+        offsets[currStage].vTileStart = vIdx * vBlockSize;
+        const uint32_t vRemaining = vHeadDim - offsets[currStage].vTileStart;
+        offsets[currStage].vTileDim = vRemaining < vBlockSize ? vRemaining : vBlockSize;
         offsets[currStage].batchIdx = batchIdx; 
         offsets[currStage].headIdx = vHeadIdx; 
         offsets[currStage].chunkIdx = chunkIdx; 
 
-        processNewTask = headInnerIdx == PING_PONG_STAGES - 1;
-        if (processNewTask) {
-            taskIdx += PING_PONG_STAGES * cubeCoreNum;
-        }
+        taskIdx += cubeCoreNum;
         
         currStage = (currStage + 1) % PING_PONG_STAGES;
     }
@@ -191,79 +186,12 @@ struct BlockSchedulerGdnFwdOCube : public BlockSchedulerGdnFwdO {
     }
 
     CATLASS_DEVICE
-    bool NeedProcessCube1() {
-        return true;
-    }
-
-    CATLASS_DEVICE
     GDNFwdOOffsets& GetCube1Offsets() {
         return offsets[(currStage - 1) % PING_PONG_STAGES];
     }
 
     CATLASS_DEVICE
-    GemmCoord GetCube1Shape() {
-        GDNFwdOOffsets& cube1Offsets = GetCube1Offsets();
-        return GemmCoord{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessCube23() {
-        if (unlikely(firstLoop)) {
-            firstLoop = false;
-            return false;
-        }
-        return true;
-    }
-
-    CATLASS_DEVICE
     GDNFwdOOffsets& GetCube23Offsets() {
-        return offsets[(currStage - 2) % PING_PONG_STAGES];
-    }
-
-    CATLASS_DEVICE
-    GemmCoord GetCube2Shape() {
-        GDNFwdOOffsets& cube2Offsets = GetCube23Offsets();
-        return GemmCoord{kHeadDim, vHeadDim, cube2Offsets.blockTokens};
-    }
-
-    CATLASS_DEVICE
-    GemmCoord GetCube3Shape() {
-        GDNFwdOOffsets& cube2Offsets = GetCube23Offsets();
-        return GemmCoord{kHeadDim, vHeadDim, cube2Offsets.blockTokens};
-    }
-
-};
-
-struct BlockSchedulerGdnFwdOVec : public BlockSchedulerGdnFwdO {
-    CATLASS_DEVICE
-    BlockSchedulerGdnFwdOVec() {}
-
-    CATLASS_DEVICE
-    void Init(GM_ADDR cu_seqlens, GM_ADDR chunk_offsets, GM_ADDR tiling) {
-        BlockSchedulerGdnFwdO::Init(cu_seqlens, chunk_offsets, tiling, AscendC::GetBlockIdx() / AscendC::GetSubBlockNum(), AscendC::GetBlockNum());
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessVec1() {
-        return isRunning;
-    }
-
-    CATLASS_DEVICE
-    bool NeedProcessVec2() {
-        if (unlikely(firstLoop)) {
-            firstLoop = false;
-            return false;
-        }
-        return true;
-    }
-
-    CATLASS_DEVICE
-    GDNFwdOOffsets& GetVec1Offsets() {
-        return offsets[(currStage - 1) % PING_PONG_STAGES];
-    }
-    
-    CATLASS_DEVICE
-    GDNFwdOOffsets& GetVec2Offsets() {
         return offsets[(currStage - 2) % PING_PONG_STAGES];
     }
 
