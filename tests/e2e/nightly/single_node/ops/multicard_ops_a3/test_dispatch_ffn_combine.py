@@ -1,5 +1,6 @@
 import random
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -138,6 +139,8 @@ class TestDispatchFFNCombine:
         torch_npu.npu.set_device(self.rank)
         torch.manual_seed(SEED)  # reset so build_case output is rank-independent
         x, weight1, weight2, expert_idx, probs = self.build_case(m, k, n, topk, e)
+        # Distinct activations expose rows returned to the wrong peer.
+        x = x.roll(self.rank, dims=0)
         n2 = k
 
         torch_npu.npu.config.allow_internal_format = True
@@ -183,7 +186,7 @@ class TestDispatchFFNCombine:
             group=self.hcomm_info,
             # Must exceed m * topk with headroom: dispatch beyond capacity is
             # silently truncated (see #17343), which zeroes the output.
-            max_output_size=4096,
+            max_output_size=max(4096, self.world_size * m * topk),
             # Serving passes 0.0 (clamp disabled) for plain SwiGLU models.
             swiglu_limit=0.0,
             world_size=self.world_size,
@@ -193,6 +196,11 @@ class TestDispatchFFNCombine:
         )
         torch.npu.synchronize()
         print(f"[rank {self.rank}] case m={m} k={k} n={n} tensor_list={tensor_list}: op returned", flush=True)
+
+        # All ranks have identical routing, but each rank owns a different slice.
+        counts = torch.bincount(expert_idx.flatten(), minlength=self.world_size * e)
+        expected = counts.view(self.world_size, e)[self.rank] * self.world_size
+        torch.testing.assert_close(expert_token_nums.cpu().long(), expected)
 
         ref = self.torch_reference(x, weight1, weight2, expert_idx, probs)
         out_npu = out.float().cpu()
@@ -265,3 +273,23 @@ def test_dispatch_ffn_combine_kernel():
     for path in ("tensor_list", "normal"):
         assert by_path.get(path), f"missing {path} results: {by_path}"
         assert all(by_path[path]), f"{path} path failed on some rank: {by_path[path]}"
+
+
+def _run_ep8_prefill(rank: int, world_size: int, port: int):
+    torch.set_num_threads(1)
+    op = TestDispatchFFNCombine(rank, world_size, port)
+    op.generate_hcom()
+    try:
+        # 513 * 8 is just above the CombineV1 threshold. The last group
+        # contains one expert for e=40 and two for e=32.
+        op.run_case(m=513, k=1024, n=1024, topk=8, e=40, tensor_list=False)
+        op.run_case(m=513, k=1024, n=1024, topk=8, e=32, tensor_list=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.npu.device_count() < 8, reason="EP8 requires eight NPUs")
+def test_dispatch_ffn_combine_ep8_prefill():
+    world_size = 8
+    port = 29501 + random.randint(0, 10000)
+    mp.spawn(_run_ep8_prefill, args=(world_size, port), nprocs=world_size)
