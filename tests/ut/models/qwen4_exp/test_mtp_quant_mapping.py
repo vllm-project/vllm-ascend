@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 from vllm.models.qwen4_exp.amd import hyperconnection
@@ -8,6 +9,7 @@ from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm_ascend.models.qwen4_exp import hc_fused, mtp
 
 
+@torch.no_grad()
 def test_mtp_mixer_is_local_to_ascend_predictor(monkeypatch) -> None:
     upstream = mtp.AscendQwen4ExpMultiTokenPredictor.__bases__[0]
     original = hc_fused.GatedResidual
@@ -22,7 +24,12 @@ def test_mtp_mixer_is_local_to_ascend_predictor(monkeypatch) -> None:
     def init_predictor(self, *, vllm_config, prefix=""):
         torch.nn.Module.__init__(self)
         self.hyper_connection_mixer = mtp.upstream_mtp.GatedResidual(vllm_config)
-        self.original_weight = self.hyper_connection_mixer.input_mix_weight_down.weight
+        self.original_weights = {}
+        for projection in ("down", "up"):
+            name = f"hyper_connection_mixer.input_mix_weight_{projection}.weight"
+            weight = self.get_parameter(name)
+            weight.weight_loader = Mock(wraps=torch.Tensor.copy_)
+            self.original_weights[name] = weight, weight.weight_loader
 
     monkeypatch.setattr(original, "__init__", init_mixer)
     monkeypatch.setattr(upstream, "__init__", init_predictor)
@@ -30,7 +37,13 @@ def test_mtp_mixer_is_local_to_ascend_predictor(monkeypatch) -> None:
     predictor = mtp.AscendQwen4ExpMultiTokenPredictor(vllm_config=config)
     mixer = predictor.hyper_connection_mixer
     assert isinstance(mixer, hc_fused.AscendTextGatedResidual)
-    assert mixer.input_mix_weight_down.weight is predictor.original_weight
+    params = dict(predictor.named_parameters())
+    for name, (weight, loader) in predictor.original_weights.items():
+        param = params[name]
+        assert param is weight and param.weight_loader is loader
+        value = torch.ones_like(param)
+        param.weight_loader(param, value)
+        torch.testing.assert_close(param, value)
     assert mixer.input_mix_weight_down.skip_weight_nz_conversion
     assert mixer.input_mix_weight_up.skip_weight_nz_conversion
     assert mtp.upstream_mtp.GatedResidual is hyperconnection.GatedResidual is original

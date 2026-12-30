@@ -2,8 +2,9 @@
 """Exercise measured Qwen HC/MoE tiling and fallback contracts."""
 
 from dataclasses import replace
+from threading import local
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -74,15 +75,7 @@ def test_hc_prefill_combine_final(rows, hc_prefill_enabled):
     assert torch.equal(result.view(torch.int16), expected.bfloat16().view_as(result).view(torch.int16))
 
 
-@pytest.mark.parametrize(
-    "rows,use_combine",
-    [(n, True) for n in dict.fromkeys((_MIX_MIN_ROWS, *_MIX_ROWS))] + [(_MIX_MIN_ROWS, False), (3073, False)],
-)
-@torch.inference_mode()
-def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_enabled):
-    if not hc_prefill_enabled:
-        pytest.skip("Requires HC prefill support")
-
+def _mix_inputs(rows, use_combine):
     torch.manual_seed(rows)
     opts = dict(device="npu", dtype=torch.bfloat16)
     # A padded SP shard on the second TP rank is a contiguous view with a nonzero offset.
@@ -92,11 +85,68 @@ def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill
     gamma = torch.randn(_WIDTH, device="npu") * 0.1
     down = torch.randn(_DOWN_COLS if use_combine else _RANK, _WIDTH, **opts) * 0.01
     up = torch.randn(_WIDTH, _RANK, **opts) * 0.04
-    profile = get_current_hardware_profile()
-    tile_rows = profile.qwen4exp_hc_prefill_tile[0]
+    tile_rows = get_current_hardware_profile().qwen4exp_hc_prefill_tile[0]
     x[:tile_rows].zero_()
     block[:tile_rows].zero_()
     weights[-1] = torch.tensor([0, 0.5, -1, 2], **opts)
+    return x, block, weights, gamma, down, up
+
+
+@pytest.mark.parametrize("use_combine", [True, False])
+@torch.inference_mode()
+def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_enabled, monkeypatch):
+    if not hc_prefill_enabled:
+        pytest.skip("Requires HC prefill support")
+
+    monkeypatch.setattr(hc_prefill, "_mix_state", local())
+    stream_a, stream_b = torch.npu.Stream(), torch.npu.Stream()
+    with torch.npu.stream(stream_a):
+        inputs = _mix_inputs(_MIX_MIN_ROWS + 1, use_combine)
+        warm = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+        assert warm is not None
+        ready = stream_a.record_event()
+
+    # Observe real bound runners. A native fallback must not pass as a cache hit.
+    entries = getattr(hc_prefill._mix_state, "entries", {})
+    slots = {"combine", "down" if use_combine else "final_down", "up"}
+    if not slots.issubset(entries):
+        pytest.skip(f"Triton runtime did not bind HC launchers for {sorted(slots - entries.keys())}")
+    runners = {slot: Mock(wraps=entries[slot][1]) for slot in slots}
+    for slot, runner in runners.items():
+        entries[slot] = entries[slot][0], runner
+
+    with torch.npu.stream(stream_b):
+        stream_b.wait_event(ready)
+        inputs[1].add_(0.25)
+        result = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+        assert result is not None
+        # Consume on B before any host wait or reference launch can hide a stale stream.
+        observed = [t.clone() for t in result if t is not None]
+        with patch.object(hc_prefill, "_mix_launchers", return_value=None):
+            reference = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
+        done = stream_b.record_event()
+
+    done.synchronize()
+    for runner in runners.values():
+        runner.assert_called_once()
+    assert reference is not None
+    assert not torch.equal(warm[0], reference[0])
+    for actual, expected in zip(observed, (t for t in reference if t is not None), strict=True):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize(
+    "rows,use_combine",
+    [(n, True) for n in dict.fromkeys((_MIX_MIN_ROWS, *_MIX_ROWS))] + [(_MIX_MIN_ROWS, False), (3073, False)],
+)
+@torch.inference_mode()
+def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_enabled):
+    if not hc_prefill_enabled:
+        pytest.skip("Requires HC prefill support")
+
+    x, block, weights, gamma, down, up = _mix_inputs(rows, use_combine)
+    profile = get_current_hardware_profile()
+    tile_rows = profile.qwen4exp_hc_prefill_tile[0]
     # Bind the test tensors directly, without distributed Linear initialization.
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     torch.nn.Module.__init__(module)

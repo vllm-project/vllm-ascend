@@ -1,0 +1,11 @@
+pr: 26634
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B now processes long prompts faster with optimized
+      HyperConnection prefill. For one uncached 16K-token prompt with three
+      speculative tokens, measured prefill throughput increased by 7.94% on
+      Ascend A3 (W4A8, TP2, EP) and 21.85% on Ascend 950DT (BF16, TP1).
+      No launch command changes are required.
+    model: Qwen4-35B-A3B
+    hardware: [A3, A5]
