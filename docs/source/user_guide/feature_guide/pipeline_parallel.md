@@ -327,6 +327,7 @@ the model and hardware requirements in the relevant feature guide.
 | MTP | Supported. |
 | EAGLE3 | Supported only for MiniMax-M3 sparse models; the upstream restriction is lifted for these architectures. |
 | DFlash | Not supported. |
+| DFly | Experimental for HY4 Flash on Ascend 950. |
 | DSpark | Supported only for DeepSeek-V4, GLM-5.2 MoE-DSA, and Mistral Large 4 models. The drafter taps intermediate target layers, and the tapped hidden states are relayed across PP stages. |
 | PCP (Prefill Context Parallel) | Supported. |
 | DCP (Decode Context Parallel) | Supported; use `MooncakeConnectorV2` for KV transfer. |
@@ -342,7 +343,7 @@ the model and hardware requirements in the relevant feature guide.
 | Shared Expert DP | Supported. |
 | Quantization | Supported for all quantization methods available for the model and hardware, including W4A4, W4A8, and W8A8. |
 | Weight NZ | Supported. |
-| P/D disaggregation | Supported with PP on the Prefill node only; the Decode node must use `PP1`. |
+| P/D disaggregation | Use `PP1` on Decode except for experimental HY4 Flash PP with compatible KV groups and `MooncakeConnectorV2` in pull mode. |
 | Async scheduling | Supported. |
 | Sequence parallelism | Supported. |
 

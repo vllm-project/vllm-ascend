@@ -19,6 +19,21 @@ def test_ihc_tail_cpu_preserves_fallback():
     assert not pre._can_fuse_decode_tail(torch.empty(6, 4, 3072, dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize("layer_cls", [ihc.FlashHCPreLayer, ihc.FlashHCHeadLayer])
+def test_ihc_eager_without_hpc_op(monkeypatch, layer_cls):
+    def zero_projection(*, output_size, **_):
+        return lambda x: (x.new_zeros((x.shape[0], output_size)),)
+
+    monkeypatch.setattr("vllm.models.hy_v4.nvidia.hc.ReplicatedLinear", zero_projection)
+    layer = layer_cls(SimpleNamespace(hidden_size=2, rms_norm_eps=1e-5), 2, hc_mult=2, hc_eps=0.0)
+    monkeypatch.delattr(layer, "hpc_op", raising=False)
+
+    # Zero logits give each of the two channels equal weight and unit post gates.
+    x = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
+    expected = (x.mean(1), torch.ones(1, 2)) if layer_cls is ihc.FlashHCPreLayer else x.mean(1)
+    torch.testing.assert_close(layer._eager_forward(x), expected)
+
+
 @pytest.mark.parametrize("case", ["eligible", "prefill", "imprecise", "padding", "strided", "fp32"])
 def test_ihc_tail_checks_live_batch_without_revalidating_owned_parameters(monkeypatch, case):
     class NpuTensor(torch.Tensor):

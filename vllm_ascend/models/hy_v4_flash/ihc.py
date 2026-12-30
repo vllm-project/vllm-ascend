@@ -227,8 +227,6 @@ class FlashHCPreLayer(HYV4HCPreLayer):
             gates ``[num_tokens, hc]`` consumed by `HYV4HCPostLayer`.
 
         """
-        if self.hpc_op is not None:
-            return self.hpc_op(x)
         shape = x.size()  # [num_tokens, hc, d]
         hc = self.hc_mult
         hc_eps = self.hc_eps
@@ -419,9 +417,6 @@ class FlashHCHeadLayer(HYV4HCHeadLayer):
             The merged hidden state ``[num_tokens, d]``.
 
         """
-        if self.hpc_op is not None:
-            return self.hpc_op(x)
-
         shape, x_dtype = x.size(), x.dtype
 
         x = x.flatten(1).float()  # [num_tokens, hc*d]
