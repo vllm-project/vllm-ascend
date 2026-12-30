@@ -197,6 +197,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         return ret
 
     def _can_capture_fia_replay(self, attn_groups: list[list[AttentionGroup]], kv_cache_config: KVCacheConfig) -> bool:
+        # One attention group shares replay metadata across layers. Binding
+        # checks the captured FIA tasks and kernel argument layout.
         if (
             not fia_graph_replay_available()
             or len(attn_groups) != 1
@@ -217,7 +219,6 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and config.parallel_config.world_size_across_dp == 1
             and config.speculative_config is None
             and config.lora_config is None
-            and config.model_config.architecture == "Qwen3ForCausalLM"
             and config.model_config.dtype == torch.bfloat16
             and config.model_config.quantization is None
             and config.model_config.max_model_len <= 2048

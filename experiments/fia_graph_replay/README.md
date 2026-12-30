@@ -1,8 +1,9 @@
 # Shared KV lengths for FIA ACL Graph replay
 
-This local experiment targets single-card BF16 Qwen3 with the V2 runner and
-single-token `FULL_DECODE_ONLY` mode. The experiment caps the capture size
-at eight requests and the context length at 2,048 tokens. The original
+This local experiment targets single-card BF16 models with the V2 runner,
+a single full-attention cache group, and single-token `FULL_DECODE_ONLY`
+mode. The experiment caps the capture size at eight requests and the
+context length at 2,048 tokens. The original
 `torch_npu.npu_fused_infer_attention_score.out` call captures the attention
 kernel. After capture, the experiment binds that kernel in each layer to the
 same device tensor of KV lengths. Capture omits the update wait and reset.
@@ -11,9 +12,10 @@ stream. The block table already has stable storage in the V2 runner.
 
 The prototype relies on the CANN 9.1 experimental graph task APIs and the
 observed FIA launch argument layout. Rebinding is attempted only when the
-captured tasks match that layout. The prototype is enabled by building the
-local extension below. A production implementation needs a supported runtime
-or operator API for binding the device metadata. [CANN task parameter API](https://gitcode.com/cann/runtime/blob/master/docs/zh/api_ref/15_model_running_instance_management.md#aclmdlRITaskSetParams)
+captured tasks match that layout. If a graph cannot bind, the runner
+recaptures with the standard task-update path. The prototype is enabled by
+building the local extension below. A production implementation needs a
+supported runtime or operator API for binding the device metadata. [CANN task parameter API](https://gitcode.com/cann/runtime/blob/master/docs/zh/api_ref/15_model_running_instance_management.md#aclmdlRITaskSetParams)
 
 ## Local validation
 
@@ -40,7 +42,8 @@ python experiments/fia_graph_replay/benchmark.py "$MODEL" --expected-updates 0 -
 
 Run `python experiments/fia_graph_replay/check_kernel.py` with the patched
 checkout on the Python path to reproduce stale KV lengths in an unmodified
-capture and compare shared-length replay against eager FIA.
+capture and compare shared-length replay against eager FIA for the
+Qwen3-0.6B and OLMoE-1B-7B attention head configurations.
 
 Compare the generated token IDs from both runs. For latency, run each command
 without `--expected-updates` to omit instrumentation. The script warms each

@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, call
 import pytest
 import torch
 import torch_npu
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.compilation import fia_graph_replay
 from vllm_ascend.worker.v2 import aclgraph_utils
@@ -103,7 +105,26 @@ def test_capture_discards_partially_bound_graphs_before_recapture(monkeypatch):
     manager = aclgraph_utils.ModelAclGraphManager.__new__(aclgraph_utils.ModelAclGraphManager)
     manager.graphs = {}
     manager.breakable_cg_runner = None
-    monkeypatch.setattr(manager, "_can_capture_fia_replay", lambda *_: True)
+    monkeypatch.setattr(aclgraph_utils, "get_ascend_device_type", lambda: aclgraph_utils.AscendDeviceType.A2)
+    manager.cudagraph_mode = aclgraph_utils.CUDAGraphMode.FULL_DECODE_ONLY
+    manager.decode_query_len = 1
+    manager.varlen_decode = False
+    manager.ubatch_runner = None
+    manager.compilation_config = SimpleNamespace(max_cudagraph_capture_size=8)
+    manager.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(world_size_across_dp=1),
+        speculative_config=None,
+        lora_config=None,
+        model_config=SimpleNamespace(
+            architecture="OlmoeForCausalLM",
+            dtype=torch.bfloat16,
+            quantization=None,
+            max_model_len=2048,
+        ),
+    )
+    spec = AttentionSpec(block_size=128, num_kv_heads=16, head_size=128, dtype=torch.bfloat16)
+    cache_group = KVCacheGroup.from_layers({"layer": FullAttentionManager.layer_config(spec)})
+    cache_config = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[cache_group])
     table = torch.zeros((2, 4), dtype=torch.int32)
 
     def make_graph(model_handle):
@@ -122,7 +143,7 @@ def test_capture_discards_partially_bound_graphs_before_recapture(monkeypatch):
         self.graphs.update(attempted_graphs if use_fia_replay else fallback_graphs)
 
     monkeypatch.setattr(aclgraph_utils.ModelCudaGraphManager, "capture", capture)
-    manager.capture(torch.nn.Identity(), object(), None, None, None, [], None)
+    manager.capture(torch.nn.Identity(), object(), None, None, None, [[object()]], cache_config)
 
     assert capture_modes == [True, False]
     assert native.bind_lengths.call_count == 2

@@ -9,20 +9,20 @@ import torch_npu
 from vllm_ascend import _experimental_fia_replay as native
 
 
-def check_batch(batch: int) -> None:
+def check_batch(batch: int, num_heads: int, num_kv_heads: int) -> None:
     device = "npu"
     pages = 16
     block_size = 128
-    q = torch.randn((batch, 16, 128), dtype=torch.bfloat16, device=device)
-    k = torch.randn((batch * pages, block_size, 8 * 128), dtype=q.dtype, device=device)
+    q = torch.randn((batch, num_heads, 128), dtype=torch.bfloat16, device=device)
+    k = torch.randn((batch * pages, block_size, num_kv_heads * 128), dtype=q.dtype, device=device)
     v = torch.randn_like(k)
     table = torch.arange(batch * pages, dtype=torch.int32, device=device).view(batch, pages)
     orig_kwargs = dict(
         query=q,
         key=k,
         value=v,
-        num_heads=16,
-        num_key_value_heads=8,
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
         input_layout="TND",
         block_table=table,
         actual_seq_lengths=list(range(1, batch + 1)),
@@ -77,5 +77,8 @@ def check_batch(batch: int) -> None:
 if __name__ == "__main__":
     torch.npu.set_device(0)
     torch.manual_seed(522)
-    for batch in (1, 2, 4, 8):
-        check_batch(batch)
+    # Exercise the Qwen3-0.6B and OLMoE-1B-7B head configurations.
+    for num_heads, num_kv_heads in ((16, 8), (16, 16)):
+        print(f"FIA with {num_heads} query heads and {num_kv_heads} KV heads.", flush=True)
+        for batch in (1, 2, 4, 8):
+            check_batch(batch, num_heads, num_kv_heads)
