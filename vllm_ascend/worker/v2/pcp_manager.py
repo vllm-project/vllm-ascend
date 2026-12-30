@@ -85,6 +85,8 @@ class AscendPCPAttentionContext:
     local_request_state_indices: torch.Tensor | None = None
     # CPU slices before padding, in the exact order used to partition this step.
     segments_by_rank: list[list[RankSegment]] | None = None
+    # True when each scheduled token belongs to exactly one PCP rank.
+    has_unique_rows: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -189,6 +191,7 @@ class AscendPCPManager(PCPManager):
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
         self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._num_assigned_tokens = 0
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -397,6 +400,8 @@ class AscendPCPManager(PCPManager):
                     )
                     local_start += length
                 self._segments_by_rank.append(rows)
+        # Upstream counts include replicated rows but exclude rank padding.
+        self._num_assigned_tokens = sum(counts)
         return segments, counts
 
     def partition_batch(
@@ -777,6 +782,8 @@ class AscendPCPManager(PCPManager):
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
         return AscendPCPAttentionContext(
             global_batch=global_batch,
+            # Match the shared local indices when graph capacity caps the batch at one rank's width.
+            has_unique_rows=global_batch.num_tokens > input_batch.num_tokens_after_padding,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
@@ -840,6 +847,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
+            has_unique_rows=self._num_assigned_tokens == global_batch.num_tokens,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
