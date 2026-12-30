@@ -1,0 +1,11 @@
+pr: 24624
+entries:
+  - category: performance
+    hardware: [A3]
+    text: >-
+      Reduced packed INT8 sparse attention latency on A3 with 64-dimensional
+      RoPE by 30.1% to 37.9% for prefill and by 1.0% to 39.4% for decode in
+      operator benchmarks.
+      Decode gains depend on the sparse index pattern.
+      High-reuse packed INT8 inputs with rope_head_dim=0 can also reuse
+      dequantized KV within one operator call.

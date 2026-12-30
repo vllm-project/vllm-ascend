@@ -1,0 +1,7 @@
+pr: 24351
+entries:
+  - category: performance
+    text: >-
+      Flattened eligible DP/PCP EP collectives, added owner-side W4A8 routing and
+      pre-quantization, and avoided redundant copies on contiguous PCP cache-row
+      gathers for DeepSeek V4.1 Flash prefill on Ascend A2.

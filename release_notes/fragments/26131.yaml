@@ -1,0 +1,8 @@
+pr: 26131
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 HiSparse can prefetch follower KV rows from host memory with
+      URMA during FULL graph decode on pure-DP Decode workers (TP=PP=PCP=DCP=1).
+      To opt in, set enable_hisparse_urma_prefetch to true in the
+      HiSparseConnector kv_connector_extra_config.

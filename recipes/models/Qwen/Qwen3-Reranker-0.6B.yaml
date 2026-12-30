@@ -11,7 +11,7 @@ meta:
   related_recipes: []
   default_hardware: ascend_910c
   hardware:
-    ascend_910c: supported
+    ascend_910c: verified
 
 model:
   model_id: "Qwen/Qwen3-Reranker-0.6B"
@@ -57,6 +57,7 @@ variants:
     description: "Official 0.6B checkpoint, BF16, one Ascend 910C NPU; historical image only."
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910c:
         docker_image: "quay.io/ascend/vllm-ascend:v0.23.0rc1-a3"
@@ -101,9 +102,8 @@ guide: |-
   [current Ascend tutorial](https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/tutorials/models/Qwen3-Reranker.md)
   states that the model was discontinued in vLLM Ascend v0.30.0 and directs
   users to the [v0.23.0 documentation](https://docs.vllm.ai/projects/ascend/en/v0.23.0/tutorials/models/Qwen3-Reranker.html).
-  The pinned image is retained from the migrated tutorial; no claim about
-  current-main support is made. The hardware entry is not marked `verified`
-  by this proposal.
+  The verified badge applies only to the historical Atlas 800 A3 deployment
+  with the pinned v0.23.0rc1 image. It does not imply support on current main.
 
   The checkpoint config advertises 40,960 positions (the model card describes
   a 32K context). The serving baseline here is 1,024 tokens. This recipe

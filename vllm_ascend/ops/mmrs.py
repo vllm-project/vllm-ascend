@@ -6,6 +6,7 @@
 # yet, so this is a temporary standalone implementation. Once the benefits
 # are confirmed, it will be moved into RowParallelLinear.
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -13,6 +14,7 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
+from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -28,6 +30,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     replaces the whole forward: fused MMRS when possible, otherwise plain
     MM + ReduceScatter. Both paths return the SP token shard, so the caller
     never branches.
+
+    The lower token bound (min_tokens) is inclusive. A finite upper bound
+    (max_tokens) is exclusive. Setting max_tokens to None removes only
+    the upper bound.
 
     Every gate is evaluated dynamically in _can_fuse, keeping the only
     fused/fallback branch in run(). Facts that cannot change after loading
@@ -45,7 +51,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
     MIN_K = 256
     MAX_K = 65535
 
-    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int):
+    def __init__(self, layer, attention_layer_name: str, *, min_tokens: int, max_tokens: int | None):
         super().__init__(layer)
         self.update_attrs()
         self.attention_layer_name = attention_layer_name
@@ -54,13 +60,19 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         # A custom op already owning the layer's communication (e.g.
         # fine-grained OTP) keeps ownership; this op only delegates to it.
         self._previous_op = layer.custom_op
-        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
-        self.hcom = backend.get_hccl_comm_name(self.tp_rank)
         self._static_reason = self._find_static_reason()
+        # MegaMoe owns the device AI CPU (KFC) comm resources; the fused MM+RS
+        # kernel must not run in the same process (507018). The op stays
+        # installed so aligned decode batches keep the sharded direct write.
+        self._block_fused_kernel = self._static_reason is None and use_cann_megamoe(get_current_vllm_config())
         if self._static_reason is None:
             logger.info_once("Layer MMRS enabled for %s", self.prefix)
         else:
             logger.info_once("Layer MMRS disabled for %s: %s", self.prefix, self._static_reason)
+        if self._block_fused_kernel:
+            logger.info_once(
+                "Layer MMRS fused kernel blocked for %s: MegaMoe owns the AI CPU communication resources", self.prefix
+            )
 
     def _find_static_reason(self) -> str | None:
         """Collect the facts fixed after loading; None leaves fusion possible."""
@@ -99,10 +111,59 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return "hardware does not support the BF16 MM ReduceScatter kernel"
         return None
 
+    @property
+    def hcom(self) -> str:
+        """Current HCCL communicator name from the active TP device group."""
+        backend = self.comm_group.device_group._get_backend(torch.device("npu"))
+        hcom: str = backend.get_hccl_comm_name(self.tp_rank)
+        return hcom
+
+    @property
+    def enabled(self) -> bool:
+        """Whether static preconditions allow this op to own the SP ReduceScatter."""
+        return self._static_reason is None
+
+    def _can_direct_reduce_scatter(self, parallel_output: torch.Tensor, output: torch.Tensor) -> bool:
+        if parallel_output.ndim != 2 or parallel_output.shape[0] == 0:
+            return False
+        if parallel_output.shape[0] % self.tp_size != 0:
+            return False
+        if not output.is_contiguous() or output.dtype != parallel_output.dtype:
+            return False
+        if output.shape != (parallel_output.shape[0] // self.tp_size, parallel_output.shape[1]):
+            return False
+        device_communicator = getattr(self.comm_group, "device_communicator", None)
+        return getattr(device_communicator, "custom_reduce_scatter", None) is None
+
     def apply_impl(self, input_: torch.Tensor):
         if self._previous_op is not None:
             return self._previous_op.apply_impl(input_)
         return self.run(input_), self.bias if self.skip_bias_add else None
+
+    def apply_into(self, input_: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
+        """Write the sharded projection directly into the caller-owned buffer.
+
+        Uses the fused MM+ReduceScatter path for eligible pure-prefill batches,
+        and writes ``dist.reduce_scatter_tensor`` straight into ``output`` for
+        aligned decode/mixed batches when no custom reduce-scatter is installed
+        to avoid an intermediate shard copy.
+        """
+        if self._previous_op is not None:
+            result, _ = self._previous_op.apply_impl(input_)
+            output.copy_(result)
+            return output
+        if self._can_fuse(input_):
+            output.copy_(self._run_fused(input_))
+            return output
+        assert self.quant_method is not None
+        input_parallel = self.get_input_parallel(input_)
+        bias = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
+        parallel_output = self.quant_method.apply(self.layer, input_parallel, bias)
+        if self._can_direct_reduce_scatter(parallel_output, output):
+            dist.reduce_scatter_tensor(output, parallel_output.contiguous(), group=self.comm_group.device_group)
+            return output
+        output.copy_(sp_reduce_scatter(parallel_output))
+        return output
 
     def run(self, input_: torch.Tensor) -> torch.Tensor:
         # The only fused/fallback branch; every gate lives in _can_fuse and
@@ -112,7 +173,7 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
         return self._run_fused(input_)
 
     def _can_fuse(self, x: torch.Tensor) -> bool:
-        if self._static_reason is not None:
+        if self._static_reason is not None or self._block_fused_kernel:
             return False
         if not is_forward_context_available():
             return False
@@ -129,7 +190,10 @@ class SequenceParallelMMReduceScatterOp(CustomRowParallelOp):
             return False
         # The model gates the token count to the range where fusion pays
         # off; TP ranks see the same count after the SP all-gather.
-        if not self.min_tokens <= x.shape[0] < self.max_tokens:
+        num_tokens = x.shape[0]
+        if num_tokens < self.min_tokens:
+            return False
+        if self.max_tokens is not None and num_tokens >= self.max_tokens:
             return False
         return self._weight_supported(x)
 

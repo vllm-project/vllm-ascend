@@ -17,16 +17,17 @@ WINDOW = 128
 def _load_query_inputs():
     # Load the real metadata method without importing the NPU-only model stack.
     nodes = ast.parse(SOURCE.read_text()).body
+    views_cls = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "DecodeReplayPrefixViews")
     builder = next(n for n in nodes if isinstance(n, ast.ClassDef) and n.name == "AscendDSAV41MetadataBuilder")
     prepare = next(n for n in builder.body if isinstance(n, ast.FunctionDef) and n.name == "_prepare_query_inputs")
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
-    module = ast.fix_missing_locations(ast.Module(body=[future, prepare], type_ignores=[]))
+    module = ast.fix_missing_locations(ast.Module(body=[future, views_cls, prepare], type_ignores=[]))
     scope = {"torch": torch, "build_replay_swa_visible_lens": Mock()}
     exec(compile(module, str(SOURCE), "exec"), scope)
     return scope["_prepare_query_inputs"], scope
 
 
-def _inputs(a5=True):
+def _inputs(scope, a5=True):
     positions = torch.tensor(list(range(33792, 33920)) + [0, 1, 639, 0, 0])
     req = SimpleNamespace(
         seq_lens=torch.tensor([33920, 2, 640], dtype=torch.int32),
@@ -50,6 +51,7 @@ def _inputs(a5=True):
         _window_size=WINDOW,
         _a5_causal_swa_indices=indices,
         _a5_causal_swa_lengths=lengths,
+        _window_replay_views=scope["DecodeReplayPrefixViews"](),
         _device_backend=SimpleNamespace(build_window_indices=backend),
         common_v41_batch_metadata={},
         common_v41_smla_metadata={},
@@ -61,7 +63,7 @@ def _inputs(a5=True):
 @pytest.mark.parametrize("prime_cache", [False, True])
 def test_a5_replay_forwards_visible_lengths_and_bypasses_cached_windows(prime_cache):
     prepare, scope = _load_query_inputs()
-    builder, common, req, backend = _inputs()
+    builder, common, req, backend = _inputs(scope)
     visible_lengths = torch.empty((req.num_actual_tokens, 1), dtype=torch.int32)
     visible_builder = scope["build_replay_swa_visible_lens"]
     visible_builder.return_value = visible_lengths
@@ -81,8 +83,8 @@ def test_a5_replay_forwards_visible_lengths_and_bypasses_cached_windows(prime_ca
 
 
 def test_a5_ordinary_causal_windows_still_reuse_the_batch_cache():
-    prepare, _ = _load_query_inputs()
-    builder, common, req, backend = _inputs()
+    prepare, scope = _load_query_inputs()
+    builder, common, req, backend = _inputs(scope)
     prepare(builder, common, req)
     first_indices, first_lengths = req.ori_sparse_indices, req.ori_topk_length
     prepare(builder, common, req)
@@ -94,7 +96,7 @@ def test_a5_ordinary_causal_windows_still_reuse_the_batch_cache():
 
 def test_scalar_band_replay_keeps_its_per_token_lengths():
     prepare, scope = _load_query_inputs()
-    builder, common, req, backend = _inputs(a5=False)
+    builder, common, req, backend = _inputs(scope, a5=False)
     visible_lengths = torch.empty((req.num_actual_tokens, 1), dtype=torch.int32)
     scope["build_replay_swa_visible_lens"].return_value = visible_lengths
     common.replay_start = torch.tensor([33792, 0, 639], dtype=torch.int32)
@@ -105,8 +107,8 @@ def test_scalar_band_replay_keeps_its_per_token_lengths():
 
 
 def test_noncausal_explicit_indices_keep_their_existing_lengths():
-    prepare, _ = _load_query_inputs()
-    builder, common, req, backend = _inputs()
+    prepare, scope = _load_query_inputs()
+    builder, common, req, backend = _inputs(scope)
     common.causal = False
     indices = torch.tensor([[[2, 4, -1]], [[1, 3, 5]]], dtype=torch.int32)
     prepare(builder, common, req, ori_sparse_indices=indices)
