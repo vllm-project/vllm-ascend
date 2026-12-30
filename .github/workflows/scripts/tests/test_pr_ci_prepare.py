@@ -86,6 +86,7 @@ class TestPrCiPrepare(unittest.TestCase):
             (["vllm_ascend/worker/model_runner.py"], False, True, True, False, False),
             # Requirements change: lint_tracker + src + non_ut_src + ci_pipeline_logic
             (["requirements.txt"], True, True, True, True, False),
+            ([".github/workflows/scripts/main2main_automerge.py"], False, False, False, True, False),
             # Workflow-only CI logic change: ci_pipeline_logic=True, ut_relevant=True, src=False
             ([".github/workflows/pr_test.yaml"], False, False, False, True, True),
             ([".github/workflows/pr_cancel_command.yml"], False, False, False, True, True),
