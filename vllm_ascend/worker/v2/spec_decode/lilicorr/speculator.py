@@ -31,8 +31,15 @@ class AscendLiLiCorrSpeculator(LiLiCorrSpeculator, AscendDFlash2Speculator):
         # Eager profiling can run before the sampler mapping is populated.
         if num_rejected is not self._num_rejected:
             return
-        # Padded graph buckets can keep stale nonempty target query spans. The
-        # draft input kernel marks every sample of a padded request with -1.
+        # Upstream fills padded query_start_loc slots with num_tokens (empty
+        # spans, so ends > starts is already False). vllm-ascend currently runs
+        # _pad_query_start_loc_for_fia on all FULL graphs (originally for FIA
+        # TND and also consumed by MambaHybridModelState/GDN), writing nonempty
+        # padded spans into target_input_buffers.query_start_loc. The draft
+        # input kernel marks every sample of a padded request with -1, so mask
+        # those padded slots out here.
+        # TODO: Remove this override once query_start_loc padding is scoped or
+        # decoupled from target_input_buffers.
         steps = self.num_speculative_steps
         valid = self.anchor_valid[:num_reqs]
         valid.logical_and_(self.sample_idx_mapping[: num_reqs * steps : steps] >= 0)
