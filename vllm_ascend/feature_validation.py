@@ -10,7 +10,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     get_producer_dcp_validator,
     validate_producer_dcp_config,
 )
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.utils import (
     enable_sfa_dcp,
     enable_sp,
@@ -80,6 +80,20 @@ def _validate_mooncake_connector_v1_role(vllm_config: VllmConfig) -> None:
 def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
     if enable_sp(vllm_config) and is_moe_model(vllm_config) and not vllm_config.parallel_config.enable_expert_parallel:
         raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
+
+
+def _validate_hisparse_graph_mode(vllm_config: VllmConfig) -> None:
+    """Check the decode graph mode after Ascend updates the compilation settings."""
+    from vllm_ascend.hisparse.utils import URMA_PREFETCH_KEY, is_hisparse_enabled, is_urma_prefetch_enabled
+
+    if not is_hisparse_enabled(vllm_config) or not is_urma_prefetch_enabled(vllm_config):
+        return
+    graph = vllm_config.compilation_config.cudagraph_mode
+    if vllm_config.model_config.enforce_eager or graph is None or not graph.has_full_cudagraphs():
+        raise ValueError(
+            f"{URMA_PREFETCH_KEY}=true requires FULL graph capture for decode with enforce_eager=False. "
+            "Use FULL_DECODE_ONLY or FULL_AND_PIECEWISE."
+        )
 
 
 def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -174,7 +188,7 @@ def _validate_speculative_watermarking(vllm_config: VllmConfig) -> None:
 
 def _validate_draft_early_exit_config(vllm_config: VllmConfig) -> None:
     spec = vllm_config.speculative_config
-    if spec is None or vllm_version_is("0.35.0"):
+    if spec is None or vllm_version_is("0.36.0"):
         return
 
     if spec.draft_early_exit:
@@ -239,13 +253,39 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         raise ValueError("EPLB is not supported with elastic EP on Ascend.")
 
 
-def _validate_sparse_kv_offload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if (
-        getattr(attention_config, "hisparse_config", None) is not None
-        and ascend_config.sparse_kv_offload_config.enabled
-    ):
+def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config, validate_urma_prefetch_config
+    from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+    if not is_hisparse_enabled(vllm_config):
+        return
+    validate_urma_prefetch_config(vllm_config)
+    if ascend_config.sparse_kv_offload_config.enabled:
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+    validate_hisparse_auto_host_mem_config(vllm_config)
+    text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+    pool_size = getattr(text_config, "index_kpool", None)
+    if not isinstance(pool_size, int) or pool_size <= 1:
+        return
+    expected_indexer_dtype = {
+        (DeviceAdaptorFamily.FP8_OPTIMIZED, "fp8"): "fp8",
+        (DeviceAdaptorFamily.STANDARD, "int8"): "int8",
+    }
+    family = get_current_hardware_profile().device_adaptor_family
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    indexer_dtype = vllm_config.attention_config.indexer_kv_dtype
+    expected_dtype = expected_indexer_dtype.get((family, cache_dtype))
+    if (
+        expected_dtype is None
+        or indexer_dtype != expected_dtype
+        or pool_size != 4
+        or getattr(text_config, "qk_rope_head_dim", None) != 0
+        or getattr(getattr(vllm_config, "scheduler_config", None), "disable_hybrid_kv_cache_manager", False)
+    ):
+        raise ValueError("Pooled HiSparse requires A3 INT8 or 950DT FP8 NoPE, KPool 4, and hybrid KV management.")
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+        raise ValueError("Pooled HiSparse does not support AscendStore.")
 
 
 def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -282,7 +322,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_direct_reload_config(vllm_config, ascend_config)
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
-    _validate_sparse_kv_offload_config(vllm_config, ascend_config)
+    _validate_hisparse_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant

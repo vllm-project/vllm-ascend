@@ -31,9 +31,9 @@ requires = [
     "fastokens==0.3.6",
     "compressed_tensors>=0.11.0",
     "arctic-inference==0.1.1",
-    "memfabric-hybrid===1.5.0.dev20261221",
-    "memcache-hybrid===1.5.0.dev20261221",
-    "triton-ascend===3.6.0+dev20261215"
+    "memfabric-hybrid===1.5.0.dev20261227",
+    "memcache-hybrid===1.5.0.dev20261227",
+    "triton-ascend==3.6.0.post4"
 ]
 build-backend = "setuptools.build_meta"
 

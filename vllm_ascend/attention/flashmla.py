@@ -165,7 +165,8 @@ class FlashMLAConfig:
 
     def __post_init__(self) -> None:
         if self.num_heads not in MLA_FLASH_SUPPORTED_Q_HEADS:
-            raise ValueError(f"FlashMLA requires local Q heads in {MLA_FLASH_SUPPORTED_Q_HEADS}, got {self.num_heads}")
+            heads = MLA_FLASH_SUPPORTED_Q_HEADS
+            raise ValueError(f"FlashMLA requires Q heads in [{min(heads)}, {max(heads)}], got {self.num_heads}")
         _check_mask_and_kv_layout(self.mask_mode, self.layout_kv, self.sliding_window)
 
     def window_kwargs(self) -> dict[str, int]:
@@ -584,6 +585,10 @@ class FlashMLAMetadataBuilder:
         self.cp_interleave = impl.vllm_config.parallel_config.cp_kv_cache_interleave_size if self.dcp_size > 1 else 1
         if adapter is None:
             adapter = getattr(impl, "a3_mla_adapter", None)
+            # Model wrappers may finalize the scale after the A3 adapter is created.
+            # Bind it before deriving the current and history adapters.
+            if adapter is not None and adapter.config.softmax_scale != impl.scale:
+                adapter = replace(adapter, config=replace(adapter.config, softmax_scale=impl.scale))
         if adapter is None:
             window = getattr(impl, "sliding_window", None) if not is_dspark and self.use_spec_decode else None
             adapter = FlashMLAImpl.load(

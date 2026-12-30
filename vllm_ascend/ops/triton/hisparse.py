@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mapped-Host refill, invalidation and packed KV layout operations.
+"""Mapped-Host refill, URMA descriptors, invalidation and packed KV layout operations.
 
 Residency planning is provided by the native AscendC resolver.
 """
@@ -451,3 +451,248 @@ def _invalidate_recycled_flags(
     flag = tl.gather(keys, relative & (_FLAG_COUNT - 1), axis=0)
     hit = (value >= 0) & (relative >= 0) & (relative < _FLAG_COUNT) & (flag != 0)
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
+
+
+def _default_urma_descriptor_lanes(rows: int, topk: int, block: int) -> int:
+    """Choose column-tile parallelism from half the device vector cores.
+
+    Rounding to nearest keeps low-core SKUs (e.g., 56 AIV at rows=16) from
+    halving parallelism while avoiding excessive prefix-scan duplication.
+    """
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    target = max(1, get_vectorcore_num() // 2)
+    tiles = (topk + block - 1) // block
+    return min(max(1, (target + rows // 2) // rows), tiles, 64)
+
+
+@triton.jit
+def _write_urma_descriptor_packet(
+    out64_ptr,
+    out32_ptr,
+    pos,
+    mask,
+    s,
+    d,
+    host,
+    hot,
+    zero,
+    host_rows,
+    hot_rows,
+    WIDTH: tl.constexpr,
+    PAGE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    DST_OFFSET_I64: tl.constexpr,
+    SIZES_OFFSET_I32: tl.constexpr,
+):
+    valid = (s >= 0) & (d >= 0) & (d < hot_rows)
+    # Keep zero-length holes in the packet; an out-of-range positive source_ptr means zero fill.
+    safe_s = tl.where(valid & (s < host_rows), s, 0)
+    safe_d = tl.where(valid, d, 0)
+    src = tl.where(valid & (s < host_rows), host + safe_s.to(tl.int64) * WIDTH, zero)
+    dst = hot + (safe_d // PAGE).to(tl.int64) * STRIDE + (safe_d % PAGE).to(tl.int64) * WIDTH
+    tl.store(out64_ptr + pos, src, mask=mask)
+    tl.store(out64_ptr + DST_OFFSET_I64 + pos, dst, mask=mask)
+    tl.store(out32_ptr + SIZES_OFFSET_I32 + pos, tl.where(valid, WIDTH, 0), mask=mask)
+
+
+@triton.jit(
+    do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero", "hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
+    do_not_specialize_on_alignment=["hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
+)
+def _build_urma_descriptors_kernel(
+    source_ptr,
+    destination_ptr,
+    counts_ptr,
+    out64_ptr,
+    out32_ptr,
+    h0,
+    d0,
+    h1,
+    d1,
+    h2,
+    d2,
+    zero,
+    hr0,
+    dr0,
+    W0: tl.constexpr,
+    P0: tl.constexpr,
+    S0: tl.constexpr,
+    hr1,
+    dr1,
+    W1: tl.constexpr,
+    P1: tl.constexpr,
+    S1: tl.constexpr,
+    hr2,
+    dr2,
+    W2: tl.constexpr,
+    P2: tl.constexpr,
+    S2: tl.constexpr,
+    SHARE_F2: tl.constexpr,
+    SHARE_F3: tl.constexpr,
+    ROWS: tl.constexpr,
+    TOPK: tl.constexpr,
+    STRIDE64: tl.constexpr,
+    STRIDE32: tl.constexpr,
+    DST_OFFSET_I64: tl.constexpr,
+    SIZES_OFFSET_I32: tl.constexpr,
+    COUNTS_OFFSET_I32: tl.constexpr,
+    MAX_BATCH_SIZE: tl.constexpr,
+    R: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LANES: tl.constexpr,
+    BINS: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = pid // LANES
+    lane = pid % LANES
+    # No global prefix workspace or cross-program barrier. Each program owns disjoint tuples.
+    ids = tl.arange(0, R)
+    raw = tl.load(counts_ptr + ids, mask=ids < ROWS, other=0)
+    clamped = tl.minimum(tl.maximum(raw, 0), TOPK)
+    start = tl.sum(tl.where(ids < row, clamped, 0), axis=0)
+    count = tl.minimum(tl.maximum(tl.load(counts_ptr + row), 0), TOPK)
+    if pid == 0:
+        total = tl.sum(clamped, axis=0)
+        b = tl.arange(0, B)
+        used = tl.minimum(tl.maximum(total - b * MAX_BATCH_SIZE, 0), MAX_BATCH_SIZE)
+        for layer in tl.static_range(3):
+            tl.store(out32_ptr + layer * STRIDE32 + COUNTS_OFFSET_I32 + b, used, mask=b < BINS)
+    for base in range(lane * BLOCK, count, LANES * BLOCK):
+        col = base + tl.arange(0, BLOCK)
+        mask = col < count
+        idx = row * TOPK + col
+        s = tl.load(source_ptr + idx, mask=mask, other=-1)
+        d = tl.load(destination_ptr + idx, mask=mask, other=-1)
+        pos = start + col
+        # Give all three inlined calls the same scalar operands where bounds match F1.
+        # Width, page size and stride remain independent for each follower.
+        _write_urma_descriptor_packet(
+            out64_ptr,
+            out32_ptr,
+            pos,
+            mask,
+            s,
+            d,
+            h0,
+            d0,
+            zero,
+            hr0,
+            dr0,
+            W0,
+            P0,
+            S0,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
+        )
+        _write_urma_descriptor_packet(
+            out64_ptr + STRIDE64,
+            out32_ptr + STRIDE32,
+            pos,
+            mask,
+            s,
+            d,
+            h1,
+            d1,
+            zero,
+            hr0 if SHARE_F2 else hr1,
+            dr0 if SHARE_F2 else dr1,
+            W1,
+            P1,
+            S1,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
+        )
+        _write_urma_descriptor_packet(
+            out64_ptr + 2 * STRIDE64,
+            out32_ptr + 2 * STRIDE32,
+            pos,
+            mask,
+            s,
+            d,
+            h2,
+            d2,
+            zero,
+            hr0 if SHARE_F3 else hr2,
+            dr0 if SHARE_F3 else dr2,
+            W2,
+            P2,
+            S2,
+            DST_OFFSET_I64,
+            SIZES_OFFSET_I32,
+        )
+
+
+def build_urma_descriptors(source, destination, counts, bank, bindings, layouts, *, block=128, lanes=None):
+    """Write three URMA descriptor packets into the preallocated bank on the current stream.
+
+    The caller validates contiguous int32 plans, placement, registration and stream ordering.
+
+    Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
+    Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
+    """
+    from vllm_ascend.hisparse.urma_layout import (
+        COUNT_ITEMSIZE,
+        MAX_BATCH,
+        NUM_FOLLOWERS,
+        PACKET_ALIGNMENT,
+        SRC_ITEMSIZE,
+        urma_packet_layout,
+    )
+
+    rows, topk = source.shape
+    slots = rows * topk
+    if not (0 < rows <= 1024 and topk > 0 and slots < 2**31 and len(bindings) == len(layouts) == NUM_FOLLOWERS):
+        raise ValueError("Invalid URMA plan")
+    packet = urma_packet_layout(slots)
+    if (
+        bank.dtype != torch.uint8
+        or bank.ndim != 2
+        or bank.shape[0] != NUM_FOLLOWERS
+        or not bank.is_contiguous()
+        or bank.shape[1] % PACKET_ALIGNMENT
+        or bank.shape[1] < packet.used_bytes
+    ):
+        raise ValueError("Invalid URMA descriptor bank")
+    if any(min(layout) <= 0 for layout in layouts):
+        raise ValueError("Invalid URMA layout")
+    # Spread small batches across roughly half the device vector cores without empty tiles.
+    if lanes is None:
+        lanes = _default_urma_descriptor_lanes(rows, topk, block)
+    if block not in (64, 128, 256, 512) or not 1 <= lanes <= 64:
+        raise ValueError("Invalid launch geometry")
+    addresses = tuple(value for _, h, d, _ in bindings for value in (h, d))
+    zero = bindings[0][3]
+    if not zero or any(not addr for addr in addresses) or any(b[3] != zero for b in bindings):
+        raise ValueError("Invalid host/Hot bases or zero row")
+    share_f2 = layouts[1][:2] == layouts[0][:2]
+    share_f3 = layouts[2][:2] == layouts[0][:2]
+    geometry = tuple(n for item in layouts for n in item)
+    # These are views only. No tensor allocation, CPU prefix scan or item() during replay.
+    _build_urma_descriptors_kernel[(rows * lanes,)](
+        source,
+        destination,
+        counts,
+        bank.view(torch.int64),
+        bank.view(torch.int32),
+        *addresses,
+        zero,
+        *geometry,
+        share_f2,
+        share_f3,
+        rows,
+        topk,
+        bank.shape[1] // SRC_ITEMSIZE,
+        bank.shape[1] // COUNT_ITEMSIZE,
+        packet.dst_offset_i64,
+        packet.sizes_offset_i32,
+        packet.counts_offset_i32,
+        MAX_BATCH,
+        max(8, triton.next_power_of_2(rows)),
+        block,
+        lanes,
+        packet.bins,
+        max(8, triton.next_power_of_2(packet.bins)),
+    )

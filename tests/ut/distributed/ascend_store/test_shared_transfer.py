@@ -1048,6 +1048,12 @@ def test_supported_contract_and_fail_fast_on_unsupported_features():
     for invalid_group in (
         _group("layer.0", state_spec, MambaManager, enable_prefix_caching=False),
         _group("layer.0", replace(state_spec, shapes=((3, 3072),)), MambaManager, enable_prefix_caching=True),
+        _group(
+            "layer.0",
+            replace(state_spec, shapes=(*state_spec.shapes, (8, 4, 257)), dtypes=(*state_spec.dtypes, torch.float32)),
+            MambaManager,
+            enable_prefix_caching=True,
+        ),
     ):
         cache_config.kv_cache_groups[0] = invalid_group
         with pytest.raises(ValueError, match="aligned committed"):

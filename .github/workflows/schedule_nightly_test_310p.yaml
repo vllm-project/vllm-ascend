@@ -26,7 +26,8 @@ run-name: >-
         'Nightly-310P (Daily)' ||
         format('Nightly-310P (PR) {0}{1}', inputs.request_id,
                inputs.image_repo_suffix != '' && ' [presmoke]' || '')) ||
-      'Nightly-310P (scheduled)' }}
+      (inputs.image_repo_suffix == '-presmoke' &&
+        'Nightly-310P (presmoke)' || 'Nightly-310P (scheduled)') }}
 
 on:
   workflow_dispatch:
@@ -225,12 +226,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_branch }}
+          sparse-checkout: .github
 
       - name: Checkout PR code
         if: github.event_name == 'workflow_dispatch' && inputs.vllm_ascend_ref != ''
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           sparse-checkout: .github/workflows/configs/
           path: ./pr
@@ -238,6 +242,7 @@ jobs:
       - name: Checkout profiling tools
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.sha }}
           path: profile-source
           sparse-checkout: tools/profiling

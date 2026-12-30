@@ -59,12 +59,12 @@ Final output dtypes are unchanged: quantized output is INT8 with FP32 scales, an
 
 ## Test Cases
 
-[`test_swiglu_quant.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py) covers:
+[`test_swiglu_quant.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_swiglu_quant.py) covers:
 
 - Quantized and non-quantized correctness across FP16 and BF16 in both cumsum and count modes, including MoE-routed shapes, non-16-aligned widths, and W8A8 AllGather caller contracts.
 - Wide intermediate widths (`HALF_COLS = 12288 > 8192`) exercising the 2-pass UB-safe fallback for both `need_quant=True` and `need_quant=False`.
 - All-zero rows (`scale == 0` guard), strided 1D `group_list[::2]` views (both cumsum and count modes), empty inputs (`S == 0`), and invalid metadata validation.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_swiglu_quant.py
 ```

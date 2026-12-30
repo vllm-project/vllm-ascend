@@ -73,6 +73,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           # Selection needs both Git histories; image planning uses the checked-out head.
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -151,7 +152,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            .github/**
+            tests/e2e/doctests/**
+            docs/source/getting_started/**
+            mkdocs.yml
+          sparse-checkout-cone-mode: false
 
       - name: Show test environment
         run: |
@@ -184,7 +192,15 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          sparse-checkout: |
+            .github/**
+            tests/e2e/doctests/**
+            docs/source/getting_started/**
+            mkdocs.yml
+            csrc/scripts/build_cache.py
+          sparse-checkout-cone-mode: false
 
       - name: Show test environment
         run: |

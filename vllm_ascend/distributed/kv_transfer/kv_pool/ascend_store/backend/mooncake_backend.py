@@ -14,6 +14,7 @@ from mooncake.store import ReplicateConfig  # type: ignore
 from vllm.config import ParallelConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
@@ -28,7 +29,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
     set_scheduler_device,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    with_mtp_layer_order_namespace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
@@ -312,7 +316,7 @@ class MooncakeBackend(Backend):
         cls,
         *,
         vllm_config: Any,
-        kv_cache_config: Any,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
@@ -362,6 +366,7 @@ class MooncakeBackend(Backend):
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
             namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
+        namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
@@ -370,9 +375,7 @@ class MooncakeBackend(Backend):
                 parallel.rank,
                 pp_size,
                 vllm_config.cache_config.block_size,
-                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
-                if kv_cache_config is not None
-                else [],
+                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups],
                 owner_stages,
             )
         if use_hybrid:

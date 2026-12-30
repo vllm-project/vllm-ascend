@@ -234,29 +234,24 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    if vllm_version_is("0.35.0"):
-        # The candidate keeps trackers separate. Main includes them in the
-        # Mamba cache views already held by self.kv_caches (vLLM #65510).
-        self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-            self.compilation_config.static_forward_context
-        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
-        if vllm_version_is("0.35.0"):
-            self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
-        else:
-            self.kv_connector = upstream.get_kv_connector(
-                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
-            )
-        # vLLM main carries routed-experts output through the AuxOutput
-        # connector, which the V2 NPUModelRunner relies on via super().
-        if self.vllm_config.aux_output_config.enabled:
-            if self.aux_output_connector is None:
-                self.aux_output_connector = upstream.get_aux_output_connector(  # type: ignore[call-arg]
-                    self.model, self.vllm_config
-                )
-            self.aux_output_connector.initialize_output_storage(kv_cache_config)
+        self.kv_connector = upstream.get_kv_connector(
+            self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+        )
+        # v0.36.0 hands the routed-experts AuxOutput connector back to the
+        # caller, which the V2 NPUModelRunner then initializes itself. Main
+        # attaches it to the runner and only reports whether it exists.
+        if vllm_version_is("0.36.0"):
+            if self.vllm_config.aux_output_config.enabled:
+                if self.aux_output_connector is None:
+                    self.aux_output_connector = upstream.get_aux_output_connector(  # type: ignore[call-arg]
+                        self.model, self.vllm_config
+                    )
+                self.aux_output_connector.initialize_output_storage(kv_cache_config)
+        elif (connector := upstream.attach_aux_output_connector(self)) is not None:  # type: ignore[attr-defined]
+            connector.initialize_output_storage(kv_cache_config)
 
 
 upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace

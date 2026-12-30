@@ -5,6 +5,7 @@
 #include <torch_npu/csrc/framework/OpCommand.h>
 #include <torch_npu/csrc/npu/Module.h>
 #include "acl/acl_base_rt.h"
+#include "moe/hc_post_pre_norm/op_kernel/hc_post_pre_norm_config.h"
 #include "utils.h"
 #include "attention/fast_concat_qkv_beta/fast_concat_qkv_beta_torch_adpt.h"
 #include "attention/fused_transpose_gated_rmsnorm/fused_transpose_gated_rmsnorm_torch_adpt.h"
@@ -351,6 +352,38 @@ std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_meta(
     auto lse = at::empty_symint(lse_shape,
                                 q.options().dtype(at::kFloat).device(c10::kMeta));
     return {output, lse};
+}
+
+std::tuple<at::Tensor, at::Tensor> npu_sparse_flash_mla_int8_kv_meta(
+    const at::Tensor &q,
+    const c10::optional<at::Tensor> &ori_kv,
+    const c10::optional<at::Tensor> &cmp_kv,
+    const c10::optional<at::Tensor> &ori_sparse_indices,
+    const c10::optional<at::Tensor> &cmp_sparse_indices,
+    const c10::optional<at::Tensor> &ori_block_table,
+    const c10::optional<at::Tensor> &cmp_block_table,
+    const c10::optional<at::Tensor> &cu_seqlens_q,
+    const c10::optional<at::Tensor> &cu_seqlens_ori_kv,
+    const c10::optional<at::Tensor> &cu_seqlens_cmp_kv,
+    const c10::optional<at::Tensor> &seqused_q,
+    const c10::optional<at::Tensor> &seqused_ori_kv,
+    const c10::optional<at::Tensor> &seqused_cmp_kv,
+    const c10::optional<at::Tensor> &cmp_residual_kv,
+    const c10::optional<at::Tensor> &ori_topk_length,
+    const c10::optional<at::Tensor> &cmp_topk_length,
+    const c10::optional<at::Tensor> &sinks,
+    const c10::optional<at::Tensor> &metadata,
+    double softmax_scale, int64_t cmp_ratio, int64_t ori_mask_mode,
+    int64_t cmp_mask_mode, int64_t ori_win_left, int64_t ori_win_right,
+    c10::string_view layout_q, c10::string_view layout_kv,
+    int64_t topk_value_mode, bool return_softmax_lse)
+{
+    return npu_sparse_flash_mla_meta(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+                                    ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
+                                    cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
+                                    cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata, softmax_scale,
+                                    cmp_ratio, ori_mask_mode, cmp_mask_mode, ori_win_left, ori_win_right,
+                                    layout_q, layout_kv, topk_value_mode, return_softmax_lse);
 }
 
 at::Tensor npu_hy4_kv_quant_sparse_flash_attention_meta(
@@ -1070,6 +1103,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_pre_v3_meta(
     return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag, pre);
 }
 
+std::tuple<at::Tensor, c10::optional<at::Tensor>, at::Tensor, at::Tensor, at::Tensor, at::Tensor> npu_hc_post_pre_norm_meta(
+    const at::Tensor& attn_out, const at::Tensor& residual, const at::Tensor& attn_post,
+    const at::Tensor& attn_comb, const at::Tensor& attn_pre, const at::Tensor& ffn_hc_fn,
+    const at::Tensor& ffn_hc_scale, const at::Tensor& ffn_hc_base, const at::Tensor& ffn_norm_weight,
+    int64_t hc_sinkhorn_iters, double hc_eps, double hc_norm_eps, double ffn_norm_eps, bool return_fp32)
+{
+    constexpr auto hc_mult = HcPostPreNorm::kHcMult;
+    auto [y, post, comb] = construct_hc_pre_output_tensor(residual, hc_mult);
+    auto pre = construct_hc_pre_pre_output_tensor(residual, hc_mult);
+    auto new_residual = at::empty_symint(residual.sym_sizes(), residual.options());
+    c10::optional<at::Tensor> y_fp32;
+    if (return_fp32) {
+        y_fp32 = at::empty_symint(y.sym_sizes(), y.options().dtype(at::kFloat));
+    }
+    return {y, y_fp32, new_residual, post, comb, pre};
+}
+
 void inplace_partial_rotary_mul_meta(
     at::Tensor &x,
     const at::Tensor &r1,
@@ -1659,7 +1709,8 @@ std::tuple<at::Tensor, at::Tensor> gmm_swiglu_oai_mx_quant_meta(
     TORCH_CHECK(!weight.empty(), "weight must not be empty");
     bool fp4 = x.scalar_type() == at::ScalarType::Float4_e2m1fn_x2 || x.scalar_type() == at::kByte;
     auto m = x.sym_size(0);
-    auto n = weight[0].sym_size(fp4 ? 1 : 2);
+    // MXFP8 uses [E, K, N] or a list of [K, N]. Packed MXFP4 uses [E, N, K/2].
+    auto n = weight[0].sym_size(fp4 ? -2 : -1);
     c10::SymDimVector output_shape = {m, n / (fp4 ? 4 : 2)};
     c10::SymDimVector scale_shape = {m, n / 128, 2};
     auto output = at::empty_symint(output_shape, x.options().dtype(fp4 ? at::kByte : at::ScalarType::Float8_e4m3fn));
@@ -1750,6 +1801,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
+    ops.impl("npu_sparse_flash_mla_int8_kv", &vllm_ascend::meta::npu_sparse_flash_mla_int8_kv_meta);
     ops.impl("npu_hy4_kv_quant_sparse_flash_attention", &vllm_ascend::meta::npu_hy4_kv_quant_sparse_flash_attention_meta);
     ops.impl("npu_kv_quant_sparse_flash_attention_vllm",
              &vllm_ascend::meta::npu_kv_quant_sparse_flash_attention_vllm_meta);
@@ -1784,6 +1836,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("npu_hc_post", &vllm_ascend::meta::npu_hc_post_meta);
     ops.impl("npu_hc_pre_v2", &vllm_ascend::meta::npu_hc_pre_meta);
     ops.impl("npu_hc_pre_v3", &vllm_ascend::meta::npu_hc_pre_v3_meta);
+    ops.impl("npu_hc_post_pre_norm", &vllm_ascend::meta::npu_hc_post_pre_norm_meta);
     ops.impl("inplace_partial_rotary_mul", &vllm_ascend::meta::inplace_partial_rotary_mul_meta);
     ops.impl("npu_rms_norm_dynamic_quant", &vllm_ascend::meta::npu_rms_norm_dynamic_quant_meta);
     ops.impl("kv_compress_epilog_v2", &vllm_ascend::meta::kv_compress_epilog_v2_meta);

@@ -17,7 +17,6 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -30,14 +29,34 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import (
+    is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+
+    @dataclass(frozen=True, slots=True)
+    class RankSegment:
+        """Global and rank-local row ranges consumed by DSA and Qwen4 PLE."""
+
+        global_batch_req_idx: int
+        global_batch_slice: slice
+        rank_local_batch_slice: slice
+
+        @property
+        def num_tokens(self) -> int:
+            return self.global_batch_slice.stop - self.global_batch_slice.start
+else:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment
+
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -66,6 +85,8 @@ class AscendPCPAttentionContext:
     local_request_state_indices: torch.Tensor | None = None
     # CPU slices before padding, in the exact order used to partition this step.
     segments_by_rank: list[list[RankSegment]] | None = None
+    # True when each scheduled token belongs to exactly one PCP rank.
+    has_unique_rows: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -170,6 +191,7 @@ class AscendPCPManager(PCPManager):
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
         self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._num_assigned_tokens = 0
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -228,25 +250,27 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
-    # classification, dispatch sizing, and PCP partitioning overrides
-    # once all supported vLLM versions provide equivalent behavior.
+    # TODO(vllm-project/vllm#69512): Remove the local classification and mask
+    # handoff once all supported versions use the same one-token rule for
+    # dispatch and partitioning with both sharded and replicated PCP decode.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify cached one-token prompt tails as PCP decode work.
+        """Run one-token prompt extensions with a computed prefix as PCP decode.
 
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend, without making a fresh one-token prompt use decode.
-        This classification only applies to PCP-only decode request sharding.
+        Keep the prefill lifecycle intact. PCP-only assigns each decode to one
+        rank, while PCP+DCP replicates it so every rank sees the full query.
+        A PD consumer can also recompute a single token without a cached prefix.
         """
-        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
+        if batch_state is None or not batch_state.has_prefill:
             return batch_state
+        pd_recompute = self.dcp_world_size > 1 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
 
         num_new_tokens = batch_state.num_scheduled_tokens
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
         if num_draft_tokens is not None:
             num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
+        one_token_ext = num_new_tokens == 1
+        if not pd_recompute:
+            one_token_ext &= batch_state.num_computed_prefill_tokens_np > 0
         prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
         if not prefill_runs_as_decode.any():
             return batch_state
@@ -264,52 +288,15 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
-    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
+    # TODO: Remove this override once all supported vLLM versions handle
+    # empty PCP chunks without replicating prefills under DCP.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
-        if self.dcp_world_size <= 1:
-            return super().replicated_requests(num_scheduled_tokens, is_prefilling)
-
-        pcp_size = self.pcp_world_size
-        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
-        # Below 3P tokens, only a length of 2P gives every rank a full head
-        # chunk and at least one tail token.
-        lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
-        return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
-
-    def _iter_rank_chunks(
-        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
-    ) -> Iterator[tuple[int, int, int]]:
-        if self.dcp_world_size <= 1:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-            return
-
-        pcp_size = self.pcp_world_size
-        num_chunks = 2 * pcp_size
-        tail_index = pcp_size - 1 - rank
-        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        for req_idx, num_tokens in enumerate(num_scheduled_tokens):
-            query_len = int(num_tokens)
-            if query_len == 0:
-                continue
-            if replicated[req_idx]:
-                yield req_idx, 0, query_len
-                continue
-
-            head_len = (query_len + num_chunks - 1) // num_chunks
-            yield req_idx, rank * head_len, head_len
-            if (num_chunks - 1) * head_len < query_len:
-                # All fixed-width chunks exist. Keep the original DualChunkSwap layout.
-                tail_offset = (pcp_size + tail_index) * head_len
-                tail_len = min(head_len, query_len - tail_offset)
-            else:
-                # Balance only the tails. Each rank keeps a full head so sparse
-                # attention charges the same two head-width chunks on every rank.
-                heads_end = pcp_size * head_len
-                tail_width, extra = divmod(query_len - heads_end, pcp_size)
-                tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
-                tail_len = tail_width + int(tail_index < extra)
-            yield req_idx, tail_offset, tail_len
+        # Upstream replicates short prefills because empty chunks can give
+        # the sparse MLA indexer different local row counts and DCP gather
+        # plans across ranks. Ascend plans KV gathers from the global batch,
+        # so even ranks with no local queries participate. Only decode needs
+        # replicated queries.
+        return ~np.asarray(is_prefilling, dtype=np.bool_)
 
     def get_num_tokens_for_dispatch(
         self,
@@ -380,9 +367,41 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
-    def _build_batch_layout(self, *args, **kwargs):
-        segments, counts = super()._build_batch_layout(*args, **kwargs)
-        self._segments_by_rank = segments
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ):
+        if not vllm_version_is("0.36.0"):
+            # Main sizes hidden_restore_idx from the last offset. Ascend graph
+            # padding extends the offsets beyond the requests being partitioned.
+            query_start_loc_np = query_start_loc_np[: len(num_scheduled_tokens) + 1]
+        segments, counts = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
+        if vllm_version_is("0.36.0"):
+            self._segments_by_rank = segments
+        else:
+            # Main returns request-relative QuerySegments. Keep their exact order
+            # for upstream partition_batch, and expose absolute slices only to Ascend.
+            self._segments_by_rank = []
+            for rank_segments in segments:
+                local_start = 0
+                rows = []
+                for segment in rank_segments:
+                    req = segment.request_index
+                    start = int(query_start_loc_np[req]) + segment.offset
+                    length = segment.length
+                    rows.append(
+                        RankSegment(req, slice(start, start + length), slice(local_start, local_start + length))
+                    )
+                    local_start += length
+                self._segments_by_rank.append(rows)
+        # Upstream counts include replicated rows but exclude rank padding.
+        self._num_assigned_tokens = sum(counts)
         return segments, counts
 
     def partition_batch(
@@ -406,6 +425,14 @@ class AscendPCPManager(PCPManager):
             )
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
+        if vllm_version_is("0.36.0"):
+            # v0.36.0's upstream partition_batch resets the local draft metadata;
+            # main keeps the target verification width on every PCP rank.
+            local_batch = replace(  # type: ignore[call-arg]
+                local_batch,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                num_draft_tokens_per_req=input_batch.num_draft_tokens_per_req,
+            )
         self._global_batch = input_batch
 
         if prefill_runs_as_decode is not None:
@@ -755,6 +782,8 @@ class AscendPCPManager(PCPManager):
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
         return AscendPCPAttentionContext(
             global_batch=global_batch,
+            # Match the shared local indices when graph capacity caps the batch at one rank's width.
+            has_unique_rows=global_batch.num_tokens > input_batch.num_tokens_after_padding,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
@@ -818,6 +847,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
+            has_unique_rows=self._num_assigned_tokens == global_batch.num_tokens,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,

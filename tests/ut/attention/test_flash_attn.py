@@ -23,7 +23,6 @@ from vllm_ascend.attention.fa_v1 import (
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -632,7 +631,7 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
     getter = getattr(layer, getter_name)
     allocation = getter(config)
     original = allocation.spec
-    upstream_drops_padding = not vllm_version_is("0.35.0") and is_draft and window is not None
+    upstream_drops_padding = is_draft and window is not None
     if upstream_drops_padding:
         assert original.page_size_padded is None
     incompatible = window is not None and padding_kind == "undersized"

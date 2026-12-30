@@ -72,6 +72,13 @@ from vllm_ascend.worker.v2.pcp_manager import (
     AscendPCPManager,
 )
 
+
+@pytest.fixture(autouse=True)
+def _default_indexer_dtype():
+    with patch("vllm_ascend.attention.dsa_v1.get_indexer_kv_format", return_value="fp8"):
+        yield
+
+
 _DSA_C_ASCEND_OPS = (
     "npu_sparse_attn_sharedkv",
     "npu_sparse_attn_sharedkv_metadata",
@@ -272,7 +279,7 @@ def _make_vllm_config(num_speculative_tokens: int | None = None) -> SimpleNamesp
                 speculator_config=SimpleNamespace(num_scheduled_spec_tokens=num_speculative_tokens),
             )
         ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE, static_forward_context={}),
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
     )
 
@@ -284,6 +291,12 @@ def _make_kv_cache_spec(compressor_ratio: int) -> SimpleNamespace:
         block_size=physical_block_size * logical_compress_ratio,
         num_states=physical_block_size,
         tokens_per_state=compressor_ratio,
+        # Indexer cache geometry the QLI metadata builder resolves its
+        # quantization mode from (fp8 on A5 here).
+        dtype=torch.float8_e4m3fn,
+        scale_dtype=torch.float32,
+        scale_dim=1,
+        head_size=128,
     )
 
 
@@ -334,7 +347,13 @@ def test_sas_metadata_buffers_match_selected_operator(
     assert builder.sas_metadata_buffer.numel() == expected_sas_size
     assert len(builder.spec_sas_metadata) == 3
     assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
-    assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
+    with patch.object(
+        torch.npu,
+        "get_device_properties",
+        return_value=SimpleNamespace(cube_core_num=48, vector_core_num=96),
+    ):
+        expected_qli_size = DeviceOperator.get_dsa_lightning_indexer_metadata_buffer_size(torch.device("cpu"))
+    assert builder.qli_metadata_buffer.numel() == expected_qli_size
 
 
 @pytest.mark.parametrize(("configured_tokens", "draft_steps"), [(16, 0), (5, 5)])
@@ -507,6 +526,7 @@ def test_build_req_metadata_defers_device_work_to_fixed_buffers(
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=3,
+        slot_mapping=torch.arange(3, dtype=torch.int32),
         positions=torch.arange(3),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -567,6 +587,7 @@ def test_full_graph_compressor_metadata_uses_capture_bucket_extent():
     common_attn_metadata = SimpleNamespace(
         num_reqs=4,
         num_input_tokens=4,
+        slot_mapping=torch.arange(4, dtype=torch.int32),
         positions=torch.arange(4),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -614,7 +635,7 @@ def test_qli_lengths_refresh_for_each_builder_when_metadata_is_reused():
     """Packed cache groups share tiling metadata, but own their length buffers."""
     builders = [_make_builder(), _make_builder()]
     addresses = [(b.qli_seqused_k.data_ptr(), b.qli_cmp_residual_k.data_ptr()) for b in builders]
-    generated_metadata = torch.arange(QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+    generated_metadata = torch.arange(builders[0].qli_metadata_buffer.numel(), dtype=torch.int32)
 
     with patch.object(
         torch.ops._C_ascend,
@@ -831,6 +852,7 @@ def test_build_req_metadata_uses_execution_window_for_sas(deferred: bool, causal
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(seq_len - 5, seq_len),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -911,6 +933,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
         num_reqs=1,
         num_actual_tokens=count,
         num_input_tokens=count,
+        slot_mapping=torch.tensor(
+            [4 * builder.storage_block_size + 7, -1, 8 * builder.storage_block_size], dtype=torch.int32
+        ),
         seq_lens=lengths,
         block_table_tensor=torch.tensor([[4, 8]], dtype=torch.int32),
         query_start_loc=torch.tensor([0, count], dtype=torch.int32),
@@ -930,8 +955,9 @@ def test_build_reuses_batched_slot_values_in_persistent_buffer():
     )
     builder._build_sas_metadata = MagicMock()
     with patch("vllm_ascend.attention.dsa_v1.get_dsa_attn_kv_plan") as plan:
-        builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
+        metadata = builder.build(0, common, common_ratio_to_sas_metadata=shared, formatted_slot_mapping=expected)
     plan.assert_not_called()
+    assert metadata.req_metadata.raw_slot_mapping.data_ptr() == common.slot_mapping.data_ptr()
     assert builder.slot_mapping.data_ptr() == pointer
     torch.testing.assert_close(builder.slot_mapping[:count], expected, rtol=0, atol=0)
     expected.zero_()
@@ -949,6 +975,7 @@ def test_build_req_metadata_preserves_zero_max_sequence_lengths():
     common_attn_metadata = SimpleNamespace(
         num_reqs=2,
         num_input_tokens=0,
+        slot_mapping=torch.empty(0, dtype=torch.int32),
         positions=torch.empty(0, dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -987,6 +1014,7 @@ def test_build_req_metadata_clears_graph_padding_rows():
     common_attn_metadata = SimpleNamespace(
         num_reqs=3,
         num_input_tokens=2,
+        slot_mapping=torch.arange(2, dtype=torch.int32),
         positions=torch.tensor([0, 1], dtype=torch.int64),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -3199,6 +3227,7 @@ def test_dspark_compressed_tq_metadata_keeps_full_context(use_tq, ratio, deferre
     common = SimpleNamespace(
         num_reqs=1,
         num_input_tokens=5,
+        slot_mapping=torch.arange(5, dtype=torch.int32),
         positions=torch.arange(256, 261),
         query_start_loc=query_start_loc,
         query_start_loc_cpu=query_start_loc,
@@ -3280,6 +3309,7 @@ def test_adaptive_query_bound_reaches_metadata(adaptive, prefill_tokens, expecte
     common = SimpleNamespace(
         num_reqs=len(cpu_lengths),
         num_input_tokens=builder.num_actual_tokens,
+        slot_mapping=torch.arange(builder.num_actual_tokens, dtype=torch.int32),
         positions=torch.arange(builder.num_actual_tokens),
         query_start_loc_cpu=torch.tensor([0] + cpu_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),
         query_start_loc=torch.tensor([0] + device_lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32),
