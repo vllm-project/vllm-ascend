@@ -49,3 +49,14 @@ def test_gather_graph_replay_observes_changed_history_mask_and_poison():
     expected[0] = 9.0
     expected[1] = 0.0
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+def test_gather_bfloat16_pages_directly_into_fp32():
+    # One padded head between pages models the storage gap in the state pool.
+    state = torch.randn(5, 9, 128, 128, device="npu", dtype=torch.bfloat16)[:, :8]
+    indices = torch.tensor([4, -1, 2, 9], dtype=torch.int32, device="npu")
+    mask = torch.tensor([True, False, True, False], device="npu")
+    result = gather_initial_states(state, indices, mask, output_dtype=torch.float32)
+    expected = gather_initial_states(state, indices, mask).float()
+    assert result.is_contiguous() and result.dtype == torch.float32
+    torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0)
