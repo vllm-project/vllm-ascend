@@ -61,7 +61,7 @@ There is no new standalone warmup registration in this file. Use the same public
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons. Floating arithmetic uses that test's independent reference and explicit tolerance. The A5 candidate regression varies the batch size at a fixed query width and checks that the mask kernel reuses the same compiled object.
+The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons. Floating arithmetic uses that test's independent reference and explicit tolerance. The A5 regression varies the batch size at a fixed query width and checks that the mask kernel returns the same compiled artifact hash across launches.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
