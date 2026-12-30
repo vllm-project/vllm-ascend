@@ -70,8 +70,6 @@ def validate_kv_interleave(model_config: ModelConfig, interleave: int) -> None:
 
 
 def validate_producer_dcp_cache_layout(config: VllmConfig) -> None:
-    if not uses_a5_packed_cache():
-        raise ValueError("V4.1 producer DCP requires the A5 packed cache layout.")
     if config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
         raise ValueError("V4.1 producer DCP is incompatible with the FlashMLA backend.")
     # V4.1 producer DCP shards long-context/index pages while keeping SWA
@@ -212,6 +210,14 @@ def is_deepseek_v41_cache(
     else:
         specs = (spec for group in configs_or_groups for spec in group.kv_cache_specs.values())
     return any(isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v41" for spec in specs)
+
+
+def is_replicated_v41_swa(group: KVCacheGroup) -> bool:
+    """Check every layer because a draft may use a different window layout."""
+    return not group.dcp_sharded and all(
+        isinstance(spec, AscendSlidingWindowMLASpec) and spec.model_version == "deepseek_v41"
+        for spec in group.kv_cache_specs.values()
+    )
 
 
 def _layer_number(name):

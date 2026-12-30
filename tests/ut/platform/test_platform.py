@@ -642,14 +642,15 @@ def _layerwise_pd_transfer_config(
     )
 
 
+@pytest.mark.parametrize("packed", [True, False])
 @pytest.mark.parametrize(
     "pp,eager,speculation,valid",
     [(1, True, False, True), (2, True, False, False), (1, False, False, True), (1, True, True, True)],
 )
-def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, monkeypatch):
+def test_validate_target_dcp_config_v41_producer(pp, eager, speculation, valid, packed, monkeypatch):
     from vllm_ascend.models.deepseek_v41 import cache_config
 
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: True)
+    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: packed)
     monkeypatch.setattr(envs_vllm, "VLLM_KV_CACHE_LAYOUT", None)
     config = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -791,14 +792,6 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     assert layerwise_cp_layout_digest(worker, kv_cache, [256]) == scheduler_digest
     worker.model_config.code_revision = "another-revision"
     assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest
-
-
-def test_v41_producer_dcp_requires_packed_cache(monkeypatch):
-    from vllm_ascend.models.deepseek_v41 import cache_config
-
-    monkeypatch.setattr(cache_config, "uses_a5_packed_cache", lambda: False)
-    with pytest.raises(ValueError, match="A5 packed"):
-        cache_config.validate_producer_dcp_cache_layout(_dcp_kv_transfer_config("MooncakeConnectorV2"))
 
 
 @pytest.mark.parametrize("interleave,valid", [(None, True), (1, False), (64, False), (128, True)])
