@@ -34,6 +34,8 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.utils import DeferredDraftSeqLens
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -58,6 +60,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
     _speculator_name = "DSpark"
+    _defer_draft_lens = False
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
@@ -261,7 +264,25 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
                 self.attn_groups
             )
+            self._defer_draft_lens = self._can_defer_draft_lens()
             install_ascend_dflash_input_preparation()
+
+    def _can_defer_draft_lens(self) -> bool:
+        if self.attn_architecture != "MLA" or set(self.attn_backends.values()) != {AscendMLABackend}:
+            return False
+        if (
+            self.use_dcp
+            or self.vllm_config.parallel_config.prefill_context_parallel_size > 1
+            or self.use_flashmla
+            or self.use_a3_mla_sink
+        ):
+            return False
+        architectures = getattr(self.draft_model_config.hf_config, "architectures", None) or ()
+        # Nested DSpark checkpoints can be normalized to the Qwen draft alias.
+        return "Glm5DSparkForCausalLM" in architectures or (
+            getattr(self.vllm_config.model_config.hf_text_config, "model_type", None) == "glm_moe_dsa"
+            and any(name in ("DSparkDraftModel", "Qwen3DSparkModel") for name in architectures)
+        )
 
     def _prepare_draft_dcp_metadata_inputs(self, num_reqs: int, num_reqs_padded: int) -> torch.Tensor | None:
         needs_host_lengths = not self.use_flashmla if self.attn_architecture == "MLA" else self.use_dcp
@@ -287,7 +308,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         num_tokens = batch_desc.num_tokens if batch_desc.cg_mode == CUDAGraphMode.FULL else int(query_start_loc_np[-1])
         # Preserve pre-refactor behavior: prepare draft lengths and attention state
         # in every mode for GQA and MLA, but only for FULL replay on sparse backends.
-        if self.attn_architecture in ("GQA", "MLA") or batch_desc.cg_mode == CUDAGraphMode.FULL:
+        deferred = None
+        if (
+            self._defer_draft_lens
+            and batch_desc.cg_mode in (CUDAGraphMode.NONE, CUDAGraphMode.FULL)
+            and num_reqs > 0
+            and dcp_local_seq_lens is None
+        ):
+            deferred = DeferredDraftSeqLens(self.input_buffers.seq_lens, num_reqs, num_reqs_padded)
+            seq_lens_cpu = None
+            attn_state = AscendAttentionState.ChunkedPrefill
+        elif self.attn_architecture in ("GQA", "MLA") or batch_desc.cg_mode == CUDAGraphMode.FULL:
             seq_lens_cpu = self._prepare_draft_dcp_metadata_inputs(num_reqs, num_reqs_padded)
             attn_state = AscendAttentionState.ChunkedPrefill
         else:
@@ -301,6 +332,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 self.input_buffers.positions,
                 num_tokens,
                 seq_lens_cpu=seq_lens_cpu,
+                deferred_draft_lens=deferred,
                 attn_state=attn_state,
                 parallel_config=self.attn_vllm_config.parallel_config,
                 transform_model_metadata=transform_model_metadata,

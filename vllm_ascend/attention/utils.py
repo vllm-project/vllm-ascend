@@ -438,6 +438,25 @@ def is_pcp_enabled(vllm_config: VllmConfig | None = None) -> bool:
     return vllm_config.parallel_config.prefill_context_parallel_size > 1 and not is_replicated_draft_model_tag()
 
 
+class DeferredDraftSeqLens:
+    """One rejection-adjusted D2H transfer shared by a draft step's MLA groups."""
+
+    def __init__(self, lengths: torch.Tensor, num_reqs: int, num_reqs_padded: int):
+        # Keep each batch's destination alive independently. Unused device
+        # rows may still contain lengths from a larger, earlier batch.
+        self.host = torch.zeros(num_reqs_padded, dtype=torch.int32, device="cpu", pin_memory=True)
+        self._ready = torch.npu.Event()
+        self.host[:num_reqs].copy_(lengths[:num_reqs], non_blocking=True)
+        self._ready.record()
+        self._values: list[int] | None = None
+
+    def resolve(self) -> list[int]:
+        if self._values is None:
+            self._ready.synchronize()
+            self._values = self.host.tolist()
+        return self._values
+
+
 @dataclass
 class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     """
@@ -450,6 +469,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # CPU tensor of sequence lengths for host-side operations.
     # E.g., tensor([128, 256, 64]) for 3 requests with different seq lengths.
     seq_lens_cpu: torch.Tensor = None
+    deferred_draft_lens: DeferredDraftSeqLens | None = None
 
     # Host mirror of this cache group's block table, including padded rows.
 
