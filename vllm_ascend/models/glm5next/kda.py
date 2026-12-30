@@ -272,13 +272,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
         super().__init__(config, vllm_config, prefix)
 
-        def projection_config(name: str):
-            # Keep KDA projections in BF16 unless ModelSlim explicitly quantizes them with HiF8.
-            has_recipe = getattr(self.quant_config, "has_glm5_kda_hif8_recipe", None)
-            if callable(has_recipe) and has_recipe(f"{prefix}.{name}"):
-                return self.quant_config
-            return None
-
         if config.linear_head_dim != 128 or vllm_config.model_config.dtype != torch.bfloat16:
             raise ValueError("GLM AscendC KDA requires BF16 activations and head_dim=128.")
         num_spec = vllm_config.speculative_config.num_speculative_tokens if vllm_config.speculative_config else 0
@@ -334,7 +327,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             use_pcp_head_sharding=self.use_pcp_head_sharding,
             tp_group=iproj_group,
             bias=False,
-            quant_config=projection_config("in_proj_qkvbfg_a"),
+            quant_config=self.quant_config,
             prefix=f"{prefix}.in_proj_qkvbfg_a",
         )
 
@@ -342,7 +335,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.head_dim,
             projection_size,
             bias=False,
-            quant_config=projection_config("f_b_proj"),
+            quant_config=self.quant_config,
             prefix=f"{prefix}.f_b_proj",
         )
         self.dt_bias = nn.Parameter(torch.empty(divide(projection_size, self.tp_size), dtype=torch.float32))
@@ -387,7 +380,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.head_dim,
             projection_size,
             bias=False,
-            quant_config=projection_config("g_b_proj"),
+            quant_config=self.quant_config,
             prefix=f"{prefix}.g_b_proj",
         )
         # FLA imports can initialize an NPU context through capability queries.

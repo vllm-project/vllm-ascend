@@ -771,27 +771,6 @@ class AscendModelSlimConfig(QuantizationConfig):
         # Missing descriptions retain the ordinary packed-layer validation.
         return None not in quant_types and quant_types[0] == quant_types[1] and quant_types[0] != quant_types[2]
 
-    def has_glm5_kda_hif8_recipe(self, prefix: str) -> bool:
-        """Validate only KDA linears that explicitly opt into HiF8."""
-        parent, _, leaf = prefix.rpartition(".")
-        shards = self.packed_modules_mapping.get(leaf, [leaf])
-        recipes = {}
-        for shard in shards:
-            name = self.quant_prefix_mapper("glm5_next", f"{parent}.{shard}")
-            key = _find_quant_description_key(self.quant_description, name)
-            recipes[name] = self.quant_description[key] if key is not None else None
-
-        # Legacy descriptions can omit BF16 shards or use unrelated recipes.
-        if "W8A8_HIF8" not in recipes.values():
-            return False
-        # A packed HiF8 linear needs every shard, including the replicated gates.
-        for name, recipe in recipes.items():
-            if recipe is None:
-                raise KeyError(name + ".weight")
-        if any(recipe != "W8A8_HIF8" for recipe in recipes.values()):
-            raise ValueError(f"Inconsistent HiF8 quantization for {prefix}: {recipes}")
-        return True
-
     def _has_quant_weight(self, prefix: str) -> bool:
         if _find_quant_description_key(self.quant_description, prefix) is not None:
             return True
