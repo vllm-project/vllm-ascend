@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Gather the replicated IndexCache union into the ordinary DCP prefill layout.
+"""Schedule on-demand DCP prefill gathers for a replicated IndexCache.
 
 All ranks have the same request order, published TopK and compact dictionary,
 so each computes the same hit union and owner counts locally. A page needed by
@@ -12,7 +12,6 @@ changes the compact table or the indices consumed by SFA.
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,11 +21,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.triton_utils import HAS_TRITON
-from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
 from vllm_ascend.ascend_config import AscendConfig
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.context_parallel import sfa_dcp_transfer as transfer
 from vllm_ascend.attention.context_parallel.sfa_cp import (
     AscendSFADCPImpl,
     AscendSFADCPMetadata,
@@ -34,8 +33,6 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_replicated_draft_model_tag
-from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
@@ -44,19 +41,8 @@ from vllm_ascend.utils import (
 )
 
 _SUPPORTED_DCP_SIZES = (2, 4, 8)
-_BLOCK = 128
 _MAX_TOPK = 4096
 _MAX_FIELD_WIDTH = 1024
-_SPLIT_WIDTHS = (512, 64)
-_MAIN_ROPE_RATIO = _SPLIT_WIDTHS[0] // _SPLIT_WIDTHS[1]
-# Keep small Selected transfers on Triton and cap their BF16 RoPE copy at 64 MiB.
-_MIN_SK_ROWS = 14 * 1024
-_MAX_SK_ROWS = 64 * 1024
-# A Full page has eight groups of 16 rows. Limit the DCP8 RoPE copy to 10 MiB.
-_FULL_SK_GROUP = 16
-_MAX_FULL_SK_PAGES = 80
-_MIN_ALIGNED_ROWS = 16384
-_MAX_POOL_BYTES = 1 << 30
 _INT32_MAX = torch.iinfo(torch.int32).max
 
 
@@ -87,7 +73,7 @@ def can_use_on_demand(builder: AscendSFADCPMetadataBuilder) -> bool:
         device.type != "npu"
         or builder.dcp_size not in _SUPPORTED_DCP_SIZES
         or builder.dcp_size != builder.vllm_config.parallel_config.decode_context_parallel_size
-        or builder.kernel_block_size != _BLOCK
+        or builder.kernel_block_size != transfer.BLOCK_SIZE
         or builder.nope
         or not HAS_TRITON
     ):
@@ -405,269 +391,9 @@ def _full_pages(
     # dictionary. Stale tail columns can contain live Selected page IDs.
     local = get_dcp_local_seq_lens(lengths, dcp_size, dcp_rank=0, cp_kv_cache_interleave_size=interleave)
     columns = torch.arange(table.shape[1], dtype=torch.int32, device=table.device)
-    valid = columns < ((local + _BLOCK - 1) // _BLOCK)[:, None]
+    valid = columns < ((local + transfer.BLOCK_SIZE - 1) // transfer.BLOCK_SIZE)[:, None]
     ids = torch.cat([table[i] for i in requests])
     return ids[torch.cat([valid[i] for i in requests])].unique()
-
-
-def _full_slots(indices: torch.Tensor, pages: int, owners: int, group: int) -> torch.Tensor:
-    # Each sender packs a subset, but the output retains the original owner pitch.
-    ranks = torch.arange(owners, dtype=torch.int32, device=indices.device)
-    addresses = ranks[:, None] * pages + indices.int()
-    offsets = torch.arange(_BLOCK // group, dtype=torch.int32, device=indices.device)
-    return (addresses.reshape(-1, 1) * (_BLOCK // group) + offsets).flatten()
-
-
-def _pad_main(dest: torch.Tensor, owners: int) -> torch.Tensor:
-    # Each owner's RoPE plane occupies R/8 Main rows (or row groups).
-    # Skip those addresses so SK can consume the wire without repacking Main.
-    rows = dest.numel() // owners
-    padded = dest.new_full((owners, rows + rows // _MAIN_ROPE_RATIO), -1)
-    padded[:, :rows].copy_(dest.view(owners, rows))
-    return padded
-
-
-@dataclass(slots=True)
-class FullPlan:
-    """Cache only the Full layouts used by this batch, independently of TopK publications."""
-
-    ids: torch.Tensor  # Physical pages to gather.
-    indices: torch.Tensor  # Their positions in the compact dictionary.
-    slots: torch.Tensor | None = None
-    grouped: tuple[torch.Tensor, torch.Tensor] | None = None
-
-
-def _gather_rows(max_hits: int) -> int:
-    if max_hits >= _MIN_ALIGNED_ROWS:
-        # CountAndScan counts each row at most once. Rounding up cannot exceed
-        # the owner's whole pages and adds at most 127 rows per sender.
-        return cdiv(max_hits, _BLOCK) * _BLOCK
-    # Even an empty union participates in the collective with -1 slots.
-    return max(1, max_hits)
-
-
-@dataclass(slots=True)
-class KVPlan:
-    """Only addresses survive across consecutive followers of one IndexCache."""
-
-    local: torch.Tensor
-    dest: torch.Tensor
-    live: int
-    main_dest: torch.Tensor | None = None
-
-
-@dataclass(slots=True)
-class PendingPlan:
-    """Device work and the pinned count copy for one TopK generation."""
-
-    mask: torch.Tensor
-    tile_ends: torch.Tensor
-    owner_totals: torch.Tensor
-    host_counts: torch.Tensor
-    event: Any
-    stream: Any
-
-    def wait(self) -> None:
-        if self.event is not None:
-            event, self.event = self.event, None
-            event.synchronize()
-
-    def finish(self, ids: torch.Tensor, rank: int, stream) -> KVPlan:
-        from vllm_ascend.ops.triton.dcp.sfa_on_demand import build_slots
-
-        self.wait()
-        if stream != self.stream:
-            # The count event covers the mask and tile ends. Retain their
-            # storage until the consuming stream has finished building slots.
-            self.mask.record_stream(stream)
-            self.tile_ends.record_stream(stream)
-        counts = self.host_counts.tolist()
-        rows = _gather_rows(max(counts))
-        local = self.mask.new_empty((rows,), dtype=torch.int64)
-        dest = self.mask.new_empty((self.mask.shape[0] * rows,))
-        build_slots(self.mask, self.tile_ends, ids, rank, local, dest)
-        return KVPlan(local, dest, counts[rank])
-
-
-class WireBufferPool:
-    """One same-stream send/receive pair, owned by a single metadata step."""
-
-    def __init__(self, dcp_size: int, max_bytes: int = _MAX_POOL_BYTES) -> None:
-        self.dcp_size = dcp_size
-        self.max_bytes = max_bytes
-        self.idle: tuple[torch.Tensor, torch.Tensor, Any] | None = None
-
-    def borrow(
-        self, rows: int, width: int, dtype: torch.dtype, device: torch.device, stream
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        entry, self.idle = self.idle, None
-        if entry is not None:
-            send, recv, previous = entry
-            if (
-                previous == stream
-                and send.device == device
-                and send.dtype == dtype
-                and send.shape[-1] == width
-                and send.shape[0] >= rows
-            ):
-                return send, recv
-            del send, recv, entry
-        send = torch.empty((rows, 1, width), device=device, dtype=dtype)
-        return send, send.new_empty((self.dcp_size * rows, 1, width))
-
-    def release(self, send: torch.Tensor, recv: torch.Tensor, stream) -> None:
-        # Keep the original allocations. A smaller intervening layer uses
-        # prefix views only for its collective and must not shrink capacity.
-        if send.nbytes + recv.nbytes <= self.max_bytes:
-            self.idle = (send, recv, stream)
-
-
-def _get_scatter_sk(device: torch.device) -> Callable | None:
-    # The builder already restricts on-demand transfers to A3. Use only a
-    # registered SK kernel: generic scatter need not skip negative indices.
-    if device.type != "npu" or not get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE):
-        return None
-    return getattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", None)
-
-
-class KVTransfer:
-    """A layer's HCCL buffers and handles, retained through the last consumer."""
-
-    def __init__(self, fields: tuple[torch.Tensor, ...], local_pages: int, pool: WireBufferPool, stream) -> None:
-        self.stream = stream
-        self.pool = pool
-        self.pages = pool.dcp_size * local_pages
-        self.device = fields[0].device
-        self.dtype = fields[0].dtype
-        self.widths = tuple(x.shape[-1] for x in fields)
-        self.field_major = self.widths == _SPLIT_WIDTHS
-        self.full_send: torch.Tensor | None = None
-        self.full_recv: torch.Tensor | None = None
-        self.full_plan: FullPlan
-        self._full_sk: Callable | None = None
-        self.full_work: torch.distributed.Work | None = None
-        self.work: torch.distributed.Work | None = None
-        self.send: torch.Tensor
-        self.recv: torch.Tensor
-        self.plan: KVPlan
-        self._selected_sk: Callable | None = None
-
-    def start_full(self, fields: tuple[torch.Tensor, ...], plan: FullPlan, group) -> None:
-        self.full_plan = plan
-        blocks = [x.index_select(0, plan.ids) for x in fields]
-        if self.field_major:
-            # Each owner sends all of its Main rows before its RoPE rows.
-            # Gather in 2D so the receive buffer is ND even for NCHW caches.
-            self.full_send = torch.cat([x.flatten() for x in blocks]).view(plan.ids.numel(), -1)
-        else:
-            self.full_send = torch.cat(blocks, dim=-1).contiguous()
-        self.full_recv, self.full_work = all_gather_async(self.full_send, group)
-        self._prepare_full(plan)
-
-    def _split_sk(self) -> Callable | None:
-        if self.pool.dcp_size == 8 and self.field_major and self.dtype == torch.bfloat16:
-            return _get_scatter_sk(self.device)
-        return None
-
-    def _prepare_full(self, plan: FullPlan) -> None:
-        owners = self.pool.dcp_size
-        pages = self.pages // owners
-        if 0 < plan.indices.numel() <= _MAX_FULL_SK_PAGES:
-            self._full_sk = self._split_sk()
-        if self._full_sk is not None:
-            if plan.grouped is None:
-                # Whole pages always contain an integral number of Main and RoPE groups.
-                dest = _full_slots(plan.indices, pages, owners, _FULL_SK_GROUP)
-                plan.grouped = (dest, _pad_main(dest, owners))
-        elif plan.slots is None:
-            plan.slots = _full_slots(plan.indices, pages, owners, 1)
-
-    def start_selected(self, fields: tuple[torch.Tensor, ...], plan: KVPlan, group) -> None:
-        from vllm_ascend.ops.triton.dcp.sfa_on_demand import copy_kv
-
-        self.plan = plan
-        rows = plan.local.numel()
-        self.send, self.recv = self.pool.borrow(rows, sum(self.widths), self.dtype, self.device, self.stream)
-        wire = self.send[:rows]
-        copy_kv(fields, plan.local, wire, pack=True, field_major=self.field_major, owners=1, live=plan.live)
-        _, self.work = all_gather_async(wire, group, output=self.recv[: plan.dest.numel()])
-        self._prepare_sk()
-
-    def _prepare_sk(self) -> None:
-        """Pad the Selected destinations once per plan while HCCL gathers the wire."""
-        rows = self.plan.local.numel()
-        if not _MIN_SK_ROWS <= rows <= _MAX_SK_ROWS or rows % _MAIN_ROPE_RATIO:
-            return
-        self._selected_sk = self._full_sk or self._split_sk()
-        if self._selected_sk is not None and self.plan.main_dest is None:
-            self.plan.main_dest = _pad_main(self.plan.dest, self.pool.dcp_size)
-
-    def finish(self, consumer, *, restore: bool = True) -> tuple[torch.Tensor, ...]:
-        # Work.wait() orders its calling stream. Both scatters must run there
-        # before the consumer reads the restored cache.
-        if consumer == self.stream:
-            return self._finish_on_launch_stream(restore)
-        with torch.npu.stream(self.stream):
-            fields = self._finish_on_launch_stream(restore)
-        consumer.wait_stream(self.stream)
-        return fields
-
-    def _restore_full(self, fields: tuple[torch.Tensor, ...], plan: FullPlan, wire: torch.Tensor) -> None:
-        if self._full_sk is not None:
-            assert plan.grouped is not None
-            self._scatter_split(self._full_sk, fields, wire, *plan.grouped, _FULL_SK_GROUP)
-        else:
-            assert plan.slots is not None
-            self._scatter_rows(fields, plan.slots, wire.view(-1, 1, sum(self.widths)))
-
-    def _restore_selected(self, fields: tuple[torch.Tensor, ...], wire: torch.Tensor) -> None:
-        if self._selected_sk is not None:
-            assert self.plan.main_dest is not None
-            self._scatter_split(self._selected_sk, fields, wire, self.plan.dest, self.plan.main_dest, 1)
-        else:
-            self._scatter_rows(fields, self.plan.dest, wire)
-
-    def _scatter_rows(self, fields: tuple[torch.Tensor, ...], slots: torch.Tensor, wire: torch.Tensor) -> None:
-        from vllm_ascend.ops.triton.dcp.sfa_on_demand import copy_kv
-
-        copy_kv(fields, slots, wire, pack=False, field_major=self.field_major, owners=self.pool.dcp_size)
-
-    def _scatter_split(
-        self,
-        op: Callable,
-        fields: tuple[torch.Tensor, ...],
-        wire: torch.Tensor,
-        dest: torch.Tensor,
-        main_dest: torch.Tensor,
-        group: int,
-    ) -> None:
-        # Both plans emit unique in-range INT32 indices or -1. The arch22 HP
-        # kernel skips negatives and widens each index before scaling by width.
-        main, rope = self.widths[0] * group, self.widths[1] * group
-        op(fields[0].view(-1, main), main_dest.view(-1, 1), wire.view(-1, main))
-        split = dest.numel() // self.pool.dcp_size * main
-        updates = wire.view(self.pool.dcp_size, -1)[:, split:].contiguous()
-        op(fields[1].view(-1, rope), dest.view(-1, 1), updates.view(-1, rope))
-
-    def _finish_on_launch_stream(self, restore: bool) -> tuple[torch.Tensor, ...]:
-        try:
-            if self.full_work is not None:
-                self.full_work.wait()
-            if not restore:
-                return ()  # Drain on error, even if packing never started.
-            # Allocate ND planes separately for the scatter.
-            fields = tuple(
-                self.recv.new_empty((self.pages * _BLOCK, width)).view(self.pages, _BLOCK, 1, width)
-                for width in self.widths
-            )
-            if self.full_recv is not None:
-                self._restore_full(fields, self.full_plan, self.full_recv)
-        finally:
-            self.full_send = self.full_recv = None
-            if self.work is not None:
-                self.work.wait()
-        self._restore_selected(fields, self.recv[: self.plan.dest.numel()])
-        return fields
 
 
 def _valid_topk(buffer: torch.Tensor, metadata: AscendSFADCPMetadata) -> bool:
@@ -688,7 +414,7 @@ def _cache_fields(cache: tuple[torch.Tensor, ...], device: torch.device) -> tupl
     if any(
         x.ndim != 4
         or not x.shape[0]
-        or x.shape[:3] != (fields[0].shape[0], _BLOCK, 1)
+        or x.shape[:3] != (fields[0].shape[0], transfer.BLOCK_SIZE, 1)
         or not 0 < x.shape[-1] <= _MAX_FIELD_WIDTH
         or x.dtype != fields[0].dtype
         or x.device != device
@@ -708,7 +434,7 @@ class AscendSFADCPSelectedContext:
         ranges: tuple[tuple[int, int], ...],
         ids: torch.Tensor,
         table: torch.Tensor,
-        full_plan: FullPlan | None,
+        full_plan: transfer.FullPlan | None,
         dcp_size: int,
     ) -> None:
         self.step = object()
@@ -719,10 +445,9 @@ class AscendSFADCPSelectedContext:
         self.full_plan = full_plan
         self.stream = _current_stream(ids.device)
         self.bounds: tuple[torch.Tensor, torch.Tensor] | None = None
-        self.pending: PendingPlan | None = None
-        self.plan: KVPlan | None = None
-        self.transfer: KVTransfer | None = None
-        self.pool = WireBufferPool(dcp_size)
+        self.plan: transfer.PendingPlan | transfer.KVPlan | None = None
+        self.transfer: transfer.KVTransfer | None = None
+        self.pool = transfer.WireBufferPool(dcp_size)
         self._host_counts: torch.Tensor | None = None
         self._event: Any = None
         self.publication: _Publication | None = None
@@ -741,7 +466,7 @@ class AscendSFADCPSelectedContext:
         if (
             context is None
             or dcp_size not in _SUPPORTED_DCP_SIZES
-            or metadata.block_size != _BLOCK
+            or metadata.block_size != transfer.BLOCK_SIZE
             or metadata.num_prefills == 0
             or metadata.num_decodes
             or metadata.num_decode_tokens
@@ -759,7 +484,7 @@ class AscendSFADCPSelectedContext:
         if (
             ids is None
             or table is None
-            or not 0 < ids.numel() * dcp_size * _BLOCK <= _INT32_MAX
+            or not 0 < ids.numel() * dcp_size * transfer.BLOCK_SIZE <= _INT32_MAX
             or ids.dtype not in (torch.int32, torch.int64)
             or table.dtype != torch.int32
             or not table.shape[1]
@@ -785,7 +510,7 @@ class AscendSFADCPSelectedContext:
             if full_ids.numel() == ids.numel():
                 return None
             if full_ids.numel():
-                full_plan = FullPlan(full_ids, torch.searchsorted(ids, full_ids))
+                full_plan = transfer.FullPlan(full_ids, torch.searchsorted(ids, full_ids))
         return cls(ranges, ids, table, full_plan, dcp_size)
 
     def _use_layout(self, stream) -> None:
@@ -799,7 +524,7 @@ class AscendSFADCPSelectedContext:
                     if x is not None:
                         x.record_stream(stream)
             # Slots are built and consumed on the layout stream.
-            if self.plan is not None:
+            if isinstance(self.plan, transfer.KVPlan):
                 self.plan.local.record_stream(stream)
                 self.plan.dest.record_stream(stream)
                 if self.plan.main_dest is not None:
@@ -808,14 +533,14 @@ class AscendSFADCPSelectedContext:
 
     def _stage(self, publication: _Publication, metadata: AscendSFADCPMetadata, stream) -> None:
         """Mark the Selected union and enqueue one INT32 count per owner without reading KV."""
-        from vllm_ascend.ops.triton.dcp.sfa_on_demand import SCAN_TILE, count_and_scan, mark_hits_into_scratch
+        from vllm_ascend.ops.triton.dcp.sfa_on_demand import mark_hits_into_scratch
 
-        assert self.pending is None and self.plan is None
+        assert self.plan is None
         source = publication.group.source
         if self.bounds is None:
             self.bounds = _query_bounds(metadata.cum_query_lens, metadata.seq_lens, metadata.num_actual_tokens)
         requests, visible = self.bounds
-        rows = self.ids.numel() * _BLOCK
+        rows = self.ids.numel() * transfer.BLOCK_SIZE
         scratch = self.table.new_zeros((self.dcp_size * rows + 1,))
         mask = scratch[:-1].view(self.dcp_size, rows)
         for start, stop in self.ranges:
@@ -825,40 +550,32 @@ class AscendSFADCPSelectedContext:
             if topk.stride(-1) != 1 or not topk.shape[-1] <= topk.stride(0) <= _INT32_MAX // 2:
                 # contiguous() may preserve arbitrary strides on singleton dimensions.
                 topk = topk.new_empty(topk.shape).copy_(topk)
-            mark_hits_into_scratch(topk, requests[start:stop], visible[start:stop], self.table, _BLOCK, scratch)
+            mark_hits_into_scratch(
+                topk, requests[start:stop], visible[start:stop], self.table, transfer.BLOCK_SIZE, scratch
+            )
         if self.full_plan is not None:
             # Exclude every Full page on all owners, including shared prefixes.
-            mask.view(self.dcp_size, -1, _BLOCK).index_fill_(1, self.full_plan.indices, 0)
+            mask.view(self.dcp_size, -1, transfer.BLOCK_SIZE).index_fill_(1, self.full_plan.indices, 0)
         self.publication = publication
-        tile_ends = mask.new_empty((self.dcp_size, cdiv(rows, SCAN_TILE)))
-        owner_totals = mask.new_empty((self.dcp_size,))
         # Both markers preserve binary membership and Full exclusion only clears hits.
-        count_and_scan(mask, tile_ends, owner_totals, binary=True)
-        if self._host_counts is None:
-            self._event = torch.npu.Event()
-            self._host_counts = torch.empty(self.dcp_size, device="cpu", dtype=torch.int32, pin_memory=True)
-        try:
-            self._host_counts.copy_(owner_totals, non_blocking=True)
-            self._event.record(stream)
-        except BaseException:
-            # Without a recorded event the copy may still own both buffers.
-            stream.synchronize()
-            raise
-        self.pending = PendingPlan(mask, tile_ends, owner_totals, self._host_counts, self._event, stream)
+        self.plan = transfer.PendingPlan.start(mask, self._host_counts, self._event, stream)
+        # Reuse the pinned buffer and event once this publication has been consumed or invalidated.
+        self._host_counts = self.plan.host_counts
+        self._event = self.plan.event
 
     def invalidate(self) -> None:
         """A new publication invalidates addresses even for an in-place update."""
-        pending, self.pending = self.pending, None
-        self.plan = self.publication = None
-        if pending is not None:
-            pending.wait()
+        plan, self.plan = self.plan, None
+        self.publication = None
+        if isinstance(plan, transfer.PendingPlan):
+            plan.wait()
 
     def abort(self) -> None:
         """Drain in-flight operations without returning borrowed storage."""
-        transfer, self.transfer = self.transfer, None
+        active, self.transfer = self.transfer, None
         try:
-            if transfer is not None:
-                transfer.finish(_current_stream(transfer.device), restore=False)
+            if active is not None:
+                active.finish(_current_stream(active.device), restore=False)
         finally:
             self.pool.idle = None
             self._host_counts = self._event = None
@@ -880,35 +597,30 @@ class AscendSFADCPSelectedContext:
             return True
         group = impl._index_group
         publication = group.current_publication(impl, metadata) if group is not None else None
-        if publication is None:
-            self.invalidate()
-            return False
-        buffer = publication.group.source.buffer
-        fields = _cache_fields(kv_cache, buffer.device)
-        if fields is None:
+        if publication is None or (fields := _cache_fields(kv_cache, publication.group.source.buffer.device)) is None:
             self.invalidate()
             return False
         if self.publication is not publication:
             self.invalidate()
-        stream = _current_stream(buffer.device)
-        publication.group.source.use_on(stream, already_waiting_for=self.stream)
+        source = publication.group.source
+        stream = _current_stream(source.buffer.device)
+        source.use_on(stream, already_waiting_for=self.stream)
         self._use_layout(stream)
         stage_only = before_query and self.full_plan is not None
         try:
             if not stage_only:
-                self.transfer = KVTransfer(fields, self.ids.numel(), self.pool, stream)
+                self.transfer = transfer.KVTransfer(fields, self.ids.numel(), self.pool, stream)
                 if self.full_plan is not None:
                     # Launch before waiting for counts, even when the plan must
                     # be constructed here (e.g. a fused or shared KV write).
                     self.transfer.start_full(fields, self.full_plan, impl.dcp_group)
-            if self.plan is None and self.pending is None:
+            if self.plan is None:
                 self._stage(publication, metadata, stream)
             if stage_only:
                 return True
-            if self.pending is not None:
-                pending, self.pending = self.pending, None
-                self.plan = pending.finish(self.ids, impl.dcp_rank, stream)
-                del pending
+            if isinstance(self.plan, transfer.PendingPlan):
+                # Drop the mask and scan buffers before borrowing the Selected wire.
+                self.plan = self.plan.finish(self.ids, impl.dcp_rank, stream)
             assert self.transfer is not None and self.plan is not None
             self.transfer.start_selected(fields, self.plan, impl.dcp_group)
             return True
@@ -917,20 +629,20 @@ class AscendSFADCPSelectedContext:
             raise
 
     def finish(self) -> tuple[torch.Tensor, ...]:
-        transfer, self.transfer = self.transfer, None
-        if transfer is None:
+        active, self.transfer = self.transfer, None
+        if active is None:
             raise RuntimeError("No outstanding on-demand SFA KV transfer")
         try:
-            consumer = _current_stream(transfer.device)
-            fields = transfer.finish(consumer)
-            if consumer == transfer.stream:
-                self.pool.release(transfer.send, transfer.recv, transfer.stream)
+            consumer = _current_stream(active.device)
+            fields = active.finish(consumer)
+            if consumer == active.stream:
+                self.pool.release(active.send, active.recv, active.stream)
             else:
                 # SFA also reads the compact table and TopK on the consumer stream.
                 for x in (*fields, self.table):
                     x.record_stream(consumer)
                 if self.publication is not None:
-                    self.publication.group.source.use_on(consumer, already_waiting_for=transfer.stream)
+                    self.publication.group.source.use_on(consumer, already_waiting_for=active.stream)
             return fields
         except BaseException:
             self.abort()

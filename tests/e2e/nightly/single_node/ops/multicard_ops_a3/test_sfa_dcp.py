@@ -31,8 +31,12 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (  # noqa: E402
 from vllm_ascend.attention.context_parallel.sfa_dcp_on_demand import (  # noqa: E402
     AscendSFADCPSelectedContext,
     _bind_index_groups,
-    _get_scatter_sk,
     can_use_on_demand,
+)
+from vllm_ascend.attention.context_parallel.sfa_dcp_transfer import (  # noqa: E402
+    KVPlan,
+    PendingPlan,
+    _get_scatter_sk,
 )
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import build_sfa_dcp_compact_kv_metadata  # noqa: E402
 
@@ -425,7 +429,7 @@ def test_on_demand_followers_against_full(context, batch, dtype):
         layers[0]._update_indexcache_topk_indices(topk, metadata)
         assert native[0].topk_indices_buffer is not layers[0].topk_indices_buffer
         assert native[1]._index_group is None and layers[1]._index_group is not None
-        assert metadata.on_demand.pending is not None
+        assert isinstance(metadata.on_demand.plan, PendingPlan)
         sk_widths = ([8192, 1024] if full_sk else []) + ([512, 64] if sk_rows else [])
         elapsed = _compare_followers(
             native[1:], layers[1:], baseline, metadata, selected, used, dtype, sk_rows, sk_widths
@@ -471,8 +475,9 @@ def _compare_followers(native, followers, baseline, metadata, selected, used, dt
         result = gather(follower, metadata, cache)
         if i == 0:
             plan = selection.plan
+            assert isinstance(plan, KVPlan)
             counts = selected.flatten(1).sum(1)
-            assert plan is not None and plan.live == counts[rank].item()
+            assert plan.live == counts[rank].item()
             assert plan.local.numel() == max(1, counts.max().item())
             main_dest = plan.main_dest
             if sk_rows:

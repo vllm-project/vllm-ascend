@@ -12,7 +12,7 @@ torch_npu = pytest.importorskip("torch_npu")
 
 from vllm.triton_utils import HAS_TRITON  # noqa: E402
 
-from vllm_ascend.attention.context_parallel import sfa_dcp_on_demand as demand  # noqa: E402
+from vllm_ascend.attention.context_parallel import sfa_dcp_transfer as transport  # noqa: E402
 from vllm_ascend.ops.triton.dcp import sfa_dcp_mark  # noqa: E402
 from vllm_ascend.ops.triton.dcp.sfa_on_demand import (  # noqa: E402
     build_slots,
@@ -442,13 +442,13 @@ def _check_split_restore(dest, pages, dtype, sk_widths):
     # Keep one guard row on either side of each destination, including before slot zero.
     targets = [torch.full((owners * pages * 128 + 2, w), 73, device="npu", dtype=torch.int16) for w in (512, 64)]
     fields = tuple(t[1:-1].view(dtype).view(-1, 128, 1, t.shape[-1]) for t in targets)
-    transfer = demand.KVTransfer(fields, pages, demand.WireBufferPool(owners), torch.npu.current_stream())
+    transfer = transport.KVTransfer(fields, pages, transport.WireBufferPool(owners), torch.npu.current_stream())
     if sk_widths:
         assert enable_custom_op()
         op = torch.ops._C_ascend.npu_scatter_nd_update_sk
         probe = patch.object(torch.ops._C_ascend, "npu_scatter_nd_update_sk", wraps=op)
     else:
-        probe = patch.object(demand, "_get_scatter_sk", side_effect=AssertionError("unexpected SK probe"))
+        probe = patch.object(transport, "_get_scatter_sk", side_effect=AssertionError("unexpected SK probe"))
     with probe as scatter:
         yield transfer, fields, raw.npu().view(dtype)
     assert [call.args[0].shape[1] for call in scatter.call_args_list] == sk_widths
@@ -468,7 +468,7 @@ def test_restore_full_preserves_split_payload_bits_and_page_gaps(owners, dtype):
     sk_widths = [8192, 1024] if owners == 8 and dtype == torch.bfloat16 else []
     with _check_split_restore(dest, pages, dtype, sk_widths) as (transfer, fields, wire):
         ids = indices.npu()
-        plan = demand.FullPlan(ids=ids, indices=ids)
+        plan = transport.FullPlan(ids=ids, indices=ids)
         transfer._prepare_full(plan)
         transfer._restore_full(fields, plan, wire.view(owners * len(indices), -1))
 
@@ -481,6 +481,6 @@ def test_selected_sk_preserves_owner_padding_and_cache_holes():
     dest = torch.arange(owners, dtype=torch.int32)[:, None] * length + local.int()
     dest[2, -7:], dest[5] = -1, -1
     with _check_split_restore(dest, length // 128, torch.bfloat16, [512, 64]) as (transfer, fields, wire):
-        transfer.plan = demand.KVPlan(local.npu(), dest.flatten().npu(), rows)
+        transfer.plan = transport.KVPlan(local.npu(), dest.flatten().npu(), rows)
         transfer._prepare_sk()
         transfer._restore_selected(fields, wire.view(-1, 1, 576))
