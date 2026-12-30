@@ -57,6 +57,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 #    How:
 #       Size eligible private DSpark decode pools before stage projection so
 #       the worker views and scheduler agree on the number of draft pages.
+#       For independent pools, compute startup memory and concurrency from
+#       separate group totals until core supports multiple device pools.
 #       Carry those annotations from the first worker config onto the scheduler
 #       config. The builder's own ``scheduler_metadata_fields`` names the
 #       forwarded fields; an explicit list is the fallback for configs built

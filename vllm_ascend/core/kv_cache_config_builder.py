@@ -123,21 +123,11 @@ class _DSparkKVCacheGroup(KVCacheGroup):
     draft_prefix_only: bool = field(default=False, compare=False)
     resident_context: bool = field(default=False, compare=False)
     backing_layers: dict[str, str] = field(default_factory=dict, compare=False)
-    paired_targets: tuple[KVCacheGroup, ...] = field(default=(), compare=False, repr=False)
 
     draft_pool_percent: int = 100
 
     def draft_blocks(self, target: int) -> int:
         return target * self.draft_pool_percent // 100
-
-    def max_allocated_blocks_per_request(self, vllm_config: VllmConfig) -> int:
-        required = KVCacheGroup.max_allocated_blocks_per_request(self, vllm_config)
-        if not self.paired_targets:
-            return required
-        # Core sums group costs in target units. Only charge any excess
-        # after accounting for the draft slots included in that budget.
-        target = sum(g.max_allocated_blocks_per_request(vllm_config) for g in self.paired_targets)
-        return max(0, cdiv(required * 100, self.draft_pool_percent) - target)
 
 
 class _DSparkCacheConfig(KVCacheConfig):
@@ -147,7 +137,7 @@ class _DSparkCacheConfig(KVCacheConfig):
         for group in self.kv_cache_groups:
             if (
                 isinstance(group, _DSparkKVCacheGroup)
-                and group.paired_targets
+                and group.manager_cls is DSparkWindowManager
                 and tensor.layers[0] in group.kv_cache_specs
             ):
                 return group.draft_blocks(self.num_blocks)
@@ -156,7 +146,7 @@ class _DSparkCacheConfig(KVCacheConfig):
     def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
         return tuple(
             g.draft_blocks(pool0_num_blocks)
-            if isinstance(g, _DSparkKVCacheGroup) and g.paired_targets
+            if isinstance(g, _DSparkKVCacheGroup) and g.manager_cls is DSparkWindowManager
             else pool0_num_blocks
             for g in self.kv_cache_groups
         )
@@ -186,8 +176,10 @@ def plan_dspark_decode_pools(
 ) -> list[KVCacheGroup]:
     """Plan once before vLLM projects global groups into worker views."""
     # This hook also runs for non-Ascend planners. Only a private window
-    # with paired target groups needs Ascend configuration or pool sizing.
-    draft = next((g for g in groups if isinstance(g, _DSparkKVCacheGroup) and g.paired_targets), None)
+    # needs Ascend configuration or pool sizing.
+    draft = next(
+        (g for g in groups if isinstance(g, _DSparkKVCacheGroup) and g.manager_cls is DSparkWindowManager), None
+    )
     if draft is None or not use_dspark_independent_block_pool(config):
         return groups
     transfer = config.kv_transfer_config
@@ -216,10 +208,12 @@ def plan_dspark_decode_pools(
     # one replacement tail per in-flight step for admission during turnover.
     required = 1 + (lanes + params.max_in_flight_steps) * pages
     memory = min(available_memory)
-    target_bytes = _upstream_pool_bytes_per_block(config, list(draft.paired_targets))
+    targets = [g for g in groups if g is not draft]
+    target_bytes = _upstream_pool_bytes_per_block(config, targets)
     draft_bytes = _upstream_pool_bytes_per_block(config, [draft])
-    longest = sum(g.max_allocated_blocks_per_request(config) for g in groups)
-    min_target = 1 + max(lanes * len(draft.paired_targets), longest)
+    longest = sum(g.max_allocated_blocks_per_request(config) for g in targets)
+    min_target = 1 + max(lanes * len(targets), longest)
+    required = max(required, 1 + draft.max_allocated_blocks_per_request(config))
     ratio = _draft_pool_scale(memory, target_bytes, draft_bytes, required, min_target)
     if ratio == 100:
         return groups
@@ -651,9 +645,6 @@ def _annotate_dspark_groups(groups, layer_configs):
             **{f.name: getattr(group, f.name) for f in fields(KVCacheGroup)},
             draft_prefix_only=all(layer_configs[name].is_draft for name in group.layer_names),
             resident_context=i in resident_groups,
-            paired_targets=tuple(g for g in groups if g is not group)
-            if group.manager_cls is DSparkWindowManager
-            else (),
         )
         for i, group in enumerate(groups)
     ]

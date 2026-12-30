@@ -9,6 +9,7 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core import kv_cache_planning, kv_cache_utils
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
@@ -253,6 +254,8 @@ def test_dspark_private_storage(monkeypatch, layout, span):
 
 @pytest.mark.parametrize("length", [4096, 262144])
 def test_dspark_private_capacity_uses_larger_demand(monkeypatch, length):
+    from vllm_ascend.patch.platform import patch_kv_cache_owner_map  # noqa: F401
+
     config, layers = _dspark_35b(monkeypatch)
     config.model_config.max_model_len = length
     config.max_in_flight_tokens = 32768
@@ -260,9 +263,19 @@ def test_dspark_private_capacity_uses_larger_demand(monkeypatch, length):
     required = [g.max_allocated_blocks_per_request(config) for g in native.kv_cache_groups]
     config.additional_config["dspark_independent_block_pool"] = True
     private = _plan(config, layers)
-    demand = sum(g.max_allocated_blocks_per_request(config) for g in private.kv_cache_groups)
-    assert demand == max(sum(required[:-1]), required[-1])
-    assert demand < sum(required)
+    groups = private.kv_cache_groups
+    assert [g.max_allocated_blocks_per_request(config) for g in groups] == required
+    builder = AscendKVCacheConfigBuilder()
+    for percent in (100, 161):
+        projected = [*groups[:-1], replace(groups[-1], draft_pool_percent=percent)]
+        target, draft = sum(required[:-1]), required[-1]
+        demand = max(target, (draft * 100 + percent - 1) // percent)
+        budget = _pool_bytes_per_block_from_builder(builder, config, projected)
+        assert kv_cache_planning._max_memory_usage_bytes_from_groups(builder, config, projected) == budget * demand
+        plan = SimpleNamespace(kv_cache_groups=projected, num_blocks=741)
+        assert kv_cache_utils.get_max_concurrency_for_kv_cache_config(config, plan) == min(
+            741 / target, (741 * percent // 100) / draft
+        )
 
 
 def test_dspark_private_admission_and_free(monkeypatch):
