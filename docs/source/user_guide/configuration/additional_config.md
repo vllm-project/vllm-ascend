@@ -2,6 +2,8 @@
 
 Additional configuration is a mechanism provided by vLLM to allow plugins to control internal behavior by themselves. vLLM Ascend uses this mechanism to make the project more flexible.
 
+For compressed CPU offload, pass the [KVTC connector options](../feature_guide/kvtc.md#configuration-parameters) in `kv_connector_extra_config` under `--kv-transfer-config`. These settings belong to the selected connector and are shared by its scheduler and workers.
+
 ## Migration Guide
 
 Starting from [PR #9064](https://github.com/vllm-project/vllm-ascend/pull/9064), vLLM Ascend is migrating supported environment variables to `--additional-config`.
