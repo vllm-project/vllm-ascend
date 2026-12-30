@@ -12,6 +12,7 @@ variants:
       covered.
     supported_hardware:
       - ascend_910b4
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910b4:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0@sha256:28351d337b7f9367073344240fa4e28d99794d549d577eaf317689950064150a

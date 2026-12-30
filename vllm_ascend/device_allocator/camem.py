@@ -122,7 +122,10 @@ class CaMemAllocator(CuMemAllocator):
     def _copy(self, src_ptr: int, dst_ptr: int, nbytes: int) -> None:
         """Copy `nbytes` bytes from `src_ptr` to `dst_ptr`."""
         kind = ACL_MEMCPY_DEVICE_TO_HOST if src_ptr in self.pointer_to_data else ACL_MEMCPY_HOST_TO_DEVICE
-        memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
+        ret = memcpy(dst_ptr, nbytes, src_ptr, nbytes, kind)
+        if ret != 0:
+            direction = "device-to-host" if kind == ACL_MEMCPY_DEVICE_TO_HOST else "host-to-device"
+            raise RuntimeError(f"acl.rt.memcpy ({direction}) failed: ACL error {ret} ({nbytes} bytes)")
 
     def _get_pluggable_allocator(self) -> torch.npu.memory.NPUPluggableAllocator:
         init_module(self.python_malloc_callback, self.python_free_callback)

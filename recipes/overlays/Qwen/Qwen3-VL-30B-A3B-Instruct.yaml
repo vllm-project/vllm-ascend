@@ -11,6 +11,7 @@ variants:
       Native BF16 checkpoint for 910C. https://www.modelscope.cn/models/Qwen/Qwen3-VL-30B-A3B-Instruct
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.23.0
     extra_args:

@@ -152,7 +152,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_sleep_offload_and_discard(self, mock_memcpy, mock_unmap, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -220,7 +220,7 @@ class TestCaMem(PytestBase):
         assert unregistered == []
 
     @patch("vllm_ascend.device_allocator.camem.unmap_and_release")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_cpu_backup_reused_on_second_offload_and_released_on_discard(self, mock_memcpy, mock_unmap, monkeypatch):
         unregistered = []
         ops = SimpleNamespace(
@@ -265,7 +265,7 @@ class TestCaMem(PytestBase):
 
     @patch("vllm_ascend.device_allocator.camem.torch.accelerator.empty_cache")
     @patch("vllm_ascend.device_allocator.camem.create_and_map")
-    @patch("vllm_ascend.device_allocator.camem.memcpy")
+    @patch("vllm_ascend.device_allocator.camem.memcpy", return_value=0)
     def test_wake_up_loads_cpu_backup(self, mock_memcpy, mock_create_and_map, mock_empty_cache):
         allocator = CaMemAllocator.get_instance()
 
@@ -334,3 +334,37 @@ class TestCaMem(PytestBase):
 
         usage = allocator.get_current_usage()
         assert usage == 300
+
+    @pytest.mark.parametrize(
+        ("src_ptr", "dst_ptr", "expected_kind", "expected_direction"),
+        [
+            (1000, 2000, camem_module.ACL_MEMCPY_DEVICE_TO_HOST, "device-to-host"),
+            (2000, 1000, camem_module.ACL_MEMCPY_HOST_TO_DEVICE, "host-to-device"),
+        ],
+    )
+    def test_copy_raises_on_acl_error(self, monkeypatch, src_ptr, dst_ptr, expected_kind, expected_direction):
+        mock_memcpy = Mock(return_value=507001)
+        monkeypatch.setattr(camem_module, "memcpy", mock_memcpy)
+
+        allocator = object.__new__(CaMemAllocator)
+        allocator.pointer_to_data = {1000: AllocationData((0, 16, 1000, 0), "weights")}
+
+        with pytest.raises(RuntimeError, match=rf"{expected_direction}.*ACL error 507001"):
+            allocator._copy(src_ptr, dst_ptr, 16)
+
+        mock_memcpy.assert_called_once_with(dst_ptr, 16, src_ptr, 16, expected_kind)
+
+    def test_sleep_skips_unmap_when_acl_memcpy_fails(self, monkeypatch):
+        mock_unmap = Mock()
+        monkeypatch.setattr(camem_module, "memcpy", Mock(return_value=507001))
+        monkeypatch.setattr(camem_module, "unmap_and_release", mock_unmap)
+
+        allocator = object.__new__(CaMemAllocator)
+        data = AllocationData((0, 16, 1000, 0), "weights")
+        allocator.pointer_to_data = {1000: data}
+
+        with pytest.raises(RuntimeError, match=r"device-to-host.*ACL error 507001"):
+            allocator._put_to_sleep(1000, data, offload=True)
+
+        mock_unmap.assert_not_called()
+        assert not data.is_asleep

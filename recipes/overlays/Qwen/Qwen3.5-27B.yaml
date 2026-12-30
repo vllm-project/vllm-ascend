@@ -122,6 +122,7 @@ variants:
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.30.0
     extra_args:
@@ -184,6 +185,7 @@ variants:
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_910b
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.30.0
     extra_args:

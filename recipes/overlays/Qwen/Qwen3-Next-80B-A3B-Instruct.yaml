@@ -14,6 +14,7 @@ variants:
     vram_minimum_gb: 192
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 4
     min_vllm_version: 0.16.0
     description: >-
