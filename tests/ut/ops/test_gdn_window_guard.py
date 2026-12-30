@@ -37,6 +37,7 @@ KNOWN_OPP_WINDOWS: dict[str, int | None] = {
     "26.10.0+feature": 8,
     "26.11.0.dev20261126": None,
     "26.11.0.dev20261210": None,
+    "26.11.0": None,
 }
 
 UNKNOWN = object()

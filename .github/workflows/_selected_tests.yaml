@@ -304,14 +304,14 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: |
           set -euo pipefail
-          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0.dev20261210"
+          uv pip install --no-deps "flash-linear-attention-npu-${NPU_TYPE}==26.11.0"
           python3 -c "import fla_npu.ops.ascendc"
 
       - name: Install FlashInfer Ascend for A2 and A3 selected tests
         if: ${{ matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3' }}
         env:
           NPU_TYPE: ${{ matrix.group.npu_type }}
-        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
+        run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0.post1"
 
       - name: Install A5 TileLang
         if: ${{ matrix.group.npu_type == 'a5' }}
@@ -386,7 +386,7 @@ jobs:
         run: |
           set -euo pipefail
           uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0
           uv pip install -e .
 
       - name: Uninstall Triton for 310P tests
