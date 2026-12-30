@@ -95,7 +95,7 @@ def server_args(host, device, rank, prefill):
 
 
 def decode_metrics(session, host):
-    totals = Counter()
+    totals: Counter[str] = Counter()
     for port in D_PORTS:
         response = session.get(f"http://{host}:{port}/metrics", timeout=10)
         response.raise_for_status()
