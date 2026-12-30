@@ -1,0 +1,8 @@
+pr: 28402
+entries:
+  - category: bugfix
+    text: >-
+      Fixed serving-time Gloo stalls when multi-worker `npugraph_ex` static kernels
+      encountered shapes that were not prepared during startup. Distributed static
+      kernels now compile during graph warmup, while unsupported configurations skip
+      static compilation with a warning.
