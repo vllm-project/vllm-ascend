@@ -12,6 +12,7 @@ changes the compact table or the indices consumed by SFA.
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +35,7 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import as_byte_view
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_replicated_draft_model_tag
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import (
     enable_sfa_dcp_replicated_indexer,
@@ -48,6 +50,10 @@ _MAX_TOPK = 4096
 _SCAN_TILE = 2048
 _MAX_FIELD_WIDTH = 1024
 _SPLIT_WIDTHS = (512, 64)
+_MAIN_ROPE_RATIO = _SPLIT_WIDTHS[0] // _SPLIT_WIDTHS[1]
+# Keep small transfers on Triton and cap the eight-owner BF16 RoPE copy at 64 MiB.
+_MIN_SK_ROWS = 14 * 1024
+_MAX_SK_ROWS = 64 * 1024
 _MIN_ALIGNED_ROWS = 16384
 _MAX_POOL_BYTES = 1 << 30
 _INT32_MAX = torch.iinfo(torch.int32).max
@@ -432,6 +438,7 @@ class KVPlan:
     local: torch.Tensor
     dest: torch.Tensor
     live: int
+    main_dest: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -515,6 +522,14 @@ def _copy_rows(
     copy_kv(fields, slots, wire, pack=pack, field_major=field_major, owners=owners, live=live)
 
 
+def _get_scatter_sk(device: torch.device) -> Callable | None:
+    # The builder already restricts on-demand transfers to A3. Use only a
+    # registered SK kernel: generic scatter need not skip negative indices.
+    if device.type != "npu" or not get_current_hardware_profile().supports(HardwareCapability.SCATTER_ND_CACHE_STORE):
+        return None
+    return getattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", None)
+
+
 class KVTransfer:
     """A layer's HCCL buffers and handles, retained through the last consumer."""
 
@@ -534,6 +549,7 @@ class KVTransfer:
         self.send: torch.Tensor
         self.recv: torch.Tensor
         self.plan: KVPlan
+        self._sk: Callable | None = None
 
     def start_full(self, fields: tuple[torch.Tensor, ...], ids: torch.Tensor, slots: torch.Tensor, group) -> None:
         blocks = [as_byte_view(x).index_select(0, ids) for x in fields]
@@ -554,6 +570,27 @@ class KVTransfer:
         wire = self.send[:rows]
         _copy_rows(fields, plan.local, wire, pack=True, field_major=self.field_major, owners=1, live=plan.live)
         _, self.work = all_gather_async(wire, group, output=self.recv[: plan.dest.numel()])
+        self._prepare_sk()
+
+    def _prepare_sk(self) -> None:
+        """Pad the Selected destinations once per plan while HCCL gathers the wire."""
+        rows = self.plan.local.numel()
+        if (
+            self.pool.dcp_size != 8
+            or not self.field_major
+            or self.dtype != torch.bfloat16
+            or not _MIN_SK_ROWS <= rows <= _MAX_SK_ROWS
+            or rows % _MAIN_ROPE_RATIO
+        ):
+            return
+        self._sk = _get_scatter_sk(self.device)
+        if self._sk is not None and self.plan.main_dest is None:
+            # Each owner's RoPE plane occupies R/8 whole Main rows. Skip
+            # those rows so SK can read the entire wire without repacking Main.
+            dest = self.plan.dest.view(self.pool.dcp_size, rows)
+            padded = dest.new_full((self.pool.dcp_size, rows + rows // _MAIN_ROPE_RATIO), -1)
+            padded[:, :rows].copy_(dest)
+            self.plan.main_dest = padded
 
     def finish(self, consumer, *, restore: bool = True) -> tuple[torch.Tensor, ...]:
         # Work.wait() orders its calling stream. Both scatters must run there
@@ -566,7 +603,20 @@ class KVTransfer:
         return fields
 
     def _scatter(self, fields: tuple[torch.Tensor, ...], slots: torch.Tensor, wire: torch.Tensor) -> None:
+        if self._sk is not None and slots is self.plan.dest:
+            self._scatter_sk(fields, wire)
+            return
         _copy_rows(fields, slots, wire, pack=False, field_major=self.field_major, owners=self.pool.dcp_size)
+
+    def _scatter_sk(self, fields: tuple[torch.Tensor, ...], wire: torch.Tensor) -> None:
+        # BuildSlots emits unique in-range INT32 rows or -1. The arch22 HP
+        # kernel skips negatives and widens the row before scaling by width.
+        assert self._sk is not None and self.plan.main_dest is not None
+        main, rope = self.widths
+        self._sk(fields[0].view(-1, main), self.plan.main_dest.view(-1, 1), wire.view(-1, main))
+        split = self.plan.local.numel() * main
+        updates = wire.view(self.pool.dcp_size, -1)[:, split:].contiguous()
+        self._sk(fields[1].view(-1, rope), self.plan.dest.view(-1, 1), updates.view(-1, rope))
 
     def _finish_on_launch_stream(self, restore: bool) -> tuple[torch.Tensor, ...]:
         try:
@@ -733,6 +783,8 @@ class AscendSFADCPSelectedContext:
             if self.plan is not None:
                 self.plan.local.record_stream(stream)
                 self.plan.dest.record_stream(stream)
+                if self.plan.main_dest is not None:
+                    self.plan.main_dest.record_stream(stream)
             self.stream = stream
 
     def _stage(self, publication: _Publication, metadata: AscendSFADCPMetadata, stream) -> None:
