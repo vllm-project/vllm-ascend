@@ -12,6 +12,7 @@ copy nor a host-side gather.
 import ctypes
 import logging
 import mmap
+from contextlib import AbstractContextManager, nullcontext
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
@@ -23,6 +24,8 @@ import torch.distributed as dist
 from vllm.logger import logger
 
 from vllm_ascend.device.device_op import DeviceOperator
+
+from .hot_rows import EngramHotRows
 
 SCALE_GROUP = 32
 # A 384M row table overflows the 32 bit offset arithmetic a single Triton tile
@@ -299,6 +302,7 @@ def gather_dequantize_host_uva(
     output: torch.Tensor | None = None,
     vocab_start: int = 0,
     vocab_end: int | None = None,
+    hot_rows: EngramHotRows | None = None,
 ) -> torch.Tensor:
     """Gather registered host rows, preserving BF16 when scales are absent.
 
@@ -322,26 +326,40 @@ def gather_dequantize_host_uva(
     # The kernel widens loaded IDs to int64; no extra cast/copy is needed here.
     from vllm_ascend.ops.triton.engram_lookup import _engram_host_uva_gather_dequant_kernel
 
-    _engram_host_uva_gather_dequant_kernel[(rows,)](
-        codes.ptrs,
-        scales.ptrs if scales is not None else None,
-        ids,
-        output,
-        rows,
-        vocab_start,
-        vocab_end,
-        ids.stride(0),
-        CHUNK=CHUNK_ROWS,
-        ROW_OFFSET=getattr(codes, "row_offset", 0),
-        WIDTH=width,
-        GROUP=SCALE_GROUP,
-        HEAD_START=head_start,
-        LOCAL_HEADS=local_heads,
-        PAD_HEADS=pad_heads,
-        QUANTIZED=scales is not None,
-        MXFP8=codes.tensor.dtype == torch.float8_e4m3fn,
-        num_warps=4,
-    )
+    access: AbstractContextManager
+    if hot_rows is not None:
+        if scales is None or vocab_start or getattr(codes, "row_offset", 0) or vocab_end != codes.tensor.shape[0]:
+            raise ValueError("Dynamic Engram hot rows require a complete local MXFP8 table")
+        assert codes.ptrs is not None and scales.ptrs is not None
+        access = hot_rows.refresh.access(
+            hot_rows, ids[:, head_start : head_start + local_heads], codes.ptrs, scales.ptrs, CHUNK_ROWS
+        )
+    else:
+        access = nullcontext()
+    with access:
+        _engram_host_uva_gather_dequant_kernel[(rows,)](
+            codes.ptrs,
+            scales.ptrs if scales is not None else None,
+            ids,
+            output,
+            rows,
+            vocab_start,
+            vocab_end,
+            ids.stride(0),
+            CHUNK=CHUNK_ROWS,
+            ROW_OFFSET=getattr(codes, "row_offset", 0),
+            WIDTH=width,
+            GROUP=SCALE_GROUP,
+            HEAD_START=head_start,
+            LOCAL_HEADS=local_heads,
+            PAD_HEADS=pad_heads,
+            QUANTIZED=scales is not None,
+            MXFP8=codes.tensor.dtype == torch.float8_e4m3fn,
+            hot_tags=hot_rows.tags if hot_rows is not None else None,
+            hot_ptrs=hot_rows.ptrs if hot_rows is not None else None,
+            HOT_SLOTS=hot_rows.tags.numel() if hot_rows is not None else 0,
+            num_warps=4,
+        )
     return output
 
 

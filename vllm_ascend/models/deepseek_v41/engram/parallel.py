@@ -76,7 +76,7 @@ def gather_engram_hashes(hash_ids: torch.Tensor, *, dp_shared_memory: bool = Fal
     return dp_group.all_gather(hash_ids, dim=0)
 
 
-def exchange_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tensor:
+def exchange_engram_rows(staged: torch.Tensor, num_tokens: int, *, interleaved: bool = False) -> torch.Tensor:
     """Send each padded DP x PCP token block directly to its owning rank.
 
     Input is [EDP * slot, local_heads, dim], in destination-rank order.
@@ -94,6 +94,8 @@ def exchange_engram_rows(staged: torch.Tensor, num_tokens: int) -> torch.Tensor:
     local_heads, dim = staged.shape[1:]
     recv = torch.empty_like(staged)
     dist.all_to_all_single(recv, staged.contiguous(), group=group.device_group)
-    # Received chunks are source-rank major; heads are contiguous across EDP.
-    rows = recv.view(dp_size, slot, local_heads, dim).permute(1, 0, 2, 3)
+    # Restore checkpoint order in the existing materialization. For striped
+    # heads the owner varies fastest, so no second BF16 reorder is needed.
+    received = recv.view(dp_size, slot, local_heads, dim)
+    rows = received.permute(1, 2, 0, 3) if interleaved else received.permute(1, 0, 2, 3)
     return rows[:num_tokens].reshape(num_tokens, dp_size * local_heads, dim)

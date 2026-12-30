@@ -239,6 +239,33 @@ def _engram_int8_gather_dequant_kernel(
 
 
 @triton.jit
+def _engram_refill_hot_rows_kernel(
+    codes_ptrs,
+    scales_ptrs,
+    updates,
+    tags,
+    hot_codes,
+    hot_scales,
+    CHUNK: tl.constexpr,
+    WIDTH: tl.constexpr,
+    SLOTS: tl.constexpr,
+):
+    # One writer per slot. The lookup stream publishes the entire launch
+    # before issuing the next read. Preserve the raw MXFP8 and E8M0 bytes.
+    row = tl.load(updates + tl.program_id(0))
+    slot = row & (SLOTS - 1)
+    chunk = row // CHUNK
+    local = row % CHUNK
+    codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+    scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.uint8))
+    col = tl.arange(0, WIDTH)
+    group = tl.arange(0, WIDTH // 32)
+    tl.store(hot_codes + slot * WIDTH + col, tl.load(codes + local * WIDTH + col))
+    tl.store(hot_scales + slot * (WIDTH // 32) + group, tl.load(scales + local * (WIDTH // 32) + group))
+    tl.store(tags + slot, row)
+
+
+@triton.jit
 def _engram_host_uva_gather_dequant_kernel(
     codes_ptrs,
     scales_ptrs,
@@ -257,6 +284,9 @@ def _engram_host_uva_gather_dequant_kernel(
     PAD_HEADS: tl.constexpr,
     QUANTIZED: tl.constexpr,
     MXFP8: tl.constexpr,
+    hot_tags=None,
+    hot_ptrs=None,
+    HOT_SLOTS: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
     if row < rows:
@@ -267,7 +297,17 @@ def _engram_host_uva_gather_dequant_kernel(
         local_row = tl.where(owned, index - vocab_start, 0) + ROW_OFFSET
         chunk = local_row // CHUNK
         local = local_row % CHUNK
-        if MXFP8:
+        if HOT_SLOTS:
+            tl.static_assert(MXFP8 and QUANTIZED)
+            # Select both addresses before loading either payload. A slot
+            # collision must read the original row, including its own scales.
+            slot = index & (HOT_SLOTS - 1)
+            hit = owned & (tl.load(hot_tags + slot).to(tl.int64) == index)
+            local = tl.where(hit, slot, local)
+            code_addr = tl.where(hit, tl.load(hot_ptrs), tl.load(codes_ptrs + chunk))
+            scale_addr = tl.where(hit, tl.load(hot_ptrs + 1), tl.load(scales_ptrs + chunk))
+            codes = code_addr.to(tl.pointer_type(tl.float8e4nv))
+        elif MXFP8:
             codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.float8e4nv))
         elif QUANTIZED:
             codes = tl.load(codes_ptrs + chunk).to(tl.pointer_type(tl.int8))
@@ -276,7 +316,9 @@ def _engram_host_uva_gather_dequant_kernel(
         col = tl.arange(0, WIDTH)
         value = tl.load(codes + local * WIDTH + col).to(tl.float32)
         if QUANTIZED:
-            if MXFP8:
+            if HOT_SLOTS:
+                scales = scale_addr.to(tl.pointer_type(tl.uint8))
+            elif MXFP8:
                 scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.uint8))
             else:
                 scales = tl.load(scales_ptrs + chunk).to(tl.pointer_type(tl.float32))

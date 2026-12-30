@@ -1,0 +1,9 @@
+pr: 28920
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 on Ascend A5 can reuse frequently accessed MXFP8 Engram
+      rows in HBM during eager inference with CPU offload.
+      Set `engram_hot_rows` in `--additional-config` for every Engram layer
+      to distribute hash heads across local DP ranks with expert parallelism.
+      The cache is off by default.
