@@ -24,7 +24,6 @@ _MAX_ROWS = 4096
 # A 32 KiB lookup covers 256K tokens, leaving UB space for sorting a full
 # row of 2048 candidates. Wider tables use the same filter for their prefix.
 _LOOKUP_WORDS = 8192
-_REDUCE_TILE = 1024
 _SAMPLE_STEP = 8
 
 
@@ -103,43 +102,45 @@ def _union_words(base_ptr, offsets, stripes, words):
     return union
 
 
-@triton.jit(do_not_specialize=["words", "stripes"])
-def _sample_union_kernel(maps_ptr, lookup_ptr, words, stripes, LOOKUP: tl.constexpr, TILE: tl.constexpr):
-    task = tl.program_id(0)
-    request = task // (LOOKUP // TILE)
-    offsets = (task % (LOOKUP // TILE)) * TILE + tl.arange(0, TILE)
-    union = _union_words(maps_ptr + request * stripes * words, offsets, stripes, words)
-    tl.store(lookup_ptr + request * LOOKUP + offsets, union)
-
-
-@triton.jit(do_not_specialize=["rows", "pitch", "num_requests", "limit"])
+@triton.jit(do_not_specialize=["rows", "pitch", "num_requests", "limit", "words", "stripes"])
 def _filter_hits_kernel(
     topk_ptr,
     requests_ptr,
     visible_ptr,
-    lookup_ptr,
+    maps_ptr,
     residual_ptr,
     counts_ptr,
     rows,
     pitch,
     num_requests,
     limit,
+    words,
+    stripes,
     LOOKUP: tl.constexpr,
     WIDTH: tl.constexpr,
 ):
     col = tl.arange(0, WIDTH)
     masks = (1 << tl.arange(0, 32)).to(tl.float32, bitcast=True)
-    for row in range(tl.program_id(0), rows, tl.num_programs(0)):
+    # Contiguous, evenly balanced row ranges let each program reuse its
+    # sample across adjacent queries without assuming sorted request IDs.
+    pid = tl.program_id(0)
+    programs = tl.num_programs(0)
+    cached_request = tl.full((), -1, tl.int32)
+    lookup = tl.zeros((LOOKUP,), tl.int32)
+    for row in range(pid * rows // programs, (pid + 1) * rows // programs):
         request = tl.load(requests_ptr + row)
         # Invalid requests are ignored and set the sentinel in the residual pass.
         request = tl.where((request >= 0) & (request < num_requests), request, 0)
+        if request != cached_request:
+            base = maps_ptr + request * stripes * words
+            lookup = _union_words(base, tl.arange(0, LOOKUP), stripes, words)
+        cached_request = request
         visible = tl.load(visible_ptr + row)
         # Triton lowers the range variable to a scalar tensor.
         logical = tl.load(topk_ptr + row.to(tl.int64) * pitch + col)  # type: ignore[attr-defined]
         paired = (col == visible) & ((visible & 1) != 0) & (logical < visible)
         valid = ((col < visible) | paired) & (logical >= 0) & (logical < limit)
         token = tl.where(valid, logical, limit)
-        lookup = tl.load(lookup_ptr + request * LOOKUP + tl.arange(0, LOOKUP))
         # Gather bitcast words to preserve all 32 bits on Ascend. A masked
         # offset keeps the gather in bounds even for tokens beyond the prefix.
         word = tl.gather(lookup.to(tl.float32, bitcast=True), (token >> 5) & (LOOKUP - 1), 0)
@@ -249,25 +250,26 @@ def try_mark_hits(
 
     mark(topk, visible, _SAMPLE_STEP if sample else 1, False)
     if sample:
-        lookup = scratch.new_empty((num_requests, _LOOKUP_WORDS))
         residual = scratch.new_empty((rows, width))
         counts = scratch.new_empty((rows,))
-        _sample_union_kernel[(num_requests * (_LOOKUP_WORDS // _REDUCE_TILE),)](
-            maps, lookup, words, stripes, _LOOKUP_WORDS, _REDUCE_TILE
-        )
+        # Every filter program reads the complete sample. Keep the updates
+        # in a subsequent launch so they cannot race those reads.
         _filter_hits_kernel[(cores,)](
             topk,
             requests,
             visible,
-            lookup,
+            maps,
             residual,
             counts,
             rows,
             topk.stride(0),
             num_requests,
             limit,
+            words,
+            stripes,
             _LOOKUP_WORDS,
             width,
+            multibuffer=False,  # The 32 KiB lookup stays live across row sorts.
         )
         mark(residual, counts, 1, True)
     tiles = triton.cdiv(cols, _PAGES_PER_TILE)

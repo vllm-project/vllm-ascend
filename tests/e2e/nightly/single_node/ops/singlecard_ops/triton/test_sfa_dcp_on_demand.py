@@ -86,6 +86,35 @@ def test_mark_union_and_sentinel(cols, width, monkeypatch):
     assert dispatch == [False, False, bitmap]
 
 
+def test_mark_filter_switches_between_interleaved_requests():
+    init_device_properties_triton()
+    rows = 8 * get_vectorcore_num() + 3
+    table = torch.tensor([[0, 2], [1, 2]], dtype=torch.int32, device="npu")
+    requests = torch.arange(rows, dtype=torch.int32) % 2
+    requests[8] = 1  # Sample token 63 for request 1 and token 31 for request 0.
+    topk = torch.full((rows, 2048), 31, dtype=torch.int32)
+    topk[requests == 1] = 63
+    # Each of these rows contributes a hit present only in the other
+    # request's sample. Reusing the previous lookup would drop the hit.
+    topk[1] = 31
+    topk[2] = 63
+    topk[3, 0], topk[-1, 0] = 129, 131  # Aliased page and an uneven final range.
+    topk, requests = topk.npu(), requests.npu()
+    visible = torch.full_like(requests, 2048)
+    expected = torch.zeros(3 * 128 + 1, dtype=torch.int32)
+    expected[[31, 63, 128 + 31, 128 + 63, 256 + 1, 256 + 3]] = 1
+    scratch = torch.zeros_like(expected, device="npu")
+    mark_hits_into_scratch(topk, requests, visible, table, 128, scratch)
+    assert torch.equal(scratch.cpu(), expected)
+
+    topk.fill_(-1)
+    scratch.zero_()
+    expected.zero_()
+    expected[-1] = 1
+    mark_hits_into_scratch(topk, requests, visible, table, 128, scratch)
+    assert torch.equal(scratch.cpu(), expected)
+
+
 @pytest.mark.parametrize("owners", [2, 4, 8])
 def test_mark_filters_repeated_batches(owners):
     # The final two rows form a partial group of eight. Only the first
