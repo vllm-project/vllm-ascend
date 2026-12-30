@@ -516,22 +516,22 @@ def test_compute_full_attention_blocks_skips_remote_prefix_and_balances_replica(
 
 
 @pytest.mark.parametrize(
-    ("remote_block_size", "remote_scale", "expected_remote_blocks"),
+    ("remote_block_size", "remote_scale", "expected_transfers"),
     [
-        (32, 2, [42, 43, 44, 45]),
-        (64, 4, [82, 83, 84, 85]),
+        (32, 2, [(1, [21], [40]), (0, [22], [42])]),
+        (64, 4, [(0, [21], [82]), (1, [22], [80])]),
     ],
 )
-def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
+def test_compute_sfa_indexer_blocks_maps_prefix_to_local_and_remote_shards(
     remote_block_size: int,
     remote_scale: int,
-    expected_remote_blocks: list[int],
+    expected_transfers: list[tuple[int, list[int], list[int]]],
 ) -> None:
     thread = make_thread(dcp_size=2)
 
     result = thread._compute_group_block_ids(
         request_id="request",
-        remote_tp_rank_groups=[[0]],
+        remote_tp_rank_groups=[list(range(remote_scale))],
         remote_dcp_size=remote_scale,
         group_index=0,
         local_block_size=32,
@@ -544,15 +544,71 @@ def test_compute_sfa_indexer_blocks_uses_virtual_block_size_for_prefix(
         num_computed_tokens=32,
         local_block_size_scale=2,
         remote_block_size_scale=remote_scale,
-        spec=make_sfa_indexer_spec(replication_size=2),
+        spec=make_sfa_indexer_spec(),
         selection_index=0,
         remote_interleave_size=remote_block_size,
     )
 
-    assert result == [(0, [20, 21, 22, 23], expected_remote_blocks)]
+    # Rank 0 owns global kernel starts 32 and 64 after the prefix hit.
+    # Their owner-local offsets are 16 and 32, independent of remote pages.
+    assert result == expected_transfers
 
 
-def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
+@pytest.mark.parametrize("local_dcp,remote_dcp", [(1, 2), (1, 4), (2, 1), (2, 2), (2, 4), (4, 1), (4, 2), (4, 4)])
+@pytest.mark.parametrize("local_parts,remote_parts", [(1, 1), (1, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("prefix", [0, 17])
+def test_indexer_and_mla_transfer_the_same_owned_blocks(local_dcp, remote_dcp, local_parts, remote_parts, prefix):
+    kernel, prompt = 16, 101
+    local_page, remote_page = kernel * local_parts, kernel * remote_parts
+    local_ids, remote_ids = list(range(100, 108)), list(range(200, 208))
+    remote = make_pp_metadata(layer_dcp_sizes=[remote_dcp])
+    specs = (
+        MLAAttentionSpec(block_size=local_page, num_kv_heads=1, head_size=8, dtype=torch.float16),
+        make_sfa_indexer_spec(local_page),
+    )
+    # Each page goes to the next rank. An unaligned prefix still needs its first partial kernel block.
+    for rank in range(local_dcp):
+        thread = make_thread(tp_size=local_dcp, tp_rank=rank, dcp_size=local_dcp, dcp_rank=rank)
+        thread.vllm_config.parallel_config.cp_kv_cache_interleave_size = local_page
+        expected = []
+        for block in range(prefix // kernel, cdiv(prompt, kernel)):
+            local, offset = divmod(block, local_parts)
+            if local % local_dcp != rank:
+                continue
+            src, src_offset = divmod(block, remote_parts)
+            dst_id = local_ids[local // local_dcp] * local_parts + offset
+            src_id = remote_ids[src // remote_dcp] * remote_parts + src_offset
+            expected.append((src % remote_dcp, dst_id, src_id))
+
+        results = []
+        for spec in specs:
+            assert thread._get_attention_dcp_sizes(spec, 0, remote) == (local_dcp, remote_dcp)
+            transfers = thread._compute_group_block_ids(
+                request_id="request",
+                remote_tp_rank_groups=[list(range(remote_dcp))],
+                remote_dcp_size=remote_dcp,
+                group_index=0,
+                local_block_size=local_page,
+                remote_block_size=remote_page,
+                local_group_block_ids=local_ids,
+                local_full_group_block_ids=local_ids,
+                remote_group_block_ids=remote_ids,
+                local_num_prompt_tokens=prompt + 1,
+                remote_num_prompt_tokens=prompt,
+                num_computed_tokens=prefix,
+                local_block_size_scale=local_parts,
+                remote_block_size_scale=remote_parts,
+                spec=spec,
+                selection_index=0,
+                remote_interleave_size=remote_page,
+            )
+            results.append(transfers)
+        assert results[0] == results[1]
+        actual = [(owner, dst, src) for owner, dsts, srcs in results[0] for dst, src in zip(dsts, srcs, strict=True)]
+        assert sorted(actual) == sorted(expected)
+
+
+def test_sfa_indexer_uses_pcp_dcp_sequence_rank() -> None:
     thread = make_thread(
         tp_size=4,
         pcp_size=2,
@@ -575,7 +631,7 @@ def test_compute_non_replicated_sfa_indexer_uses_dcp_sequence_shards() -> None:
         num_computed_tokens=0,
         local_block_size_scale=1,
         remote_block_size_scale=1,
-        spec=make_sfa_indexer_spec(replication_size=1),
+        spec=make_sfa_indexer_spec(),
         selection_index=0,
         remote_interleave_size=16,
     )
@@ -610,7 +666,7 @@ def test_indexer_cp_original_specs_copy_main_kv_and_owned_index_tokens(
             shards = tp if is_index and local_on else 1
             remote_shards = tp if is_index and remote_on else 1
             spec = (
-                replace(make_sfa_indexer_spec(block_size=span, replication_size=1), indexer_cp_size=shards)
+                replace(make_sfa_indexer_spec(block_size=span), indexer_cp_size=shards)
                 if is_index
                 else make_full_spec(block_size=span)
             )
@@ -683,9 +739,8 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
         num_computed_tokens=computed,
         local_block_size_scale=12,
         remote_block_size_scale=12,
-        spec=make_sfa_indexer_spec(block_size=1536, replication_size=1),
+        spec=make_sfa_indexer_spec(block_size=1536),
         selection_index=0,
-        remote_indexer_replication_size=1,
         remote_interleave_size=1536,
     )
     tokens = [t for t in range(computed, 12288, 128) if (t // 768) % 8 == rank]
@@ -697,98 +752,25 @@ def test_dcp8_sharded_indexer_pd_uses_interleave_not_kernel_multiplier(rank, com
     assert result == ([(0, expected_local, expected_remote)] if tokens else [])
 
 
-def test_explicit_sharded_handshake_does_not_confuse_12_kernel_blocks_with_replicas():
-    thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3)
-    remote = replace(make_pp_metadata(block_size_scales=[[12]]), indexer_replication_sizes=[1])
-    get_groups = MagicMock(return_value=[[0]])
-    thread._get_attention_remote_tp_rank_groups = get_groups
-    thread._get_layer_remote_tp_rank_groups(
-        0, 0, make_sfa_indexer_spec(replication_size=1), remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=1
+@pytest.mark.parametrize("local_sharded,remote_sharded", [(True, True), (True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("scale,remote_dcp", [(1, 4), (4, 4), (12, 1)])
+def test_indexer_routing_uses_per_layer_dcp_sizes_independent_of_page_scale(
+    local_sharded, remote_sharded, scale, remote_dcp
+):
+    thread = make_thread(tp_size=8, tp_rank=3, dcp_size=8, dcp_rank=3, block_size_scales=[[scale]])
+    spec = replace(make_sfa_indexer_spec(), dcp_sharded=local_sharded)
+    remote = make_pp_metadata(
+        block_size_scales=[[scale]], dcp_sharded=[remote_sharded], layer_dcp_sizes=[remote_dcp if remote_sharded else 1]
     )
-    assert get_groups.call_args.kwargs["local_dcp_size"] == 8
-    assert get_groups.call_args.kwargs["remote_dcp_size"] == 1
-
-
-@pytest.mark.parametrize(
-    (
-        "local_dcp_size",
-        "remote_dcp_size",
-        "local_replication_size",
-        "remote_replication_size",
-        "expected_local_dcp_size",
-        "expected_remote_dcp_size",
-    ),
-    [
-        (8, 8, 1, 1, 8, 8),
-        (8, 8, 8, 8, 1, 1),
-        (1, 8, 1, 8, 1, 1),
-    ],
-)
-def test_sfa_indexer_topology_uses_dcp_only_when_neither_side_replicates(
-    local_dcp_size: int,
-    remote_dcp_size: int,
-    local_replication_size: int,
-    remote_replication_size: int,
-    expected_local_dcp_size: int,
-    expected_remote_dcp_size: int,
-) -> None:
-    thread = make_thread(
-        tp_size=4,
-        pcp_size=2,
-        dcp_size=local_dcp_size,
-        block_size_scales=[[local_replication_size]],
-    )
-    remote = replace(
-        make_pp_metadata(block_size_scales=[[remote_replication_size]]),
-        layer_dcp_sizes=[1 if remote_replication_size > 1 else remote_dcp_size],
-        indexer_replication_sizes=[remote_replication_size],
-    )
-    get_remote_groups = MagicMock(return_value=[list(range(8))])
-    thread._get_attention_remote_tp_rank_groups = get_remote_groups  # type: ignore[method-assign]
-
-    assert thread._get_layer_remote_tp_rank_groups(
-        0,
-        0,
-        make_sfa_indexer_spec(replication_size=local_replication_size),
-        remote,
-        remote_pcp_size=2,
-        remote_tp_size=4,
-        remote_dcp_size=remote_dcp_size,
-    ) == [list(range(8))]
-    get_remote_groups.assert_called_once_with(
-        remote_tp_size=4,
-        remote_pcp_size=2,
-        local_dcp_size=expected_local_dcp_size,
-        remote_dcp_size=expected_remote_dcp_size,
-        total_num_kv_heads=1,
-    )
-
-
-def test_transfer_bucket_accepts_sfa_indexer_virtual_block_sizes() -> None:
-    spec = make_sfa_indexer_spec(replication_size=2)
-    thread = make_thread(
-        dcp_size=2,
-        kv_cache_specs=[spec],
-        layer_block_sizes=[32],
-        block_size_scales=[[2]],
-    )
-    remote = replace(
-        make_pp_metadata(layer_block_sizes=[64], block_size_scales=[[4]]),
-        indexer_replication_sizes=[4],
-    )
-
-    buckets, request_ids = thread._build_transfer_block_buckets(
-        remote_metadata=remote,
-        layer_pairs=[(0, 0)],
-        tp_rank_groups_by_layer={(0, 0): [[0]]},
-        remote_pcp_size=1,
-        remote_dcp_size=4,
-        requests={"request": make_req_meta()},
-        transfer_block_ids_by_spec={},
-    )
-
-    assert buckets[(0, 0)][0][(0, 0)] == [("request", [20, 21, 22, 23], [80, 81, 82, 83])]
-    assert request_ids == {(0, 0): {"request"}}
+    with patch.object(
+        thread, "_get_attention_remote_tp_rank_groups", wraps=thread._get_attention_remote_tp_rank_groups
+    ) as groups:
+        ranks = thread._get_layer_remote_tp_rank_groups(
+            0, 0, spec, remote, remote_pcp_size=1, remote_tp_size=8, remote_dcp_size=remote_dcp
+        )
+    assert ranks == [list(range(8))]
+    assert groups.call_args.kwargs["local_dcp_size"] == (8 if local_sharded else 1)
+    assert groups.call_args.kwargs["remote_dcp_size"] == (remote_dcp if remote_sharded else 1)
 
 
 def test_qsa_compressed_pull_mapping_accepts_prefill_only_pcp(
@@ -1557,7 +1539,7 @@ def test_per_layer_width_separates_topology_and_block_mapping_caches():
         layer_names=names,
         spec_indices=[0] * 3,
         group_indices=[0] * 3,
-        kv_cache_specs=[make_sfa_indexer_spec(replication_size=1)],
+        kv_cache_specs=[make_sfa_indexer_spec()],
         layer_block_sizes=[16] * 3,
         block_size_scales=[[1]] * 3,
         block_shapes=[[(1, 16, 4)]] * 3,

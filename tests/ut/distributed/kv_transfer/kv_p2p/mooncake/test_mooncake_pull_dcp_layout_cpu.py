@@ -61,7 +61,6 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
 
 class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     indexer_cp_size = 1
-    sfa_dcp_replicated_indexer_size = 1
 
 
 class MambaSpec(SimpleNamespace):
@@ -135,7 +134,6 @@ def test_handshake_merge_preserves_layout_by_layer_and_rejects_rank_mismatch():
         block_shapes=[[(1, 16, 4)], [(1, 16, 4)]],
         block_size_scales=[[1], [1]],
         cp_kv_cache_interleave_size=16,
-        indexer_replication_sizes=[0, 0],
         dcp_sharded=[False, True],
     )
     merged = scheduler._merge_metadata_by_pp_rank({0: first, 1: first})[0]
@@ -289,23 +287,5 @@ def test_handshake_rejects_missing_layer_flags():
             block_shapes=[[(1, 16, 4)]],
             block_size_scales=[[1]],
             cp_kv_cache_interleave_size=16,
-            indexer_replication_sizes=[0],
             dcp_sharded=[],
         )
-
-
-@pytest.mark.parametrize("local_replicas", [1, 2])
-@pytest.mark.parametrize("remote_replicas", [1, 2])
-@pytest.mark.parametrize("remote_scale", [1, 4])
-def test_indexer_replication_uses_explicit_metadata(worker, local_replicas, remote_replicas, remote_scale):
-    spec = AscendSFAIndexerCacheSpec(dcp_sharded=True, sfa_dcp_replicated_indexer_size=local_replicas)
-    remote = SimpleNamespace(
-        dcp_sharded=[True],
-        layer_dcp_sizes=[1 if remote_replicas > 1 else 4],
-        indexer_replication_sizes=[remote_replicas],
-        block_size_scales=[[remote_scale]],
-    )
-    assert worker._get_attention_dcp_sizes(spec, 0, remote) == (
-        1 if local_replicas > 1 else 2,
-        1 if remote_replicas > 1 else 4,
-    )

@@ -121,7 +121,6 @@ from vllm_ascend.ops.rotary_embedding import set_cos_and_sin, update_cos_sin
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import (
     create_hccl_pg_options,
-    enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     get_mamba_cache_mode,
     get_pcp_profile_num_tokens,
@@ -178,8 +177,8 @@ def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) ->
 
 
 def _glm_dcp_uses_device_lengths(runner: "NPUModelRunner") -> bool:
-    # GLM SFA reads rank-local device lengths and its replicated indexer reads global device lengths.
-    return enable_sfa_dcp_replicated_indexer(runner.vllm_config) and runner.model_config.use_mla
+    # GLM SFA and its sharded indexer both consume device-side sequence lengths.
+    return enable_sfa_dcp_sharded_indexer(runner.vllm_config) and runner.model_config.use_mla
 
 
 def _kimi_k31_uses_device_lengths(runner: "NPUModelRunner") -> bool:
@@ -649,8 +648,7 @@ class NPUModelRunner(GPUModelRunner):
             and (
                 self.model_config.architecture == "DeepseekV41ForCausalLM"
                 or (
-                    self.model_config.architecture == "KimiK31ForConditionalGeneration"
-                    and enable_sfa_dcp_sharded_indexer(self.vllm_config)
+                    enable_sfa_dcp_sharded_indexer(self.vllm_config)
                     and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
                 )
             )

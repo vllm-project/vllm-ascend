@@ -208,19 +208,18 @@ class TestFlashInferGLM54(unittest.TestCase):
         source = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
         impl = _indexer()
         impl.enable_sparse_li_mxfp8 = False
-        with patch.object(indexer, "enable_sfa_dcp_replicated_indexer", return_value=False):
-            spec = impl._build_cache_spec(source, config)
-            self.assertEqual(impl.num_cache_tensors, 2)
-            shapes, dtypes = impl.get_runtime_shapes_and_dtypes(spec, 2)
-            self.assertEqual(shapes, ((2, 128, 1, 128), (2, 128, 1, 4)))
-            self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e8m0fnu))
-            self.assertFalse(spec.cache_sparse_li_c4 or spec.cache_sparse_li_c8)
-            config.attention_config.indexer_kv_dtype = "fp8"
-            impl.enable_sparse_li_c8 = True
-            impl.c8_k_cache_dtype, impl.c8_k_scale_cache_dtype = torch.float8_e4m3fn, torch.float32
-            scalar = impl._build_cache_spec(source, config)
-            self.assertEqual((scalar.scale_dim, scalar.scale_dtype), (1, torch.float32))
-            self.assertFalse(impl.enable_sparse_li_mxfp8)
+        spec = impl._build_cache_spec(source, config)
+        self.assertEqual(impl.num_cache_tensors, 2)
+        shapes, dtypes = impl.get_runtime_shapes_and_dtypes(spec, 2)
+        self.assertEqual(shapes, ((2, 128, 1, 128), (2, 128, 1, 4)))
+        self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e8m0fnu))
+        self.assertFalse(spec.cache_sparse_li_c4 or spec.cache_sparse_li_c8)
+        config.attention_config.indexer_kv_dtype = "fp8"
+        impl.enable_sparse_li_c8 = True
+        impl.c8_k_cache_dtype, impl.c8_k_scale_cache_dtype = torch.float8_e4m3fn, torch.float32
+        scalar = impl._build_cache_spec(source, config)
+        self.assertEqual((scalar.scale_dim, scalar.scale_dtype), (1, torch.float32))
+        self.assertFalse(impl.enable_sparse_li_mxfp8)
 
     def test_mxfp8_quantization_preserves_key_and_query_heads(self):
         impl = _indexer()

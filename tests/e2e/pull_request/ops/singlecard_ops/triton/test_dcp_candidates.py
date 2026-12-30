@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exact candidate transport and merge through the shared public NPU APIs."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch_npu  # noqa: F401
@@ -115,7 +117,7 @@ def test_candidate_pipeline_and_changed_graph_inputs(world, rows, topk, local_k,
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("world,rows", [(8, 128), (16, 48)])
+@pytest.mark.parametrize("world,rows", [(8, 1), (2, 64), (4, 1), (8, 128), (16, 48)])
 def test_sorted_pack_preserves_score_bits_at_local_id_limit(dtype, world, rows):
     torch.npu.set_device(0)
     k, rank, interleave = 2048, world - 1, 768
@@ -132,9 +134,11 @@ def test_sorted_pack_preserves_score_bits_at_local_id_limit(dtype, world, rows):
     expected = torch.stack((mapped.gather(-1, order), values.gather(-1, order).contiguous().view(torch.int32)), -1)[
         :, 0
     ]
-    actual = pack_local_candidates(
-        ids.npu(), scores.npu(), world, rank, interleave, sort_candidates=True, fuse_sort=True
-    )
+    # Check the dispatch too: the separate stable sorts produce the same output.
+    with patch("vllm_ascend.ops.triton.sharded_indexer._sort_local_candidates", side_effect=AssertionError):
+        actual = pack_local_candidates(
+            ids.npu(), scores.npu(), world, rank, interleave, sort_candidates=True, fuse_sort=True
+        )
     assert torch.equal(actual.cpu(), expected)
 
 

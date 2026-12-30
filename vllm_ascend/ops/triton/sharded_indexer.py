@@ -18,7 +18,6 @@ PACK_ROWS_PER_PROGRAM = 8
 PACK_COL_BLOCK = 256
 MERGE_RANKS_PER_GROUP = 4
 MIN_GROUPED_MERGE_SAVING_PERCENT = 10
-MIN_FUSED_SORT_ROW_PERCENT = 75
 
 
 @triton.jit
@@ -536,8 +535,8 @@ def pack_local_candidates(
     [0, 2**20); negative IDs remain invalid-candidate sentinels. This bound
     applies to token IDs before global mapping, not candidate-array positions.
     Callers must ensure this bound; it is not validated by the wrapper.
-    Sorting orders scores descending, then IDs ascending. ``fuse_sort`` permits
-    fused sorting for workloads that meet the occupancy and merge-work gates.
+    Sorting orders scores descending, then IDs ascending. With ``sort_candidates``
+    and ``fuse_sort`` enabled, K=2048 uses fused sorting and packing.
     ``visible_lengths`` defaults to None. If supplied, it is a contiguous
     INT32 tensor of shape [rows] or [rows, 1] on the candidate device.
     Zero denotes padding or an empty local prefix. Pack masks those rows
@@ -567,31 +566,24 @@ def pack_local_candidates(
             init_device_properties_triton()
             cores = get_vectorcore_num()
             log_block = MAX_FUSED_TOPK.bit_length() - 1
-            local_sort_levels = log_block * (log_block + 1) // 2
-            serial_merge_levels = (world_size - 1) * log_block
-            # The A3/A5 sweep finds that fused sorting needs both row
-            # occupancy and enough downstream merge work to pay off.
-            # Small workloads retain native preparation but still use the
-            # exact owner-prefix merge. No device-model whitelist is needed.
-            if rows * 100 >= cores * MIN_FUSED_SORT_ROW_PERCENT and serial_merge_levels >= local_sort_levels:
-                _pack_sorted_candidates[(min(rows, cores),)](
-                    indices,
-                    scores,
-                    packed,
-                    rows,
-                    indices.stride(0),
-                    indices.stride(-1),
-                    scores.stride(0),
-                    scores.stride(-1),
-                    world_size,
-                    rank,
-                    interleave,
-                    log_block,
-                    SCORE_BITS=score_bits,
-                    visible_lengths_ptr=visible_lengths,
-                    multibuffer=False,
-                )
-                return packed
+            _pack_sorted_candidates[(min(rows, cores),)](
+                indices,
+                scores,
+                packed,
+                rows,
+                indices.stride(0),
+                indices.stride(-1),
+                scores.stride(0),
+                scores.stride(-1),
+                world_size,
+                rank,
+                interleave,
+                log_block,
+                SCORE_BITS=score_bits,
+                visible_lengths_ptr=visible_lengths,
+                multibuffer=False,
+            )
+            return packed
         if sort_candidates:
             indices, scores = _sort_local_candidates(indices, scores, visible_lengths)
             visible_lengths = None  # Sort inputs already contain sentinels.

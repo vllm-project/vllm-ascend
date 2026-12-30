@@ -13,7 +13,7 @@
 | --- | --- | --- | --- | --- |
 | indices, scores | Input | Native local QLI candidates `[T,1,K_local]`, positive strides | INT32; FP32/BF16 | ND |
 | world_size, rank, interleave | Attribute | DCP group geometry and token stripe width | int | Scalar |
-| sort_candidates, fuse_sort | Attribute | Establish comparator order; permit workload-based fused preparation | bool | Scalar |
+| sort_candidates, fuse_sort | Attribute | Establish comparator order; enable fused sorting and packing for K=2048 | bool | Scalar |
 | visible_lengths | Optional pack input | Per-query local causal prefix `[T]` or `[T,1]` on the candidate device. Zero masks the entire candidate row before reading it. Defaults to `None`. | INT32 | Contiguous ND |
 | page_limits | Optional pack input | Exclusive local page bound per token for head-major MiniMax candidates. | INT32 | Contiguous [tokens] |
 | init_blocks | Attribute | Exclude global page IDs below this forced prefix length. Defaults to zero. | int | Scalar |
@@ -39,7 +39,7 @@
 ## Origin and Differences
 
 - **Origin**: DCP candidate exchange developed for token-sharded QLI.
-- **Differences**: Exchanges exact candidates rather than token-history KV. Owner-local output removes a later remap; occupancy-based preparation and grouped merge bound work without chip-model dispatch.
+- **Differences**: Exchanges exact candidates rather than token-history KV. Owner-local output removes a later remap; fused preparation avoids separate sort and gather operations for small decode batches.
 
 ## MiniMax page filtering
 
@@ -68,7 +68,7 @@ The radix loop extracts the least significant digits first. Each pass appends th
 
 Local IDs use a fixed 20-bit field under the input contract above. The logical key is `[descending score key | ascending local ID]`: 36 bits for BF16 and 52 bits for FP32. At K=2048 the position takes 11 bits, leaving 19 bits per digit. BF16 takes two passes and FP32 takes three. No per-row maximum-ID reduction, ID-width selection or large-ID comparison fallback is needed. `SCORE_BITS` is supplied by the wrapper, so dtype selection adds no per-row branch.
 
-The wrapper keeps grid selection and routing outside the kernel. Fusion requires K2048, at least 75% as many rows as vector cores, and enough downstream merge levels to amortize local sorting. Other workloads keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel; score width, strides, topology and block size do. This change adds no new warmup entry or routing policy.
+The wrapper keeps grid selection and routing outside the kernel. With `sort_candidates=True` and `fuse_sort=True`, every nonempty K=2048 tile uses fused sorting and packing regardless of row count or DCP group size. The grid uses the smaller of the row count and the vector core count. Other sorted calls keep separate sorting and packing. Runtime `num_rows` does not specialize the fused kernel; score width, strides, topology and block size do.
 
 ## Test Cases
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import gc
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -16,12 +17,15 @@ import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped] # noqa: E402,F4
 
 enable_custom_op()
 
-from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor  # noqa: E402
 from vllm_ascend.ops.triton.sharded_indexer import (  # noqa: E402
     build_local_key_lengths,
     build_local_lengths,
     pack_local_candidates,
 )
+
+# Initialize the ops package before device_op imports its paged-cache helpers.
+# isort: split
+from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor  # noqa: E402
 
 
 @torch.inference_mode()
@@ -456,6 +460,7 @@ def test_qli_adaptive_topk_boundaries(topk, ratio, mode):
 @pytest.mark.parametrize(
     "arch,enable_dcp,initialize_outputs",
     [
+        pytest.param(AscendDeviceType.A2, True, True, id="a2-int8-dcp"),
         pytest.param(AscendDeviceType.A3, False, True, id="a3-int8"),
         pytest.param(AscendDeviceType.A3, True, True, id="a3-int8-dcp"),
         pytest.param(AscendDeviceType.A3, True, False, id="a3-int8-dcp-no-fill"),
@@ -538,22 +543,35 @@ def test_quant_lightning_indexer_v2_accuracy(arch, enable_dcp, initialize_output
         **dcp,
     )
     if enable_dcp:
-        indices, values = BaseDeviceAdaptor.indexer_select_dcp_candidates(
-            query,
-            weights,
-            key,
-            key_scale.unsqueeze(-1),
-            block_table,
-            cu_seqlens_q,
-            seqused_k,
-            query_scale,
+        visible_lengths = torch.tensor(
+            [
+                sum(position < global_length - active_rows + row + 1 for position in local_positions)
+                for row in range(active_rows)
+            ]
+            + [0] * (rows - active_rows),
+            dtype=torch.int32,
+            device="npu",
+        )
+        dcp_args = dict(
             global_seq_lens=dcp["causal_seqlens_kv_global"],
             cp_world=world,
             cp_rank=rank,
             cp_interleave=interleave,
-            qli_metadata=metadata,
+        )
+        indices, values = BaseDeviceAdaptor.indexer_select_dcp_candidates(
+            query,
+            query_scale,
+            query.shape,
+            weights,
+            (key, key_scale.unsqueeze(-1)),
+            0,
+            1,
+            SimpleNamespace(block_table=block_table, qli_dcp_args=dcp_args),
+            enable_sparse_li_c8=True,
+            enable_sparse_li_c4=False,
+            visible_lengths=None if initialize_outputs else visible_lengths,
+            qli_inputs=(cu_seqlens_q, seqused_k, metadata),
             topk=topk,
-            initialize_outputs=initialize_outputs,
         )
     else:
         indices, values = ops.npu_quant_lightning_indexer_v2(
@@ -591,15 +609,6 @@ def test_quant_lightning_indexer_v2_accuracy(arch, enable_dcp, initialize_output
             assert torch.isneginf(values_cpu[active_rows:]).all()
         # Without Fill, raw padding has no defined contents. Only the masked
         # packed output must contain sentinels; live rows must remain exact.
-        visible_lengths = torch.tensor(
-            [
-                sum(position < global_length - active_rows + row + 1 for position in local_positions)
-                for row in range(active_rows)
-            ]
-            + [0] * (rows - active_rows),
-            dtype=torch.int32,
-            device="npu",
-        )
         packed = pack_local_candidates(
             indices,
             values,
@@ -661,17 +670,18 @@ def test_quant_lightning_indexer_v2_bf16_no_fill_replay(topk):
         )
         indices, scores = BaseDeviceAdaptor.indexer_select_dcp_candidates(
             query,
-            weights,
-            key,
-            key_scale,
-            table,
-            starts,
-            local_length,
             query_scale,
-            qli_metadata=metadata,
+            query.shape,
+            weights,
+            (key, key_scale),
+            0,
+            1,
+            SimpleNamespace(block_table=table, qli_dcp_args=dcp),
+            enable_sparse_li_c8=True,
+            enable_sparse_li_c4=False,
+            visible_lengths=None if initialize_outputs else visible,
+            qli_inputs=(starts, local_length, metadata),
             topk=topk,
-            initialize_outputs=initialize_outputs,
-            **dcp,
         )
         packed = pack_local_candidates(
             indices,
@@ -844,7 +854,19 @@ def test_quant_lightning_indexer_v2_dcp_matches_local_candidates_and_cpu_scores(
         starts, local, num_heads_q=heads, head_dim=dim, topk=topk, **dcp
     )
     outputs = A5DeviceAdaptor.indexer_select_dcp_candidates(
-        query, weights, key, scales, table, starts, local, weights, qli_metadata=metadata, topk=topk, **dcp
+        query,
+        weights,
+        query.shape,
+        weights,
+        (key, scales),
+        0,
+        1,
+        SimpleNamespace(block_table=table, qli_dcp_args=dcp),
+        enable_sparse_li_c8=True,
+        enable_sparse_li_c4=False,
+        visible_lengths=None,
+        qli_inputs=(starts, local, metadata),
+        topk=topk,
     )
     local_ids = torch.arange(local_length)
     global_ids = (local_ids // interleave * world + rank) * interleave + local_ids % interleave
@@ -869,3 +891,89 @@ def test_quant_lightning_indexer_v2_dcp_matches_local_candidates_and_cpu_scores(
         torch.testing.assert_close(scores[row, 0, valid].float(), reference[indices[row, 0, valid].long()])
         torch.testing.assert_close(indices[row, 0].sort().values, old_indices[row, 0].sort().values)
         torch.testing.assert_close(scores[row, 0].float().sort().values, old_scores[row, 0].float().sort().values)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Native MXFP4 QLI requires Ascend 950")
+@torch.inference_mode()
+def test_native_mxfp4_dcp_packed_stride_and_visibility():
+    """E2M1 0x22 packs two ones. Each head's dot product is exactly 128."""
+    torch.npu.set_device(0)
+    rows, heads, page, topk = 2, 64, 128, 2048
+    query = torch.full((rows, heads, 64), 0x22, dtype=torch.uint8, device="npu")
+    key = torch.full((4, page, 1, 64), 0x22, dtype=torch.uint8, device="npu")
+    key[1::2].zero_()
+    query_scale = torch.full((rows, heads, 2, 2), 127, dtype=torch.uint8, device="npu")
+    key_scale = torch.full((4, page, 1, 2, 2), 127, dtype=torch.uint8, device="npu")
+    weights = torch.full((rows, heads), 1 / heads, device="npu")
+    starts = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+    local = torch.tensor([2 * page], dtype=torch.int32, device="npu")
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device="npu")
+    dcp = dict(
+        global_seq_lens=local * 2,
+        cp_world=2,
+        cp_rank=1,
+        cp_interleave=8,
+        enable_sparse_li_c4=True,
+    )
+    metadata = A5DeviceAdaptor.build_indexer_local_metadata(
+        starts, local, num_heads_q=heads, head_dim=128, topk=topk, **dcp
+    )
+    ids, scores = A5DeviceAdaptor.indexer_select_dcp_candidates(
+        query,
+        query_scale.view(torch.float8_e8m0fnu),
+        (rows, heads, 128),
+        weights,
+        (key[::2], key_scale[::2].view(torch.float8_e8m0fnu)),
+        0,
+        1,
+        SimpleNamespace(block_table=table, qli_dcp_args=dcp),
+        enable_sparse_li_c8=False,
+        enable_sparse_li_c4=True,
+        visible_lengths=None,
+        qli_inputs=(starts, local, metadata),
+        topk=topk,
+    )
+    ids, scores = ids.cpu(), scores.cpu()
+    for row, count in enumerate((255, 256)):
+        valid = ids[row, 0] >= 0
+        torch.testing.assert_close(ids[row, 0, valid].sort().values, torch.arange(count, dtype=torch.int32))
+        assert (scores[row, 0, valid] == 128).all()
+        assert torch.isneginf(scores[row, 0, ~valid]).all()
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="Ascend 950 paged LI V2")
+@torch.inference_mode()
+def test_a5_unquantized_dcp_repeated_and_empty_prefixes():
+    torch.npu.set_device(0)
+    q = torch.ones(5, 64, 128, dtype=torch.bfloat16, device="npu")
+    w = torch.full((5, 64), 1 / 64, device="npu")
+    k = torch.zeros(2, 128, 1, 128, dtype=q.dtype)
+    k[:, :, 0, 0] = torch.arange(1, 129)
+    k[1, :, 0, 1] = 128
+    table = torch.tensor([[1], [0]], dtype=torch.int32, device="npu")
+    starts = torch.tensor([0, 2, 5], dtype=torch.int32, device="npu")
+    local = torch.tensor([1, 6], dtype=torch.int32, device="npu")
+    prefixes = [0, 1, 5, 5, 6]
+    visible = torch.tensor(prefixes, dtype=torch.int32, device="npu")
+    ids, scores = A5DeviceAdaptor.indexer_select_dcp_candidates(
+        q,
+        None,
+        None,
+        w,
+        (k.npu(),),
+        0,
+        1,
+        SimpleNamespace(block_table=table, query_start_loc=starts, actual_seq_lengths_key=local),
+        enable_sparse_li_c8=False,
+        enable_sparse_li_c4=False,
+        visible_lengths=visible,
+        qli_inputs=None,
+        topk=2048,
+    )
+    ids, scores = ids.cpu(), scores.cpu()
+    for row, count in enumerate(prefixes):
+        valid = ids[row, 0] >= 0
+        selected = ids[row, 0, valid]
+        torch.testing.assert_close(selected.sort().values, torch.arange(count, dtype=torch.int32))
+        expected = selected + 1 + (128 if row < 2 else 0)
+        torch.testing.assert_close(scores[row, 0, valid].float(), expected.float(), rtol=0, atol=0)

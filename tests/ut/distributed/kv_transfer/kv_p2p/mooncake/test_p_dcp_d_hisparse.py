@@ -97,7 +97,7 @@ class _TestDCPToHiSparsePullEngine(CopyingTransferEngine):
 
 
 class TestPrefillDCPToDecodeHiSparse:
-    """End-to-end byte checks for P(DCP=2, split nope/rope + replicated Indexer) -> D(HiSparse)."""
+    """End-to-end byte checks for P(DCP=2, split nope/rope + sharded Indexer) -> D(HiSparse)."""
 
     BLOCK_SIZE = 2
     NUM_PAGES = 3
@@ -113,10 +113,9 @@ class TestPrefillDCPToDecodeHiSparse:
     PREFILL_DCP_SIZE = 2
     PREFILL_NUM_BLOCKS = 8
     # P(DCP=2): rank 0 owns pages 0 & 2 at blocks [5, 2]; rank 1 owns page 1 at block [5].
-    # P replicated Indexer (scale=2): logical [3, 1] -> kernel [6, 7, 2, 3] (ignore block 3 since NUM_PAGES=3).
+    # Indexer and main cache share page ownership but use different physical block IDs.
     REMOTE_MAIN_BLOCKS = (5, 2)  # < PREFILL_NUM_BLOCKS
     REMOTE_INDEXER_LOGICAL_BLOCKS = (3, 1)  # < PREFILL_NUM_BLOCKS
-    REMOTE_INDEXER_KERNEL_BLOCKS = (6, 7, 2)  # < PREFILL_NUM_BLOCKS * 2
 
     # Shape: (NUM_PAGES, BLOCK_SIZE, num_heads=1, width); Main MLA uses nope=2 + rope=1, Indexer uses width=1.
     MAIN_PAGES_IN_PREFILL = torch.tensor(
@@ -190,26 +189,26 @@ class TestPrefillDCPToDecodeHiSparse:
         monkeypatch.setattr(_HiSparsePullThread, "is_alive", lambda thread: thread.ready_event.is_set())
 
         main_spec = MLAAttentionSpec(block_size=cls.BLOCK_SIZE, num_kv_heads=1, head_size=3, dtype=torch.uint8)
-        indexer_spec = replace(
-            make_sfa_indexer_spec(cls.BLOCK_SIZE, replication_size=1), head_size=1, dtype=torch.uint8
-        )
+        indexer_spec = replace(make_sfa_indexer_spec(cls.BLOCK_SIZE), head_size=1, dtype=torch.uint8)
         hisparse_host_source = cls._empty_pages(cls.DECODE_HOST_NUM_BLOCKS, 3)
         indexer = cls._empty_pages(cls.DECODE_NUM_BLOCKS, 1)
         engine = _TestDCPToHiSparsePullEngine(hisparse_host_source, indexer)
 
         # P group order [Indexer, Main] intentionally differs from D [Main, Indexer].
         p_groups = [
-            KVCacheGroupSpec([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
+            KVCacheGroupSpec([cls.INDEXER_LAYER], indexer_spec),
             KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
         ]
         producers = []
-        for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
+        for rank in range(cls.PREFILL_DCP_SIZE):
+            owned = slice(rank, None, cls.PREFILL_DCP_SIZE)
+            count = len(cls.MAIN_PAGES_IN_PREFILL[owned])
             main = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 3)
-            replica = cls._empty_pages(cls.PREFILL_NUM_BLOCKS * 2, 1)
-            main[blocks] = cls.MAIN_PAGES_IN_PREFILL[rank::2]
-            replica[list(cls.REMOTE_INDEXER_KERNEL_BLOCKS)] = cls.INDEXER_PAGES_IN_PREFILL
+            indexer_shard = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 1)
+            main[list(cls.REMOTE_MAIN_BLOCKS[:count])] = cls.MAIN_PAGES_IN_PREFILL[owned]
+            indexer_shard[list(cls.REMOTE_INDEXER_LOGICAL_BLOCKS[:count])] = cls.INDEXER_PAGES_IN_PREFILL[owned]
             nope, rope = (part.contiguous() for part in main.split([2, 1], dim=-1))
-            caches = {cls.INDEXER_LAYER: [replica], cls.MAIN_LAYER: [nope, rope]}
+            caches = {cls.INDEXER_LAYER: [indexer_shard], cls.MAIN_LAYER: [nope, rope]}
             producer = cls._make_pd_worker(
                 make_kv_cache_config(cls.PREFILL_NUM_BLOCKS, p_groups, caches),
                 cls.BLOCK_SIZE,
@@ -227,7 +226,7 @@ class TestPrefillDCPToDecodeHiSparse:
                 main_idx = meta.layer_names.index(cls.MAIN_LAYER)
                 meta.block_size_scales[main_idx] = [remote_main_scale] * len(meta.block_size_scales[main_idx])
             session = f"{producer.side_channel_host}:{producer.te_rpc_port}"
-            engine.sources[session] = (nope, rope, replica)
+            engine.sources[session] = (nope, rope, indexer_shard)
             if rank == fail_p_rank:
                 engine.failed_session = session
             producers.append(producer)
@@ -292,7 +291,7 @@ class TestPrefillDCPToDecodeHiSparse:
         [0, 1, 2],
         ids=["prefix-miss", "partial-prefix-hit", "prefix-hit-tail-only"],
     )
-    def test_pull_restores_uncached_host_source_and_single_indexer_replica(
+    def test_pull_restores_uncached_host_source_and_indexer_shards(
         self, monkeypatch: pytest.MonkeyPatch, num_cached_pages: int
     ) -> None:
         # Setup: mark leading cached prefix pages so we can verify they are not overwritten.
@@ -321,9 +320,8 @@ class TestPrefillDCPToDecodeHiSparse:
         expected_host_sessions = 1 if num_cached_pages == 2 else 2
         assert len(host_source_reads.sessions) == expected_host_sessions
 
-        # Check replicated SFA Indexer transfers: pulled from a single P replica with exact missing-page byte count.
         indexer_reads: _ReadSummary = engine.reads_to(indexer)
-        assert len(indexer_reads.sessions) == 1
+        assert indexer_reads.sessions == host_source_reads.sessions
         assert indexer_reads.total_bytes == (self.NUM_PAGES - num_cached_pages) * indexer[0].nbytes
 
     def test_pull_respects_truncated_prefill_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -352,9 +350,8 @@ class TestPrefillDCPToDecodeHiSparse:
         assert torch.equal(host, expected_host)
         assert torch.equal(indexer, expected_indexer)
 
-        # Check replicated SFA Indexer transfers: pulled from a single P replica for 2 pages only.
         indexer_reads: _ReadSummary = engine.reads_to(indexer)
-        assert len(indexer_reads.sessions) == 1
+        assert len(indexer_reads.sessions) == self.PREFILL_DCP_SIZE
         assert indexer_reads.total_bytes == remote_num_pages * indexer[0].nbytes
 
     @staticmethod
@@ -439,20 +436,20 @@ class TestPrefillDCPToDecodeHiSparse:
 
 
 @pytest.mark.parametrize(
-    "pcp,tp,dcp,replication,split,chunks,prefix,prompt,external,interleave,layer_ids",
+    "pcp,tp,dcp,split,chunks,prefix,prompt,external,interleave,layer_ids",
     [
-        (2, 2, 2, 1, False, (22,), 1, 22, 20, 4, (1,)),  # TP replicas of the same DCP group
-        (2, 2, 4, 1, True, (22,), 1, 22, 20, 4, (1,)),  # One group across PCP and TP
-        (2, 2, 4, 1, True, (22,), 5, 22, 16, 4, (0, 1)),  # Cross-stripe prefix (dcp_rank=1) + rotating 2 layers
-        (4, 1, 4, 4, False, (19, 22), 1, 22, 20, 4, (1,)),  # Replicated Indexer and empty final stripes
-        (2, 2, 2, 2, True, (19, 22), 1, 22, 20, 4, (1,)),
-        (2, 2, 4, 1, False, (4,), 1, 4, 2, 4, (1,)),  # Single global page [1, 3) owned only by rank 0
-        (2, 2, 2, 1, False, (22,), 1, 22, 20, 8, (1,)),  # Multi-block stripe: rank 0 boundaries, rank 1 interior
-        (2, 2, 2, 1, False, (17,), 0, 17, 16, 4, (1,)),  # Block-aligned boundaries [0, 16)
+        (2, 2, 2, False, (22,), 1, 22, 20, 4, (1,)),  # TP replicas of the same DCP group
+        (2, 2, 4, True, (22,), 1, 22, 20, 4, (1,)),  # One group across PCP and TP
+        (2, 2, 4, True, (22,), 5, 22, 16, 4, (0, 1)),  # Cross-stripe prefix (dcp_rank=1) + rotating 2 layers
+        (4, 1, 4, False, (19, 22), 1, 22, 20, 4, (1,)),  # PCP-only prefill and empty final stripes
+        (2, 2, 2, True, (19, 22), 1, 22, 20, 4, (1,)),
+        (2, 2, 4, False, (4,), 1, 4, 2, 4, (1,)),  # Single global page [1, 3) owned only by rank 0
+        (2, 2, 2, False, (22,), 1, 22, 20, 8, (1,)),  # Multi-block stripe: rank 0 boundaries, rank 1 interior
+        (2, 2, 2, False, (17,), 0, 17, 16, 4, (1,)),  # Block-aligned boundaries [0, 16)
     ],
 )
 def test_push_offloaded_dcp_to_hisparse(
-    push_worker, monkeypatch, pcp, tp, dcp, replication, split, chunks, prefix, prompt, external, interleave, layer_ids
+    push_worker, monkeypatch, pcp, tp, dcp, split, chunks, prefix, prompt, external, interleave, layer_ids
 ):
     """Push a restored prefix and new KV (including rotating shared layers) to one Host Source and both Indexers."""
     block_size = 4
@@ -470,7 +467,7 @@ def test_push_offloaded_dcp_to_hisparse(
     num_layers = len(layer_ids)
     layer_names = [f"model.layers.{i}.{kind}" for i in layer_ids for kind in ("attn", "indexer")]
     main_spec = MLAAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=2, dtype=torch.uint8)
-    index_spec = replace(make_sfa_indexer_spec(block_size, replication), head_size=1, dtype=torch.uint8, scale_dim=1)
+    index_spec = replace(make_sfa_indexer_spec(block_size), head_size=1, dtype=torch.uint8, scale_dim=1)
     main_sizes = [block_size, block_size] if split else [block_bytes]
     sizes = [main_sizes, [block_size, block_size]] * num_layers
 
@@ -525,9 +522,6 @@ def test_push_offloaded_dcp_to_hisparse(
                     )
                 else:
                     source[2 * offset : 2 * offset + 2] = (token + salt, token + main_rope_tag + salt)
-            if replication > 1 or stripe % dcp == dcp_rank:
-                index_page = block * (stripe_pages * replication) + page % (stripe_pages * replication)
-                offset = index_page * block_size + row
                 source[source_indexer_k_offset + offset], source[source_indexer_scale_offset + offset] = (
                     token + indexer_k_tag + salt,
                     token + indexer_scale_tag + salt,
@@ -548,8 +542,8 @@ def test_push_offloaded_dcp_to_hisparse(
         sender.layer_name_to_spec_index = {name: idx % 2 for idx, name in enumerate(layer_names)}
         sender.transfer_metadata = make_transfer_metadata(
             layer_names=layer_names,
-            layer_block_sizes=[block_size * stripe_pages, block_size * stripe_pages * replication] * num_layers,
-            block_size_scales=[[stripe_pages] * len(main_sizes), [stripe_pages * replication] * 2] * num_layers,
+            layer_block_sizes=[block_size * stripe_pages] * (2 * num_layers),
+            block_size_scales=[[stripe_pages] * len(main_sizes), [stripe_pages] * 2] * num_layers,
             block_shapes=[[(block_size, size // block_size) for size in layer] for layer in sizes],
             # All layers share one rotating physical source buffer.
             base_addrs=[
@@ -560,7 +554,6 @@ def test_push_offloaded_dcp_to_hisparse(
             block_lens=sizes,
             block_strides=sizes,
             cp_kv_cache_interleave_size=interleave,
-            indexer_replication_sizes=[0, replication] * num_layers,
         )
         sender.engine.batch_transfer_sync_write.side_effect = mock_rdma_copy
         sender._send_done = MagicMock(return_value=True)

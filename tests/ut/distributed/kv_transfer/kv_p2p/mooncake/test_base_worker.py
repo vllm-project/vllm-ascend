@@ -108,12 +108,28 @@ def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     assert worker.layer_name_to_spec_index == {"layer.0": 0, "layer.1": 1}
 
 
-@pytest.mark.parametrize("tp", [2, 4])
-@pytest.mark.parametrize("enabled", [False, True])
+def _make_registration_worker(monkeypatch, config, *, block_size=16, tp=1, dcp=1):
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=block_size))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.tp_size, worker.tp_rank, worker.pcp_rank = tp, 0, 0
+    worker.dcp_size = dcp
+    worker.kv_cache_config = config
+    worker.block_size = block_size
+    worker.engine_id, worker.te_rpc_port = "engine-d", 9000
+    worker.side_channel_host, worker.handshake_port = "10.0.0.1", 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    return worker
+
+
+@pytest.mark.parametrize(
+    "tp,dcp,shards",
+    [(2, 1, 1), (2, 1, 2), (4, 1, 4), (4, 4, 1)],
+    ids=["no-cp", "indexer-cp2", "indexer-cp4", "dcp4"],
+)
 @pytest.mark.parametrize("pages_per_rank", [1, 2])
 @pytest.mark.parametrize("shared_group", [False, True])
-def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled, pages_per_rank, shared_group):
-    shards = tp if enabled else 1
+def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, dcp, shards, pages_per_rank, shared_group):
     logical_span = 128 * shards * pages_per_rank
     index = AscendSFAIndexerCacheSpec(
         block_size=logical_span,
@@ -138,14 +154,7 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
         if shared_group
         else [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
     )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.dcp_size = 1
-    worker.tp_size, worker.tp_rank, worker.pcp_rank = tp, 0, 0
-    worker.block_size, worker.engine_id, worker.te_rpc_port = 128, "index-cp", 9000
-    worker.side_channel_host, worker.handshake_port = "127.0.0.1", 5000
-    worker.kv_cache_config = KVCacheConfig(
+    config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_groups=groups,
         kv_cache_tensors=[
@@ -158,21 +167,21 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
             for name, views in caches.items()
         ],
     )
-    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    worker = _make_registration_worker(monkeypatch, config, block_size=128, tp=tp, dcp=dcp)
 
     worker.register_kv_caches(caches)
 
     transferred = worker.kv_cache_specs[worker.layer_name_to_spec_index["index"]]
     assert transferred is index
     assert index.block_size == logical_span and index.indexer_cp_size == shards
-    assert index.page_size_bytes == transferred.page_size_bytes == 128 * pages_per_rank * 128 * 2
+    assert index.page_size_bytes == 128 * pages_per_rank * 128 * 2
     assert worker.kv_cache_specs[worker.layer_name_to_spec_index["main"]] is main
     metadata = worker.transfer_metadata
     assert metadata.layer_names == ["main", "index"]
     assert metadata.layer_block_sizes == [logical_span, 128 * pages_per_rank]
     assert metadata.block_size_scales == [[logical_span // 128] * 2, [pages_per_rank]]
     assert metadata.dcp_sharded == [True, True]
-    assert metadata.layer_dcp_sizes == [1, shards]
+    assert metadata.layer_dcp_sizes == [dcp, shards if shards > 1 else dcp]
     assert metadata.group_indices == ([0, 0] if shared_group else [0, 1])
     assert metadata.block_lens == [[128 * 8 * 2] * 2, [128 * 128 * 2]]
     assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in views] for views in caches.values()]
@@ -197,28 +206,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.dcp_size = 1
-    worker.kv_cache_config = config
-    worker.engine_id = "engine-d"
-    worker.te_rpc_port = 9000
-    worker.block_size = 16
-    worker.side_channel_host = "10.0.0.1"
-    worker.handshake_port = 5000
-    transfer_engine = MagicMock()
-    monkeypatch.setattr(
-        base_worker,
-        "global_te",
-        transfer_engine,
-    )
-    monkeypatch.setattr(
-        base_worker,
-        "validate_register_region_count",
-        MagicMock(),
-    )
+    worker = _make_registration_worker(monkeypatch, config)
 
     worker.register_kv_caches({"layer.0": [k_cache, v_cache]})
 
@@ -232,7 +220,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
     assert metadata.block_strides == [[k_cache.stride(0) * 2, v_cache.stride(0) * 2]]
     assert metadata.block_lens == [[256, 256]]
     assert tuple(k_cache.shape) == shape
-    transfer_engine.register_buffer.assert_called_once()
+    base_worker.global_te.register_buffer.assert_called_once()
 
 
 @pytest.mark.parametrize("qsa", [False, True])
@@ -350,7 +338,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
     backend = AscendMiniMaxM3SparseBackend
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
-        make_sfa_indexer_spec(block_size=256, replication_size=1),
+        make_sfa_indexer_spec(block_size=256),
         dtype=torch.int8,
         scale_dim=1,
         scale_dtype=torch.float32,
@@ -523,28 +511,7 @@ def test_register_kv_caches_merges_page_spans(
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
     )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.dcp_size = 1
-    worker.kv_cache_config = config
-    worker.engine_id = "engine-d"
-    worker.te_rpc_port = 9000
-    worker.block_size = 16
-    worker.side_channel_host = "10.0.0.1"
-    worker.handshake_port = 5000
-    transfer_engine = MagicMock()
-    monkeypatch.setattr(
-        base_worker,
-        "global_te",
-        transfer_engine,
-    )
-    monkeypatch.setattr(
-        base_worker,
-        "validate_register_region_count",
-        MagicMock(),
-    )
+    worker = _make_registration_worker(monkeypatch, config)
 
     worker.register_kv_caches({"layer.0": caches})
 
@@ -656,7 +623,6 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(
     assert metadata.block_lens == [[slot_elems * raw_cache.element_size()]]
     assert metadata.block_shapes == [[(slot_elems,)]]
     assert metadata.block_size_scales == [[block_scale]]
-    assert metadata.indexer_replication_sizes == [0]
     assert metadata.cp_kv_cache_interleave_size == 16
 
 
@@ -679,13 +645,9 @@ def test_shared_storage_is_not_enough_to_identify_a_packed_page() -> None:
     assert worker._get_shared_page_metadata((k_cache, v_cache)) is None
 
 
-@pytest.mark.parametrize("replication_size", [1, 2])
-def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
-    monkeypatch,
-    replication_size: int,
-) -> None:
-    spec = make_sfa_indexer_spec(block_size=16, replication_size=replication_size)
-    slab = torch.empty((2 * replication_size, 144), dtype=torch.float16)
+def test_register_kv_caches_publishes_indexer_key_and_scale_views(monkeypatch) -> None:
+    spec = make_sfa_indexer_spec(block_size=16)
+    slab = torch.empty((2, 144), dtype=torch.float16)
     cache = slab[:, :128].view(-1, 16, 1, 8)
     scale = slab[:, 128:].view(-1, 16, 1, 1)
     config = KVCacheConfig(
@@ -700,38 +662,15 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
     )
-    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
-    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
-    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
-    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
-    worker.dcp_size = 1
-    worker.kv_cache_config = config
-    worker.engine_id = "engine-d"
-    worker.te_rpc_port = 9000
-    worker.block_size = 16
-    worker.side_channel_host = "10.0.0.1"
-    worker.handshake_port = 5000
-    transfer_engine = MagicMock()
-    monkeypatch.setattr(
-        base_worker,
-        "global_te",
-        transfer_engine,
-    )
-    monkeypatch.setattr(
-        base_worker,
-        "validate_register_region_count",
-        MagicMock(),
-    )
+    worker = _make_registration_worker(monkeypatch, config)
 
     worker.register_kv_caches({"layer.0.indexer": [cache, scale]})
 
     metadata = worker.xfer_handshake_metadata
     assert metadata is not None
-    assert metadata.indexer_replication_sizes == [replication_size]
-    assert metadata.layer_block_sizes == [16 * replication_size]
+    assert metadata.layer_block_sizes == [16]
     assert metadata.kv_caches_base_addr == [[cache.data_ptr(), scale.data_ptr()]]
-    assert metadata.block_size_scales == [[replication_size, replication_size]]
-    assert metadata.layer_block_sizes[0] // metadata.block_size_scales[0][0] == spec.block_size
+    assert metadata.block_size_scales == [[1, 1]]
 
 
 @pytest.fixture(params=[False, True], ids=["single-tensor", "kv-pair"])

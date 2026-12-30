@@ -32,8 +32,9 @@ from .helpers import make_circular_spec, make_full_spec, make_kv_cache_tensor, m
 
 @pytest.mark.parametrize("ordinary_dcp_size", [1, 2, 4])
 @pytest.mark.parametrize("sharded", [False, True])
-def test_spec_transfer_width_preserves_ordinary_dcp(ordinary_dcp_size, sharded):
-    spec = replace(make_full_spec(), dcp_sharded=sharded)
+@pytest.mark.parametrize("spec", [make_full_spec(), make_sfa_indexer_spec()], ids=["attention", "indexer"])
+def test_spec_transfer_width_preserves_ordinary_dcp(ordinary_dcp_size, sharded, spec):
+    spec = replace(spec, dcp_sharded=sharded)
     assert get_spec_dcp_size(spec, ordinary_dcp_size, is_circular=False) == (ordinary_dcp_size if sharded else 1)
     assert get_spec_dcp_rank(spec, ordinary_dcp_rank=1, tp_rank=3) == 1
 
@@ -45,7 +46,7 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     span = 128 * tp
     full = make_full_spec(block_size=span)
     index = replace(
-        make_sfa_indexer_spec(block_size=span, replication_size=1),
+        make_sfa_indexer_spec(block_size=span),
         indexer_cp_size=tp if enabled else 1,
         dcp_sharded=sharded,
     )
@@ -53,10 +54,6 @@ def test_transfer_width_follows_planned_spec_without_model_config(tp, enabled, s
     assert get_spec_dcp_size(index, 1, is_circular=False) == (tp if enabled else 1)
     assert get_spec_dcp_rank(index, ordinary_dcp_rank=0, tp_rank=tp - 1) == (tp - 1 if enabled else 0)
     assert index.block_size == span and index.dcp_sharded is sharded
-
-
-def test_transfer_width_keeps_replicated_indexer_unsharded():
-    assert get_spec_dcp_size(make_sfa_indexer_spec(replication_size=4), 4, is_circular=False) == 1
 
 
 def test_transfer_width_uses_group_policy_before_legacy_layout_tags():

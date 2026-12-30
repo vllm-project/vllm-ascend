@@ -131,8 +131,6 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_siz
     monkeypatch.setattr(vllm_envs, "VLLM_KV_CACHE_LAYOUT", requested)
 
     specs = make_specs(layers=1, loop_layers=())
-    indexer = "model.layers.0.indexer"
-    specs[indexer] = replace(specs[indexer], sfa_dcp_replicated_indexer_size=dcp_size)
     main = specs["model.layers.0.attn"]
     backends = config.model_config.hf_text_config.get_ascend_mla_backends()
     source = SimpleNamespace(
@@ -531,9 +529,8 @@ def test_shared_window_rejects_a_different_component_layout(monkeypatch, name):
         allocate_worker_cache(monkeypatch, specs, 4)
 
 
-@pytest.mark.parametrize(("cache_dtype", "dtype"), [("fp8", torch.float8_e4m3fn), ("int8", torch.int8)])
-@pytest.mark.parametrize("indexer_replicas", [1, 4])
-def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, cache_dtype, dtype, indexer_replicas):
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8], ids=["fp8", "int8"])
+def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, dtype):
     specs = make_specs()
     for name, spec in specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):
@@ -542,17 +539,16 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
                 dtype=dtype,
                 scale_dim=1,
                 scale_dtype=torch.float32,
-                sfa_dcp_replicated_indexer_size=indexer_replicas,
             )
         else:
             specs[name] = replace(spec, head_size=656, dtype=dtype, cache_sparse_sfa_c8=True)
-    assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132 * indexer_replicas}
+    assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132}
     caches = allocate_worker_cache(monkeypatch, specs, 4)
     main, window = "model.layers.0.attn", "model.layers.2.loop_kv"
     indexer_name = "model.layers.2.indexer"
     key, scale = caches[indexer_name]
-    assert key.shape == (4 * indexer_replicas, 128, 1, 128) and key.dtype == dtype
-    assert scale.shape == (4 * indexer_replicas, 128, 1, 1) and scale.dtype == torch.float32
+    assert key.shape == (4, 128, 1, 128) and key.dtype == dtype
+    assert scale.shape == (4, 128, 1, 1) and scale.dtype == torch.float32
     assert scale.data_ptr() == key.data_ptr() + key.nbytes
     (rows,) = caches[window]
     assert rows.shape == (4, 128, 1, 656)

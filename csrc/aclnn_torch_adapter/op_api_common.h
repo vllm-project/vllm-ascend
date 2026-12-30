@@ -444,6 +444,20 @@ inline aclTensor *ConvertType(const at::Tensor &at_tensor) {
                            const_cast<void *>(aclInput.storage().data()));
   }
 
+  if (acl_data_type == ACL_FLOAT4_E2M1 && dimNum > 0 && !storageDims.empty()) {
+    // PyTorch counts packed pairs. ACL describes the same storage in logical FP4 elements.
+    auto sizes = at_tensor.sizes().vec();
+    auto strides = at_tensor.strides().vec();
+    sizes.back() *= 2;
+    for (size_t i = 0; i + 1 < strides.size(); ++i) {
+      strides[i] *= 2;
+    }
+    storageDims.back() *= 2;
+    return aclCreateTensor(sizes.data(), sizes.size(), acl_data_type, strides.data(),
+                           at_tensor.storage_offset() * 2, format, storageDims.data(),
+                           storageDims.size(), const_cast<void *>(at_tensor.storage().data()));
+  }
+
   auto acl_tensor = aclCreateTensor(
       at_tensor.sizes().data(), at_tensor.sizes().size(), acl_data_type,
       at_tensor.strides().data(), at_tensor.storage_offset(), format,

@@ -1735,6 +1735,10 @@ ge::graphStatus QLIV2InfoParser::CheckKeyContiguous() const
         // A11 校验: 显式属性 stride0 不得小于紧凑值 (0 轴只允许 padding 型非连续)
         if (opParamInfo_.keyStride0Attr != nullptr && *opParamInfo_.keyStride0Attr > 0) {
             uint64_t compactKey0 = static_cast<uint64_t>(blockSize_) * n2Size_ * headDim_;
+            // Unlike the ACL tensor stride, the explicit PyTorch stride counts packed pairs.
+            if (*opParamInfo_.quantMode == QUANT_MODE_MXFP4) {
+                compactKey0 /= MXFP4_PACK_NUM;
+            }
             OP_CHECK_IF(static_cast<uint64_t>(*opParamInfo_.keyStride0Attr) < compactKey0,
                         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                             opName_, "key_stride0",
