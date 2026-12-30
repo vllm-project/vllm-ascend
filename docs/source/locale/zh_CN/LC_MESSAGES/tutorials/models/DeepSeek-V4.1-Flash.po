@@ -601,8 +601,8 @@ msgstr ""
 msgid "### 5.4 1P1D Deployment with Mooncake KV Cache Pool"
 msgstr "### 5.4 使用 Mooncake KV Cache Pool 的 1P1D 部署"
 
-msgid "#### 5.4.1 Prepare the Mooncake Services"
-msgstr "#### 5.4.1 准备 Mooncake 服务"
+msgid "##### 5.4.1.1 Prepare the Mooncake Services"
+msgstr "##### 5.4.1.1 准备 Mooncake 服务"
 
 msgid "Configure `mooncake.json`:"
 msgstr "配置 `mooncake.json`："
@@ -626,8 +626,8 @@ msgstr ""
 "default_kv_lease_ttl 控制 KV 对象的默认租约 TTL（毫秒）。\n"
 "通过 --default_kv_lease_ttl 配置它，并保持其大于 ASCEND_CONNECT_TIMEOUT 和 ASCEND_TRANSFER_TIMEOUT。"
 
-msgid "#### 5.4.2 Start the Prefill Node with Pooling"
-msgstr "#### 5.4.2 启动带 Pooling 的 Prefill 节点"
+msgid "##### 5.4.1.2 Start the Prefill Node with Pooling"
+msgstr "##### 5.4.1.2 启动带 Pooling 的 Prefill 节点"
 
 msgid ""
 "On the Prefill node, save the following script as `run_dp_template.sh`. Set\n"
@@ -638,8 +638,8 @@ msgstr ""
 "本地环境设置 `LOCAL_IP`、`NIC_NAME`、`MODEL_PATH` 和\n"
 "`MOONCAKE_CONFIG_DIR`。"
 
-msgid "#### 5.4.3 Start the Decode Node with Pooling"
-msgstr "#### 5.4.3 启动带 Pooling 的 Decode 节点"
+msgid "##### 5.4.1.3 Start the Decode Node with Pooling"
+msgstr "##### 5.4.1.3 启动带 Pooling 的 Decode 节点"
 
 msgid ""
 "On the Decode node, save the following script as `run_dp_template.sh`. Set\n"
@@ -650,8 +650,8 @@ msgstr ""
 "本地环境设置 `LOCAL_IP`、`NIC_NAME`、`MODEL_PATH` 和\n"
 "`MOONCAKE_CONFIG_DIR`。"
 
-msgid "#### 5.4.4 Startup and Verification"
-msgstr "#### 5.4.4 启动与验证"
+msgid "##### 5.4.1.4 Startup and Verification"
+msgstr "##### 5.4.1.4 启动与验证"
 
 msgid ""
 "Send the same request twice with a reusable prefix. Confirm that Prefill "
