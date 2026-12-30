@@ -643,6 +643,7 @@
             "vllm-ascend/qwen36-35ba3b-moe-all-linear-poken-lora",
             "deepseek-ai/DeepSeek-V4-Flash-0731",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
             "Eco-Tech/GLM-5.3-Flash-w8a8-mxfp8",
             "Eco-Tech/GLM-5.3-w8a8c8",
             "Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8",
