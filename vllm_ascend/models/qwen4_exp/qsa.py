@@ -68,7 +68,7 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
+from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear, AscendRowParallelLinear
 
 try:
     _qsa_rmsnorm_mrope = importlib.import_module("vllm_ascend.ops.triton.qwen4_exp.qsa_rmsnorm_mrope")
@@ -104,7 +104,9 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows
 from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages, union_restore
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.kv_cache.mxfp_c8 import _quant_weight_loader, normalize_mxfp_v_scale
+from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import attention_calculation_stream
 
@@ -2559,17 +2561,25 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             _qsa_shared_dynamic_quant_with_output(hidden_states, positions, output, gate, layer_name)
         flat_output = output.view(rows, -1)
         if use_qsa_hotpath():
-            torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
-                flat_output,
-                gate.view(rows, -1),
-                # Shape is available during Dynamo tracing. Reading runtime
-                # attention metadata here folds its profiling value (zero)
-                # into the compiled graph and clears every decoded QSA row.
-                # _dispatch_qsa already initializes graph-padding output, and
-                # the projection writes the gate for every physical row.
-                rows,
-            )
-            gated = flat_output
+            if getattr(self, "_fuse_o_proj_quant", False) and flat_output.dtype in (torch.float16, torch.bfloat16):
+                q_out, s_out = torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_quant(
+                    flat_output,
+                    gate.view(rows, -1),
+                    rows,
+                )
+                gated: torch.Tensor | PreparedLinearInput = PreparedLinearInput(q_out, s_out, flat_output.dtype)
+            else:
+                torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_(
+                    flat_output,
+                    gate.view(rows, -1),
+                    # Shape is available during Dynamo tracing. Reading runtime
+                    # attention metadata here folds its profiling value (zero)
+                    # into the compiled graph and clears every decoded QSA row.
+                    # _dispatch_qsa already initializes graph-padding output, and
+                    # the projection writes the gate for every physical row.
+                    rows,
+                )
+                gated = flat_output
         else:
             gated = flat_output * torch.sigmoid(gate.view(rows, -1))
         result, _ = self.o_proj(gated)
@@ -2590,9 +2600,30 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             )
         _quant_weight_loader(param, loaded_weight.view(torch.uint8))
 
+    def _can_fuse_o_proj_quant(self) -> bool:
+        proj = getattr(self, "o_proj", None)
+        if (
+            type(proj) is not AscendRowParallelLinear
+            or not getattr(proj, "input_is_parallel", False)
+            or getattr(proj, "custom_op", None) is not None
+            or getattr(proj, "bias", None) is not None
+            or getattr(self, "is_mtp_qsa", False)
+            or getattr(self, "layer_name", "").startswith("mtp.")
+        ):
+            return False
+        width = getattr(self, "num_heads", 0) * getattr(self, "head_dim", 0)
+        if width <= 0 or width > _qsa_gate._QUANT_MAX_WIDTH:
+            return False
+        adapter = getattr(proj, "quant_method", None)
+        if type(adapter) is not AscendLinearMethod:
+            return False
+        scheme = getattr(adapter, "quant_method", None)
+        return type(scheme) is AscendW8A8DynamicLinearMethod and scheme.act_quant_type == torch.int8
+
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()
         validate_oscar_rotations(self)
+        self._fuse_o_proj_quant = self._can_fuse_o_proj_quant()
         kv_format = layer_kv_format(self)
         if kv_format.is_mx:
             # Once bound, the worker validates residency before publishing a
