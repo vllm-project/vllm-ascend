@@ -10,9 +10,14 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
-from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import vllm_dcp_ranks_by_worker
+from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.helpers import (
+    make_group,
+    make_mamba_spec,
+    vllm_dcp_ranks_by_worker,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
@@ -455,6 +460,7 @@ def _run_mamba_case(worker, monkeypatch, producers, p_tp, d_tp, p_dcp, d_dcp, p_
         )
         for field in ("layer_names", "kv_caches_base_addr", "block_shapes", "block_lens", "block_strides"):
             setattr(sender, field, getattr(sender.transfer_metadata, field))
+        sender.kv_cache_config.kv_cache_groups[0] = make_group(make_mamba_spec(4), MambaManager.config())
         sender.kv_cache_specs = [
             Mock(
                 spec=push_worker.MambaSpec,

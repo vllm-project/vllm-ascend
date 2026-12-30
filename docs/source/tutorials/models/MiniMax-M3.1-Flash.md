@@ -81,10 +81,10 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
 === "A3 series (W4A8)"
 
-    Set the model path to the W4A8 checkpoint on each A3 host. The nightly tag tracks the 0.35 release candidate branch.
+    Set the model path to the W4A8 checkpoint on each A3 host.
 
     ```bash
-    export IMAGE="quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc-a3-openeuler"
+    export IMAGE="quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3-openeuler"
     export CONTAINER_NAME=minimax_m31_flash
     export MODEL_DIR="<MINIMAX_M31_FLASH_W4A8_PATH>"
     export WORK_DIR="<DEPLOYMENT_DIRECTORY>"
@@ -380,6 +380,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_ENGINE_READY_TIMEOUT_S=3600
     export HCCL_CONNECT_TIMEOUT=600
+    export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
@@ -455,6 +456,7 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export VLLM_ENGINE_READY_TIMEOUT_S=3600
     export HCCL_CONNECT_TIMEOUT=600
+    export HCCL_INTRA_ROCE_ENABLE=1
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
@@ -529,9 +531,9 @@ On A3 and 950DT, both configurations use `MooncakeConnectorV2` for live KV trans
 
 #### 5.3.1 Direct PD Disaggregation {: #531-direct-pd-disaggregation }
 
-All three configurations use DSpark with seven draft tokens. Prefill runs the target and draft models in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model. The A2 draft runs eagerly, A3 enables draft graphs, and 950DT uses the default draft execution mode. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
+All three configurations use DSpark with seven draft tokens. Prefill runs the target and draft models in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model. A2 and A3 enable draft graphs, and 950DT uses the default draft execution mode. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-A2 uses the default graph capture limit of 512 tokens per DP engine. A3 sets this limit explicitly. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. The A3 default limits each engine to 64 requests. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
+For the capture limit, A2 and A3 explicitly set it to 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
@@ -556,15 +558,24 @@ The following values match the scripts below and summarize the host-specific set
 | DP RPC port | — | 12321, D1 is the DP master |
 | KV port | 24000 | 36200 |
 | PP layer partition | 17,15,15,13 | — |
-| max-num-seqs | 16 | 128 |
-| max-num-batched-tokens | 32768 | 2048 |
-| max-num-scheduled-tokens | 32768 | vLLM default |
-| long-prefill-token-threshold | 32768 | vLLM default |
-| gpu-memory-utilization | 0.86 | 0.92 |
-| Execution mode | Eager (target and draft) | FULL_DECODE_ONLY; draft eager |
+| max-num-seqs | 16 | 64 |
+| max-num-batched-tokens | 16384 | 1024 |
+| max-num-scheduled-tokens | 16384 | vLLM default |
+| long-prefill-token-threshold | 16384 | vLLM default |
+| gpu-memory-utilization | 0.86 | 0.94 |
+| Execution mode | Eager (target and draft) | FULL_DECODE_ONLY with a 512-token capture cap; draft graphs |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
+| LM head and embedding TP | Standard TP4 | Fine-grained TP4 for both |
+| Target `--kv-cache-dtype` | `int8` | `int8` |
+| DSpark draft `kv_cache_dtype` | `bfloat16` | `bfloat16` |
+| Indexer DCP | Disabled | Enabled, interleave size `128` |
+| `enable_fused_mc2` | `2` | `2` |
 | Weight | W4A8 | W4A8 |
 | KV connector | MooncakeConnectorV2 | MooncakeConnectorV2 |
+
+Use the W4A8 checkpoint with `fa_v.scale` tensors for INT8 KV caching (C8). Keep layers `0 1 2 57 58 59` in BF16 on all six hosts. For Indexer DCP, the `cann_ops_transformer` package on each Decode host must support `return_choice=2` in both `msa_index_score` and `msa_index_score_v2`.
+
+Set `finegrained_tp_config` only on Decode, where PP is 1. Prefill uses PP4, which does not support fine-grained TP.
 
 **Prefill host values**
 
@@ -683,9 +694,9 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     KV_PORT=24000
     MAX_NUM_SEQS=16
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=32768
-    MAX_SCHEDULED_TOKENS=32768
-    LONG_PREFILL_TOKEN_THRESHOLD=32768
+    MAX_BATCHED_TOKENS=16384
+    MAX_SCHEDULED_TOKENS=16384
+    LONG_PREFILL_TOKEN_THRESHOLD=16384
     GPU_MEMORY_UTILIZATION=0.86
 
     # Fixed runtime configuration.
@@ -714,8 +725,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
@@ -740,7 +751,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
         --enforce-eager \
-        --kv-cache-dtype bfloat16 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
         --reasoning-parser minimax_m3 \
         --additional-config '{
@@ -789,10 +801,12 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     SERVICE_PORT=$((8000 + LOCAL_RANK))
     DP_RPC_PORT=12321
     KV_PORT=36200
-    MAX_NUM_SEQS=128
+    MAX_NUM_SEQS=64
     MAX_MODEL_LEN=133000
-    MAX_BATCHED_TOKENS=2048
-    GPU_MEMORY_UTILIZATION=0.92
+    MAX_BATCHED_TOKENS=1024
+    GPU_MEMORY_UTILIZATION=0.94
+    COMPILATION_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512}'
+    M31_INDEXER_CP=true
 
     # Fixed runtime configuration.
     export VLLM_USE_V2_MODEL_RUNNER=1
@@ -811,8 +825,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --port "$SERVICE_PORT" \
         --served-model-name minimax-m3.1-flash \
         --trust-remote-code \
-        --hf-overrides '{"architectures":["MiniMaxM3SparseForCausalLM"]}' \
-        --language-model-only \
+        --limit-mm-per-prompt '{"image":8,"video":0}' \
+        --enable-request-id-headers \
         --quantization ascend \
         --dtype bfloat16 \
         --tensor-parallel-size 4 \
@@ -825,24 +839,29 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
         --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
         --block-size 128 \
-        --kv-cache-dtype bfloat16 \
+        --cp-kv-cache-interleave-size 128 \
+        --kv-cache-dtype int8 \
+        --kv-cache-dtype-skip-layers 0 1 2 57 58 59 \
         --enable-chunked-prefill \
         --enable-prefix-caching \
         --disable-hybrid-kv-cache-manager \
-        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":true,"kv_cache_dtype":"bfloat16"}' \
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"enforce_eager":false,"kv_cache_dtype":"bfloat16"}' \
+        --attention-config '{"indexer_decode_cp":'"$M31_INDEXER_CP"'}' \
         --reasoning-parser minimax_m3 \
         --data-parallel-size 8 \
         --data-parallel-size-local 1 \
         --data-parallel-rank "$DP_RANK" \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
-        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --no-enable-batch-sharded-sampling \
+        --compilation-config "$COMPILATION_CONFIG" \
         --additional-config '{
             "enable_cpu_binding":true,
             "multistream_overlap_shared_expert":false,
             "enable_shared_expert_dp":true,
             "enable_flashcomm1":true,
             "weight_nz_mode":1,
+            "finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4},
             "enable_fused_mc2":2
         }' \
         --kv-transfer-config '{
@@ -904,7 +923,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL1_IP="<P1_IP>"
@@ -1340,7 +1359,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -1819,7 +1838,7 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
     **Prepare one storage process on Prefill**
 
-    Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
+    Install the [Memcache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
 
     !!! warning "Use an empty, dedicated device"
 
@@ -1978,7 +1997,7 @@ On A3, change only the Prefill script from [Section 5.3.1](#531-direct-pd-disagg
 | `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
 | `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100 + DP_RANK` on Decode. |
 
-On A3, Prefill reads and writes the local MemCache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
+On A3, Prefill reads and writes the local Memcache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
 
 On 950DT, Prefill queries the pool for matching prefixes and transfers KV layer by layer. Decode workers contribute storage. Use these settings on 950DT.
 
@@ -2497,18 +2516,20 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 #### 5.4.5 Verification
 
 1. Check the pool on each host that provides storage.
-    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial MemCache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
+    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial Memcache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
 
     - **950DT** — Check `meta.log` and the worker logs for LocalService registration and UBS IO initialization. Confirm that each host uses the dedicated device in its `mmc-local.conf`. Verify that the router lists four Decode endpoints, two per host.
 2. Send a request to the selected router on port `19080` with model name `minimax-m3.1-flash` as shown in [Section 6](#6-functional-verification). Check that Decode receives KV from Prefill through `MooncakeConnectorV2`.
 3. Repeat a long prefix after it leaves the local Prefill cache. Check the Prefill logs for a successful pool lookup and load. On 950DT, `--enable-prompt-tokens-details` lets the example proxy report `usage.prompt_tokens_details.cached_tokens`. This count alone cannot identify the cache tier.
-4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the MemCache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
+4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the Memcache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
 
 For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. For warmup, repeat the last token once so that each request has 117,761 input tokens. For replay, replace that extra token with a fresh 13,312-token suffix to reach 131,072 input tokens. Send the prefixes in the same order and keep their token IDs and cache salt unchanged. Increase the number of prefixes if they all fit in the local cache.
 
 On A3, compare counters before and after replay. A rise in `vllm:external_prefix_cache_hits_total` on **P** shows that the store supplied tokens. A rise on **D** measures the P→D handoff. For SSD reuse, also verify that `memcache_get_hits_ssd_total` increases and `memcache_rewarm_failed_total` stays unchanged. A prefix served entirely from P's HBM does not exercise the store read path.
 
 ### 5.5 1M-Token Context Deployment {: #55-1m-token-context-deployment }
+
+For this 1M deployment, add `--ulimit memlock=-1` to the `docker run` commands in section 4.1 when creating the Prefill and Decode containers. CPU weight offloading on Decode requires pinned host memory and can fail with `aclrtMallocHostWithCfg 207001` if the memlock limit is too low.
 
 On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 1M-token context includes **1,047,552 input tokens** (including the chat template) and **1,024 tokens reserved for output**. Both deployments use text-only 1P1D with one Prefill host and two hosts for a single distributed Decode service. Disable local prefix caching on all three hosts.
 
@@ -3234,7 +3255,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -3288,7 +3309,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --max-retries 0 --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -3375,7 +3396,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert response["choices"][0]["finish_reason"] == "stop"
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
-    print("PASS — 1,047,552 input tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens and all three records retrieved")
     PYCODE
     ```
 
@@ -3459,7 +3480,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
     Path("response-1m.txt").write_text(text)
-    print("PASS — 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
     PYCODE
     ```
 
@@ -3676,11 +3697,11 @@ The single-node examples in Section 5.1 and Decode examples in Sections 5.3 and 
 
 | Setting | A2 | A3 | 950DT products |
 | --- | --- | --- | --- |
-| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY"` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
-| Draft `--speculative-config` | `"enforce_eager":true` | `"enforce_eager":false` | `"enforce_eager":true` in Section 5.1. Omit `enforce_eager` on Decode in Sections 5.3.1 and 5.4. |
+| Target `--compilation-config` | `"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":512` (Decode; Prefill uses `--enforce-eager`) | `"cudagraph_mode":"FULL_DECODE_ONLY"` | `"cudagraph_mode":"FULL_DECODE_ONLY"` |
+| Draft `--speculative-config` | `"enforce_eager":false` | `"enforce_eager":false` | `"enforce_eager":true` in Section 5.1. Omit `enforce_eager` on Decode in Sections 5.3.1 and 5.4. |
 | `ascend_compilation_config` inside `--additional-config` | Not set. | Keep the existing fusion settings. | Keep the original fusion settings. |
 
-In Sections 5.3.1 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true`. Decode draft execution is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 six-host PD and two-node colocation examples use eager drafts. The 950DT 1M profile also uses an eager draft. The A3 1M profile disables speculative decoding.
+In Sections 5.3.1 and 5.4, keep Prefill's `--enforce-eager` and draft `"enforce_eager":true`. Decode draft execution is independent of the target model's `FULL_DECODE_ONLY` setting. The A2 two-node colocation example uses an eager draft. The 950DT 1M profile also uses an eager draft. The A3 1M profile disables speculative decoding.
 
 The six-host A2 example uses `enable_fused_mc2=2` on Prefill and Decode. A3 uses `3` on both roles in Sections 5.3.1 and 5.4. On 950DT, Prefill uses `3` for both input lengths. Decode uses `0` for 128K and `3` for 16K. See [950DT Decode settings](#950dt-decode-settings).
 

@@ -42,6 +42,7 @@ variants:
     label: "W8A8 (Ascend A3)"
     vram_minimum_gb: 37
     supported_hardware: [ascend_910c]
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910c:
         docker_image: "quay.io/ascend/vllm-ascend:v0.30.0-a3-openeuler"

@@ -177,7 +177,7 @@ def start_fastapi_server(
 
         app = FastAPI()
         rfork_transfer_engine_info = (info.session_id, info.weights)
-        rfork_seed_format_info = dict(info.formats) if info.formats else None
+        rfork_seed_format_info = dict(info.formats or {})
 
         @app.get("/get_rfork_transfer_engine_info")
         def get_rfork_transfer_engine_info(seed_key: str):

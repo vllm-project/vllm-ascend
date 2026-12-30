@@ -109,7 +109,7 @@ class TestEplbLoadCollectionPhase(unittest.TestCase):
                 controller.state = state
                 controller.set_batch_phase(batch_has_prefill=batch_has_prefill)
 
-                if vllm_version_is("0.35.0"):
+                if vllm_version_is("0.36.0"):
                     controller.prepare_forward(object(), 7)
                     state.set_step_kind.assert_not_called()
                 else:
@@ -142,7 +142,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
         state.expert_rearrangement_step_interval = 2
         state.expert_load_window_step = 0
         state.expert_load_window_size = 2
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             state.step_has_prefill = False
             state.expert_load_window_has_prefill = torch.zeros(state.expert_load_window_size, dtype=torch.bool)
         state.should_record_tensor = None

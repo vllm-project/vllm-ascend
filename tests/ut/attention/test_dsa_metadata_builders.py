@@ -4,13 +4,15 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import torch
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.context_parallel import dsa_cp
+from vllm_ascend.attention.dsa_v1 import build_dspark_swa_indices
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage
 
 
@@ -18,9 +20,12 @@ def make_builder(cls, ratio=0):
     """Use real builder methods with CPU buffers and mocked device operators."""
     builder = cls.__new__(cls)
     builder.compressor_ratio = ratio
+    builder.layer_names = []
+    builder._uses_dspark_rope = False
     builder.speculative_config = SimpleNamespace(method="dspark", num_speculative_tokens=2)
     builder._dspark_num_query_per_req = 2
     builder.model_config = SimpleNamespace(
+        max_model_len=128,
         hf_config=SimpleNamespace(
             sliding_window=4,
             num_attention_heads=8,
@@ -32,7 +37,10 @@ def make_builder(cls, ratio=0):
     )
     builder.vllm_config = SimpleNamespace(
         model_config=builder.model_config,
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False)),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: False),
+            static_forward_context={},
+        ),
     )
     builder._device_metadata_enabled = False
     builder.compressor_metadata_buffers = None
@@ -48,6 +56,10 @@ def make_builder(cls, ratio=0):
     builder.start_pos_prefill = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_seqused_k = torch.full((4,), -1, dtype=torch.int32)
     builder.qli_cmp_residual_k = torch.full((4,), -1, dtype=torch.int32)
+    # QLI metadata resolves its quantization mode from the model configuration's indexer dtype.
+    builder.kv_cache_spec = SimpleNamespace(
+        dtype=torch.float8_e4m3fn, scale_dtype=torch.float32, scale_dim=1, head_size=8
+    )
     builder.sas_metadata_buffer_size = dsa_v1.SAS_METADATA_BUFFER_SIZE
     builder.sas_metadata_buffer = torch.zeros(builder.sas_metadata_buffer_size, dtype=torch.int32)
     builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
@@ -62,7 +74,6 @@ def make_builder(cls, ratio=0):
     builder.common_ratio_to_sas_metadata = {}
     builder.metadata_cls = dsa_v1.AscendDSAMetadata
     builder._num_compressor_metadata_rows = Mock(return_value=2)
-    builder.set_num_actual_tokens = Mock()
     return builder
 
 
@@ -70,6 +81,10 @@ class TestDSAMetadataBuilders(TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
+        self.indexer_kv_format = "fp8"
+        stack.enter_context(
+            patch.object(dsa_v1, "get_indexer_kv_format", side_effect=lambda _config: self.indexer_kv_format)
+        )
         stack.enter_context(
             patch.object(
                 dsa_v1.AscendDSAMetadataBuilder,
@@ -101,16 +116,10 @@ class TestDSAMetadataBuilders(TestCase):
                 dtype=torch.int32,
             )
         )
-        self.qli_op = stack.enter_context(
-            patch.object(
-                torch.ops._C_ascend,
-                "npu_quant_lightning_indexer_v2_metadata",
-                create=True,
-                return_value=torch.ones(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32),
-            )
-        )
+        self.qli_op = Mock(return_value=torch.ones(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
         plan = SimpleNamespace(
             layout_kv="PA_BSND",
+            requires_block_offset_slots=False,
             get_dsa_sparse_attn_metadata_op=lambda: self.sas_op,
             get_dsa_sparse_attn_metadata_kwargs=lambda device: {},
             format_dsa_slot_mapping=lambda slots, block_size: slots,
@@ -136,11 +145,13 @@ class TestDSAMetadataBuilders(TestCase):
                 SimpleNamespace(
                     get_dsa_decode_cu_seqlens_ori_kv=lambda *args: None,
                     get_dsa_decode_cu_seqlens_cmp_kv=lambda *args: None,
-                    get_dsa_indexer_quant_mode=lambda: 0,
+                    get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
+                    get_dsa_lightning_indexer_metadata_buffer_size=BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size,
+                    get_dsa_lightning_indexer_metadata=self.qli_op,
                 ),
             )
         )
-        stack.enter_context(patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(1, 0, 2, 0)))
+        self.split = stack.enter_context(patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(1, 0, 2, 0)))
 
     def build_req(self, builder=None, **kwargs):
         builder = builder or self.builder
@@ -225,15 +236,27 @@ class TestDSAMetadataBuilders(TestCase):
         self.assertIsNone(req.dspark_swa_indices)
         self.indices_op.assert_not_called()
 
+    def capture_draft(self, common, builder=None):
+        builder = builder or self.builder
+        return builder.build_for_cudagraph_capture(
+            common, common_ratio_to_sas_metadata=self.builder.common_ratio_to_sas_metadata, full_graph_mode=True
+        )
+
     def test_causal_and_noncausal_sas_do_not_alias(self):
-        self.common.causal = True
-        causal = self.build_req()
-        self.common.causal = False
-        draft = self.build_req()
-        self.assertNotEqual(causal.sas_metadata.data_ptr(), draft.sas_metadata.data_ptr())
-        self.assertTrue(torch.all(causal.sas_metadata == 1))
-        self.assertTrue(torch.all(draft.sas_metadata == 2))
+        self.builder.layer_names = ["draft.layer"]
+        causal = self.capture_draft(self.common.replace(causal=True))
+        draft = self.capture_draft(self.common)
+        causal_sas, draft_sas = causal.req_metadata.sas_metadata, draft.req_metadata.sas_metadata
+        self.assertNotEqual(causal_sas.data_ptr(), draft_sas.data_ptr())
+        self.assertTrue(torch.all(causal_sas == 1))
+        self.assertTrue(torch.all(draft_sas == 2))
         self.assertEqual(self.sas_op.call_count, 2)
+
+        for metadata in (causal, draft):
+            metadata.req_metadata.sas_metadata.zero_()
+            self.builder.update_draft_decode_metadata(metadata)
+        self.assertTrue(torch.all(causal_sas == 1))
+        self.assertTrue(torch.all(draft_sas == 2))
 
     def test_sas_shared_but_physical_indices_are_per_group(self):
         other = make_builder(dsa_v1.AscendDSASWAMetadataBuilder)
@@ -245,6 +268,33 @@ class TestDSAMetadataBuilders(TestCase):
         self.sas_op.assert_called_once()
         self.assertEqual(self.indices_op.call_count, 2)
         torch.testing.assert_close(self.indices_op.call_args.args[0], other.block_table)
+
+    def test_mtp_update_refreshes_single_token_rope_and_causal_sas(self):
+        self.builder.speculative_config.method = "mtp"
+        self.builder.layer_names = ["draft.layer"]
+        self.split.return_value = (1, 0, 1, 0)
+        query_start = torch.tensor([0, 1], dtype=torch.int32)
+        common = self.common.replace(
+            causal=True,
+            max_query_len=1,
+            num_actual_tokens=1,
+            num_input_tokens=1,
+            query_start_loc=query_start,
+            query_start_loc_cpu=query_start,
+            positions=self.common.positions[-1:],
+            slot_mapping=self.common.slot_mapping[-1:],
+        )
+        metadata = self.capture_draft(common)
+        self.rope_op.reset_mock()
+        self.sas_op.reset_mock()
+        common.positions.add_(1)
+        common.seq_lens.add_(1)
+        self.builder.update_draft_decode_metadata(metadata)
+
+        self.rope_op.assert_called_once_with(ANY, use_cache=True, layer_names=self.builder.layer_names)
+        torch.testing.assert_close(self.rope_op.call_args.args[0], common.positions)
+        self.assertEqual(self.sas_op.call_args.kwargs["max_seqlen_q"], 1)
+        self.assertEqual(self.sas_op.call_args.kwargs["ori_mask_mode"], 4)
 
     def test_sas_recomputed_next_step_at_stable_address(self):
         first = self.build_req()
@@ -275,6 +325,41 @@ class TestDSAMetadataBuilders(TestCase):
         self.qli_op.assert_called_once()
         self.sas_op.assert_not_called()
         self.indices_op.assert_not_called()
+
+    def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
+        builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        self.indexer_kv_format = "mxfp4"
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
+        builder.qli_metadata_buffer = torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32)
+        packaged_op = Mock(return_value=torch.zeros(dsa_v1.QLI_METADATA_BUFFER_SIZE, dtype=torch.int32))
+
+        with patch.object(
+            dsa_v1,
+            "DeviceOperator",
+            SimpleNamespace(
+                get_dsa_indexer_quant_mode=BaseDeviceAdaptor.get_dsa_indexer_quant_mode,
+                get_dsa_lightning_indexer_metadata_buffer_size=BaseDeviceAdaptor.get_dsa_lightning_indexer_metadata_buffer_size,
+                get_dsa_lightning_indexer_metadata=packaged_op,
+            ),
+        ):
+            result = builder._build_qli_metadata(
+                {},
+                torch.tensor([0, 1], dtype=torch.int32),
+                torch.tensor([9], dtype=torch.int32),
+                1,
+                36,
+            )
+            self.assertIs(result, builder.qli_metadata_buffer)
+
+        self.qli_op.assert_not_called()
+        packaged_op.assert_called_once()
+        kwargs = packaged_op.call_args.kwargs
+        self.assertEqual(kwargs["quant_mode"], 5)
+        self.assertEqual(kwargs["cmp_ratio"], 4)
+        torch.testing.assert_close(kwargs["seqused_k"], torch.tensor([2], dtype=torch.int32))
+        torch.testing.assert_close(kwargs["cmp_residual_k"], torch.tensor([1], dtype=torch.int32))
 
     def test_compressed_attention_skips_qli_and_shares_start_positions(self):
         first_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
@@ -318,26 +403,96 @@ class TestDSAMetadataBuilders(TestCase):
         self.sas_op.assert_not_called()
         self.qli_op.assert_not_called()
 
-    def test_dspark_rope_is_staged_once_per_invocation(self):
+    def test_dspark_target_stages_rope_once_per_invocation(self):
         other = make_builder(dsa_v1.AscendDSASWAMetadataBuilder)
         proxy = Mock()
         proxy.copy_to_buffers.return_value = (object(), object())
         self.rope_op.return_value = (proxy, object())
-        shared: dict[Any, Any] = {}
-        results = []
+        common = self.common.replace(causal=True)
         for builder in (self.builder, other):
             builder.vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs = lambda: True
-            results.append(
-                builder.build_for_cudagraph_capture(
-                    self.common,
-                    common_ratio_to_sas_metadata=shared,
-                    full_graph_mode=True,
-                )
-            )
-        self.rope_op.assert_called_once()
-        self.assertFalse(self.rope_op.call_args.kwargs["use_cache"])
-        proxy.copy_to_buffers.assert_called_once()
-        self.assertIs(results[0].req_metadata.cos, results[1].req_metadata.cos)
+        first = self.capture_draft(common).req_metadata
+        second = self.capture_draft(common, other).req_metadata
+        self.rope_op.assert_called_once_with(ANY, use_cache=False)
+        proxy.copy_to_buffers.assert_called_once_with(
+            self.builder._step_rope_buffers, self.builder.slot_mapping.shape[0]
+        )
+        self.assertIs(first.cos, proxy.copy_to_buffers.return_value[0])
+        self.assertIs(second.cos, first.cos)
+        self.assertIs(second.sin, first.sin)
+
+    def test_dspark_update_reuses_rope_views_and_refreshes_sas_indices_and_slots(self):
+        self.indices_op.side_effect = build_dspark_swa_indices
+        config = self.builder.vllm_config
+        config.model_config.hf_config.model_type = "test"
+        config.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
+        config.speculative_config = self.builder.speculative_config
+        config.speculative_config.speculator_config = SimpleNamespace(num_scheduled_spec_tokens=2)
+        config.compilation_config.cudagraph_mode = dsa_v1.CUDAGraphMode.NONE
+        context = config.compilation_config.static_forward_context
+        context.update({f"mtp.{i}.attn": SimpleNamespace(uses_dspark_rope=True) for i in range(2)})
+        spec = SimpleNamespace(block_size=4, num_states=4, tokens_per_state=1)
+        self.builder, other = (
+            dsa_v1.AscendDSASWAMetadataBuilder(spec, [f"mtp.{i}.swa_cache"], config, torch.device("cpu"))
+            for i in range(2)
+        )
+        context.clear()
+        self.builder.common_ratio_to_sas_metadata = {}
+        # Two active tokens share a four-row capture bucket.
+        self.common = self.common.replace(
+            num_input_tokens=4,
+            positions=torch.tensor([3, 4, 0, 0]),
+            slot_mapping=torch.tensor([12, 13, -1, -1], dtype=torch.int32),
+        )
+        self.common.seq_lens.fill_(5)
+        other_common = self.common.replace(
+            block_table_tensor=torch.tensor([[9, 10]], dtype=torch.int32), slot_mapping=self.common.slot_mapping.clone()
+        )
+        views = (torch.ones(4), torch.zeros(4))
+        with patch.object(dsa_v1, "get_dspark_rope_views", return_value=views) as bind:
+            results = self.capture_draft(self.common), self.capture_draft(other_common, other)
+        bind.assert_called_with(other.layer_names, 4)
+        self.assertEqual(self.sas_op.call_args.kwargs["seqused_kv"].tolist(), [5])
+        first, second = (metadata.req_metadata for metadata in results)
+        for req in (first, second):
+            self.assertIs(req.cos, views[0])
+            self.assertIs(req.sin, views[1])
+            self.assertIsNone(req.rope_positions)
+        indices = [first.dspark_swa_indices, second.dspark_swa_indices]
+        shared_sas = first.sas_metadata
+        self.assertIs(shared_sas, second.sas_metadata)
+        shared_sas.zero_()
+        torch.arange(17, 19, out=self.common.slot_mapping[:2])
+        torch.arange(41, 43, out=other_common.slot_mapping[:2])
+        self.common.positions.add_(2)
+        self.common.seq_lens.add_(2)
+        self.sas_op.reset_mock()
+        for builder, metadata in zip((self.builder, other), results, strict=True):
+            builder.update_draft_decode_metadata(metadata)
+
+        self.rope_op.assert_not_called()
+        for slots, start in zip(indices, (13, 37), strict=True):
+            expected = torch.arange(start, start + 6, dtype=torch.int32).expand(2, 6)
+            torch.testing.assert_close(slots[:, 0, :6], expected)
+        torch.testing.assert_close(first.slot_mapping, self.common.slot_mapping[:2])
+        torch.testing.assert_close(second.slot_mapping, other_common.slot_mapping[:2])
+        self.assertTrue(torch.all(shared_sas == 2))
+        self.sas_op.assert_called_once()
+        self.assertEqual(self.sas_op.call_args.kwargs["max_seqlen_q"], 2)
+        self.assertEqual(self.sas_op.call_args.kwargs["seqused_kv"].tolist(), [6])
+
+        # Triton fast path forwards the captured indices buffer and query geometry.
+        with (
+            patch.object(self.builder, "_dspark_swa_indices_fast_path_eligible", return_value=True),
+            patch.object(dsa_v1, "build_dspark_swa_slot_indices_triton", return_value=(indices[0], None)) as triton_op,
+        ):
+            self.builder.update_draft_decode_metadata(results[0])
+        triton_kwargs = triton_op.call_args.kwargs
+        self.assertIs(triton_kwargs["indices_output"], indices[0])
+        self.assertEqual(
+            (triton_kwargs["num_decode_tokens"], triton_kwargs["index_width"], triton_kwargs["num_query_per_req"]),
+            (2, 128, 2),
+        )
 
     def test_device_metadata_and_vision_keep_full_builder(self):
         self.builder._device_metadata_enabled = True
@@ -435,6 +590,62 @@ class TestDSAMetadataBuilders(TestCase):
                 self.assertIsNotNone(req.qli_metadata)
                 self.assertIsNotNone(req.start_pos)
                 self.assertIs(req.vision_swa_indices, indices)
+
+    def test_vision_fallback_uses_indexer_config_quant_mode_for_shared_qli_cache(self):
+        attention_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
+        indexer_builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
+        for builder in (attention_builder, indexer_builder):
+            builder.model_config.hf_config.vision_n_layers = 1
+            builder.model_config.hf_config.vision_max_n_token = 8
+        # Main attention cache is bfloat16; indexer cache is MXFP4.
+        attention_builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
+        self.indexer_kv_format = "mxfp4"
+        shared: dict[Any, Any] = {}
+        indices = torch.ones((2, 1, 8), dtype=torch.int32)
+        common = self.common.replace(causal=True, mm_req_doc_ranges={0: [(0, 1)]})
+        with (
+            patch.object(dsa_v1, "split_decodes_and_prefills", return_value=(0, 1, 0, 2)),
+            patch.object(dsa_v1, "build_vision_bidirectional_swa_indices", return_value=(indices, None)),
+        ):
+            attention_req = attention_builder.build(
+                0, common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+            ).req_metadata
+            indexer_req = indexer_builder.build(
+                0, common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+            ).req_metadata
+
+        self.qli_op.assert_called_once()
+        self.assertEqual(self.qli_op.call_args.kwargs["quant_mode"], 5)
+        self.assertIn(("qli", 5), shared)
+        self.assertNotIn("qli", shared)
+        self.assertIsNot(attention_req.qli_metadata, indexer_req.qli_metadata)
+        torch.testing.assert_close(attention_req.qli_metadata, self.qli_op.return_value)
+        torch.testing.assert_close(indexer_req.qli_metadata, self.qli_op.return_value)
+
+    def test_device_metadata_fallback_uses_indexer_config_quant_mode(self):
+        builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)
+        builder.kv_cache_spec = SimpleNamespace(
+            dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
+        )
+        builder._device_metadata_enabled = True
+        builder.compressor_metadata_buffers = tuple(torch.zeros(4) for _ in range(3))
+        self.indexer_kv_format = "mxfp4"
+        shared: dict[Any, Any] = {}
+        req = builder.build(
+            0, self.common, common_ratio_to_sas_metadata=shared, build_query=True, update_cache=False
+        ).req_metadata
+        indexer_tasks = [
+            task for task in builder.take_device_metadata_tasks() if task.stage is DeviceMetadataStage.INDEXER
+        ]
+        self.assertEqual(len(indexer_tasks), 1)
+        indexer_tasks[0].run()
+
+        self.qli_op.assert_called_once()
+        self.assertEqual(self.qli_op.call_args.kwargs["quant_mode"], 5)
+        self.assertIn(("qli", 5), shared)
+        torch.testing.assert_close(req.qli_metadata, self.qli_op.return_value)
 
     def test_pcp_role_outputs_and_sharing_across_real_builders(self):
         for role, ratio in (("State", 4), ("SWA", 0), ("Attention", 4), ("Attention", 128), ("Indexer", 4)):

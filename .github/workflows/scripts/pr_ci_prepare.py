@@ -18,11 +18,9 @@
 
 Runs on a bare CPU runner (stdlib only, no container startup) in two subcommands:
 
-- ``resolve``: maps the triggering event (``pull_request`` or
-  ``repository_dispatch``) to a mode (``basic`` / ``e2e`` /
-  ``main2main``), enforces authorization, eligibility, and the commit-status
-  duplicate guard, writes ``pending`` suite statuses, and fans out
-  ``main2main`` immediately when ``ci-basic`` is already green.
+- ``resolve``: selects the test scope for the current run. PR events run only
+  ``basic``. For ``/ci run``, authorize the request, check the current head
+  and suite statuses, then mark only the missing suites as pending.
 - ``context``: validates the PR title prefix, evaluates PR path filters via
   the GitHub Pull Request Files API (works identically on ``pull_request`` and
   ``repository_dispatch`` with zero git clone), and resolves the pinned vLLM
@@ -37,6 +35,7 @@ import fnmatch
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from functools import cache
@@ -59,7 +58,12 @@ VALID_TITLE_TAGS = (
 )
 
 ALLOWED_ROLES = frozenset({"triage", "write", "maintain", "admin"})
-SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-main2main")
+SUITE_MODES = {"ci-basic": "basic", "ci-e2e": "e2e", "ci-e2e-main2main": "main2main"}
+SCOPE_SUITES = {
+    "basic": ("ci-basic",),
+    "precise": ("ci-basic", "ci-e2e"),
+    "main2main": ("ci-basic", "ci-e2e-main2main"),
+}
 
 # Path filter definitions matching dorny/paths-filter `some-with-excludes`
 # semantics: a file matches a filter iff it matches at least one positive
@@ -112,6 +116,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
     ),
     "ci_pipeline_logic": (
         ".github/workflows/pr_test.yaml",
+        ".github/workflows/pr_cancel_command.yml",
         ".github/workflows/bot_ci_gate_status.yaml",
         ".github/workflows/_selected_tests.yaml",
         ".github/workflows/_selected_tests_upstream.yaml",
@@ -123,6 +128,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/scripts/ci_gate_status.py",
         ".github/workflows/scripts/ci_gate.py",
         ".github/workflows/scripts/codeql_gate.py",
+        ".github/workflows/scripts/main2main_automerge.py",
         ".github/workflows/scripts/selection_mode.py",
         ".github/workflows/scripts/resolve_vllm_refs.py",
         ".github/workflows/configs/test_config.yaml",
@@ -163,7 +169,7 @@ def gh_request(
     body: dict[str, Any] | None = None,
     method: str | None = None,
 ) -> tuple[int, Any]:
-    """Execute one GitHub REST API request and return (status_code, parsed_json)."""
+    """Return (status_code, parsed_json), retrying timed-out GitHub reads."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Accept": "application/vnd.github+json",
@@ -174,6 +180,20 @@ def gh_request(
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # A write may have succeeded even if its response timed out.
+    if req.get_method() == "GET":
+        for delay in (2, 4):
+            try:
+                return _send_request(req)
+            except (TimeoutError, urllib.error.URLError) as exc:
+                if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
+                    raise
+                print(f"::warning::GitHub GET {req.selector} timed out, retrying in {delay}s", file=sys.stderr)
+                time.sleep(delay)
+    return _send_request(req)
+
+
+def _send_request(req: urllib.request.Request) -> tuple[int, Any]:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8").strip()
@@ -198,7 +218,7 @@ def extract_run_id(target_url: str) -> int | None:
 
 def is_base_branch_covered(base_ref: str) -> bool:
     """Whether pr_test.yaml covers this target branch."""
-    return base_ref == "main" or base_ref.endswith("-dev") or base_ref.startswith("releases/v")
+    return base_ref == "main" or base_ref.startswith("releases/v")
 
 
 def has_valid_title(title: str) -> bool:
@@ -313,7 +333,8 @@ def is_valid_commit_sha(value: str) -> bool:
     return 7 <= len(value) <= 40 and all(c in "0123456789abcdef" for c in value)
 
 
-LINT_IMAGE_REPO = "swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
+LINT_IMAGE_REGISTRY = os.environ.get("CI_IMAGE_REGISTRY", "swr.ap-southeast-1.myhuaweicloud.com")
+LINT_IMAGE_REPO = f"{LINT_IMAGE_REGISTRY}/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
 
 
 def resolve_lint_image(base_ref: str) -> str:
@@ -322,6 +343,14 @@ def resolve_lint_image(base_ref: str) -> str:
         tag = f"lint-{base_ref.replace('/', '-')}"
         return f"{LINT_IMAGE_REPO}:{tag}"
     return f"{LINT_IMAGE_REPO}:lint-main"
+
+
+def resolve_codeql_image(base_ref: str) -> str:
+    """Resolve the prebuilt CodeQL container image tag from the PR's base_ref."""
+    if base_ref.startswith("releases/"):
+        tag = f"codeql-{base_ref.replace('/', '-')}"
+        return f"{LINT_IMAGE_REPO}:{tag}"
+    return f"{LINT_IMAGE_REPO}:codeql-main"
 
 
 def resolve_vllm_refs(base_ref: str, has_main2main: bool, release_tag: str, main_commit: str) -> dict[str, str]:
@@ -358,43 +387,39 @@ def latest_suite_statuses(statuses: list[dict[str, Any]]) -> dict[str, tuple[str
     latest: dict[str, tuple[str, str]] = {}
     for item in statuses:
         ctx = item.get("context", "")
-        if ctx in SUITE_CONTEXTS and ctx not in latest:
+        if ctx in SUITE_MODES and ctx not in latest:
             latest[ctx] = (item.get("state", ""), item.get("target_url") or "")
     return latest
 
 
-def classify_e2e_guard(
-    statuses: dict[str, tuple[str, str]],
-    active_contexts: set[str],
-    *,
-    has_ready_precise: bool,
-    has_main2main: bool,
-) -> str:
-    """Decide the /ci run duplicate guard state: busy | already_failed | idle | already_passed."""
-    if active_contexts:
-        return "busy"
-
-    required_contexts = ["ci-basic"]
+def test_scope(*, has_ready_precise: bool, has_main2main: bool) -> str:
+    """Tests requested by the PR's labels, independent of merge requirements."""
     if has_main2main:
-        required_contexts.append("ci-e2e-main2main")
-    elif has_ready_precise:
-        required_contexts.append("ci-e2e")
+        return "main2main"
+    return "precise" if has_ready_precise else "basic"
 
-    required_failed = False
-    required_missing = False
-    for ctx in required_contexts:
-        state = statuses.get(ctx, ("", ""))[0]
-        if state in ("failure", "error"):
-            required_failed = True
-        elif state != "success":
-            # Empty or stale pending (not in active_contexts) means new work.
-            required_missing = True
 
-    if required_failed:
-        return "already_failed"
-    if required_missing:
-        return "idle"
-    return "already_passed"
+def scoped_test_result(scope: str, suite_states: dict[str, str]) -> str | None:
+    """A missing or pending suite cannot establish a pass. A known failure takes precedence."""
+    states = {suite_states.get(context) for context in SCOPE_SUITES[scope]}
+    if states & {"failure", "error"}:
+        return "failed"
+    return "passed" if states == {"success"} else None
+
+
+def resolve_suites(labels: set[str], statuses: dict[str, tuple[str, str]], busy: bool) -> tuple[str, list[str]]:
+    """Return the /ci run decision and missing suites in execution order."""
+    if busy:
+        return "busy", []
+
+    scope = test_scope(has_ready_precise="ready-precise" in labels, has_main2main="main2main" in labels)
+    states = {ctx: state for ctx, (state, _) in statuses.items()}
+    result = scoped_test_result(scope, states)
+    if result:
+        return f"already_{result}", []
+
+    # A cancelled run may have left a stale pending status.
+    return "idle", [context for context in SCOPE_SUITES[scope] if states.get(context) != "success"]
 
 
 def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: str) -> bool:
@@ -405,22 +430,6 @@ def is_run_in_flight(repo: str, run_id: int | None, current_run_id: int, token: 
     if code != 200 or not isinstance(data, dict):
         return False
     return data.get("status") != "completed"
-
-
-def has_in_flight_basic_run(repo: str, head_sha: str, current_run_id: int, token: str) -> bool:
-    """Return True if a pull_request (basic mode) run of pr_test.yaml is active on head_sha."""
-    code, data = gh_request(f"{API_ROOT}/repos/{repo}/actions/runs?head_sha={head_sha}&per_page=100", token)
-    if code != 200 or not isinstance(data, dict):
-        return False
-    for run in data.get("workflow_runs") or []:
-        if (
-            run.get("path") == ".github/workflows/pr_test.yaml"
-            and run.get("event") == "pull_request"
-            and run.get("status") != "completed"
-            and int(run.get("id") or 0) != current_run_id
-        ):
-            return True
-    return False
 
 
 GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
@@ -501,52 +510,6 @@ def write_pending_status(repo: str, sha: str, context: str, target_url: str, tok
         raise RuntimeError(f"Failed to write pending status for {context} (HTTP {code})")
 
 
-def dispatch_suite(
-    repo: str,
-    event_type: str,
-    *,
-    pr_number: int,
-    head_sha: str,
-    base_ref: str,
-    base_sha: str,
-    actor: str,
-    comment_id: int,
-    token: str,
-) -> None:
-    payload = {
-        "event_type": event_type,
-        "client_payload": {
-            "github": {
-                "payload": {
-                    "comment": {
-                        "id": comment_id,
-                        "body": "/ci run (suite fan-out)",
-                        "html_url": "",
-                        "user": {"login": actor},
-                    },
-                    "issue": {"number": pr_number},
-                    "repository": {"full_name": repo},
-                }
-            },
-            "pull_request": {
-                "number": pr_number,
-                "state": "open",
-                "merged": False,
-                "title": "",
-                "body": "",
-                "user": {"login": actor},
-                "head": {"sha": head_sha, "ref": ""},
-                "base": {"ref": base_ref, "sha": base_sha},
-                "labels": [],
-            },
-        },
-    }
-    code, _ = gh_request(f"{API_ROOT}/repos/{repo}/dispatches", token, payload, method="POST")
-    print(f"Dispatched {event_type}: HTTP {code}")
-    if code != 204:
-        raise RuntimeError(f"Failed to dispatch {event_type} (HTTP {code})")
-
-
 def emit_outputs(outputs: dict[str, str], output_path: str) -> None:
     with open(output_path, "a", encoding="utf-8") as handle:
         for key, value in outputs.items():
@@ -565,18 +528,10 @@ def is_actor_authorized(actor: str, pr_author: str, role_name: str) -> tuple[boo
 
 
 def cmd_resolve(output_path: str) -> int:
-    """Resolve mode, auth, eligibility, duplicate guard, pending statuses, and immediate fan-out."""
+    """Resolve the scope and mark each selected suite as running on this commit."""
     env = os.environ
-    event_name = env["EVENT_NAME"]
-    event_action = env.get("EVENT_ACTION", "")
     repo = env["GITHUB_REPOSITORY"]
-    run_id = int(env.get("GITHUB_RUN_ID") or "0")
-    target_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{repo}/actions/runs/{run_id}"
-
-    if event_name == "pull_request":
-        labels = set(json.loads(env.get("PR_LABELS_JSON") or "[]"))
-        has_rp = "ready-precise" in labels
-        has_mm = "main2main" in labels
+    if env["EVENT_NAME"] == "pull_request":
         emit_outputs(
             {
                 "mode": "basic",
@@ -588,27 +543,16 @@ def cmd_resolve(output_path: str) -> int:
                 "base_sha": env["PR_BASE_SHA_EV"],
                 "pr_title": env.get("PR_TITLE_EV", ""),
                 "comment_id": "",
-                "has_ready_precise": str(has_rp).lower(),
-                "has_main2main": str(has_mm).lower(),
-                "has_no_run_label": str(not (has_rp or has_mm)).lower(),
                 "basic_missing": "true",
-                "precise_skip": "false",
             },
             output_path,
         )
         return 0
 
-    mode_map = {
-        "pr-ci-run": "e2e",
-        "pr-ci-main2main": "main2main",
-    }
-    mode = mode_map.get(event_action, "main2main")
     token = env["GITHUB_TOKEN"]
     pr_number = int(env["PAYLOAD_PR"])
-    comment_id = env.get("PAYLOAD_COMMENT") or "0"
-    actor = env.get("PAYLOAD_ACTOR") or ""
-
-    base_out: dict[str, str] = {"mode": mode, "comment_id": comment_id}
+    actor = env["PAYLOAD_ACTOR"]
+    base_out = {"comment_id": env["PAYLOAD_COMMENT"]}
 
     def refuse(state: str, reason: str) -> int:
         base_out.update({"proceed": "false", "refuse_state": state, "refuse_reason": reason})
@@ -620,19 +564,18 @@ def cmd_resolve(output_path: str) -> int:
         print(f"::error::Failed to fetch PR #{pr_number} (HTTP {code}).")
         return 1
 
-    if mode == "e2e":
-        pr_author = (pr.get("user") or {}).get("login") or ""
-        role = ""
-        if actor != pr_author:
-            pcode, pdata = gh_request(f"{API_ROOT}/repos/{repo}/collaborators/{actor}/permission", token)
-            data = pdata if pcode == 200 and isinstance(pdata, dict) else {}
-            role = data.get("role_name") or ""
-            if data.get("permission") in ("write", "admin") and role not in ALLOWED_ROLES:
-                role = "write"
-        ok, auth_reason = is_actor_authorized(actor, pr_author, role)
-        if not ok:
-            print(f"::error::User {actor} denied /ci run ({auth_reason}).")
-            return refuse("unauthorized", auth_reason)
+    pr_author = (pr.get("user") or {}).get("login") or ""
+    role = ""
+    if actor != pr_author:
+        pcode, pdata = gh_request(f"{API_ROOT}/repos/{repo}/collaborators/{actor}/permission", token)
+        data = pdata if pcode == 200 and isinstance(pdata, dict) else {}
+        role = data.get("role_name") or ""
+        if data.get("permission") in ("write", "admin") and role not in ALLOWED_ROLES:
+            role = "write"
+    ok, auth_reason = is_actor_authorized(actor, pr_author, role)
+    if not ok:
+        print(f"::error::User {actor} denied /ci run ({auth_reason}).")
+        return refuse("unauthorized", auth_reason)
 
     state = pr.get("state", "")
     merged = bool(pr.get("merged", False))
@@ -651,12 +594,12 @@ def cmd_resolve(output_path: str) -> int:
         return refuse(
             "refused",
             f"its base branch ({base_ref}) is not covered by the PR CI workflow, "
-            "which only runs for main, *-dev and releases/v*",
+            "which only runs for main and releases/v*",
         )
 
-    has_rp = "ready-precise" in labels
-    has_mm = "main2main" in labels
-    has_no_label = not (has_rp or has_mm)
+    # A request can sit in the PR concurrency group while a newer commit is pushed.
+    if head_sha != env["PAYLOAD_HEAD_SHA"]:
+        return refuse("refused", "the PR head changed after this request. Comment `/ci run` on the new commit")
 
     base_out.update(
         {
@@ -666,9 +609,6 @@ def cmd_resolve(output_path: str) -> int:
             "base_ref": base_ref,
             "base_sha": base_sha,
             "pr_title": pr_title,
-            "has_ready_precise": str(has_rp).lower(),
-            "has_main2main": str(has_mm).lower(),
-            "has_no_run_label": str(has_no_label).lower(),
         }
     )
 
@@ -679,92 +619,32 @@ def cmd_resolve(output_path: str) -> int:
         print(f"::error::Failed to fetch combined commit status for {head_sha} (HTTP {scode}).")
         return 1
     suites = latest_suite_statuses(sdata.get("statuses") or [])
-    basic_state = suites.get("ci-basic", ("", ""))[0]
-    e2e_state = suites.get("ci-e2e", ("", ""))[0]
-    mm_state = suites.get("ci-e2e-main2main", ("", ""))[0]
-    basic_missing = basic_state != "success"
-    base_out["basic_missing"] = str(basic_missing).lower()
-
-    gh_app_token = env.get("CHECK_TOKEN") or token
-    if mode != "e2e":
-        if basic_missing:
-            print(f"::notice::ci-basic is not green on {head_sha}; skipping {mode} suite.")
-            base_out["proceed"] = "false"
-            emit_outputs(base_out, output_path)
-            return 0
-        own_ctx = "ci-e2e-main2main"
-        own_state, own_url = suites.get(own_ctx, ("", ""))
-        if own_state == "success":
-            print(f"::notice::{own_ctx} already passed on {head_sha}; nothing to do.")
-            base_out["proceed"] = "false"
-            emit_outputs(base_out, output_path)
-            return 0
-        if own_state == "pending" and is_run_in_flight(repo, extract_run_id(own_url), run_id, gh_app_token):
-            print(f"::notice::{own_ctx} is already running on {head_sha}; nothing to do.")
-            base_out["proceed"] = "false"
-            emit_outputs(base_out, output_path)
-            return 0
-        write_pending_status(repo, head_sha, own_ctx, target_url, gh_app_token)
-        write_gate_pending(repo, head_sha, target_url, gh_app_token)
-        base_out.update({"guard": "idle", "precise_skip": "false", "proceed": "true"})
-        emit_outputs(base_out, output_path)
-        return 0
-
-    # e2e mode: check active pending runs via each status's target_url run_id,
-    # plus any in-flight pull_request (basic mode) run on head_sha (which has
-    # no pending status because fork pull_request runs have no secrets).
-    active_contexts: set[str] = set()
-    for ctx, (st, url) in suites.items():
-        if st == "pending" and is_run_in_flight(repo, extract_run_id(url), run_id, gh_app_token):
-            active_contexts.add(ctx)
-    if "ci-basic" not in active_contexts and has_in_flight_basic_run(repo, head_sha, run_id, gh_app_token):
-        active_contexts.add("ci-basic")
-
-    guard = classify_e2e_guard(
-        suites,
-        active_contexts,
-        has_ready_precise=has_rp,
-        has_main2main=has_mm,
-    )
+    run_id = int(env["GITHUB_RUN_ID"])
+    gh_app_token = env["CHECK_TOKEN"]
+    # One dispatch can own both pending statuses. Check each run only once.
+    pending_ids = {extract_run_id(url) for state, url in suites.values() if state == "pending"}
+    busy = any(is_run_in_flight(repo, rid, run_id, gh_app_token) for rid in pending_ids)
+    guard, missing = resolve_suites(labels, suites, busy)
     base_out["guard"] = guard
-    if guard != "idle":
-        base_out.update({"precise_skip": "false", "proceed": "false"})
+    if not missing:
+        base_out["proceed"] = "false"
         emit_outputs(base_out, output_path)
         return 0
 
-    precise_skip = has_rp and not has_mm and e2e_state == "success"
-    base_out["precise_skip"] = str(precise_skip).lower()
-
-    if basic_missing:
-        write_pending_status(repo, head_sha, "ci-basic", target_url, gh_app_token)
-    if has_rp and not has_mm and not precise_skip:
-        write_pending_status(repo, head_sha, "ci-e2e", target_url, gh_app_token)
-
-    # Reset ci-gate to queued immediately before dispatching/running new suites
-    # (e.g. adding main2main after ci-e2e already passed) so the PR
-    # cannot be merged while the newly requested suite is in flight.
+    target_url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{run_id}"
+    for context in missing:
+        write_pending_status(repo, head_sha, context, target_url, gh_app_token)
     write_gate_pending(repo, head_sha, target_url, gh_app_token)
 
-    # When ci-basic is already green, fan out main2main right away (no extra job).
-    if not basic_missing:
-        if has_mm and mm_state != "success":
-            dispatch_suite(
-                repo,
-                "pr-ci-main2main",
-                pr_number=pr_number,
-                head_sha=head_sha,
-                base_ref=base_ref,
-                base_sha=base_sha,
-                actor=actor,
-                comment_id=int(comment_id) if str(comment_id).isdigit() else 0,
-                token=token,
-            )
-
-    # If ci-basic is green AND precise is skipped (or not requested) AND we only
-    # fanned out main2main, this e2e run has no remaining work of its own.
-    e2e_has_work = basic_missing or (has_rp and not has_mm and not precise_skip)
-    base_out["proceed"] = "true" if e2e_has_work else "false"
-    base_out["accepted"] = "true"
+    # The last missing suite determines selection. Basic checks can run alongside it.
+    base_out.update(
+        {
+            "mode": SUITE_MODES[missing[-1]],
+            "basic_missing": str("ci-basic" in missing).lower(),
+            "proceed": "true",
+            "accepted": "true",
+        }
+    )
     emit_outputs(base_out, output_path)
     return 0
 
@@ -855,6 +735,7 @@ def cmd_context(output_path: str) -> int:
     outputs["has_codeql"] = str(bool(codeql_entries)).lower()
     outputs["codeql_matrix"] = json.dumps(codeql_entries, separators=(",", ":"))
     outputs["lint_image"] = resolve_lint_image(base_ref)
+    outputs["codeql_image"] = resolve_codeql_image(base_ref)
     outputs.update(refs)
     emit_outputs(outputs, output_path)
     return 0
