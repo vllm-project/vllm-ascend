@@ -627,41 +627,29 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         ),
         speculative_config=None,
     )
-    getter_name = "get_kv_cache_config"
-    getter = getattr(layer, getter_name)
-    allocation = getter(config)
-    original = allocation.spec
-    upstream_drops_padding = is_draft and window is not None
-    if upstream_drops_padding:
+    original = layer.get_kv_cache_config(config).spec
+    if is_draft and window is not None:
         assert original.page_size_padded is None
-    incompatible = window is not None and padding_kind == "undersized"
-    if incompatible and not upstream_drops_padding:
+    incompatible = not is_draft and window is not None and padding_kind == "undersized"
+    if incompatible:
         with pytest.raises(AssertionError):
             _ = original.page_size_bytes
-    get_spec = Mock(wraps=getter)
-    monkeypatch.setattr(layer, getter_name, get_spec)
+    get_spec = Mock(wraps=layer.get_kv_cache_config)
+    monkeypatch.setattr(layer, "get_kv_cache_config", get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
     layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
     spec = layer_cache.spec
     assert layer_cache.is_draft is is_draft
 
-    recover = incompatible and is_draft and not upstream_drops_padding
-    if incompatible and not is_draft:
+    if incompatible:
         with pytest.raises(AssertionError):
             _ = spec.page_size_bytes
     else:
-        expected_padding = None if recover else original.page_size_padded
-        assert spec.page_size_bytes == (expected_padding or natural_page)
-        assert spec.page_size_padded == expected_padding
+        assert spec.page_size_bytes == (original.page_size_padded or natural_page)
+        assert spec.page_size_padded == original.page_size_padded
     assert config.cache_config.skip_page_size_padded == padding
-    assert get_spec.call_count == (2 if recover else 1)
-    assert get_spec.call_args_list[0].args[0] is config
-    if recover:
-        layer_config = get_spec.call_args_list[1].args[0]
-        assert layer_config is not config
-        assert layer_config.cache_config is not config.cache_config
-        assert layer_config.cache_config.skip_page_size_padded is None
+    get_spec.assert_called_once_with(config)
 
 
 def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):
