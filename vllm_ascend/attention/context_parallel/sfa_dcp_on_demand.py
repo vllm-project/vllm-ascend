@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch
-import torch_npu
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
@@ -37,8 +36,6 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, is_replicated_draft_model_tag
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import (
-    ACL_FORMAT_FRACTAL_ND,
-    enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_internal_npu_format,
@@ -48,7 +45,6 @@ from vllm_ascend.utils import (
 _SUPPORTED_DCP_SIZES = (2, 4, 8)
 _BLOCK = 128
 _MAX_TOPK = 4096
-_MARK_COLUMNS = 6144
 _SCAN_TILE = 2048
 _MAX_FIELD_WIDTH = 1024
 _SPLIT_WIDTHS = (512, 64)
@@ -75,7 +71,7 @@ def is_on_demand_config(config: VllmConfig) -> bool:
 
 
 def can_use_on_demand(builder: AscendSFADCPMetadataBuilder) -> bool:
-    """Resolve the native protocol only after worker device selection."""
+    """Resolve the Triton protocol only after worker device selection."""
     device = builder.device
     if (
         device.type != "npu"
@@ -84,25 +80,12 @@ def can_use_on_demand(builder: AscendSFADCPMetadataBuilder) -> bool:
         or builder.kernel_block_size != _BLOCK
         or builder.nope
         or not HAS_TRITON
-        or not enable_custom_op()
     ):
         return False
     try:
-        index = device.index if device.index is not None else torch.npu.current_device()
-        supported = torch.ops._C_ascend.supports_sfa_dcp_on_demand(index, builder.dcp_size)
-        return supported is True and all(
-            hasattr(torch.ops._C_ascend, op)
-            and torch._C._dispatch_has_kernel_for_dispatch_key(f"_C_ascend::{op}", "PrivateUse1")
-            for op in (
-                "sfa_dcp_mark_",
-                "sfa_dcp_count_and_scan_",
-                "sfa_dcp_slots_",
-                "sfa_dcp_pack_",
-                "sfa_dcp_scatter_",
-            )
-        )
-    except (AttributeError, RuntimeError, TypeError):
-        # A failed device or operator query must still participate in the group vote.
+        return torch.npu.get_device_name(device) in ("Ascend910_9382", "Ascend910_9391")
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        # A failed device query must still participate in the group vote.
         return False
 
 
@@ -134,20 +117,14 @@ class _IndexSource:
     buffer: torch.Tensor
     current: _Publication | None = None
     stream: Any = None
-    native_mark: bool | None = field(init=False, default=None)
+    supported_layout: bool = field(init=False)
 
     def __post_init__(self) -> None:
-        # A logical [T,K] view of NCHW storage is valid for Triton, but the
-        # native mark binding only accepts ND. The wire protocol is identical.
-        if self.buffer.device.type != "npu":
-            self.native_mark = True
-            return
+        # Logical ND and NCHW views both expose linear TopK rows to Triton.
         try:
-            layout = int(torch_npu.get_npu_format(self.buffer))
+            self.supported_layout = not is_internal_npu_format(self.buffer)
         except (AttributeError, RuntimeError, TypeError, ValueError):
-            return  # An unknown format votes against the protocol at builder initialization.
-        if layout in (0, ACL_FORMAT_FRACTAL_ND):
-            self.native_mark = layout == ACL_FORMAT_FRACTAL_ND
+            self.supported_layout = False
 
     def publish(self, group: _IndexGroup, step: object, rows: int) -> _Publication:
         self.current = _Publication(group, step, rows)
@@ -357,7 +334,7 @@ def prepare_on_demand(builder: AscendSFADCPMetadataBuilder, layer_names: list[st
         and (group := impl._index_group) is not None
         and any(not follower.enable_sparse_sfa_turboquant for follower in group.followers)
     ]
-    eligible = bool(groups) and all(group.source.native_mark is not None for group in groups)
+    eligible = bool(groups) and all(group.source.supported_layout for group in groups)
     return _group_can_use_on_demand(builder, eligible)
 
 
@@ -474,6 +451,8 @@ class PendingPlan:
             event.synchronize()
 
     def finish(self, ids: torch.Tensor, rank: int, stream) -> KVPlan:
+        from vllm_ascend.ops.triton.dcp.sfa_on_demand import build_slots
+
         self.wait()
         if stream != self.stream:
             # The count event covers the mask and tile ends. Retain their
@@ -484,7 +463,7 @@ class PendingPlan:
         rows = _gather_rows(max(counts))
         local = self.mask.new_empty((rows,), dtype=torch.int64)
         dest = self.mask.new_empty((self.mask.shape[0] * rows,))
-        torch.ops._C_ascend.sfa_dcp_slots_(self.mask, self.tile_ends, ids, rank, local, dest)
+        build_slots(self.mask, self.tile_ends, ids, rank, local, dest)
         return KVPlan(local, dest, counts[rank])
 
 
@@ -521,18 +500,6 @@ class WireBufferPool:
             self.idle = (send, recv, stream)
 
 
-def _can_pack_native(fields: tuple[torch.Tensor, ...]) -> bool:
-    # Local alignment only selects the copy implementation, never wire order.
-    return all(
-        field.stride(1) == field.shape[-1]
-        and field.stride(0) >= _BLOCK * field.shape[-1]
-        and field.stride(0) % 16 == 0
-        and field.data_ptr() % 32 == 0
-        and (field.is_contiguous() or int(torch_npu.get_npu_format(field)) == ACL_FORMAT_FRACTAL_ND)
-        for field in fields
-    )
-
-
 def _copy_rows(
     fields: tuple[torch.Tensor, ...],
     slots: torch.Tensor,
@@ -541,10 +508,11 @@ def _copy_rows(
     pack: bool,
     field_major: bool,
     owners: int,
+    live: int | None = None,
 ) -> None:
     from vllm_ascend.ops.triton.dcp.sfa_on_demand import copy_kv
 
-    copy_kv(fields, slots, wire, pack=pack, field_major=field_major, owners=owners)
+    copy_kv(fields, slots, wire, pack=pack, field_major=field_major, owners=owners, live=live)
 
 
 class KVTransfer:
@@ -571,7 +539,7 @@ class KVTransfer:
         blocks = [as_byte_view(x).index_select(0, ids) for x in fields]
         self.full_slots = slots
         if self.field_major:
-            # Native scatter reads all of each owner's main rows before its RoPE rows.
+            # Scatter reads all of each owner's main rows before its RoPE rows.
             # Gather in 2D so the receive buffer is ND even for NCHW caches.
             self.full_send = torch.cat([x.flatten() for x in blocks]).view(ids.numel(), -1)
         else:
@@ -584,10 +552,7 @@ class KVTransfer:
         rows = plan.local.numel()
         self.send, self.recv = self.pool.borrow(rows, sum(self.widths), fields[0].dtype, self.device, self.stream)
         wire = self.send[:rows]
-        if self.field_major and _can_pack_native(fields):
-            torch.ops._C_ascend.sfa_dcp_pack_(*fields, plan.local, plan.live, wire)
-        else:
-            _copy_rows(fields, plan.local, wire, pack=True, field_major=self.field_major, owners=1)
+        _copy_rows(fields, plan.local, wire, pack=True, field_major=self.field_major, owners=1, live=plan.live)
         _, self.work = all_gather_async(wire, group, output=self.recv[: plan.dest.numel()])
 
     def finish(self, consumer, *, restore: bool = True) -> tuple[torch.Tensor, ...]:
@@ -601,10 +566,7 @@ class KVTransfer:
         return fields
 
     def _scatter(self, fields: tuple[torch.Tensor, ...], slots: torch.Tensor, wire: torch.Tensor) -> None:
-        if self.field_major:
-            torch.ops._C_ascend.sfa_dcp_scatter_(wire, slots, *fields, self.pool.dcp_size)
-        else:
-            _copy_rows(fields, slots, wire, pack=False, field_major=False, owners=self.pool.dcp_size)
+        _copy_rows(fields, slots, wire, pack=False, field_major=self.field_major, owners=self.pool.dcp_size)
 
     def _finish_on_launch_stream(self, restore: bool) -> tuple[torch.Tensor, ...]:
         try:
@@ -612,7 +574,7 @@ class KVTransfer:
                 self.full_work.wait()
             if not restore:
                 return ()  # Drain on error, even if packing never started.
-            # Allocate ND planes separately for the native scatter. Packed
+            # Allocate ND planes separately for the scatter. Packed
             # SFA can preprocess entire pages, including unselected rows.
             fields = tuple(
                 self.recv.new_empty((self.pages * _BLOCK, width)).view(self.pages, _BLOCK, 1, width)
@@ -644,7 +606,7 @@ def _valid_topk(buffer: torch.Tensor, metadata: AscendSFADCPMetadata) -> bool:
 def _cache_fields(
     cache: tuple[torch.Tensor, ...], packed: bool, device: torch.device
 ) -> tuple[torch.Tensor, ...] | None:
-    # Only check group-wide model and cache allocator contracts here. Local alignment belongs in _can_pack_native.
+    # Only group-wide model and cache allocator contracts may affect the wire layout.
     fields = cache[:1] if packed else cache[:2]
     if len(fields) != (1 if packed else 2):
         return None
@@ -775,6 +737,8 @@ class AscendSFADCPSelectedContext:
 
     def _stage(self, publication: _Publication, metadata: AscendSFADCPMetadata, stream) -> None:
         """Mark the Selected union and enqueue one INT32 count per owner without reading KV."""
+        from vllm_ascend.ops.triton.dcp.sfa_on_demand import count_and_scan, mark_hits_into_scratch
+
         assert self.pending is None and self.plan is None
         source = publication.group.source
         if self.bounds is None:
@@ -790,20 +754,14 @@ class AscendSFADCPSelectedContext:
             if topk.stride(-1) != 1 or not topk.shape[-1] <= topk.stride(0) <= _INT32_MAX // 2:
                 # contiguous() may preserve arbitrary strides on singleton dimensions.
                 topk = topk.new_empty(topk.shape).copy_(topk)
-            args = (topk, requests[start:stop], visible[start:stop], self.table)
-            if source.native_mark and self.table.shape[1] <= _MARK_COLUMNS:
-                torch.ops._C_ascend.sfa_dcp_mark_(*args, scratch)
-            else:
-                from vllm_ascend.ops.triton.dcp.sfa_on_demand import mark_hits_into_scratch
-
-                mark_hits_into_scratch(*args, _BLOCK, scratch)
+            mark_hits_into_scratch(topk, requests[start:stop], visible[start:stop], self.table, _BLOCK, scratch)
         if self.full_indices is not None:
             # Exclude every Full page on all owners, including shared prefixes.
             mask.view(self.dcp_size, -1, _BLOCK).index_fill_(1, self.full_indices, 0)
         self.publication = publication
         tile_ends = mask.new_empty((self.dcp_size, cdiv(rows, _SCAN_TILE)))
         owner_totals = mask.new_empty((self.dcp_size,))
-        torch.ops._C_ascend.sfa_dcp_count_and_scan_(mask, tile_ends, owner_totals)
+        count_and_scan(mask, tile_ends, owner_totals)
         if self._host_counts is None:
             self._event = torch.npu.Event()
             self._host_counts = torch.empty(self.dcp_size, device="cpu", dtype=torch.int32, pin_memory=True)

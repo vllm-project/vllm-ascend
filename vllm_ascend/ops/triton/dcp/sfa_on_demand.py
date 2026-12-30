@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mark selected SFA rows and move DCP KV between paged storage and the wire."""
+"""Plan selected SFA rows and move DCP KV between paged storage and the wire."""
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_ascend.ops.triton.triton_utils import (
+    _resolve_triton_ascend_op,
     extract_slice,
     get_element,
     get_ub_size_bytes,
@@ -13,6 +14,10 @@ from vllm_ascend.ops.triton.triton_utils import (
     init_device_properties_triton,
     insert_slice,
 )
+
+_sort = _resolve_triton_ascend_op("sort") if HAS_TRITON else None
+_SCAN_TILE = 2048
+_PAGE = 128
 
 # Bound the table preload and candidate vectors within A3's 192 KiB UB.
 _MAX_TABLE_TILE = 8192
@@ -118,7 +123,11 @@ def mark_hits_into_scratch(
     rows, width = topk.shape[0], topk.shape[-1]
     if not rows:
         return
+    from vllm_ascend.ops.triton.dcp.sfa_dcp_mark import try_mark_hits
+
     init_device_properties_triton()
+    if try_mark_hits(topk, requests, visible, table, scratch, get_vectorcore_num()):
+        return
     tile = min(_MARK_TILE, max(_MIN_TILE, triton.next_power_of_2(width)))
     chunks = triton.cdiv(width, tile)
     cols = table.shape[1]
@@ -160,6 +169,166 @@ def mark_hits_into_scratch(
         _add_hits(scratch, output.view(-1), ones)
         additions += output.numel()
     scratch.clamp_max_(1)
+
+
+@triton.jit(do_not_specialize=["rows", "tiles"])
+def _count_and_scan_kernel(mask_ptr, tile_ends_ptr, totals_ptr, rows, tiles, TILE: tl.constexpr, GROUP: tl.constexpr):
+    # One program scans each owner. Reduce four tiles together, then use
+    # a triangular mask to form inclusive ends with one carry per group.
+    owner = tl.program_id(0)
+    lane = tl.arange(0, GROUP)
+    offsets = tl.arange(0, GROUP * TILE)
+    inclusive = lane[:, None] >= lane[None, :]
+    total = 0
+    for first in range(0, tiles, GROUP):
+        row = first * TILE + offsets
+        values = tl.load(mask_ptr + owner * rows + row, row < rows, other=0)
+        hits = (values > 0).to(tl.int32)
+        counts = tl.sum(tl.reshape(hits, (GROUP, TILE)), axis=1)
+        prefix = total + tl.sum(tl.where(inclusive, counts[None, :], 0), axis=1)
+        tl.store(tile_ends_ptr + owner * tiles + first + lane, prefix, first + lane < tiles)
+        total += tl.sum(counts, axis=0)
+    tl.store(totals_ptr + owner, total)
+
+
+def _check_plan(mask: torch.Tensor, tile_ends: torch.Tensor) -> None:
+    if (
+        mask.ndim != 2
+        or mask.shape[0] not in (2, 4, 8)
+        or not mask.shape[1]
+        or mask.shape[1] % _PAGE
+        or mask.numel() > torch.iinfo(torch.int32).max
+        or mask.dtype != torch.int32
+        or not mask.is_contiguous()
+    ):
+        raise ValueError("Expected mask [D,L] with 2, 4 or 8 owners and whole pages of 128 rows")
+    if (
+        tile_ends.shape != (mask.shape[0], triton.cdiv(mask.shape[1], _SCAN_TILE))
+        or tile_ends.dtype != torch.int32
+        or tile_ends.device != mask.device
+        or not tile_ends.is_contiguous()
+    ):
+        raise ValueError("Expected inclusive INT32 tile counts [D,ceil(L/2048)]")
+
+
+def count_and_scan(mask: torch.Tensor, tile_ends: torch.Tensor, owner_totals: torch.Tensor) -> None:
+    """Write inclusive 2048-row tile ends and one total per owner, counting each positive entry once."""
+    _check_plan(mask, tile_ends)
+    if (
+        owner_totals.shape != (mask.shape[0],)
+        or owner_totals.dtype != torch.int32
+        or owner_totals.device != mask.device
+        or not owner_totals.is_contiguous()
+    ):
+        raise ValueError("Expected one contiguous INT32 total per owner")
+    _count_and_scan_kernel[(mask.shape[0],)](
+        mask, tile_ends, owner_totals, mask.shape[1], tile_ends.shape[1], _SCAN_TILE, 4
+    )
+
+
+@triton.jit
+def _local_slot_words(ids_ptr, first_page, pages, positions, TILE: tl.constexpr, WIDE: tl.constexpr):
+    # A3 gathers FP32 in UB. Gather bitcast words of page * 128 separately
+    # so even negative INT64 pages and addresses above 2**24 stay exact.
+    PAGES: tl.constexpr = TILE // 128
+    if WIDE:
+        word = tl.arange(0, 2 * PAGES)
+        pairs = tl.load(ids_ptr + 2 * first_page + word, word < 2 * pages, other=0)
+        low, high = tl.split(tl.reshape(pairs, (PAGES, 2)))
+    else:
+        page = tl.arange(0, PAGES)
+        low = tl.load(ids_ptr + first_page + page, page < pages, other=0)
+        high = tl.where(low < 0, -1, 0)
+    high = (high << 7) | ((low >> 25) & 127)
+    low = low << 7
+    # Unused sort keys are TILE. Keep *all* gather lanes in bounds.
+    lookup = (positions >> 7) & (PAGES - 1)
+    upper = tl.gather(high.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+    lower = tl.gather(low.to(tl.float32, bitcast=True), lookup, 0).to(tl.int32, bitcast=True)
+    # The low seven bits are free, so adding the row cannot carry.
+    return tl.reshape(tl.join(lower + (positions & 127), upper), (2 * TILE,))
+
+
+@triton.jit(do_not_specialize=["tasks", "tiles", "rows", "capacity", "rank"])
+def _build_slots_kernel(
+    mask_ptr,
+    tile_ends_ptr,
+    ids_ptr,
+    local_ptr,
+    dest_ptr,
+    tasks,
+    tiles,
+    rows,
+    capacity,
+    rank,
+    TILE: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    lane = tl.arange(0, TILE)
+    word = tl.arange(0, 2 * TILE)
+    for task in range(tl.program_id(0), tasks, tl.num_programs(0)):
+        owner = task // tiles
+        row = (task % tiles) * TILE
+        size = tl.minimum(rows - row, TILE)
+        previous = tl.load(tile_ends_ptr + tl.maximum(task - 1, 0))
+        begin = tl.where(row == 0, 0, previous)
+        end = tl.load(tile_ends_ptr + task)
+        # Only the last tile of an owner writes its suffix, even if empty.
+        if (row + size == rows) & (end < capacity):
+            for start in range(end, capacity, TILE):
+                tl.store(dest_ptr + owner * capacity + start + lane, -1, lane < capacity - start)
+                if owner == rank:
+                    tl.store(local_ptr + 2 * start + word, -1, word < 2 * (capacity - start))
+        if (end > begin) & (begin < capacity):
+            offset = owner * rows + row
+            positions = lane
+            if end - begin < size:
+                # Sorting relative lanes preserves row order and never casts
+                # a physical or compact address to a floating-point number.
+                values = tl.load(mask_ptr + offset + lane, lane < size, other=0)
+                keys = tl.where(values > 0, lane, TILE).to(tl.float32)
+                positions = _sort(keys, descending=False).to(tl.int32)
+            live = tl.minimum(end, capacity) - begin
+            tl.store(dest_ptr + owner * capacity + begin + lane, offset + positions, lane < live)
+            if owner == rank:
+                physical = _local_slot_words(ids_ptr, row >> 7, size >> 7, positions, TILE, WIDE)
+                tl.store(local_ptr + 2 * begin + word, physical, word < 2 * live)
+
+
+def build_slots(
+    mask: torch.Tensor, tile_ends: torch.Tensor, ids: torch.Tensor, rank: int, local: torch.Tensor, dest: torch.Tensor
+) -> None:
+    """Compact positive rows into physical send slots and owner-major destinations, padding both with -1."""
+    _check_plan(mask, tile_ends)
+    owners, rows = mask.shape
+    if ids.shape != (rows // _PAGE,) or ids.dtype not in (torch.int32, torch.int64):
+        raise ValueError("Expected INT32 or INT64 physical page IDs [L/128]")
+    if (
+        not 0 <= rank < owners
+        or local.ndim != 1
+        or not 0 < local.numel() <= rows
+        or local.dtype != torch.int64
+        or dest.shape != (owners * local.numel(),)
+        or dest.dtype != torch.int32
+        or any(x.device != mask.device or not x.is_contiguous() for x in (ids, local, dest))
+    ):
+        raise ValueError("Expected rank in [0,D), contiguous INT64 local slots [R] and INT32 destinations [D*R]")
+    init_device_properties_triton()
+    tasks = tile_ends.numel()
+    _build_slots_kernel[(min(tasks, get_vectorcore_num()),)](
+        mask,
+        tile_ends,
+        ids.view(torch.int32),
+        local.view(torch.int32),
+        dest,
+        tasks,
+        tile_ends.shape[1],
+        rows,
+        local.numel(),
+        rank,
+        _SCAN_TILE,
+        ids.dtype == torch.int64,
+    )
 
 
 @triton.jit
@@ -227,13 +396,14 @@ def _copy_row(field_ptr, wire_ptr, valid, WIDTH: tl.constexpr, PACK: tl.constexp
             tl.store(field_ptr + col, tl.load(wire_ptr + src_col), col < WIDTH)
 
 
-@triton.jit(do_not_specialize=["rows", "capacity", "main_page", "main_row", "rope_page", "rope_row"])
+@triton.jit(do_not_specialize=["rows", "live", "capacity", "main_page", "main_row", "rope_page", "rope_row"])
 def _copy_kv_kernel(
     main_ptr,
     rope_ptr,
     slots_ptr,
     wire_ptr,
     rows,
+    live,
     capacity,
     main_page,
     main_row,
@@ -259,6 +429,10 @@ def _copy_kv_kernel(
             base = (task % OWNERS).to(tl.int64) * rows
             row = (task // OWNERS).to(tl.int64) * TILE
             slots = tl.load(slots_ptr + base + row + lane)
+            if PACK:
+                # The borrowed wire can contain data from a previous layer.
+                # Force all padding rows to zero even with stale slot values.
+                slots = tl.where(row + lane < live, slots, -1)
             first = get_element(slots, (0,))
             # Check every slot, including interior permutations. A page may
             # have a gap before its successor even when rows are dense.
@@ -303,6 +477,8 @@ def _copy_kv_kernel(
         row = tail + (task // OWNERS).to(tl.int64)
         slot = tl.load(slots_ptr + base + row)
         valid = (slot >= 0) & (slot < capacity)
+        if PACK:
+            valid = valid & (row < live)
         slot = tl.where(valid, slot, 0)
         owner_ptr = wire_ptr + base * WIDTH
         main = _field_offset(slot, main_page, main_row)
@@ -320,11 +496,13 @@ def copy_kv(
     pack: bool,
     field_major: bool,
     owners: int,
+    live: int | None = None,
 ) -> None:
-    """Pack into wire with zero padding, or scatter into fields preserving all other rows."""
+    """Pack up to live rows with zero padding, or scatter into fields preserving all other rows."""
     if (
         len(fields) not in (1, 2)
         or owners not in ((1,) if pack else (2, 4, 8))
+        or (live is not None and (not pack or not 0 <= live <= slots.numel()))
         or slots.dtype != (torch.int64 if pack else torch.int32)
         or slots.device != wire.device
         or not slots.is_contiguous()
@@ -351,6 +529,11 @@ def copy_kv(
     rope = fields[1] if len(fields) == 2 else None
     init_device_properties_triton()
     cores = get_vectorcore_num()
+    if field_major and rope is not None and main.shape[-1] == 512 and rope.shape[-1] == 64:
+        from vllm_ascend.ops.triton.dcp.sfa_dcp_payload import try_copy_split
+
+        if try_copy_split(fields, slots, wire, pack, owners, live, cores):
+            return
     tile = 1
     if all(x.shape[-1] >= _MIN_TILE and x.shape[-1] & (x.shape[-1] - 1) == 0 for x in fields):
         # Leave space for staging, slice temporaries and compiler scratch.
@@ -365,6 +548,7 @@ def copy_kv(
         slots,
         wire.view(storage),
         slots.numel() // owners,
+        slots.numel() if live is None else live,
         main.shape[0] * main.shape[1],
         *main.stride()[:2],
         *((0, 0) if rope is None else rope.stride()[:2]),

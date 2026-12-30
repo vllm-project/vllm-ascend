@@ -107,7 +107,9 @@ calls shared normalization, activation and attention-gate operators directly.
 | [dcp/dcp_a2a_rank_tiled.py](dcp/dcp_a2a_rank_tiled.py) | Distributed attention |
 | [dcp/sfa_dcp_exchange.py](dcp/sfa_dcp_exchange.py) | Model/attention primitive or shared utility |
 | [dcp/sfa_dcp_merge.py](dcp/sfa_dcp_merge.py) | Model/attention primitive or shared utility |
-| [dcp/sfa_on_demand.py](dcp/sfa_on_demand.py) | [On-demand SFA DCP hit marking and KV transport](docs/sfa_on_demand.md) |
+| [dcp/sfa_on_demand.py](dcp/sfa_on_demand.py) | [On-demand SFA DCP planning and KV transport](docs/sfa_on_demand.md) |
+| [dcp/sfa_dcp_mark.py](dcp/sfa_dcp_mark.py) | [On-demand SFA DCP hit maps](docs/sfa_on_demand.md) |
+| [dcp/sfa_dcp_payload.py](dcp/sfa_dcp_payload.py) | [On-demand SFA DCP split cache copies](docs/sfa_on_demand.md) |
 | [sharded_indexer.py](sharded_indexer.py) | DCP candidate transport and causal metadata |
 | [dspark_swa_indices.py](dspark_swa_indices.py) | Model/attention primitive or shared utility |
 | [dsv41_flashmla_prefill.py](dsv41_flashmla_prefill.py) | DeepSeek V4.1 [FlashMLA prefill page plans and index packing](docs/dsv41_flashmla_prefill.md) |

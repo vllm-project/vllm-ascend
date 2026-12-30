@@ -336,7 +336,7 @@ def _on_demand_cache(pages, rank, dtype, rng):
         raw = torch.randint(256, (*shape, 656), dtype=torch.uint8, generator=rng)
         raw[..., :4] = torch.tensor([0, 128, 127, 255], dtype=torch.uint8)
         return (raw.npu().view(dtype),)
-    # One sender needs the Triton packer. All senders must agree on the wire.
+    # One sender has strided rows. All senders must agree on the wire.
     gap = int(rank == 1)
     return tuple(
         torch.randn(pages * 128, width + gap, dtype=dtype, generator=rng).npu()[:, gap:].view(*shape, width)
@@ -386,7 +386,7 @@ def _require_on_demand_support(group):
                 nope=False,
             )
             if not can_use_on_demand(builder):
-                error = f"missing or incompatible DCP{RANKS} on-demand operators"
+                error = f"DCP{RANKS} on-demand Triton support unavailable"
     except Exception as exc:
         error = repr(exc)
     reports: list[tuple[bool, str | None]] = [(False, None)] * RANKS
