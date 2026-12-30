@@ -248,6 +248,15 @@ class AscendMlaDCPMetadataBuilder(
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
     ):
+        # Local offsets and reorganization both assume each chunk starts on a full DCP cycle.
+        if chunk_alignment is None:
+            chunk_alignment = lcm(self.block_size, self.cp_virtual_block_size)
+        elif chunk_alignment <= 0 or chunk_alignment % self.cp_virtual_block_size != 0:
+            raise ValueError(
+                f"chunk_alignment ({chunk_alignment}) must be a positive multiple of "
+                f"the DCP interleave cycle ({self.cp_virtual_block_size})."
+            )
+
         local_rows = chunk_request_indices
         block_table = None
         if self.use_dcp and common_attn_metadata.pcp_partitioned:
@@ -265,9 +274,7 @@ class AscendMlaDCPMetadataBuilder(
             chunk_plan_lens_cpu=chunk_plan_lens_cpu,
             chunk_workspace_size=chunk_workspace_size,
             chunk_request_indices=local_rows,
-            chunk_alignment=(
-                lcm(self.block_size, self.cp_virtual_block_size) if chunk_alignment is None else chunk_alignment
-            ),
+            chunk_alignment=chunk_alignment,
         )
         if plan is None:
             return None

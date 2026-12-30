@@ -221,10 +221,19 @@ def test_chunk_reorg_maps_local_fragments_in_dcp_rank_order(interleave, local_hi
 
 
 def _build_chunks(
-    histories, workspace, *, dcp_size=1, interleave=1, block_size=128, global_lens=None, mapping=None, **options
+    histories,
+    workspace,
+    *,
+    dcp_size=1,
+    interleave=1,
+    block_size=128,
+    global_lens=None,
+    mapping=None,
+    num_decodes=0,
+    **options,
 ):
     # The upstream builder constructor installs device-specific kernels. Start
-    # with the prefill rows it receives and exercise both real chunk planners.
+    # with the local rows it receives and exercise both real chunk planners.
     cls = AscendMlaDCPMetadataBuilder if dcp_size > 1 else AscendMLAMetadataBuilder
     builder = cls.__new__(cls)
     builder.use_dcp = dcp_size > 1
@@ -236,15 +245,15 @@ def _build_chunks(
     builder.cp_local_block_size = interleave
     builder.dcp_size = dcp_size
     builder.device = torch.device("cpu")
-    builder.num_decodes = 0
-    builder.num_prefills = len(histories)
+    builder.num_decodes = num_decodes
+    builder.num_prefills = len(histories) - num_decodes
     builder.query_lens = torch.ones(len(histories), dtype=torch.int32)
     builder.seq_lens = torch.tensor(histories, dtype=torch.int32) + builder.query_lens
     common = SimpleNamespace(num_reqs=len(histories), pcp_partitioned=global_lens is not None)
     if global_lens is not None:
         batch = SimpleNamespace(
             num_reqs=len(global_lens),
-            is_prefilling_np=np.ones(len(global_lens), dtype=bool),
+            is_prefilling_np=np.arange(len(global_lens)) >= num_decodes,
             seq_lens_np=np.array(global_lens, dtype=np.int32),
         )
         table = torch.arange(7, 7 + 2 * len(global_lens), dtype=torch.int32).view(-1, 2)
@@ -315,6 +324,33 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
 
 
 class TestMLAChunkLayout(TestCase):
+    def test_explicit_alignment_respects_dcp_interleave_cycle(self):
+        for alignment in (0, -8, 4):
+            with self.subTest(alignment=alignment), self.assertRaisesRegex(ValueError, "chunk_alignment"):
+                _build_chunks([9], 4, dcp_size=2, interleave=4, chunk_alignment=alignment)
+
+        # A larger valid alignment must still control where the next chunk starts.
+        meta = _build_chunks([25], 24, dcp_size=2, interleave=4, block_size=8, chunk_alignment=16)
+        self.assertEqual(meta.starts.tolist(), [[0], [8]])
+
+    def test_mixed_batch_loads_global_prefill_row_for_both_local_fragments(self):
+        # The decode row stays in the global table but contributes no prefill history.
+        meta = _build_chunks(
+            [31, 7, 10],
+            16,
+            num_decodes=1,
+            dcp_size=2,
+            interleave=4,
+            block_size=8,
+            global_lens=[32, 11],
+            mapping=(0, 1, 1),
+        )
+        self.assertEqual(meta.pcp_global_block_table.tolist(), [[7, 8], [9, 10]])
+        self.assertEqual(meta.starts.tolist(), [[0, 0], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [[0, 4], [0, 4]])
+        self.assertEqual(meta.chunk_seq_lens.tolist(), [[7, 8], [0, 2]])
+        self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[7, 15], [0, 2]])
+
     def test_only_upload_consumed_chunk_load_tensors(self):
         for dcp_size, expected in ((1, [128, 256]), (2, [128, 128])):
             with (
