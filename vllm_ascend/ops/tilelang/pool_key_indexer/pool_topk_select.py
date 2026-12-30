@@ -4,22 +4,24 @@
 
 from .pool_cache_layout import (
     _RESIDENT_POOL_CAPACITY,
-    SELECT_CORES,
+    POOL_SIZE,
     SHORT_POOL_CAPACITY,
+    TOKEN_TOPK,
+    VECTOR_CORES,
 )
 
 _REFINE_POOL_CAPACITY = 8192
 
 
-def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=False):
+def make_pool_select(page, splits, use_histogram, pitch, *, merge=False):
     import tilelang.ascend.language as T
 
+    pool, topk = POOL_SIZE, TOKEN_TOPK
     take = topk // pool
     lanes = 64
     run = max(lanes, 1 << (take - 1).bit_length())
     batch_width = 4 * run
     levels = run.bit_length() - 1
-    vector_pack = pool in (2, 4, 8, 16) and topk % lanes == 0
     shift = pool.bit_length() - 1
     histogram_capacity = _RESIDENT_POOL_CAPACITY if splits == 1 else SHORT_POOL_CAPACITY
     rows, capacity, tokens, requests, columns = [
@@ -430,7 +432,7 @@ def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=Fa
                 else:
                     high = mid
         history = T.min(full, take) * pool
-        if vector_pack and full > take and available > 0:
+        if full > take and available > 0:
             with T.SimdVF():
                 li = T.simd.vci(0, "int32")
                 pool_lanes = T.simd.vshrs(li, shift)
@@ -480,11 +482,11 @@ def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=Fa
             offset: T.int32,
             pages: T.int32,
         ):
-            with T.Kernel(SELECT_CORES) as core:
+            with T.Kernel(VECTOR_CORES) as core:
                 best = T.alloc_shared((run,), "float32")
                 best_ids = T.alloc_shared((run,), "int32")
                 out = T.alloc_shared(((pitch + 63) // 64 * 64,), "int32")
-                for r in T.serial(core, rows, SELECT_CORES):
+                for r in T.serial(core, rows, VECTOR_CORES):
                     row = offset + r
                     visible = T.alloc_var("int32", init=0)
                     if row < Ends[requests - 1] and Pos[row] >= 0 and Pos[row] < 2147483647:
@@ -516,10 +518,10 @@ def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=Fa
         offset: T.int32,
         logical_capacity: T.int32,
     ):
-        with T.Kernel(SELECT_CORES) as core:
+        with T.Kernel(VECTOR_CORES) as core:
             best = T.alloc_shared((run,), "float32")
             best_ids = T.alloc_shared((run,), "int32")
-            for task in T.serial(core, rows * splits, SELECT_CORES):
+            for task in T.serial(core, rows * splits, VECTOR_CORES):
                 r = task // splits
                 part = task % splits
                 row = offset + r
@@ -548,13 +550,13 @@ def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=Fa
         offset: T.int32,
         pages: T.int32,
     ):
-        with T.Kernel(SELECT_CORES) as core:
+        with T.Kernel(VECTOR_CORES) as core:
             values = T.alloc_shared((run,), "float32")
             indices = T.alloc_shared((run,), "int32")
             best = T.alloc_shared((run,), "float32")
             best_ids = T.alloc_shared((run,), "int32")
             out = T.alloc_shared(((pitch + 63) // 64 * 64,), "int32")
-            for r in T.serial(core, rows, SELECT_CORES):
+            for r in T.serial(core, rows, VECTOR_CORES):
                 row = offset + r
                 visible = T.alloc_var("int32", init=0)
                 if row < Ends[requests - 1] and Pos[row] >= 0 and Pos[row] < 2147483647:
@@ -578,14 +580,14 @@ def make_pool_select(pool, topk, page, splits, use_histogram, pitch, *, merge=Fa
     return pool_merge
 
 
-def make_pool_merge(pool, topk, page, splits, use_histogram, pitch):
-    return make_pool_select(pool, topk, page, splits, use_histogram, pitch, merge=True)
+def make_pool_merge(page, splits, use_histogram, pitch):
+    return make_pool_select(page, splits, use_histogram, pitch, merge=True)
 
 
-def split_selection(part, merge, pool, topk, page, splits):
+def split_selection(part, merge, page, splits):
     def select(scores, positions, ends, table, out, offset, pages):
         rows, capacity = scores.shape
-        shape = (rows, splits, topk // pool)
+        shape = (rows, splits, TOKEN_TOPK // POOL_SIZE)
         values = scores.new_empty(shape)
         indices = out.new_empty(shape)
         logical_capacity = min(capacity, table.shape[1] * page) if pages else 0

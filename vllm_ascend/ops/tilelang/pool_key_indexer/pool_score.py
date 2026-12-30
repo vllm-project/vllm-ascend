@@ -4,35 +4,54 @@
 
 from contextlib import nullcontext
 
-from .pool_cache_layout import HEAD_DIM, NUM_HEADS, SCORE_CORES, SCORE_TILE_WIDTH
+from .pool_cache_layout import (
+    HEAD_DIM,
+    MAX_SCORE_ROWS,
+    NUM_HEADS,
+    POOL_SIZE,
+    SCORE_CORES,
+    SCORE_TILE_WIDTH,
+    TOKEN_TOPK,
+    VECTOR_CORES,
+)
 
 _GEMM_STAGES = 2
 
 
-def _fits_score_pipeline(bundles: int, capacity: int) -> bool:
-    return bundles * capacity <= SCORE_CORES * _GEMM_STAGES * SCORE_TILE_WIDTH
+def make_pool_factors():
+    import tilelang.ascend.language as T
+
+    tokens = T.dynamic("tokens")
+    threads = 128
+    rows = threads // NUM_HEADS
+
+    @T.prim_func
+    def pool_factors(
+        W: T.Tensor((tokens, NUM_HEADS), "bfloat16"),
+        QScale: T.Tensor((tokens, NUM_HEADS), "float32"),
+        Factors: T.Tensor((tokens, NUM_HEADS), "float32"),
+    ):
+        with T.Kernel(VECTOR_CORES) as core:
+            for task in T.serial(core, T.ceildiv(tokens, rows), VECTOR_CORES):
+                with T.SimtVF(threads=threads):
+                    for lane in T.Parallel(threads):
+                        r = task * rows + lane // NUM_HEADS
+                        h = lane % NUM_HEADS
+                        if r < tokens:
+                            scale = QScale[r, h]
+                            Factors[r, h] = T.cast(W[r, h], "float32") * T.if_then_else(scale == 0, 1.0, scale)
+
+    return pool_factors
 
 
-def make_pool_scores(
-    page,
-    pool,
-    selected,
-    buffer_rows,
-    key_stride,
-    scale_stride,
-    splits,
-    split_history=True,
-    prefetch=True,
-    has_hint=False,
-    short_history=False,
-    has_prefix=False,
-):
+def make_pool_scores(page, key_stride, scale_stride):
     import tilelang.ascend.language as T
 
     heads, dim, width, cores = NUM_HEADS, HEAD_DIM, SCORE_TILE_WIDTH, SCORE_CORES
+    pool, selected, buffer_rows = POOL_SIZE, TOKEN_TOPK // POOL_SIZE, MAX_SCORE_ROWS
     half = buffer_rows // 2
-    prefetch = prefetch and hasattr(T, "Stage")
-    separate_single = prefetch and split_history and not has_prefix and hasattr(T, "annotate_manual_multi_buffer")
+    prefetch = hasattr(T, "Stage")
+    separate_single = prefetch and hasattr(T, "annotate_manual_multi_buffer")
     stage = T.Stage if prefetch else nullcontext
     gemm_stage = _GEMM_STAGES
     reduce_stage = gemm_stage + 1
@@ -42,8 +61,6 @@ def make_pool_scores(
     tokens, requests, columns, pages, rows, capacity = [
         T.dynamic(name) for name in ("tokens", "requests", "columns", "pages", "rows", "capacity")
     ]
-
-    hint_size = T.dynamic("hint_size") if has_prefix else 1
 
     @T.macro
     def fragment_cost(Pos, start, end):
@@ -61,18 +78,6 @@ def make_pool_scores(
         while lo < hi:
             mid = (lo + hi) // 2
             if Ends[mid] <= row:
-                lo = mid + 1
-            else:
-                hi = mid
-        return lo
-
-    @T.macro
-    def work_owner(Prefix, start, stop, work):
-        lo = T.alloc_var("int32", init=start)
-        hi = T.alloc_var("int32", init=stop - 1)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if Prefix[mid + 2] <= work:
                 lo = mid + 1
             else:
                 hi = mid
@@ -104,7 +109,7 @@ def make_pool_scores(
         stage,
         version,
     ):
-        for part in T.unroll(width // page, explicit=has_prefix):
+        for part in T.unroll(width // page, explicit=False):
             logical = (tile * width) // page + part
             physical = T.alloc_var("int32", init=-1)
             if logical < columns:
@@ -175,7 +180,6 @@ def make_pool_scores(
         Table: T.Tensor((requests, columns), "int32"),
         Ends: T.Tensor((requests,), "int64"),
         Pos: T.Tensor((tokens,), "int64"),
-        Uniform: T.Tensor((hint_size,), "int64"),
         Scores: T.Tensor((rows, capacity), "float32"),
         offset: T.int32,
         group_rows: T.int32,
@@ -208,7 +212,7 @@ def make_pool_scores(
             else:
                 T.annotate_buffer_versions({keys: 2, k_tile: 2, dot: 2, values: 2, scales: 2})
             # A shared buffer only bounds storage. Keep the planner's row boundaries on every replay.
-            group = group_rows if split_history and not has_prefix else buffer_rows
+            group = group_rows
             groups = T.ceildiv(rows, group)
             begin_bundle = T.alloc_var("int32", init=worker * groups // cores)
             end_bundle = T.alloc_var("int32", init=T.ceildiv((worker + 1) * groups, cores))
@@ -216,133 +220,69 @@ def make_pool_scores(
             last_row = T.alloc_var("int32", init=-1)
             left_tile = T.alloc_var("int32", init=0)
             right_tile = T.alloc_var("int32", init=0)
-            partitioned = T.alloc_var("bool", init=False)
             even = T.alloc_var("bool", init=groups == 1)
-            if split_history:
-                # A metadata hint can only change the partition, never the visibility of a row.
-                if has_hint:
-                    if Uniform[0] != 0:
-                        even = True
-                    if has_prefix:
-                        # Prefix entries describe requests, not fixed-width groups.
-                        if not even and Uniform[1] == 0:
-                            partitioned = True
-                            # Every request fits in a group. For row r, its owner lies
-                            # between r // group and (r + unused rows) // group.
-                            slack = requests * group - T.cast(Ends[requests - 1], "int32")
-                            base = T.alloc_var("int32", init=0)
-                            stop_req = T.alloc_var("int32", init=requests)
-                            if offset > 0:
-                                base = request_for(
-                                    Ends, offset, offset // group, T.min(requests - 1, (offset + slack) // group)
-                                )
-                            if offset + rows < tokens:
-                                final = offset + rows - 1
-                                stop_req = (
-                                    request_for(
-                                        Ends, final, final // group, T.min(requests - 1, (final + slack) // group)
-                                    )
-                                    + 1
-                                )
-                            origin_work = T.alloc_var("int64", init=Uniform[base + 1])
-                            volume = Uniform[stop_req + 1] - origin_work
-                            begin_work = origin_work + volume * worker // cores
-                            stop_work = origin_work + volume * (worker + 1) // cores
-                            if begin_work < stop_work:
-                                left_req = work_owner(Uniform, base, stop_req, begin_work)
-                                right_req = work_owner(Uniform, left_req, stop_req, stop_work - 1)
-                                begin_bundle = left_req
-                                end_bundle = right_req + 1
-                                left_tile = T.cast(begin_work - Uniform[left_req + 1], "int32")
-                                right_tile = T.if_then_else(
-                                    stop_work == Uniform[right_req + 2],
-                                    capacity // width * half,
-                                    T.cast(stop_work - Uniform[right_req + 1], "int32"),
-                                )
-                            else:
-                                end_bundle = 0
-                elif prefetch:
-                    # Only aligned, full groups can use the standalone uniform split.
-                    if groups > 1 and tokens == requests * group and offset == 0 and rows == tokens:
-                        even = True
-                        # Even a full table fits within the prefetch depth once the request boundaries align.
-                        if short_history:
-                            for req_id in T.serial(requests):
-                                if Ends[req_id] != (req_id + 1) * group:
-                                    even = False
-                        else:
-                            anchor = T.alloc_var("int64", init=Pos[group - 1])
-                            span = width * pool
-                            lower = (anchor + 1 - pool) // span * span + pool - 1
-                            for wave in T.serial(T.ceildiv(requests, probe_width)):
-                                for lane in T.unroll(probe_width, explicit=True):
-                                    req_id = T.min(wave * probe_width + lane, requests - 1)
-                                    stop = (req_id + 1) * group
-                                    position = T.alloc_var("int64", init=Pos[stop - 1])
-                                    if Ends[req_id] != stop or position < lower or position >= lower + span:
-                                        even = False
-                if not even and not partitioned:
-                    origin = request_for(Ends, offset, 0, requests - 1)
-                    # The score workspace limits the sum to rows * capacity / width,
-                    # so multiplying by the core count also fits in int32.
-                    total = T.alloc_var("int32", init=0)
-                    pos = T.alloc_var("int32", init=offset)
-                    req_idx = T.alloc_var("int32", init=origin)
-                    while pos < offset + rows and req_idx < requests:
-                        stop = T.min(T.cast(Ends[req_idx], "int32"), offset + rows)
-                        while pos < stop:
-                            next_pos = T.min(stop, pos + group - (pos - offset) % group)
-                            total = total + fragment_cost(Pos, pos, next_pos)
-                            pos = next_pos
-                        req_idx = req_idx + 1
-                    # Both neighbours round a shared boundary down to a whole tile.
-                    left = worker * total // cores
-                    right = (worker + 1) * total // cores
-                    pos = offset
-                    req_idx = origin
-                    cursor = T.alloc_var("int32", init=0)
+            # Only aligned, full groups can use the standalone uniform split.
+            if groups > 1 and tokens == requests * group and offset == 0 and rows == tokens:
+                even = True
+                anchor = T.alloc_var("int64", init=Pos[group - 1])
+                span = width * pool
+                lower = (anchor + 1 - pool) // span * span + pool - 1
+                for wave in T.serial(T.ceildiv(requests, probe_width)):
+                    for lane in T.unroll(probe_width, explicit=True):
+                        req_id = T.min(wave * probe_width + lane, requests - 1)
+                        stop = (req_id + 1) * group
+                        position = T.alloc_var("int64", init=Pos[stop - 1])
+                        if Ends[req_id] != stop or position < lower or position >= lower + span:
+                            even = False
+            if not even:
+                origin = request_for(Ends, offset, 0, requests - 1)
+                # The score workspace limits the sum to rows * capacity / width,
+                # so multiplying by the core count also fits in int32.
+                total = T.alloc_var("int32", init=0)
+                pos = T.alloc_var("int32", init=offset)
+                req_idx = T.alloc_var("int32", init=origin)
+                while pos < offset + rows and req_idx < requests:
+                    stop = T.min(T.cast(Ends[req_idx], "int32"), offset + rows)
+                    while pos < stop:
+                        next_pos = T.min(stop, pos + group - (pos - offset) % group)
+                        total = total + fragment_cost(Pos, pos, next_pos)
+                        pos = next_pos
+                    req_idx = req_idx + 1
+                # Both neighbours round a shared boundary down to a whole tile.
+                left = worker * total // cores
+                right = (worker + 1) * total // cores
+                pos = offset
+                req_idx = origin
+                cursor = T.alloc_var("int32", init=0)
+                end_bundle = 0
+                while cursor < right and req_idx < requests:
+                    stop = T.min(T.cast(Ends[req_idx], "int32"), offset + rows)
+                    while pos < stop and cursor < right:
+                        next_pos = T.min(stop, pos + group - (pos - offset) % group)
+                        cost = fragment_cost(Pos, pos, next_pos)
+                        pairs = T.ceildiv(next_pos - pos, 2)
+                        if cursor <= left and left < cursor + cost:
+                            begin_bundle = (pos - offset) // group
+                            first_row = pos
+                            left_tile = (left - cursor) // pairs
+                        if right <= cursor + cost:
+                            end_bundle = (pos - offset) // group + 1
+                            last_row = next_pos
+                            right_tile = T.if_then_else(
+                                right == cursor + cost, capacity // width, (right - cursor) // pairs
+                            )
+                        cursor = cursor + cost
+                        pos = next_pos
+                    req_idx = req_idx + 1
+                if left == right:
                     end_bundle = 0
-                    while cursor < right and req_idx < requests:
-                        stop = T.min(T.cast(Ends[req_idx], "int32"), offset + rows)
-                        while pos < stop and cursor < right:
-                            next_pos = T.min(stop, pos + group - (pos - offset) % group)
-                            cost = fragment_cost(Pos, pos, next_pos)
-                            pairs = T.ceildiv(next_pos - pos, 2)
-                            if cursor <= left and left < cursor + cost:
-                                begin_bundle = (pos - offset) // group
-                                first_row = pos
-                                left_tile = (left - cursor) // pairs
-                            if right <= cursor + cost:
-                                end_bundle = (pos - offset) // group + 1
-                                last_row = next_pos
-                                right_tile = T.if_then_else(
-                                    right == cursor + cost, capacity // width, (right - cursor) // pairs
-                                )
-                            cursor = cursor + cost
-                            pos = next_pos
-                        req_idx = req_idx + 1
-                    if left == right:
-                        end_bundle = 0
-            else:
-                begin_bundle = worker // splits
-                end_bundle = groups
-            bundle_stride = 1 if split_history else cores // splits
-            for bundle in T.serial(begin_bundle, end_bundle, bundle_stride):
-                first = T.if_then_else(partitioned, offset, offset + bundle * group)
-                limit = T.if_then_else(partitioned, offset + rows, T.min(offset + rows, first + group))
-                lo = T.alloc_var("int32", init=bundle)
-                last = T.alloc_var("int32", init=bundle)
-                if not partitioned:
-                    if has_prefix and even and groups > 1:
-                        # The uniform hint proves that every request has the same row count.
-                        stride = tokens // requests
-                        lo = first // stride
-                        last = (limit - 1) // stride
-                    else:
-                        lo = request_for(Ends, first, 0, requests - 1)
-                        last = lo
-                        while last + 1 < requests and Ends[last] < limit:
-                            last = last + 1
+            for bundle in T.serial(begin_bundle, end_bundle):
+                first = offset + bundle * group
+                limit = T.min(offset + rows, first + group)
+                lo = request_for(Ends, first, 0, requests - 1)
+                last = T.alloc_var("int32", init=lo)
+                while last + 1 < requests and Ends[last] < limit:
+                    last = last + 1
                 for req in T.serial(lo, last + 1):
                     req_start = T.alloc_var("int32", init=0)
                     if req > 0:
@@ -361,38 +301,21 @@ def make_pool_scores(
                         if max_pools > selected:
                             rows_per_sid = T.min(half, T.ceildiv(end - start, 2))
                             tiles = T.ceildiv(T.min(capacity, max_pools), width)
-                            if split_history:
-                                if has_prefix:
-                                    if partitioned:
-                                        # Both sides of a chunk cut use the full request's pair count.
-                                        pairs = T.ceildiv(req_end - req_start, 2)
-                                        if req == begin_bundle:
-                                            first_row = start
-                                            left_tile = left_tile // pairs
-                                        if req == end_bundle - 1:
-                                            last_row = end
-                                            right_tile = right_tile // pairs
-                                first_tile = T.if_then_else(
-                                    even,
-                                    T.if_then_else(
-                                        bundle == begin_bundle, tiles * (worker * groups % cores) // cores, 0
-                                    ),
-                                    T.if_then_else(start == first_row, left_tile, 0),
-                                )
-                                last_tile = T.if_then_else(
-                                    even,
-                                    T.if_then_else(
-                                        bundle == end_bundle - 1,
-                                        tiles * (((worker + 1) * groups - 1) % cores + 1) // cores,
-                                        tiles,
-                                    ),
-                                    T.if_then_else(end == last_row, T.min(tiles, right_tile), tiles),
-                                )
-                            else:
-                                first_tile = worker % splits
-                                last_tile = tiles
-                            tile_stride = 1 if split_history else splits
-                            count = T.ceildiv(T.max(0, last_tile - first_tile), tile_stride)
+                            first_tile = T.if_then_else(
+                                even,
+                                T.if_then_else(bundle == begin_bundle, tiles * (worker * groups % cores) // cores, 0),
+                                T.if_then_else(start == first_row, left_tile, 0),
+                            )
+                            last_tile = T.if_then_else(
+                                even,
+                                T.if_then_else(
+                                    bundle == end_bundle - 1,
+                                    tiles * (((worker + 1) * groups - 1) % cores + 1) // cores,
+                                    tiles,
+                                ),
+                                T.if_then_else(end == last_row, T.min(tiles, right_tile), tiles),
+                            )
+                            count = T.max(0, last_tile - first_tile)
                             if count > 0:
                                 # Keep end - start inline so TileLang can prove the copy extents match.
                                 nrows = end - start
@@ -443,7 +366,7 @@ def make_pool_scores(
                                     )
                                 else:
                                     for step in T.Pipelined(count, annotations={"enable_offset": True}):
-                                        tile = first_tile + step * tile_stride
+                                        tile = first_tile + step
                                         score_tile(
                                             K,
                                             Scale,
