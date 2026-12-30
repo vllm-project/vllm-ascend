@@ -188,8 +188,8 @@ After completing any of the three installation methods, install the kernel packa
         "triton-ascend=={{ release_triton_ascend_version }}"
 
     pip install --no-deps \
-        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly \
-        "flash-linear-attention-npu-a2=={{ release_fla_npu_version }}"
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        "flash-linear-attention-npu-a2==={{ release_fla_npu_version }}"
     ```
 
     ???+ note "FLA NPU packages"

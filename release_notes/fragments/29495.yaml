@@ -1,0 +1,10 @@
+pr: 29495
+entries:
+  - category: dependency
+    text: >-
+      Installations now use memfabric-hybrid and memcache-hybrid 1.5.0
+      (previously 1.5.0.dev20261227) and mindie-motor-coord 3.3.0
+      (previously 3.3.0.dev20261217).
+      Images upgrade FLA NPU from 26.11.0.dev20261210 to 26.11.0 and
+      FlashInfer Ascend on A2/A3 from 0.1.0b4 to 0.1.0.post1.
+      Update any manual pins to match these releases.
