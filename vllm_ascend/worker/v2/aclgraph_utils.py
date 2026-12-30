@@ -48,7 +48,6 @@ from vllm_ascend.compilation.updatable_graph import (
     UpdatableGraph,
 )
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 
@@ -82,7 +81,11 @@ class AscendGraphManagerMixin:
             forward_fn(CUDAGraphMode.NONE)
             return
 
+        self._before_static_kernel_capture()
         prepare_static_kernels(forward_fn, config)
+
+    def _before_static_kernel_capture(self) -> None:
+        """Prepare graph-external dependencies for the temporary dump graph."""
 
     def init_breakable_cg_runner(self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None) -> None:
         if self.breakable_cg_runner is None:
@@ -120,8 +123,27 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         expert_offload.prepare_graph_capture(self, super().needs_capture)
         self.recovery_replayed_graphs: set[BatchExecutionDescriptor] | None = None
 
+    # TODO(#28523): Revert the metadata wait workaround from #27968 once #28561 lands.
+    def _before_static_kernel_capture(self) -> None:
+        # PIECEWISE may have recorded metadata events before the dump graph.
+        # FULL submits its producers inside forward, so there is nothing to join yet.
+        metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+        if metadata is not None:
+            metadata.wait_for_pending_metadata()
+
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
+            if self.use_breakable_cg:
+                model_state = self.model_runner.model_state
+                prepare_engram = getattr(model_state, "prepare_engram", None)
+                has_pending_engram = getattr(model_state, "has_pending_engram", False)
+                if prepare_engram is not None and has_pending_engram:
+                    # Breakable PIECEWISE capture replays its segments directly,
+                    # so the model forward pre-hook does not run on replay.
+                    # Refresh pending Engram lookups outside the graph, on the
+                    # current stream, writing the fixed buffers the captured
+                    # graph consumes.
+                    model_inputs.update(prepare_engram())
             return super().run_pw_graph(model, model_inputs)
         finally:
             if self.use_breakable_cg:
@@ -202,7 +224,7 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         # vLLM main supplies a handler for layout-aware PP capture.
-        capture_kwargs: dict[str, Any] = {} if vllm_version_is("0.35.0") else {"pp_handler": pp_handler}
+        capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
             with communicator_switch():
                 super().capture(

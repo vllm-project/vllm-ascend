@@ -285,15 +285,16 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
 
 
 # [5, 49] needs 45 window rows on rank 0 and 54 on rank 1. Both must fall back.
-@pytest.mark.parametrize("lengths", [[1, 50], [32], [5, 49]])
-def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths):
+# With [127, 5], the largest boundary payload fills all 17 local rows.
+@pytest.mark.parametrize("lengths,pcp,dcp", [([1, 50], 2, 1), ([32], 2, 1), ([5, 49], 2, 1), ([127, 5], 8, 2)])
+def test_pcp_prefill_keeps_global_layout_for_mixed_or_short_batch(monkeypatch, lengths, pcp, dcp):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
-    for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 2):
+    for context, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp):
         assert torch.equal(metadata.pcp_restore_idx[: sum(lengths)], context.hidden_restore_idx)
 
 
-# With [127, 5], rank 0 owns the replicated request but has one padding row.
-@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([127, 5], 2, 20, 21)])
+# With [159, 5], each full 10-token chunk contributes only its last 9 rows.
+@pytest.mark.parametrize("lengths,dcp,send_rows,local_tokens", [([256], 1, 18, 32), ([159, 5], 2, 19, 21)])
 def test_pcp_prefill_gathers_only_boundary_rows(monkeypatch, lengths, dcp, send_rows, local_tokens):
     layer = _make_ple_layer(torch.empty(3, 12, 4), Mock())
     for _, metadata in _ple_pcp_batches(monkeypatch, layer, lengths, 8, dcp):
@@ -355,6 +356,20 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
     conv_state = calls[0]["conv_state"]
     assert conv_state.shape == (3, 12, 4)
     assert conv_state.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
+
+
+def test_ple_checkpoint_uses_channel_first_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    ple.patch_upstream_ple_short_conv()
+    export = Mock()
+    monkeypatch.setattr(ple.MambaPrefillCheckpointExporter, "export", export)
+    state = torch.zeros(3, 14, 4)[:, -12:]
+    ple_layer.MambaPrefillCheckpointExporter(state_len=9).export(Mock(), conv_state=state)
+    view = export.call_args.kwargs["conv_state"]
+    assert view.shape == (3, 4, 12)
+    view[1, 2, 8] = 1
+    assert state[1, 8, 2] == 1
 
 
 def test_ple_wrap_is_a_noop_without_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -452,3 +467,36 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
         "_ascend_original_short_conv_dilated_prefill_batched",
     )
     assert not hasattr(FusedPLELayer, "_short_conv_dilated_prefill_batched")
+
+
+@pytest.mark.parametrize("with_outer", [False, True])
+@pytest.mark.parametrize("backend_name", ["eager", "aot_eager"])
+def test_short_conv_fullgraph_resolves_layer_at_runtime(
+    monkeypatch: pytest.MonkeyPatch, with_outer: bool, backend_name: str
+) -> None:
+    # A runtime layer lookup must survive tracing and graph reuse.
+    layer = SimpleNamespace(prefix="test.ple")
+    context = SimpleNamespace(no_compile_layers={})
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: context)
+
+    def forward(x, residual, outer):
+        ple._ascend_ple_short_conv(layer, x, residual, outer)
+        return residual.clone()
+
+    lib = torch.library.Library("vllm", "IMPL", "CPU")
+    lib.impl("qwen4_exp_ascend_ple_short_conv_", ple._ascend_ple_short_conv_op)
+    compiled = torch.compile(forward, backend=backend_name, fullgraph=True)
+    x = torch.ones(1, 4)
+    outer = x * 3 if with_outer else None
+    for scale in (1, 2):
+
+        def update(inputs, residual, outer_residual, factor=scale):
+            residual.add_(inputs, alpha=factor)
+            if outer_residual is not None:
+                residual.add_(outer_residual)
+
+        context.no_compile_layers[layer.prefix] = SimpleNamespace(_ascend_short_conv_impl=update)
+        residual = torch.zeros_like(x)
+        expected = x * (scale + (3 if with_outer else 0))
+        torch.testing.assert_close(compiled(x, residual, outer), expected)
+        torch.testing.assert_close(residual, expected)

@@ -76,10 +76,9 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128
 MLAPO_MAX_SUPPORTED_TOKENS = 1024
-# FlashMLA's A5 kernel accepts these per-rank query-head counts (N1). Other
-# MLA models keep the FIA-compatible component-major cache layout on A5.
-# N1 is the post-TP local head count, not the global model configuration.
-MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 16, 32, 64, 96))
+# CANN checks N1 for each non-quantized FlashMLA call, including the
+# local query and the gathered history query under DCP.
+MLA_FLASH_SUPPORTED_Q_HEADS = frozenset(range(1, 129))
 
 
 # Physical per-component shape in storage dtype elements (e.g. [B, N, H, D] or [B, H, N, D]).
@@ -128,11 +127,14 @@ def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,
     kv_cache_spec: KVCacheSpec,
+    *,
+    require_workspace: bool = True,
 ) -> bool:
     """Share the writer contract between post-load weights and cache allocation.
 
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
+    LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
         kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
@@ -152,13 +154,13 @@ def supports_strided_mla_cache(
         return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         return False
-    if getattr(impl, "use_dcp", False):
+    if require_workspace and getattr(impl, "use_dcp", False):
         buffers_are_sufficient = getattr(impl, "_dcp_current_kv_buffers_are_sufficient", None)
         if buffers_are_sufficient is None or getattr(impl, "_dcp_current_kv_buffers", None) is None:
             return False
         if not buffers_are_sufficient():
             return False
-    if getattr(impl, "fa_quant_layer", False) or getattr(impl, "enable_kv_nz", False):
+    if getattr(impl, "fa_quant_layer", False):
         return False
     # Wide A5 draft inputs use the prepared scatter adapter instead of PROLOG_V3.
     supports_strided_writer = getattr(impl, "supports_strided_mla_writer", None)
@@ -249,6 +251,18 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"
+
+
+def mark_fused_preprocess_lora_unsupported(
+    impl: MLAAttentionImpl, path: str | None, *, indexer_wq_b: torch.nn.Module | None = None
+) -> None:
+    """Let LoRA dispatch reject selected projections whose base weights are read directly."""
+    for layer in (getattr(impl, "fused_qkv_a_proj", None), getattr(impl, "q_proj", None), indexer_wq_b):
+        if layer is not None:
+            if path is None:
+                layer.__dict__.pop("_fused_preprocess_lora_unsupported", None)
+            else:
+                layer._fused_preprocess_lora_unsupported = path
 
 
 def mark_fused_preprocess_weights(impl: MLAAttentionImpl) -> None:
@@ -498,6 +512,8 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit spec_tree_parents when CommonAttentionMetadata provides it.
+    spec_tree_parents: torch.Tensor | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
@@ -515,7 +531,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             # dataclasses.replace would copy the derived True when switching
             # from a target context to replicated draft attention.
             kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
@@ -528,6 +544,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
+        pcp_partitioned_extra = {} if vllm_version_is("0.36.0") else {"pcp_partitioned": self._pcp_partitioned}
         return AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
@@ -538,7 +555,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
+            **pcp_partitioned_extra,
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
@@ -650,9 +667,11 @@ def split_decodes_and_prefills(
     num_tokens = common_attn_metadata.num_actual_tokens
     query_start_loc = common_attn_metadata.query_start_loc_cpu
 
-    # PD D + RecomputeScheduler: num_computed may be N-1 after KV recv while
-    # this step is MTP decode (max_query_len <= threshold).
-    if is_pd_decode_recompute_scheduler_enabled():
+    # PCP marks last-token recomputes as decode before partitioning. A short
+    # local query can still be a fragment of a longer prefill.
+    if getattr(common_attn_metadata, "pcp_partitioned", False):
+        treat_short_extends_as_decodes = False
+    elif is_pd_decode_recompute_scheduler_enabled():
         treat_short_extends_as_decodes = True
 
     if (

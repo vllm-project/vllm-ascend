@@ -111,7 +111,7 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
-        """Use HND to avoid reformatting KV cache before D2D transfer."""
+        """Keep the backend layout for declared TP1 peers; use HND for head sharding."""
         if vllm_config.model_config is None:
             logger.warning_once(
                 "Unable to detect the current vLLM model config; falling back to the default KV cache layout."
@@ -122,6 +122,13 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
             # MLA has no separate head dimension, so HND versus NHD does not
             # affect its transfer layout.
             return None
+
+        transfer = vllm_config.kv_transfer_config
+        if transfer is not None and vllm_config.parallel_config.tensor_parallel_size == 1:
+            topology = transfer.kv_connector_extra_config or {}
+            if all(topology.get(side, {}).get("tp_size") == 1 for side in ("prefill", "decode")):
+                # Equal TP1 peers transfer whole pages; keep the backend's default layout.
+                return None
 
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
@@ -308,8 +315,15 @@ class MooncakePullConnector(MooncakeBaseConnector):
 class MooncakePushConnector(MooncakeBaseConnector):
     """Layerwise Push facade with role-specific initialization."""
 
-    requires_full_blocks_on_update_after_alloc = True
     supports_composite_kv_saves = True
+
+    @property
+    def requires_full_blocks_on_update_after_alloc(self) -> bool:
+        if hasattr(self, "is_producer"):
+            return self.is_producer
+        scheduler = getattr(self, "connector_scheduler", None)
+        transfer = getattr(scheduler, "kv_transfer_config", None)
+        return bool(getattr(transfer, "is_kv_producer", False))
 
     def __init__(
         self,

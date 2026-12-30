@@ -4,10 +4,14 @@ meta:
     ascend_910b: ascend_w8a8_a2
     ascend_910c: ascend_w8a8_a3
     ascend_950dt: ascend_w8a8_mxfp8_a5
-  date_updated: 2026-12-22
+  supported_variants:
+    ascend_910b: [default, ascend_w8a8_a2]
+    ascend_910c: [default, ascend_w8a8_a3, ascend_w4a8c8_a3]
+    ascend_950dt: [default, ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
+  date_updated: 2026-12-29
   hardware:
     ascend_910b: verified
-    ascend_910c: supported
+    ascend_910c: verified
     ascend_950dt: verified
 
 # The A2 and A3 examples use only two devices with EP. TEP takes the full host.
@@ -72,12 +76,14 @@ variants:
           pip: false
           docker: { vllm_version: '0.34.0' }
       ascend_910c: &a3_image
+        docker_volumes: [/usr/local/Ascend/firmware, /usr/local/sbin]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
         docker_serve_command: vllm serve
         docker_shm_size: 1g
         install: *install
       ascend_950dt: &a5_image
         docker_ub: true
+        docker_volumes: [/etc/hccn.conf, /usr/local/Ascend/firmware, /var/log/npu]
         docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
         docker_serve_command: vllm serve
         docker_shm_size: 500g
@@ -87,9 +93,8 @@ variants:
             vllm_version: '0.34.0'
             note: >-
               Prepare the host HIXL endpoints and UB route before Docker mounts them read-only.
-              For the section 4.1 container, add `-v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
-              -v /root/host:/root/host -v /var/log/npu:/usr/slog` before the image
-              name for non-pooled runs. The MemCache preset includes these mounts.
+              The MemCache preset mounts `/root/host`. For non-pooled runs, add
+              `-v /root/host:/root/host` before the image name as in section 4.1.
 
   # Keep core links on the correct NPU image without applying ModelSlim
   # quantization or changing the checkpoint selected by the caller.
@@ -104,7 +109,11 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.6-35B-A3B-w8a8
     precision: int8
-    label: W8A8 (Ascend A2)
+    label: W8A8 (Ascend)
+    description: >-
+      Eco-Tech provides this dynamic W8A8 checkpoint for Ascend inference.
+      This configuration targets Atlas 800I A2.
+      https://www.modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8
     vram_minimum_gb: 42
     supported_hardware: [ascend_910b]
     supported_frontends: [python]
@@ -141,17 +150,15 @@ variants:
       - '{"cudagraph_mode":"FULL_AND_PIECEWISE"}'
       - '--additional-config'
       - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
-    extra_env:
-      ASCEND_RT_VISIBLE_DEVICES: '0,1'
-      <<: &w8a8_env
-        VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
-        HCCL_BUFFSIZE: '1024'
-        HCCL_OP_EXPANSION_MODE: AIV
-        PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-        OMP_PROC_BIND: 'false'
-        OMP_NUM_THREADS: '1'
-        OPENBLAS_NUM_THREADS: '1'
-        TASK_QUEUE_ENABLE: '1'
+    extra_env: &w8a8_env
+      VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+      HCCL_BUFFSIZE: '1024'
+      HCCL_OP_EXPANSION_MODE: AIV
+      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      TASK_QUEUE_ENABLE: '1'
     hardware_overrides:
       ascend_910b: *a2_image
 
@@ -900,9 +907,7 @@ presets:
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
           - /etc/hccn.conf:/etc/hccn.conf:ro
-          - /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro
           - /root/host:/root/host
-          - /var/log/npu:/usr/slog
         passthrough_env: [MEMCACHE_CONFIG_DIR]
         host_prep: *prepare_pool
         reuse_host_prep: *reuse_pool
@@ -1005,10 +1010,10 @@ presets:
       available after reserving memory for both serving processes.
 
   ascend_910b_measured:
-    label: Measured config - single-node TP2 + EP (MTP)
+    label: 1 node Colocated 132K
     description: >-
-      Measured round: script collected 2026-12-18 09:47:12 on an internal 0.34.0
-      A2 CI build (cann9.3.0, r213) aligned to the v0.34.0rc1 release.
+      Prefill and decode share two Ascend 910B NPUs on one Atlas 800I A2
+      host with TP2, expert parallelism and three MTP draft tokens by default.
     hardware: ascend_910b
     strategy: single_node_tp
     default: true
@@ -1032,7 +1037,7 @@ presets:
       - '--max-model-len'
       - '135168'
       - '--max-num-batched-tokens'
-      - '4096'
+      - '16384'
       - '--trust-remote-code'
       - '--safetensors-load-strategy'
       - lazy
@@ -1045,6 +1050,7 @@ presets:
       - '{"enable_cpu_binding":true,"multistream_overlap_shared_expert":true}'
     remove_args: ['--dtype']
     env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1'
       VLLM_USE_V2_MODEL_RUNNER: '1'
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '1024'
@@ -1055,6 +1061,33 @@ presets:
       OPENBLAS_NUM_THREADS: '1'
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
       VLLM_USE_MODELSCOPE: 'True'
+    runbook: |
+      Target platform: Atlas 800I A2 (Ascend 910B) with `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      ## Deployment
+
+      Reserve two 64 GB NPUs on one host and keep TCP port `8000` free.
+      The generated Docker command exposes devices 0-7. Ensure the mapped
+      devices exist and set `ASCEND_RT_VISIBLE_DEVICES=0,1` to the pair
+      allocated to this service. Adjust both mappings and IDs if needed.
+
+      Make the W8A8 weights available through ModelScope or pass a local
+      checkpoint path mounted inside the container. If the image does not
+      initialize CANN and ATB, source their setup scripts in the serving shell.
+      Run the generated Serve command. Check that `GET /v1/models` on port
+      `8000` lists `qwen3.6`, then send a short chat request to that model.
+
+      ## Config rationale
+
+      Prefill and decode share one TP2 group with expert parallelism.
+      `--quantization ascend` loads the W8A8 checkpoint. KV cache dtype
+      follows the runtime default. No external KV pool is required.
+
+      `--max-num-batched-tokens 16384` limits tokens per scheduler step.
+      Larger prefill batches can increase activation memory usage.
+      `--max-model-len 135168` limits input and output tokens per request.
+      The preset enables three MTP draft tokens by default. Check memory
+      usage, acceptance rate and latency at the intended concurrency.
 
 notes:
   - title: Choose the A3 W4A8C8 layout for one host
@@ -1099,17 +1132,19 @@ guide_sections:
     - Send requests to port 8000 with model name `qwen3.6` for these quantized
       configurations. Tool calling, reasoning and encoder parallelism are opt-in.
 
-    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 measured (vLLM Ascend)
+    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 (vLLM Ascend)
 
-    Measured on an internal 0.34.0 A2 CI build (cann9.3.0, r213) aligned to the
-    v0.34.0rc1 release, on Atlas 800I A2 (Ascend 910B), TP2.
+    Based on an internal 0.34.0 A2 CI build (cann9.3.0, r213) aligned to the
+    v0.34.0rc1 release, on Atlas 800I A2 (Ascend 910B), TP2. The batched token
+    size follows the A2 Series tutorial configuration.
 
     Served W8A8 checkpoint: [Eco-Tech/Qwen3.6-35B-A3B-w8a8](https://modelscope.cn/models/Eco-Tech/Qwen3.6-35B-A3B-w8a8).
 
-    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
+    Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=True`
     (as exported below), or pre-download the checkpoint and pass a local model path to `vllm serve`.
 
     ```bash
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
@@ -1119,7 +1154,7 @@ guide_sections:
     export OMP_NUM_THREADS=1
     export OPENBLAS_NUM_THREADS=1
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
-    export VLLM_USE_MODELSCOPE=true
+    export VLLM_USE_MODELSCOPE=True
     vllm serve Eco-Tech/Qwen3.6-35B-A3B-w8a8 \
       --distributed-executor-backend mp \
       --data-parallel-size 1 \
@@ -1129,7 +1164,7 @@ guide_sections:
       --served-model-name qwen3.6 \
       --max-num-seqs 128 \
       --max-model-len 135168 \
-      --max-num-batched-tokens 4096 \
+      --max-num-batched-tokens 16384 \
       --trust-remote-code \
       --safetensors-load-strategy lazy \
       --gpu-memory-utilization 0.90 \

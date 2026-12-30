@@ -35,6 +35,7 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
+from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
@@ -45,7 +46,6 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
-from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -133,6 +133,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
     ) -> None:
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         if not self.load_recording_enabled:
+            return
+        if current_loop_pass() == 0:
+            # Keep a loop model's first replay out of the load window.
+            # Return before the source-mask gather and accumulation so the skip
+            # removes the work, not just the recorded counts.
             return
         local_load = None
         if all_gather_mask is not None:
@@ -322,10 +327,9 @@ class AscendEplbState(_eplb_state.EplbState):
         model_name: str | None = None,
     ) -> None:
         self.static_mode, self.is_async = True, False
-        if not vllm_version_is("0.35.0"):
-            # Main initializes the dynamic window in __init__. Static logging
-            # samples only on log steps and always reuses its single buffer slot.
-            self.expert_load_window_size = 0
+        # Main initializes the dynamic window in __init__. Static logging
+        # samples only on log steps and always reuses its single buffer slot.
+        self.expert_load_window_size = 0
         self.expert_rearrangement_step_interval = sys.maxsize
         ubatches = max(1, int(getattr(self.parallel_config, "num_ubatches", 1) or 1))
         unpadded = [torch.zeros((), dtype=torch.int32, device=self.device) for _ in range(ubatches)]
@@ -453,11 +457,7 @@ class AscendEplbState(_eplb_state.EplbState):
         }
         gathered: list[Any] = [None] * pp_size
         all_gather_object(gathered, local_stage, group=pp_cpu_group)
-        same_node = False
-        with suppress(Exception):
-            same_node_flags = in_the_same_node_as(pp_cpu_group, 0)
-            same_node = pp_rank != 0 and bool(same_node_flags[pp_rank])
-        exporter.configure_pp_stages(gathered, same_node)
+        exporter.configure_pp_stages(gathered)
 
     def _compute_model_window_ratio_stats(
         self,

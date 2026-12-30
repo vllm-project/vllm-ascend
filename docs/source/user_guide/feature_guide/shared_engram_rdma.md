@@ -18,7 +18,9 @@ Owner ordinary DRAM table
 
 This is explicit selected-row transfer. The NPU does not dereference a remote DRAM pointer. The owner does not stage the entire table into HBM. TP/DP collectives, selected-row HBM storage and graph-input copies remain. Engram lookup runs before decode graph replay; the decoder graph mode does not need to be disabled. KVPool storage and Mooncake P/D KV transfer retain their existing connectors.
 
-On 910B the tested configuration uses device RoCE. On 950DT/950PR configure HIXL device UB/URMA endpoints; the transport is selected by HIXL's communication resources, not by the host-side engine address. 950DT/950PR small-table FP8 lookup has been exercised across two nodes; full-model and multi-reader qualification remain separate.
+On 910B, the standalone Engram owner (`--backend a2`) and reader select device RoCE before registering memory, including within the same pod. HCCS can reject the reader's HBM buffer during registration or fail to access the owner's pinned host buffer during connection. Configure the device RoCE interfaces on both sides. You can keep `--listen-port` without a resource file. Explicit `--local-comm-res` (owner) or `local_comm_res` (reader) takes precedence on that endpoint.
+
+On 950DT/950PR configure HIXL device UB/URMA endpoints. HIXL selects the transport from the communication resources. 950DT/950PR small-table FP8 lookup has been exercised across two nodes. Full-model and multi-reader qualification remain separate.
 
 On 950DT/950PR, provide a device UB endpoint JSON with owner `--local-comm-res` and consumer `local_comm_res`. For multiple devices, the path may contain `{physical}`, replaced with the process physical device ID. Each process needs resources generated for its own device. Set owner `--fabric ub` to bypass the 910B RoCE-specific alternate-device workaround; the endpoint resources must still specify device UB.
 
@@ -70,7 +72,9 @@ Wait for `POOL_READY` from this owner process, and merge the following into each
 
 For A5, use `--backend a5` for the owner; consumers detect the device automatically. Select the owner transport explicitly with `--fabric ub` or `--fabric roce` as appropriate.
 
-Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `engram_config.standalone_pool`; these options are mutually exclusive and omitted by default. Rebuild the native adapter when updating this code.
+Owner `--listen-port` and `--local-comm-res` are mutually exclusive. Consumers may set `listen_port` or `local_comm_res` in `engram_config.standalone_pool`. These options are mutually exclusive and omitted by default.
+
+Upgrade both endpoints with a matching `libengram_hixl.so` that exports `engram_hixl_create_roce`. If you supply `--library-path` or `library_path`, rebuild the custom library from the same revision. When using `RemoteReader` directly, call `close()` before exiting.
 
 `capacity` is a minimum number of selected rows in one lookup, not a token count. The consumer chooses the larger of 65536, configured capacity, and the maximum batch or graph size multiplied by the largest per-TP single-layer head count, then sends that capacity to the owner on attach. The supported limit is 262144 rows; configurations requiring more fail at startup. Two-layer batches may fall back to per-layer lookup. A single-layer lookup exceeding the negotiated capacity fails locally without retiring the reader and is not split automatically. The consumer allocates a bounded packed-row HBM buffer; the owner allocates a pinned stage of the same capacity per connected consumer. Other Engram result/exchange buffers remain additional allocations.
 

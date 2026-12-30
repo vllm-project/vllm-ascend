@@ -1508,7 +1508,14 @@ Select the tab that matches the deployment hardware.
     ock.mmc.local_service.max.dram.size = 2048GB
     ```
 
-    Use `device_urma` for 950DT products Device UB; for UBOE, replace it with `device_uboe`. `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
+    Use `device_urma` for Device UB. For UBoE, check the
+    [MemFabric hardware support table](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/#a5)
+    for your server model. On supported UBoE systems, use `device_uboe` with
+    MemFabric 1.3.x starting at 1.3.1. With MemFabric 1.5.0 or later, keep
+    `device_urma` and run `export MF_DEVICE_URMA_ENABLE_UBOE=1` before
+    starting vLLM on both Prefill and Decode nodes.
+
+    `world_size` is the maximum number of LocalServices supported by the pool, not the number of NPUs used by this example; changing it after LocalServices connect requires restarting MetaService. `max.dram.size` must be at least the largest `dram.size` contributed by any LocalService. Because this example uses the embedded LocalService mode, `dram.size` must be greater than `0GB`, and no standalone LocalService process is started.
 
     Start MetaService with `mmc-meta.conf`:
 
@@ -1517,7 +1524,7 @@ Select the tab that matches the deployment hardware.
     python -c "from memcache_hybrid import MetaService; MetaService.main()"
     ```
 
-    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf`, for example `/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf`; change it to the actual path in your environment.
+    The startup scripts below export `PYTHONHASHSEED=0` and `MMC_LOCAL_CONFIG_PATH`. `PYTHONHASHSEED=0` must match across all engines. `MMC_LOCAL_CONFIG_PATH` points to the absolute path of `mmc-local.conf` (or a unified `mmc.conf`), for example `<MEMCACHE_CONFIG_DIR>/mmc-local.conf`; change it to the actual path in your environment.
 
     ##### Prepare the Prefill Startup Scripts
 
@@ -1558,7 +1565,7 @@ Select the tab that matches the deployment hardware.
         # Parameters required by the Memcache KV Cache Pool. Change the config
         # path to the actual path of mmc-local.conf in your environment.
         export PYTHONHASHSEED=0
-        export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+        export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
         vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
             --host 0.0.0.0 \
@@ -1658,7 +1665,7 @@ Select the tab that matches the deployment hardware.
     # Parameters required by the Memcache KV Cache Pool. Change the config
     # path to the actual path of mmc-local.conf in your environment.
     export PYTHONHASHSEED=0
-    export MMC_LOCAL_CONFIG_PATH=/usr/local/python3.12.13/lib/python3.12/site-packages/memcache_hybrid/config/mmc-local.conf
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local.conf"
 
     vllm serve /root/.cache/DeepSeek-V4-Pro-0813 \
         --host 0.0.0.0 \
@@ -2624,6 +2631,20 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 > `--max-model-len 1048576` is the total context budget for prompt and generated tokens, not an additional output budget on top of a 1M-token prompt. Reduce `--max-num-seqs` or the actual input length if memory is insufficient.
 >
 > For complete startup commands and parameter descriptions, please refer to the deployment examples in [Section 5](#5-online-service-deployment).
+
+#### Table 3: A2 Multi-Node DP Co-located Deployment
+
+The A2 example in [Section 5.1](#51-multi-node-online-deployment) runs a co-located `DP4/TP8` topology across four Atlas 800I A2 nodes, with `--data-parallel-size-local 1` on every node. It is not part of the PD-disaggregated Tables 1 and 2 above, so its batching configuration is summarized separately here.
+
+| Configuration | NPUs | TP | DP | Max Num Seqs | Max Num Batched Tokens | Max Model Len | Effective Cluster Concurrency |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A2, DP4/TP8 co-located (4 nodes) | 32 (4 A2 nodes) | 8 | 4 | 16 | 4096 | 135000 | 64 |
+
+> `Effective Cluster Concurrency` is `Max Num Seqs` x `DP`: each DP rank admits at most `--max-num-seqs` sequences, so the cluster-wide admission ceiling is their product. For the A2 example this is `16 x 4 = 64`.
+>
+> Requests beyond this ceiling stay in the waiting queue. Waiting time is counted in TTFT and TPOT, so a client concurrency far above 64 measures queueing latency rather than model throughput, and the resulting numbers should not be read as the throughput ceiling of the deployment.
+>
+> To serve a higher concurrency, raise `--max-num-seqs` rather than relying on the queue. Each additional sequence reserves KV cache, so validate the new value against `--max-model-len` and the KV cache capacity reported at startup (see the `Maximum concurrency for L tokens per request` logging noted in [Section 5.1](#51-multi-node-online-deployment)) before adopting it as a default. Long-context workloads tolerate a smaller increase than short-sequence ones.
 
 ### 9.2 Tuning Guidelines
 
