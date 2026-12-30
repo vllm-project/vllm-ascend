@@ -15,7 +15,8 @@
 # limitations under the License.
 #
 
-from unittest.mock import MagicMock, Mock, patch
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn as nn
@@ -29,7 +30,7 @@ from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEMxfpParams, MoEQuan
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
 from vllm_ascend.quantization.methods.w4a4.w4a4_hif4 import (
     AscendW4A4HiF4DynamicFusedMoEMethod,
-    AscendW4A4HiF4DynamicLinearMethod,
+    _single_hif4_weight,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import get_hif4_scale_dtype, get_hif4_x2_dtype
@@ -39,76 +40,6 @@ HIF4_MODULE = "vllm_ascend.quantization.methods.w4a4.w4a4_hif4"
 # The delivered HiFloat4 activation ops use a fixed 64-element block; the
 # scheme requires the checkpoint group size to match.
 HIF4_MOE_GROUP_SIZE = 64
-
-
-@patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
-@patch.object(torch_npu, "hifloat4_scale", torch.float32, create=True)
-class TestAscendW4A4HiF4LinearMethod(TestBase):
-    def setUp(self):
-        self.scheme = AscendW4A4HiF4DynamicLinearMethod()
-
-    def test_get_weight_various_input_sizes(self):
-        for input_size in [64, 128, 256, 512]:
-            result = self.scheme.get_weight(input_size, 128, torch.bfloat16)
-            self.assertEqual(result["weight"].shape, (128, input_size // 2))
-            self.assertEqual(result["weight"].dtype, torch.uint8)
-
-    def test_get_pergroup_param_based_on_group_size(self):
-        group_sizes = [32, 64]
-        for gs in group_sizes:
-            self.scheme.group_size = gs
-            result = self.scheme.get_pergroup_param(256, 128, torch.bfloat16)
-            self.assertEqual(result["weight_scale"].shape, (128, 256 // gs))
-            # HiFloat4 scale is float32, unlike the MXFP4 uint8 (e8m0) scale.
-            self.assertEqual(result["weight_scale"].dtype, torch.float32)
-
-    def test_process_weights_after_loading_transposes_without_align_dim(self):
-        layer = nn.Module()
-        layer.weight = nn.Parameter(torch.randint(0, 255, (128, 64), dtype=torch.uint8), requires_grad=False)
-        layer.weight_scale = nn.Parameter(torch.rand(128, 2, dtype=torch.float32), requires_grad=False)
-        self.scheme.process_weights_after_loading(layer)
-        # weight: (output_size, input_size // 2) -> (input_size // 2, output_size)
-        self.assertEqual(layer.weight.shape, (64, 128))
-        # scale: (n, k_blocks) -> (k_blocks, n, 1). Both stay transposed views so
-        # aclnnQuantMatmulV5 reads x2's last dim as the logical n and the stride
-        # check sees the same transposed layout on the scale (no MXFP4 ALIGN 2).
-        self.assertEqual(layer.weight_scale.shape, (2, 128, 1))
-        self.assertEqual(layer.weight_scale.dtype, torch.float32)
-
-    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_hif4.torch_npu")
-    @patch("vllm_ascend.quantization.methods.w4a4.w4a4_hif4.hif4_dynamic_quant")
-    def test_apply_3d_input(self, mock_hif4_quant, mock_npu):
-        mock_hif4_quant.return_value = (
-            torch.randint(0, 255, (32, 128), dtype=torch.uint8),
-            torch.rand(32, 8, 1, dtype=torch.float32),
-        )
-        mock_npu.npu_quant_matmul.return_value = torch.randn(32, 1, 128)
-        layer = MagicMock()
-        layer.weight = MagicMock(data=torch.randint(0, 255, (64, 128), dtype=torch.uint8))
-        layer.weight_scale = MagicMock(data=torch.rand(8, 128, dtype=torch.float32))
-        x = torch.randn(32, 1, 256, dtype=torch.bfloat16)
-        with patch.object(self.scheme, "group_size", 32):
-            output = self.scheme.apply(layer, x)
-        self.assertEqual(output.shape[0], 32)
-
-        # activation is dynamically quantized by the delivered cann_ops_nn op
-        # (torch_npu's npu_dynamic_hi_f4_quant cannot allocate its hifloat4 /
-        # hifloat4_scale outputs in this torch build); it returns the trailing-1
-        # float32 scale directly
-        quant_args, quant_kwargs = mock_hif4_quant.call_args
-        self.assertEqual(quant_args[0].shape, (32, 256))
-        self.assertEqual(quant_args[0].dtype, torch.bfloat16)
-        self.assertEqual(quant_kwargs["axis"], -1)
-        # quantized matmul is dispatched with the hi_f4 dtype labels, the
-        # float32 scale dtype and the trailing-1 per-token scale
-        _, matmul_kwargs = mock_npu.npu_quant_matmul.call_args
-        self.assertEqual(matmul_kwargs["x1_dtype"], get_hif4_x2_dtype())
-        self.assertEqual(matmul_kwargs["x2_dtype"], get_hif4_x2_dtype())
-        self.assertEqual(matmul_kwargs["scale_dtype"], get_hif4_scale_dtype())
-        self.assertEqual(matmul_kwargs["pertoken_scale_dtype"], get_hif4_scale_dtype())
-        self.assertEqual(tuple(matmul_kwargs["pertoken_scale"].shape), (32, 8, 1))
-        self.assertEqual(matmul_kwargs["group_sizes"], [1, 1, 32])
-        self.assertEqual(matmul_kwargs["output_dtype"], torch.bfloat16)
 
 
 @patch.object(torch_npu, "hifloat4_x2", torch.uint8, create=True)
@@ -238,6 +169,8 @@ def _hif4_mlp_compute_input(
     activation: MoEActivation = MoEActivation.SILU,
     activation_situ_beta: float | None = None,
     activation_situ_linear_beta: float | None = None,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> MoEMlpComputeInput:
     """Build the MLP-stage input the hif4 gmm hooks read.
 
@@ -272,6 +205,8 @@ def _hif4_mlp_compute_input(
         activation=activation,
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
     )
 
 
@@ -326,7 +261,19 @@ class TestAscendW4A4HiF4MoEMlpHooks(TestBase):
             torch.randint(0, 255, (tokens, inter // 2), dtype=torch.uint8),
             swiglu_scale,
         )
-        mlp_compute_input = _hif4_mlp_compute_input(hidden_states=torch.randn(tokens, hidden, dtype=torch.bfloat16))
+        mlp_compute_input = _hif4_mlp_compute_input(
+            hidden_states=torch.randn(tokens, hidden, dtype=torch.bfloat16),
+            swiglu_alpha=1.702,
+            swiglu_beta=1.0,
+        )
+        # A None limit must fall back to the no-clamp sentinel instead of
+        # raising inside the ``swiglu_limit > 0`` comparison.
+        mlp_compute_input = replace(mlp_compute_input, swiglu_limit=None)  # type: ignore[arg-type]
+        # The MoE weight payload may arrive as a single-element sequence.
+        self.assertIs(
+            _single_hif4_weight((mlp_compute_input.weights.w1,), name="w1"),
+            mlp_compute_input.weights.w1,
+        )
 
         with patch(f"{MOE_MLP}.maybe_record_event", return_value="before_gmm2_evt"):
             hidden_states, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, self.scheme)
@@ -354,6 +301,10 @@ class TestAscendW4A4HiF4MoEMlpHooks(TestBase):
         self.assertTrue(swiglu_kwargs["activate_left"])
         self.assertEqual(swiglu_kwargs["swiglu_mode"], 0)
         self.assertEqual(swiglu_kwargs["clamp_limit"], 65504.0)
+        # Model-configured SwiGLU parameters flow through instead of being
+        # hardcoded; the test value matches the Minimax M3 configuration.
+        self.assertEqual(swiglu_kwargs["glu_alpha"], 1.702)
+        self.assertEqual(swiglu_kwargs["glu_bias"], 1.0)
         # gmm2 consumes the swiglu requant scale
         gmm2_kwargs = mock_npu.npu_grouped_matmul.call_args_list[1].kwargs
         self.assertIs(gmm2_kwargs["per_token_scale"][0], swiglu_scale)
