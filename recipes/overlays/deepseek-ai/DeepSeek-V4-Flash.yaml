@@ -8,8 +8,8 @@ variants:
     precision: int8
     vram_minimum_gb: 341
     description: >-
-      ModelSlim INT8 W8A8 checkpoint for one 910C host (64 GB × 16), served with DP4 × TP4 and expert parallelism.
-      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
+      ModelSlim INT8 W8A8 checkpoint with MTP for colocated and disaggregated serving on 910C with expert
+      parallelism. https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp
     supported_hardware:
       - ascend_910c
     tp:
@@ -361,7 +361,8 @@ presets:
     variants: [ascend_w8a8_0731]
     default: true
     description: >-
-      One 910B host (64GB × 8 NPUs), colocated Prefill and Decode.
+      1 host with colocated Prefill and Decode, topo TP8. 910B (8 NPUs per host, 64 GB each). Speculative
+      decoding uses dspark with 7 draft tokens. Expert parallelism and INT8 indexer KV cache.
     source:
       label: "vllm-ascend#22746 measured run"
       href: "https://github.com/vllm-project/vllm-ascend/pull/22746"
@@ -372,7 +373,8 @@ presets:
 
       ## Deployment
 
-      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      requests.
 
       ### Evidence
 
@@ -393,7 +395,9 @@ presets:
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 800000.
+      Prefill and Decode share 1 host with TP8. All ranks share one HTTP service. `--max-model-len` caps the
+      context at 800000 tokens. `--speculative-config` selects dspark with 7 draft tokens. `--kv-cache-dtype
+      auto` applies to the main KV cache. The Lightning Indexer uses INT8.
   ascend_a3_mixed:
     label: 1 node Colocated 1024K
     hardware: ascend_910c
@@ -401,7 +405,8 @@ presets:
     variants: [ascend_w8a8]
     default: true
     description: >-
-      One 910C host (64GB × 16 NPUs), topo TP1 × DP4, colocated Prefill and Decode.
+      1 host with colocated Prefill and Decode, topo DP4 × TP4. 910C (16 NPUs per host, 64 GB each).
+      Speculative decoding uses MTP with 1 draft token. Expert parallelism and INT8 indexer KV cache.
     select:
       frontend: python
     # HCCL still builds communicators across the 16 local dies, so the engine
@@ -417,15 +422,19 @@ presets:
       href: "https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/DeepSeek-V4-Flash.html"
       key: dsv4-a3-w8a8
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3`
+      Configured for Atlas 800T A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc2-a3`
 
       ## Deployment
 
-      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576.
+      Prefill and Decode share 1 host with DP4 × TP4. All ranks share one HTTP service. `--max-model-len` caps
+      the context at 1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype
+      auto` applies to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the
+      MoE experts across devices.
   ascend_a3_w8a8_pd:
     label: 2 nodes PD 1024K
     hardware: ascend_910c
@@ -433,7 +442,9 @@ presets:
     variants: [ascend_w8a8]
     default: true
     description: >-
-      Prefill: 1 host, topo TP4 × DP4; Decode: 1 host, topo TP1 × DP4. 910C hosts (64GB × 16 NPUs each).
+      Prefill: 1 host, topo DP4 × TP4; Decode: 1 host, topo DP16 × TP1. 910C (16 NPUs per host, 64 GB each).
+      Speculative decoding uses MTP with 1 draft token. Expert parallelism. Mooncake transfers KV blocks
+      between hosts behind the Ascend proxy.
     select:
       pd_router: ascend
       pd_connector: mooncake_ascend
@@ -541,11 +552,9 @@ presets:
               prefill: { dp_size: 4, tp_size: 4 }
               decode: { dp_size: 16, tp_size: 1 }
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
+      Configured for Atlas 800T A3 with `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`
 
       ## Deployment
-
-      Start 1 Prefill host(s) and 1 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
 
       ### Topology
 
@@ -565,6 +574,10 @@ presets:
       between the two nodes, start both pools, and check `/health` on every
       endpoint before starting the Ascend proxy.
 
+      P0 serves HTTP on 8001–8004. D0 serves HTTP on 8002–8017. No rank is headless. Check `/health` on every
+      listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before
+      starting the Ascend proxy on `$ROUTER_PORT`.
+
       ### Verify
 
       Because the reasoning parser routes the thinking trace to a separate field,
@@ -573,4 +586,8 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo TP4; Decode: 1 host, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 1048576.
+      Prefill: 1 host, topo DP4 × TP4; Decode: 1 host, topo DP16 × TP1. The proxy routes requests across the
+      HTTP endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context at
+      1048576 tokens. `--speculative-config` selects mtp with 1 draft token. `--kv-cache-dtype auto` applies
+      to the main KV cache. The Lightning Indexer uses INT8. Expert parallelism distributes the MoE experts
+      across devices.

@@ -46,7 +46,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      ModelSlim W8A8 MTP QuaRot checkpoint for 910C, served with TP4 × DP4 and MTP speculative decoding.
+      ModelSlim W8A8 MTP QuaRot checkpoint for 910C. The single-host configuration uses DP4 × TP4. The PD
+      preset uses separate Prefill and Decode pools.
       https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot
 strategy_hardware:
   single_node_tep:
@@ -98,8 +99,8 @@ presets:
   ascend_a3_w8a8_pd:
     label: 4 nodes PD 64K
     description: >-
-      Prefill: 2 hosts, topo TP8 × DP4; Decode: 2 hosts, topo TP1 × DP4. 910C hosts (64GB × 16 NPUs each); mtp
-      speculative decoding with 1 draft token.
+      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
+      host). 910C (16 NPUs per host, 64 GB each). Speculative decoding uses MTP with 1 draft token.
     hardware: ascend_910c
     strategy: pd_cluster
     variants: [ascend_w8a8]
@@ -122,11 +123,12 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.30.0rc1-a3
       model_revision: master
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc1-a3`
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.30.0rc1-a3`
 
       ## Deployment
 
-      Start 2 Prefill host(s) and 2 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+      Each Prefill host (P0–P1) serves HTTP on 8001–8002. Each Decode host (D0–D1) serves HTTP on 8002–8017.
+      No rank is headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `$ROUTER_PORT`.
 
       ### Evidence and versions
 
@@ -154,7 +156,10 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo TP8; Decode: 2 hosts, topo TP1. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 65536 `--speculative-config` runs `mtp` with 1 draft tokens.
+      Prefill: 2 hosts, topo DP4 × TP8 (2 ranks per host); Decode: 2 hosts, topo DP32 × TP1 (16 ranks per
+      host). The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between
+      roles. `--max-model-len` caps the context at 65536 tokens. `--speculative-config` selects mtp with 1
+      draft token.
     roles:
       prefill:
         nodes: 2

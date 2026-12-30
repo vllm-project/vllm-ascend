@@ -53,7 +53,7 @@ variants:
     hub: modelscope
     model_id: vllm-ascend/DeepSeek-V3.2-W8A8
     precision: int8
-    label: W8A8 (Ascend)
+    label: W8A8 ModelSlim (Ascend)
     vram_minimum_gb: 834
     supported_hardware:
       - ascend_910c
@@ -123,13 +123,13 @@ variants:
           pip: false
           docker: true
     description: >-
-      ModelSlim W8A8 checkpoint for 910C, served with DP2 × TP8 and 3-token deepseek_mtp speculative decoding.
-      https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8
+      ModelSlim W8A8 checkpoint from vllm-ascend for 910B and 910C. Supports colocated serving and the 910C PD
+      preset. https://www.modelscope.cn/models/vllm-ascend/DeepSeek-V3.2-W8A8
   ascend_w8a8_pd:
     hub: modelscope
     model_id: Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot
     precision: int8
-    label: W8A8 (Ascend)
+    label: W8A8 QuaRot (Ascend)
     vram_minimum_gb: 834   # checkpoint size 694.47 GB (172 files) x 1.2
     supported_hardware:
       - ascend_910c
@@ -153,8 +153,8 @@ variants:
           pip: false
           docker: true
     description: >-
-      QuaRot W8A8 MTP checkpoint for 910C, carried for the 2P2D PD preset.
-      https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot
+      Eco-Tech QuaRot W8A8 checkpoint with MTP for 910C. Only the PD preset is in scope. Other configurations
+      have not been validated. https://www.modelscope.cn/models/Eco-Tech/DeepSeek-V3.2-w8a8-mtp-QuaRot
 
 strategy_hardware:
   single_node_tp:
@@ -257,7 +257,8 @@ presets:
     default: true
     tp: 8
     description: >-
-      One 910C host (64GB × 16 NPUs), topo TP8 × DP2, colocated Prefill and Decode.
+      1 host with colocated Prefill and Decode, topo DP2 × TP8. 910C (16 NPUs per host, 64 GB each).
+      Speculative decoding uses deepseek_mtp with 3 draft tokens.
     select:
       frontend: python
     args:
@@ -270,19 +271,22 @@ presets:
       - '--port'
       - '8000'
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
 
       ## Deployment
 
-      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
+      Run the generated `vllm serve` command on host 0. Wait for `/health` on port 8000 before sending
+      requests.
 
       ## Config rationale
 
-      Prefill and decode share 1 node(s): TP8. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 8192.
+      Prefill and Decode share 1 host with DP2 × TP8. All ranks share one HTTP service. `--max-model-len` caps
+      the context at 8192 tokens. `--speculative-config` selects deepseek_mtp with 3 draft tokens.
   a3_w8a8_two_node:
     label: 2 nodes Colocated 8K
     description: >-
-      Two 910C hosts (64GB × 16 NPUs each), colocated Prefill and Decode.
+      2 hosts with colocated Prefill and Decode, topo DP2 × TP16. 910C (16 NPUs per host, 64 GB each).
+      Speculative decoding uses deepseek_mtp with 3 draft tokens.
     hardware: ascend_910c
     strategy: multi_node_tp_dp
     variants: [ascend_w8a8]
@@ -336,11 +340,12 @@ presets:
       PYTORCH_NPU_ALLOC_CONF: 'expandable_segments:True'
       VLLM_ASCEND_ENABLE_FLASHCOMM1: '1'
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
 
       ## Deployment
 
-      Start one engine on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8077. Wait for the HTTP health check to answer before sending requests.
+      Start the API on node 0 and the `--headless` worker on node 1. Check `/health` on port 8077 of node 0
+      once both ranks have joined.
 
       ### Evidence and versions
 
@@ -369,11 +374,13 @@ presets:
 
       ## Config rationale
 
-      Prefill and decode share 2 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 8192.
+      Prefill and Decode share 2 hosts with DP2 × TP16. Each host runs one DP rank. `--max-model-len` caps the
+      context at 8192 tokens. `--speculative-config` selects deepseek_mtp with 3 draft tokens.
   a2_w8a8_two_node:
     label: 2 nodes Colocated 8K
     description: >-
-      Two 910B hosts (64GB × 8 NPUs each), colocated Prefill and Decode.
+      2 hosts with colocated Prefill and Decode, topo DP2 × TP8. 910B (8 NPUs per host, 64 GB each).
+      Speculative decoding uses deepseek_mtp with 3 draft tokens.
     hardware: ascend_910b
     strategy: multi_node_tp_dp
     variants: [ascend_w8a8]
@@ -432,11 +439,12 @@ presets:
       HCCL_INTRA_PCIE_ENABLE: '1'
       HCCL_INTRA_ROCE_ENABLE: '0'
     runbook: |
-      Measured on Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.23.0.post1`
+      Configured for Atlas 800I A2 with `quay.io/ascend/vllm-ascend:v0.23.0.post1`
 
       ## Deployment
 
-      Start one engine on Atlas 800I A2 with `vllm serve` and the preset args; the API listens on port 8077. Wait for the HTTP health check to answer before sending requests.
+      Start the API on node 0 and the `--headless` worker on node 1. Check `/health` on port 8077 of node 0
+      once both ranks have joined.
 
       ### Evidence and versions
 
@@ -462,12 +470,14 @@ presets:
 
       ## Config rationale
 
-      Prefill and decode share 2 node(s): one engine per node. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 8192.
+      Prefill and Decode share 2 hosts with DP2 × TP8. Each host runs one DP rank. `--max-model-len` caps the
+      context at 8192 tokens. `--speculative-config` selects deepseek_mtp with 3 draft tokens.
   a3_w8a8_pd:
     label: 4 nodes PD 66K
     description: >-
-      Prefill: 2 hosts, topo TP16 × DP2; Decode: 2 hosts, topo TP4 × DP8 (4 per host). 910C hosts (64GB × 16 NPUs
-      each); deepseek_mtp speculative decoding with 1 draft token.
+      Prefill: 2 hosts, topo DP2 × TP16 (1 rank per host); Decode: 2 hosts, topo DP8 × TP4 (4 ranks per host).
+      910C (16 NPUs per host, 64 GB each). Speculative decoding uses deepseek_mtp with 1 draft token on
+      Prefill and 2 on Decode.
     hardware: ascend_910c
     strategy: pd_cluster
     variants:
@@ -495,11 +505,12 @@ presets:
       vllm: quay.io/ascend/vllm-ascend:v0.23.0.post1-a3
       model_revision: master
     runbook: |
-      Measured on Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
+      Configured for Atlas 800I A3 with `quay.io/ascend/vllm-ascend:v0.23.0.post1-a3`
 
       ## Deployment
 
-      Start 2 Prefill host(s) and 2 Decode host(s) on Atlas 800I A3. Prefill serves HTTP on port 8000 and Decode on port 8000. Only the first rank on each host serves HTTP; additional ranks run headless (rank start 1, HTTP port unused). Wait until every port answers, then on the proxy host run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8000.
+      Each Prefill host (P0–P1) serves HTTP on 8001. Each Decode host (D0–D1) serves HTTP on 8002–8005. No
+      rank is headless. Check `/health` on every listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before starting the Ascend proxy on `8000`.
 
       ### Evidence and versions
 
@@ -555,7 +566,10 @@ presets:
 
       ## Config rationale
 
-      Prefill: 2 hosts, topo TP16 × DP2; Decode: 2 hosts, topo TP4 × DP8. `--kv-cache-dtype` is the model default and `kv_offload` is off; `--max-model-len` is 68000 `--speculative-config` runs `deepseek_mtp` with 1 draft tokens.
+      Prefill: 2 hosts, topo DP2 × TP16 (1 rank per host); Decode: 2 hosts, topo DP8 × TP4 (4 ranks per host).
+      The proxy routes requests across the HTTP endpoints while Mooncake transfers KV blocks between roles.
+      `--max-model-len` caps the context at 68000 tokens. `--speculative-config` selects deepseek_mtp with 1
+      draft token on Prefill and 2 on Decode.
     roles:
       prefill:
         nodes: 2
