@@ -13,6 +13,7 @@ from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
+from vllm import envs
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -653,8 +654,8 @@ def _hc_combine_final_rowpair(
 # batches use less work in the stream-tiled path; unrolling many channels
 # reverses the row-pair gain. Keep the established bounded feature regime.
 _HC_ROWPAIR_MIN_ROWS = 16
-_HC_ROWPAIR_MAX_CHANNELS = 8
-_HC_ROWPAIR_MAX_GROUP_DIM = 4096
+_HC_UNROLLED_MAX_CHANNELS = 8
+_HC_UNROLLED_MAX_GROUP_DIM = 4096
 
 
 def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
@@ -667,7 +668,19 @@ def _hc_dense_input(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _hc_prefill_supported() -> bool:
-    return HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_PREFILL)
+    # Switching between CANN and Triton at a row threshold can change BF16 rounding.
+    return (
+        HAS_TRITON
+        and not envs.VLLM_BATCH_INVARIANT
+        and get_current_hardware_profile().supports(HardwareCapability.QWEN4EXP_HC_PREFILL)
+    )
+
+
+def _valid_hc_residual_offset(residual: torch.Tensor) -> bool:
+    # HC SP can leave a whole-row ND view on nonzero TP ranks. Its data pointer
+    # already includes the offset. Reject partial rows and blocked views.
+    offset = residual.storage_offset()
+    return offset == 0 or (offset % residual.shape[1] == 0 and not is_internal_npu_format(residual))
 
 
 def _can_prepare_hc_prefill_mix(
@@ -678,7 +691,7 @@ def _can_prepare_hc_prefill_mix(
     down: torch.Tensor,
     up: torch.Tensor,
 ) -> bool:
-    """Validate static dtypes, device placement, ND weight storage, and column geometry."""
+    """Check metadata only. Dynamo cannot query physical NPU formats on FakeTensors."""
     if gamma.ndim != 1 or any(t.ndim != 2 for t in (residual, block_output, injection, down, up)):
         return False
     if gamma.dtype != torch.float32 or any(
@@ -686,8 +699,6 @@ def _can_prepare_hc_prefill_mix(
     ):
         return False
     if any(t.device != residual.device for t in (block_output, injection, down, up, gamma)):
-        return False
-    if any(not t.is_contiguous() or t.storage_offset() != 0 or is_internal_npu_format(t) for t in (down, up, gamma)):
         return False
     return hc_prefill.supports_mix_columns(
         residual.shape[1],
@@ -707,17 +718,26 @@ def try_hc_combine_mix(
     down: torch.Tensor,
     up: torch.Tensor,
     eps: float = 1e-6,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    *,
+    use_combine: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
     """Check static model inputs, leaving concrete row counts and formats to runtime."""
     if injection is None or gamma is None or residual.device.type != "npu" or not _hc_prefill_supported():
+        return None
+    # A rank-only down weight is valid exclusively for a final mixer.
+    if down.ndim != 2 or up.ndim != 2 or (down.shape[0] > up.shape[1]) != use_combine:
         return None
     if torch.compiler.is_compiling():
         if not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up):
             return None
-        return torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix(
+        result = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix(
             residual, block_output, injection, gamma, down, up, float(eps)
         )
-    return _try_hc_prefill(residual, block_output, injection, gamma, down, up, float(eps))
+    else:
+        result = _try_hc_prefill(residual, block_output, injection, gamma, down, up, float(eps))
+    if result is None or use_combine:
+        return result
+    return result[0], result[1], None
 
 
 def _try_hc_prefill(
@@ -729,16 +749,18 @@ def _try_hc_prefill(
     up: torch.Tensor,
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    if residual.ndim != 2 or not hc_prefill.supports_mix_rows(residual.shape[0], residual.shape[1]):
+    if residual.ndim != 2 or up.ndim != 2:
         return None
-    rows = residual.shape[0]
+    rows, width = residual.shape
     if (
-        block_output.ndim != 2
-        or injection.ndim != 2
+        not hc_prefill.supports_mix_rows(rows, width, up.shape[1])
+        or not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up)
         or block_output.shape[0] != rows
         or injection.shape[0] != rows
-        or not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up)
-        or any(not t.is_contiguous() or t.storage_offset() != 0 for t in (residual, block_output, injection))
+        or any(not t.is_contiguous() for t in (residual, block_output, injection, down, up, gamma))
+        or not _valid_hc_residual_offset(residual)
+        or any(t.storage_offset() != 0 for t in (block_output, injection, down, up, gamma))
+        or any(is_internal_npu_format(t) for t in (down, up, gamma))
     ):
         return None
     return hc_prefill._launch_mix(
@@ -773,15 +795,17 @@ def _hc_combine_final(
         and _hc_prefill_supported()
         and hc_prefill.supports_combine_shape(rows, hc_count, group_dim)
         and residual.dtype == block_output.dtype == injection.dtype == torch.bfloat16
-        and all(t.is_contiguous() and t.storage_offset() == 0 for t in (residual, block_output, injection))
+        and residual.is_contiguous()
+        and _valid_hc_residual_offset(residual)
+        and all(t.is_contiguous() and t.storage_offset() == 0 for t in (block_output, injection))
     ):
         return hc_prefill._launch_combine(residual, block_output, injection)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS
         and block_rows == rows
-        and hc_count <= _HC_ROWPAIR_MAX_CHANNELS
-        and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
+        and hc_count <= _HC_UNROLLED_MAX_CHANNELS
+        and group_dim <= _HC_UNROLLED_MAX_GROUP_DIM
     ):
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
@@ -901,9 +925,10 @@ def _hc_combine_mix(
         hc_count=streams,
         rank=rank,
         eps=eps,
-        use_combine=True,
+        use_combine=down.shape[0] > rank,
     )
-    assert next_injection is not None
+    if next_injection is None:
+        next_injection = injection.new_empty((combined.shape[0], 0))
     return combined, mixed, next_injection
 
 
@@ -916,13 +941,13 @@ def _hc_combine_mix_fake(
     up: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    del gamma, down, up, eps
+    del gamma, eps
     # Graph padding can leave fewer live block rows than residual rows.
     rows = residual.shape[0]
     return (
         residual.new_empty(residual.shape),
         residual.new_empty((rows, block_output.shape[1])),
-        residual.new_empty((rows, injection.shape[1])),
+        residual.new_empty((rows, injection.shape[1] if down.shape[0] > up.shape[1] else 0)),
     )
 
 
@@ -1224,7 +1249,13 @@ def _hc_combine_norm_impl(
         normalized.stride(0),
         injection is not None,
     )
-    if rows and group_dim and streams_per_program and hc_count <= 8 and group_dim <= 4096:
+    if (
+        rows
+        and group_dim
+        and streams_per_program
+        and hc_count <= _HC_UNROLLED_MAX_CHANNELS
+        and group_dim <= _HC_UNROLLED_MAX_GROUP_DIM
+    ):
         full = 1 << (group_dim.bit_length() - 1)
         remainder = group_dim - full
         stream_blocks = triton.cdiv(hc_count, streams_per_program)

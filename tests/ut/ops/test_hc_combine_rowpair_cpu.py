@@ -130,13 +130,14 @@ def test_hc_prefill_combine_with_and_without_norm(hidden):
 
 
 @pytest.mark.parametrize("recompute", [False, True])
-def test_hc_prefill_matches_bf16_reference(recompute):
+@pytest.mark.parametrize("gate_cols", [0, 16], ids=["final_mixer", "decoder"])
+def test_hc_prefill_matches_bf16_reference(recompute, gate_cols):
     """Run one full tile and a one-row tail through all three prefill kernels."""
     tile = CpuTile()
     scope: dict[str, Any] = {"tl": tile}
     names = {"_load_norm", "_hc_prefill_combine_kernel", "_hc_down_project_kernel", "_hc_up_mix_kernel"}
     _load_hc_functions(names, scope, "hc_prefill.py")
-    rows, streams, hidden, rank, gate_cols = 17, 4, 128, 32, 16
+    rows, streams, hidden, rank = 17, 4, 128, 32
     block_m, block_k, block_n = 16, 32, 32
     width = streams * hidden
     rng = torch.Generator().manual_seed(731)
@@ -159,7 +160,7 @@ def test_hc_prefill_matches_bf16_reference(recompute):
         Pointer(inv if recompute else normalized),
     )
     norm_ptrs = (Pointer(combined), Pointer(inv), Pointer(gamma)) if recompute else (Pointer(normalized), None, None)
-    down_ptrs = (*norm_ptrs, Pointer(down), Pointer(activated), Pointer(injection))
+    down_ptrs = (*norm_ptrs, Pointer(down), Pointer(activated), Pointer(injection) if gate_cols else None)
     up_ptrs = (Pointer(activated), Pointer(up), *norm_ptrs, Pointer(mixed))
     for tile.program in range(rows):
         scope["_hc_prefill_combine_kernel"](*combine_ptrs, streams, hidden, EPS=1e-6, WITH_NORM=True)
@@ -183,7 +184,8 @@ def test_hc_prefill_matches_bf16_reference(recompute):
     else:
         assert torch.equal(normalized, x.bfloat16())
     assert torch.equal(activated, low)
-    assert torch.equal(injection, (2 * projected[:, rank:].sigmoid()).bfloat16())
+    if gate_cols:
+        assert torch.equal(injection, (2 * projected[:, rank:].sigmoid()).bfloat16())
     assert torch.equal(mixed, expected)
 
 

@@ -13,11 +13,24 @@ selects the minimum row threshold, projection tile, and normalization storage mo
 | A5 | 3072 | 64 | 128 | 256 | Recomputed on-chip |
 
 On A2, A3 and A5, three [Triton kernels](../qwen4_exp/hc_prefill.py)
-compute the updated residual, the mixed block input and the next injection
-weights without hardcoding fixed checkpoint dimensions. Stream count, hidden
+compute the updated residual, the mixed block input and, for intermediate
+mixers, the next injection weights. Stream count, hidden
 width, low-rank projection width, padded gate rows and `eps` are derived from
 the live tensors and model configuration. Both projections use `tl.dot` with
 BF16 inputs and FP32 accumulation.
+
+Count local rows after HC sequence parallel sharding. For example, a
+4096-token step with HC SP across two ranks has 2048 rows per rank, below
+every mix threshold. The standalone residual update can still qualify.
+Batch-invariant mode bypasses both new prefill paths.
+
+In MTP, the attention input uses `mix` alone. The mixer before MoE uses
+`combine_and_mix` with a packed down projection. The final mixer after MoE
+uses the same three kernels with a rank-only down weight (`G = 0`). It
+consumes the previous injection but skips the next injection dot, sigmoid
+and store. The graph op returns a zero-column third tensor to preserve its
+schema. The model sees `None`, as it does on the CANN path. This also applies
+to the target model's final mixer.
 
 For each row with `C` streams of width `H`, final injection weights `w` and
 previous block output `b`, the pseudocode below uses FP32 arithmetic and
@@ -29,7 +42,7 @@ inv[c] = rsqrt(mean(square(r[c])) + eps)
 n[c] = bf16((r[c] * inv[c]) * (1 + gamma[c]))
 d = bf16(flatten(n) @ down.T) / C
 low = bf16(silu(d[:R]))
-injection = bf16(2 * sigmoid(d[R:R + C]))
+next_injection = bf16(2 * sigmoid(d[R:R + C])) if G else None
 gate = bf16(low @ up.T)
 scaled_gate[c] = (1 / C) / (1 + exp(-gate[c]))
 mixed = bf16(sum_c(n[c] * scaled_gate[c]))
@@ -52,17 +65,20 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
 ## Constraints
 
 - `C` must be in `1..8`. `H` (`16..4096`), `R` (`16..512`), and the padded gate
-  slice `G >= C` (`16..64`) must be powers of two, with `H` divisible by the
-  effective `N` and `K` tile sizes.
+  slice `G` (16, 32 or 64 for intermediate mixers) must be powers of two.
+  Only the first `C` rows of a padded slice contribute, so a single 16-column
+  Cube tile suffices. Final mixers omit the slice. The effective `N` and `K`
+  tile sizes must divide `H`.
 - Row offsets (including the final `M`-padded tile) must fit in signed 32-bit
-  pointer indexing.
+  pointer indexing for both the residual and the low-rank activation.
 - The model uses this path only when CANN `TextGatedResidual` is available so
   both paths exchange final injection weights. When the extension is absent,
   the model delegates to upstream vLLM, which exchanges logits.
 - Small decode graphs (`rows <= 256`) retain priority via the NZ decomposed path.
-  The prefill kernels require contiguous tensors with zero storage offsets on a
-  single NPU and ND weights/gamma; internally blocked NZ activations are cast
-  to ND before pointer access.
+  The prefill kernels require contiguous tensors on a single NPU and ND
+  weights/gamma. Only the ND residual can have a nonzero storage offset,
+  aligned to a complete row. Internally blocked NZ activations are cast to
+  ND before pointer access.
 - When Dynamo traces an eligible model, `try_hc_combine_mix` emits
   `vllm::qwen4_exp_ascend_hc_combine_mix`, which checks concrete runtime row
   counts and layouts and falls back to `combine_final` plus `TextGatedResidual`
@@ -80,9 +96,13 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
    normalized stream tile immediately on-chip without materializing a full-width
    `M × (C·H)` gate tensor to HBM.
 
-A2/A3 materialize BF16 normalized rows. A5 stores only FP32 inverse RMS scales
-(`C × M`, 64 KiB at 4,096 rows instead of 64 MiB) and reconstructs each BF16
-normalized tile on-chip in `_load_norm` before both projection consumers.
+A2/A3 materialize BF16 normalized rows. A5 stores FP32 inverse RMS scales
+and reconstructs each BF16 normalized tile in `_load_norm` at both projection
+consumers. At 4096 local rows, four streams and width 2048 per stream,
+the normalization workspace shrinks from 64 MiB to 64 KiB. Both projections
+still read the combined residual on A5. The low-rank activation crosses
+kernel boundaries on all three devices. Cache hits and physical HBM traffic
+require device profiling.
 
 ## Test Cases
 

@@ -254,6 +254,8 @@ def test_final_combine_dispatch(monkeypatch, rows, block_rows, enabled, strided,
         (2047, "dense", "pair"),
         (2048, "dense", "prefill"),
         (2049, "dense", "prefill"),
+        (2048, "sharded", "prefill"),
+        (2048, "partial_row_offset", "pair"),
         (4096, "dense", "prefill"),
         (6144, "dense", "prefill"),
         (300_000, "dense", "pair"),
@@ -281,6 +283,10 @@ def test_final_combine_prefill_dispatch(monkeypatch, rows, variant, expected):
     kw = dict(device="meta", dtype=torch.bfloat16)
     hidden = 2560 if variant == "non_pow2_hidden" else 2048
     residual = torch.empty((rows, 4 * hidden), **kw)
+    if variant == "sharded":
+        residual = torch.empty((2 * rows, 4 * hidden), **kw)[rows:]
+    if variant == "partial_row_offset":
+        residual = torch.empty(rows * 4 * hidden + 1, **kw)[1:].view_as(residual)
     block = torch.empty((rows - int(variant == "partial"), hidden + int(variant == "strided")), **kw)[:, :hidden]
     weights = torch.empty((rows + 1, 4), **kw)[1:] if variant == "offset" else torch.empty((rows, 4), **kw)
     if variant == "fp16":
@@ -329,13 +335,14 @@ def test_hc_mix_column_invariants(monkeypatch, streams, hidden_size, rank, down_
     )
 
 
-@pytest.mark.parametrize("case", ["supported", "capability", "triton"])
+@pytest.mark.parametrize("case", ["supported", "capability", "triton", "batch_invariant"])
 def test_hc_prefill_supported(monkeypatch, case):
     profile = SimpleNamespace(
         supports=lambda cap: case != "capability" and cap == HardwareCapability.QWEN4EXP_HC_PREFILL
     )
     monkeypatch.setattr(hc, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(hc, "HAS_TRITON", case != "triton")
+    monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", case == "batch_invariant")
     assert hc._hc_prefill_supported() is (case == "supported")
 
 
@@ -348,6 +355,11 @@ def test_hc_prefill_supported(monkeypatch, case):
         "rank",
         "partial",
         "compiled",
+        "final_mixer",
+        "missing_gate",
+        "unexpected_gate",
+        "sharded_residual",
+        "unaligned_residual",
         "compiled_unsupported_cols",
         "decode",
         *(
@@ -358,6 +370,7 @@ def test_hc_prefill_supported(monkeypatch, case):
         "mixed",
         "long",
         "overflow",
+        "rank_overflow",
         "no_weight",
         "unpacked",
         "gamma",
@@ -400,8 +413,11 @@ def test_hc_mix_prefill_dispatch(monkeypatch, case):
         "mixed": 3076,
         "long": 6144,
         "overflow": 300_000,
+        "rank_overflow": (1 << 31) // 512 + 1,
     }.get(case, 4096)
     hidden = 2560 if case == "compiled_unsupported_cols" else 2048
+    if case == "rank_overflow":
+        hidden = 64
     width = 4096 if case == "width" else 4 * hidden
     x = tensor(rows, width)
     block = tensor(rows - int(case == "partial"), hidden)
@@ -409,6 +425,12 @@ def test_hc_mix_prefill_dispatch(monkeypatch, case):
     gamma = tensor(4 * hidden, dtype=torch.bfloat16 if case == "gamma" else torch.float32)
     down = tensor(260 if case == "unpacked" else 272, 4 * hidden)
     up = tensor(4 * hidden, 128 if case == "rank" else 256, dtype=torch.float16 if case == "fp16" else torch.bfloat16)
+    if case == "rank_overflow":
+        up, down = tensor(width, 512), tensor(528, width)
+    if case in ("final_mixer", "missing_gate"):
+        down = tensor(256, width)
+    if case in ("sharded_residual", "unaligned_residual"):
+        x.storage_offset = lambda: rows * width + int(case == "unaligned_residual")
     if case == "offset":
         down.storage_offset = lambda: 16
     if case == "strided":
@@ -426,6 +448,7 @@ def test_hc_mix_prefill_dispatch(monkeypatch, case):
         # Tracing a shorter batch must keep dynamic runtime dispatch only for valid column shapes.
         op = Mock()
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
         monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
         res = hc.try_hc_combine_mix(*inputs, eps=1e-5)
         if case == "compiled":
@@ -435,13 +458,16 @@ def test_hc_mix_prefill_dispatch(monkeypatch, case):
             assert res is None
             op.assert_not_called()
         return
-    out = hc.try_hc_combine_mix(*inputs, eps=1e-6)
+    out = hc.try_hc_combine_mix(*inputs, eps=1e-6, use_combine=case not in ("final_mixer", "unexpected_gate"))
+    if case == "final_mixer":
+        assert out == (x, block, None)
+        return
     if blocked is not None and blocked is not down:
         cast.assert_called_once_with(blocked, hc.ACL_FORMAT_FRACTAL_ND)
         assert out == (*tuple(cast.return_value if t is blocked else t for t in inputs), 1e-6)
     else:
         cast.assert_not_called()
-        assert out == ((*inputs, 1e-6) if case in ("dense", "minimum", "mixed", "long") else None)
+        assert out == ((*inputs, 1e-6) if case in ("dense", "minimum", "mixed", "long", "sharded_residual") else None)
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):
