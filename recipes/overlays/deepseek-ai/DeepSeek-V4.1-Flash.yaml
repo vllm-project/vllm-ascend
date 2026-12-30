@@ -408,9 +408,9 @@ presets:
       label: v0.34 RC 950DT single-node serving
       href: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L218-L265
   ascend_a2_w4a8_pd:
-    label: 1P1D(DP2/PCP4 + DP8/TP1)
+    label: 1P1D(DP4/PCP2 + DP8/TP1)
     hardware: ascend_910b
-    description: Two-node PD over MooncakeConnectorV2 with Prefill DP2/TP1/PCP4 and Decode DP8/TP1 on Atlas 800I A2 servers.
+    description: Two-node PD over MooncakeConnectorV2 with Prefill DP4/TP1/PCP2 and Decode DP8/TP1 on Atlas 800I A2 servers.
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
     default: true
@@ -445,25 +445,29 @@ presets:
     # NVIDIA lane; DeepGEMM is not built on Ascend, so drop it. PYTHONUNBUFFERED
     # is inert in the A2 launcher scripts and is dropped to match them.
     remove_env: [PYTHONUNBUFFERED, VLLM_DEEP_GEMM_WARMUP]
-    env:
-      HCCL_OP_EXPANSION_MODE: AIV
+    # HCCL_OP_EXPANSION_MODE stays role-specific: only Decode sets AIV. Left
+    # unset, Decode would select the default AI_CPU expansion, which can stall
+    # its DP AllGather, while Prefill is validated without it.
     # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
-    args: ['--gpu-memory-utilization', '0.97', '--pipeline-parallel-size', '1']
+    # Utilization 0.96 and the automatic KV sizing match the A2 1M examples in
+    # the tutorial; the explicit KV budget now applies only to the Memcache
+    # pool preset.
+    args: ['--gpu-memory-utilization', '0.96', '--pipeline-parallel-size', '1']
     runbook: >-
       This example uses two Atlas 800I A2 servers: one Prefill server and one
-      Decode server. The Prefill role runs two DP ranks with TP1 and PCP4
-      (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode
+      Decode server. The Prefill role runs four DP ranks with TP1 and PCP2
+      (DP4/TP1/PCP2), so each DP rank uses two logical devices. The Decode
       role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one
       logical device. Both layouts consume all 8 logical devices on their server.
     roles:
       prefill:
         nodes: 1
         parallelism: dep
-        # Native PCP: the renderer emits TP1 x PCP4 with two external-LB ranks
-        # per node, i.e. the validated DP2 x TP1 x PCP4 prefill lane.
+        # Native PCP: the renderer emits TP1 x PCP2 with four external-LB ranks
+        # per node, i.e. the validated DP4 x TP1 x PCP2 prefill lane.
         data_parallel_lb: external
         tp: 1
-        pcp: 4
+        pcp: 2
         # Declaring pp opts into the authored node count; without it
         # vram_minimum_gb (529) > one node (8 x 64 GB) sizes two nodes per pool.
         pp: 1
@@ -481,12 +485,10 @@ presets:
           - '--enforce-eager'
           - '--swa-bounded-replay'
           - '--enable-prefix-caching'
-          - '--kv-cache-memory-bytes'
-          - '4900000000'
           - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
         env:
-          HCCL_BUFFSIZE: '1024'
+          HCCL_BUFFSIZE: '128'
           HCCL_IF_IP: $PREFILL_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
@@ -518,21 +520,18 @@ presets:
           - '--max-num-seqs'
           - '72'
           - '--async-scheduling'
-          - '--no-enable-prefix-caching'
+          - '--enable-prefix-caching'
           - '--no-swa-bounded-replay'
-          - '--kv-cache-memory-bytes'
-          - '4600000000'
           - '--additional-config'
           - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_flashcomm1":false,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
         env:
-          HCCL_BUFFSIZE: '1800'
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: AIV
           HCCL_IF_IP: $DECODE_NODE_1
           HCCL_SOCKET_IFNAME: $IFACE_NAME
           GLOO_SOCKET_IFNAME: $IFACE_NAME
           TP_SOCKET_IFNAME: $IFACE_NAME
         json_args:
-          '--speculative-config':
-            enforce_eager: true
           '--compilation-config':
             cudagraph_mode: FULL_DECODE_ONLY
           '--kv-transfer-config':
@@ -1666,7 +1665,7 @@ presets:
       Each role now uses sixteen independent TP1 ranks on ports 7100–7115. Check every endpoint on both hosts
       before starting the proxy on 1999. Check external prefix hits across all sixteen Prefill ranks.
   ascend_a2_memcache_pool:
-    label: Memcache 1P1D(DP2/PCP4 + DP8/TP1)
+    label: Memcache 1P1D(DP4/PCP2 + DP8/TP1)
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -1810,16 +1809,16 @@ presets:
         parallelism: dep
         tp: 1
         pp: 1
-        pcp: 4
+        pcp: 2
         rank_arg: start_rank
         processes:
           - id: p0
             host: p
             devices: [0, 1, 2, 3, 4, 5, 6, 7]
             dp_start: 0
-            local_dp: 2
+            local_dp: 4
             http_port: 7100
-            http_ports: [7100, 7101]
+            http_ports: [7100, 7101, 7102, 7103]
         env:
           HCCL_BUFFSIZE: '1024'
         args:
@@ -1829,11 +1828,10 @@ presets:
           - '16'
           - --kv-cache-memory-bytes
           - '4900000000'
-          - --enforce-eager
           - --swa-bounded-replay
           - --enable-prefix-caching
           - --additional-config
-          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_shared_expert_dp":true}'
+          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30000","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
       decode:
@@ -1853,8 +1851,6 @@ presets:
             http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
         env:
           HCCL_BUFFSIZE: '1800'
-        json_args:
-          --speculative-config: {enforce_eager: true}
         args:
           - --prefill-context-parallel-size
           - '1'
@@ -1873,7 +1869,7 @@ presets:
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","save_decode_cache":true,"use_layerwise":false}}]}}'
     runbook: >-
-      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
+      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs four DP ranks with TP1 and PCP2 (DP4/TP1/PCP2), so each DP rank uses two logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
 guide_sections:
   ascend: |
     ## Ascend
