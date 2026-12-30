@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 
 import torch
 
+from vllm_ascend.ops.fused_moe import prepare_finalize as pf_mod
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.quantization.quant_type import QuantType
 
@@ -26,8 +27,8 @@ def test_prepare_with_ep_group_reuses_pre_quantized_w8a8(monkeypatch):
     stream = MagicMock()
 
     dynamic_quant_mock = MagicMock(side_effect=AssertionError("npu_dynamic_quant should be skipped"))
-    monkeypatch.setattr("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant", dynamic_quant_mock)
-    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream, raising=False)
+    monkeypatch.setattr(pf_mod.torch_npu, "npu_dynamic_quant", dynamic_quant_mock, raising=False)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda: stream), raising=False)
     monkeypatch.setattr(
         torch.ops.vllm,
         "maybe_all_gather_and_maybe_unpad",
@@ -58,7 +59,7 @@ def test_prepare_with_ep_group_falls_back_on_shape_mismatch(monkeypatch):
     fresh_scale = torch.ones(4, dtype=torch.float32)
 
     dynamic_quant_mock = MagicMock(return_value=(fresh_xq, fresh_scale))
-    monkeypatch.setattr("vllm_ascend.ops.fused_moe.prepare_finalize.torch_npu.npu_dynamic_quant", dynamic_quant_mock)
+    monkeypatch.setattr(pf_mod.torch_npu, "npu_dynamic_quant", dynamic_quant_mock, raising=False)
     monkeypatch.setattr(
         torch.ops.vllm,
         "maybe_all_gather_and_maybe_unpad",

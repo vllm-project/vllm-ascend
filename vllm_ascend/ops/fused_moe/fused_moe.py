@@ -907,20 +907,19 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
                     router_logits,
                 )
             )
-            pre_quantized_w8a8 = (
-                submitted_gate_up.pre_quantized_w8a8
-                if (
-                    shared_experts_input is None
-                    and submitted_gate_up is not None
-                    and submitted_gate_up.hidden_states is hidden_states
-                )
-                else None
-            )
+            forward_kwargs = {}
+            if (
+                shared_experts_input is None
+                and submitted_gate_up is not None
+                and submitted_gate_up.hidden_states is hidden_states
+                and submitted_gate_up.pre_quantized_w8a8 is not None
+            ):
+                forward_kwargs["pre_quantized_w8a8"] = submitted_gate_up.pre_quantized_w8a8
             routed_out, milestones = self.routed_experts.forward_impl(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
-                pre_quantized_w8a8=pre_quantized_w8a8,
+                **forward_kwargs,
             )
             assert isinstance(milestones, RoutedMoEMilestones)
             milestones.shared_input_ready = shared_input_ready

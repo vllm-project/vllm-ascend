@@ -783,13 +783,14 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             mc2_mask = None
             padded_hidden_states_shape = None
         else:
+            prepare_kwargs = {"pre_quantized_w8a8": pre_quantized_w8a8} if pre_quantized_w8a8 is not None else {}
             prepare_output = moe_comm_method.prepare(
                 hidden_states=hidden_states,
                 router_logits=router_logits,
                 # The SP model wrapper already shards and gathers the MoE sequence.
                 replace_allreduce=self.moe_config.is_sequence_parallel,
                 quant_type=prepare_quant_type,
-                pre_quantized_w8a8=pre_quantized_w8a8,
+                **prepare_kwargs,
             )
             if prepare_output.hidden_states is not hidden_states:
                 # A changed token order or padded shape needs its own quantization.
