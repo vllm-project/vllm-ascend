@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -99,6 +101,12 @@ def test_checkpoint_has_qwen3_5_mtp_weights(tmp_path, layout, expected):
         save_file({}, tmp_path / "model.safetensors")
 
     assert _checkpoint_has_qwen3_5_mtp_weights(tmp_path) is expected
+
+
+@pytest.mark.parametrize("error", [PermissionError("permission denied"), OSError("io error")])
+def test_checkpoint_has_qwen3_5_mtp_weights_glob_oserror_returns_none(tmp_path, error):
+    with patch.object(Path, "glob", side_effect=error):
+        assert _checkpoint_has_qwen3_5_mtp_weights(tmp_path) is None
 
 
 @pytest.mark.parametrize("model_path", [None, "", "Qwen/Qwen3.5-9B"])

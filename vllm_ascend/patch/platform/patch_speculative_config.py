@@ -230,12 +230,12 @@ def _checkpoint_has_qwen3_5_mtp_weights(model_path: str | os.PathLike[str] | Non
             return None
         return any(name.startswith(_QWEN3_5_MTP_WEIGHT_PREFIX) for name in weight_map)
 
-    weight_files = sorted(checkpoint_dir.glob("*.safetensors"))
-    if not weight_files:
-        return None
-
-    saw_tensor = False
     try:
+        weight_files = sorted(checkpoint_dir.glob("*.safetensors"))
+        if not weight_files:
+            return None
+
+        saw_tensor = False
         for weight_file in weight_files:
             with safe_open(str(weight_file), framework="pt", device="cpu") as weights:
                 tensor_names = weights.keys()
