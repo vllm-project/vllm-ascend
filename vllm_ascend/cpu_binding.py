@@ -4,7 +4,9 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
 from collections import defaultdict
+from pathlib import Path
 
 import psutil
 import regex as re
@@ -33,6 +35,31 @@ GLOBAL_SLICE_MODE = CPUBindingMode.GLOBAL_SLICE.value
 # ``try_to_unmap()``/``rmap_walk_anon()`` and can block startup for minutes,
 # while HOST_UVA mappings may not be migratable at all.
 _PINNED_HOST_MEMORY_REGISTERED = False
+
+# A worker owns one cluster. Publish an immutable snapshot at binding time:
+# executors can predate warmup and spawn threads long after it. A forked child
+# must not inherit its parent's thread policy.
+_KV_AUX_BINDING: tuple[int, frozenset[int]] | None = None
+
+
+def clear_kv_thread_binding() -> None:
+    global _KV_AUX_BINDING
+    _KV_AUX_BINDING = None
+
+
+def bind_kv_aux_thread() -> None:
+    """Run once in a new transfer pool thread, before its first task."""
+    binding = _KV_AUX_BINDING
+    if binding is None or binding[0] != os.getpid():
+        return
+    try:
+        # PID 0 targets the calling Linux thread, not the worker's main thread.
+        os.sched_setaffinity(0, binding[1])
+    except OSError as exc:
+        # An exception escaping an executor initializer breaks the entire pool.
+        logger.warning("Cannot bind KV auxiliary thread %s: %s", threading.current_thread().name, exc)
+        return
+    logger.debug("Bound %s tid=%d to CPUs %s", threading.current_thread().name, threading.get_native_id(), binding[1])
 
 
 def register_pinned_host_memory() -> None:
@@ -224,8 +251,9 @@ class DeviceInfo:
 
 
 class CpuAlloc:
-    def __init__(self, rank_id: int, npu_id: int):
+    def __init__(self, rank_id: int, npu_id: int, *, split_kv_threads: bool = False):
         self.rank_id = rank_id
+        self.split_kv_threads = split_kv_threads
         self.device_info: DeviceInfo = DeviceInfo()
         self.current_npu = npu_id
         self.cpu_node: dict[int, int] = {}
@@ -715,7 +743,61 @@ class CpuAlloc:
 
     def bind_ascend_950_threads(self) -> None:
         main_pid = str(psutil.Process().pid)
-        self.bind(main_pid, self.assign_main[self.current_npu], True)
+        cluster = self.assign_main[self.current_npu]
+        if self.split_kv_threads:
+            try:
+                self._bind_kv_threads(cluster)
+                return
+            except (OSError, RuntimeError, ValueError) as exc:
+                clear_kv_thread_binding()
+                logger.warning(
+                    "Cannot split KV threads on NPU%d, restoring worker CPU group: %s", self.current_npu, exc
+                )
+        self.bind(main_pid, cluster, True)
+
+    @staticmethod
+    def _kv_cpu_groups(cluster: list[int]) -> tuple[list[int], list[int]]:
+        """Keep five physical cores for helpers and one each for Main, Load and Save."""
+        remaining = set(cluster)
+        pairs = []
+        if len(remaining) != 2 * PHYSICAL_CPUS_PER_CLUSTER:
+            raise ValueError("KV thread binding requires eight complete SMT pairs")
+        while remaining:
+            cpu = min(remaining)
+            topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+            pair = set(DeviceInfo.expand_cpu_list(topology.read_text().strip()))
+            if len(pair) != 2 or cpu not in pair or not pair.issubset(remaining):
+                raise ValueError(f"Invalid SMT pair for CPU {cpu}: {pair}")
+            pairs.append(sorted(pair))
+            remaining.difference_update(pair)
+        return [cpu for pair in pairs[:-3] for cpu in pair], [pair[0] for pair in pairs[-3:]]
+
+    def _bind_kv_threads(self, cluster: list[int]) -> None:
+        global _KV_AUX_BINDING
+        aux, critical = self._kv_cpu_groups(cluster)
+        pid = os.getpid()
+        tids = [pid]
+        # The kernel truncates both comm names to KVCacheStoreLay. Use the
+        # full Python names of the two persistent layerwise transfer threads.
+        threads = threading.enumerate()
+        for name in ("KVCacheStoreLayerRecvingThread", "KVCacheStoreLayerSendingThread"):
+            matches = [t.native_id for t in threads if t.name == name and t.is_alive() and t.native_id is not None]
+            if len(matches) != 1 or matches[0] in tids:
+                raise RuntimeError(f"Expected one live {name}, found {matches}")
+            tids.append(matches[0])
+
+        # Cover threads created during the initial taskset pass as well as
+        # future executor growth. No scans or affinity changes per request.
+        _KV_AUX_BINDING = (pid, frozenset(aux))
+        self.bind(str(pid), aux, True)
+        for tid, cpu in zip(tids, critical, strict=True):
+            os.sched_setaffinity(tid, {cpu})
+        logger.info(
+            "KV thread binding NPU%d: main=%d load=%d save=%d auxiliary=%s",
+            self.current_npu,
+            *critical,
+            aux,
+        )
 
     def bind_npu_irq(self) -> None:
         if not self._reserve_irq_cpus():
@@ -822,9 +904,10 @@ class CpuAlloc:
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True) -> None:
+def bind_cpus(rank_id: int, npu_id: int, *, migrate_memory: bool = True, split_kv_threads: bool = False) -> None:
+    clear_kv_thread_binding()
     if not is_arm_cpu():
         logger.info("CPU binding skipped: non-ARM CPU detected.")
         return
-    binder = CpuAlloc(rank_id, npu_id=npu_id)
+    binder = CpuAlloc(rank_id, npu_id=npu_id, split_kv_threads=split_kv_threads)
     binder.run_all(migrate_memory=migrate_memory)

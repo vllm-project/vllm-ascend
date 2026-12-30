@@ -1447,6 +1447,8 @@ def test_blocked_done_does_not_block_another_decoder(worker, monkeypatch):
 
 def test_done_executor_retires_idle_addresses(worker, monkeypatch):
     monkeypatch.setattr(push_worker, "_DONE_MAX_WORKERS", 1)
+    initialized = []
+    monkeypatch.setattr(push_worker, "bind_kv_aux_thread", lambda: initialized.append(threading.current_thread()))
     idle_timeout = 10.0
     monkeypatch.setattr(push_worker, "_DONE_EXECUTOR_IDLE_TIMEOUT", idle_timeout, raising=False)
     now = time.monotonic()
@@ -1454,6 +1456,7 @@ def test_done_executor_retires_idle_addresses(worker, monkeypatch):
     entered, release = threading.Event(), threading.Event()
 
     def done(params, error):
+        assert threading.current_thread() in initialized
         if params["request_id"] == "blocked":
             entered.set()
             assert release.wait(5)
@@ -1502,6 +1505,10 @@ def test_done_executor_retires_idle_addresses(worker, monkeypatch):
     now += idle_timeout
     worker.get_transfer_results()
     assert not worker._done_executors
+    assert len(initialized) == 4  # One per address, even when serving another request.
+    assert submit_done("recreated", busy_address).result(timeout=2)
+    assert len(initialized) == 5
+    assert worker.get_transfer_results().finished_sending == {"recreated"}
 
 
 @pytest.mark.parametrize("worker", ["multi_cache"], indirect=True)

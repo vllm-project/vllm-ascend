@@ -35,6 +35,7 @@ from vllm_ascend.utils import AscendDeviceType
 def make_cpu_alloc(rank_id=0):
     cpu_alloc = object.__new__(CpuAlloc)
     cpu_alloc.rank_id = rank_id
+    cpu_alloc.split_kv_threads = False
     cpu_alloc.current_npu = 0
     cpu_alloc.device_info = SimpleNamespace(
         running_npu_list=[0],
@@ -1301,6 +1302,73 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         self.assertEqual(calls, ["build_cpu_pools"])
 
 
+class TestKVThreadBinding(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(cpu_binding_module.clear_kv_thread_binding)
+        self.alloc = make_cpu_alloc()
+        self.alloc.split_kv_threads = True
+        self.cluster = list(range(288, 304))
+        self.alloc.assign_main = {0: self.cluster}
+        self.threads = [
+            SimpleNamespace(name="KVCacheStoreLayerSendingThread", native_id=42, is_alive=lambda: True),
+            SimpleNamespace(name="KVCacheStoreLayerRecvingThread", native_id=41, is_alive=lambda: True),
+        ]
+
+    def test_split_uses_physical_siblings(self):
+        # Split adjacent pairs on the deployment host and interleaved pairs elsewhere.
+        for siblings in ([(2 * i, 2 * i + 1) for i in range(8)], [(i, i + 8) for i in range(8)]):
+            pairs = [f"{a},{b}" for a, b in siblings]
+            with self.subTest(pairs=pairs), patch.object(cpu_binding_module.Path, "read_text", side_effect=pairs):
+                aux, critical = self.alloc._kv_cpu_groups(list(range(16)))
+                self.assertEqual(critical, [a for a, _ in siblings[5:]])
+                self.assertEqual(set(aux), {cpu for pair in siblings[:5] for cpu in pair})
+        with (
+            patch.object(cpu_binding_module.Path, "read_text", return_value="288,320"),
+            self.assertRaisesRegex(ValueError, "Invalid SMT"),
+        ):
+            self.alloc._kv_cpu_groups(self.cluster)
+
+    def test_split_binds_existing_and_future_threads(self):
+        aux = self.cluster[:10]
+        with (
+            patch.object(self.alloc, "_kv_cpu_groups", return_value=(aux, [298, 300, 302])),
+            patch.object(cpu_binding_module.threading, "enumerate", return_value=self.threads),
+            patch.object(self.alloc, "bind") as bind,
+            patch.object(cpu_binding_module.os, "sched_setaffinity", create=True) as set_mask,
+        ):
+            self.alloc.bind_ascend_950_threads()
+            pid = cpu_binding_module.os.getpid()
+            bind.assert_called_once_with(str(pid), aux, True)
+            self.assertEqual(set_mask.call_args_list, [call(pid, {298}), call(41, {300}), call(42, {302})])
+            set_mask.reset_mock()
+            cpu_binding_module.bind_kv_aux_thread()
+            with patch.object(cpu_binding_module.os, "getpid", return_value=pid + 1):
+                cpu_binding_module.bind_kv_aux_thread()
+            cpu_binding_module.clear_kv_thread_binding()
+            cpu_binding_module.bind_kv_aux_thread()
+            set_mask.assert_called_once_with(0, set(aux))
+
+    def test_failure_restores_original_cluster_and_disables_future_binding(self):
+        with (
+            patch.object(self.alloc, "_kv_cpu_groups", return_value=(self.cluster[:10], [298, 300, 302])),
+            patch.object(self.alloc, "bind") as bind,
+            patch.object(cpu_binding_module.os, "sched_setaffinity", create=True) as set_mask,
+        ):
+            for threads in (self.threads[:1], self.threads * 2, self.threads):
+                with (
+                    self.subTest(threads=threads),
+                    patch.object(cpu_binding_module.threading, "enumerate", return_value=threads),
+                ):
+                    bind.reset_mock()
+                    set_mask.side_effect = [None, ProcessLookupError("RX exited")]
+                    self.alloc.bind_ascend_950_threads()
+                    self.assertEqual(bind.call_args, call(str(cpu_binding_module.os.getpid()), self.cluster, True))
+                    self.assertEqual(set_mask.call_count, 2 if len(threads) == 2 else 0)
+                    set_mask.reset_mock()
+                    cpu_binding_module.bind_kv_aux_thread()
+                    set_mask.assert_not_called()
+
+
 class TestBindingSwitch(unittest.TestCase):
     @patch("vllm_ascend.cpu_binding.platform.machine")
     def test_is_arm_cpu(self, mock_machine):
@@ -1325,7 +1393,7 @@ class TestBindingSwitch(unittest.TestCase):
     def test_bind_cpus_runs_allocator_on_arm(self, _mock_is_arm_cpu, mock_cpu_alloc):
         bind_cpus(1, npu_id=3)
 
-        mock_cpu_alloc.assert_called_once_with(1, npu_id=3)
+        mock_cpu_alloc.assert_called_once_with(1, npu_id=3, split_kv_threads=False)
         mock_cpu_alloc.return_value.run_all.assert_called_once_with(migrate_memory=True)
 
 

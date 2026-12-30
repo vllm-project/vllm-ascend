@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """D completion integration with real sockets; NPU registration is mocked."""
 
+import os
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -15,6 +17,7 @@ from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
 from zmq.sugar.context import Context
 
+from vllm_ascend import cpu_binding
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
@@ -23,7 +26,8 @@ from .helpers import make_circular_spec, make_full_spec, make_group, make_metada
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
-def test_push_executor_uses_configured_max_workers(monkeypatch, options, expected):
+@pytest.mark.parametrize("affinity", ["disabled", "enabled", "denied"])
+def test_push_executor_uses_configured_max_workers(monkeypatch, options, expected, affinity):
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker._transfer_partition_cache = {}
     worker.kv_transfer_config = SimpleNamespace(is_kv_producer=True, get_from_extra_config=options.get)
@@ -39,16 +43,28 @@ def test_push_executor_uses_configured_max_workers(monkeypatch, options, expecte
     monkeypatch.setattr(MooncakeBaseConnectorWorker, "register_kv_caches", lambda *args: None)
     monkeypatch.setattr(push_worker.torch.npu, "current_device", lambda: 0)
     monkeypatch.setattr(push_worker, "Context", MagicMock())
-    executor = MagicMock()
-    monkeypatch.setattr(push_worker, "ThreadPoolExecutor", executor)
-    worker.register_kv_caches({})
-    executor.assert_called_once_with(
-        max_workers=expected,
-        initializer=push_worker.torch.npu.set_device,
-        initargs=(0,),
-        thread_name_prefix="MooncakePushSending",
+    initialized = []
+    monkeypatch.setattr(
+        push_worker.torch.npu, "set_device", lambda device: initialized.append((device, threading.get_ident()))
     )
-    assert worker._sender_executor is executor.return_value
+    worker.register_kv_caches({})
+    # The pool exists before the worker binds. Its threads start lazily on submit.
+    with worker._sender_executor as executor:
+        assert executor._max_workers == expected
+        masks = []
+
+        def set_affinity(tid, mask):
+            masks.append((threading.get_ident(), tid, mask))
+            if affinity == "denied":
+                raise PermissionError("affinity denied")
+
+        binding = None if affinity == "disabled" else (os.getpid(), frozenset({1, 2}))
+        monkeypatch.setattr(cpu_binding, "_KV_AUX_BINDING", binding)
+        monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+        sender = executor.submit(threading.get_ident).result(timeout=2)
+        assert sender != threading.get_ident()
+        assert masks == ([] if binding is None else [(sender, 0, {1, 2})])
+        assert initialized == [(0, sender)]
 
 
 @pytest.fixture(params=[1, 2])
