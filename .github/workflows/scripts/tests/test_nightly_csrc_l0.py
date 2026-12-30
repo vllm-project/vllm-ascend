@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 
 import ctypes
+import json
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,9 @@ import nightly_csrc_l0 as l0
 import pytest
 import yaml
 
-ENGINE = Path(__file__).resolve().parents[4] / "csrc/scripts/build_cache.py"
+REPO = Path(__file__).resolve().parents[4]
+ENGINE = REPO / "csrc/scripts/build_cache.py"
+ACTIONS = REPO / ".github/actions"
 
 
 def test_empty_index_cannot_hit(tmp_path):
@@ -143,10 +146,14 @@ def test_partial_install_rolls_back(checkouts, monkeypatch):
 
 
 def run_installer_step(name, workspace, prelude):
-    action = Path(__file__).resolve().parents[3] / "actions/install-nightly-source/action.yaml"
-    steps = yaml.safe_load(action.read_text())["runs"]["steps"]
+    steps = [
+        step
+        for path in ACTIONS.glob("*-nightly-source/action.yaml")
+        for step in yaml.safe_load(path.read_text())["runs"]["steps"]
+    ]
     script = next(step["run"] for step in steps if step.get("name") == name)
     script = script.replace("/vllm-workspace/vllm-ascend", '"$IMAGE_DIR"')
+    script = script.replace("/vllm-workspace/nightly-l1.", "./nightly-l1.")
     return subprocess.run(["bash", "-ec", prelude + "\n" + script], cwd=workspace, capture_output=True, text=True)
 
 
@@ -191,3 +198,56 @@ def test_checkout_replacement(tmp_path, hit):
     assert result.stdout.strip() == ("0" if hit == "true" else "unset")
     assert dest.stat().st_ino == inode
     assert sorted(p.name for p in dest.iterdir()) == [".git", "setup.py"]
+
+
+def test_image_l1_survives_checkout_replacement(tmp_path):
+    step = "Stage incremental cache from the Nightly image"
+    prelude = "IMAGE_DIR=$PWD/image GITHUB_ENV=$PWD/env GITHUB_OUTPUT=$PWD/out"
+    cache = tmp_path / "image/csrc/build_cache"
+    cache.mkdir(parents=True)
+    assert run_installer_step(step, tmp_path, prelude).returncode == 0
+    assert not (tmp_path / "out").exists()
+    (cache / ".updated").touch()
+    (cache / "manifest.json").write_text("{}")
+    (cache / "protoc").symlink_to("protoc.bin")
+    (cache / "protoc.bin").write_bytes(b"cached")
+    result = run_installer_step(step, tmp_path, prelude)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "out").read_text() == "staged=true\n"
+    env = dict(line.split("=", 1) for line in (tmp_path / "env").read_text().splitlines())
+    staged = tmp_path / env["VLLM_ASCEND_BUILD_CACHE_DIR"]
+    shutil.rmtree(tmp_path / "image")
+    assert (staged / "protoc").is_symlink() and (staged / "protoc").read_bytes() == b"cached"
+    assert not (staged / ".updated").exists()
+
+
+def test_obs_restore_is_a_job_step_in_each_container():
+    shared = yaml.safe_load((ACTIONS / "csrc-l1-restore/action.yaml").read_text())
+    restore = next(step for step in shared["runs"]["steps"] if step.get("id") == "restore")
+    for suffix in ("", "_560t", "_models"):
+        workflow = REPO / f".github/workflows/_e2e_nightly_single_node{suffix}.yaml"
+        jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        steps = [step for job in jobs.values() for step in job.get("steps", [])]
+        [obs] = [step for step in steps if step.get("uses") == restore["uses"]]
+        assert obs["env"] == restore["env"]
+        assert obs["with"]["path"] == "csrc/build_cache"
+        assert obs["if"] == "steps.source.outputs.obs-key != ''"
+
+
+def test_l1_report_distinguishes_snapshot_from_unit_hits(tmp_path):
+    events = [
+        ("custom_operator", "HIT"),
+        ("custom_operator", "MISS"),
+        ("custom_operator", "SAVED"),
+        ("third_party", "HIT"),
+    ]
+    (tmp_path / "events").write_text(
+        "".join(json.dumps(dict(event="cache_result", domain=d, status=s)) + "\n" for d, s in events)
+    )
+    result = run_installer_step(
+        "Report Nightly L1 reuse", tmp_path, "OBS_RESULT=restored; export VLLM_ASCEND_BUILD_CACHE_EVENT_LOG=$PWD/events"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "source: OBS" in result.stdout
+    assert "custom_operator HIT=1 MISS=1" in result.stdout
+    assert "third_party HIT=1 MISS=0" in result.stdout

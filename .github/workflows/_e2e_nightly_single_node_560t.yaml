@@ -254,13 +254,39 @@ jobs:
         if: inputs.request_id != ''
         run: bash nightly-workflow/.github/workflows/scripts/stage_ci_actions.sh nightly-workflow
 
-      - name: Install vllm-project/vllm-ascend
+      - name: Prepare PR checkout and check the Nightly image
+        id: source
         if: inputs.request_id != ''
-        uses: ./../../_temp/ci-workflow/.github/actions/install-nightly-source
+        uses: ./../../_temp/ci-workflow/.github/actions/prepare-nightly-source
         with:
           ref: ${{ inputs.vllm_ascend_ref }}
           soc: ${{ inputs.soc_version }}
           request-id: ${{ inputs.request_id }}
+
+      # Declare this directly so the runner stages the JS action before starting the container.
+      - name: Restore incremental cache from OBS
+        id: obs-l1
+        if: steps.source.outputs.obs-key != ''
+        continue-on-error: true
+        uses: runs-on/cache/restore@v5
+        env:
+          RUNS_ON_S3_BUCKET_CACHE: ascend-ci-cache-hk
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://obs.ap-southeast-1.myhuaweicloud.com
+          RUNS_ON_S3_FORCE_PATH_STYLE: "false"
+          AWS_S3_FORCE_PATH_STYLE: "false"
+          AWS_REGION: ap-southeast-1
+          RUNS_ON_RUNNER_NAME: ""
+        with:
+          path: csrc/build_cache
+          key: ${{ steps.source.outputs.obs-key }}
+          restore-keys: ${{ steps.source.outputs.restore-keys }}
+
+      - name: Install vllm-project/vllm-ascend
+        if: inputs.request_id != ''
+        uses: ./../../_temp/ci-workflow/.github/actions/install-nightly-source
+        with:
+          l0-hit: ${{ steps.source.outputs.l0-hit }}
+          obs-result: ${{ steps.obs-l1.outputs.cache-matched-key && 'restored' || steps.obs-l1.outcome }}
           backup-benchmark: 'true'
 
       - name: Install aisbench

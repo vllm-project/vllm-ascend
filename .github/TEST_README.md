@@ -66,9 +66,19 @@ The image records its own checkout, which can differ from the Docker build
 context. A match skips native compilation for the editable PR install.
 The consumer always installs the PR Python code and its runtime dependencies.
 
-If the image has no manifest or validation fails, the runner uses the same
-L1-assisted source build as before. Each runner checks its own image.
-Daily, Weekly, scheduled and multi-node runs do not use this optimization.
+On an L0 miss, preserve the image's `csrc/build_cache` outside the checkout
+before replacing it. This also works on older images without an L0 manifest.
+The build engine validates each Ascend C and Protobuf entry against the PR's
+inputs. Missing or changed entries build locally. PR jobs never publish L1.
+
+If no image cache is staged, the job restores L1 from OBS. Keep
+`runs-on/cache/restore@v5` directly in each job so the runner downloads its
+JavaScript before the container starts. Use the shared L1 key generator,
+relative path and bucket settings. Daily and Weekly requests use this OBS
+path directly. Scheduled runs and multi-node jobs skip image reuse.
+
+The install log reports the snapshot source separately from per-domain
+`HIT`, `MISS` and `BYPASS` counts. A successful restore alone does not prove reuse.
 
 ## Lint Images
 
