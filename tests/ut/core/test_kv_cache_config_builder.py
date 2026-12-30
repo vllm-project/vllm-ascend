@@ -41,7 +41,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
+from tests.ut.kvpp_utils import make_cache_config, make_layer_cache_configs
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -745,6 +745,32 @@ def test_kimi_grouping_requires_matching_dcp_layout(draft_sharded):
         assert set(groups[0].layer_names) == {"language_model.model.layers.0.attn", "model.layers.0.attn"}
     else:
         assert groups is None
+
+
+@pytest.mark.parametrize(
+    "method,cache_dtype,draft_dtype,split",
+    [
+        ("dflash", "mxfp8", torch.bfloat16, True),
+        ("dflash", "mxfp8", torch.float16, True),
+        ("dflash", "mxfp8", torch.float8_e4m3fn, False),
+        ("dflash", "auto", torch.bfloat16, False),
+        ("mtp", "mxfp8", torch.bfloat16, False),
+    ],
+)
+def test_dflash_mixed_kernel_groups(monkeypatch, method, cache_dtype, draft_dtype, split):
+    config = make_runtime()
+    config.speculative_config = SimpleNamespace(method=method)
+    config.cache_config = SimpleNamespace(cache_dtype=cache_dtype)
+    target = FullAttentionSpec(block_size=1024, num_kv_heads=1, head_size=256, dtype=torch.float8_e4m3fn)
+    draft = replace(target, head_size=128, head_size_v=128, dtype=draft_dtype)
+    specs = {"target": target, "draft": draft}
+    layers = make_layer_cache_configs(specs, draft_names={"draft"})
+    native = make_cache_config(specs).kv_cache_groups
+    builder = AscendKVCacheConfigBuilder()
+    monkeypatch.setattr(builder, "_get_native_groups", lambda *_: native)
+    groups = builder.get_kv_cache_groups(config, layers, resolve_dcp_interleave=False)
+    assert [g.kv_cache_specs for g in groups] == ([{"target": target}, {"draft": draft}] if split else [specs])
+    assert native[0].kv_cache_specs == specs
 
 
 def test_generic_uniform_spec_falls_back_to_default_grouping():

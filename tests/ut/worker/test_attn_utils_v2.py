@@ -32,6 +32,7 @@ from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
 from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.kvpp_utils import make_cache_config
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention import attention_v1, dsa_attn_kv_plan, dsa_v1
 from vllm_ascend.attention import utils as attention_utils
@@ -2847,7 +2848,6 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         indexer_name,
         layer_name,
         make_attention_cache_case,
-        make_cache_config,
         make_layer_cache_configs,
     )
     from vllm_ascend.core import kv_cache_placement
@@ -3506,6 +3506,25 @@ def _packed_c8_layout(head_size_v: int = 64):
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
     return attn_utils.bridge_attention_layout(KVCacheLayerConfig(FullAttentionManager.config(), spec))
+
+
+def test_mxfp_target_preserves_dense_draft_allocation(monkeypatch):
+    config = _c8_mxfp_vllm_config()
+    config.additional_config = {}
+    config.model_config.hf_config = SimpleNamespace()
+    target = _packed_c8_layout()
+    draft = FullAttentionSpec(block_size=512, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, is_draft=True)
+    cache = make_cache_config({"target": target, "draft": draft}, num_blocks=2)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {})
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_: False)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_: False)
+    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_: True)
+    raw = attn_utils._allocate_kv_cache(cache, {}, torch.device("cpu"))
+    assert raw["target"].numel() == 2 * target.page_size_bytes
+    key, value = raw["draft"]
+    assert key.numel() == value.numel() == draft.page_size_bytes
+    assert key.data_ptr() != value.data_ptr()
 
 
 def _run_get_kv_cache_spec(monkeypatch, vllm_config, spec, backend=AscendAttentionBackend) -> dict:

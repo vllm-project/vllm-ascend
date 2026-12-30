@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
 from typing import cast
 
+import torch
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_share_block_table
@@ -112,6 +113,7 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+from vllm_ascend.utils import is_c8_mxfp_kv_quant
 
 
 @dataclass
@@ -282,8 +284,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)
             speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
+            method = getattr(speculative, "method", None)
+            if method == "dspark":
                 groups = _annotate_dspark_groups(groups, kv_cache_spec)
+            elif method == "dflash" and is_c8_mxfp_kv_quant(vllm_config):
+                groups = _split_mixed_dflash_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -516,6 +521,25 @@ def _apply_hisparse_ascendstore_admission(vllm_config, groups):
                 manager_config=AscendStoreHiSparseResidentManager.config(),
             )
     return groups
+
+
+def _split_mixed_dflash_groups(groups: list[KVCacheGroup], layers: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup]:
+    """Dense draft and MXFP8 target kernels need different block sizes."""
+    result = []
+    for group in groups:
+        specs = group.kv_cache_specs
+        if not issubclass(group.manager_cls, FullAttentionManager) or not any(
+            spec.dtype == torch.float8_e4m3fn and not layers[name].is_draft for name, spec in specs.items()
+        ):
+            result.append(group)
+            continue
+        draft = {n: s for n, s in specs.items() if layers[n].is_draft and s.dtype in (torch.float16, torch.bfloat16)}
+        if not draft:
+            result.append(group)
+            continue
+        other = {name: spec for name, spec in specs.items() if name not in draft}
+        result.extend(replace(group, kv_cache_specs=part) for part in (other, draft))
+    return result
 
 
 def _annotate_dspark_groups(groups, layer_configs):
