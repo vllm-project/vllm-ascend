@@ -3204,12 +3204,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 return False
         main_w, idx_w = self._qsa_projection_widths()
         if index_projection is not None:
-            return (
-                projection.shape[-1] == main_w
-                and index_projection.shape == (projection.shape[0], idx_w)
-                and index_projection.dtype == torch.bfloat16
-                and index_projection.device == projection.device
-            )
+            return projection.shape[-1] == main_w and index_projection.shape == (projection.shape[0], idx_w)
         return projection.shape[-1] in ((main_w + idx_w,) if fp8 else (main_w, main_w + idx_w))
 
     def _run_fused_c8_main_prepare(

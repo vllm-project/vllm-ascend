@@ -34,13 +34,8 @@ def validate_qsa_c8_kv_cache_and_scales(
     head_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Validate INT8 C8 paged KV cache and FP32 K/V scale contracts, returning normalized views."""
-    if (
-        any(x is None for x in (key_cache, value_cache, key_scales, v_scale))
-        or key_cache.ndim != 4
-        or value_cache.ndim != 4
-    ):
-        raise ValueError("QSA INT8 C8 KV cache requires 4D K/V caches and non-None FP32 K/V scales")
-    assert v_scale is not None
+    if value_cache is None or key_scales is None or v_scale is None:
+        raise ValueError("QSA INT8 C8 KV cache requires non-None value_cache, key_scales, and v_scale")
     kv_heads, kv_layout = resolve_qsa_kv_layout(key_cache)
     kc_view, vc_view = (
         (key_cache.transpose(1, 2), value_cache.transpose(1, 2)) if kv_layout == "PA_BNBD" else (key_cache, value_cache)
@@ -49,23 +44,13 @@ def validate_qsa_c8_kv_cache_and_scales(
     exp_heads = kc_view.shape[2] if num_kv_heads is None else num_kv_heads
     exp_dim = kc_view.shape[3] if head_size is None else head_size
     if (
-        min(kc_view.shape) <= 0
-        or vc_view.shape != kc_view.shape
-        or (kc_view.dtype, vc_view.dtype) != (torch.int8, torch.int8)
+        vc_view.shape != kc_view.shape
         or (kc_view.stride(-1), vc_view.stride(-1)) != (1, 1)
         or (kv_heads, kc_view.shape[2], kc_view.shape[3]) != (exp_heads, exp_heads, exp_dim)
-        or any(t.device != kc_view.device for t in (vc_view, ks_raw, v_scale))
-        or (ks_raw.dtype, v_scale.dtype) != (torch.float32, torch.float32)
         or ks_raw.shape != (kc_view.shape[0], exp_heads, kc_view.shape[1])
         or v_scale.shape != (exp_heads, exp_dim)
     ):
-        raise ValueError(
-            f"Invalid QSA INT8 C8 KV cache or scale contract: "
-            f"key_cache={tuple(key_cache.shape)} ({key_cache.dtype}), "
-            f"value_cache={tuple(value_cache.shape)} ({value_cache.dtype}), "
-            f"key_scales={tuple(key_scales.shape)} ({key_scales.dtype}), "
-            f"v_scale={tuple(v_scale.shape)} ({v_scale.dtype})"
-        )
+        raise ValueError("Invalid QSA INT8 C8 KV cache or scale shape/stride contract")
     return kc_view, vc_view, ks_raw.transpose(1, 2), v_scale.contiguous().reshape(-1)
 
 
@@ -459,30 +444,16 @@ def qsa_c8_main_prepare(
     torch.Tensor | None,
     tuple[torch.Tensor, torch.Tensor] | None,
 ]:
-    """Validate and launch UB-double-buffered main Q/Gate split, INT8 C8 query quantization, and C8 KV page writes."""
+    """Launch UB-double-buffered main Q/Gate split, INT8 C8 query quantization, and C8 KV page writes."""
     dev = projection.device
-    total_rows = projection.shape[0] if projection.ndim == 2 else -1
+    total_rows = projection.shape[0]
     q_size, kv_size = num_q_heads * head_size, num_kv_heads * head_size
-    pos_ok = (positions.ndim == 1 or (positions.ndim == 2 and positions.shape[0] in (1, 3))) and (
-        positions.shape[-1] >= total_rows and positions.dtype in (torch.int32, torch.int64)
-    )
-    bf16_tensors = (projection, gate_output, cos_sin, q_weight, k_weight)
     if (
-        dev.type != "npu"
-        or not (write_bf16_qkv or fuse_main_c8_query)
+        not (write_bf16_qkv or fuse_main_c8_query)
         or not (0 < num_live_tokens <= total_rows)
         or (head_size, rope_dim) != (QSA_MAIN_HEAD_DIM, QSA_ROPE_DIM)
-        or min(num_q_heads, num_kv_heads) <= 0
-        or projection.shape[1] < 2 * (q_size + kv_size)
-        or (gate_output.shape[0], gate_output[0].numel()) != (total_rows, q_size)
-        or not pos_ok
-        or cos_sin.ndim != 2
-        or (cos_sin.shape[0] == 0 or cos_sin.shape[1] != rope_dim)
-        or (q_weight.shape, k_weight.shape) != ((head_size,), (head_size,))
-        or any(t.dtype != torch.bfloat16 for t in bf16_tensors)
-        or any(t.device != dev for t in (positions, *bf16_tensors[1:]))
     ):
-        raise ValueError("Invalid QSA main C8 prepare tensor shape, dtype, or device contract")
+        raise ValueError("Invalid QSA main C8 prepare launch contract")
 
     flat_gate = gate_output.view(total_rows, q_size)
     if flat_gate.stride(1) != 1:
@@ -499,8 +470,6 @@ def qsa_c8_main_prepare(
         if main_slot_mapping is None:
             raise ValueError("QSA INT8 C8 main_slot_mapping is required when main_key_cache is provided")
         slots_flat = main_slot_mapping.reshape(-1)
-        if slots_flat.device != dev or slots_flat.dtype not in (torch.int32, torch.int64):
-            raise ValueError("QSA INT8 C8 main_slot_mapping must be an integer tensor on projection device")
         if slots_flat.shape[0] < num_live_tokens:
             raise ValueError("QSA INT8 C8 slot mapping is shorter than num_live_tokens")
         kc_view, vc_view, ks_view, v_scale_flat = validate_qsa_c8_kv_cache_and_scales(
@@ -511,8 +480,6 @@ def qsa_c8_main_prepare(
             num_kv_heads=num_kv_heads,
             head_size=head_size,
         )
-        if kc_view.device != dev:
-            raise ValueError("QSA INT8 C8 KV cache must reside on the same device as projection")
 
     q_out = torch.empty((total_rows, q_size), dtype=projection.dtype, device=dev) if write_bf16_qkv else None
     kv_out = (

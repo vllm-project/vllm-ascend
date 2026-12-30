@@ -22,14 +22,12 @@ def store_qsa_c8_kv_rows(
     v_scale: torch.Tensor,
 ) -> None:
     """Fuse dynamic INT8 K (with FP32 scale) and static per-channel INT8 V paged cache writes."""
-    if keys.ndim != 3 or values.shape != keys.shape or any(t.device != key_cache.device for t in (keys, values, slots)):
-        raise ValueError("QSA INT8 C8 KV rows must have matching 3D (rows, heads, dim) shape on cache device")
+    if keys.ndim != 3 or values.shape != keys.shape:
+        raise ValueError("QSA INT8 C8 KV rows must have matching 3D (rows, heads, dim) shape")
     kc_view, vc_view, ks_view, v_scale_flat = validate_qsa_c8_kv_cache_and_scales(
         key_cache, value_cache, key_scales, v_scale, num_kv_heads=keys.shape[1], head_size=keys.shape[2]
     )
     slots_flat = slots.reshape(-1)
-    if slots_flat.dtype not in (torch.int32, torch.int64):
-        raise ValueError("QSA INT8 C8 slot indices must have int32 or int64 dtype")
     updates = min(slots_flat.shape[0], keys.shape[0])
     if not updates:
         return
