@@ -7,7 +7,7 @@ test_cases:
       SERVER_PORT: DEFAULT_PORT
       VLLM_USE_MODELSCOPE: "true"
       VLLM_ENGINE_READY_TIMEOUT_S: "2400"
-      PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+      PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
       HCCL_BUFFSIZE: "1024"
       HCCL_OP_EXPANSION_MODE: AIV
       OMP_PROC_BIND: "false"
