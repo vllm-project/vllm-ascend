@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWei
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
 from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
@@ -151,6 +152,7 @@ class AscendLinearMethod(LinearMethodBase):
         )
         scale_packed_dim = pergroup_dict.pop("_packed_dim", None)
         scale_packed_factor = pergroup_dict.pop("_packed_factor", None)
+        scale_loader = pergroup_dict.pop("_weight_scale_loader", None)
         # Schemes whose scales are sharded along the reduction dim can say so
         # directly instead of relying on the name/type heuristics below.
         scale_input_dim = pergroup_dict.pop("_input_dim", None)
@@ -203,6 +205,12 @@ class AscendLinearMethod(LinearMethodBase):
                     input_size_per_partition,
                     self.quant_method.group_size,
                 )
+        if scale_loader is not None:
+            # Keep the sharding loader on the parameter so layerwise reload can
+            # detach and rebind bound methods when it captures the meta tensor.
+            scale = layer.weight_scale
+            scale._shard_weight_loader = getattr(scale, "weight_loader", default_weight_loader)
+            scale.weight_loader = scale_loader
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(self.quant_method, "process_weights_after_loading"):

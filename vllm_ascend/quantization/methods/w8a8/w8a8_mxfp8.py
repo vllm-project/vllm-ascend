@@ -983,7 +983,17 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
         )
         params_dict["_packed_dim"] = 0
         params_dict["_packed_factor"] = self.block_size
+        params_dict["_weight_scale_loader"] = self._load_block_scale
         return params_dict
+
+    @staticmethod
+    def _load_block_scale(param, loaded_weight, *args, **kwargs):
+        # TODO: Remove this staging step once aclnnInplaceCopy supports
+        # E8M0 -> FP32 device copies. Only the exponent is consumed below:
+        # bytes 0 and 255 stage as +0 and +inf and round-trip unchanged.
+        if not param.is_meta and param.dtype == torch.float32 and loaded_weight.dtype == torch.float8_e8m0fnu:
+            loaded_weight = (loaded_weight.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+        return param._shard_weight_loader(param, loaded_weight, *args, **kwargs)
 
     def process_weights_after_loading(self, layer):
         if self.block_size % self.group_size != 0:
@@ -992,37 +1002,37 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 f"runtime group size, got block_size={self.block_size}, "
                 f"group_size={self.group_size}"
             )
+        scale = layer.weight_scale.data
         if self.quant_method != ASCEND_QUANTIZATION_METHOD:
-            if layer.weight_scale.data.dtype == torch.float8_e8m0fnu:
-                layer.weight_scale.data = layer.weight_scale.data.view(torch.uint8)
+            if scale.dtype == torch.float8_e8m0fnu:
+                scale = scale.view(torch.uint8)
             else:
-                layer.weight_scale.data = layer.weight_scale.data.view(torch.int32) >> 23 & 0xFF
-                layer.weight_scale.data = layer.weight_scale.data.to(torch.uint8)
+                scale = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
 
             input_repeat = self.block_size // self.group_size
-            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(input_repeat, dim=1)
-            layer.weight_scale.data = layer.weight_scale.data.repeat_interleave(self.block_size, dim=0)
+            scale = scale.repeat_interleave(input_repeat, dim=1).repeat_interleave(self.block_size, dim=0)
 
-        n_dim, k_dim = layer.weight_scale.data.shape
-        layer.weight_scale.data = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        layer.weight.data = layer.weight.data.transpose(0, 1)
-        layer.weight_scale.data = layer.weight_scale.data.transpose(0, 1)
+        n_dim, k_dim = scale.shape
+        scale = scale.reshape(n_dim, k_dim // 2, 2).transpose(0, 1)
+        weight = layer.weight.data.transpose(0, 1)
 
         if layer.prefix.endswith("wo_a"):
             # The layer may use OTP instead of the model's ordinary TP group.
             # Derive the group count from the loaded output shard.
-            n_local_groups = layer.weight.shape[1] // self.o_lora_rank
-            layer.weight.data = (
-                layer.weight.data.T.reshape(n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
-            )
-            layer.weight_scale.data = (
-                layer.weight_scale.data.transpose(0, 1)
-                .reshape(n_local_groups, self.o_lora_rank, -1, 2)
-                .transpose(1, 2)
-                .contiguous()
-            )
+            n_local_groups = weight.shape[1] // self.o_lora_rank
+            weight = weight.T.reshape(n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
+            scale = scale.transpose(0, 1).reshape(n_local_groups, self.o_lora_rank, -1, 2).transpose(1, 2).contiguous()
         elif layer.prefix.endswith("wo_b"):
             # DSA PCP gathers these tensors directly along the leading
             # dimension, which requires contiguous HCCL inputs.
-            layer.weight.data = layer.weight.data.contiguous()
-            layer.weight_scale.data = layer.weight_scale.data.contiguous()
+            weight = weight.contiguous()
+            scale = scale.contiguous()
+
+        # Direct reload stages the FP32 blocks in the storage captured by
+        # the graph. Keep that storage for the expanded scales and O projections.
+        if self.quant_method != ASCEND_QUANTIZATION_METHOD and hasattr(layer.weight_scale, "_ckpt"):
+            replace_parameter(layer, "weight", weight)
+            replace_parameter(layer, "weight_scale", scale)
+        else:
+            layer.weight.data = weight
+            layer.weight_scale.data = scale

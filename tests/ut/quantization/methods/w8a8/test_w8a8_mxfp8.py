@@ -5,6 +5,8 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.model_loader.reload import direct, layerwise
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -15,6 +17,7 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
@@ -24,7 +27,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
-from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
+from vllm_ascend.weight_switch import ParallelOProjection, WeightLoadPartition, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
 # them on any machine by pinning a profile that reports MXFP8 support.
@@ -547,6 +550,93 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
         mx_profile.start()
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW8A8MXFP8DSDynamicLinearMethod()
+
+    def test_block_scale_reload(self):
+        self.scheme.quant_method = "deepseek_v4_fp8"
+        self.scheme.o_lora_rank = 32
+        config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None, dtype=torch.bfloat16)
+        calls = []
+
+        def loader(param, loaded_weight):
+            if param.dtype == torch.float32:
+                calls.append((param.is_meta, loaded_weight.dtype))
+            default_weight_loader(param, loaded_weight)
+
+        for use_direct, prefix in ((False, "wq_b"), (True, "wo_a"), (True, "wo_b")):
+            with self.subTest(direct=use_direct, prefix=prefix):
+                layer = nn.Module()
+                layer.prefix = prefix
+                layer.quant_method = AscendLinearMethod(self.scheme)
+                layer.quant_method.create_weights(layer, 512, [512], 512, 512, torch.bfloat16, weight_loader=loader)
+                layer.weight.data.zero_()
+                layer.weight_scale.data.fill_(1)
+                if use_direct:
+                    direct.record_checkpoint_layout(layer)
+                else:
+                    layerwise.record_metadata_for_reloading(layer)
+                layer.quant_method.process_weights_after_loading(layer)
+                weight, scale = layer.weight.detach(), layer.weight_scale.detach()
+
+                for offset in (0, 1):
+                    calls.clear()
+                    if use_direct:
+                        direct.begin_direct_reload(layer)
+                    else:
+                        layerwise.initialize_layerwise_reload(layer)
+                    raw = (torch.arange(256) + offset).to(torch.uint8).reshape(16, 16)
+                    src = raw.view(torch.float8_e8m0fnu)
+                    layer.weight_scale.weight_loader(param=layer.weight_scale, loaded_weight=src)
+                    if not use_direct:
+                        self.assertEqual(layerwise.get_layerwise_info(layer).load_numel, raw.numel())
+                        self.assertEqual(calls, [(True, src.dtype)])
+                    weight_bytes = (raw % 120).repeat(32, 32)
+                    layer.weight.weight_loader(layer.weight, weight_bytes.view(torch.float8_e4m3fn))
+                    if use_direct:
+                        direct.finish_direct_reload(layer, config, torch.device("cpu"))
+                    else:
+                        layerwise.finalize_layerwise_reload(layer, config)
+                    self.assertEqual(calls[-1], (False, torch.float32))
+                    self.assertEqual(layer.weight_scale.data_ptr(), scale.data_ptr())
+                    self.assertEqual(layer.weight.data_ptr(), weight.data_ptr())
+                    expected = raw.repeat_interleave(32, dim=0).reshape(512, 8, 2)
+                    if prefix == "wo_a":
+                        expected = expected.reshape(16, 32, 8, 2).transpose(1, 2)
+                        expected_weight = weight_bytes.reshape(16, 32, 512).transpose(1, 2)
+                    else:
+                        expected = expected.transpose(0, 1)
+                        expected_weight = weight_bytes.T
+                    torch.testing.assert_close(scale, expected)
+                    torch.testing.assert_close(weight.view(torch.uint8), expected_weight)
+
+    def test_block_scale_sharding(self):
+        self.scheme.quant_method = "deepseek_v4_fp8"
+        layer = RowParallelLinear.__new__(RowParallelLinear)
+        nn.Module.__init__(layer)
+        layer.tp_rank = 1
+        layer.input_size_per_partition = 128
+        AscendLinearMethod(self.scheme).create_weights(
+            layer, 128, [32], 256, 32, torch.bfloat16, weight_loader=layer.weight_loader
+        )
+        scale = layer.weight_scale
+        raw = torch.tensor([[12, 13, 14, 15, 127, 128, 0, 255]], dtype=torch.uint8)
+        for src in (raw, raw[:, 4:]):
+            scale.data.fill_(-1)
+            scale.weight_loader(scale, src.view(torch.float8_e8m0fnu))
+            torch.testing.assert_close(scale, torch.tensor([[1.0, 2.0, 0.0, torch.inf]]), rtol=0, atol=0)
+        fp32 = torch.tensor([[1.25, 0.75, 3.5, 4.0]])
+        scale.weight_loader(scale, fp32)
+        torch.testing.assert_close(scale, fp32)
+
+        self.scheme.prepare_layer_for_parallel_weight_load(
+            layer, WeightSwitchConfig(group=object(), world_size=2, rank=1), WeightLoadPartition(world_size=4, rank=3)
+        )
+        layerwise.record_metadata_for_reloading(layer)
+        layerwise.initialize_layerwise_reload(layer)
+        layer.weight_scale.weight_loader(layer.weight_scale, raw.view(torch.float8_e8m0fnu))
+        weight = torch.arange(256).repeat(32, 1).to(torch.float8_e4m3fn)
+        layer.weight.weight_loader(layer.weight, weight)
+        torch.testing.assert_close(scale, torch.tensor([[0.0, torch.inf]]), rtol=0, atol=0)
+        torch.testing.assert_close(layer.weight.float(), weight[:, -64:].float())
 
     def test_dsa_wo_a_3d_layout(self):
         group_size = 32
