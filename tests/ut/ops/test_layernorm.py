@@ -156,13 +156,16 @@ def test_FusedRMSNormGated_dispatches_to_ascend_kernel(default_vllm_config):
 
 def test_FusedRMSNormGated_native_dispatch_disables_token_indices(default_vllm_config):
     default_vllm_config.compilation_config.custom_ops = ["none"]
-    assert not FusedRMSNormGated(hidden_size=8).supports_token_indices
+    layer = FusedRMSNormGated(hidden_size=8)
+    assert not layer.supports_token_indices
+    assert not layer.supports_out
 
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 def test_FusedRMSNormGated_reuses_token_indices(default_vllm_config, index_dtype):
     layer = FusedRMSNormGated(hidden_size=8, elementwise_affine=False, activation="sigmoid")
     assert layer.supports_token_indices
+    assert layer.supports_out
     x = torch.empty(1, 4, 2, 8)
     indices = torch.tensor([2, 0, 2], dtype=index_dtype)
     with patch("vllm_ascend.ops.triton.kda.kda.layer_norm_gated_fwd_kernel") as kernel:

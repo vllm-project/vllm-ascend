@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+import vllm_ascend.ops.triton.kda.kda as kda_ops
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.kda.kda import layer_norm_gated_fwd, rms_norm_gated
@@ -60,6 +61,39 @@ def test_kimi_kda_fused_rms_norm_sigmoid_gate(dtype, tokens, heads, head_dim, st
     torch.testing.assert_close(actual, expected.to(dtype), rtol=2e-3, atol=2e-3)
     torch.testing.assert_close(core_attn_out, core_attn_out_before, rtol=0, atol=0)
     torch.testing.assert_close(output_gate, output_gate_before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("tokens", [1, 4097])
+def test_glm5next_kda_norm_reuses_contiguous_core_output(monkeypatch, tokens):
+    # GLM-5.3-Flash at TP8 has eight local heads and an unpacked gate.
+    monkeypatch.setattr(
+        kda_ops,
+        "layer_norm_gated_fwd",
+        lambda *args, **kwargs: pytest.fail("rms_norm_gated unexpectedly fell back to layer_norm_gated_fwd"),
+    )
+    x = torch.randn(1, tokens, 8, 128, device="npu", dtype=torch.bfloat16)
+    gate = torch.randn_like(x[0])
+    weight = torch.randn_like(x[0, 0, 0])
+    gate_before = gate.clone()
+    expected = rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5)
+    warmup = x.clone()
+    rms_norm_gated(warmup, gate, weight, None, "sigmoid", eps=1e-5, out=warmup)
+    del warmup
+    torch.npu.synchronize()
+    torch.npu.reset_peak_memory_stats()
+    baseline_bytes = torch.npu.memory_allocated()
+
+    actual = rms_norm_gated(x, gate, weight, None, "sigmoid", eps=1e-5, out=x)
+
+    torch.npu.synchronize()
+    assert actual is x
+    assert torch.npu.max_memory_allocated() - baseline_bytes < x.numel() * x.element_size()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(gate, gate_before, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
