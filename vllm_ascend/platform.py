@@ -1141,6 +1141,11 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
     # ==================== 9. Parallel Config ====================
     if vllm_config.parallel_config:
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.patch.platform.patch_parallel_config import resolve_legacy_dcp_q_replicate
+
+            resolve_legacy_dcp_q_replicate(vllm_config)
+
         # ray_workers_use_nsight requires NVIDIA Nsight which is not
         # available on Ascend NPU
         if getattr(vllm_config.parallel_config, "ray_workers_use_nsight", False):

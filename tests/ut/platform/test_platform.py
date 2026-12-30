@@ -474,6 +474,51 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
 
 
 @pytest.mark.parametrize(
+    ("model", "legacy", "env", "explicit_tp", "expected_tp", "fallback"),
+    [
+        ("sfa", True, None, None, 2, True),
+        ("lora", None, True, None, 2, True),
+        ("dense", True, None, None, 1, False),
+        ("sfa", True, False, None, 2, False),
+        ("sfa", None, None, 1, 1, False),
+        ("sfa", True, None, 1, 1, False),
+        ("lora", None, True, 1, 1, False),
+        ("lora", True, None, 2, 2, False),
+    ],
+)
+def test_legacy_dcp_q_replication_fallback(model, legacy, env, explicit_tp, expected_tp, fallback):
+    from vllm.config import ParallelConfig
+
+    if not hasattr(ParallelConfig, "apply_deprecated_dcp_q_replicate"):
+        pytest.skip("This vLLM pin does not translate legacy DCP requests into TP groups")
+
+    from vllm.config import ParallelGroup
+
+    from vllm_ascend.patch.platform import patch_parallel_config
+
+    parallel = ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2, dcp_q_replicate=legacy)
+    if explicit_tp is not None:
+        parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] = explicit_tp
+    text = SimpleNamespace(model_type="deepseek_v3")
+    if model == "sfa":
+        text = SimpleNamespace(model_type="deepseek_v32", index_topk=2048)
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(hf_text_config=text, use_mla=True, using_transformers_backend=lambda: False),
+        lora_config=object() if model == "lora" else None,
+    )
+    with (
+        patch.object(envs_vllm, "is_set", return_value=env is not None),
+        patch.object(envs_vllm, "VLLM_DCP_Q_REPLICATE", env, create=True),
+    ):
+        parallel.apply_deprecated_dcp_q_replicate(config.model_config)
+    with patch.object(patch_parallel_config.logger, "warning_once") as warn:
+        patch_parallel_config.resolve_legacy_dcp_q_replicate(config)
+        assert warn.called is fallback
+    assert parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] == expected_tp
+
+
+@pytest.mark.parametrize(
     ("pcp_size", "lmhead_tp_size", "on_950", "error"),
     [
         (2, 1, True, "Set --prefill-context-parallel-size to 1"),

@@ -1730,6 +1730,8 @@ def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
         return False
     if parallel.enable_expert_parallel and is_drafter_moe_model(vllm_config):
         return True
+    if spec.method in ("eagle", "eagle3") and oproj_tp_enable():
+        return True
     return spec.method == "dfly" and embedding_tp_enable()
 
 

@@ -31,6 +31,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.ops.fused_moe import routed_experts as experts
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8 as mxfp8
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
@@ -39,6 +40,7 @@ from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
     gather,
+    restore_draft_attention_output_width,
     torch_gather_wrapper,
 )
 
@@ -185,6 +187,97 @@ def test_load_model_disables_mm_inputs_for_pp():
         speculator.load_model(target_model)
     parent_load_model.assert_called_once_with(target_model)
     assert speculator.supports_mm_inputs is False
+
+
+@pytest.mark.parametrize("method", ["eagle", "eagle3"])
+@pytest.mark.parametrize("oproj_tp", [False, True])
+def test_load_draft_model_restores_oproj_attention_width(method, oproj_tp):
+    """Draft attention must emit the full width expected by OProjRowParallelOp."""
+    num_heads, head_size = 32, 128
+    oproj_tp_size = 2 if oproj_tp else 1
+    attn = SimpleNamespace(
+        num_heads=num_heads,
+        head_size=head_size,
+        head_size_v=head_size,
+        num_output_heads=num_heads // oproj_tp_size,
+        replicates_q=False,
+    )
+    o_proj = SimpleNamespace(
+        input_size=num_heads * head_size,
+        tp_size=oproj_tp_size,
+        custom_op=OProjRowParallelOp.__new__(OProjRowParallelOp) if oproj_tp else None,
+    )
+    draft_layer = torch.nn.Module()
+    draft_layer.attn = attn
+    draft_layer.o_proj = o_proj
+    draft_model = torch.nn.Module()
+    draft_model.layer = draft_layer
+
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.method = method
+    speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=1))
+    speculator.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    )
+    speculator._maybe_remove_d2t = MagicMock()
+    with patch.object(TargetDependentARSpeculator, "load_draft_model", return_value=draft_model):
+        result = speculator.load_draft_model(MagicMock(), set())
+
+    assert result is draft_model
+    assert attn.num_output_heads == num_heads
+    assert o_proj.tp_size == oproj_tp_size
+
+
+@pytest.mark.parametrize("method", ["eagle", "eagle3"])
+@pytest.mark.parametrize("oproj_tp,expected", [(False, False), (True, True)])
+def test_eagle_draft_collective_participation_follows_oproj_tp(monkeypatch, method, oproj_tp, expected):
+    from vllm_ascend import utils
+
+    spec = SimpleNamespace(method=method, draft_model_config=object())
+    config = SimpleNamespace(
+        speculative_config=spec,
+        parallel_config=SimpleNamespace(data_parallel_size=2, enable_expert_parallel=False),
+    )
+    monkeypatch.setattr(utils, "oproj_tp_enable", lambda: oproj_tp)
+    assert utils.requires_collective_draft_step(config) is expected
+
+
+@pytest.mark.parametrize("method", ["mtp", "dspark"])
+def test_oproj_tp_does_not_change_other_draft_dispatch(monkeypatch, method):
+    from vllm_ascend import utils
+
+    spec = SimpleNamespace(method=method, draft_model_config=object())
+    config = SimpleNamespace(
+        speculative_config=spec,
+        parallel_config=SimpleNamespace(data_parallel_size=2, enable_expert_parallel=False),
+    )
+    monkeypatch.setattr(utils, "oproj_tp_enable", lambda: True)
+    assert utils.requires_collective_draft_step(config) is False
+
+
+def test_restore_draft_attention_width_checks_q_replication_and_width():
+    attn = SimpleNamespace(
+        num_heads=32,
+        head_size=128,
+        head_size_v=128,
+        num_output_heads=16,
+        replicates_q=True,
+    )
+    draft_layer = torch.nn.Module()
+    draft_layer.attn = attn
+    draft_layer.o_proj = SimpleNamespace(
+        input_size=32 * 128,
+        tp_size=2,
+        custom_op=OProjRowParallelOp.__new__(OProjRowParallelOp),
+    )
+    restore_draft_attention_output_width(draft_layer)
+    assert attn.num_output_heads == 16
+
+    attn.replicates_q = False
+    draft_layer.o_proj.input_size = 16 * 128
+    restore_draft_attention_output_width(draft_layer)
+    assert attn.num_output_heads == 16
 
 
 def test_load_draft_model_calls_remove_d2t():

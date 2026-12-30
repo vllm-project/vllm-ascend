@@ -147,3 +147,27 @@ def test_dcp_q_replication(graph_mode: str | None, monkeypatch: pytest.MonkeyPat
     # Compare OFF/ON at matching cache states, using OFF outputs as reference goldens.
     for baseline, replicated in zip(*results, strict=True):
         assert replicated == baseline
+
+
+@pytest.mark.e2e_model(DCP_Q_REPLICATE_MLA_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="lora",
+    parallel="TP,DCP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="BF16",
+    graph_mode="eager",
+)
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_legacy_dcp_q_replication_with_lora(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A legacy request with LoRA must load on both ranks using regular TP."""
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    case = DCP_Q_REPLICATE_MLA_CASE
+    with VllmRunner(
+        case.model, **case.runner_kwargs, enable_lora=True, dcp_q_replicate=True, enforce_eager=True
+    ) as runner:
+        assert runner.model.llm_engine.vllm_config.lora_config is not None
+        ranks = runner.model.collective_rpc("check_dcp_q_replication", args=(False,))
+        assert sorted(ranks) == [0, 1]
