@@ -981,6 +981,9 @@ class AscendConfig:
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
 
+    # An explicit engine setting takes precedence over the legacy process default.
+    explicit_mxfp8_ag_quant: bool | None = None
+
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
     xlite_graph_config: XliteGraphConfig = dataclasses.field(default_factory=lambda: XliteGraphConfig())

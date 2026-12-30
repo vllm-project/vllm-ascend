@@ -1,0 +1,4 @@
+pr: 27956
+entries:
+  - category: feature
+    text: Set additional_config.explicit_mxfp8_ag_quant=true to quantize BF16 inputs after MoE AllGather routing for MXFP8 models using maximum-exponent scaling. The option is off by default.

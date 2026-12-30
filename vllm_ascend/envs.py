@@ -49,6 +49,8 @@ def _bool_env(name: str, default: bool) -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Quantize BF16 MXFP8 AllGather rows explicitly after routing when using MAX_EXPONENT.
+    "VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT": lambda: _bool_env("VLLM_ASCEND_EXPLICIT_MXFP8_AG_QUANT", False),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.
