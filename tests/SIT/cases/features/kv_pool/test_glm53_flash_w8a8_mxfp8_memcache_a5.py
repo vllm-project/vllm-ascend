@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -126,7 +127,9 @@ def _memcache_leg(use_pool: bool, case_name: str):
     },
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_glm53_flash_w8a8_mxfp8_memcache_tp8() -> None:
+def test_glm53_flash_w8a8_mxfp8_memcache_tp8(tmp_path: Path) -> None:
+    # Share the quant_flash_mla build across both legs without sharing its lock with other CI jobs.
+    os.environ["TORCH_EXTENSIONS_DIR"] = str(tmp_path / "torch_extensions")
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, PROMPT_TOKENS, MAX_MODEL_LEN, secret=SECRET)
 
