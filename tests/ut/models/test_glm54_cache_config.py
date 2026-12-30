@@ -529,8 +529,8 @@ def test_shared_window_rejects_a_different_component_layout(monkeypatch, name):
         allocate_worker_cache(monkeypatch, specs, 4)
 
 
-@pytest.mark.parametrize(("cache_dtype", "dtype"), [("fp8", torch.float8_e4m3fn), ("int8", torch.int8)])
-def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, cache_dtype, dtype):
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8], ids=["fp8", "int8"])
+def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, dtype):
     specs = make_specs()
     for name, spec in specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):

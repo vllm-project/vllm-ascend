@@ -289,17 +289,3 @@ def test_handshake_rejects_missing_layer_flags():
             cp_kv_cache_interleave_size=16,
             dcp_sharded=[],
         )
-
-
-@pytest.mark.parametrize("local_sharded", [False, True])
-@pytest.mark.parametrize("remote_sharded", [False, True])
-@pytest.mark.parametrize("remote_scale", [1, 4])
-def test_indexer_uses_spec_dcp_layout_independently_of_page_scale(worker, local_sharded, remote_sharded, remote_scale):
-    spec = AscendSFAIndexerCacheSpec(dcp_sharded=local_sharded)
-    remote = SimpleNamespace(
-        dcp_sharded=[remote_sharded], layer_dcp_sizes=[4 if remote_sharded else 1], block_size_scales=[[remote_scale]]
-    )
-    assert worker._get_attention_dcp_sizes(spec, 0, remote) == (
-        2 if local_sharded else 1,
-        4 if remote_sharded else 1,
-    )

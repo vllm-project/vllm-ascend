@@ -197,10 +197,9 @@ def test_hisparse_preserves_glm54_indexer_math(monkeypatch):
 
     value = config()
     value.attention_config = NS(hisparse_config=NS())
-    value.parallel_config = NS(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
+    value.parallel_config.pcp_shard_decode_requests = False
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: value)
     monkeypatch.setattr(indexer, "get_current_vllm_config", lambda: value)
-    monkeypatch.setattr(indexer, "enable_sfa_dcp_sharded_indexer", lambda: False)
     monkeypatch.setattr(
         indexer,
         "get_ascend_config",

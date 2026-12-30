@@ -327,8 +327,10 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
     groups = paired_sfa_cache_groups(config, configs)
     # 24 packed-MLA pages (768*656 bytes) plus 24 INT8/FP16 indexer
     # pages (768*(128+2) bytes); recurrent checkpoints alias main slots.
-    assert {lc.spec.page_size_bytes for lc in configs.values()} == {503808, 99840}
-    assert {lc.spec.block_size for lc in configs.values()} == {768}
+    for layer in configs.values():
+        spec = layer.spec
+        assert spec.block_size == 768
+        assert spec.page_size_bytes == 768 * (130 if isinstance(spec, AscendSFAIndexerCacheSpec) else 656)
     assert paired_sfa_pool_bytes(groups) == 14487552
     plan = paired_sfa_cache_config(config, groups, num_blocks=8)
     assert plan.num_blocks == 8

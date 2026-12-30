@@ -200,13 +200,13 @@ class TestPrefillDCPToDecodeHiSparse:
             KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
         ]
         producers = []
-        for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
+        for rank in range(cls.PREFILL_DCP_SIZE):
+            owned = slice(rank, None, cls.PREFILL_DCP_SIZE)
+            count = len(cls.MAIN_PAGES_IN_PREFILL[owned])
             main = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 3)
             indexer_shard = cls._empty_pages(cls.PREFILL_NUM_BLOCKS, 1)
-            main[blocks] = cls.MAIN_PAGES_IN_PREFILL[rank::2]
-            indexer_shard[list(cls.REMOTE_INDEXER_LOGICAL_BLOCKS[: len(blocks)])] = cls.INDEXER_PAGES_IN_PREFILL[
-                rank::2
-            ]
+            main[list(cls.REMOTE_MAIN_BLOCKS[:count])] = cls.MAIN_PAGES_IN_PREFILL[owned]
+            indexer_shard[list(cls.REMOTE_INDEXER_LOGICAL_BLOCKS[:count])] = cls.INDEXER_PAGES_IN_PREFILL[owned]
             nope, rope = (part.contiguous() for part in main.split([2, 1], dim=-1))
             caches = {cls.INDEXER_LAYER: [indexer_shard], cls.MAIN_LAYER: [nope, rope]}
             producer = cls._make_pd_worker(

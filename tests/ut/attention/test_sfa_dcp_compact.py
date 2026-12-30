@@ -17,7 +17,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     build_sfa_dcp_compact_kv_metadata,
 )
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata, _gather_indexer_history
 from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
 
@@ -116,39 +116,91 @@ def test_pcp_dcp_history_view_preserves_causal_topk_and_attention(world, interle
         torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("history_gather", [False, True])
-@pytest.mark.parametrize("sharded_indexer", [False, True])
-@pytest.mark.parametrize("pending", [False, True])
-@pytest.mark.parametrize("pcp", [False, True])
-@pytest.mark.parametrize("sharded_layout", [False, True])
-def test_pcp_indexer_waits_for_pending_gather(history_gather, sharded_indexer, pending, pcp, sharded_layout):
+@pytest.mark.parametrize(
+    "partitioned,pending,history_gather,sharded_indexer,waits",
+    [
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, False, False),
+        (True, True, True, False, True),
+        (True, True, False, True, True),
+        (True, True, True, True, True),
+    ],
+    ids=["unpartitioned", "no-pending", "no-dependency", "history", "sharded-topk", "both"],
+)
+def test_pcp_indexer_waits_for_pending_gather(partitioned, pending, history_gather, sharded_indexer, waits):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl.use_pcp = pcp
     impl._sharded_indexer = sharded_indexer
     handle = Mock()
     metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
-    metadata.pcp_partitioned = pcp and sharded_layout
+    metadata.pcp_partitioned = partitioned
     metadata.dcp_context = SimpleNamespace(
         kv_gather_block_ids=torch.arange(2) if history_gather else None,
         gather_context=DCPGatherContext(torch.empty(0), handle, None, ()) if pending else None,
     )
-
     impl._before_indexer(metadata)
+    assert handle.wait.call_count == int(waits)
 
-    assert handle.wait.call_count == int(pcp and sharded_layout and pending and (history_gather or sharded_indexer))
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "key_dtype,width,scale_dtype,scale_shape",
+    [
+        (torch.int8, 128, torch.float16, (1,)),
+        (torch.float8_e4m3fn, 128, torch.float32, (1,)),
+        (torch.float8_e4m3fn, 128, torch.float8_e8m0fnu, (4,)),
+        (torch.uint8, 64, torch.float8_e8m0fnu, (2, 2)),
+        (torch.bfloat16, 128, None, ()),
+        (torch.float16, 128, None, ()),
+    ],
+    ids=["int8", "fp8", "mxfp8", "mxfp4", "bf16", "fp16"],
+)
+def test_indexer_history_preserves_rank_order_and_bytes(key_dtype, width, scale_dtype, scale_shape, index_dtype):
+    ids = torch.tensor([2, 0], dtype=index_dtype)
+    cache = [torch.empty(6, 128, 1, width, dtype=key_dtype)[::2]]
+    if scale_dtype is not None:
+        cache.append(torch.empty(6, 128, 1, *scale_shape, dtype=scale_dtype)[::2])
+    for plane in cache:
+        plane.view(torch.uint8).random_(0, 256)
+
+    def gather(blocks, group):
+        assert group is get_group.return_value
+        # A second rank with distinct bytes, independent of how K and scales are packed.
+        assert blocks.is_contiguous()
+        raw = blocks.view(torch.uint8)
+        return torch.cat((raw, ~raw)).view(blocks.dtype), None
+
+    with (
+        patch("vllm_ascend.attention.indexer.get_dcp_group") as get_group,
+        patch("vllm_ascend.attention.indexer.all_gather_async", side_effect=gather) as collective,
+    ):
+        actual, _ = _gather_indexer_history(tuple(cache), ids)
+    assert collective.call_count == 1
+    for src, result in zip(cache, actual, strict=True):
+        local = src.view(torch.uint8)[[2, 0]]
+        assert result.dtype == src.dtype
+        assert torch.equal(result.view(torch.uint8), torch.cat((local, ~local)))
 
 
 @pytest.mark.parametrize(
-    "dtype,local_tokens,compute_topk,shared_hidden,qk_overlap",
+    "dtype,local_tokens,compute_topk,projection,history_events",
     [
-        pytest.param(torch.int8, 4, False, False, False, id="cache-write-only"),
-        pytest.param(torch.int8, 0, True, False, False, id="empty-receiver"),
-        pytest.param(torch.float8_e4m3fn, 4, True, False, False, id="fp8-independent-projections"),
-        pytest.param(torch.int8, 4, True, True, True, id="int8-shared-hidden-qk-overlap"),
+        pytest.param(torch.int8, 4, False, "separate", [], id="cache-write-only"),
+        pytest.param(torch.int8, 0, True, "separate", ["gather", "wait"], id="empty-receiver"),
+        pytest.param(torch.int8, 4, True, "shared", ["gather", "q", "wait", "topk"], id="int8-shared-hidden"),
+        pytest.param(
+            torch.float8_e4m3fn,
+            4,
+            True,
+            "separate",
+            ["gather", "weights", "q", "wait", "topk"],
+            id="fp8-separate-hidden",
+        ),
+        pytest.param(torch.int8, 4, True, "overlap", ["gather", "wait", "topk"], id="int8-qk-overlap"),
     ],
 )
 def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
-    dtype, local_tokens, compute_topk, shared_hidden, qk_overlap
+    dtype, local_tokens, compute_topk, projection, history_events
 ):
     model = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(model)
@@ -161,11 +213,11 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     model.enable_sparse_li_c8 = True
     model.enable_sparse_li_c4 = model.use_torch_npu_lightning_indexer = False
     model._can_fuse_k_cache = Mock(return_value=False)
-    model._q_stream = object() if qk_overlap else None
+    model._q_stream = object() if projection == "overlap" else None
     model.head_dim = 2
     model.wq_b = Mock()
     hidden = torch.ones(4, 2)
-    k_hidden = hidden if shared_hidden else hidden.clone()
+    k_hidden = hidden.clone() if projection == "separate" else hidden
     keys, scales, weights = hidden, torch.ones(4, 1), torch.ones(4, 1)
     model.forward_k = Mock(return_value=(keys, scales, weights))
     slots = torch.arange(8)
@@ -184,12 +236,12 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     model._forward_q = project_q
     model._forward_qk = Mock(return_value=(query, keys, scales, weights))
 
-    def write_cache(gathered_keys, gathered_scales, gathered_slots, scatter_indices):
+    def write_cache(gathered_keys, gathered_scales, gathered_slots, _scatter_indices):
         events.append("write")
         torch.testing.assert_close(gathered_keys, torch.cat((keys, keys)))
         torch.testing.assert_close(gathered_scales, torch.cat((scales, scales)))
         torch.testing.assert_close(gathered_slots, slots)
-        caches[0][2].copy_(torch.full_like(caches[0][2], 7))
+        caches[0][2].fill_(7)
 
     model.write_cache = write_cache
     metadata = AscendSFAIndexerMetadata(
@@ -197,7 +249,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         slot_mapping=slots,
         seq_lens=torch.tensor([4]),
         cum_query_lens=torch.tensor([4]),
-        block_table=torch.tensor([[0, 1, 2, 3]]),
+        block_table=torch.arange(4).unsqueeze(0),
         sin=torch.empty(4, 0),
         cos=torch.empty(4, 0),
         actual_seq_lengths_query=torch.tensor([4]),
@@ -209,7 +261,6 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
 
     def gather(blocks, group):
         is_pcp = group is pcp_group
-        assert ("write" in events) != is_pcp
         events.append("pcp-gather" if is_pcp else "gather")
         expected = torch.cat((blocks, blocks))
         gathered = torch.empty_like(expected)
@@ -225,7 +276,8 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         # collective. Checking at consumption catches a missing/late join.
         events.append("topk")
         for source, gathered in zip(caches, (kwargs["key"], kwargs["key_dequant_scale"].unsqueeze(2))):
-            expected = torch.cat([_index_select_kv_blocks(source, metadata.kv_gather_block_ids).view(torch.uint8)] * 2)
+            assert gathered.is_contiguous()
+            expected = source.view(torch.uint8)[[2, 0, 2, 0]]
             assert torch.equal(gathered.view(torch.uint8), expected)
         torch.testing.assert_close(kwargs["weights"], weights.to(kwargs["weights"].dtype))
         torch.testing.assert_close(kwargs["query"], query[0])
@@ -234,7 +286,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
 
     with (
         patch("vllm_ascend.attention.indexer.get_pcp_group", return_value=pcp_group),
-        patch("vllm_ascend.attention.indexer.get_dcp_group", return_value=object()),
+        patch("vllm_ascend.attention.indexer.get_dcp_group", return_value=SimpleNamespace(world_size=2)),
         patch("vllm_ascend.attention.indexer.all_gather_async", gather),
         # This fixture exercises the standard C8 operator. A5 uses a different
         # FP8-only interface that requires its own query and cache metadata.
@@ -242,26 +294,10 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
         patch("vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer", select_topk, create=True),
     ):
         actual = model(hidden, hidden, k_hidden, metadata, compute_topk=compute_topk)
-    expect_topk = compute_topk and local_tokens > 0
-    assert model._forward_qk.call_count == int(expect_topk and qk_overlap)
-    if expect_topk:
-        impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-        impl.topk_indices_buffer = torch.full((local_tokens, model.topk_tokens), -1, dtype=torch.int32)
-        impl._update_indexcache_topk_indices(actual)
-        torch.testing.assert_close(
-            impl.topk_indices_buffer, torch.arange(model.topk_tokens, dtype=torch.int32).expand(local_tokens, -1)
-        )
+    assert events == ["pcp-gather", "pcp-gather", "pcp-wait", "pcp-wait", "write", *history_events]
+    assert model._forward_qk.call_count == int(projection == "overlap")
+    if compute_topk and local_tokens:
+        expected = torch.arange(model.topk_tokens, dtype=torch.int32).expand(local_tokens, 1, -1)
+        torch.testing.assert_close(actual, expected)
     else:
         assert actual is None
-    expected_events = ["pcp-gather", "pcp-gather", "pcp-wait", "pcp-wait", "write"]
-    if compute_topk:
-        expected_events += ["gather", "gather"]
-        if local_tokens > 0:
-            if not shared_hidden:
-                expected_events.append("weights")
-            if not qk_overlap:
-                expected_events.append("q")
-        expected_events += ["wait", "wait"]
-        if local_tokens > 0:
-            expected_events.append("topk")
-    assert events == expected_events

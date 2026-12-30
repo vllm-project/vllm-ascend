@@ -165,7 +165,7 @@ def test_k31_unified_views_keep_components_in_each_kernel_page(monkeypatch, vllm
     key, scale = caches[indexer_name]
     assert key.data_ptr() - components[0].data_ptr() == NUM_BLOCKS * main.page_size_bytes
     assert scale.data_ptr() - key.data_ptr() == key[0].nbytes
-    parts = 2
+    parts = indexer.block_size // BLOCK_SIZE
     key[parts : 2 * parts].fill_(1)
     scale[parts : 2 * parts].fill_(2)
     page = torch.cat(
