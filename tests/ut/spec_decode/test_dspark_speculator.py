@@ -135,6 +135,38 @@ def test_dspark_lmhead_aligns_collective_rows_and_trims_logits(monkeypatch, num_
     assert torch.count_nonzero(padded[num_rows:]) == 0
 
 
+def test_dspark_lmhead_full_capture_uses_bucket_and_restores_eager_capacity(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.context_kv_only = False
+    spec.max_num_reqs, spec.num_speculative_steps = 4, 2
+    model = torch.nn.Module()
+    sizes = []
+
+    def logits(hidden):
+        sizes.append(hidden.shape[0])
+        return hidden
+
+    model.compute_draft_logits = logits
+    monkeypatch.setattr(dspark_module, "lmhead_tp_enable", lambda: True)
+    spec._lmhead_tp_wrap_draft_logits(model)
+    spec.model = dspark_module.ModelWithContext(model, True)
+    mode = dspark_module.CUDAGraphMode
+    spec.query_cudagraph_manager = SimpleNamespace(_capture_descs={mode.FULL: [object()]})
+    hidden = torch.ones(3, 2)
+
+    def sample(self, *args):
+        torch.testing.assert_close(self.model.compute_draft_logits(hidden), hidden)
+
+    monkeypatch.setattr(DSparkSpeculator, "_generate_draft", sample)
+    spec._generate_draft(2, 4, None, None, None)
+    spec._generate_draft(2, 4, None, None, None, mode.FULL)
+    spec.query_cudagraph_manager._capture_descs[mode.PIECEWISE] = [object()]
+    spec._generate_draft(2, 4, None, None, None)
+    spec.model = model
+    model.compute_draft_logits(hidden)
+    assert sizes == [4, 4, 8, 8]
+
+
 def _context_speculator(monkeypatch, group_ids=(0, 1), layer_map=(1, 0)):
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
     spec.model = SimpleNamespace(get_draft_kv_cache_layer_names=lambda: ("draft.0", "draft.1"))
