@@ -1,0 +1,8 @@
+pr: 29510
+entries:
+  - category: bugfix
+    text: >-
+      Users enabling Qwen3.5 MTP speculative decoding on a local SFT checkpoint
+      that lacks `mtp.*` weights now get an immediate configuration error with
+      guidance to disable speculative decoding or merge the MTP head, instead of
+      failing later during engine startup or after target weights finish loading.
