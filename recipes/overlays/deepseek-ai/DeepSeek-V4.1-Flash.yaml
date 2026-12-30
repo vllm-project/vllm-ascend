@@ -1665,7 +1665,7 @@ presets:
       Each role now uses sixteen independent TP1 ranks on ports 7100–7115. Check every endpoint on both hosts
       before starting the proxy on 1999. Check external prefix hits across all sixteen Prefill ranks.
   ascend_a2_memcache_pool:
-    label: Memcache 1P1D(DP4/PCP2 + DP8/TP1)
+    label: Memcache 1P1D(DP2/PCP4 + DP8/TP1)
     hardware: ascend_910b
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -1809,16 +1809,16 @@ presets:
         parallelism: dep
         tp: 1
         pp: 1
-        pcp: 2
+        pcp: 4
         rank_arg: start_rank
         processes:
           - id: p0
             host: p
             devices: [0, 1, 2, 3, 4, 5, 6, 7]
             dp_start: 0
-            local_dp: 4
+            local_dp: 2
             http_port: 7100
-            http_ports: [7100, 7101, 7102, 7103]
+            http_ports: [7100, 7101]
         env:
           HCCL_BUFFSIZE: '1024'
         args:
@@ -1869,7 +1869,7 @@ presets:
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","save_decode_cache":true,"use_layerwise":false}}]}}'
     runbook: >-
-      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs four DP ranks with TP1 and PCP2 (DP4/TP1/PCP2), so each DP rank uses two logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
+      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
 guide_sections:
   ascend: |
     ## Ascend
