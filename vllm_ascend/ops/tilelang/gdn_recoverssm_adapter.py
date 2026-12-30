@@ -12,7 +12,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.qwen4_exp.recoverssm_config import is_qwen4_exp_gdn_model
+from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit as _triton_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify as _triton_verify
@@ -44,7 +44,7 @@ def _use_tilelang(window: int) -> bool:
 def uses_tilelang_gdn_recovery(config: Any) -> bool:
     """Check the target model's ReplaySSM configuration before registering TileLang warmup."""
     spec = getattr(config, "speculative_config", None)
-    if spec is None or not is_qwen4_exp_gdn_model(config):
+    if spec is None or not is_gdn_model(config):
         return False
     num_spec = getattr(spec, "num_speculative_tokens", 0) or 0
     return _use_tilelang(num_spec + 1) and bool(getattr(getattr(config, "cache_config", None), "use_replayssm", False))

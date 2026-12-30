@@ -46,7 +46,10 @@ def is_gdn_model(config: "VllmConfig") -> bool:
     """
     if is_qwen4_exp_gdn_model(config):
         return True
-    model = config.model_config
+    model = getattr(config, "model_config", None)
+    spec = getattr(config, "speculative_config", None)
+    if model is None or (spec is not None and model is getattr(spec, "draft_model_config", None)):
+        return False
     hf = getattr(model, "hf_text_config", None) if model is not None else None
     if hf is None:
         return False
