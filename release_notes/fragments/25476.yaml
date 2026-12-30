@@ -16,5 +16,8 @@ entries:
       of retried through original-tensor PUT, including during shutdown.
       Store GET and encoder-output staging wait for shared NPU pool space in
       FIFO order, preventing newer small allocations from bypassing older ones.
+      Scheduler input selection also bounds each step's new Store loads and
+      encoder outputs by ec_buffer_size, while retaining the configured Encoder
+      Cache capacity. Transfers from previous steps may still require waiting.
       Mooncake EC push-byte, write-time, duration and size metrics include
       Ascend sends through the existing Prometheus exporter.

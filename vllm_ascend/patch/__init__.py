@@ -28,6 +28,15 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# ** File: platform/patch_ec_pool_budget.py **
+#   Target: vllm.v1.core.sched.scheduler.Scheduler._plan_encoder_inputs
+#   Why: Core has no connector hook for a shared GET/encoding per-step byte budget.
+#   How: Add Ascend producer pool capacity to input selection while retaining core
+#        encoder-cache admission and restoring its manager after each plan.
+#   Related PR: Ascend #25476; no upstream per-step pool-budget hook exists yet.
+#   Future plan: Replace this wrapper with a core connector admission hook when
+#                available. Other connectors and consumers retain core behavior.
+#
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
