@@ -36,8 +36,7 @@ at::Tensor matmul_swiglu(const at::Tensor& x, const at::Tensor& weight)
     TORCH_CHECK(k > 0 && k % 128 == 0, "matmul_swiglu: K must be a multiple of 128, got ", k);
     TORCH_CHECK(n > 0 && n % 256 == 0, "matmul_swiglu: N must be a multiple of 256, got ", n);
 
-    auto dev = at::device(at::kPrivateUse1);
-    at::Tensor y = at::empty({m, n / 2}, dev.dtype(at::kBFloat16));
+    at::Tensor y = at::empty({m, n / 2}, x.options());
     if (m == 0) {
         return y;
     }

@@ -251,8 +251,10 @@ static ge::graphStatus LNMatmulTilingFunc(gert::TilingContext* context)
     ws[0] = static_cast<size_t>(ascendcPlatform.GetLibApiWorkSpaceSize()) +
             static_cast<size_t>(params.m) * static_cast<size_t>(params.k) * static_cast<size_t>(xTypeSize);
 
-    tiling->SaveToBuffer(context->GetRawTilingData()->GetData(), context->GetRawTilingData()->GetCapacity());
-    context->GetRawTilingData()->SetDataSize(tiling->GetDataSize());
+    auto* rawTiling = context->GetRawTilingData();
+    OP_CHECK_NULL_WITH_CONTEXT(context, rawTiling);
+    tiling->SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
+    rawTiling->SetDataSize(tiling->GetDataSize());
     return ge::GRAPH_SUCCESS;
 }
 

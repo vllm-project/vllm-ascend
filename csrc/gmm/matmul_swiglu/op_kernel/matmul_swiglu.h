@@ -264,7 +264,6 @@ private:
             Adds(tmpUB_, tmpUB_, (float)1.0, bw2);
             Div(d, g, tmpUB_, bw2);  // silu(gate)
             Mul(d, d, u, bw2);       // silu(gate) * up
-            PipeBarrier<PIPE_V>();
         }
     }
 
