@@ -13,7 +13,12 @@ from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
 )
 from vllm_ascend.core.kv_cache_interface import AscendCircularBufferSpec
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.models.deepseek_v41.cache_config import (
+    STATE_RING_ROWS,
+    uses_a5_packed_cache,
+)
 
 
 class DeepseekV41Compressor(nn.Module):
@@ -25,7 +30,12 @@ class DeepseekV41Compressor(nn.Module):
         self.width = config.head_dim
         self.register_buffer("c2_projection_weight", None, persistent=False)
         dim = config.hidden_size
-        self.wkv = nn.Linear(dim, self.width, bias=False, dtype=torch.float32 if ratio == 2 else torch.bfloat16)
+        self.wkv = nn.Linear(
+            dim,
+            self.width,
+            bias=False,
+            dtype=torch.float32 if ratio == 2 else torch.bfloat16,
+        )
         self.norm = RMSNorm(self.width, eps=config.rms_norm_eps, dtype=torch.bfloat16)
         if ratio == 2:
             self.wgate = nn.Linear(dim, self.width, bias=False, dtype=torch.float32)
@@ -35,7 +45,12 @@ class DeepseekV41Compressor(nn.Module):
                 capacity = getattr(vllm_config.scheduler_config, "max_num_batched_tokens", 4096)
                 self.register_buffer(
                     "_ring_pooled",
-                    torch.empty(capacity, self.width, dtype=torch.bfloat16, device=self.wkv.weight.device),
+                    torch.empty(
+                        capacity,
+                        self.width,
+                        dtype=torch.bfloat16,
+                        device=self.wkv.weight.device,
+                    ),
                     persistent=False,
                 )
             # Standalone unfused-reference tests may supply pages explicitly.
@@ -79,6 +94,23 @@ class DeepseekV41Compressor(nn.Module):
     def pool_projected(self, kv, scores, metadata, *, prev_rows, prev_row_indices, normalize=True):
         from vllm_ascend.ops.triton.compressor.compressor_triton import compressor_from_projected
 
+        num_prefills = getattr(metadata, "num_prefills", None)
+        num_decodes = getattr(metadata, "num_decodes", None)
+        num_actual_reqs = getattr(metadata, "num_actual_reqs", None)
+        num_reqs = getattr(metadata, "num_reqs", None)
+        expected_reqs = num_actual_reqs if num_actual_reqs is not None else num_reqs
+        # Scoped to Atlas A3 pure decode (num_decodes >= 3 crossover on 910C) so
+        # Atlas A2 pure-decode Long KV fusion (#22782) and A5 packed-cache paths
+        # retain their dedicated dispatch without overlap.
+        allow_fused_decode = (
+            get_ascend_device_type() == AscendDeviceType.A3
+            and not uses_a5_packed_cache()
+            and num_prefills == 0
+            and num_decodes is not None
+            and expected_reqs is not None
+            and num_decodes >= 3
+            and num_decodes == expected_reqs
+        )
         ring_state = cast(torch.Tensor, self.state_cache.kv_cache)
         pooled = compressor_from_projected(
             kv,
@@ -92,6 +124,7 @@ class DeepseekV41Compressor(nn.Module):
             num_cores=self._ring_num_cores,
             prev_rows=prev_rows,
             prev_row_indices=prev_row_indices,
+            allow_fused_decode=allow_fused_decode,
         )
         return self.norm(pooled) if normalize else pooled
 
