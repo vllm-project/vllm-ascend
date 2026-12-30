@@ -39,7 +39,6 @@ from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     DyntraLBRecomputeScheduler,
 )
-from vllm_ascend.utils import vllm_version_is
 
 SchedulerT = TypeVar("SchedulerT", bound=Scheduler)
 
@@ -215,8 +214,7 @@ def test_dyntra_lb_padded_spec_decode_step_falls_back_when_the_chunk_clip_shorte
     scheduler.dynamic_sd_lookup = None
     request = create_request(request_id=1, num_tokens=1)
     scheduler.add_request(request)
-    clip = "_reserve_prefill_lookahead" if vllm_version_is("0.35.0") else "_clip_prefill_chunk_end"
-    with patch.object(scheduler, clip, return_value=shortened_width):
+    with patch.object(scheduler, "_clip_prefill_chunk_end", return_value=shortened_width):
         output = scheduler.schedule()
 
     assert output.num_scheduled_tokens[request.request_id] == 1
@@ -236,19 +234,11 @@ def test_dyntra_lb_padded_spec_decode_step_falls_back_when_encoder_planning_shor
     scheduler.max_num_encoder_input_tokens = 32
     request = make_mm_request("mm", [("image", [True])])
     scheduler.add_request(request)
-    if vllm_version_is("0.35.0"):
-        planner = patch.object(
-            scheduler,
-            "_try_schedule_encoder_inputs",
-            return_value=([], shortened_width, 32, [], []),
-        )
-    else:
-        planner = patch.object(
-            scheduler,
-            "_plan_encoder_inputs",
-            return_value=([], shortened_width, 32, [], [], []),
-        )
-    with planner:
+    with patch.object(
+        scheduler,
+        "_plan_encoder_inputs",
+        return_value=([], shortened_width, 32, [], [], []),
+    ):
         output = scheduler.schedule()
 
     assert output.num_scheduled_tokens[request.request_id] == 1

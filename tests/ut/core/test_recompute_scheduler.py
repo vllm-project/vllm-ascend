@@ -500,8 +500,7 @@ def test_padded_spec_decode_step_falls_back_when_the_chunk_clip_shortens_it(shor
     """A padded step that the chunk-end clip shortens degrades to a one-token decode.
 
     The padded width is the sampler contract only when it survives the
-    chunk-end clip (``_clip_prefill_chunk_end`` on vLLM main,
-    ``_reserve_prefill_lookahead`` on 0.35.0); if the clip cuts it, the
+    chunk-end clip (``_clip_prefill_chunk_end``); if the clip cuts it, the
     scheduler must drop the padding instead of tripping the width invariant.
     """
     scheduler = _make_schedule_test_scheduler()
@@ -510,8 +509,7 @@ def test_padded_spec_decode_step_falls_back_when_the_chunk_clip_shortens_it(shor
     scheduler.dynamic_sd_lookup = None
     request = create_request(request_id=1, num_tokens=1)
     scheduler.add_request(request)
-    clip = "_reserve_prefill_lookahead" if vllm_version_is("0.35.0") else "_clip_prefill_chunk_end"
-    with patch.object(scheduler, clip, return_value=shortened_width):
+    with patch.object(scheduler, "_clip_prefill_chunk_end", return_value=shortened_width):
         output = scheduler.schedule()
 
     assert output.num_scheduled_tokens[request.request_id] == 1
@@ -675,19 +673,11 @@ def test_padded_spec_decode_step_falls_back_when_encoder_planning_shortens_it(sh
     scheduler.dynamic_sd_lookup = None
     request = make_mm_request("mm", [("image", [True])])
     scheduler.add_request(request)
-    if vllm_version_is("0.35.0"):
-        planner = patch.object(
-            scheduler,
-            "_try_schedule_encoder_inputs",
-            return_value=([], shortened_width, 32, [], []),
-        )
-    else:
-        planner = patch.object(
-            scheduler,
-            "_plan_encoder_inputs",
-            return_value=([], shortened_width, 32, [], [], []),
-        )
-    with planner:
+    with patch.object(
+        scheduler,
+        "_plan_encoder_inputs",
+        return_value=([], shortened_width, 32, [], [], []),
+    ):
         output = scheduler.schedule()
 
     assert output.num_scheduled_tokens[request.request_id] == 1
