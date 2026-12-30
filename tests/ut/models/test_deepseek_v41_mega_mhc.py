@@ -119,10 +119,9 @@ def clear_deepgemm_cache():
         deepgemm._deepgemm_module_name,
         deepgemm._get_deepgemm,
         deepgemm.resolve_mega_mhc_backend,
-        deepgemm._load_external_deepgemm,
         deepgemm.load_deepgemm_for_flashmla,
         deepgemm.load_deepgemm_mega_gate,
-        flashinfer.load_flashinfer_mega_mhc,
+        flashinfer._get_flashinfer_mega_mhc,
     )
     for fn in caches:
         fn.cache_clear()
@@ -191,7 +190,7 @@ def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_np
 def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_npu, error):
     with (
         patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
-        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=False),
+        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=False),
         patch.object(deepgemm, "import_module", side_effect=error) as load,
     ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
@@ -203,7 +202,7 @@ def test_megamhc_unavailable_when_package_import_fails(clear_deepgemm_cache, a5_
 def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_npu):
     with (
         patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=False),
-        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=False),
+        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=False),
         patch.object(deepgemm, "import_module", return_value=ModuleType("deep_gemm")),
     ):
         assert not deepgemm.supports_deepgemm_mega_mhc()
@@ -228,25 +227,35 @@ def test_resolve_mega_mhc_backend_across_ascend950_variants(
     dg_mod = SimpleNamespace(mega_mhc=MagicMock()) if has_dg else None
     with (
         patch("vllm_ascend.ascend_config.is_deepep_mega_moe_requested", return_value=deepep),
-        patch.object(deepgemm, "_has_flashinfer_mega_mhc", return_value=has_fi),
+        patch.object(flashinfer, "has_flashinfer_mega_mhc", return_value=has_fi),
         patch.object(deepgemm, "_get_deepgemm", return_value=dg_mod),
     ):
         assert deepgemm.resolve_mega_mhc_backend() == expected
         assert deepgemm.use_flashinfer_mega_mhc() is (expected == "flashinfer")
 
 
-def test_mega_gate_uses_ascend_alias_without_affecting_flashmla(clear_deepgemm_cache, a5_npu):
+def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache):
+    with (
+        patch.object(flashinfer, "find_spec", return_value=None) as find_spec,
+        patch.object(flashinfer, "import_module") as load,
+    ):
+        assert flashinfer.has_flashinfer_mega_mhc() is False
+        with pytest.raises(RuntimeError, match="flashinfer.deepseek_v4_1.mega_mhc"):
+            flashinfer.load_flashinfer_mega_mhc()
+    find_spec.assert_called_once_with("flashinfer")
+    load.assert_not_called()
+
+
+def test_mega_gate_reuses_flashmla_deepgemm_loader(clear_deepgemm_cache, a5_npu):
     gate = MagicMock()
     module = SimpleNamespace(bf16_mega_gate=gate)
-    with patch.object(deepgemm, "_load_external_deepgemm", return_value=module) as load:
+    with patch.object(deepgemm, "load_deepgemm_for_flashmla", return_value=module) as load:
         assert deepgemm.load_deepgemm_mega_gate() is gate
-        load.assert_called_once_with(allow_ascend_alias=True)
-        assert deepgemm.load_deepgemm_for_flashmla() is module
-        load.assert_called_with(allow_ascend_alias=False)
+        load.assert_called_once_with()
 
     deepgemm.load_deepgemm_mega_gate.cache_clear()
     with (
-        patch.object(deepgemm, "_load_external_deepgemm", return_value=SimpleNamespace()),
+        patch.object(deepgemm, "load_deepgemm_for_flashmla", return_value=SimpleNamespace()),
         pytest.raises(RuntimeError, match="bf16_mega_gate"),
     ):
         deepgemm.load_deepgemm_mega_gate()
@@ -266,7 +275,7 @@ def flashinfer_op():
         pod.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["bf16", "fp8", "fp4", "fp4_bytes"])
+@pytest.mark.parametrize("mode", ["bf16", "fp8", "fp4"])
 def test_flashinfer_direct_outputs(flashinfer_op, mode):
     rows, hidden = 5, 2048
     args = (*inputs("cpu", tokens=rows, hidden=hidden)[:9], 1e-6, 2e-6, 17)
@@ -274,12 +283,12 @@ def test_flashinfer_direct_outputs(flashinfer_op, mode):
     if mode != "bf16":
         destinations["out_fp8"] = torch.empty((rows, hidden), dtype=torch.float8_e4m3fn)
         destinations["out_scale"] = torch.empty((rows, hidden // 64), dtype=torch.int16)
-    emit_fp4 = mode.startswith("fp4")
+    emit_fp4 = mode == "fp4"
     if emit_fp4:
         packed = torch.empty((rows, hidden // 2), dtype=torch.int8)
         scales = torch.empty((rows, hidden // 64), dtype=torch.int16)
-        destinations["out_fp4"] = packed if mode == "fp4" else packed.view(torch.uint8)
-        destinations["out_fp4_scale"] = scales if mode == "fp4" else scales.view(torch.uint8)
+        destinations["out_fp4"] = packed
+        destinations["out_fp4_scale"] = scales
 
     residual, y, post, comb, pre = adapter.mega_mhc_into(*args, **destinations)
     flashinfer_op.assert_called_once()

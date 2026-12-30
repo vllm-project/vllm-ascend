@@ -44,9 +44,9 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import build_token_dis
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import (
     DeepGemmExperts,
     DeepGemmPackedWeights,
-    _BaseMegaMoEExperts,
     deepgemm_device_supported,
 )
+from vllm_ascend.ops.fused_moe.mega_moe_base import _BaseMegaMoEExperts
 from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp, maybe_record_event
 from vllm_ascend.ops.fused_moe.prepare_finalize import (
     PrepareAndFinalize,

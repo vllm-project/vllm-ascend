@@ -10,10 +10,8 @@ import torch_npu
 from vllm.distributed.parallel_state import get_node_count, in_the_same_node_as
 from vllm.logger import logger
 
-from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import _BaseMegaMoEExperts
+from vllm_ascend.ops.fused_moe.mega_moe_base import _BaseMegaMoEExperts
 from vllm_ascend.third_party.deepgemm import load_deepgemm_mega_gate
-
-_PREWEIGHT_MAX_TOKENS = 1024
 
 
 def _ensure_nd(tensor: torch.Tensor) -> torch.Tensor:
@@ -124,7 +122,8 @@ class DeepEpMegaMoEExperts(_BaseMegaMoEExperts):
             num_shared_experts=self.num_shared_experts,
             mma_type="fp4xfp4" if self.use_activation_4bit else "fp8xfp4",
             ranks_per_node=_resolve_ranks_per_node(self._group),
-            route_weight_before_quant=self.max_tokens <= _PREWEIGHT_MAX_TOKENS,
+            # Let DeepEP select its MMA- and capacity-aware default policy.
+            route_weight_before_quant=None,
             variable_token_counts=True,
             base=base,
         )

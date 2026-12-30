@@ -20,7 +20,7 @@ from vllm_ascend.ascend_config import (
     is_deepgemm_mega_moe_requested,
     is_optimized_deepgemm_mega_moe_requested,
 )
-from vllm_ascend.ops.fused_moe import deepep_mega_moe, deepgemm_mega_moe, moe_comm_method
+from vllm_ascend.ops.fused_moe import deepep_mega_moe, mega_moe_base, moe_comm_method
 from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGemmPackedWeights
 from vllm_ascend.platform import NPUPlatform
@@ -47,6 +47,7 @@ class FakeSymmBuffer:
         self.num_max_tokens_per_rank = cap
         self.mma_type = mma_type
         self.variable_token_counts = variable_token_counts
+        self.route_weight_before_quant = _kwargs.get("route_weight_before_quant")
         self.base = base
         self.uses_ll = uses_ll
         self.x = torch.zeros((cap, hidden), dtype=torch.float8_e4m3fn)
@@ -145,10 +146,10 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
     with (
         patch.dict(sys.modules, modules),
         patch("vllm.platforms.current_platform", NPUPlatform),
-        patch.object(deepgemm_mega_moe, "get_current_vllm_config", return_value=cfg),
-        patch.object(deepgemm_mega_moe, "get_ep_group", return_value=group),
-        patch.object(deepgemm_mega_moe, "get_tensor_model_parallel_world_size", return_value=1),
-        patch.object(deepgemm_mega_moe, "get_ascend_config", return_value=ascend_cfg),
+        patch.object(mega_moe_base, "get_current_vllm_config", return_value=cfg),
+        patch.object(mega_moe_base, "get_ep_group", return_value=group),
+        patch.object(mega_moe_base, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(mega_moe_base, "get_ascend_config", return_value=ascend_cfg),
         patch.object(deepep_mega_moe, "load_deepgemm_mega_gate", return_value=MagicMock()),
         patch.object(deepep_mega_moe, "get_node_count", return_value=1),
     ):
@@ -253,6 +254,7 @@ def test_deepep_buffer_base_reuse_and_masked_apply(backend_name, kernel_name, ex
         assert target1.buffer is target2.buffer
         assert draft.buffer.base is target1.buffer
         assert target1.buffer.variable_token_counts is True
+        assert target1.buffer.route_weight_before_quant is None
 
         mx = target1.mx_activation_output(torch.zeros((4, 128), dtype=torch.bfloat16))
         assert mx is not None and len(mx) == expected_mx_len

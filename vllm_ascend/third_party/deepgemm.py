@@ -17,25 +17,18 @@ from vllm.logger import logger
 
 from vllm_ascend.device.device_config import get_npu_cube_core_num
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.third_party.flashinfer import load_flashinfer_mega_mhc
 
 _OPERATOR_PACKAGE = "vllm_ascend_kernels"
 _PACKAGED_DEEPGEMM = f"{_OPERATOR_PACKAGE}.deep_gemm"
 
 
 @cache
-def _deepgemm_module_name(*, allow_ascend_alias: bool = False) -> str | None:
+def _deepgemm_module_name() -> str | None:
     if find_spec(_OPERATOR_PACKAGE) is not None and find_spec(_PACKAGED_DEEPGEMM) is not None:
         return _PACKAGED_DEEPGEMM
-    dist_names = ("deep-gemm-ascend", "deep-gemm") if allow_ascend_alias else ("deep-gemm-ascend",)
-    package = None
-    for dist_name in dist_names:
-        try:
-            package = distribution(dist_name)
-            break
-        except PackageNotFoundError:
-            continue
-    if package is None:
+    try:
+        package = distribution("deep-gemm-ascend")
+    except PackageNotFoundError:
         return None
     spec = find_spec("deep_gemm")
     if spec is not None and spec.origin is not None:
@@ -67,32 +60,26 @@ def _get_deepgemm() -> ModuleType | None:
     return module
 
 
-def _has_flashinfer_mega_mhc() -> bool:
-    try:
-        load_flashinfer_mega_mhc()
-    except RuntimeError:
-        return False
-    return True
-
-
 @cache
 def resolve_mega_mhc_backend() -> Literal["flashinfer", "deepgemm"] | None:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return None
     cube_cores = get_npu_cube_core_num()
-    if cube_cores == 28:
-        return "flashinfer" if _has_flashinfer_mega_mhc() else None
-    if cube_cores not in (32, 36):
+    if cube_cores not in (28, 32, 36):
         return None
+    from vllm_ascend.third_party.flashinfer import has_flashinfer_mega_mhc
+
+    if cube_cores == 28:
+        return "flashinfer" if has_flashinfer_mega_mhc() else None
     from vllm_ascend.ascend_config import is_deepep_mega_moe_requested
 
     if is_deepep_mega_moe_requested():
-        if _has_flashinfer_mega_mhc():
+        if has_flashinfer_mega_mhc():
             return "flashinfer"
         return "deepgemm" if _get_deepgemm() is not None else None
     if _get_deepgemm() is not None:
         return "deepgemm"
-    return "flashinfer" if _has_flashinfer_mega_mhc() else None
+    return "flashinfer" if has_flashinfer_mega_mhc() else None
 
 
 def supports_deepgemm_mega_mhc() -> bool:
@@ -111,12 +98,12 @@ def load_deepgemm() -> ModuleType:
 
 
 @cache
-def _load_external_deepgemm(*, allow_ascend_alias: bool) -> ModuleType:
+def load_deepgemm_for_flashmla() -> ModuleType:
     """Load once per worker from the installed Ascend operator distribution."""
     import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
     from vllm import envs as vllm_envs
 
-    name = _deepgemm_module_name(allow_ascend_alias=allow_ascend_alias)
+    name = _deepgemm_module_name()
     if name is None:
         raise RuntimeError("Install the external DeepGEMM-Ascend wheel for this image's Torch and CANN.")
     cache_paths = os.environ.get("DG_JIT_CACHE_DIR") or os.environ.get("DJ_JIT_CACHE_DIR")
@@ -129,7 +116,7 @@ def _load_external_deepgemm(*, allow_ascend_alias: bool) -> ModuleType:
     flashmla_root = external_flashmla_root()
     if flashmla_root is not None:
         projection_cache = flashmla_root / "flashmla_projection_cache"
-        if projection_cache.is_dir() and str(projection_cache) not in cache_paths.split(os.pathsep):
+        if projection_cache.is_dir():
             cache_paths = f"{cache_paths}{os.pathsep}{projection_cache}"
     os.environ["DG_JIT_CACHE_DIR"] = cache_paths
     try:
@@ -138,24 +125,14 @@ def _load_external_deepgemm(*, allow_ascend_alias: bool) -> ModuleType:
         if exc.name == "tilelang":
             raise RuntimeError("Install the TileLang runtime required by the external DeepGEMM-Ascend wheel.") from exc
         raise
-    logger.info(
-        "Loaded external NPU DeepGEMM %s from %s",
-        getattr(module, "__version__", "unknown"),
-        getattr(module, "__file__", "unknown"),
-    )
+    logger.info("Loaded external NPU DeepGEMM %s from %s", module.__version__, module.__file__)
     return module
-
-
-@cache
-def load_deepgemm_for_flashmla() -> ModuleType:
-    """Load once per worker from the installed Ascend operator distribution."""
-    return _load_external_deepgemm(allow_ascend_alias=False)
 
 
 @cache
 def load_deepgemm_mega_gate() -> Callable:
     """Load Ascend DeepGEMM's bf16_mega_gate without requiring native DeepGEMM MegaMoE ops."""
-    module = _load_external_deepgemm(allow_ascend_alias=True)
+    module = load_deepgemm_for_flashmla()
     mega_gate = getattr(module, "bf16_mega_gate", None)
     if not callable(mega_gate):
         raise RuntimeError("Ascend MegaGate requires deep_gemm exporting bf16_mega_gate")

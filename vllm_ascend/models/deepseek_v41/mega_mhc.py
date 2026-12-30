@@ -49,10 +49,6 @@ def _build_flashinfer_outputs(
         out_scale,
     )
     if out_fp4 is not None and out_fp4_scale is not None:
-        if out_fp4.dtype == torch.uint8:
-            out_fp4 = out_fp4.view(torch.int8)
-        if out_fp4_scale.dtype != torch.int16:
-            out_fp4_scale = out_fp4_scale.view(torch.uint8).view(torch.int16)
         outputs = (*outputs, out_fp4, out_fp4_scale)
     return outputs
 
@@ -97,8 +93,10 @@ def mega_mhc_into(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write optional MXFP8 and MXFP4 activations into the caller's buffers.
 
-    Provide one int16 scale buffer for FP8 output: contiguous `out_scale`
-    for routing or column-major `out_gemm_scale` for GEMM. The GEMM buffer
+    Provide one int16 destination for the FP8 scale values: contiguous
+    `out_scale` for routing or column-major `out_gemm_scale` for GEMM. These
+    are two layouts of the same scale data, rather than two independent
+    outputs. The GEMM buffer
     needs row stride 1 and column stride divisible by 4 and at least the
     token count. FlashInfer requires exactly round_up(tokens, 4) rows of
     physical storage per column. Both layouts pack two E8M0 bytes per 64
