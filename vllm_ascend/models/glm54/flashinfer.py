@@ -8,9 +8,9 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
 
 PAGE_SIZE = 128
-TOPK = 2048
 INDEX_HEADS = 32
 INDEX_DIM = 128
 MAX_QLI_ROWS = 4096
@@ -115,7 +115,7 @@ def select_indices(query, query_scale, weights, key, key_scale, metadata, topk):
     prepared = getattr(metadata, "qli_inputs", None)
     starts = prepared.query_start_loc if prepared is not None else metadata.query_start_loc
     lengths = prepared.seq_lens if prepared is not None else metadata.actual_seq_lengths_key
-    if rows == 0 or topk != TOPK:
+    if rows == 0 or topk != GLM54_INDEX_TOPK:
         return None
     if (
         query.shape != (rows, INDEX_HEADS, INDEX_DIM)
@@ -162,7 +162,7 @@ def select_indices(query, query_scale, weights, key, key_scale, metadata, topk):
             cu_q,
             used_k,
             table,
-            topk=TOPK,
+            topk=GLM54_INDEX_TOPK,
             backend="catlass_dsl",
         )
         outputs.append(indices)

@@ -17,13 +17,13 @@ from vllm_ascend.attention.indexer import (
 from vllm_ascend.device import hardware_profile
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.models.glm54 import flashinfer
-from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
+from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK, GLM54_MTP_TYPE
 from vllm_ascend.models.glm54.quantization import configure_indexer_wk
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 # validate_glm54_config enforces this shape for MXFP8. The metadata producer
 # and the native fallback must agree even when capture skips CATLASS.
-_MXFP8_QLI = QLIMetadataConfig(flashinfer.INDEX_HEADS, flashinfer.INDEX_DIM, quant_mode=3, topk=flashinfer.TOPK)
+_MXFP8_QLI = QLIMetadataConfig(flashinfer.INDEX_HEADS, flashinfer.INDEX_DIM, quant_mode=3, topk=GLM54_INDEX_TOPK)
 
 
 def uses_model_rope(vllm_config):

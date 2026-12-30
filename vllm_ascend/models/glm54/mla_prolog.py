@@ -7,13 +7,12 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.hisparse.c8 import c8_storage_view
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.models.glm54.flashinfer import can_capture, catlass_available
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 _KV_DIM = 512
 _ROPE_DIM = 64
-_PACKED_BYTES = 656
 _MX_GROUP = 32
 
 
@@ -40,7 +39,7 @@ def binding_key(cache, common, scales, layout):
 
 def prepare_mla_scales(owner):
     """Keep the load-time MX pairs for FlashInfer. Native Prolog still uses 2-D scales."""
-    if owner.rl_weight_update_enabled or not owner.use_rope or not owner.enable_sparse_sfa_c8 or owner.is_kv_consumer:
+    if owner.is_kv_consumer:
         return None
     try:
         from flashinfer.attention.mla_prolog_opt import SUPPORTS_PREPACKED_MX_SCALES
@@ -136,9 +135,9 @@ def checked_mla_call(token_x, sin, cos, cache_index, cache, common, scales):
         token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
         or cache.ndim != 4
-        or cache.shape[2:] != (1, _PACKED_BYTES)
+        or cache.shape[2:] != (1, C8_ROW_BYTES)
         or cache.dtype != torch.float8_e4m3fn
-        or cache.numel() // _PACKED_BYTES >= 2**31
+        or cache.numel() // C8_ROW_BYTES >= 2**31
     ):
         return None
     rows, hidden = token_x.shape
@@ -214,7 +213,7 @@ def checked_mla_call(token_x, sin, cos, cache_index, cache, common, scales):
         pages = cache_index.div(block, rounding_mode="floor")
         physical = cache_index + pages * (stride - block)
         cache_index = physical.masked_fill_(invalid, -1)
-        cache = cache.view(-1, 1, 1, _PACKED_BYTES)
+        cache = cache.view(-1, 1, 1, C8_ROW_BYTES)
     query_layout = glm54_query_layout(heads)
     args = (
         token_x,
