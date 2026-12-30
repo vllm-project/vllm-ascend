@@ -1,5 +1,7 @@
 # Expert Parallelism Load Balancer (EPLB)
 
+This document introduces the Expert Parallelism Load Balancer (EPLB) feature for MoE models in LLM serving, covering when and when not to enable EPLB, how many redundant experts to configure, the EPLB parameters and constraints, and the performance ceiling analysis, and is intended for users deploying MoE models with expert parallelism on Ascend NPUs.
+
 ## Feature Introduction
 
 Expert balancing for MoE (Mixture of Experts) models in LLM (Large Language Model) serving is essential for optimal performance.
@@ -303,8 +305,8 @@ Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported;
 vllm-ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
-- elastic expert parallelism,
-- communicators other than Gloo and HIXL,
+- elastic expert parallelism.
+- communicators other than Gloo and HIXL.
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
 

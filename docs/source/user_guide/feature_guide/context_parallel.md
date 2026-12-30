@@ -4,10 +4,10 @@ This guide describes Context Parallel (CP) for long-context requests, covering P
 
 ## Overview
 
-Context Parallel (CP) serves long-context requests by splitting work or KV-cache storage along the sequence dimension:
+Context Parallel (CP) serves long-context requests by splitting work or KV cache storage along the sequence dimension:
 
 - Prefill Context Parallel (PCP) splits the prefill tokens of a long prefill request across additional ranks. Each rank computes a different part of the sequence, reducing time to first token (TTFT).
-- Decode Context Parallel (DCP) shards the KV cache across ranks in a DCP group, which may reuse ranks from the PCP group, the Tensor Parallel (TP) group, or both, depending on the parallel configuration. It reduces duplicated KV-cache storage and can increase decode throughput.
+- Decode Context Parallel (DCP) shards the KV cache across ranks in a DCP group, which may reuse ranks from the PCP group, the Tensor Parallel (TP) group, or both, depending on the parallel configuration. It reduces duplicated KV cache storage and can increase decode throughput.
 
 For a general introduction to these two strategies, see the upstream [vLLM Context Parallel Deployment](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/) guide.
 

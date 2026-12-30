@@ -4,7 +4,7 @@ This guide shows how to use Speculative Decoding with vLLM Ascend, covering the 
 
 ## Feature Introduction
 
-This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
+Speculative decoding is a technique that improves inter-token latency in memory-bound LLM inference.
 
 ### Working Principle
 
