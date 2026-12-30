@@ -182,7 +182,6 @@ def _plan(state, model, stream, epoch, group):
         ready = _vote(state, epoch, group, model.rebalanced and preparation_error is None, preparation_error)
         if not ready:
             if stream_error is not None:
-                _mark_hixl_session_failed(state, stream_error)
                 raise stream_error
             return None
     except Exception:
@@ -294,11 +293,7 @@ def _coordinate_transfer_error(state, epoch: int, cpu_group, error: Exception, h
         return
     if isinstance(error, EplbPolicyProcessError):
         return
-    recorder = getattr(state, "_record_release_cycle_error", None)
-    if callable(recorder):
-        recorder(error, epoch)
-    elif getattr(state, "ft_reset_epoch", None) == epoch:
-        state.async_worker_recoverable_error = (error, epoch)
+    state._record_release_cycle_error(error, epoch)
     if _worker_stopping(state) or not has_more_work:
         return
     if cpu_group is not _async_worker.get_eplb_group().cpu_group:

@@ -530,7 +530,6 @@ def test_init_sets_cuda_device_index_for_npu(monkeypatch):
 
     assert state.device_index == 5
     assert isinstance(state.policy, StairEplbPolicy)
-    assert state._stop_async is state.async_worker_stop
 
 
 def _shutdown_state():
@@ -538,8 +537,7 @@ def _shutdown_state():
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
-    state._stop_async = threading.Event()
-    state._close_error = None
+    state.async_worker_stop = threading.Event()
     state.is_async = True
     state.async_worker = None
     state.model_states = {}
@@ -549,7 +547,6 @@ def _shutdown_state():
 @pytest.mark.parametrize("entry", ["stop_async_loop", "close"])
 def test_close_wakes_idle_worker_without_fake_device_event(entry, monkeypatch):
     state = _shutdown_state()
-    state.async_worker_stop = state._stop_async
     monkeypatch.setattr(async_worker, "get_eplb_group", MagicMock())
     waiting = threading.Event()
 
@@ -1075,7 +1072,7 @@ def test_drain_async_keeps_unfinished_readiness_work():
 
 def test_stop_async_loop_closes_policy_and_accepts_timeout():
     state = _shutdown_state()
-    state._stop_async.set()
+    state.async_worker_stop.set()
     join = MagicMock()
     state.async_worker = SimpleNamespace(is_alive=lambda: False, join=join)
     policy_process = MagicMock()
@@ -1180,7 +1177,7 @@ def test_profile_rearrange_does_not_touch_async_publication(monkeypatch):
 
 
 def test_migration_batching_is_rejected_at_startup():
-    parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(migration_batching_enabled=True))
+    parallel_config = SimpleNamespace(eplb_config=SimpleNamespace(enable_migration_batching=True))
 
     with pytest.raises(NotImplementedError, match="migration_batching_enabled"):
         AscendEplbState(parallel_config, torch.device("cpu"))

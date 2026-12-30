@@ -92,8 +92,9 @@ class StairTarget:
     """Typed local policy result: the mapping and the plan that produced it.
 
     The upstream policy API returns only ``mapping``. Ascend's worker uses
-    ``plan_for_worker`` so it never recovers ``plan`` from a Python attribute
-    on a tensor, which a conversion would silently drop.
+    ``prepare_worker_plan`` and ``execute_worker_plan`` so it never recovers
+    ``plan`` from a Python attribute on a tensor, which a conversion would
+    silently drop.
     """
 
     mapping: torch.Tensor
@@ -451,7 +452,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Upstream policy API: return the mapping tensor only."""
-        return self._plan_target(
+        prepared = self._prepare_plan_target(
             stats,
             num_replicas,
             num_groups,
@@ -460,11 +461,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
             old_global_expert_indices,
             last_committed_mean_ratios=last_committed_mean_ratios,
             rank_node_ids=rank_node_ids,
-        ).mapping
-
-    def plan_for_worker(self, stats: AscendEplbStats, current_map: torch.Tensor) -> StairTarget:
-        """Typed local planning entry used by Ascend's worker."""
-        return self.execute_worker_plan(self.prepare_worker_plan(stats, current_map))
+        )
+        return self.execute_worker_plan(prepared).mapping
 
     def prepare_worker_plan(self, stats: AscendEplbStats, current_map: torch.Tensor) -> _PreparedStairPlan:
         """Validate and convert local worker inputs without entering STAIR collectives."""
@@ -485,31 +483,6 @@ class StairEplbPolicy(AbstractEplbPolicy):
             dtype=prepared.current_map_dtype
         )
         return StairTarget(target, plan)
-
-    def _plan_target(
-        self,
-        stats: torch.Tensor | PreparedLoadStats | EplbStats,
-        num_replicas: int | torch.Tensor | None = None,
-        num_groups: int | None = None,
-        num_nodes: int | None = None,
-        num_ranks: int | None = None,
-        old_global_expert_indices: torch.Tensor | None = None,
-        *,
-        last_committed_mean_ratios: np.ndarray | None = None,
-        rank_node_ids: np.ndarray | None = None,
-    ) -> StairTarget:
-        """Plan from upstream EPLB stats or Ascend's prepared load samples."""
-        prepared = self._prepare_plan_target(
-            stats,
-            num_replicas,
-            num_groups,
-            num_nodes,
-            num_ranks,
-            old_global_expert_indices,
-            last_committed_mean_ratios=last_committed_mean_ratios,
-            rank_node_ids=rank_node_ids,
-        )
-        return self.execute_worker_plan(prepared)
 
     def _prepare_plan_target(
         self,

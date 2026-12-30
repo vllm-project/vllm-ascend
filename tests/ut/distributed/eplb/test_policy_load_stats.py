@@ -27,6 +27,33 @@ def _model_state(**kwargs):
     return SimpleNamespace(**defaults)
 
 
+def _publish_state(monkeypatch, *, fatal_error=None):
+    device_group = MagicMock()
+    device_group.size.return_value = 4
+    monkeypatch.setattr(
+        state_module,
+        "get_eplb_group",
+        lambda: SimpleNamespace(device_group=device_group),
+    )
+    model_state = _model_state(
+        model=SimpleNamespace(
+            num_physical_experts=8,
+            num_expert_groups=1,
+        ),
+        rebalanced=False,
+    )
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.ft_reset_epoch = state._load_stats_epoch = 0
+    state.model_states = {"model": model_state}
+    state.get_rank_node_ids = MagicMock(return_value=np.array([0, 0, 1, 1]))
+    state.rearrange_event = MagicMock()
+    if fatal_error is not None:
+        state.async_worker_fatal_error = fatal_error
+        state.async_worker_error = None
+    stats = PreparedLoadStats(torch.ones(2, 1, 3), np.array([2, 1]))
+    return state, model_state, stats
+
+
 def test_step_keeps_skipped_samples_on_shared_time_axis(monkeypatch):
     upstream_step = MagicMock()
     monkeypatch.setattr(upstream_eplb_state.EplbState, "step", upstream_step)
@@ -216,26 +243,7 @@ def test_collect_global_load_stats_skips_empty_window(monkeypatch):
 
 
 def test_publish_async_load_stats_is_atomic(monkeypatch):
-    device_group = MagicMock()
-    device_group.size.return_value = 4
-    monkeypatch.setattr(
-        state_module,
-        "get_eplb_group",
-        lambda: SimpleNamespace(device_group=device_group),
-    )
-    model_state = _model_state(
-        model=SimpleNamespace(
-            num_physical_experts=8,
-            num_expert_groups=1,
-        ),
-        rebalanced=False,
-    )
-    state = AscendEplbState.__new__(AscendEplbState)
-    state.ft_reset_epoch = state._load_stats_epoch = 0
-    state.model_states = {"model": model_state}
-    state.get_rank_node_ids = MagicMock(return_value=np.array([0, 0, 1, 1]))
-    state.rearrange_event = MagicMock()
-    stats = PreparedLoadStats(torch.ones(2, 1, 3), np.array([2, 1]))
+    state, model_state, stats = _publish_state(monkeypatch)
 
     state.publish_async_load_stats({"model": stats})
 
@@ -249,29 +257,11 @@ def test_publish_async_load_stats_is_atomic(monkeypatch):
 
 
 def test_publish_async_load_stats_reports_fatal_error_before_ensure(monkeypatch):
-    device_group = MagicMock()
-    device_group.size.return_value = 4
-    monkeypatch.setattr(
-        state_module,
-        "get_eplb_group",
-        lambda: SimpleNamespace(device_group=device_group),
+    state, model_state, stats = _publish_state(
+        monkeypatch,
+        fatal_error=RuntimeError("background worker died"),
     )
-    model_state = _model_state(
-        model=SimpleNamespace(
-            num_physical_experts=8,
-            num_expert_groups=1,
-        ),
-        rebalanced=False,
-    )
-    state = AscendEplbState.__new__(AscendEplbState)
-    state.ft_reset_epoch = state._load_stats_epoch = 0
-    state.model_states = {"model": model_state}
-    state.get_rank_node_ids = MagicMock(return_value=np.array([0, 0, 1, 1]))
-    state.rearrange_event = MagicMock()
     state.rearrange_event.ensure_unrecorded.side_effect = AssertionError("fatal error must win")
-    state.async_worker_fatal_error = RuntimeError("background worker died")
-    state.async_worker_error = None
-    stats = PreparedLoadStats(torch.ones(2, 1, 3), np.array([2, 1]))
 
     state.publish_async_load_stats({"model": stats})
 
@@ -337,6 +327,11 @@ def test_rank_node_ids_cache_tracks_group_identity(monkeypatch):
 
 
 def test_update_communicator_invalidates_rank_node_cache(monkeypatch):
+    group = MagicMock()
+    group.size.return_value = 2
+    monkeypatch.setattr(state_module, "get_eplb_group", lambda: SimpleNamespace(cpu_group=group))
+    same_node = MagicMock(side_effect=([True, False], [False, True]))
+    monkeypatch.setattr(state_module, "in_the_same_node_as", same_node)
     calls = []
     monkeypatch.setattr(
         upstream_eplb_state.EplbState,
@@ -344,15 +339,17 @@ def test_update_communicator_invalidates_rank_node_cache(monkeypatch):
         lambda self, model_config, communicator: calls.append((model_config, communicator)),
     )
     state = AscendEplbState.__new__(AscendEplbState)
-    state._rank_node_ids = np.array([0, 1])
-    state._rank_node_ids_group = object()
-    state._rank_node_ids_group_size = 2
+    state.ft_reset_epoch = state._load_stats_epoch = 0
+    state._rank_node_ids = np.array([9, 9])
+    state._rank_node_ids_group = group
     model_config = object()
     communicator = object()
+
+    np.testing.assert_array_equal(state.get_rank_node_ids(), [9, 9])
+    assert same_node.call_count == 0
 
     state.update_communicator(model_config, communicator)
 
     assert calls == [(model_config, communicator)]
-    assert state._rank_node_ids is None
-    assert state._rank_node_ids_group is None
-    assert state._rank_node_ids_group_size == -1
+    np.testing.assert_array_equal(state.get_rank_node_ids(), [0, 1])
+    assert same_node.call_count == 2

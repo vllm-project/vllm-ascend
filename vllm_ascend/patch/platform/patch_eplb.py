@@ -394,14 +394,9 @@ def _patch_changed_layer_transfer() -> None:
         if vllm_version_is("0.36.0"):
             # v0.36.0 release only passes the first three arguments. Its event
             # adapter keeps the publication snapshot with the device signal.
-            event = getattr(state, "rearrange_event", None)
-            take_publication = getattr(event, "take_waited_publication", None)
-            publication = take_publication() if callable(take_publication) else None
-            if isinstance(publication, tuple) and len(publication) == 2:
-                epoch, group = publication
-            else:
-                epoch = getattr(state, "rearrange_epoch", state.ft_reset_epoch)
-                group = getattr(state, "rearrange_cpu_group", None)
+            publication = state.rearrange_event.take_waited_publication()
+            assert publication is not None, "release EPLB wait completed without a publication snapshot"
+            epoch, group = publication
         else:
             # Main captures the publication epoch and group before consuming
             # the device signal and passes them to the cycle.

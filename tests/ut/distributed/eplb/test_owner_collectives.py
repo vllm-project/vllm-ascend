@@ -3,9 +3,7 @@
 
 """Use real Gloo collectives for staggered FT recovery and policy errors."""
 
-import sys
 import threading
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +14,7 @@ import torch.distributed as dist
 from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
 
+from tests.ut.distributed.eplb._gloo_utils import init_two_rank_group, requires_gloo, run_two_ranks
 from vllm_ascend.ascend_config import StairConfig
 from vllm_ascend.distributed.eplb import async_transfer, eplb_state
 from vllm_ascend.distributed.eplb.async_transfer import transfer_cycle
@@ -130,36 +129,8 @@ def _check_policy_failure(state, group, rank):
         ):
             transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
 
-    # STAIR local preparation runs before the collective planner. A local
-    # failure must be voted before any rank enters plan_sharded_rebalance,
-    # independently of fault tolerance.
     policy = StairEplbPolicy(StairConfig())
     state.policy = policy
-    original_prepare = policy.prepare_worker_plan
-    for ft in (False, True):
-        state.parallel_config.enable_fault_tolerance = ft
-        model.rebalanced = True
-        model.pending_result = None
-        model.eplb_stats = _stair_stats(model)
-
-        def failing_prepare(stats, current_mapping):
-            if rank == 0:
-                raise RuntimeError("local preparation failed")
-            return original_prepare(stats, current_mapping)
-
-        with (
-            patch.object(policy, "prepare_worker_plan", failing_prepare),
-            patch.object(
-                policy,
-                "plan_sharded_rebalance",
-                side_effect=AssertionError("entered collective"),
-            ) as collective,
-            pytest.raises(RuntimeError, match="planning failed on at least one rank"),
-        ):
-            transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
-        collective.assert_not_called()
-        assert model.pending_result is None
-
     # A failure inside the real STAIR sharded planner is agreed by its own
     # MIN vote and then propagated by the shared post-planning vote.
     for ft in (False, True):
@@ -181,66 +152,49 @@ def _check_policy_failure(state, group, rank):
         assert model.pending_result is None
 
 
-def _check_staging_failure(state, group, rank):
+def _check_local_preparation_failure(state, group, rank, stage):
     model = state.model_states["target"]
     policy = StairEplbPolicy(StairConfig())
     state.policy = policy
     original_stage = async_transfer._stage_inputs
-
-    def failing_stage(*args):
-        if rank == 0:
-            raise RuntimeError("staging failed")
-        return original_stage(*args)
-
-    for ft in (False, True):
-        state.parallel_config.enable_fault_tolerance = ft
-        model.rebalanced = True
-        model.pending_result = None
-        model.eplb_stats = _stair_stats(model)
-        with (
-            patch.object(async_transfer, "_stage_inputs", failing_stage),
-            patch.object(
-                policy,
-                "plan_sharded_rebalance",
-                side_effect=AssertionError("entered collective"),
-            ) as collective,
-            pytest.raises(RuntimeError, match="planning failed on at least one rank"),
-        ):
-            transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
-        collective.assert_not_called()
-        assert model.pending_result is None
-
-
-def _check_set_stream_failure(state, group, rank):
-    model = state.model_states["target"]
-    policy = StairEplbPolicy(StairConfig())
-    state.policy = policy
+    original_prepare = policy.prepare_worker_plan
     original_set_stream = model.communicator.set_stream
 
-    def failing_set_stream(stream):
-        if rank == 0:
-            raise RuntimeError("set_stream failed")
-        return original_set_stream(stream)
+    def fail_on_rank0(call):
+        def wrapped(*args, **kwargs):
+            if rank == 0:
+                raise RuntimeError(f"{stage} failed")
+            return call(*args, **kwargs)
 
+        return wrapped
+
+    if stage == "staging":
+        failure_patch = lambda: patch.object(async_transfer, "_stage_inputs", fail_on_rank0(original_stage))
+        expected = "planning failed on at least one rank"
+    elif stage == "prepare":
+        failure_patch = lambda: patch.object(policy, "prepare_worker_plan", fail_on_rank0(original_prepare))
+        expected = "planning failed on at least one rank"
+    else:
+        failure_patch = lambda: patch.object(model.communicator, "set_stream", fail_on_rank0(original_set_stream))
+        expected = "set_stream failed" if rank == 0 else "planning failed on at least one rank"
+
+    # A local failure must be voted before any rank enters the collective
+    # planner, independently of fault tolerance.
     for ft in (False, True):
         state.parallel_config.enable_fault_tolerance = ft
         model.rebalanced = True
         model.pending_result = None
         model.eplb_stats = _stair_stats(model)
         with (
-            patch.object(model.communicator, "set_stream", failing_set_stream),
+            failure_patch(),
             patch.object(
                 policy,
                 "plan_sharded_rebalance",
                 side_effect=AssertionError("entered collective"),
             ) as collective,
+            pytest.raises(RuntimeError, match=expected),
         ):
-            if rank == 0:
-                with pytest.raises(RuntimeError, match="set_stream failed"):
-                    transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
-            else:
-                with pytest.raises(RuntimeError, match="planning failed on at least one rank"):
-                    transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
+            transfer_cycle(state, MagicMock(), state.ft_reset_epoch, group.cpu_group)
         collective.assert_not_called()
         assert model.pending_result is None
 
@@ -429,9 +383,7 @@ def _check_transfer_failure(state, group, rank):
 
 
 def _run_rank(rank, path):
-    dist.init_process_group(
-        "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
-    )
+    init_two_rank_group(rank, path)
     try:
         group = SimpleNamespace(cpu_group=dist.group.WORLD, device_group=dist.group.WORLD)
         state = AscendEplbState.__new__(AscendEplbState)
@@ -441,8 +393,9 @@ def _run_rank(rank, path):
         ):
             _check_reset(state, group, rank)
             _check_policy_failure(state, group, rank)
-            _check_staging_failure(state, group, rank)
-            _check_set_stream_failure(state, group, rank)
+            _check_local_preparation_failure(state, group, rank, "staging")
+            _check_local_preparation_failure(state, group, rank, "prepare")
+            _check_local_preparation_failure(state, group, rank, "set_stream")
             _check_prepare_failure(state, group, rank)
             _check_stair_success_order(state, group, rank)
             _check_stop(state, group, rank)
@@ -451,9 +404,6 @@ def _run_rank(rank, path):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
+@requires_gloo
 def test_two_rank_staggered_reset_and_policy_failure(tmp_path):
-    start_method = "spawn" if sys.platform == "win32" else "fork"
-    torch.multiprocessing.start_processes(
-        _run_rank, args=(str(tmp_path / "store"),), nprocs=2, start_method=start_method
-    )
+    run_two_ranks(_run_rank, str(tmp_path / "store"))

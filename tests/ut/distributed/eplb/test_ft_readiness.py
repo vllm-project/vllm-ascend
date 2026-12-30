@@ -3,23 +3,19 @@
 
 """Foreground EPLB readiness across fault recovery on two real Gloo ranks."""
 
-import sys
-from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import torch
 import torch.distributed as dist
 
+from tests.ut.distributed.eplb._gloo_utils import init_two_rank_group, requires_gloo, run_two_ranks
 from vllm_ascend.distributed.eplb import eplb_state
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 
 
 def _run_rank(rank, path, scenario):
-    dist.init_process_group(
-        "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=20)
-    )
+    init_two_rank_group(rank, path)
     try:
         group = SimpleNamespace(cpu_group=dist.group.WORLD, cpu_all_reduce_=dist.all_reduce)
         state = AscendEplbState.__new__(AscendEplbState)
@@ -115,7 +111,7 @@ def _run_rank(rank, path, scenario):
         dist.destroy_process_group()
 
 
-@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires CPU Gloo")
+@requires_gloo
 @pytest.mark.parametrize(
     "scenario",
     [
@@ -128,7 +124,4 @@ def _run_rank(rank, path, scenario):
     ],
 )
 def test_ft_readiness(tmp_path, scenario):
-    start_method = "spawn" if sys.platform == "win32" else "fork"
-    torch.multiprocessing.start_processes(
-        _run_rank, args=(str(tmp_path / "store"), scenario), nprocs=2, start_method=start_method
-    )
+    run_two_ranks(_run_rank, str(tmp_path / "store"), scenario)

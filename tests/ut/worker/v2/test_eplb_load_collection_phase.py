@@ -154,6 +154,13 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
     def _ep_group():
         return SimpleNamespace(device_group=MagicMock())
 
+    @staticmethod
+    def _eplb_group_patch():
+        return patch(
+            "vllm_ascend.distributed.eplb.eplb_state.get_eplb_group",
+            return_value=SimpleNamespace(cpu_group=MagicMock()),
+        )
+
     def test_dummy_period_skips_rearrange_but_resets_clock(self):
         state = self._make_state()
 
@@ -186,10 +193,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
                         "vllm.distributed.eplb.eplb_state.get_ep_group",
                         return_value=self._ep_group(),
                     ),
-                    patch(
-                        "vllm_ascend.distributed.eplb.eplb_state.get_eplb_group",
-                        return_value=SimpleNamespace(cpu_group=MagicMock()),
-                    ),
+                    self._eplb_group_patch(),
                     patch.object(
                         state,
                         "_has_global_fresh_recorded_load",
@@ -242,10 +246,7 @@ class TestAscendEplbFreshLoadGate(unittest.TestCase):
                 state._has_fresh_recorded_load = True
 
                 with (
-                    patch(
-                        "vllm_ascend.distributed.eplb.eplb_state.get_eplb_group",
-                        return_value=SimpleNamespace(cpu_group=MagicMock()),
-                    ),
+                    self._eplb_group_patch(),
                     patch.object(
                         state,
                         "_has_global_fresh_recorded_load",

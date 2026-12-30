@@ -372,21 +372,14 @@ class _ReleaseRearrangeEvent:
         return self._event.record(*args, **kwargs)
 
     def wait(self, stream=None, timeout=None):
-        wait_for_record = getattr(self._event, "wait_for_record", None)
-        if wait_for_record is not None:
-            recorded = wait_for_record(timeout)
-        else:
-            recorded = self._event._recorded.wait(timeout)
-        if not recorded:
+        if not self._event._recorded.wait(timeout):
             return False
         publication = self._active_publication or self._current_publication()
         # Clear the snapshot before the device wait so a reset race cannot
         # hand this publication to a later cycle or keep it alive on failure.
         self._active_publication = None
         try:
-            if wait_for_record is not None:
-                self._event.wait_on_device(stream)
-            elif not self._event.wait(stream=stream, timeout=0):
+            if not self._event.wait(stream=stream, timeout=0):
                 return False
         except Exception as error:
             _mark_hixl_session_failed(self._state, error)
@@ -537,10 +530,7 @@ class AscendEplbState(_eplb_state.EplbState):
         policy: AbstractEplbPolicy | None = None,
     ) -> None:
         eplb_config = getattr(parallel_config, "eplb_config", None)
-        if (
-            getattr(eplb_config, "migration_batching_enabled", False) is True
-            or getattr(eplb_config, "enable_migration_batching", False) is True
-        ):
+        if getattr(eplb_config, "enable_migration_batching", False) is True:
             # TODO: remove this rejection once the sparse worker cycle schedules
             # per-layer migration batches for explicit source slots.
             raise NotImplementedError("migration_batching_enabled is not supported for Ascend EPLB")
@@ -554,8 +544,6 @@ class AscendEplbState(_eplb_state.EplbState):
         self._should_collect_local_load = False
         self.allgather_record_tensor: torch.Tensor | None = None
         self._uses_phase_filter = False
-        # Main creates and resets this event in the upstream worker lifecycle.
-        self._stop_async = self.async_worker_stop
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
@@ -636,8 +624,6 @@ class AscendEplbState(_eplb_state.EplbState):
                 all_expert_weights=model.expert_weights,
                 expert_buffer=expert_buffer,
             )
-        if prev_communicator is None:
-            return super().create_model_communicator(model, expert_buffer, group_coordinator)
         return super().create_model_communicator(
             model, expert_buffer, group_coordinator, prev_communicator=prev_communicator
         )
@@ -647,7 +633,6 @@ class AscendEplbState(_eplb_state.EplbState):
         # discovery depends on the group and must not outlive it.
         self._rank_node_ids = None
         self._rank_node_ids_group = None
-        self._rank_node_ids_group_size = -1
         super().update_communicator(model_config, communicator)
 
     def create_policy(self) -> AbstractEplbPolicy:
@@ -901,11 +886,8 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def stop_async_loop(self, timeout: float = 5) -> None:
         worker = self.async_worker
-        stops = (getattr(self, "_stop_async", None), getattr(self, "async_worker_stop", None))
-        was_stopping = any(stop is not None and stop.is_set() for stop in stops)
-        for stop in stops:
-            if stop is not None:
-                stop.set()
+        was_stopping = self.async_worker_stop.is_set()
+        self.async_worker_stop.set()
         if worker is not None and not was_stopping and not getattr(worker, "is_alive", lambda: True)():
             # A dead worker is fail-closed unless its stop path already joined it.
             _raise_if_async_worker_stopped(self)
@@ -1004,8 +986,7 @@ class AscendEplbState(_eplb_state.EplbState):
         rank_node_ids = getattr(self, "_rank_node_ids", None)
         if rank_node_ids is not None:
             cached_group = getattr(self, "_rank_node_ids_group", cpu_group)
-            cached_size = getattr(self, "_rank_node_ids_group_size", num_ranks)
-            if cached_group is cpu_group and cached_size == num_ranks:
+            if cached_group is cpu_group:
                 return rank_node_ids
 
         rank_node_ids = np.full(num_ranks, -1, dtype=np.int64)
@@ -1023,7 +1004,6 @@ class AscendEplbState(_eplb_state.EplbState):
             next_node_id += 1
         self._rank_node_ids = rank_node_ids
         self._rank_node_ids_group = cpu_group
-        self._rank_node_ids_group_size = num_ranks
         return rank_node_ids
 
     def _clear_load_sample_slots(self) -> None:
@@ -1244,11 +1224,7 @@ class AscendEplbState(_eplb_state.EplbState):
             # Preserve the outstanding signal, including its statistics and
             # epoch. A fatal worker error already owns readiness, so do not let
             # its unconsumed event mask that error in a local ensure check.
-            ensure = getattr(self.rearrange_event, "ensure_unrecorded", None)
-            if ensure is not None:
-                ensure()
-            elif self.rearrange_event._recorded.is_set():  # vLLM 0.36.0 release
-                raise RuntimeError("Previous EPLB statistics have not been consumed")
+            self.rearrange_event.ensure_unrecorded()
         eplb_group = get_eplb_group()
         num_gpus = eplb_group.device_group.size()
         rank_node_ids = self.get_rank_node_ids()

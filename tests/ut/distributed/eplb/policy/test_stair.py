@@ -22,6 +22,30 @@ from vllm_ascend.distributed.eplb.policy.stair import (
 )
 
 
+def _complete_stair_plan():
+    return StairPlan(
+        rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
+        source_rank_ids=np.array([[[0, 1], [1, 0]]]),
+        source_slot_ids=np.array([[[0, 1], [0, 1]]]),
+        predicted_mean_ratios=np.array([1.0]),
+        imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
+    )
+
+
+def _worker_stats():
+    return AscendEplbStats(
+        torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]),
+        4,
+        1,
+        2,
+        2,
+        np.array([1]),
+        0,
+        None,
+        np.array([0, 1]),
+    )
+
+
 class TestStairLoadStatistics(unittest.TestCase):
     def test_policy_implements_upstream_abstract_contract(self):
         self.assertTrue(issubclass(StairEplbPolicy, AbstractEplbPolicy))
@@ -31,13 +55,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_upstream_contract_flattens_complete_plan(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
-        plan = StairPlan(
-            rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
-            source_rank_ids=np.array([[[0, 1], [1, 0]]]),
-            source_slot_ids=np.array([[[0, 1], [0, 1]]]),
-            predicted_mean_ratios=np.array([1.0]),
-            imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
-        )
+        plan = _complete_stair_plan()
         with (
             patch.object(policy, "plan_sharded_rebalance", return_value=plan),
             patch.object(policy, "placement_imbalance", side_effect=AssertionError("parent recomputed metrics")),
@@ -55,56 +73,11 @@ class TestStairLoadStatistics(unittest.TestCase):
         self.assertIsInstance(result, torch.Tensor)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
-    def test_plan_for_worker_returns_the_typed_plan(self, get_eplb_group):
-        policy = StairEplbPolicy(StairConfig())
-        get_eplb_group.return_value.cpu_group.size.return_value = 2
-        plan = StairPlan(
-            rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
-            source_rank_ids=np.array([[[0, 1], [1, 0]]]),
-            source_slot_ids=np.array([[[0, 1], [0, 1]]]),
-            predicted_mean_ratios=np.array([1.0]),
-            imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
-        )
-        stats = AscendEplbStats(
-            torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]),
-            4,
-            1,
-            2,
-            2,
-            np.array([1]),
-            0,
-            None,
-            np.array([0, 1]),
-        )
-        with patch.object(policy, "plan_sharded_rebalance", return_value=plan):
-            result = policy.plan_for_worker(stats, torch.tensor([[0, 1, 2, 3]]))
-
-        self.assertIsInstance(result, StairTarget)
-        torch.testing.assert_close(result.mapping, torch.tensor([[0, 3, 2, 1]]))
-        self.assertIs(result.plan, plan)
-
-    @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_worker_plan_prepare_and_execute_are_separate(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
-        plan = StairPlan(
-            rank_expert_ids=np.array([[[0, 3], [2, 1]]]),
-            source_rank_ids=np.array([[[0, 1], [1, 0]]]),
-            source_slot_ids=np.array([[[0, 1], [0, 1]]]),
-            predicted_mean_ratios=np.array([1.0]),
-            imbalance_ratios=np.array([[1.4, 1.5, 1.1, 1.2]]),
-        )
-        stats = AscendEplbStats(
-            torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]),
-            4,
-            1,
-            2,
-            2,
-            np.array([1]),
-            0,
-            None,
-            np.array([0, 1]),
-        )
+        plan = _complete_stair_plan()
+        stats = _worker_stats()
         with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
             prepared = policy.prepare_worker_plan(stats, torch.tensor([[0, 1, 2, 3]]))
             planner.assert_not_called()
@@ -119,17 +92,7 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_prepare_worker_plan_rejects_invalid_input_locally(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
-        stats = AscendEplbStats(
-            torch.tensor([[[8.0, 7.0, 6.0, 5.0]]]),
-            4,
-            1,
-            2,
-            2,
-            np.array([1]),
-            0,
-            None,
-            np.array([0, 1]),
-        )
+        stats = _worker_stats()
         with (
             patch.object(policy, "plan_sharded_rebalance") as planner,
             self.assertRaises(ValueError),
