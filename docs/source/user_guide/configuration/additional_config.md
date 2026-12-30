@@ -644,6 +644,48 @@ Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
 
+### Qwen4 MTP terminal trees
+
+Experimental BF16 Qwen4 targets can reuse their own MTP weights to propose a
+terminal-fork tree on Model Runner V2. No separate DFlash checkpoint is required.
+The MTP depth is the number of sequential draft steps; the tree budget is the
+number of non-root candidates verified by the target. They are independent.
+
+For one MTP step and two terminal candidates, add:
+
+```bash
+--enforce-eager \
+--speculative-config '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true,"use_local_argmax_reduction":false,"draft_sample_method":"greedy"}' \
+--additional-config '{"tree_spec_config":{"budget":2}}'
+```
+
+The target verifies the root and two distinct children in this example. The
+retained greedy child and additional terminal candidates share the same MTP
+forward. Accepted GDN, PLE and QSA state follows the selected ancestry rather
+than the flattened candidate order. Omitting `tree_spec_config` retains
+ordinary chain MTP.
+
+| Setting | Type and default | Constraint |
+| --- | --- | --- |
+| `tree_spec_config.budget` | Integer or `null`; default `null` uses the MTP depth | From 1 to 128 and at least the MTP depth |
+| `tree_spec_config.gdn_fused_preprocessing` | Boolean; default `false` | Experimental FP32 GDN preprocessing described above |
+| `tree_spec_config.gdn_norm_epsilon` | Float; default `1e-6` | Positive and finite; relevant when GDN preprocessing is enabled |
+| `tree_spec_config.ple_fused_convolution` | Boolean; default `false` | Experimental fused PLE path described below |
+
+The target must explicitly support MTP tree state, BF16 and eager execution.
+The draft must use fixed-depth greedy proposals and full vocabulary logits.
+Target PP, PCP and DCP must be one; graph capture and early-exit or adaptive
+draft depths are rejected. Prefix caching requires the target's explicit tree
+APC capability. Asymmetric Mooncake PD additionally needs matching raw-ring
+capacities and the
+[canonical convolution-history contract](../feature_guide/qwen4_canonical_conv_history.md).
+Keep the producer's ordinary MTP configuration independent of the decoder tree.
+
+This feature remains experimental. Short fixed-output smoke tests do not
+establish complete-answer quality, and acceptance statistics alone do not
+establish a throughput or TPOT improvement. Validate quality and the complete
+workload on the intended hardware before deployment.
+
 ## Qwen4 raw indexer rings in asymmetric PD
 
 Qwen4's raw QSA indexer is a request-local circular cache. Its native capacity
