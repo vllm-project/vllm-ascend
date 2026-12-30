@@ -371,6 +371,11 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         discarded payloads need no unpacking, clones, or extra consumer streams,
         avoiding duplicate caching-allocator pools across producer and discard turns.
         """
+        # TODO: Consider upstreaming the single-buffer packed discard and unpacked
+        # explicit `del weight` / stream synchronization to
+        # `NCCLTrainerWeightTransferEngine._discard`; once merged, this override
+        # can be removed to inherit upstream `_discard` directly (keeping only
+        # NPU device binding if still needed).
         if self.model_update_group is None:
             raise RuntimeError("HCCL trainer communicator is not initialized")
         with torch.npu.device(self.device):
