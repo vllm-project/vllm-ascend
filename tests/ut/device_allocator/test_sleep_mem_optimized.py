@@ -47,6 +47,7 @@ def test_sleep_wakeup_manager_skips_acl_sleep_when_aclgraph_disabled():
     model_runner.use_aclgraph = False
     manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
     manager.acl_graph.sleep = MagicMock()
+    manager.hccl.prepare_sleep = MagicMock(return_value=True)
     manager.hccl.sleep = MagicMock()
     with patch(
         "vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.mem_get_info",
@@ -63,6 +64,7 @@ def test_sleep_wakeup_manager_cleans_acl_before_hccl_when_aclgraph_enabled():
     model_runner.use_aclgraph = True
     manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
     calls = []
+    manager.hccl.prepare_sleep = MagicMock(side_effect=lambda: calls.append("prepare") or True)
     manager.acl_graph.sleep = MagicMock(side_effect=lambda: calls.append("acl"))
     manager.hccl.sleep = MagicMock(side_effect=lambda: calls.append("hccl"))
 
@@ -70,7 +72,29 @@ def test_sleep_wakeup_manager_cleans_acl_before_hccl_when_aclgraph_enabled():
     with patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.mem_get_info", side_effect=mem_info):
         manager.sleep()
 
-    assert calls == ["acl", "hccl"]
+    assert calls == ["prepare", "acl", "hccl"]
+
+
+def test_sleep_keeps_acl_graphs_when_hccl_is_not_rebuilt():
+    model_runner = MagicMock()
+    model_runner.use_aclgraph = True
+    manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager.acl_graph.sleep = MagicMock()
+    manager.acl_graph.wakeup = MagicMock()
+    manager.hccl.prepare_sleep = MagicMock(return_value=False)
+    manager.hccl.sleep = MagicMock()
+    manager.hccl.wakeup = MagicMock()
+    manager.hccl.release_lifecycle_anchor = MagicMock()
+    with patch(
+        "vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.mem_get_info",
+        side_effect=[(10, 20), (12, 20)],
+    ):
+        manager.sleep()
+    manager.wakeup()
+
+    manager.acl_graph.sleep.assert_not_called()
+    manager.acl_graph.wakeup.assert_not_called()
+    manager.hccl.sleep.assert_called_once_with()
 
 
 def test_hccl_wakeup_restores_and_refreshes_moe_groups():
@@ -142,11 +166,21 @@ def test_hccl_lifecycle_anchor_skipped_for_single_rank():
             return_value=1,
         ),
         patch(
+            "vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_available",
+            return_value=True,
+        ),
+        patch(
+            "vllm_ascend.device_allocator.sleep_mem_optimized.torch.distributed.is_initialized",
+            return_value=True,
+        ),
+        patch("vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.synchronize"),
+        patch(
             "vllm_ascend.device_allocator.sleep_mem_optimized.init_model_parallel_group",
         ) as mock_init_group,
         patch.object(manager, "iter_alive_group_coordinators", return_value=[tp_group]),
     ):
         assert manager._ensure_lifecycle_anchor() is False
+        assert manager.prepare_sleep() is False
         assert manager.destroy_hccl() == 0
 
     mock_init_group.assert_not_called()
@@ -330,6 +364,7 @@ def test_hccl_wakeup_refreshes_dispatcher_then_moe_runtime_state():
 def test_sleep_wakeup_releases_anchor_after_aclgraph_recapture():
     model_runner = MagicMock(use_aclgraph=True)
     manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager._rebuilds_hccl = True
     calls: list[str] = []
     manager.hccl.wakeup = MagicMock(side_effect=lambda: calls.append("hccl"))
     manager.acl_graph.wakeup = MagicMock(side_effect=lambda tags: calls.append("acl"))
@@ -343,6 +378,7 @@ def test_sleep_wakeup_releases_anchor_after_aclgraph_recapture():
 def test_staged_wakeup_keeps_anchor_until_kv_cache_recapture():
     model_runner = MagicMock(use_aclgraph=True)
     manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: model_runner)
+    manager._rebuilds_hccl = True
     manager.hccl.wakeup = MagicMock()
     manager.acl_graph.wakeup = MagicMock()
     manager.hccl.release_lifecycle_anchor = MagicMock()

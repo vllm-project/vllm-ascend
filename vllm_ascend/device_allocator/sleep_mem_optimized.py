@@ -37,6 +37,7 @@ class SleepWakeupManager:
         self.acl_graph = AclGraphSleepWakeupManager(vllm_config, model_runner_getter)
         self.hccl = HcclSleepWakeupManager(vllm_config, worker)
         self._model_runner_getter = model_runner_getter
+        self._rebuilds_hccl = False
 
     @staticmethod
     def _measure_memory_released(cleanup: Callable[[], None]) -> int:
@@ -48,7 +49,11 @@ class SleepWakeupManager:
     def sleep(self) -> None:
         model_runner = self._model_runner_getter()
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
-        if model_runner.use_aclgraph:
+        # Graphs capture HCCL addresses. Invalidate them only when this cycle
+        # will rebuild those process groups. Single-rank sleep, and cycles that
+        # refuse HCCL teardown, keep the captured graphs.
+        self._rebuilds_hccl = self.hccl.prepare_sleep()
+        if self._rebuilds_hccl and model_runner.use_aclgraph:
             self.acl_graph.sleep()
         self.hccl.sleep()
         free_bytes_after_cleanup = torch.npu.mem_get_info()[0]
@@ -61,13 +66,14 @@ class SleepWakeupManager:
     def wakeup(self, tags: list[str] | None = None) -> None:
         self.hccl.wakeup()
         model_runner = self._model_runner_getter()
-        if model_runner.use_aclgraph:
+        if self._rebuilds_hccl and model_runner.use_aclgraph:
             self.acl_graph.wakeup(tags)
         if tags is None or "kv_cache" in tags:
             # Keep the anchor alive until graph recapture is complete. For
             # staged level-2 wakeup, weights are restored first and recapture
             # happens only after the KV cache is restored.
             self.hccl.release_lifecycle_anchor()
+            self._rebuilds_hccl = False
 
 
 class AclGraphSleepWakeupManager:
@@ -111,6 +117,7 @@ class HcclSleepWakeupManager:
         self.worker = worker
         self._lifecycle_anchor_group: Any | None = None
         self._skip_hccl_cleanup_for_cycle = False
+        self._hccl_teardown_planned: bool | None = None
 
     @staticmethod
     def iter_alive_group_coordinators():
@@ -186,17 +193,47 @@ class HcclSleepWakeupManager:
             )
         return destroyed
 
-    def destroy_hccl(self) -> int:
-        groups = list(self.iter_alive_group_coordinators())
+    def prepare_sleep(self) -> bool:
+        """Decide whether this cycle will rebuild HCCL, before graphs are dropped."""
+        if self._hccl_teardown_planned is not None:
+            return self._hccl_teardown_planned
+
         self._skip_hccl_cleanup_for_cycle = False
-        if not self._ensure_lifecycle_anchor():
+        if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             self._skip_hccl_cleanup_for_cycle = True
-            return 0
+            self._hccl_teardown_planned = False
+            return False
 
-        if not self.prepare_moe_hccl_teardown():
+        if (transport := getattr(self.worker, "_pp_transport", None)) is not None:
+            transport.wait_sends()
+        torch.npu.synchronize()
+
+        if not self._ensure_lifecycle_anchor() or not self.prepare_moe_hccl_teardown():
             self._skip_hccl_cleanup_for_cycle = True
-            return 0
+            self._hccl_teardown_planned = False
+            return False
 
+        self._hccl_teardown_planned = True
+        return True
+
+    def destroy_hccl(self) -> int:
+        if self._hccl_teardown_planned is None:
+            groups = list(self.iter_alive_group_coordinators())
+            self._skip_hccl_cleanup_for_cycle = False
+            if not self._ensure_lifecycle_anchor():
+                self._skip_hccl_cleanup_for_cycle = True
+                return 0
+
+            if not self.prepare_moe_hccl_teardown():
+                self._skip_hccl_cleanup_for_cycle = True
+                return 0
+        elif not self._hccl_teardown_planned:
+            self._hccl_teardown_planned = None
+            return 0
+        else:
+            groups = list(self.iter_alive_group_coordinators())
+
+        self._hccl_teardown_planned = None
         num_destroyed = 0
         for group in groups:
             if group is self._lifecycle_anchor_group:
@@ -256,13 +293,13 @@ class HcclSleepWakeupManager:
                 refresh_fn()
 
     def sleep(self) -> None:
-        if torch.distributed.is_available() and torch.distributed.is_initialized():
-            if (transport := getattr(self.worker, "_pp_transport", None)) is not None:
-                transport.wait_sends()
-            torch.npu.synchronize()
-            num_destroyed = self.destroy_hccl()
-            if num_destroyed > 0:
-                logger.info("Destroyed %d HCCL process groups for sleep mode.", num_destroyed)
+        if self._hccl_teardown_planned is None:
+            if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+                return
+            self.prepare_sleep()
+        num_destroyed = self.destroy_hccl()
+        if num_destroyed > 0:
+            logger.info("Destroyed %d HCCL process groups for sleep mode.", num_destroyed)
 
     def wakeup(self) -> None:
         with set_current_vllm_config(self.vllm_config):

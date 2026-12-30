@@ -61,11 +61,11 @@ vllm serve Qwen/Qwen2.5-0.5B-Instruct \
 
 When `rl_config.sleep_mode_extra_cleanup` is enabled, `sleep()` additionally:
 
-- clears ACL graph attention workspaces and invalidates captured ACL graph caches when ACL graph is enabled;
-- resets the model runner graph manager so ACL graphs can be captured again after wakeup;
-- waits for pending pipeline-parallel send work, synchronizes the NPU, and destroys HCCL process groups.
+- waits for pending pipeline-parallel send work, synchronizes the NPU, and checks whether this cycle will rebuild HCCL process groups;
+- destroys those HCCL process groups when the rebuild can proceed;
+- clears ACL graph attention workspaces and invalidates captured ACL graph caches only when ACL graph is enabled and this cycle rebuilds HCCL. A single-rank worker, or a cycle that keeps the existing HCCL groups, leaves captured graphs in place.
 
-During `wake_up()`, vLLM Ascend restores the HCCL process groups, refreshes MoE dispatcher HCCL metadata, restores sleep-mode allocator memory, and recaptures ACL graphs when needed.
+During `wake_up()`, vLLM Ascend restores the HCCL process groups, refreshes MoE dispatcher HCCL metadata, restores sleep-mode allocator memory, and recaptures ACL graphs only when sleep invalidated them.
 
 !!! note
 
