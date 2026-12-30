@@ -4,5 +4,5 @@ entries:
     text: >-
       On Ascend A3, enable `sfa_dcp_on_demand_kv` in `--additional-config` so SFA
       prefill layers that reuse top-k indices gather only the selected main KV rows.
-      This option is off by default and requires PCP=1 and matching TP and DCP
-      sizes of 2, 4 or 8.
+      This option is off by default. It requires a BF16 or FP16 main KV cache,
+      PCP=1 and matching TP and DCP sizes of 2, 4 or 8.

@@ -187,6 +187,8 @@ For long prefills, several sparse attention layers can reuse the same top-k indi
 
 Set both TP and DCP to the same size (2, 4 or 8) and keep PCP=1. Use the same build and settings on every DCP rank. This path requires Ascend A3 (Ascend910_9382 or Ascend910_9391), 128-token kernel pages and a replicated indexer.
 
+On-demand gathering requires separate BF16 or FP16 main KV and RoPE fields. An INT8 indexer cache or W8A8 quantization does not affect eligibility. For INT8 or FP8 main KV caches, the backend selects standard full-page DCP at startup even when the option is enabled.
+
 All ranks must agree on layer roles, request order, top-k indices, the union of valid selected positions and the compact page mapping. This requirement also applies when using a KV connector, including layerwise loading. Each rank computes its own plan without a runtime AllReduce. A mismatch can cause incorrect results or a stalled AllGather. The KV loading path must handle failed or partial loads consistently across ranks before attention runs. Leave `sfa_dcp_on_demand_kv` disabled if your deployment cannot guarantee this.
 
 The backend groups layers by their shared index buffer in model order. Each follower needs a leader that writes that buffer, or an input from the preceding pipeline stage when the stage starts with a shared layer. Layers sharing a buffer must use the same tensor object. Separate views of the same storage are rejected during initialization. Each new write waits for outstanding readers on other streams and replaces the previous selection plan.
@@ -195,7 +197,7 @@ The on-demand path uses Triton to mark selected positions, build slot mappings a
 
 After the worker selects its NPU, each on-demand metadata builder checks the exact device name, Triton availability and buffer layout. It combines one INT32 support flag across the DCP CPU group with a MIN AllReduce. If any rank lacks support or an eligible follower, the entire group uses standard DCP for that builder. Disabling the feature skips this collective. Layers with a sharded indexer, NoPE or TurboQuant keep their standard path.
 
-The transfer supports separate BF16 or FP16 KV and RoPE fields, and packed INT8 or FP8 caches. It preserves the stored bits without quantizing or dequantizing the data. Use the standard cache allocator on every rank. Fields must use ordinary ND or NCHW storage with a contiguous last dimension. Padding between rows or pages and different local alignments are supported.
+The transfer preserves the stored bits. Use the standard cache allocator on every rank. Fields must use ordinary ND or NCHW storage with a contiguous last dimension. Padding between rows or pages and different local alignments are supported.
 
 On-demand gathering is off by default. To enable it with the default thresholds, include the following settings in `--additional-config`.
 
