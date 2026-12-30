@@ -1,0 +1,7 @@
+pr: 26682
+entries:
+  - category: bugfix
+    text: >-
+      Mooncake Store transfers now use the `qos_priority` set on
+      `AscendStoreConnector` and keep the configured communication protocol.
+      The P/D transfer priority remains unchanged.

@@ -1,0 +1,315 @@
+# Single-node 1P1D PD disaggregation on one Ascend 950DT (A5) host (2 NPUs: 1P + 1D).
+recipe:
+  hf_id: Qwen/Qwen4-35B-A3B
+  hardware: ascend_950dt
+  variant: ascend_a5_w4a8c8_mxfp
+  deploy_type: pd_cluster
+  preset: ascend_950dt_pd
+
+test_cases:
+  - name: "Qwen4-35B-A3B-W4A8C8-A5-PD"
+    model: &model "Eco-Tech/Qwen4-35B-A3B-w4a8c8-mxfp"
+    service_mode: "pd"
+    envs:
+      # RemotePDServer slices this list across the PD instances in order:
+      # instance 0 (prefill) -> NPU 0, instance 1 (decode) -> NPU 1.
+      ASCEND_RT_VISIBLE_DEVICES: "0,1"
+      PREFILL_PORT: "DEFAULT_PORT"
+      DECODE_PORT: "DEFAULT_PORT"
+      PROXY_PORT: "DEFAULT_PORT"
+      VLLM_USE_MODELSCOPE: "true"
+      VLLM_USE_V2_MODEL_RUNNER: "1"
+      VLLM_SERVER_DEV_MODE: "1"
+      VLLM_KV_CACHE_LAYOUT: "LBHNC"
+      ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
+      PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    pd_server_envs:
+      # Prefill
+      - VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+      # Decode
+      - VLLM_ENGINE_READY_TIMEOUT_S: "4800"
+    pd_server_cmds:
+      # Prefill (TP1, eager + prefix caching)
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $PREFILL_PORT
+        - --master-port
+        - "29612"
+        - --served-model-name
+        - *model
+        - --tokenizer-mode
+        - "qwen4"
+        - --enable-auto-tool-choice
+        - --tool-call-parser
+        - "qwen4"
+        - --reasoning-parser
+        - "qwen4"
+        - --tensor-parallel-size
+        - "1"
+        - --quantization
+        - "ascend"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --dtype
+        - "bfloat16"
+        - --allowed-local-media-path
+        - "/"
+        - --trust-remote-code
+        - --override-generation-config
+        - '{"max_new_tokens":133120}'
+        - --mamba-ssm-cache-dtype
+        - "bfloat16"
+        - --max-model-len
+        - "143360"
+        - --max-num-seqs
+        - "128"
+        - --max-num-batched-tokens
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.9"
+        - --engram-config
+        - '{"cpu_offload":true}'
+        - --enforce-eager
+        - --enable-prefix-caching
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"32000","engine_id":"2","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
+        - --speculative-config
+        - '{"method":"mtp","num_speculative_tokens":2}'
+      # Decode (TP1, FULL_DECODE_ONLY + npugraph_ex)
+      - - *model
+        - --host
+        - "0.0.0.0"
+        - --port
+        - $DECODE_PORT
+        - --master-port
+        - "29613"
+        - --served-model-name
+        - *model
+        - --tokenizer-mode
+        - "qwen4"
+        - --enable-auto-tool-choice
+        - --tool-call-parser
+        - "qwen4"
+        - --reasoning-parser
+        - "qwen4"
+        - --tensor-parallel-size
+        - "1"
+        - --quantization
+        - "ascend"
+        - --kv-cache-dtype
+        - "mxfp8"
+        - --dtype
+        - "bfloat16"
+        - --allowed-local-media-path
+        - "/"
+        - --trust-remote-code
+        - --override-generation-config
+        - '{"max_new_tokens":133120}'
+        - --mamba-ssm-cache-dtype
+        - "bfloat16"
+        - --max-model-len
+        - "143360"
+        - --max-num-seqs
+        - "128"
+        - --max-num-batched-tokens
+        - "8192"
+        - --gpu-memory-utilization
+        - "0.85"
+        - --engram-config
+        - '{"cpu_offload":true}'
+        - --additional-config
+        - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_super_kernel":false}}'
+        - --compilation-config
+        - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+        - --no-enable-prefix-caching
+        - --kv-transfer-config
+        - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_consumer","kv_port":"32100","engine_id":"3","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
+        - --speculative-config
+        - '{"method":"mtp","num_speculative_tokens":2}'
+    benchmarks:
+      prepare_decode_prompts:
+        case_type: curl_cmd
+        cmds:
+          - |
+            python - <<'PY'
+            from pathlib import Path
+            from ais_bench.benchmark.datasets.utils.datasets import get_data_path
+            from tools.aisbench import maybe_download_from_modelscope
+
+            for source, name, count in (
+                ("vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen", "16k", 444),
+                ("vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen", "128k", 108),
+            ):
+                src = Path(maybe_download_from_modelscope(source, repo_type="dataset"))
+                with (src / "test.jsonl").open("rb") as data:
+                    prompt = next(data).rstrip(b"\r\n") + b"\n"
+                out = Path(get_data_path(".")) / "qwen4_a5_decode" / name
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "train.jsonl").write_bytes(b"")
+                # Warm and measure the same native Qwen prompt (100% shared input).
+                (out / "test.jsonl").write_bytes(prompt * count)
+            PY
+
+      reset_before_prefill_16k: &reset_prefix_cache
+        case_type: curl_cmd
+        cmds:
+          - >-
+            python -c "from urllib.request import Request, urlopen;
+            response = urlopen(Request('http://127.0.0.1:$SERVER_PORT/reset_prefix_cache', method='POST'), timeout=120);
+            assert response.status == 200, 'prefix cache reset failed'; response.close()"
+
+      # 纯 P: 16k/1 (prefix 0, TTFT <= 2s)
+      prefill_16k:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 200
+        max_out_len: 1
+        batch_size: 64
+        request_rate: 1.8524
+        input_throughput_baseline: 21000.00
+        input_throughput_threshold: 0.95
+
+      reset_before_prefill_128k_prefix90:
+        <<: *reset_prefix_cache
+
+      # 纯 P: 128k/1 单前缀 (prefix 90, TTFT <= 7s)
+      prefill_128k_prefix90_warmup:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 4
+        max_out_len: 1
+        batch_size: 4
+        request_rate: 0
+
+      prefill_128k_prefix90:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 100
+        max_out_len: 1
+        batch_size: 50
+        request_rate: 1.4260
+        input_throughput_baseline: 153000.00
+        input_throughput_threshold: 0.95
+
+      reset_before_decode_16k:
+        <<: *reset_prefix_cache
+
+      # 纯 D 低时延: 16k/1k 稳态 (prefix 100, TPOT <= 20ms)
+      decode_16k_low_latency_warmup:
+        case_type: performance
+        dataset_path_local: qwen4_a5_decode/16k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 111
+        max_out_len: 32
+        batch_size: 111
+        request_rate: 0
+
+      decode_16k_low_latency:
+        case_type: performance
+        dataset_path_local: qwen4_a5_decode/16k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 444
+        max_out_len: 1024
+        batch_size: 111
+        request_rate: 0
+        baseline: 4723.42
+        threshold: 0.95
+        tpot_threshold: 20
+
+      reset_before_decode_128k:
+        <<: *reset_prefix_cache
+
+      # 纯 D 低时延: 128k/1k 稳态 (prefix 100, TPOT <= 20ms)
+      decode_128k_low_latency_warmup:
+        case_type: performance
+        dataset_path_local: qwen4_a5_decode/128k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 27
+        max_out_len: 32
+        batch_size: 27
+        request_rate: 0
+
+      decode_128k_low_latency:
+        case_type: performance
+        dataset_path_local: qwen4_a5_decode/128k
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 108
+        max_out_len: 1024
+        batch_size: 27
+        request_rate: 0
+        baseline: 2129.94
+        threshold: 0.95
+        tpot_threshold: 20
+
+      reset_before_e2e_16k:
+        <<: *reset_prefix_cache
+
+      # 完整 PD: 16k/1k 稳态 (prefix 0, TTFT <= 2s, TPOT <= 20ms)
+      perf_TPOT20_16k_1:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix0_in16384_bs200_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 200
+        max_out_len: 1024
+        batch_size: 111
+        request_rate: 1.67
+        baseline: 1310.00
+        threshold: 0.95
+        tpot_threshold: 20
+
+      reset_before_e2e_128k_prefix90:
+        <<: *reset_prefix_cache
+
+      # 完整 PD: 128k/1k 单前缀 稳态 (prefix 90, TTFT <= 7s, TPOT <= 20ms)
+      perf_TPOT20_128k_1_prefix90_warmup:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 4
+        max_out_len: 1
+        batch_size: 4
+        request_rate: 0
+
+      perf_TPOT20_128k_1_prefix90:
+        case_type: performance
+        dataset_path: vllm-ascend/GSM8K_prefix90_in131072_bs100_qwen
+        request_conf: vllm_api_stream_chat
+        dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
+        num_prompts: 100
+        max_out_len: 1024
+        batch_size: 55
+        request_rate: 1.4046
+        baseline: 1106.45
+        threshold: 0.95
+        tpot_threshold: 20
+
+      reset_before_gpqa:
+        <<: *reset_prefix_cache
+
+      acc-gpqa:
+        case_type: accuracy
+        dataset_path: vllm-ascend/gpqa
+        request_conf: vllm_api_general_chat
+        dataset_conf: gpqa/gpqa_gen_0_shot_cot_chat_prompt
+        max_out_len: 65536
+        batch_size: 32
+        baseline: 86.0
+        threshold: 5
+        temperature: 1
+        thinking: true

@@ -10,7 +10,7 @@ from tests.ut.core.test_dyntra_lb_scheduler import (
     create_dyntra_lb_scheduler,
     make_dyntra_test_config,
 )
-from tests.ut.kv_offload.utils import (
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_request,
 )
@@ -117,7 +117,8 @@ def test_dyntra_lb_recompute_prefetch_restores_ready_cpu_kv():
     assert request.num_computed_tokens == 8
     assert request in scheduler.kv_holding_waiting
     assert request not in scheduler.waiting
-    assert request in scheduler._inflight_prefills
+    assert scheduler._parked_reservations[request] == scheduler._request_remaining_blocks(request)
+    assert request not in scheduler._inflight_prefills
     scheduler.connector.update_state_after_alloc.assert_called_once()
     update_request, allocated_blocks, external_tokens = scheduler.connector.update_state_after_alloc.call_args.args
     assert update_request is request

@@ -3,6 +3,7 @@
 """Own the shared Host lifetime without replacing Core worker methods."""
 
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -120,30 +121,46 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
 
 
 @pytest.mark.parametrize(
-    "connector, tp_size, shared",
+    "connector, tp_size, shared, opt_in",
     [
-        ("standalone", 2, False),
-        ("pd_default", 2, False),
-        ("pd_memfabric", 2, True),
-        ("pd_memfabric", 1, False),
-        ("ascendstore", 2, False),
-        ("ascendstore_memfabric", 2, False),
+        ("standalone", 2, False, None),
+        ("standalone", 8, False, True),
+        ("standalone_memfabric", 2, True, None),
+        ("standalone_memfabric", 2, True, True),
+        ("standalone_memfabric", 1, False, None),
+        ("pd_default", 2, False, None),
+        ("pd_memfabric", 2, True, None),
+        ("pd_memfabric", 8, True, None),
+        ("pd_memfabric", 1, False, None),
+        ("pd_memfabric", 1, False, False),
+        ("pd_memfabric", 1, False, True),
+        ("pd_memfabric", 2, True, True),
+        ("pd_memfabric", 8, True, True),
+        ("pd_init_error", 1, False, True),
+        ("ascendstore", 2, False, None),
+        ("ascendstore", 2, False, True),
+        ("ascendstore_memfabric", 2, False, None),
     ],
 )
 def test_core_pool_plan_selects_memfabric_allocator(
-    monkeypatch, config, core_hisparse_backend, connector, tp_size, shared
+    monkeypatch, config, core_hisparse_backend, connector, tp_size, shared, opt_in
 ):
     import vllm.config as core_config
     import vllm.distributed as distributed
     from vllm.v1.hisparse import layout, runtime
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
-    use_private_memfabric = connector == "ascendstore_memfabric"
-    if connector == "standalone":
+    use_private_memfabric = connector in ("ascendstore_memfabric", "standalone_memfabric") and not shared
+    pd_memfabric = connector in ("pd_memfabric", "pd_init_error")
+    if connector in ("standalone", "standalone_memfabric"):
         config.kv_transfer_config.kv_connector = "HiSparseConnector"
+        config.kv_transfer_config.kv_connector_extra_config = (
+            {"transfer_backend": "memfabric"} if connector == "standalone_memfabric" else {}
+        )
     elif connector == "pd_default":
         config.kv_transfer_config.kv_connector_extra_config["connectors"][1].pop("kv_connector_extra_config")
     elif connector in ("ascendstore", "ascendstore_memfabric"):
@@ -156,15 +173,24 @@ def test_core_pool_plan_selects_memfabric_allocator(
             "kv_role": "kv_both",
             "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
         }
+    if opt_in is not None:
+        extra = config.kv_transfer_config.kv_connector_extra_config
+        if config.kv_transfer_config.kv_connector == "MultiConnector":
+            extra = extra["connectors"][0].setdefault("kv_connector_extra_config", {})
+        extra["enable_hisparse_urma_prefetch"] = opt_in
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
-    config.model_config = NS(max_model_len=128)
+    config.model_config = NS(max_model_len=128, enforce_eager=False)
+    config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
     private_backend = core_hisparse_backend.get_hisparse_backend()
     assert not private_backend.supports_shared_host_pool
     alignment = runtime.SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     page_bytes = alignment + alignment // 2
-    source_group = NS(host_resident=True, kv_cache_spec=NS(page_size_bytes=page_bytes, block_size=128))
+    source_spec = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=1, dtype=torch.int8, page_size_padded=page_bytes
+    )
+    source_group = KVCacheGroupSpec(["source"], source_spec, host_resident=True)
     with host_pool.plan_shared_host_pool(config.kv_transfer_config):
         plan = layout.create_hisparse_layout(config, [source_group], host_budget=7 * alignment)
     assert core_hisparse_backend.get_hisparse_backend() is private_backend
@@ -178,18 +204,29 @@ def test_core_pool_plan_selects_memfabric_allocator(
     tp_group = NS(rank_in_group=0)
 
     def allocate_shared(sizes, *, group):
-        assert shared or connector == "pd_memfabric"
+        assert shared or pd_memfabric
         assert sizes == [64]
         assert group is (tp_group if shared else None)
         return region
 
     def allocate_private(shape, dtype, *, memfabric):
-        assert not shared and connector != "pd_memfabric"
+        assert not shared and not pd_memfabric
         assert shape == (64,) and dtype == torch.int8
         assert memfabric is use_private_memfabric
         return backing
 
-    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate_shared)
+    def allocate_singleton(size):
+        assert not shared and size == 64
+        if connector == "pd_init_error":
+            raise RuntimeError("missing SHARED DVA")
+        return NS(tensor=backing[:size], _memfabric_cleanup=object(), _urma_pool=object())
+
+    owners: list[object] = []
+    monkeypatch.setattr(host_pool, "_pd_urma_owners", owners)
+    alloc_mock = Mock(side_effect=allocate_singleton)
+    monkeypatch.setattr(host_pool, "allocate_urma_host", alloc_mock)
+    mte = Mock(side_effect=allocate_shared)
+    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
     monkeypatch.setattr(host_pool, "allocate_mapped_host", allocate_private)
     monkeypatch.setattr(runtime, "check_hisparse_host_memory", lambda size: None)
     monkeypatch.setattr(distributed, "get_tp_group", lambda: tp_group)
@@ -200,17 +237,44 @@ def test_core_pool_plan_selects_memfabric_allocator(
         num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[], hisparse_shared_host_pool=plan.shared_host_pool
     )
     pool = runtime.HiSparseHostPool(config, cache_config)
+    if shared and opt_in:
+        with pytest.raises(ValueError, match="TP-shared"):
+            pool.allocate(64)
+        alloc_mock.assert_not_called()
+        mte.assert_not_called()
+        assert not owners and pool.backing is None and pool.registered is None
+        return
+    if connector == "pd_init_error":
+        with pytest.raises(RuntimeError, match="missing SHARED DVA"):
+            pool.allocate(64)
+        alloc_mock.assert_called_once_with(64)
+        mte.assert_not_called()
+        assert not owners and pool.backing is None and pool.registered is None
+        return
     source = pool.allocate(64)
-    if shared or connector == "pd_memfabric":
+    if opt_in:
+        alloc_mock.assert_called_once_with(64)
+        mte.assert_not_called()
+    else:
+        alloc_mock.assert_not_called()
+    if shared or pd_memfabric:
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
+        if opt_in:
+            assert owners and manager.is_host_writer
+            assert pool.registered._hisparse_registration._memfabric_cleanup is None
+        else:
+            mte.assert_called_once()
     else:
+        assert not owners
         assert pool.shared_region is None
         assert not hasattr(pool.registered._hisparse_registration, "offload_manager")
     assert cache_config.hisparse_shared_host_pool is shared
     assert pool.allocate(64) is source
+    assert len(pool.pinned) == 1 and pool.pinned[0] is pool.registered
     assert pool.registered.data_ptr() == backing.data_ptr()
-    assert pool.registered.numel() == 256 and source.numel() == 64
+    expected_bytes = 64 if opt_in else 256
+    assert pool.registered.numel() == expected_bytes and source.numel() == 64
     source.fill_(7)
     assert backing[:64].eq(7).all() and backing[64:].eq(-1).all()
 

@@ -33,6 +33,7 @@ MODELS = ["UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test"]
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 
+@pytest.mark.spec_decode(hccl_buffsize=1024)
 @pytest.mark.parametrize("model_name", MODELS)
 @pytest.mark.parametrize(
     ("expected_acceptance_length", "num_speculative_tokens", "additional_config"),
@@ -43,7 +44,6 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 @patch.dict(
     os.environ,
     {
-        "HCCL_BUFFSIZE": "1024",
         "LCCL_DETERMINISTIC": "1",
         "HCCL_DETERMINISTIC": "true",
         "ATB_MATMUL_SHUFFLE_K_ENABLE": "0",

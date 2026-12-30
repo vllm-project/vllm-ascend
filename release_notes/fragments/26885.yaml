@@ -1,0 +1,4 @@
+pr: 26885
+entries:
+  - category: bugfix
+    text: Fixed a source of repetitive output during Kimi K3.1 speculative decoding with ReplaySSM. The two temporary KDA verification buffers now use twice as much memory.

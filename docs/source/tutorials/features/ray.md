@@ -2,11 +2,11 @@
 
 Multi-node inference is suitable for scenarios where the model cannot be deployed on a single machine. In such cases, the model can be distributed using tensor parallelism or pipeline parallelism. The specific parallelism strategies will be covered in the following sections. To successfully deploy multi-node inference, the following three steps need to be completed:
 
-* **Verify Multi-Node Communication Environment**
+* **Verify Multi-node Communication Environment**
 * **Set Up and Start the Ray Cluster**
 * **Start the Online Inference Service on Multi-node scenario**
 
-## Verify Multi-Node Communication Environment
+## Verify Multi-node Communication Environment
 
 ### Physical Layer Requirements
 
@@ -120,6 +120,13 @@ ray start --address='{head_node_ip}:6379' --node-ip-address={local_ip}
 ```
 
 Once the cluster is started on multiple nodes, execute `ray status` and `ray list nodes` to verify the Ray cluster's status. You should see the correct number of nodes and NPUs listed.
+
+On KubeRay, check both resource allocations if workers stay pending:
+
+* In the worker pod, run `npu-smi info` to verify that the Kubernetes device plugin exposed the requested NPUs.
+* On the Ray head, run `ray status` and check the resource names and counts in each pending placement group bundle. On an NPU-only cluster, a bundle requesting `GPU` cannot be scheduled even when all NPUs are idle.
+
+In Ray Serve LLM 2.52.1, `ray_actor_options.num_gpus: 0` applies only to the replica actor. Each engine worker still requests one GPU by default. For TP=1 and PP=2, set `placement_group_config.bundles` in `LLMConfig` to `[{"GPU": 0, "NPU": 1}, {"GPU": 0, "NPU": 1}]`. Set `GPU` explicitly in both bundles. Omit `NPU` from `ray_actor_options.resources` because Serve adds the actor's resources to the first bundle. Requesting another NPU there would require three NPUs in total.
 
 After Ray starts successfully, the output includes:
 

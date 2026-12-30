@@ -33,7 +33,7 @@ def state(monkeypatch):
     dynamic = type("AscendW8A8DynamicLinearMethod", (), {})
     mx = type("AscendW8A8MXFP8DynamicLinearMethod", (), {})
     profile = SimpleNamespace(supports=lambda capability: True)
-    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3", MLAPO="mlapo")
+    types = SimpleNamespace(NATIVE="native", PROLOG_V3="prolog_v3")
     op = Mock()
     monkeypatch.setattr(
         torch.ops._C_ascend,
@@ -51,16 +51,19 @@ def state(monkeypatch):
         "HardwareCapability": SimpleNamespace(SFA_NOPE_PROLOG_V3=object()),
         "AscendW8A8DynamicLinearMethod": dynamic,
         "AscendW8A8MXFP8DynamicLinearMethod": mx,
-        "AscendW8A8LinearMethod": type("AscendW8A8LinearMethod", (), {}),
         "OProjRowParallelOp": type("OProjRowParallelOp", (), {}),
         "logger": Mock(),
         "get_current_hardware_profile": lambda: profile,
     }
     page_view = _load("vllm_ascend/attention/sfa_v1.py", "_view_cache_as_operator_pages", {"torch": torch})
     scope["_view_cache_as_operator_pages"] = page_view
+    _load("vllm_ascend/attention/utils.py", "mark_fused_preprocess_lora_unsupported", scope)
     _load("vllm_ascend/attention/sfa_v1.py", "_int64_kv_slots", scope)
+    _load("vllm_ascend/attention/sfa_v1.py", "needs_pcp_kv_gather", scope)
     impl = SimpleNamespace(
         qk_rope_head_dim=0,
+        use_pcp=False,
+        is_pcp_decode_sharded=False,
         use_rope=True,
         qk_nope_head_dim=256,
         q_lora_rank=1536,
@@ -80,7 +83,6 @@ def state(monkeypatch):
         q_a_layernorm=SimpleNamespace(weight=torch.ones(1536), variance_epsilon=1e-5),
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-6),
         is_kv_consumer=False,
-        enable_mlapo=False,
         sfa_qsfa_tile_size=128,
         sfa_qsfa_k_nope_clip_alpha=torch.ones(1),
         sfa_qsfa_kr_cache_dummy=torch.empty(0, dtype=torch.bfloat16),
@@ -91,11 +93,11 @@ def state(monkeypatch):
     )
     for name in (
         "_resolve_preprocess_type",
-        "_get_fused_type_unsupported_reasons",
+        "_get_prolog_v3_unsupported_reasons",
         "_get_nope_prolog_unsupported_reasons",
         "_sfa_preprocess_prolog_v3",
         "_fused_preprocess_type",
-        "_try_enable_type",
+        "_try_enable_prolog_v3",
         "forward",
         "_forward_impl",
         "_forward_dummy",
@@ -121,6 +123,7 @@ def test_nope_automatically_resolves_and_prepares_weights(state):
     assert state.impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
     state.impl._process_weights_for_fused_prolog_v3.assert_called_once()
     state.impl._fused_preprocess_type.assert_called_once()
+    assert state.impl.indexer.wq_b._fused_preprocess_lora_unsupported == "SFA PROLOG_V3"
 
 
 @pytest.mark.parametrize("is_kv_consumer", [False, True])
@@ -306,6 +309,7 @@ def test_nope_preserves_bf16_indexer_query(state):
     impl.indexer.wq_b = SimpleNamespace()
     assert impl._resolve_preprocess_type(torch.bfloat16) == state.types.PROLOG_V3
     assert impl._nope_native_indexer_query
+    assert not hasattr(impl.indexer.wq_b, "_fused_preprocess_lora_unsupported")
     projected = torch.randn(4, 2048, dtype=torch.bfloat16)
     expected = torch.randn(4, 1536, dtype=torch.bfloat16)
     impl.fused_qkv_a_proj = Mock(return_value=(projected, None))
@@ -329,7 +333,7 @@ def test_nope_empty_eager_batch_does_not_call_prolog(state):
     state.scope["CUDAGraphMode"] = SimpleNamespace(FULL="full")
     state.scope["get_forward_context"] = lambda: SimpleNamespace(cudagraph_runtime_mode="none")
     output = torch.ones(4, 8)
-    metadata = SimpleNamespace(slot_mapping=torch.arange(4), num_actual_tokens=0)
+    metadata = SimpleNamespace(pcp_partitioned=False, slot_mapping=torch.arange(4), num_actual_tokens=0)
     result = state.impl.forward("sfa", torch.ones(4, 8), (), metadata, output)
     assert result is output
     assert output.count_nonzero() == 0

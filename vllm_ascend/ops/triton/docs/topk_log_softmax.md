@@ -18,7 +18,7 @@
   4. Gather: loop over candidates in blocks of at most 8192 columns. Use `candidate_offsets < topk` when loading token IDs and logits and storing the resulting fp32 logprobs.
 
   The normalization reads the row once from global memory. UB usage remains bounded by `BLOCK_SIZE` rather than `vocab_size`; the launcher retains `multibuffer=False`.
-- **Supported devices**: Atlas A2, Atlas A3, and 950PR/950DT. The large-candidate update was validated on A3 and 950DT in the MRV2 eager service. The direct kernel was also tested in NPU graph replay with changing candidate IDs and logits.
+- **Supported devices**: Atlas A2, Atlas A3, and 950PR/950DT. The large-candidate update was validated on A3 and 950DT in the MRV2 eager service. The direct kernel was also tested in NPU graph replay with changing candidate IDs and logits. The kernel is registered over the upstream implementation via `vllm_ascend/triton_kernel_overrides.py` and runs in the sampler post-processing path, i.e. eagerly, outside ACL Graph capture.
 
 ## Parameters
 
@@ -46,7 +46,7 @@
 
 ## Origin and Differences
 
-- **Origin**: adapted from vLLM's GPU implementation `vllm/v1/worker/gpu/sample/logprob.py` (recorded in the file header). The Ascend version is installed over the upstream symbols by `vllm_ascend/patch/worker/patch_triton.py` (`logprob.compute_token_logprobs`, and `compute_topk_scores` in `sampler`, `prompt_logprob` and `rejection_sampler`).
+- **Origin**: adapted from vLLM's GPU implementation `vllm/v1/worker/gpu/sample/logprob.py` (recorded in the file header). The Ascend version is registered over the upstream symbols in `vllm_ascend/triton_kernel_overrides.py` (`logprob.compute_token_logprobs`, and `compute_topk_scores` for `sampler`, `prompt_logprob` and `rejection_sampler`).
 - **Differences**:
     - Candidate gathers follow upstream [#46746](https://github.com/vllm-project/vllm/pull/46746) with bounded streaming; Ascend uses an 8192-column cap rather than the upstream 1024-column cap.
     - NPU adaptation for performance: online normalization uses `BLOCK_SIZE = 15 * 1024` with `multibuffer=False`; `tl.maximum` retains `propagate_nan=tl.PropagateNan.ALL`. The companion `_ranks_kernel` used by `compute_topk_scores` is parallelized over `get_vectorcore_num()` cores with a `rows_per_core` row loop (and `do_not_specialize` on `batch_size` / `rows_per_core`) instead of one program per request, because an NPU has far fewer, much wider cores than a GPU has SMs.
@@ -58,7 +58,7 @@ The production wrapper uses a fixed vocabulary tile and chooses a power-of-two g
 
 ## Test Cases
 
-Accuracy tests live under `tests/e2e/nightly/single_node/ops/singlecard_ops/triton`:
+Accuracy tests live under `tests/e2e/pull_request/ops/singlecard_ops/triton`:
 
 - `test_compute_token_logprobs.py` — the public entry `compute_token_logprobs` at its production tile size. Vocabulary sizes are the real ones of mainstream models (LLaMA/LLaMA2/Mistral 32000, GPT-2 50257, ChatGLM 65024, LLaMA3 128256, Qwen2 151936) crossed with the `topk` values the sampler asks for (1, 2, 5, 10, 32, 64) and a batch size from the 1..64 request range. It also covers the `(1, 1)` edge case, extreme logits, determinism, row strides, and a fully masked first tile followed by a single finite token. The last case checks the exact logprobs `[-inf, 0]`.
 - `test_log_softmax.py` — the kernel invoked directly with `BLOCK_SIZE = 1024`, guarding the small-tile configuration.
@@ -67,7 +67,7 @@ Accuracy tests live under `tests/e2e/nightly/single_node/ops/singlecard_ops/trit
 The reference is `torch.nn.functional.log_softmax` in fp32 followed by `torch.gather`. As a reduction-type operator over the vocabulary, the tolerance is `atol=1e-4, rtol=1e-5` for fp32 input and `atol=1e-3, rtol=1e-4` for fp16 input.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_token_logprobs.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_log_softmax.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_topk_scores.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_token_logprobs.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_log_softmax.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_topk_scores.py
 ```

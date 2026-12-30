@@ -1,0 +1,8 @@
+pr: 26472
+entries:
+  - category: performance
+    text: >-
+      Qwen3.8 Flash Next W8A8 now transfers less PLE data during context-parallel
+      prefill of long prompts. On eight Ascend A3 devices with
+      `--prefill-context-parallel-size 8`, each rank contributes 18 rows to
+      the PLE AllGather in a 65,280-token prefill step, down from 8,160.

@@ -88,6 +88,9 @@ defaults:
 env:
   SWR_REPO: ${{ inputs.swr_repo }}
 
+permissions:
+  contents: read
+
 jobs:
   build-push-digest:
     name: build
@@ -105,7 +108,7 @@ jobs:
       max-parallel: 2
       matrix:
         runner_info:
-          - {runner: linux-aarch64-cpu-4, tag: arm64}
+          - {runner: linux-arm64-cpu-4, tag: arm64}
           - {runner: linux-amd64-cpu-4, tag: amd64}
 
     steps:
@@ -229,8 +232,8 @@ jobs:
         # NPU test jobs use fail-on-cache-miss instead.
         build-args: |
           COMPILE_CUSTOM_KERNELS=${{ steps.cache-csrc.outputs.cache-hit == 'true' && '0' || '1' }}
-          MAX_JOBS=32
-          CARGO_BUILD_JOBS=32
+          MAX_JOBS=16
+          CARGO_BUILD_JOBS=16
         provenance: false
         # To speed up the build, we use registry cache. The cache tag is determined by the suffix and architecture, and shared across different workflow runs.
         # For example, the cache tag for arm64 image with suffix "openeuler" will be "buildcache-openeuler-arm64".
@@ -243,11 +246,15 @@ jobs:
     - name: Tag digest to prevent GC
       if: ${{ inputs.should_push }}
       run: |
+        SHORT_DIGEST="${{ steps.build.outputs.digest }}"
+        SHORT_DIGEST="${SHORT_DIGEST#sha256:}"
+        SHORT_DIGEST="${SHORT_DIGEST:0:12}"
+
         SUFFIX=""
         if [ -n "${{ inputs.suffix }}" ]; then
           SUFFIX="-${{ inputs.suffix }}"
         fi
-        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-temp"
+        TAG="nightly-${{ steps.tag_pattern.outputs.pattern }}${SUFFIX}-${{ matrix.runner_info.tag }}-${SHORT_DIGEST}-temp"
         echo "Creating temp tag: ${{ inputs.swr_temp_repo }}:$TAG"
 
         # Copy the digest to a temp tag to prevent GC. The build uses

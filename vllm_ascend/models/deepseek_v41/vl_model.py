@@ -94,7 +94,9 @@ class AscendDeepseekV41ForCausalLM(
             return IMAGE_PLACEHOLDER
         return None
 
-    @close_engram_on_init_failure(("language_model", "model", "_engram_remote_reader"))
+    @close_engram_on_init_failure(
+        ("language_model", "model", "_engram_remote_reader"), ("language_model", "model", "engram_offload_pool")
+    )
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         super().__init__()
         model_config = vllm_config.model_config
@@ -192,29 +194,30 @@ class AscendDeepseekV41ForCausalLM(
         types: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         assert self.aligner is not None, "Image processing requires an enabled vision tower"
-        patches = patches.to(self.aligner.w1.weight.dtype)
+        grids = vit_grid.tolist()
+        llm_grids = llm_grid.tolist()
+        # Validate pairing before running the tower (including empty input).
+        image_grids = list(zip(grids, llm_grids, strict=True))
+        if not image_grids:
+            return ()
+
+        if len(grids) == 1:
+            h, w = grids[0]
+            image_rows = (self._encode_image(patches.to(self.aligner.w1.weight.dtype), h, w),)
+        else:
+            # Upstream encode_images() gates packing on FLASH_ATTN, but Ascend
+            # can report TORCH_SDPA while its custom FIA op supports cu_seqlens.
+            # Reuse the graph mixin's eager packed forward for the whole batch.
+            r = self.aligner.downsample_ratio
+            row_sizes = [-(-h // r) * -(-w // r) for h, w in grids]
+            image_rows = self.encoder_eager_forward({"patches": patches, "vit_grid": grids}).split(row_sizes)
+
         embeds: list[torch.Tensor] = []
-        vit_offset = 0
         span_offset = 0
-        for (n_vit_h, n_vit_w), (n_llm_h, n_llm_w) in zip(
-            vit_grid.tolist(),
-            llm_grid.tolist(),
-            strict=True,
-        ):
-            n_vit = n_vit_h * n_vit_w
-            span_len = n_llm_h * (n_llm_w + 1) + 2
-            image_embeds = self._encode_image(
-                patches[vit_offset : vit_offset + n_vit],
-                n_vit_h,
-                n_vit_w,
-            )
-            embeds.append(
-                self._build_image_span(
-                    image_embeds,
-                    types[span_offset : span_offset + span_len],
-                )
-            )
-            vit_offset += n_vit
+        for image_embeds, (_, (llm_h, llm_w)) in zip(image_rows, image_grids, strict=True):
+            span_len = llm_h * (llm_w + 1) + 2
+            # Each cache item owns its storage, independently of the packed batch.
+            embeds.append(self._build_image_span(image_embeds, types[span_offset : span_offset + span_len]))
             span_offset += span_len
         return tuple(embeds)
 

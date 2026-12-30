@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
+from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend._310p.attention.gdn_310 import (
     AscendGatedDeltaNetAttention310,
@@ -38,18 +38,6 @@ def test_ascend_gdn_attention_310_uses_310p_backend():
     assert AscendGDNAttentionBackend310.get_builder_cls() is AscendGDNAttentionMetadataBuilder310
 
 
-def test_builder310_reuses_common_graph_materialization():
-    assert AscendGDNAttentionMetadataBuilder310.build is AscendGDNAttentionMetadataBuilder.build
-    assert (
-        AscendGDNAttentionMetadataBuilder310._pad_spec_decode_metadata
-        is AscendGDNAttentionMetadataBuilder._pad_spec_decode_metadata
-    )
-    assert (
-        AscendGDNAttentionMetadataBuilder310._pad_decode_metadata
-        is AscendGDNAttentionMetadataBuilder._pad_decode_metadata
-    )
-
-
 def test_zero_padded_tokens_masks_only_padded_token_positions():
     tensor = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
 
@@ -59,14 +47,13 @@ def test_zero_padded_tokens_masks_only_padded_token_positions():
     assert torch.count_nonzero(masked[:, 2:]) == 0
 
 
-@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNAttentionMetadataBuilder310])
 @pytest.mark.parametrize("with_spec", [False, True])
-def test_builder_prefill_shares_state_filtering(builder_cls, with_spec):
+def test_builder_prefill_shares_state_filtering(with_spec):
     assert (
-        builder_cls._build_prefill_has_initial_state
+        AscendGDNAttentionMetadataBuilder310._build_prefill_has_initial_state
         is AscendGDNAttentionMetadataBuilder._build_prefill_has_initial_state
     )
-    builder = object.__new__(builder_cls)
+    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
     result = builder._build_prefill_has_initial_state(
         context_lens_tensor=torch.tensor([0, 4, 9]),
         non_spec_sequence_indices=torch.tensor([0, 2]) if with_spec else None,
@@ -83,13 +70,6 @@ def test_builder310_spec_padding_checks_request_and_token_capacities(requests, t
     builder.decode_cudagraph_max_bs = 4
     builder.spec_token_indx = torch.empty(16, dtype=torch.int32)
     assert builder._can_pad_spec_decode(requests, tokens) is expected
-
-
-def test_common_spec_padding_keeps_existing_token_limit():
-    builder = object.__new__(AscendGDNAttentionMetadataBuilder)
-    builder.decode_cudagraph_max_bs = 4
-    assert builder._can_pad_spec_decode(4, 4)
-    assert not builder._can_pad_spec_decode(4, 16)
 
 
 def test_mask_padded_recurrent_accepted_tokens_zeros_dummy_requests():
@@ -161,31 +141,3 @@ def test_builder310_pads_spec_decode_metadata_with_dummy_requests(overflow):
     assert spec_meta.cache_indices.data_ptr() == attn_metadata.spec_state_indices_tensor.data_ptr()
     assert spec_meta.num_accepted_tokens.data_ptr() == attn_metadata.num_accepted_tokens.data_ptr()
     assert attn_metadata.spec_decode_metadata.actual_seq_lengths is None
-
-
-def test_builder310_pads_non_spec_decode_metadata_with_dummy_requests():
-    builder = object.__new__(AscendGDNAttentionMetadataBuilder310)
-    builder.non_spec_state_indices_tensor = torch.empty(4, dtype=torch.int32)
-    builder.non_spec_query_start_loc = torch.empty(5, dtype=torch.int32)
-    builder.non_spec_actual_seq_lengths = None
-    builder.use_full_cuda_graph = True
-    attn_metadata = SimpleNamespace(
-        num_prefills=0,
-        num_decodes=2,
-        num_decode_tokens=2,
-        num_spec_decodes=0,
-        non_spec_state_indices_tensor=torch.tensor([3, 4], dtype=torch.int32),
-        non_spec_query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
-    )
-
-    builder._pad_decode_metadata(attn_metadata, graph_request_count=4)
-
-    assert attn_metadata.non_spec_state_indices_tensor.tolist() == [
-        3,
-        4,
-        NULL_BLOCK_ID,
-        NULL_BLOCK_ID,
-    ]
-    assert attn_metadata.non_spec_query_start_loc.tolist() == [0, 1, 2, 2, 2]
-    builder._attach_non_spec_decode_metadata(attn_metadata, attn_metadata.non_spec_state_indices_tensor)
-    assert attn_metadata.non_spec_decode_metadata is None

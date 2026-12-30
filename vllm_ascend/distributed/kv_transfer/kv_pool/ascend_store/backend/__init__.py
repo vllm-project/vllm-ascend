@@ -27,6 +27,10 @@ backend_map: dict[str, dict[str, str]] = {
         "name": "MemcacheBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend",
     },
+    "mooncake_memfabric": {
+        "name": "MooncakeMemFabricBackend",
+        "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_memfabric",
+    },
     "yuanrong": {
         "name": "YuanrongBackend",
         "path": "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.yuanrong_backend",

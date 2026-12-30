@@ -24,12 +24,51 @@ import torch_npu
 from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ops.rotary_embedding import AscendRotaryEmbedding, get_cos_and_sin_slice, update_cos_sin
 
 # Filled once per model forward in NPUModelRunner310._model_forward; read by every MRoPE layer.
 _mrope_cos_slice: torch.Tensor | None = None
 _mrope_sin_slice: torch.Tensor | None = None
+
+
+def _apply_rotary_pos_emb_310p_impl(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rotary_mode: str = "half",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # torch_npu.npu_apply_rotary_pos_emb mutates query/key in place and returns
+    # the input tensors under a functional schema. Clone inside a custom op so
+    # AOTAutograd sees independent outputs and does not trace the aliasing op.
+    q_out = query.clone(memory_format=torch.contiguous_format)
+    k_out = key.clone(memory_format=torch.contiguous_format)
+    q_out, k_out = torch_npu.npu_apply_rotary_pos_emb(q_out, k_out, cos, sin, rotary_mode=rotary_mode)
+    return q_out, k_out
+
+
+def _apply_rotary_pos_emb_310p_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rotary_mode: str = "half",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(query, memory_format=torch.contiguous_format),
+        torch.empty_like(key, memory_format=torch.contiguous_format),
+    )
+
+
+direct_register_custom_op(
+    op_name="npu_apply_rotary_pos_emb_310p",
+    op_func=_apply_rotary_pos_emb_310p_impl,
+    fake_impl=_apply_rotary_pos_emb_310p_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
 
 
 def _apply_rotary_mrope_torch(
@@ -141,9 +180,9 @@ def _rope_forward_oot(
         raise NotImplementedError("Batched rotary embedding is currently not supported on NPU.")
     rotary_mode = "half" if is_neox_style else "interleave"
     if self.head_size == 128 and self.cos_sin_cache.shape[-1] == 128:
-        query = query.contiguous().view(1, query.shape[0], -1, self.head_size)
-        key = key.contiguous().view(1, key.shape[0], -1, self.head_size)
-        query, key = torch_npu.npu_apply_rotary_pos_emb(query, key, cos, sin, rotary_mode=rotary_mode)
+        query = query.reshape(1, query.shape[0], -1, self.head_size)
+        key = key.reshape(1, key.shape[0], -1, self.head_size)
+        query, key = torch.ops.vllm.npu_apply_rotary_pos_emb_310p(query, key, cos, sin, rotary_mode)
     elif self.rotary_dim < self.head_size:
         num_tokens = query.shape[0]
         query = query.view(num_tokens, -1, self.head_size)
@@ -153,9 +192,9 @@ def _rope_forward_oot(
         k_rot = key[..., : self.rotary_dim]
         k_pass = key[..., self.rotary_dim :]
         if self.rotary_dim == 64:
-            q_rot = q_rot.contiguous().view(1, num_tokens, -1, self.rotary_dim)
-            k_rot = k_rot.contiguous().view(1, num_tokens, -1, self.rotary_dim)
-            q_rot, k_rot = torch_npu.npu_apply_rotary_pos_emb(q_rot, k_rot, cos, sin, rotary_mode=rotary_mode)
+            q_rot = q_rot.reshape(1, num_tokens, -1, self.rotary_dim)
+            k_rot = k_rot.reshape(1, num_tokens, -1, self.rotary_dim)
+            q_rot, k_rot = torch.ops.vllm.npu_apply_rotary_pos_emb_310p(q_rot, k_rot, cos, sin, rotary_mode)
         else:
             q_rot = q_rot.contiguous().view(num_tokens, -1)
             k_rot = k_rot.contiguous().view(num_tokens, -1)
@@ -210,17 +249,17 @@ class AscendMRotaryEmbedding310(MRotaryEmbedding):
             key = key.view(num_tokens, -1, self.head_size)
             q_pass = query[..., self.rotary_dim :]
             k_pass = key[..., self.rotary_dim :]
-            q_rot = query[..., : self.rotary_dim].contiguous().view(1, num_tokens, -1, self.rotary_dim)
-            k_rot = key[..., : self.rotary_dim].contiguous().view(1, num_tokens, -1, self.rotary_dim)
+            q_rot = query[..., : self.rotary_dim].reshape(1, num_tokens, -1, self.rotary_dim)
+            k_rot = key[..., : self.rotary_dim].reshape(1, num_tokens, -1, self.rotary_dim)
         else:
-            q_rot = query.contiguous().view(1, num_tokens, -1, self.head_size)
-            k_rot = key.contiguous().view(1, num_tokens, -1, self.head_size)
+            q_rot = query.reshape(1, num_tokens, -1, self.head_size)
+            k_rot = key.reshape(1, num_tokens, -1, self.head_size)
 
         # `npu_apply_rotary_pos_emb` only supports rotary_dim 64 or 128.
         use_npu_apply = self.rotary_dim in (64, 128)
 
         if use_npu_apply:
-            q_rot, k_rot = torch_npu.npu_apply_rotary_pos_emb(q_rot, k_rot, cos, sin, rotary_mode=rotary_mode)
+            q_rot, k_rot = torch.ops.vllm.npu_apply_rotary_pos_emb_310p(q_rot, k_rot, cos, sin, rotary_mode)
         else:
             q_rot, k_rot = _apply_rotary_mrope_torch(q_rot, k_rot, cos, sin, self.is_neox_style)
 
