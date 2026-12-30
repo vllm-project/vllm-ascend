@@ -14,7 +14,6 @@ from vllm.model_executor.model_loader.reload.inplace import reload_weights
 from vllm_ascend.attention.gdn import _refresh_recurrent_gate_bias
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.worker import NPUWorker
 
 
@@ -22,10 +21,8 @@ def _init_update_state(worker):
     worker._weight_update_active = True
     worker._static_kernel_runtime_initialized = False
     worker._weight_update_is_draft = False
-    if vllm_version_is("0.36.0"):
-        worker._incomplete_weight_updates = set()
-    else:
-        worker._weight_update_states = {}
+    worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.vllm_config = SimpleNamespace(
