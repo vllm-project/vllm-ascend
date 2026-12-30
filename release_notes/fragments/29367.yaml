@@ -1,0 +1,9 @@
+pr: 29367
+entries:
+  - category: performance
+    text: >-
+      Qwen4 W4A8 decode on Ascend A3 can gather the two expert outputs
+      together and overlap shared expert computation with routed experts.
+      On one A3 running Qwen4-35B-A3B with TP2, EP2, MTP3, MC2 and prefix
+      caching disabled, output throughput rose 1.68% for 512-token
+      generations with staggered arrivals at concurrency 1, 2 and 4.
