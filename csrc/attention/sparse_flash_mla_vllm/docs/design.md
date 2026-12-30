@@ -1,6 +1,6 @@
 # SparseFlashMlaVllm 算子设计与开发指南
 
-本文面向第一次接触该算子的开发者，按“计算什么 → 怎样分工 → 数据放在哪里 → 怎样执行 → 怎样验证”的顺序介绍当前仓库实现。范围为 `attention/sparse_flash_mla_vllm`，并追踪配套 `sparse_flash_mla_metadata` 的任务切分。文中数值来自当前源码，不是适用于所有 MLA 算子的通用参数。
+本文面向第一次接触该算子的开发者，按“计算什么 → 怎样分工 → 数据放在哪里 → 怎样执行 → 怎样验证”的顺序介绍当前仓库实现。范围为 `attention/sparse_flash_mla_vllm`，并追踪配套 `sparse_flash_mla_metadata_vllm` 的任务切分。文中数值来自当前源码，不是适用于所有 MLA 算子的通用参数。
 
 建议先读第 1～3 节建立概念，再结合第 4～6 节读 Kernel。接口完整约束见 [README](../README.md) 和 [aclnn 接口说明](aclnnSparseFlashMlaVllm.md)。本文区分公开接口约束与内部模板分支；存在模板不代表任意输入组合都能通过校验。
 
@@ -146,9 +146,9 @@ arch35 在 `G>64` 时开启 `SPLIT_G`：一对 AIC 处理相同 query 的两部�
 
 ### 3.3 Metadata 决定实际任务区间
 
-调用链：`SparseFlashMlaMetadata → metadata Tensor → SparseFlashMlaVllm`。前置算子使用实际长度、窗口、稀疏容量等构建任务，主算子不能只凭 Q/KV shape 还原这些任务。
+调用链：`SparseFlashMlaMetadataVllm → metadata Tensor → SparseFlashMlaVllm`。前置算子使用实际长度、窗口、稀疏容量等构建任务，主算子不能只凭 Q/KV shape 还原这些任务。
 
-[Metadata 实现](../../sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp) 的 `BalanceSchedule` 依次执行：`CalcSplitInfo → CalcCostInfo → CalcSplitPlan → SplitFD → GenMetadata`。分配内部包含按 batch、按行、按 S2 block 分配的路径；使用 ori/cmp 成本及尾块信息，而非简单平均分 batch。必要时一行的 S2 工作跨多个核，产生 FD（Flash Decode）归约任务。
+[Metadata 实现](../../sparse_flash_mla_metadata_vllm/op_kernel_aicpu/sparse_flash_mla_metadata_vllm_aicpu.cpp) 的 `BalanceSchedule` 依次执行：`CalcSplitInfo → CalcCostInfo → CalcSplitPlan → SplitFD → GenMetadata`。分配内部包含按 batch、按行、按 S2 block 分配的路径；使用 ori/cmp 成本及尾块信息，而非简单平均分 batch。必要时一行的 S2 工作跨多个核，产生 FD（Flash Decode）归约任务。
 
 metadata 为固定 `[1024]` 的 INT32 Tensor，即 4096 字节。当前协议容纳 36 组 FA 记录和 72 组 FD 记录，实际占用 `36*9+72*8=900` 个元素，剩余空间不应自行定义用途。
 
@@ -348,7 +348,7 @@ arch35 主循环完成后，AIV 经同步再按 FD metadata 执行 `ProcessFlash
 | 1 | [README](../README.md)、[InferShape](../op_host/sparse_flash_mla_vllm_infershape.cpp) | 支持哪些输入，输出如何排列？ |
 | 2 | [Golden](https://gitcode.com/cann/ops-transformer/blob/master/csrc/attention/sparse_flash_mla_vllm/tests/pytest/sparse_flash_mla_vllm_golden.py) | 选择、mask、sink、LSE 的数学语义是什么？ |
 | 3 | [Host tiling](../op_host/sparse_flash_mla_vllm_tiling.cpp)、[tiling 结构](../op_host/sparse_flash_mla_vllm_tiling.h) | 哪个分支，哪些字段和 workspace？ |
-| 4 | [Metadata](../../sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp) | 任务游标、负载和 FD 如何生成？ |
+| 4 | [Metadata](../../sparse_flash_mla_metadata_vllm/op_kernel_aicpu/sparse_flash_mla_metadata_vllm_aicpu.cpp) | 任务游标、负载和 FD 如何生成？ |
 | 5 | [Kernel 入口](../op_kernel/sparse_flash_mla_vllm.cpp) | 实际实例化哪个模板？ |
 | 6 | [arch35 CSA](../op_kernel/arch35/sparse_flash_mla_vllm_csa_kernel_arch35.h)、[SWA](../op_kernel/arch35/sparse_flash_mla_vllm_swa_kernel_arch35.h) | Init/ProcessMainLoop 如何调度？ |
 | 7 | [arch22 CSA](../op_kernel/arch22/sparse_flash_mla_vllm_csa_kernel.h)、[SWA](../op_kernel/arch22/sparse_flash_mla_vllm_swa_kernel.h) | GM 中转与旧架构流水有何差异？ |

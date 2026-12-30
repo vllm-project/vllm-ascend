@@ -4,42 +4,15 @@
 #include "aclnn_gmm_swiglu_oai_mx_quant.h"
 #include "aclnn_kernels/common/op_error_check.h"
 #include "aclnn_kernels/contiguous.h"
-#include "level0/fill.h"
 #include "opdev/make_op_executor.h"
 #include "opdev/op_def.h"
 #include "opdev/op_dfx.h"
 #include "opdev/op_executor.h"
+#include "opdev/tensor_view_utils.h"
 
 #include <initializer_list>
 
 using namespace op;
-
-namespace {
-aclTensor* AllocZeroedScale(const op::Shape& shape, aclOpExecutor* executor) {
-  const auto dims = op::ToShapeVector(shape);
-  const auto* shapeArray = executor->AllocIntArray(dims.data(), dims.size());
-  const auto* zero = executor->AllocScalar(0);
-  if (shapeArray == nullptr || zero == nullptr) {
-    return nullptr;
-  }
-  const auto* dimsTensor = executor->ConvertToTensor(shapeArray, DataType::DT_INT64);
-  const auto* zeroByte = executor->ConvertToTensor(zero, DataType::DT_UINT8);
-  if (dimsTensor == nullptr || zeroByte == nullptr) {
-    return nullptr;
-  }
-  // E8M0's zero sentinel is a raw byte, so fill the backing buffer as UINT8.
-  const auto* filled = l0op::Fill(dimsTensor, zeroByte, shapeArray, executor);
-  if (filled == nullptr) {
-    return nullptr;
-  }
-  auto* scale = executor->CreateView(filled, filled->GetViewShape(), filled->GetViewOffset());
-  if (scale != nullptr) {
-    scale->SetDataType(DataType::DT_FLOAT8_E8M0);
-    scale->SetOriginalShape(shape);
-  }
-  return scale;
-}
-}  // namespace
 
 namespace l0op {
 OP_TYPE_REGISTER(GmmSwigluOaiMxQuant);
@@ -65,12 +38,21 @@ aclnnStatus aclnnGmmSwigluOaiMxQuantGetWorkspaceSize(const aclTensor* x, const a
   if (!x || !xScale || !groupList || !weight || !weightScale || !y || !yScale || !workspaceSize || !executor) {
     return ACLNN_ERR_PARAM_NULLPTR;
   }
-  if (weight->Size() != 1 || weightScale->Size() != 1 || !(*weight)[0] || !(*weightScale)[0]) {
+  if (groupList->GetViewShape().GetDimNum() != 1 || weight->Size() == 0 || weight->Size() != weightScale->Size() ||
+      (weight->Size() != 1 && weight->Size() != static_cast<size_t>(groupList->GetViewShape().GetDim(0)))) {
     return ACLNN_ERR_PARAM_INVALID;
   }
   // The launcher uses origin dimensions and NZ storage dimensions separately.
-  const std::initializer_list<const aclTensor*> tensors{x, xScale, groupList, (*weight)[0], (*weightScale)[0],
-                                                        y, yScale};
+  for (size_t i = 0; i < weight->Size(); ++i) {
+    const auto* w = (*weight)[i];
+    const auto* scale = (*weightScale)[i];
+    if (!w || !scale || w->GetDataType() != x->GetDataType() || scale->GetDataType() != DataType::DT_FLOAT8_E8M0) {
+      return ACLNN_ERR_PARAM_INVALID;
+    }
+    w->SetOriginalShape(w->GetViewShape());
+    scale->SetOriginalShape(scale->GetViewShape());
+  }
+  const std::initializer_list<const aclTensor*> tensors{x, xScale, groupList, y, yScale};
   for (const auto* tensor : tensors) {
     tensor->SetOriginalShape(tensor->GetViewShape());
   }
@@ -82,9 +64,14 @@ aclnnStatus aclnnGmmSwigluOaiMxQuantGetWorkspaceSize(const aclTensor* x, const a
   if (!handle.get()) {
     return ACLNN_ERR_INNER_CREATE_EXECUTOR;
   }
-  auto* scale = AllocZeroedScale(yScale->GetViewShape(), handle.get());
-  if (scale == nullptr) {
-    return ACLNN_ERR_INNER_NULLPTR;
+  aclTensor* scale = yScale;
+  const bool needViewCopy = !op::IsContiguous(yScale) || yScale->GetViewOffset() != 0;
+  if (needViewCopy) {
+    scale = handle->AllocTensor(yScale->GetViewShape(), yScale->GetDataType());
+    if (scale == nullptr) {
+      return ACLNN_ERR_INNER_NULLPTR;
+    }
+    scale->SetOriginalShape(yScale->GetViewShape());
   }
   const auto status = l0op::LaunchGmmSwigluOaiMxQuant(x, xScale, groupList, weight, weightScale, groupListType,
                                                          static_cast<float>(clampLimit), static_cast<float>(gluAlpha),
@@ -93,7 +80,7 @@ aclnnStatus aclnnGmmSwigluOaiMxQuantGetWorkspaceSize(const aclTensor* x, const a
   if (status != ACLNN_SUCCESS) {
     return status;
   }
-  if (l0op::ViewCopy(scale, yScale, handle.get()) == nullptr) {
+  if (needViewCopy && l0op::ViewCopy(scale, yScale, handle.get()) == nullptr) {
     return ACLNN_ERR_INNER_NULLPTR;
   }
   *workspaceSize = handle->GetWorkspaceSize();

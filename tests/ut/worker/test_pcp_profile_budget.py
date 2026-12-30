@@ -11,7 +11,7 @@ from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 from vllm_ascend.ascend_forward_context import MoECommType
-from vllm_ascend.utils import get_pcp_profile_num_tokens
+from vllm_ascend.utils import get_pcp_profile_num_tokens, vllm_version_is
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
@@ -32,6 +32,7 @@ def make_runner(tokens=16384, pcp=16, requests=64, query=4, method="mtp", dcp=1)
         max_num_new_slots_for_drafting=0,
     )
     runner.vllm_config.speculative_config = runner.speculative_config
+    runner.num_speculative_steps = runner.speculative_config.num_speculative_tokens
     runner.speculator = None  # Non-last PP stages have no local drafter.
     return runner
 
@@ -194,15 +195,13 @@ def test_budget_covers_actual_pcp_partitions(pcp, requests, query, lens, prefill
     manager.pcp_world_size = pcp
     manager.dcp_world_size = dcp
     manager.shard_decode_requests = shard_decode
-    per_rank_tokens = [
-        sum(
-            count
-            for _, _, count in manager._iter_rank_chunks(
-                rank, np.array(lens, dtype=np.int64), np.array(prefills, dtype=np.bool_)
-            )
-        )
-        for rank in range(pcp)
-    ]
+    lengths = np.array(lens, dtype=np.int64)
+    is_prefilling = np.array(prefills, dtype=np.bool_)
+    if vllm_version_is("0.36.0"):
+        chunks = [manager._iter_rank_chunks(rank, lengths, is_prefilling) for rank in range(pcp)]
+    else:
+        chunks = manager._partition_queries(lengths, is_prefilling)
+    per_rank_tokens = [sum(count for _, _, count in rank) for rank in chunks]
     budget = get_pcp_profile_num_tokens(runner.vllm_config, runner.max_num_tokens, runner.max_num_reqs)
     assert max(per_rank_tokens) <= budget <= runner.max_num_tokens
     if requests == 2:

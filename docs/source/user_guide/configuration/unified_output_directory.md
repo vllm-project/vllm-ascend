@@ -15,7 +15,7 @@ Set these variables in the existing launcher before it starts the relevant proce
 | | FX graph dump directory override | `VLLM_DEBUG_DUMP_PATH` | `/root/ascend/log/debug/fx` |
 | **Ascend / CANN** | [Working directory](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/maintenref/envvar/envref_07_0007.html), including logs | `ASCEND_WORK_PATH` | `/root/ascend/log/cann/work` |
 | | [Cache directory](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/maintenref/envvar/envref_07_0006.html) | `ASCEND_CACHE_PATH` | `/root/ascend/log/cann/cache` |
-| **PyTorch / torch_npu** | [Inductor compilation cache](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_configuration_tutorial.html) | `TORCHINDUCTOR_CACHE_DIR` | `/root/ascend/log/cann/torchinductor` |
+| **PyTorch / TorchNPU** | [Inductor compilation cache](https://docs.pytorch.org/tutorials/recipes/torch_compile_caching_configuration_tutorial.html) | `TORCHINDUCTOR_CACHE_DIR` | `/root/ascend/log/cann/torchinductor` |
 | **Triton Ascend** | [Base directory](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/environment_variable_and_compiler_options_reference.md) | `TRITON_HOME` | `/root/ascend/log/triton` |
 | | Compilation cache override | `TRITON_CACHE_DIR` | `/root/ascend/log/cache/triton` |
 
@@ -30,12 +30,13 @@ Add the fields below to the JSON objects passed to the listed flags in your exis
 | Service log files | `--additional-config` | `ascend_log_path` | `/root/ascend/log/vllm_ascend` |
 | Watchdog stack dumps | `--watchdog-config` | `dump_dir` | `/root/ascend/log/watchdog` |
 | Runtime Guard configuration file | `--additional-config` | `runtime_config_path` | `/root/ascend/log/runtime/config/runtime_config.json` |
-| [Runtime Guard incident reports](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_report_dir` | `/root/ascend/log/runtime/report` |
-| [Runtime Guard KV cache dumps](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_dump_dir` | `/root/ascend/log/runtime/kv_cache` |
+| [Runtime Guard](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_report_dir` | `/root/ascend/log/runtime/report` |
+| [Runtime Guard](../feature_guide/runtime_guard.md) | `--additional-config` | `runtime_dump_dir` | `/root/ascend/log/runtime/kv_cache` |
 | [msprobe capture configuration file](../../developer_guide/performance_and_debug/msprobe_guide.md) | `--additional-config` | `dump_config_path` | `/root/ascend/log/msprobe/config.json` |
 | FX graph dumps | `--compilation-config` | `debug_dump_path` | `/root/ascend/log/debug/fx` |
 | [Ascend PyTorch profiler traces](../../developer_guide/performance_and_debug/service_profiling_guide.md#ascend-pytorch-profiler) | `--profiler-config` | `profiler`, `torch_profiler_dir` | `"torch"`, `"/root/ascend/log/profiler/torch"`, respectively |
 
+- **Service log files** go to `ascend_log_path` (default `~/ascend/log/vllm_ascend`) as `vllm_ascend_{YYYYmmdd_HHMMSS}_{pid}.log` when `ascend_log_config.config_enabled` is `false` (the default). The default keeps the existing writer: the sink is always on, inherits the console level, and rotates at 20 MiB into `_002`, `_003`, and later segments. Set `config_enabled` to `true` to configure the sink from `ascend_log_config.file` (`enable`, `path`, `level`, `max_bytes`, and `backup_count`), which writes to the same file name pattern and rotates into standard `.1` through `.N` backups; `ascend_log_path` then no longer applies. Configure file logging only through `--additional-config`, not with an environment variable. For example: `'{"ascend_log_config":{"config_enabled":true,"file":{"path":"/root/ascend/log/vllm_ascend","level":"INFO","max_bytes":20971520,"backup_count":10}}}'`. When `config_enabled` is `true`, `file.level` applies only to the file and does not change the console level, and `{"config_enabled":true,"file":{"enable":false}}` turns the sink off before any file is created. Keep the log path on local disk.
 - **Watchdog** works on builds that list `--watchdog-config` in `vllm serve --help=all`. Setting `dump_dir` enables stack dumps on timeout. See the [vLLM CLI reference](https://docs.vllm.ai/en/latest/cli/serve/#watchdog-config).
 - **msprobe** writes capture results to `dump_path` in the msprobe JSON file. Set that field to `/root/ascend/log/msprobe/dump`.
 - **FX graph dumps** follow `VLLM_DEBUG_DUMP_PATH` if that environment variable is set.

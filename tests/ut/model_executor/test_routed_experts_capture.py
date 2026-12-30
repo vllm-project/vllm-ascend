@@ -41,10 +41,16 @@ def capture_runtime(tmp_path, monkeypatch):
     ).save_pretrained(tmp_path)
     monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
     monkeypatch.setattr("vllm.model_executor.layers.fused_moe.routed_experts_capturer.current_platform", CpuPlatform())
-    config = VllmConfig(
-        model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32, skip_tokenizer_init=True),
-        device_config=DeviceConfig(device="cpu"),
-    )
+    # Inspect the real model in the same CPU runtime as the routing test.
+    from vllm.model_executor.models.mixtral import MixtralForCausalLM
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    with patch.dict(ModelRegistry.models):
+        ModelRegistry.register_model("MixtralForCausalLM", MixtralForCausalLM)
+        config = VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32, skip_tokenizer_init=True),
+            device_config=DeviceConfig(device="cpu"),
+        )
     moe_config = FusedMoEConfig(
         num_experts=64,
         experts_per_token=2,
@@ -65,8 +71,12 @@ def capture_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(routed_experts_capture, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(prepare_finalize, "get_tensor_model_parallel_world_size", lambda: tp_group.world_size)
     monkeypatch.setattr(prepare_finalize, "get_tensor_model_parallel_rank", lambda: tp_group.rank_in_group)
+
     # No expert kernels or NPU communication objects are needed for capture.
-    monkeypatch.setattr(fused_moe, "setup_moe_comm_method", lambda _: None)
+    def setup_moe_comm_method_for_capture(config, _quant_type, *, packed_weights):
+        config.deepgemm_mega_moe = False
+
+    monkeypatch.setattr(fused_moe, "setup_moe_comm_method", setup_moe_comm_method_for_capture)
     monkeypatch.setattr(fused_moe, "get_moe_comm_method", lambda *args: None)
     experts = SimpleNamespace(quant_type=QuantType.NONE, quant_method=SimpleNamespace(is_monolithic=False))
     with set_current_vllm_config(config):

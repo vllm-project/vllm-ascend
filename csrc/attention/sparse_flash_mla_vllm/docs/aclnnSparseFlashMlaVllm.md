@@ -25,14 +25,14 @@
 
 - 接口功能：
 
-  `aclnnSparseFlashMlaVllm`算子实现基于共享KV（Key=Value）的稀疏注意力计算，支持SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）三类Attention计算场景。该算子适用于大语言模型训练、推理场景，通过滑动窗口和KV压缩机制大幅降低长序列注意力计算的开销。调用时需要使用`aclnnSparseFlashMlaMetadata`生成的任务列表`metadata`。
+  `aclnnSparseFlashMlaVllm`算子实现基于共享KV（Key=Value）的稀疏注意力计算，支持SWA（Sliding Window Attention）、CSA（Compressed Sparse Attention）、HCA（Heavily Compressed Attention）三类Attention计算场景。该算子适用于大语言模型训练、推理场景，通过滑动窗口和KV压缩机制大幅降低长序列注意力计算的开销。调用时需要使用`aclnnSparseFlashMlaMetadataVllm`生成的任务列表`metadata`。
 
   **该算子不建议单独使用，建议与aclnnSparseFlashMlaVllm算子配合使用，形成完整的工作流。**
 
   典型调用流程如下：
 
   1. 准备`q`、`ori_kv`、`cmp_kv`、序列长度、`block table`、`sinks`等输入。
-  2. 调用`aclnnSparseFlashMlaMetadata`生成`metadata`。
+  2. 调用`aclnnSparseFlashMlaMetadataVllm`生成`metadata`。
   3. 调用`aclnnSparseFlashMlaVllm`，将上一步得到的`metadata`传入主算子。
 
 - 计算公式：
@@ -371,8 +371,8 @@ aclnnStatus aclnnSparseFlashMlaVllm(
     <tr>
       <td>metadataOptional（aclTensor*）</td>
       <td>输入</td>
-      <td>AICPU算子aclnnSparseFlashMlaMetadata的分核结果。</td>
-      <td>必须传入。由aclnnSparseFlashMlaMetadata算子生成。</td>
+      <td>AICPU算子aclnnSparseFlashMlaMetadataVllm的分核结果。</td>
+      <td>必须传入。由aclnnSparseFlashMlaMetadataVllm算子生成。</td>
       <td>INT32</td>
       <td>ND</td>
       <td>(1024,)</td>
@@ -692,8 +692,8 @@ aclnnStatus aclnnSparseFlashMlaVllm(
     - SWA稀疏ori_kv场景仅支持SWA模板，仅传入`oriKvOptional`，同时传入`oriSparseIndicesOptional`和`oriTopkLengthOptional`；配套Metadata接口的`oriTopk`为oriSparseIndicesOptional最后一维K，`oriMaskMode`为0/3/4，`oriWinLeft`和`oriWinRight`仅在`oriMaskMode`为4时取非负数，且`cmpKvOptional`不传入。
     - SWA稀疏ori_kv场景下，`oriTopkLengthOptional`的元素表示实际有效索引条目数，取值应在[0, K]范围内。对每个q token和KV head，`oriSparseIndicesOptional`的[0, oriTopkLengthOptional)区间为左对齐的有效索引条目，[oriTopkLengthOptional, K)区间为无效或填充条目，建议填-1；其他场景`oriTopkLengthOptional`传入nullptr或空Tensor。
     - 除`cmpTopkLengthOptional`等预留输入可传入nullptr或空Tensor外，其余已传入Tensor不支持为空。
-    - `metadataOptional`参数必须传入，由`aclnnSparseFlashMlaMetadata`算子生成，shape固定为(1024,)。
-    - `cmpResidualKvOptional`为主算子和`aclnnSparseFlashMlaMetadata`的可选入参；传入后用于按`cmp_len * cmpRatio + residual`恢复cmp侧mask使用的压缩前长度。
+    - `metadataOptional`参数必须传入，由`aclnnSparseFlashMlaMetadataVllm`算子生成，shape固定为(1024,)。
+    - `cmpResidualKvOptional`为主算子和`aclnnSparseFlashMlaMetadataVllm`的可选入参；传入后用于按`cmp_len * cmpRatio + residual`恢复cmp侧mask使用的压缩前长度。
 
 - 三种Attention场景输入要求
 
@@ -719,7 +719,7 @@ aclnnStatus aclnnSparseFlashMlaVllm(
 ```c++
 /*!
  * \file test_aclnn_sparse_flash_mla_vllm.cpp
- * \brief SparseFlashMlaVllm + SparseFlashMlaMetadata 算子调用示例（CSA）
+ * \brief SparseFlashMlaVllm + SparseFlashMlaMetadataVllm 算子调用示例（CSA）
  */
 
 #include <algorithm>
@@ -732,7 +732,7 @@ aclnnStatus aclnnSparseFlashMlaVllm(
 #include <vector>
 #include "acl/acl.h"
 #include "aclnnop/aclnn_sparse_flash_mla_vllm.h"
-#include "aclnnop/aclnn_sparse_flash_mla_metadata.h"
+#include "aclnnop/aclnn_sparse_flash_mla_metadata_vllm.h"
 
 #define CHECK_RET(cond, return_expr) \
   do {                               \
@@ -1020,7 +1020,7 @@ int main()
   aclOpExecutor* metadataExecutor = nullptr;
 
   // 3. 调用CANN算子库API，需要修改为具体的Api名称
-  ret = aclnnSparseFlashMlaMetadataGetWorkspaceSize(
+  ret = aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize(
       cuSeqLensQ, cuSeqLensOriKv, cuSeqLensCmpKv,
       seqUsedQ, seqUsedOriKv,
       seqUsedCmpKv, cmpResidualKv, nullptr, nullptr,
@@ -1033,7 +1033,7 @@ int main()
       metadata,
       &metadataWorkspaceSize, &metadataExecutor);
   CHECK_RET(ret == ACL_SUCCESS,
-            LOG_PRINT("aclnnSparseFlashMlaMetadataGetWorkspaceSize failed. ERROR: %d\n", ret); return ret);
+            LOG_PRINT("aclnnSparseFlashMlaMetadataVllmGetWorkspaceSize failed. ERROR: %d\n", ret); return ret);
 
   void* metadataWorkspaceAddr = nullptr;
   if (metadataWorkspaceSize > 0) {
@@ -1041,8 +1041,8 @@ int main()
     CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("allocate metadata workspace failed. ERROR: %d\n", ret); return ret);
   }
 
-  ret = aclnnSparseFlashMlaMetadata(metadataWorkspaceAddr, metadataWorkspaceSize, metadataExecutor, stream);
-  CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnSparseFlashMlaMetadata failed. ERROR: %d\n", ret); return ret);
+  ret = aclnnSparseFlashMlaMetadataVllm(metadataWorkspaceAddr, metadataWorkspaceSize, metadataExecutor, stream);
+  CHECK_RET(ret == ACL_SUCCESS, LOG_PRINT("aclnnSparseFlashMlaMetadataVllm failed. ERROR: %d\n", ret); return ret);
 
   // 4. （固定写法）同步等待任务执行结束
   ret = aclrtSynchronizeStream(stream);

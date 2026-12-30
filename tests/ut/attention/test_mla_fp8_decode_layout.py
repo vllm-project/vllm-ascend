@@ -64,7 +64,6 @@ def _make_decode(monkeypatch, num_tokens, speculative, quantization, num_heads, 
     impl.kv_lora_rank = LATENT_DIM
     impl.qk_rope_head_dim = ROPE_DIM
     impl.v_head_dim = VALUE_DIM
-    impl.enable_kv_nz = False
     impl.sliding_window = None
     impl.fa_quant_layer = quantization != "bf16"
     impl.support_fp8_attention = quantization != "int8"

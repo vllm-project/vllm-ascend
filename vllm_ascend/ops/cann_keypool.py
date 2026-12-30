@@ -46,6 +46,7 @@ def pool_key_indexer_nonempty(
     layout_q="TND",
     layout_k="PA_BBND",
     mask_mode=3,
+    return_value=False,
 ):
     """Keep CANN's TND indexer out of its unsafe zero-work paths.
 
@@ -75,5 +76,6 @@ def pool_key_indexer_nonempty(
         topk=topk,
         pool_size=pool_size,
         mask_mode=mask_mode,
+        **({"return_value": True} if return_value else {}),
     )
-    return indices[:tokens], values
+    return indices[:tokens], values[:tokens] if return_value else values

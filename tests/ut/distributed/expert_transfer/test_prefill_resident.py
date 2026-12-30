@@ -30,7 +30,8 @@ def test_full_pool_uses_current_residents_and_reuses_unchanged_layer(
     transfer = Mock(wraps=TorchExpertTransfer.copy_experts)
     monkeypatch.setattr(TorchExpertTransfer, "copy_experts", transfer)
 
-    result = manager.full_pool.load_layer(binding)
+    result, host_loads = manager.full_pool.load_layer(binding)
+    assert host_loads == 4
     assert transfer.call_args.args[3] == ((0, 0), (2, 2), (3, 3), (5, 5))
     assert transfer.call_args.kwargs["resident_loads"] == ((0, 4), (1, 1))
     for name in expected:
@@ -40,11 +41,13 @@ def test_full_pool_uses_current_residents_and_reuses_unchanged_layer(
     slots, loads = binding.plan_expert_loads({2, 5})
     binding.load_resident(slots, loads)
     transfer.reset_mock()
-    manager.full_pool.load_layer(binding)
+    reused, host_loads = manager.full_pool.load_layer(binding)
+    assert reused is result and host_loads == 0
     transfer.assert_not_called()
     manager.full_pool.load_layer(second._expert_offload_binding)
     transfer.reset_mock()
-    manager.full_pool.load_layer(binding)
+    reused, host_loads = manager.full_pool.load_layer(binding)
+    assert reused is result and host_loads == 0
     transfer.assert_not_called()
     # The third layer reuses the first buffer and forces a reload of current residents.
     manager.full_pool.load_layer(third._expert_offload_binding)
@@ -84,7 +87,8 @@ def test_full_pool_copies_physical_bytes_only_for_missing_experts(
     binding.slot_to_expert = resident_ids
     native_runtime.calls.clear()
 
-    result = manager.full_pool.load_layer(binding)
+    result, host_loads = manager.full_pool.load_layer(binding)
+    assert host_loads == 69
     copies = native_runtime.calls[:-1]
     components = len(binding.adapter.output_names)
     # Cover chunk boundaries, reordered residents, and contiguous copy merging.
@@ -127,7 +131,8 @@ def test_graph_residency_is_fenced_once_across_layer_loads(
     manager.run_fullgraph(lambda: None)
     manager.has_prefill = True
     for binding, weights in zip(bindings, expected):
-        actual = manager.full_pool.load_layer(binding)
+        actual, host_loads = manager.full_pool.load_layer(binding)
+        assert host_loads == 4
         for name in weights:
             torch.testing.assert_close(actual[name].float(), weights[name].float())
     native_runtime.npu.synchronize.assert_called_once_with(bindings[0].device)
@@ -176,7 +181,8 @@ def test_failed_prefill_transfer_invalidates_previous_owner(
     assert manager.full_pool.owners[1] is bindings[1]
     assert native_runtime.calls[-1] == "sync"
     monkeypatch.setattr(acl.rt, "memcpy_async", original_copy)
-    result = manager.full_pool.load_layer(bindings[0])
+    result, host_loads = manager.full_pool.load_layer(bindings[0])
+    assert host_loads == 4
     assert manager.full_pool.owners[0] is bindings[0]
     for name in expected:
         torch.testing.assert_close(result[name].float(), expected[name].float())

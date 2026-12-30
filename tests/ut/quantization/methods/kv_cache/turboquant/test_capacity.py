@@ -126,11 +126,22 @@ def test_tq_planner_detects_pipeline_rank_without_c4():
 
 
 def test_tq_planner_ignores_unmaterialized_groups():
-    c128_group = cache.group_specs([mixed_specs(tq=True)[1]])[0]
-    baseline_group = cache.group_specs([mixed_specs(tq=False)[1]])[0]
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    tq_uniform, base_uniform = mixed_specs(tq=True)[1], mixed_specs(tq=False)[1]
+    c128_spec = next(iter(tq_uniform.kv_cache_specs.values()))
+    base_spec = next(iter(base_uniform.kv_cache_specs.values()))
+    c128_group = cache.group_specs([tq_uniform])[0]
+    baseline_group = cache.group_specs([base_uniform])[0]
+    native_tq = KVCacheGroup.from_layers({"l1": FullAttentionManager.layer_config(c128_spec)})
+    native_base = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(base_spec)})
 
     assert cache.uses_turboquant_groups([None, c128_group, None])
     assert not cache.uses_turboquant_groups([None, baseline_group, None])
+    assert cache.uses_turboquant_groups([None, native_tq])
+    assert not cache.uses_turboquant_groups([None, native_base])
+    assert not cache.uses_turboquant_groups([native_base, native_tq.for_layers(set())])
 
 
 def test_c4_grouping_preserves_nonquantized_specs_and_state_padding():
@@ -164,7 +175,7 @@ def test_common_stride_uses_largest_group_without_page_bin_fragmentation():
 def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
     config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
         max_in_flight_tokens=8192,

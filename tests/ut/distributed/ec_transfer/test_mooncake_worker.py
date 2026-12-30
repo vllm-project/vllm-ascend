@@ -4,12 +4,12 @@ from dataclasses import replace
 from functools import partial
 from threading import Event, RLock
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
-from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
+from vllm.distributed.ec_transfer.ec_connector.mooncake.worker import _FanoutError
 
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
@@ -28,6 +28,14 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.worker import (
     AscendECMooncakeWorker,
     _resolve_ascend_config,
 )
+from vllm_ascend.utils import vllm_version_is
+
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
+else:
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import make_embedding_key
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import EmbeddingStoreError
 
 
 def _make_push(transfer_id: str, nbytes: int = 10) -> MagicMock:
@@ -57,7 +65,13 @@ def _make_writable_shard(
 def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker = object.__new__(AscendECMooncakeWorker)
     worker.is_producer = True
-    worker._store_config = ("namespace", 4, 1024, 256)
+    worker.is_consumer = False
+    if vllm_version_is("0.36.0"):
+        worker._store_config = ("namespace", 4, 1024, 256)
+    else:
+        worker._cleanup_executor = MagicMock()
+        worker._store_loader = None
+        worker._store_config = ("namespace", None, 1024, 256, "segment-a")
     worker._output_store = None
     worker._producer_memory = MagicMock()
     worker._producer_memory.capacity = 1024
@@ -125,6 +139,7 @@ def _make_vllm_config(producer=False):
 
     parallel_config = vllm_config.parallel_config
     parallel_config.tensor_parallel_size = 1
+    parallel_config.prefill_context_parallel_size = 1
     parallel_config.pipeline_parallel_size = 1
     parallel_config.data_parallel_size = 1
     parallel_config.data_parallel_index = 0
@@ -323,6 +338,7 @@ def test_resolve_ascend_config_rejects_incompatible_protocol_or_device(protocol,
 
 def test_bind_push_source_uses_npu_event():
     worker = object.__new__(AscendECMooncakeWorker)
+    worker.is_consumer = False
     worker._producer_pushes = MagicMock()
     tensor = MagicMock()
     tensor.device.type = "npu"
@@ -339,6 +355,25 @@ def test_bind_push_source_uses_npu_event():
     current_stream.assert_called_once_with(tensor.device)
     event.record.assert_called_once_with(stream)
     worker._producer_pushes.bind_source.assert_called_once_with("image-hash", tensor, event)
+
+    if not vllm_version_is("0.36.0"):
+        worker.is_consumer = True
+        worker._consumer_memory = MagicMock()
+        with (
+            patch.object(worker_module.torch.npu, "current_stream", return_value=stream),
+            patch.object(worker_module.torch.npu, "Event", return_value=event),
+        ):
+            worker._bind_push_source(tensor, "image-hash")
+        acquire = worker._producer_pushes.bind_source.call_args.args[3]
+        pool = worker._consumer_memory
+        pool.acquire_resident_lease.assert_not_called()
+        release = acquire()
+        pool.acquire_resident_lease.assert_called_once_with("image-hash", tensor)
+        pool.release_cached.assert_not_called()
+        release()
+        pool.release_cached.assert_called_once_with(pool.acquire_resident_lease.return_value)
+        pool.acquire_resident_lease.return_value = None
+        assert acquire() is None
 
 
 def _make_capacity_worker(capacity, independent):
@@ -511,7 +546,9 @@ def test_shutdown_drains_lookup_before_retiring_shared_lease(outcome):
                 assert pool._allocator._free == [(512, 512)]
             finally:
                 finish_lookup.set()
-            if outcome in ("fatal_error", "malformed"):
+            # Main treats lookup failures as recoverable because the lookup
+            # never borrows payload buffers. The lease still spans the lookup.
+            if vllm_version_is("0.36.0") and outcome in ("fatal_error", "malformed"):
                 with pytest.raises((RuntimeError, EmbeddingStoreError)):
                     closing.result(timeout=3)
                 assert pool._poisoned and client._unsafe_owners
@@ -520,6 +557,7 @@ def test_shutdown_drains_lookup_before_retiring_shared_lease(outcome):
                     client._check_healthy()
             else:
                 closing.result(timeout=3)
+                assert not client._unsafe_owners
                 assert not pool._poisoned
                 assert pool._allocator._free == [(0, 1024)]
                 assert backend._pending == {} and backend._pending_bytes == 0
@@ -844,7 +882,12 @@ def test_all_store_topologies_bind_fixed_pool_before_services(topology):
                 "fabric": ["prepare", "factory", "bind", "services"],
             }
             assert calls == expected[topology]
-            factory.assert_called_once_with(worker._producer_memory, worker._transfer, read_buffer_bytes=256)
+            factory.assert_called_once_with(
+                worker._producer_memory,
+                worker._transfer,
+                read_buffer_bytes=256,
+                preferred_segment=None if vllm_version_is("0.36.0") else "segment-a",
+            )
             assert worker._output_store is backend
         finally:
             del worker_module._PROCESS_LIFETIME_EC_OWNERS[retained:]
@@ -889,7 +932,7 @@ def test_store_shutdown_joins_memory_reclamation_callbacks_before_close():
     tensor.untyped_storage.return_value.nbytes.return_value = 128
     backend._step_candidates = {"first"}
     backend.save_output("first", tensor)
-    ticket = backend.prepare_saves(["first"]).get("first")
+    ticket = backend.claim_deferred_saves(["first"]).get("first")
     store_put = PreparedStorePut(ticket, [500], [10], [tensor])
     future = backend.submit_prepared_batch([store_put])
     retained = worker_module._PROCESS_LIFETIME_EC_OWNERS
@@ -937,6 +980,39 @@ def test_direct_get_submission_failure_restores_waiters():
     assert record.source_tensor is None
     assert record.batch_future is None
     assert "transfer" in manager._source_waiters["hash"]
+
+
+def test_direct_get_failed_refresh_only_notifies_the_affected_consumer():
+    worker = _make_lifecycle_worker()
+    worker._validate_push_source = MagicMock()
+    worker._cancel_reservations = MagicMock()
+    worker._abandon_pushes = MagicMock()
+    first, stale = _make_push("first"), _make_push("stale")
+    first.spec.consumer_zmq = "consumer-a"
+    stale.spec.consumer_zmq = "consumer-b"
+    worker._producer_pushes.resolve_reservations.side_effect = [
+        [_make_writable_shard("peer-a", 1000)],
+        [{"ready": False, "_received_at": -worker_module._RESERVATION_REFRESH_SECONDS}],
+    ]
+    if vllm_version_is("0.36.0"):
+        failure = _FanoutError(RuntimeError("refresh failed"), [])
+    else:
+        failure = _FanoutError(RuntimeError("refresh failed"), [], retryable_shards=["shard-b"])
+    worker._reserve_remote_many = MagicMock(return_value=[failure])
+
+    pushes = [first, stale]
+    with pytest.raises(worker_module.SafeP2PDeliveryError, match="refresh failed") as exc:
+        worker._push_batch(pushes, loaded_payloads={push.spec.mm_hash: push.source_tensor for push in pushes})
+
+    assert exc.value.__cause__ is failure
+    worker._producer_pushes.fail.assert_called_once_with(pushes, failure)
+    worker._abandon_pushes.assert_called_once_with(pushes)
+    if vllm_version_is("0.36.0"):
+        worker._control_client.request.assert_not_called()
+    else:
+        worker._control_client.request.assert_called_once_with(
+            "shard-b", {"op": "fail", "transfer_id": "stale", "mm_hash": "hash-stale", "error": "refresh failed"}
+        )
 
 
 def test_direct_get_batch_writes_multiple_payloads_in_one_native_call():
@@ -1090,6 +1166,10 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
     worker._async_store_get = MagicMock()
     worker._get_executor = MagicMock()
     order = []
+    if not vllm_version_is("0.36.0"):
+        parked = MagicMock()
+        worker._producer_pushes.abort_retries.return_value = [parked]
+        worker._release_preserved_reservations = MagicMock(side_effect=lambda record: order.append("release"))
 
     def finish_get():
         order.append("get")
@@ -1106,5 +1186,10 @@ def test_shutdown_keeps_direct_send_dependencies_alive_until_async_get_settles(f
             worker.close()
     else:
         worker.close()
-    assert order == ["get", "send"]
+    if vllm_version_is("0.36.0"):
+        assert order == ["get", "send"]
+    else:
+        assert order == ["get", "release", "send"]
+        worker._release_preserved_reservations.assert_called_once_with(parked)
+        worker._cleanup_executor.shutdown.assert_called_once_with(wait=True)
     worker._control_client.close.assert_called_once()

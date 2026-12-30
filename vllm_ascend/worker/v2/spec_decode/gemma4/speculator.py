@@ -79,14 +79,6 @@ class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator
             ),
         )
 
-    def _setup_gemma4_kv_sharing(
-        self,
-        model: nn.Module,
-        target_attn_layer_names: set[str],
-    ) -> None:
-        super()._setup_gemma4_kv_sharing(model, target_attn_layer_names)
-        self._sync_kv_sharing_target_to_impl(model)
-
     def _sync_kv_sharing_target_to_impl(self, draft_model: nn.Module) -> None:
         """Propagate the late-bound KV-sharing target onto the Ascend attention impls."""
         synced = 0

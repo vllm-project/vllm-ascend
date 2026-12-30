@@ -8,6 +8,7 @@ from functools import cache, lru_cache
 from importlib import import_module
 
 import numpy as np
+import numpy.typing as npt
 import torch
 
 from . import HEAD_DIM
@@ -74,7 +75,7 @@ class TurboQuantLatent:
         self._initialize_transforms(device)
 
     def _initialize_transforms(self, device):
-        h = np.ones((1, 1), dtype=np.float32)
+        h: npt.NDArray[np.float32] = np.ones((1, 1), dtype=np.float32)
         while h.shape[0] < HEAD_DIM:
             h = np.block([[h, h], [h, -h]])
         rng = np.random.default_rng(0)

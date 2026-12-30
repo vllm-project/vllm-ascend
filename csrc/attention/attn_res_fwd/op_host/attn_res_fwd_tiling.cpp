@@ -89,15 +89,16 @@ ge::graphStatus AttnResFwdTiling::GetPlatformInfo()
     return ge::GRAPH_SUCCESS;
 }
 
-ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfo()
+template <size_t OutputCount>
+ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfoImpl(const char *opType)
 {
-    fusedChain_ = std::strcmp(context_->GetNodeType(), "AttnResFwd") == 0;
+    fusedChain_ = std::strcmp(context_->GetNodeType(), opType) == 0;
     fuseAdd_ = fusedChain_;
-    OP_CHECK_IF(CheckContext() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid context."),
+    OP_CHECK_IF(CheckContext<OutputCount>() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid context."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(AnalyzeDtype() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid dtypes."),
+    OP_CHECK_IF(AnalyzeDtype<OutputCount>() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid dtypes."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(AnalyzeShapes() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid shapes."),
+    OP_CHECK_IF(AnalyzeShapes<OutputCount>() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid shapes."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(GetNormEps() != ge::GRAPH_SUCCESS, OP_LOGE(inputParams_.opName, "Invalid norm_eps attr."),
                 return ge::GRAPH_FAILED);
@@ -105,6 +106,13 @@ ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfo()
                 return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
+
+ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfo()
+{
+    return GetShapeAttrsInfoImpl<3>("AttnResFwd");
+}
+
+template ge::graphStatus AttnResFwdTiling::GetShapeAttrsInfoImpl<2>(const char *opType);
 
 uint32_t AttnResFwdTiling::CalcMaxResidentRows(uint32_t hiddenSize) const
 {
@@ -285,6 +293,7 @@ ge::graphStatus AttnResFwdTiling::PostTiling()
     return ge::GRAPH_SUCCESS;
 }
 
+template <size_t OutputCount>
 ge::graphStatus AttnResFwdTiling::CheckContext()
 {
     OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetInputShape(PREFIX_SUM_INDEX));
@@ -302,7 +311,7 @@ ge::graphStatus AttnResFwdTiling::CheckContext()
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetInputShape(index));
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetInputDesc(index));
         }
-        for (const size_t index : {size_t{1}, size_t{2}}) {
+        for (size_t index = 1; index < OutputCount; ++index) {
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetOutputShape(index));
             OP_CHECK_NULL_WITH_CONTEXT(context_, context_->GetOutputDesc(index));
         }
@@ -310,6 +319,7 @@ ge::graphStatus AttnResFwdTiling::CheckContext()
     return ge::GRAPH_SUCCESS;
 }
 
+template <size_t OutputCount>
 ge::graphStatus AttnResFwdTiling::AnalyzeDtype()
 {
     auto prefixDtype = context_->GetInputDesc(PREFIX_SUM_INDEX)->GetDataType();
@@ -332,13 +342,14 @@ ge::graphStatus AttnResFwdTiling::AnalyzeDtype()
         OP_CHECK_IF(context_->GetInputDesc(4)->GetDataType() != ge::DT_BF16 ||
                         context_->GetInputDesc(5)->GetDataType() != ge::DT_BF16 ||
                         context_->GetOutputDesc(1)->GetDataType() != ge::DT_BF16 ||
-                        context_->GetOutputDesc(2)->GetDataType() != ge::DT_BF16,
+                        (OutputCount == 3 && context_->GetOutputDesc(2)->GetDataType() != ge::DT_BF16),
                     OP_LOGE(context_->GetNodeName(), "Fused optional inputs and outputs must be BF16"),
                     return ge::GRAPH_FAILED);
     }
     return ge::GRAPH_SUCCESS;
 }
 
+template <size_t OutputCount>
 ge::graphStatus AttnResFwdTiling::AnalyzeShapes()
 {
     const auto &prefixShape = context_->GetInputShape(PREFIX_SUM_INDEX)->GetOriginShape();
@@ -415,7 +426,7 @@ ge::graphStatus AttnResFwdTiling::AnalyzeShapes()
                         OP_LOGE(context_->GetNodeName(), "output_norm shape must be [H]"),
                         return ge::GRAPH_FAILED);
         }
-        for (const size_t index : {size_t{0}, size_t{1}, size_t{2}}) {
+        for (size_t index = 0; index < OutputCount; ++index) {
             const auto &outputShape = context_->GetOutputShape(index)->GetOriginShape();
             OP_CHECK_IF(outputShape.GetDimNum() != 2 || outputShape.GetDim(0) != prefixShape.GetDim(0) ||
                             outputShape.GetDim(1) != prefixShape.GetDim(1),
