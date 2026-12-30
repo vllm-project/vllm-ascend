@@ -149,7 +149,9 @@ class PyHcclCommunicator:
             torch.npu.synchronize(self.device)
             self.hccl.hcclCommDestroy(self.comm)
 
-    def all_reduce(self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None) -> torch.Tensor:
+    def all_reduce(
+        self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None, *, inplace: bool = False
+    ) -> torch.Tensor:
         if self.disabled:
             return None
         if not self.available:
@@ -161,7 +163,7 @@ class PyHcclCommunicator:
             f"this hccl communicator is created to work on {self.device}, but the input tensor is on {in_tensor.device}"
         )
 
-        out_tensor = torch.empty_like(in_tensor)
+        out_tensor = in_tensor if inplace else torch.empty_like(in_tensor)
 
         if stream is None:
             stream = current_stream()

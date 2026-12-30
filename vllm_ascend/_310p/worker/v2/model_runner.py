@@ -240,9 +240,8 @@ class NPUModelRunner310V2(NPUModelRunner):
             or not torch.npu.is_current_stream_capturing()
         ):
             return None
-        out = x if inplace else torch.empty_like(x)
-        torch.ops._C_ascend._tp_all_reduce_310(x, out, self._decode_comm.comm.value)
-        return out
+        # Capture on the active graph stream, which can differ from the warmup stream.
+        return self._decode_comm.all_reduce(x, stream=torch.npu.current_stream(), inplace=inplace)
 
     def shutdown(self) -> None:
         try:

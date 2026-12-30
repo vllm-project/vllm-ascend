@@ -965,18 +965,14 @@ def test_stream_reduce_falls_back_outside_decode_range(rows):
 def test_stream_reduce_preserves_output_contract(monkeypatch, inplace):
     runner = SimpleNamespace(
         model_config=SimpleNamespace(get_hidden_size=lambda: 16),
-        _decode_comm=SimpleNamespace(comm=SimpleNamespace(value=7)),
+        _decode_comm=Mock(),
     )
     x = torch.ones(128, 16, dtype=torch.float16)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
 
-    def reduce(src, dst, handle):
-        assert handle == 7
-        dst.copy_(src * 2)
-
-    monkeypatch.setattr(torch.ops._C_ascend, "_tp_all_reduce_310", reduce, raising=False)
+    stream = object()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    runner._decode_comm.all_reduce.return_value = x if inplace else x.clone()
     out = NPUModelRunner310V2._stream_all_reduce(runner, x, inplace=inplace)
+    runner._decode_comm.all_reduce.assert_called_once_with(x, stream=stream, inplace=inplace)
     assert (out is x) == inplace
-    assert torch.all(out == 2)
-    if not inplace:
-        assert torch.all(x == 1)
