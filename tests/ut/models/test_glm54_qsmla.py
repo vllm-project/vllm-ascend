@@ -75,6 +75,101 @@ def test_window_pads_heads_preserves_offsets_and_propagates_launch_failure(batch
         qsmla.try_window(*args, 128)
 
 
+@pytest.fixture
+def pcp_layout(monkeypatch, batch):
+    # PCP16 rank 0 owns the first two and last one of 63 scheduled tokens.
+    # They share a request, but the second segment is not adjacent to the first.
+    group = NS(world_size=16, rank_in_group=0)
+    monkeypatch.setattr("vllm.distributed.get_pcp_group", lambda: group)
+    ranks = [[] for _ in range(group.world_size)]
+    ranks[0] = [
+        NS(global_batch_req_idx=0, global_batch_slice=slice(0, 2), rank_local_batch_slice=slice(0, 2)),
+        NS(global_batch_req_idx=0, global_batch_slice=slice(62, 63), rank_local_batch_slice=slice(2, 3)),
+    ]
+    global_batch = NS(
+        num_reqs=1, is_dummy=False, num_draft_tokens=0, query_start_loc_np=[0, 63], num_computed_tokens_np=[128]
+    )
+    config = NS(
+        model_config=NS(enforce_eager=True),
+        cache_config=NS(cache_dtype="int8"),
+        parallel_config=NS(prefill_context_parallel_size=16, decode_context_parallel_size=1),
+    )
+    common = NS(
+        pcp_context=NS(global_batch=global_batch, segments_by_rank=ranks),
+        num_reqs=2,
+        query_start_loc_cpu=torch.tensor([0, 2, 3], dtype=torch.int32),
+    )
+    meta = batch[4]
+    meta.pcp_partitioned = meta.pcp_has_global_prefill = True
+    meta.num_actual_tokens = 3
+    meta.query_start_loc = common.query_start_loc_cpu.clone()
+    meta.positions = torch.tensor([127, 128, 189])
+    # The CPU upper bounds certify the split. Only actual lengths go to the kernel.
+    meta.seq_lens_cpu = torch.tensor([130, 191], dtype=torch.int32)
+    meta.seq_lens = torch.tensor([129, 190], dtype=torch.int32)
+    meta.block_table = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    return config, common, meta
+
+
+def test_pcp_window_keeps_disjoint_segments_and_actual_lengths(batch, pcp_layout):
+    q, rope, pages, slots, _, op = batch
+    config, common, main = pcp_layout
+    local = NS(**vars(main))
+    local.block_table = torch.tensor([[2, 3], [2, 3]], dtype=torch.int32)
+    local.seq_lens = main.seq_lens.clone()
+    for metadata in (main, local):
+        metadata.pcp_window_layout = qsmla.pcp_window_layout(config, common, metadata)
+    impl = NS(scale=0.125, sfa_qsfa_tile_size=128)
+    result = qsmla.try_window(impl, q, rope, slots, pages, pages, main, local, 128)
+    torch.testing.assert_close(result, q)
+    op.assert_called_once()
+    _, _, _, window_table, main_table, _, window_lens, main_lens = op.call_args.args
+    assert window_table is local.block_table and main_table is main.block_table
+    assert window_lens is local.seq_lens and main_lens is main.seq_lens
+    assert op.call_args.kwargs["cu_seqlens_q"] is main.query_start_loc
+    assert not op.call_args.kwargs["return_softmax_lse"]
+
+
+@pytest.mark.parametrize("reason", ["missing", "offset", "bound", "graph", "dcp", "draft", "pcp", "dtype", "empty"])
+def test_pcp_window_rejects_unverified_layout(pcp_layout, reason):
+    config, common, meta = pcp_layout
+    if reason == "missing":
+        common.pcp_context.segments_by_rank = None
+    elif reason == "offset":
+        common.query_start_loc_cpu[1] = 1
+    elif reason == "bound":
+        meta.seq_lens_cpu[0] += 1
+    elif reason == "graph":
+        config.model_config.enforce_eager = False
+    elif reason == "draft":
+        common.pcp_context.global_batch.num_draft_tokens = 1
+    elif reason == "pcp":
+        config.parallel_config.prefill_context_parallel_size = 8
+    elif reason == "dtype":
+        config.cache_config.cache_dtype = "auto"
+    elif reason == "empty":
+        meta.num_actual_tokens = 0
+    else:
+        config.parallel_config.decode_context_parallel_size = 2
+    assert qsmla.pcp_window_layout(config, common, meta) is None
+
+
+@pytest.mark.parametrize("reason", ["missing_layout", "short_table"])
+def test_pcp_window_falls_back_before_launch(batch, pcp_layout, reason):
+    q, rope, pages, slots, _, op = batch
+    config, common, main = pcp_layout
+    main.pcp_window_layout = qsmla.pcp_window_layout(config, common, main)
+    assert main.pcp_window_layout is not None
+    local = NS(**vars(main))
+    if reason == "missing_layout":
+        local.pcp_window_layout = None
+    else:
+        local.block_table = local.block_table[:, :1].contiguous()
+    impl = NS(scale=0.125, sfa_qsfa_tile_size=128)
+    assert qsmla.try_window(impl, q, rope, slots, pages, pages, main, local, 128) is None
+    op.assert_not_called()
+
+
 def test_short_window_starts_at_first_real_page(batch):
     q, rope, pages, slots, meta, op = batch
     meta.seq_lens.fill_(2)

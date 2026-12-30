@@ -192,7 +192,11 @@ class Glm54IndexerBackend(_Glm54IndexerMixin):
 
 
 class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
-    pass
+    def _build(self, common_attn_metadata, draft_index=None):
+        metadata = super()._build(common_attn_metadata, draft_index=draft_index)
+        if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
+            metadata.pcp_window_layout = qsmla.pcp_window_layout(self.vllm_config, common_attn_metadata, metadata)
+        return metadata
 
 
 class Glm54SFADCPMetadataBuilder(_Glm54RoPEMixin, AscendSFADCPMetadataBuilder):

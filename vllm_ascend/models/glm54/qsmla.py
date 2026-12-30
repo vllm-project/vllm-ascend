@@ -113,6 +113,69 @@ def _run(
     return output, lse
 
 
+def pcp_window_layout(config, common, metadata):
+    """Check once per metadata build that each local query row describes one contiguous segment."""
+    parallel = config.parallel_config
+    ctx = common.pcp_context
+    ranks = getattr(ctx, "segments_by_rank", None)
+    if (
+        not config.model_config.enforce_eager
+        or config.cache_config.cache_dtype != "int8"
+        or parallel.prefill_context_parallel_size != 16
+        or parallel.decode_context_parallel_size != 1
+        or not ranks
+        or len(ranks) != parallel.prefill_context_parallel_size
+        or ctx.global_batch.is_dummy
+        or ctx.global_batch.num_draft_tokens
+        or not metadata.num_actual_tokens
+        or metadata.positions is None
+        or metadata.query_start_loc is None
+    ):
+        return None
+
+    from vllm.distributed import get_pcp_group
+
+    group = get_pcp_group()
+    if group.world_size != len(ranks):
+        return None
+    segments = ranks[group.rank_in_group]
+    offsets, bounds = common.query_start_loc_cpu, metadata.seq_lens_cpu
+    if (
+        not segments
+        or len(segments) != common.num_reqs
+        or offsets is None
+        or bounds is None
+        or offsets.device.type != "cpu"
+        or bounds.device.type != "cpu"
+        or bounds.shape != (len(segments),)
+    ):
+        return None
+
+    # A rank can own both ends of a request. QSMLA right-aligns each segment
+    # independently using its device length. CPU lengths are only upper bounds.
+    cu = offsets[: len(segments) + 1].tolist()
+    if len(cu) != len(segments) + 1 or cu[0] != 0 or cu[-1] != metadata.num_actual_tokens:
+        return None
+    batch = ctx.global_batch
+    starts = batch.query_start_loc_np
+    layout = []
+    for i, (segment, bound) in enumerate(zip(segments, bounds.tolist())):
+        req = segment.global_batch_req_idx
+        src, dst = segment.global_batch_slice, segment.rank_local_batch_slice
+        if (
+            not 0 <= req < batch.num_reqs
+            or src.step not in (None, 1)
+            or dst.step not in (None, 1)
+            or not starts[req] <= src.start < src.stop <= starts[req + 1]
+            or (dst.start, dst.stop) != (cu[i], cu[i + 1])
+            or src.stop - src.start != dst.stop - dst.start
+            or bound != int(batch.num_computed_tokens_np[req]) + src.stop - int(starts[req])
+        ):
+            return None
+        layout.append((req, dst.stop, bound))
+    return tuple(layout)
+
+
 def try_window(impl, q, rope, indices, main, window, metadata, local, window_size):
     """Fuse the retained main Top-K and the current sliding window."""
     context = getattr(metadata, "dcp_context", None)
@@ -121,10 +184,16 @@ def try_window(impl, q, rope, indices, main, window, metadata, local, window_siz
     groups = impl.dcp_size if sharded else 1
     if not _supported_query(q, rope, groups) or window_size != _PAGE or impl.sfa_qsfa_tile_size != _PAGE:
         return None
-    # Partitioned prefill rows are not a contiguous suffix of each request.
-    # QSMLA derives positions from offsets, so retain native attention here.
+    layout = None
     if metadata.pcp_partitioned and metadata.pcp_has_global_prefill:
-        return None
+        layout = getattr(metadata, "pcp_window_layout", None)
+        if (
+            context is not None
+            or not layout
+            or layout != getattr(local, "pcp_window_layout", None)
+            or q.shape[0] != layout[-1][1]
+        ):
+            return None
     table, lengths = metadata.block_table, metadata.seq_lens
     offsets, local_lengths = metadata.query_start_loc, local.seq_lens
     if context is not None:
@@ -144,6 +213,11 @@ def try_window(impl, q, rope, indices, main, window, metadata, local, window_siz
         or any(x.dtype != torch.int32 or x.device != q.device for x in (indices, offsets, lengths, local_lengths))
         or not _supported_bank(q, main, table, batch)
         or not _supported_bank(q, window, local.block_table, batch)
+    ):
+        return None
+    if layout and (
+        batch != len(layout)
+        or max(end for _, _, end in layout) > min(table.shape[1], local.block_table.shape[1]) * _PAGE
     ):
         return None
     op = load_op()
@@ -194,6 +268,8 @@ def try_window(impl, q, rope, indices, main, window, metadata, local, window_siz
     if sharded:
         output = impl._merge_dcp_outputs(output, lse.permute(1, 2, 0).contiguous()).to(output.dtype)
         logger.info_once("GLM-5.4 INT8 QSMLA Loop2 executed with sharded DCP history")
+    elif layout:
+        logger.info_once("GLM-5.4 INT8 QSMLA Loop2 executed with segmented PCP prefill")
     else:
         logger.info_once("GLM-5.4 INT8 QSMLA Loop2 executed with full history")
     return output
