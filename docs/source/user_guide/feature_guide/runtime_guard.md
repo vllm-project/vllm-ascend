@@ -197,6 +197,7 @@ Code-path analysis and live verification are tracked separately; Status below re
 | TP / PP | Supported | Detect last-PP TP0; `dump_kv` last PP × all TP. Exercised in functional runs. |
 | DP | Supported | Per-replica report/dump; watch multi-DP `manual_dump` quota. |
 | SP (MoE) | Supported | Sample-time rows are post all-gather; no Guard-specific SP handling needed. |
+| Batch-sharded sampling | Partial | With `--enable-batch-sharded-sampling`, `logits_finite` checks each TP rank's rows before masking and gathers one status per row to TP0, adding one small all-gather per step. `finite_kind` always reflects pre-mask logits. If a rank fails to scan, that step is skipped. Not yet exercised on hardware. |
 | PCP | Partial | Detection must use the post-`restore_for_sampling` batch (see [#22026](https://github.com/vllm-project/vllm-ascend/issues/22026)). Dump path tags need `pcp_manager.pcp_rank` ([#22028](https://github.com/vllm-project/vllm-ascend/issues/22028)). |
 | DCP / CP interleave | Partial | Each rank dumps its **local dense shard**; no CP stitch in-tree. Treat `.pt` as per-rank shards. |
 | Spec / MTP / adaptive | Partial | `spec_acceptance` needs real draft lengths, not padded row width ([#22027](https://github.com/vllm-project/vllm-ascend/issues/22027)). |

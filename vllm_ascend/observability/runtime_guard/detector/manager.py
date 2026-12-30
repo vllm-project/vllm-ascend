@@ -265,6 +265,7 @@ class DetectorManager:
         logits: Any,
         logits_indices: Any = None,
         input_batch: Any = None,
+        row_status: Any = None,
     ) -> list[Incident]:
         """Run pre-sample detectors (``logits_finite`` only)."""
         if self._gated("before_sample"):
@@ -280,5 +281,6 @@ class DetectorManager:
             logits_indices=logits_indices,
             input_batch=input_batch,
             skip_req_ids=skip,
+            row_status=row_status,
         )
         return []

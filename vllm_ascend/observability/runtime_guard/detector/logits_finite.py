@@ -33,6 +33,20 @@ from vllm_ascend.observability.runtime_guard.state import ILL_TYPE_NAN, Incident
 
 logger = init_logger_ascend(__name__)
 
+# Per-row status codes exchanged across ranks under batch-sharded sampling.
+ROW_FINITE = 0
+ROW_NAN = 1
+ROW_POS_INF = 2
+ROW_NEG_INF = 3
+_ROW_STATUS_KIND = {ROW_NAN: "nan", ROW_POS_INF: "pos_inf", ROW_NEG_INF: "neg_inf"}
+
+
+def classify_logits_rows(logits: torch.Tensor) -> torch.Tensor:
+    """``[rows]`` int64 status per logits row, same priority as the hit-time kind."""
+    status = torch.isneginf(logits).any(dim=-1).to(torch.int64) * ROW_NEG_INF
+    status = torch.where(torch.isposinf(logits).any(dim=-1), ROW_POS_INF, status)
+    return torch.where(torch.isnan(logits).any(dim=-1), ROW_NAN, status)
+
 
 def _snapshot_query_start_loc(
     runner: Any,
@@ -95,6 +109,7 @@ class _PendingAsyncGate:
     # Optional CPU copy of logits_indices (non-blocking); None when 1:1 decode.
     logits_indices_host: torch.Tensor | None
     skip_req_ids: set[str]
+    row_status: torch.Tensor | None = None
 
 
 class LogitsFiniteDetector(ConfigBackedDetector):
@@ -165,6 +180,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
         logits_indices: torch.Tensor | None,
         input_batch: Any = None,
         skip_req_ids: set[str] | None = None,
+        row_status: torch.Tensor | None = None,
     ) -> list[Incident]:
         """Pre-sample: launch / take the all-finite gate; enqueue on hit.
 
@@ -173,13 +189,17 @@ class LogitsFiniteDetector(ConfigBackedDetector):
 
         ``skip_req_ids`` (``detection_stopped``): whole-batch skip avoids the
         gate sync; mixed batches still scan but do not enqueue stopped reqs.
+
+        ``row_status`` replaces ``logits`` when only per-row codes from
+        :func:`classify_logits_rows` are available (batch-sharded sampling).
         """
         if not self._precheck():
             self._stage_none()
             return []
-        if logits is None or not isinstance(logits, torch.Tensor):
+        source = logits if row_status is None else row_status
+        if source is None or not isinstance(source, torch.Tensor):
             return []
-        if logits.numel() == 0:
+        if source.numel() == 0:
             return []
         runner = self._runner
 
@@ -192,7 +212,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
             return []
 
         try:
-            row_finite = torch.isfinite(logits).all(dim=-1)
+            row_finite = torch.isfinite(logits).all(dim=-1) if row_status is None else row_status == ROW_FINITE
             all_dev = row_finite.all()
         except Exception as exc:
             logger.warning("[runtime_guard: logits_finite] scan failed: %s", exc)
@@ -219,6 +239,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
                 qsl=qsl,
                 logits_indices=logits_indices,
                 skip_req_ids=skip,
+                row_status=row_status,
             )
 
         # Async: D2H the gate without waiting; resolve in check_deferred.
@@ -238,6 +259,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
                 qsl=qsl,
                 logits_indices=logits_indices,
                 skip_req_ids=skip,
+                row_status=row_status,
             )
 
         idx_host: torch.Tensor | None = None
@@ -259,6 +281,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
                 qsl=qsl,
                 logits_indices_host=idx_host,
                 skip_req_ids=skip,
+                row_status=row_status,
             )
         )
         if len(self._pending_gates) > self._deferred_queue_max:
@@ -277,6 +300,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
         qsl: np.ndarray | torch.Tensor | None,
         logits_indices: torch.Tensor | None,
         skip_req_ids: set[str],
+        row_status: torch.Tensor | None = None,
     ) -> list[Incident]:
         """Blocking ``.item()`` on the all-finite gate; enqueue hits. Always ``[]``."""
         try:
@@ -294,6 +318,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
             qsl=qsl,
             logits_indices=logits_indices,
             skip_req_ids=skip_req_ids,
+            row_status=row_status,
         )
         if alerts:
             self._enqueue_deferred(alerts)
@@ -326,6 +351,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
                 qsl=pending.qsl,
                 logits_indices=pending.logits_indices_host,
                 skip_req_ids=skip,
+                row_status=pending.row_status,
             )
             if alerts:
                 self._enqueue_deferred(alerts)
@@ -361,6 +387,7 @@ class LogitsFiniteDetector(ConfigBackedDetector):
         qsl: np.ndarray | torch.Tensor | None,
         logits_indices: torch.Tensor | None,
         skip_req_ids: set[str] | None,
+        row_status: torch.Tensor | None = None,
     ) -> list[Incident]:
         try:
             bad_rows = (~row_finite).nonzero(as_tuple=False).flatten()
@@ -377,6 +404,8 @@ class LogitsFiniteDetector(ConfigBackedDetector):
         if isinstance(qsl, torch.Tensor):
             qsl = qsl.cpu().numpy()
 
+        status_list: list[int] = [] if row_status is None else row_status.tolist()
+
         alerts: list[Incident] = []
         seen_req: set[str] = set()
         unresolved_rows: list[int] = []
@@ -390,7 +419,10 @@ class LogitsFiniteDetector(ConfigBackedDetector):
             if req_id in seen_req or req_id in skip:
                 continue
             seen_req.add(req_id)
-            finite_kind = _finite_kind_from_logits(logits, row)
+            if row_status is None:
+                finite_kind = _finite_kind_from_logits(logits, row)
+            else:
+                finite_kind = _ROW_STATUS_KIND.get(status_list[row], "non_finite")
             alerts.append(
                 Incident(
                     incident_type=self.incident_type,
