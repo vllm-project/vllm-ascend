@@ -19,7 +19,7 @@
 import atexit
 import mmap
 import os
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -226,5 +226,24 @@ class CaMemAllocator(CuMemAllocator):
             # i.e. calling torch.cuda.empty_cache()
             self.current_tag = old_tag
 
-    def cudagraph_pool(self):
-        raise NotImplementedError("CaMemAllocator.cudagraph_pool is not supported on Ascend.")
+    def _trim(self, pool) -> None:
+        for allocation in pool.snapshot():
+            data = self.pointer_to_data.get(allocation["address"])
+            if allocation["allocated_size"] == 0 and data and not data.is_asleep:
+                unmap_and_release(self._python_free_callback(allocation["address"]))
+
+    @contextmanager
+    def cudagraph_pool(self) -> Iterator[tuple[int, int]]:
+        """Yield the NPU pool used for sleep-managed graph captures."""
+        if "cudagraph" not in self.allocator_and_pools:
+            allocator = self._get_pluggable_allocator()
+            pool = torch.npu.memory.MemPool(allocator._allocator)
+            self.allocator_and_pools["cudagraph"] = [(pool, allocator)]
+        pool, _ = self.allocator_and_pools["cudagraph"][0]
+        old_tag = self.current_tag
+        self.current_tag = "cudagraph"
+        try:
+            # capture_begin routes graph allocations through the pool id.
+            yield pool.id
+        finally:
+            self.current_tag = old_tag

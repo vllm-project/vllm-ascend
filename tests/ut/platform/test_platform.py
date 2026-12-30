@@ -59,6 +59,7 @@ from vllm_ascend.platform import (
     _narrow_visible_devices_to_device_ids,
     _normalize_sleep_backend,
     _setup_compile_backend,
+    graph_offload_requested,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -3556,6 +3557,21 @@ def test_normalize_sleep_backend(enable_sleep_mode, backend, expected):
     _normalize_sleep_backend(model_config)
 
     assert model_config.sleep_mode_backend == expected
+
+
+def test_graph_offload_requested_rejects_pipeline_parallelism():
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            enable_sleep_mode=True, sleep_mode_backend="camem", sleep_mode_offload_cudagraph=True
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2),
+        speculative_config=None,
+    )
+    with patch("vllm_ascend.platform.logger.warning_once") as warn:
+        assert graph_offload_requested(config) is False
+    warn.assert_called_once()
+    assert "pipeline_parallel_size=1" in warn.call_args.args[0]
 
 
 def test_normalize_sleep_backend_rejects_third_party():

@@ -327,3 +327,27 @@ class TestCaMem(PytestBase):
 
         usage = allocator.get_current_usage()
         assert usage == 300
+
+    def test_cudagraph_pool_reuses_pool_and_restores_tag(self, monkeypatch):
+        allocator = CaMemAllocator.get_instance()
+        monkeypatch.setattr(allocator, "allocator_and_pools", {})
+        monkeypatch.setattr(allocator, "current_tag", "weights")
+        pool = MagicMock()
+        pool.id = (0, 7)
+        new_allocator = MagicMock()
+        with (
+            patch.object(allocator, "_get_pluggable_allocator", return_value=new_allocator) as create_allocator,
+            patch.object(torch.npu.memory, "MemPool", return_value=pool) as create_pool,
+            patch.object(torch.npu.memory, "use_mem_pool") as enter_pool,
+        ):
+            with allocator.cudagraph_pool() as first:
+                assert first == pool.id
+                assert allocator.current_tag == "cudagraph"
+            assert allocator.current_tag == "weights"
+            with pytest.raises(RuntimeError, match="capture failed"), allocator.cudagraph_pool() as second:
+                assert second == first
+                raise RuntimeError("capture failed")
+            assert allocator.current_tag == "weights"
+            create_allocator.assert_called_once_with()
+            create_pool.assert_called_once_with(new_allocator._allocator)
+            enter_pool.assert_not_called()

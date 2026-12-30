@@ -919,6 +919,39 @@ def _narrow_visible_devices_to_device_ids(engine_args) -> None:
     )
 
 
+def graph_offload_requested(config: VllmConfig) -> bool:
+    """Return whether sleep should offload captured graphs through CaMem."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    model = config.model_config
+    if (
+        model is None
+        or not getattr(model, "enable_sleep_mode", False)
+        or getattr(model, "sleep_mode_offload_cudagraph", False) is not True
+        or model.sleep_mode_backend != "camem"
+    ):
+        return False
+
+    # PP stages can resolve different graph modes but must enter HCCL cleanup together.
+    if config.parallel_config.pipeline_parallel_size != 1:
+        logger.warning_once(
+            "Ignoring sleep_mode_offload_cudagraph: CaMem graph offload requires pipeline_parallel_size=1."
+        )
+        return False
+
+    # TODO: Route piecewise wrappers and draft managers through CaMem before widening this gate.
+    mode = config.compilation_config.cudagraph_mode
+    if mode != CUDAGraphMode.FULL_DECODE_ONLY or config.speculative_config is not None:
+        logger.warning_once(
+            "Ignoring sleep_mode_offload_cudagraph: CaMem graph offload requires FULL_DECODE_ONLY "
+            "without speculative decoding (resolved mode: %s, speculative decoding: %s).",
+            mode,
+            config.speculative_config is not None,
+        )
+        return False
+    return True
+
+
 def _install_device_id_narrowing(parser) -> None:
     """Narrow the visible NPU set as soon as the CLI arguments are parsed.
 
