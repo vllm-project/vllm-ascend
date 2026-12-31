@@ -317,19 +317,79 @@ def _replace_pd_placeholder(value: str, placeholders: dict[str, str]) -> str:
 
 def _strip_served_model_name(args: list[str]) -> list[str]:
     result = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
+    skipping_aliases = False
+    for arg in args:
+        if skipping_aliases and not arg.startswith("-"):
+            continue
         flag, equals, _ = arg.partition("=")
-        if flag.replace("_", "-") == "--served-model-name":
-            index += 1
-            if not equals:
-                while index < len(args) and not args[index].startswith("-"):
-                    index += 1
-        else:
+        is_alias = flag.replace("_", "-") == "--served-model-name"
+        skipping_aliases = is_alias and not equals
+        if not is_alias:
             result.append(arg)
-            index += 1
     return result
+
+
+def _pd_instance_commands(commands: Any, label: str, expected: int | None = None) -> list[dict[str, Any]]:
+    if not isinstance(commands, list) or not commands or (expected is not None and len(commands) != expected):
+        need = expected if expected is not None else "at least 1"
+        raise ValueError(f"PD Recipe must contain {need} node command(s) for {label}")
+    count = len(commands)
+    by_rank: dict[int, dict[str, Any]] = {}
+    for entry in commands:
+        if not isinstance(entry, dict) or type(entry.get("node_rank")) is not int:
+            raise ValueError(f"PD Recipe node command for {label} is missing an integer node_rank")
+        rank = entry["node_rank"]
+        if rank in by_rank or not 0 <= rank < count:
+            raise ValueError(f"PD Recipe has invalid or duplicate node_rank {rank} for {label}")
+        by_rank[rank] = entry
+    return [by_rank[rank] for rank in range(count)]
+
+
+def _pd_role_commands(pool: dict[str, Any], role: str, count: int) -> list[tuple[int, int, int, dict[str, Any]]]:
+    instances = pool.get("instances")
+    if instances is None:
+        if pool.get("nodes") != count:
+            raise ValueError(f"PD Recipe must contain {count} node command(s) for {role}")
+        entries = _pd_instance_commands(pool.get("node_commands"), role, expected=count)
+        return [(rank, 0, rank, entry) for rank, entry in enumerate(entries)]
+
+    if not isinstance(instances, list) or not instances or not all(isinstance(item, dict) for item in instances):
+        raise ValueError(f"PD Recipe instances for {role} must be a non-empty list")
+
+    if any("instance_index" in item for item in instances):
+        ordered: dict[int, dict[str, Any]] = {}
+        for item in instances:
+            idx = item.get("instance_index")
+            if type(idx) is not int or idx in ordered or not 0 <= idx < len(instances):
+                raise ValueError(f"PD Recipe has invalid or duplicate instance_index {idx!r} for {role}")
+            ordered[idx] = item
+        ordered_instances = [ordered[idx] for idx in range(len(instances))]
+    else:
+        ordered_instances = instances
+
+    resolved: list[tuple[int, int, int, dict[str, Any]]] = []
+    instance_sizes: list[int] = []
+    offset = 0
+    for inst_idx, inst in enumerate(ordered_instances):
+        inst_nodes = inst.get("nodes")
+        if inst_nodes is not None and (type(inst_nodes) is not int or inst_nodes < 1):
+            raise ValueError(f"PD Recipe has invalid nodes {inst_nodes!r} for {role} instance {inst_idx}")
+        entries = _pd_instance_commands(inst.get("node_commands"), f"{role} instance {inst_idx}", expected=inst_nodes)
+        instance_sizes.append(len(entries))
+        for local_rank, entry in enumerate(entries):
+            resolved.append((offset + local_rank, offset, local_rank, entry))
+        offset += len(entries)
+
+    if offset != count:
+        raise ValueError(f"PD Recipe must contain {count} node command(s) for {role}")
+    pool_nodes = pool.get("nodes")
+    if pool_nodes is not None:
+        valid_pool_nodes = {count}
+        if len(set(instance_sizes)) == 1:
+            valid_pool_nodes.add(instance_sizes[0])
+        if type(pool_nodes) is not int or pool_nodes not in valid_pool_nodes:
+            raise ValueError(f"PD Recipe nodes count {pool_nodes!r} does not match instances for {role}")
+    return resolved
 
 
 def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[str, Any]:
@@ -343,24 +403,20 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
     routing = config["routing"]
     num_nodes = config.get("num_nodes")
     groups = routing.get("groups") or {}
-    prefiller_indices = list(groups.get("prefiller") or [])
-    decoder_indices = list(groups.get("decoder") or [])
+    prefill = list(groups.get("prefiller") or [])
+    decode = list(groups.get("decoder") or [])
     if (
         config.get("dp_load_balancing") != "external"
         or routing.get("type") != "disaggregated_prefill"
         or not isinstance(num_nodes, int)
-        or num_nodes < 2
-        or not prefiller_indices
-        or not decoder_indices
-        or len(prefiller_indices) + len(decoder_indices) != num_nodes
-        or sorted(prefiller_indices + decoder_indices) != list(range(num_nodes))
+        or not prefill
+        or not decode
+        or len(prefill) + len(decode) != num_nodes
+        or sorted(prefill + decode) != list(range(num_nodes))
     ):
         raise ValueError("PD Recipe Nightly requires external DP with non-empty prefiller and decoder node groups")
 
-    role_groups = {
-        "prefill": prefiller_indices,
-        "decode": decoder_indices,
-    }
+    role_groups = {"prefill": prefill, "decode": decode}
     extra_env = recipe.get("extra_env", {})
     if not isinstance(extra_env, dict) or any(
         not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str)
@@ -381,83 +437,75 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
     nodes: list[dict[str, Any]] = [{} for _ in range(num_nodes)]
     templates: list[dict[str, Any]] = [{} for _ in range(num_nodes)]
     for role, indices in role_groups.items():
-        pool = render[role]
-        expected_nodes = len(indices)
-        node_commands = pool.get("node_commands")
-        if (
-            pool.get("nodes") != expected_nodes
-            or not isinstance(node_commands, list)
-            or len(node_commands) != expected_nodes
-        ):
-            raise ValueError(f"PD Recipe must contain {expected_nodes} node command(s) for {role}")
-
-        commands_by_rank: dict[int, dict[str, Any]] = {}
-        for entry in node_commands:
-            if not isinstance(entry, dict) or type(entry.get("node_rank")) is not int:
-                raise ValueError(f"PD Recipe node command for {role} is missing an integer node_rank")
-            rank = entry["node_rank"]
-            if rank in commands_by_rank or rank < 0 or rank >= expected_nodes:
-                raise ValueError(f"PD Recipe has invalid or duplicate node_rank {rank} for {role}")
-            commands_by_rank[rank] = entry
-
+        role_commands = _pd_role_commands(render[role], role, len(indices))
         role_prefix = role.upper()
         role_fallback_config = existing_configs[indices[0]] if indices[0] < len(existing_configs) else {}
         role_fallback_template = (
             existing_templates[indices[0]] if indices[0] < len(existing_templates) else {"envs": {}}
         )
 
-        for node_rank, index in enumerate(indices):
-            argv, env = serve_launch(commands_by_rank[node_rank])
-            base_node_cfg = existing_configs[index] if index < len(existing_configs) else role_fallback_config
-            default_rpc_port = int(base_node_cfg.get("dp_rpc_port") or role_fallback_config.get("dp_rpc_port") or 12321)
+        for pool_offset, instance_start, local_rank, command_entry in role_commands:
+            index = indices[pool_offset]
+            argv, env = serve_launch(command_entry)
+            instance_first_index = indices[instance_start]
+            instance_fallback_config = (
+                existing_configs[instance_first_index]
+                if instance_first_index < len(existing_configs)
+                else role_fallback_config
+            )
+            instance_fallback_template = (
+                existing_templates[instance_first_index]
+                if instance_first_index < len(existing_templates)
+                else role_fallback_template
+            )
+            base_node_cfg = existing_configs[index] if index < len(existing_configs) else instance_fallback_config
+            default_rpc_port = int(
+                base_node_cfg.get("dp_rpc_port")
+                or instance_fallback_config.get("dp_rpc_port")
+                or role_fallback_config.get("dp_rpc_port")
+                or 12321
+            )
             node_placeholders = {
                 **placeholders,
                 f"${role_prefix}_DP_RPC_PORT": str(default_rpc_port),
                 f"${{{role_prefix}_DP_RPC_PORT}}": str(default_rpc_port),
             }
 
+            instance_master_num = instance_start + 1
+            self_node_num = pool_offset + 1
+            instance_master_addresses = {
+                f"${role_prefix}_NODE_{instance_master_num}",
+                f"${{{role_prefix}_NODE_{instance_master_num}}}",
+            }
             allowed_addresses = {
-                f"${role_prefix}_NODE_1",
-                f"${{{role_prefix}_NODE_1}}",
-                f"${role_prefix}_NODE_{node_rank + 1}",
-                f"${{{role_prefix}_NODE_{node_rank + 1}}}",
+                *instance_master_addresses,
+                f"${role_prefix}_NODE_{self_node_num}",
+                f"${{{role_prefix}_NODE_{self_node_num}}}",
             }
             dp_size = int(pd_flag(argv, "--data-parallel-size", "1"))
-            dp_address_flag = pd_flag(argv, "--data-parallel-address", "")
+            address = pd_flag(argv, "--data-parallel-address", "")
             has_dp_rank = any(arg == "--data-parallel-rank" or arg.startswith("--data-parallel-rank=") for arg in argv)
-            dp_size_local_raw = pd_flag(argv, "--data-parallel-size-local", "")
-            if dp_size_local_raw:
-                dp_size_local = int(dp_size_local_raw)
-            elif dp_size == 1 or has_dp_rank:
-                dp_size_local = 1
-            else:
-                raise ValueError(f"PD Recipe is missing --data-parallel-size-local for {role} node {node_rank}")
-
+            local_size = pd_flag(argv, "--data-parallel-size-local", "")
+            if not local_size and dp_size != 1 and not has_dp_rank:
+                raise ValueError(f"PD Recipe is missing --data-parallel-size-local for {role} node {pool_offset}")
+            dp_size_local = int(local_size or "1")
             if argv[2] != config["model"]:
-                raise ValueError(f"PD Recipe launch does not match the SIT checkpoint for {role} node {node_rank}")
+                raise ValueError(f"PD Recipe launch does not match the SIT checkpoint for {role} node {pool_offset}")
             if dp_size_local > 1 and ("--data-parallel-multi-port-external-lb" not in argv or has_dp_rank):
                 raise ValueError(
-                    f"PD Recipe with dp_size_local > 1 requires multi-port external LB for {role} node {node_rank}"
+                    f"PD Recipe with dp_size_local > 1 requires multi-port external LB for {role} node {pool_offset}"
                 )
-            if dp_address_flag:
-                if dp_address_flag not in allowed_addresses:
-                    raise ValueError(
-                        f"PD Recipe --data-parallel-address {dp_address_flag!r} invalid for {role} node {node_rank}"
-                    )
-                dp_address = node_placeholders[dp_address_flag]
-            elif dp_size == 1:
-                dp_address = f"${{NODE_{index}_IP}}"
-            else:
-                raise ValueError(f"PD Recipe is missing --data-parallel-address for {role} node {node_rank}")
 
-            dp_rpc_flag = pd_flag(argv, "--data-parallel-rpc-port", "")
-            if dp_rpc_flag:
-                dp_rpc_port = int(_replace_pd_placeholder(dp_rpc_flag, node_placeholders))
-            elif dp_size == 1:
-                dp_rpc_port = default_rpc_port
-            else:
-                raise ValueError(f"PD Recipe is missing --data-parallel-rpc-port for {role} node {node_rank}")
+            if address and address not in allowed_addresses:
+                raise ValueError(f"PD Recipe --data-parallel-address {address!r} invalid for {role} node {pool_offset}")
+            if not address and dp_size != 1:
+                raise ValueError(f"PD Recipe is missing --data-parallel-address for {role} node {pool_offset}")
+            dp_address = node_placeholders[address] if address else f"${{NODE_{index}_IP}}"
 
+            rpc_port = pd_flag(argv, "--data-parallel-rpc-port", "")
+            if not rpc_port and dp_size != 1:
+                raise ValueError(f"PD Recipe is missing --data-parallel-rpc-port for {role} node {pool_offset}")
+            dp_rpc_port = int(_replace_pd_placeholder(rpc_port, node_placeholders)) if rpc_port else default_rpc_port
             dp_rank_start = int(pd_flag(argv, "--data-parallel-start-rank", pd_flag(argv, "--data-parallel-rank", "0")))
             node_cfg: dict[str, Any] = {
                 "node_index": index,
@@ -474,12 +522,18 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
             nnodes = int(pd_flag(argv, "--nnodes", "1"))
             if nnodes > 1:
                 master_addr_flag = pd_flag(argv, "--master-addr")
-                if master_addr_flag not in allowed_addresses:
+                if master_addr_flag not in instance_master_addresses:
                     raise ValueError(
-                        f"PD Recipe --master-addr {master_addr_flag!r} is not valid for {role} node {node_rank}"
+                        f"PD Recipe --master-addr {master_addr_flag!r} is not valid for {role} node {pool_offset}"
+                    )
+                argv_node_rank = int(pd_flag(argv, "--node-rank", str(local_rank)))
+                if argv_node_rank != local_rank:
+                    raise ValueError(
+                        f"PD Recipe --node-rank {argv_node_rank} does not match local rank {local_rank} "
+                        f"for {role} node {pool_offset}"
                     )
                 node_cfg["nnodes"] = nnodes
-                node_cfg["node_rank"] = int(pd_flag(argv, "--node-rank", str(node_rank)))
+                node_cfg["node_rank"] = argv_node_rank
                 node_cfg["master_addr"] = node_placeholders[master_addr_flag]
                 node_cfg["master_port"] = int(pd_flag(argv, "--master-port", "7060"))
                 exec_backend = pd_flag(argv, "--distributed-executor-backend", "")
@@ -489,8 +543,8 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
                 node_cfg["is_headless"] = True
             nodes[index] = node_cfg
 
-            base_template = existing_templates[index] if index < len(existing_templates) else role_fallback_template
-            base_envs = base_template.get("envs") or {}
+            base_template = existing_templates[index] if index < len(existing_templates) else instance_fallback_template
+            base_envs = base_template.get("envs") or instance_fallback_template.get("envs") or {}
             sit_env = {
                 key: value
                 for key, value in base_envs.items()

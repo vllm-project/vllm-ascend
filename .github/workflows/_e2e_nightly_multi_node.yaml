@@ -360,12 +360,13 @@ jobs:
         run: |
           set -euo pipefail
           recipe_dir="$LOG_PREFIX/recipe"
-          mkdir -p "$recipe_dir/external_dp"
+          mkdir -p "$recipe_dir/external_dp" "$recipe_dir/profiling"
           python3 -c 'import regex, yaml' 2>/dev/null || python3 -m pip install -q regex pyyaml
           echo "Recipe P/D commands will run in CI image: $CI_IMAGE"
           python3 .github/workflows/scripts/nightly_recipe.py \
             "${A2_RECIPE_SOURCE_DIR:-$SOURCE_CONFIG_DIR}/$CONFIG_FILE" "$recipe_dir/$CONFIG_FILE"
-          cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime}.py "$recipe_dir/external_dp/"
+          cp tests/e2e/common/multi_node/external_dp/{external_dp_config,runtime,runner}.py "$recipe_dir/external_dp/"
+          cp tools/profiling/capture.py "$recipe_dir/profiling/"
 
       - name: Launch cluster
         id: launch
@@ -485,6 +486,8 @@ jobs:
                     --from-file="case.yaml=$config_file_path" \
                     --from-file="$config_base_path/external_dp/external_dp_config.py" \
                     --from-file="$config_base_path/external_dp/runtime.py" \
+                    --from-file="$config_base_path/external_dp/runner.py" \
+                    --from-file="$config_base_path/profiling/capture.py" \
                     --from-file=tests/e2e/common/multi_node/run.sh \
                     --from-file=tests/e2e/common/multi_node/download_archive.sh \
                     --from-file=tests/e2e/nightly/scripts/bisect_args.sh \

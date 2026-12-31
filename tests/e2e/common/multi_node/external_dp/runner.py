@@ -29,9 +29,10 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
     ExternalDPServerManager,
     build_all_server_commands,
     create_kv_pool_manager,
+    disaggregated_http_ranks,
     format_http_status,
     master_rank_health_url,
-    profile_instance_for_rank,
+    profile_instances_for_ranks,
     proxy_server_health_url,
     wait_master_rank_stopped,
     wait_ranks_ready,
@@ -137,7 +138,10 @@ def _get_first_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo], all_c
 
 
 def _decode_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo], all_commands: list) -> list[str]:
-    """Return the first decoder rank command, which owns the draft position count."""
+    """Return the first non-headless decoder rank command, which owns the draft position count."""
+    for rank, command in zip(ranks, all_commands):
+        if rank.role == "decoder" and not rank.is_headless:
+            return command.cmd
     for rank, command in zip(ranks, all_commands):
         if rank.role == "decoder":
             return command.cmd
@@ -161,8 +165,7 @@ def _build_external_dp_servers(
     completion_server = ProxyServer(config.routing.proxy_host, config.routing.proxy_port)
 
     if config.is_disaggregated_prefill:
-        prefill_ranks = [r for r in ranks if r.role == "prefiller"]
-        decode_ranks = [r for r in ranks if r.role == "decoder"]
+        prefill_ranks, decode_ranks = disaggregated_http_ranks(ranks)
         tokenize_server = ProxyServer(prefill_ranks[0].host, prefill_ranks[0].port)
         metrics_servers = [ProxyServer(rank.host, rank.port) for rank in decode_ranks]
     else:
@@ -418,9 +421,7 @@ async def run_external_dp() -> None:
         return
 
     if is_master and profile_spec.enabled:
-        ServeManifest(tuple(profile_instance_for_rank(rank) for rank in ranks)).write(
-            profile_root() / "serve_manifest.json"
-        )
+        ServeManifest(profile_instances_for_ranks(config, ranks)).write(profile_root() / "serve_manifest.json")
 
     kv_pool_manager = create_kv_pool_manager(
         config=config,

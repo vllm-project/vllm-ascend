@@ -77,11 +77,23 @@ class NodeInfo:
 
     @property
     def devices_per_rank(self) -> int:
-        base = self.tp_size * self.cp_size * self.sp_size
-        if self.nnodes > 1:
-            local_pp = max(1, (self.pp_size + self.nnodes - 1) // self.nnodes)
-            return base * local_pp
-        return base * self.pp_size
+        if self.nnodes < 1:
+            raise ValueError(f"nnodes must be >= 1, got {self.nnodes}")
+        world_size = self.tp_size * self.cp_size * self.sp_size * self.pp_size
+        if self.nnodes == 1:
+            return world_size
+        if self.dp_size_local > 1:
+            raise ValueError(
+                f"Multi-node model parallelism (nnodes={self.nnodes}) does not support "
+                f"dp_size_local > 1 (got {self.dp_size_local})"
+            )
+        devices, remainder = divmod(world_size, self.nnodes)
+        if remainder != 0 or devices < 1:
+            raise ValueError(
+                f"Model-parallel world size (tp={self.tp_size} * cp={self.cp_size} * "
+                f"sp={self.sp_size} * pp={self.pp_size} = {world_size}) must be divisible by nnodes={self.nnodes}"
+            )
+        return devices
 
     @property
     def devices_per_node(self) -> int:
@@ -489,6 +501,7 @@ class ExternalDPConfigLoader:
                 "cp_size": node.cp_size,
                 "sp_size": node.sp_size,
                 "pp_size": node.pp_size,
+                "nnodes": node.nnodes,
             }
             invalid_sizes = {name: value for name, value in parallel_sizes.items() if value < 1}
             if invalid_sizes:

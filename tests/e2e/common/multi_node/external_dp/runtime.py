@@ -396,11 +396,40 @@ def create_kv_pool_manager(
     raise TypeError(f"Unsupported KV pool config: {type(config.kv_pool).__name__}")
 
 
-def profile_instance_for_rank(rank: RankInfo) -> ServeInstance:
+def profile_instance_for_rank(
+    rank: RankInfo,
+    *,
+    endpoints: tuple[str, ...] = (),
+) -> ServeInstance:
     """Use the same target identity for server configuration and capture."""
     role = {"prefiller": "prefill", "decoder": "decode"}.get(rank.role, "unified")
-    name = f"{role}-{rank.dp_rank}" if role != "unified" else f"dp-{rank.dp_rank}"
-    return ServeInstance.from_endpoint(name, f"http://{rank.host}:{rank.port}", node_index=rank.node_index)
+    prefix = role if role != "unified" else "dp"
+    name = f"{prefix}-node{rank.node_index}-dp{rank.dp_rank}"
+    return ServeInstance.from_endpoint(
+        name,
+        f"http://{rank.host}:{rank.port}",
+        node_index=rank.node_index,
+        endpoints=endpoints,
+    )
+
+
+def profile_instances_for_ranks(
+    config: ExternalDPConfig,
+    ranks: list[RankInfo],
+) -> tuple[ServeInstance, ...]:
+    """Build profiling manifest targets for HTTP ranks, deduplicating multi-port supervisors."""
+    http_ranks = [rank for rank in ranks if not rank.is_headless]
+    if not config.data_parallel_multi_port:
+        return tuple(profile_instance_for_rank(rank) for rank in http_ranks)
+    ranks_by_node: dict[int, list[RankInfo]] = {}
+    for rank in http_ranks:
+        ranks_by_node.setdefault(rank.node_index, []).append(rank)
+    instances: list[ServeInstance] = []
+    for node_ranks in ranks_by_node.values():
+        leader = node_ranks[0]
+        endpoints = tuple(f"http://{rank.host}:{rank.port}" for rank in node_ranks) if len(node_ranks) > 1 else ()
+        instances.append(profile_instance_for_rank(leader, endpoints=endpoints))
+    return tuple(instances)
 
 
 class ServerCommandBuilder:
@@ -743,14 +772,20 @@ def build_dist_envs(cur_ip: str, master_ip: str) -> dict[str, str]:
     }
 
 
+def disaggregated_http_ranks(ranks: list[RankInfo]) -> tuple[list[RankInfo], list[RankInfo]]:
+    """Return non-headless HTTP-serving prefiller and decoder ranks."""
+    prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
+    decoder_ranks = [r for r in ranks if r.role == "decoder" and not r.is_headless]
+    if not prefiller_ranks or not decoder_ranks:
+        raise ValueError("disaggregated_prefill requires non-headless prefiller and decoder ranks")
+    return prefiller_ranks, decoder_ranks
+
+
 def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> list[str]:
     routing = config.routing
 
     if routing.type == ROUTING_DISAGGREGATED_PREFILL:
-        prefiller_ranks = [r for r in ranks if r.role == "prefiller" and not r.is_headless]
-        decoder_ranks = [r for r in ranks if r.role == "decoder"]
-        if not prefiller_ranks or not decoder_ranks:
-            raise ValueError("disaggregated_prefill proxy requires prefiller and decoder ranks")
+        prefiller_ranks, decoder_ranks = disaggregated_http_ranks(ranks)
         listen_args = ["--host", routing.proxy_host, "--port", str(routing.proxy_port)]
         if routing.backend == PROXY_BACKEND_MOTOR:
             return [
@@ -763,7 +798,7 @@ def build_proxy_server_cmd(config: ExternalDPConfig, ranks: list[RankInfo]) -> l
                 "--prefill",
                 _motor_instance_endpoints(prefiller_ranks),
                 "--decode",
-                _motor_instance_endpoints([rank for rank in decoder_ranks if not rank.is_headless]),
+                _motor_instance_endpoints(decoder_ranks),
             ]
         cmd = [sys.executable, routing.proxy_script, *listen_args]
         cmd.extend(["--prefiller-hosts", *[rank.host for rank in prefiller_ranks]])
