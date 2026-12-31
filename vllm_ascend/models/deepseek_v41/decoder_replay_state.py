@@ -237,7 +237,10 @@ class DecoderReplayState:
         )
         padded_rows[: self.num_actual_tokens].copy_(local_rows)
         gathered_rows = get_pcp_group().all_gather(padded_rows.contiguous(), dim=0)
-        order = torch.argsort(gathered_rows)
+        # Replicated decode rows occur on every rank in a mixed step. Keep
+        # rank zero as the canonical writer, just like PCPManager before
+        # compaction, even if the ranks have different local GEMM shapes.
+        order = torch.argsort(gathered_rows, stable=True)
         restore_idx = order[torch.searchsorted(gathered_rows[order], global_rows)]
         # replace keeps the runtime subclass, while mypy needs the base dataclass
         # to resolve its inherited fields.

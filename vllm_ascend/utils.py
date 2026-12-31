@@ -300,15 +300,21 @@ def _has_deepgemm_mqa() -> bool:
 def use_deepselect_indexer(vllm_config: VllmConfig | None) -> bool:
     """Select the V4.1 MQA backend for index selection and metadata preparation."""
     # C1 candidate plans are local to a worker and are not carried by PP transport.
-    # Under CP, local SWA write slots can be absent or mark live queries as padding.
     if (
         vllm_config is None
         or vllm_config.parallel_config.pipeline_parallel_size != 1
-        or vllm_config.parallel_config.prefill_context_parallel_size != 1
         or vllm_config.parallel_config.decode_context_parallel_size != 1
         or vllm_config.kernel_config.sparse_indexer_topk_backend != "deep_select"
     ):
         return False
+    pcp = vllm_config.parallel_config.prefill_context_parallel_size
+    if pcp != 1:
+        # attention.utils imports this module. Only replicated decode has
+        # local SWA slots that reliably distinguish live rows from padding.
+        from vllm_ascend.attention.utils import requires_replicated_pcp_decode
+
+        if not requires_replicated_pcp_decode(vllm_config):
+            return False
 
     model_config = vllm_config.model_config
     text_config = model_config.hf_text_config

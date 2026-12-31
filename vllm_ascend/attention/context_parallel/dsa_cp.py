@@ -26,6 +26,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
+    requires_replicated_pcp_decode,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -527,7 +528,11 @@ class AscendDSAPCPImpl(AscendDSAImpl):
         # cache-update work for the auxiliary stream to overlap.
         self.multistream_dsv4_dsa_overlap = False
 
-        self.enable_pcp_o_proj_weight_sharding = enable_pcp_o_proj_weight_sharding()
+        # Native packed attention uses this object only for projections.
+        # It consumes all Wo groups locally, including during sharded prefill.
+        self.enable_pcp_o_proj_weight_sharding = (
+            enable_pcp_o_proj_weight_sharding() and not requires_replicated_pcp_decode(self.vllm_config)
+        )
         self._parallel_o_proj = ParallelOProjection(
             self.n_local_heads * self.head_dim,
             self.wo_b,

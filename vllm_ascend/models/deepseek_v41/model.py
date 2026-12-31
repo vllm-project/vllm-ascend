@@ -167,7 +167,7 @@ from .engram.offload import EngramOffloadPool
 from .engram.parallel import gather_engram_hashes, resolve_dp_shared_memory
 from .engram.shared_pool import checkpoint_identity, rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
-from .indexer import DeepseekV41Indexer
+from .indexer import CompactedC1Candidates, DeepseekV41Indexer
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.dsv41_flashmla_prefill import PrefillPlan
@@ -715,7 +715,17 @@ class DeepseekV41SharedAttentionState:
         # Keep retained scratch scoped to one forward without tracing object().
         self.flashmla_prefill_epoch = object()
 
+    def compact_c1_candidates(self, num_rows: int) -> None:
+        if not num_rows:
+            # PCP may retain the entire window on another rank. Only the
+            # padded cache collectives remain on this rank.
+            self.flashmla_c1_plan = None
+        elif self.flashmla_c1_plan is not None:
+            key, _ = self.flashmla_c1_plan
+            self.flashmla_c1_plan = CompactedC1Candidates(key[0], num_rows)
+
     def reset(self):
+        self.flashmla_c1_plan = None
         self.flashmla_prefill_last_group = None
         self.flashmla_prefill_plans.clear()
         self.flashmla_prefill_positions.clear()
@@ -1063,12 +1073,20 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         role = topology.layer(layer_idx)
         use_flashmla = vllm_config.attention_config.backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41
         if use_flashmla:
-            from vllm_ascend.attention.dsa_v41_flashmla import AscendDSAV41FlashMLAImpl, validate_flashmla_config
+            from vllm_ascend.attention.dsa_v41_flashmla import (
+                AscendDSAV41FlashMLAImpl,
+                AscendDSAV41FlashMLAPCPImpl,
+                validate_flashmla_config,
+            )
             from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLALongCacheLayer
 
             long_cache_cls = FlashMLALongCacheLayer
             prefill_workspace = validate_flashmla_config(vllm_config, config)
-            impl_class = AscendDSAV41FlashMLAImpl
+            impl_class = (
+                AscendDSAV41FlashMLAPCPImpl
+                if vllm_config.parallel_config.prefill_context_parallel_size > 1
+                else AscendDSAV41FlashMLAImpl
+            )
         else:
             from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
 
@@ -1355,11 +1373,14 @@ class DeepseekV41DecoderLayer(nn.Module):
         ).squeeze(0)
 
     def _forward_ffn(self, x, residual, attn_mixes: MHCMixes, input_ids, image_token_mask=None):
-        # MegaMoE writes directly into expert buffers and requires an unchanged local token layout.
+        # At TP=1 without sequence parallelism, DeepGEMM MegaMoE uses
+        # DeepGemmFusedMC2CommImpl (replace_allreduce=True) and dispatches
+        # rank-local rows without all-gather or padding, so PCP>1 shares the
+        # same local-row invariant as PCP=1 and routes image_token_mask
+        # through mega_mhc_moe into bf16_mega_gate.
         if (
             self.use_deepgemm_mega_mhc
             and not self.use_sequence_parallel
-            and not self.use_pcp
             and x.shape[0] > 0
             and x.dtype == residual.dtype == self.post_attention_layernorm.weight.dtype == torch.bfloat16
             and (fused_ffn := getattr(self.mlp, "forward_after_mega_mhc", None)) is not None
@@ -2569,6 +2590,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     self.decoder_replay_start <= layer_idx < self.end_layer
                     for layer_idx in self.aux_hidden_state_layers
                 )
+                replay = self.decoder_replay_layers
+                if replay.rows is not None and replay.num_padded_rows is not None:
+                    # PCP produces C1 candidates before the cut. Replay gathers
+                    # their IDs with the hidden states, not the MQA row tables.
+                    self.shared_attention_state.compact_c1_candidates(replay.num_actual_rows)
                 replay_outputs = self.decoder_replay_layers.forward(
                     hidden_states,
                     pre_mix,

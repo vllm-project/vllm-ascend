@@ -33,7 +33,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
+from vllm_ascend.attention.utils import (
+    apply_prefill_as_decode_mask,
+    has_requests_to_run_as_prefill,
+    requires_replicated_pcp_decode,
+)
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import (
     is_pd_decode_recompute_scheduler_enabled,
@@ -231,6 +235,10 @@ class AscendPCPManager(PCPManager):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
+        if requires_replicated_pcp_decode(vllm_config):
+            # Set ownership before partitioning, including the decode rows
+            # replicated alongside sharded prompts in a mixed step.
+            self.shard_decode_requests = False
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""

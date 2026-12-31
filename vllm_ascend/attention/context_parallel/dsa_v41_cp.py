@@ -30,6 +30,7 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
     iter_pcp_segment_ranges,
+    requires_replicated_pcp_decode,
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -150,6 +151,8 @@ def build_v41_pcp_c2_metadata(
         num_reqs = 0
     elif rank_segments is None:
         raise ValueError("Missing PCP segments for V4.1 C2 metadata")
+    elif len(rank_segments) != world:
+        raise ValueError(f"V4.1 C2 expects segments for {world} PCP ranks, got {len(rank_segments)}")
 
     query_start_rows = batch.query_start_loc_np
     rank_send_rows = []
@@ -192,6 +195,10 @@ def build_v41_pcp_c2_metadata(
     send_token_indices = [local_row for _, local_row in rank_send_rows[rank]]
 
     def to_device_tensor(name, values, size, fill, dtype):
+        if len(values) > size or (buffers is not None and size > buffer_capacity):
+            raise ValueError(
+                f"V4.1 PCP C2 {name} needs {len(values)} rows, padded size {size}, buffer capacity {buffer_capacity}"
+            )
         value = torch.tensor(values + [fill] * (size - len(values)), dtype=dtype)
         if device.type != "cpu":
             value = value.pin_memory()
@@ -252,14 +259,25 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
 class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
     """Build PCP-local queries and scheduler-global cache-write controls."""
 
+    # DualChunkSwap assigns the head and mirror chunk to each rank, even
+    # when the full request spans many more than two ranks.
     _request_capacity_factor: ClassVar[int] = 2
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, build_local_compressor_metadata=True)
-        self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
+        group = get_pcp_group()
+        self._pcp_world_size = group.world_size
+        self._pcp_rank = group.rank_in_group
+        configured_size = vllm_config.parallel_config.prefill_context_parallel_size
+        if self._pcp_world_size != configured_size or not 0 <= self._pcp_rank < self._pcp_world_size:
+            raise ValueError(
+                f"V4.1 PCP group rank={self._pcp_rank}, world_size={self._pcp_world_size} "
+                f"does not match configured PCP size {configured_size}"
+            )
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size if is_pcp_enabled(vllm_config) else 1
-        self._pcp_rank = get_pcp_group().rank_in_group
-        self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
+        self._is_decode_sharded = (
+            vllm_config.parallel_config.pcp_shard_decode_requests and not requires_replicated_pcp_decode(vllm_config)
+        )
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
 
@@ -669,10 +687,139 @@ class AscendDSAV41PCPFoldedIndexMetadataBuilder(
     _global_metadata_builder_cls = AscendDSAV41FoldedIndexMetadataBuilder
 
 
-class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
-    """Update global caches, then read the pages needed for rank-local attention."""
+class V41PCPCacheImpl(_ReplicatedCacheImpl):
+    """Exchange projected rows in scheduler order before backend-specific writes."""
 
     supports_pcp: ClassVar[bool] = True
+
+    @staticmethod
+    def _pack_cache_rows(rows, metadata):
+        if rows.shape[0] == metadata.local_num_tokens_after_padding:
+            return rows.contiguous()
+        padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
+        padded[: rows.shape[0]].copy_(rows)
+        return padded
+
+    @classmethod
+    def _gather_cache_rows(cls, rows, metadata):
+        padded = cls._pack_cache_rows(rows, metadata)
+        gathered = get_pcp_group().all_gather(padded, dim=0)
+        return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+    @classmethod
+    def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
+        send = cls._pack_cache_rows(rows, metadata)
+        gathered, work = all_gather_async(send, get_pcp_group())
+
+        def finish():
+            # Keep the send alive and register the consumer of an aux-stream allocation.
+            _ = send
+            if work is not None:
+                work.wait()
+            gathered.record_stream(torch.npu.current_stream())
+            return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
+
+        return finish
+
+    def _project_local_c2(self, compressor, hidden_states):
+        hidden_states_fp32 = hidden_states.float()
+        return compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
+
+    def _compress_local_c2(self, attn, hidden_states, local_metadata, global_metadata):
+        """Pool each local chunk with its predecessor, then update the persistent request rings."""
+        from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
+
+        c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
+        compressor = attn.compressor
+        # Even an empty peer must send the same FP32 carrier and update
+        # the ring, but it has no rows for projection or pooling.
+        send_kv_scores = hidden_states.new_zeros(
+            (c2_metadata.send_token_indices.numel(), 2 * compressor.width), dtype=torch.float32
+        )
+        if hidden_states.shape[0]:
+            kv, scores = self._project_local_c2(compressor, hidden_states)
+            send_kv_scores.copy_(
+                torch.cat((kv, scores), dim=-1).index_select(
+                    0, c2_metadata.send_token_indices.clamp_max(hidden_states.shape[0] - 1)
+                )
+            )
+            valid_send_rows = c2_metadata.send_valid_mask & (c2_metadata.send_token_indices < hidden_states.shape[0])
+            send_kv_scores.masked_fill_(~valid_send_rows[:, None], 0)
+        gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
+        ring_state = compressor.state_cache.kv_cache.squeeze(-2)
+        if hidden_states.shape[0]:
+            local_state_metadata = local_metadata.compressor.state
+            if local_state_metadata.c2_metadata_group_id is not None:
+                wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, local_state_metadata.c2_metadata_group_id)
+            latent = compressor.pool_projected(
+                kv,
+                scores,
+                local_state_metadata,
+                prev_rows=gathered_kv_scores,
+                prev_row_indices=c2_metadata.prev_token_row_indices,
+            )
+        else:
+            latent = hidden_states.new_empty((0, compressor.width), dtype=torch.bfloat16)
+        global_state_metadata = global_metadata.compressor.state
+        if global_state_metadata.c2_metadata_group_id is not None:
+            wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, global_state_metadata.c2_metadata_group_id)
+        # Write the latest request tails to the persistent rings after local reads.
+        write_pcp_ring_rows(
+            gathered_kv_scores,
+            ring_state,
+            global_state_metadata.c2_ring_metadata,
+            c2_metadata.ring_source_row_indices,
+            c2_metadata.ring_request_indices,
+            c2_metadata.ring_token_offsets,
+        )
+        return latent
+
+    @classmethod
+    def _write_swa_cache(cls, attn, metadata, value):
+        if isinstance(metadata, AscendDSAV41PCPMetadata):
+            value = cls._gather_cache_rows(value, metadata)
+            metadata = metadata.global_metadata
+        super()._write_swa_cache(attn, metadata, value)
+
+    def _compress_and_write_caches(
+        self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
+    ):
+        if not isinstance(local_metadata.swa, AscendDSAV41PCPMetadata):
+            return super()._compress_and_write_caches(
+                attn,
+                hidden_states,
+                cos,
+                sin,
+                local_metadata,
+                global_metadata,
+                prepared_indexer=prepared_indexer,
+            )
+        self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+        if self.role.compress_ratio == 2:
+            latent = self._compress_local_c2(attn, hidden_states, local_metadata, global_metadata)
+            source_state_metadata = global_metadata.compressor.state
+            source_cos, source_sin = source_state_metadata.c2_source_cos, source_state_metadata.c2_source_sin
+            if source_cos is None or source_sin is None:
+                source_cos, source_sin = get_cos_and_sin_dsa(source_state_metadata.c2_source_positions)
+                source_cos = source_cos[attn.rotary_emb.layername]
+                source_sin = source_sin[attn.rotary_emb.layername]
+        else:
+            # Empty ranks skip C1 projection, never the restored cache write.
+            latent = (
+                attn.compressor(hidden_states)
+                if hidden_states.shape[0]
+                else hidden_states.new_empty((0, attn.head_dim), dtype=torch.bfloat16)
+            )
+            source_cos, source_sin = global_metadata.rope(
+                attn.rotary_emb.layername, global_metadata.swa.num_input_tokens
+            )
+        latent = self._gather_cache_rows(latent, local_metadata.swa)
+        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+
+
+class AscendDSAV41PCPImpl(V41PCPCacheImpl):
+    """Update global caches, then read the pages needed for rank-local attention."""
 
     def _read_index_cache(self, attn, read_metadata):
         source_cache, read_metadata = super()._read_index_cache(attn, read_metadata)
@@ -729,119 +876,6 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         )
         projector._parallel_o_proj.all_gather_weights()
         return prepared
-
-    @staticmethod
-    def _pack_cache_rows(rows, metadata):
-        if rows.shape[0] == metadata.local_num_tokens_after_padding:
-            return rows.contiguous()
-        padded = rows.new_zeros((metadata.local_num_tokens_after_padding, *rows.shape[1:]))
-        padded[: rows.shape[0]].copy_(rows)
-        return padded
-
-    @classmethod
-    def _gather_cache_rows(cls, rows, metadata):
-        padded = cls._pack_cache_rows(rows, metadata)
-        gathered = get_pcp_group().all_gather(padded, dim=0)
-        return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
-
-    @classmethod
-    def _start_swa_rows_gather(cls, rows, metadata) -> Callable[[], torch.Tensor]:
-        send = cls._pack_cache_rows(rows, metadata)
-        gathered, work = all_gather_async(send, get_pcp_group())
-
-        def finish():
-            # Keep the send alive and register the consumer of an aux-stream allocation.
-            _ = send
-            if work is not None:
-                work.wait()
-            gathered.record_stream(torch.npu.current_stream())
-            return torch.index_select(gathered, 0, metadata.hidden_restore_idx)
-
-        return finish
-
-    def _compress_local_c2(self, attn, hidden_states, local_metadata, global_metadata):
-        """Pool each local chunk with its predecessor, then update the persistent request rings."""
-        from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
-
-        c2_metadata = local_metadata.swa.c2_metadata
-        assert c2_metadata is not None
-        compressor = attn.compressor
-        hidden_states_fp32 = hidden_states.float()
-        kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)
-        send_kv_scores = kv.new_zeros((c2_metadata.send_token_indices.numel(), 2 * compressor.width))
-        if hidden_states.shape[0]:
-            send_kv_scores.copy_(
-                torch.cat((kv, scores), dim=-1).index_select(
-                    0, c2_metadata.send_token_indices.clamp_max(hidden_states.shape[0] - 1)
-                )
-            )
-            valid_send_rows = c2_metadata.send_valid_mask & (c2_metadata.send_token_indices < hidden_states.shape[0])
-            send_kv_scores.masked_fill_(~valid_send_rows[:, None], 0)
-        gathered_kv_scores = get_pcp_group().all_gather(send_kv_scores, dim=0)
-        ring_state = compressor.state_cache.kv_cache.squeeze(-2)
-        if hidden_states.shape[0]:
-            local_state_metadata = local_metadata.compressor.state
-            if local_state_metadata.c2_metadata_group_id is not None:
-                wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, local_state_metadata.c2_metadata_group_id)
-            latent = compressor.pool_projected(
-                kv,
-                scores,
-                local_state_metadata,
-                prev_rows=gathered_kv_scores,
-                prev_row_indices=c2_metadata.prev_token_row_indices,
-            )
-        else:
-            latent = hidden_states.new_empty((0, compressor.width), dtype=torch.bfloat16)
-        global_state_metadata = global_metadata.compressor.state
-        if global_state_metadata.c2_metadata_group_id is not None:
-            wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, global_state_metadata.c2_metadata_group_id)
-        # Write the latest request tails to the persistent rings after local reads.
-        write_pcp_ring_rows(
-            gathered_kv_scores,
-            ring_state,
-            global_state_metadata.c2_ring_metadata,
-            c2_metadata.ring_source_row_indices,
-            c2_metadata.ring_request_indices,
-            c2_metadata.ring_token_offsets,
-        )
-        return latent
-
-    @staticmethod
-    def _write_swa_cache(attn, metadata, value):
-        if isinstance(metadata, AscendDSAV41PCPMetadata):
-            value = AscendDSAV41PCPImpl._gather_cache_rows(value, metadata)
-            metadata = metadata.global_metadata
-        AscendDSAV41Impl._write_swa_cache(attn, metadata, value)
-
-    def _compress_and_write_caches(
-        self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
-    ):
-        if not isinstance(local_metadata.swa, AscendDSAV41PCPMetadata):
-            return super()._compress_and_write_caches(
-                attn,
-                hidden_states,
-                cos,
-                sin,
-                local_metadata,
-                global_metadata,
-                prepared_indexer=prepared_indexer,
-            )
-        self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-        if self.role.compress_ratio == 2:
-            latent = self._compress_local_c2(attn, hidden_states, local_metadata, global_metadata)
-            source_state_metadata = global_metadata.compressor.state
-            source_cos, source_sin = source_state_metadata.c2_source_cos, source_state_metadata.c2_source_sin
-            if source_cos is None or source_sin is None:
-                source_cos, source_sin = get_cos_and_sin_dsa(source_state_metadata.c2_source_positions)
-                source_cos = source_cos[attn.rotary_emb.layername]
-                source_sin = source_sin[attn.rotary_emb.layername]
-        else:
-            latent = attn.compressor(hidden_states)
-            source_cos, source_sin = global_metadata.rope(
-                attn.rotary_emb.layername, global_metadata.swa.num_input_tokens
-            )
-        latent = self._gather_cache_rows(latent, local_metadata.swa)
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
 
     def forward(self, attn, positions, hidden_states, output=None):
         # Every layer has SWA metadata carrying the batch's PCP and prefill state.

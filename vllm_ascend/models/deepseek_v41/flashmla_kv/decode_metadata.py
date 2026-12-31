@@ -207,6 +207,12 @@ def build_swa_rows(metadata, indices, lengths, positions, long_topk, rows, *, wr
     tokens = rows[0].shape[0]
     requests = metadata.num_reqs
     slots = metadata.flat_slot_mapping
+    if slots is None:
+        # A decode-only PCP rank can have a peer with prefill. Global cache
+        # writes own the slots, so use nonnegative local positions solely as
+        # the read validity mask. Never publish them as physical write slots.
+        assert write_slots is None
+        slots = positions[: metadata.num_actual_tokens]
     source_rows = min(slots.numel(), positions.numel(), indices.shape[0], lengths.shape[0])
     _flashmla_build_swa_rows[(min(tokens, MAX_MAPPING_PROGRAMS),)](
         metadata.query_start_loc,

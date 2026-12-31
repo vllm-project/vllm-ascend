@@ -343,14 +343,14 @@ def test_cross_layer_mega_mhc_accepts_optional_fused_ffn_without_repeating_mlp(m
     state = deepseek_v41_module.DecoderMHCState(image_token_mask=image_mask)
     first(torch.arange(rows), states, pre, input_ids=ids, next_layer=second, mhc_state=state)
 
-    if layout == "local":
+    if layout in ("local", "pcp"):
         invoke_fused.assert_called_once()
         assert invoke_fused.call_args.kwargs["input_ids"] is ids
         assert invoke_fused.call_args.kwargs["image_token_mask"] is image_mask
         assert invoke_fused.call_args.args[5] is first.hc_ffn_fn
     else:
         invoke_fused.assert_not_called()
-    used_fused = enabled and layout == "local"
+    used_fused = enabled and layout in ("local", "pcp")
     assert invoke_mlp.call_count == (0 if used_fused else 1)
     assert native.call_count == (1 if used_fused else 2)
     assert native.call_args.args[0] is moe_output
@@ -396,10 +396,391 @@ def test_mega_mhc_ffn_uses_layer_layout_after_model_tag_exits(monkeypatch, draft
     mlp.forward_after_mega_mhc.return_value = outputs
     fallback = MagicMock(return_value=outputs)
     monkeypatch.setattr(mhc_ops, "mega_mhc", fallback)
-    layer._forward_ffn(x, residual, mixes, input_ids=None)
+    ids = torch.tensor([1, 2])
+    image_mask = torch.tensor([True, False])
+    layer._forward_ffn(x, residual, mixes, input_ids=ids, image_token_mask=image_mask)
     assert layer.prefill_context_parallel_size == 8
-    assert mlp.forward_after_mega_mhc.call_count == (1 if draft else 0)
-    assert fallback.call_count == (0 if draft else 1)
+    assert layer.use_pcp is (not draft)
+    mlp.forward_after_mega_mhc.assert_called_once()
+    assert mlp.forward_after_mega_mhc.call_args.kwargs["input_ids"] is ids
+    assert mlp.forward_after_mega_mhc.call_args.kwargs["image_token_mask"] is image_mask
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [1, 0], ids=["one_row_dummy", "zero_rows"])
+@pytest.mark.usefixtures("a5_device")
+def test_pcp_empty_rank_routes_dummy_row_to_fused_ffn_and_falls_back_on_zero_rows(monkeypatch, rows):
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 0)
+    layer.use_pcp = True
+    x = torch.zeros(rows, 1024, dtype=torch.bfloat16)
+    residual = torch.zeros(rows, 4, 1024, dtype=torch.bfloat16)
+    pre = torch.ones(rows, 4)
+    post = torch.ones(rows, 4)
+    comb = torch.eye(4).repeat(rows, 1, 1)
+    mixes = MHCMixes(pre=pre, post=post, comb=comb)
+    ids = torch.zeros(rows, dtype=torch.int64)
+    image_mask = torch.zeros(rows, dtype=torch.bool)
+    fused_output = (residual, x, post, comb, pre)
+    invoke_fused = MagicMock(return_value=fused_output)
+    invoke_mlp = MagicMock(return_value=x)
+    fallback = MagicMock(return_value=fused_output)
+    monkeypatch.setattr(mhc_ops, "mega_mhc", fallback)
+
+    class FusedMLP(torch.nn.Module):
+        tp_size = 1
+        needs_fp32_router_input = False
+
+        def forward_after_mega_mhc(self, *args, **kwargs):
+            return invoke_fused(*args, **kwargs)
+
+        def forward(self, *args, **kwargs):
+            return invoke_mlp(*args, **kwargs)
+
+    layer.mlp = FusedMLP()
+    out_residual, out_x, out_mixes = layer._forward_ffn(x, residual, mixes, input_ids=ids, image_token_mask=image_mask)
+    assert out_residual is residual
+    assert out_x is x
+    assert out_mixes == mixes
+    if rows == 1:
+        invoke_fused.assert_called_once()
+        assert invoke_fused.call_args.args[0] is x
+        assert invoke_fused.call_args.kwargs["input_ids"] is ids
+        assert invoke_fused.call_args.kwargs["image_token_mask"] is image_mask
+        invoke_mlp.assert_not_called()
+        fallback.assert_not_called()
+    else:
+        invoke_fused.assert_not_called()
+        fallback.assert_called_once()
+        invoke_mlp.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("kept_rows", "expected_ids", "expected_mask"),
+    [
+        ([1, 3], [101, 103, 0], [True, False, False]),
+        ([], [0, 0, 0], [False, False, False]),
+    ],
+    ids=["compacted_with_padding", "empty_pcp_rank_zero_padded"],
+)
+@pytest.mark.usefixtures("a5_device")
+def test_pcp_swa_bounded_replay_preserves_image_token_mask_in_fused_ffn(
+    monkeypatch, kept_rows, expected_ids, expected_mask
+):
+    from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
+
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 0)
+    layer.use_pcp = True
+    seen: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    class FusedMLP(torch.nn.Module):
+        tp_size = 1
+        needs_fp32_router_input = False
+
+        def forward_after_mega_mhc(self, x, residual, pre, post, comb, *args, input_ids=None, image_token_mask=None):
+            seen.append((x, input_ids, image_token_mask))
+            return residual, x, post, comb, pre
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("PCP replay should route through forward_after_mega_mhc")
+
+    layer.mlp = FusedMLP()
+    fallback = MagicMock()
+    monkeypatch.setattr(mhc_ops, "mega_mhc", fallback)
+
+    model = SimpleNamespace(
+        layers=[layer],
+        decoder_replay_start=0,
+        end_layer=1,
+        aux_hidden_state_layers=(),
+        use_sequence_parallel=False,
+    )
+    replay = AscendDecoderReplayLayers(
+        window=2,
+        run_layers=lambda *args: deepseek_v41_module.DeepseekV41Model._run_replay_layers(model, *args),
+        row_buffers=[],
+    )
+    replay.context_factory = nullcontext
+    replay.rows = torch.tensor(kept_rows, dtype=torch.int64)
+    replay.num_actual_rows = len(kept_rows)
+    replay.num_padded_rows = 3
+
+    hidden_states = torch.randn(4, 4, 1024, dtype=torch.bfloat16)
+    pre_mix = torch.rand(4, 4)
+    positions = torch.arange(4)
+    input_ids = torch.tensor([100, 101, 102, 103], dtype=torch.int64)
+    image_token_mask = torch.tensor([False, True, True, False], dtype=torch.bool)
+
+    out_hidden, out_pre = replay.forward(
+        hidden_states,
+        pre_mix,
+        positions,
+        input_ids,
+        num_late_aux=0,
+        image_token_mask=image_token_mask,
+    )
+
+    assert len(seen) == 1
+    fused_x, fused_ids, fused_mask = seen[0]
+    assert fused_x.shape == (3, 1024)
+    assert fused_ids.tolist() == expected_ids
+    assert fused_mask.dtype == torch.bool
+    assert fused_mask.tolist() == expected_mask
+    fallback.assert_not_called()
+    assert out_hidden.shape == hidden_states.shape
+    assert out_pre.shape == pre_mix.shape
+
+
+@pytest.mark.parametrize("is_hash_layer", [True, False], ids=["hash_layer", "non_hash_layer"])
+@pytest.mark.usefixtures("a5_device")
+def test_pcp_hash_layer_skips_prequantized_mx_in_fused_ffn(monkeypatch, is_hash_layer):
+    """Verify PCP>1 hash layers fall back safely without borrowing prequantized MX buffers."""
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    from vllm_ascend.ops.fused_moe import deepgemm_mega_moe, fused_moe, routed_experts
+
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 0)
+    layer.use_pcp = True
+    hidden_size = 1024
+    experts, topk = 384, 6
+    x = torch.randn(2, hidden_size, dtype=torch.bfloat16)
+    residual = torch.randn(2, 4, hidden_size, dtype=torch.bfloat16)
+    pre = torch.rand(2, 4)
+    post = torch.rand(2, 4)
+    comb = torch.eye(4).repeat(2, 1, 1)
+    mixes = MHCMixes(pre=pre, post=post, comb=comb)
+    input_ids = torch.tensor([11, 22], dtype=torch.int64)
+    image_mask = torch.tensor([True, False], dtype=torch.bool)
+    mx = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty((2, hidden_size // 64), dtype=torch.int16),
+    )
+
+    backend = object.__new__(deepgemm_mega_moe.DeepGemmExperts)
+    backend.num_logical_experts = experts
+    backend.topk = topk
+    backend.hidden = hidden_size
+    backend.max_tokens = 16
+    backend.mx_activation_output = MagicMock(return_value=mx)
+
+    router = routed_experts.AscendFusedTopKRouter(
+        top_k=topk,
+        global_num_experts=experts,
+        scoring_func="sqrtsoftplus",
+        routed_scaling_factor=1.0,
+        tid2eid=torch.zeros((32, topk), dtype=torch.int32) if is_hash_layer else None,
+        bias_vl=torch.zeros(experts),
+    )
+    routed = SimpleNamespace(
+        layer_name="model.layers.0.mlp.experts",
+        mix_placement=False,
+        router=router,
+        _deepgemm_mega_moe=backend,
+        enable_npugraph_ex_static_kernel=False,
+    )
+    routed.can_use_mega_gate = routed_experts.AscendRoutedExperts.can_use_mega_gate.__get__(routed)
+
+    gate = SimpleNamespace(
+        weight=torch.ones((experts, hidden_size), dtype=torch.bfloat16),
+        e_score_correction_bias=torch.zeros(experts),
+    )
+    seen_runner_calls: list[dict[str, object]] = []
+    seen_mhc_kwargs: list[dict[str, object]] = []
+
+    class Runner:
+        layer_name = "model.layers.0.mlp.experts"
+        routed_experts = routed
+        _megamoe_shared_expert_fused = True
+        is_internal_router = True
+        moe_config = SimpleNamespace(tp_group=SimpleNamespace(world_size=1))
+        mega_mhc_mx_output = fused_moe.AscendMoERunner.mega_mhc_mx_output
+
+        def __init__(self, gate_obj):
+            self.gate = gate_obj
+
+        def __call__(self, hidden, router_logits, *, input_ids, prequantized_mx, image_token_mask):
+            seen_runner_calls.append(
+                {
+                    "hidden": hidden,
+                    "router_logits": router_logits,
+                    "input_ids": input_ids,
+                    "prequantized_mx": prequantized_mx,
+                    "image_token_mask": image_token_mask,
+                }
+            )
+            return hidden + 1
+
+    runner = Runner(gate)
+
+    moe = DeepseekV41MoE.__new__(DeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe.tp_size = 1
+    moe.is_sequence_parallel = False
+    moe.experts = runner
+    layer.mlp = moe
+
+    def fake_mega_mhc_into(
+        x_arg,
+        residual_arg,
+        pre_arg,
+        post_arg,
+        comb_arg,
+        *args,
+        out_fp8=None,
+        out_scale=None,
+        out_fp4=None,
+        out_fp4_scale=None,
+    ):
+        seen_mhc_kwargs.append(
+            {
+                "out_fp8": out_fp8,
+                "out_scale": out_scale,
+                "out_fp4": out_fp4,
+                "out_fp4_scale": out_fp4_scale,
+            }
+        )
+        return residual_arg.clone(), x_arg.clone(), post_arg.clone(), comb_arg.clone(), pre_arg.clone()
+
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False))
+    moe_ctx = SimpleNamespace(
+        in_profile_run=False,
+        moe_comm_type=routed_experts.MoECommType.FUSED_MC2,
+        padded_num_tokens=8,
+        draft_moe_comm_types={},
+    )
+    monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: ascend_cfg)
+    monkeypatch.setattr(deepseek_v41_module, "is_deepgemm_mega_moe_requested", lambda: True)
+    monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda name: runner)
+    monkeypatch.setattr(mhc_ops, "mega_mhc_into", fake_mega_mhc_into)
+    monkeypatch.setattr(fused_moe, "_EXTRA_CTX", moe_ctx)
+    monkeypatch.setattr(routed_experts, "_EXTRA_CTX", moe_ctx)
+
+    out_residual, out_x, out_mixes = layer._forward_ffn(
+        x, residual, mixes, input_ids=input_ids, image_token_mask=image_mask
+    )
+    torch.testing.assert_close(out_residual, residual)
+    torch.testing.assert_close(out_x, x + 1)
+    torch.testing.assert_close(out_mixes.pre, pre)
+    assert len(seen_mhc_kwargs) == 1
+    assert len(seen_runner_calls) == 1
+    torch.testing.assert_close(seen_runner_calls[0]["input_ids"], input_ids)
+    torch.testing.assert_close(seen_runner_calls[0]["image_token_mask"], image_mask)
+    if is_hash_layer:
+        backend.mx_activation_output.assert_not_called()
+        assert seen_mhc_kwargs[0]["out_fp8"] is None
+        assert seen_mhc_kwargs[0]["out_scale"] is None
+        assert seen_runner_calls[0]["prequantized_mx"] is None
+    else:
+        backend.mx_activation_output.assert_called_once()
+        assert seen_mhc_kwargs[0]["out_fp8"] is mx[0]
+        assert seen_mhc_kwargs[0]["out_scale"] is mx[1]
+        assert seen_runner_calls[0]["prequantized_mx"] is mx
+
+
+@pytest.mark.usefixtures("a5_device")
+def test_pcp_fused_ffn_fx_capture_preserves_image_token_mask(monkeypatch):
+    """Verify PCP>1 FX capture traces dsv41_mega_mhc_moe with image_token_mask intact."""
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner
+
+    layer = _cross_layer_fixture(DeepseekV41DecoderLayer, 0)
+    hidden_size = 1024
+    x = torch.randn(2, hidden_size, dtype=torch.bfloat16)
+    residual = torch.randn(2, 4, hidden_size, dtype=torch.bfloat16)
+    pre = torch.rand(2, 4)
+    post = torch.rand(2, 4)
+    comb = torch.eye(4).repeat(2, 1, 1)
+    input_ids = torch.tensor([10, 20], dtype=torch.int64)
+    image_mask = torch.tensor([False, True], dtype=torch.bool)
+    mx = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty((2, hidden_size // 64), dtype=torch.int16),
+    )
+
+    seen_masks: list[torch.Tensor] = []
+
+    def fake_mega_mhc_into(
+        x_arg,
+        residual_arg,
+        pre_arg,
+        post_arg,
+        comb_arg,
+        *args,
+        out_fp8=None,
+        out_scale=None,
+        out_fp4=None,
+        out_fp4_scale=None,
+    ):
+        assert out_fp8 is mx[0] and out_scale is mx[1]
+        assert out_fp4 is None and out_fp4_scale is None
+        return residual_arg.clone(), x_arg.clone(), post_arg.clone(), comb_arg.clone(), pre_arg.clone()
+
+    def run_moe(a, b, *, input_ids, prequantized_mx, image_token_mask):
+        assert prequantized_mx is mx
+        seen_masks.append(image_token_mask)
+        return a + 1
+
+    runner = MagicMock(side_effect=run_moe)
+    runner.layer_name = "model.layers.0.mlp.experts"
+    runner.is_internal_router = True
+    runner.routed_experts = SimpleNamespace(_deepgemm_mega_moe=object(), enable_npugraph_ex_static_kernel=False)
+    runner.mega_mhc_mx_output.return_value = mx
+
+    moe = DeepseekV41MoE.__new__(DeepseekV41MoE)
+    torch.nn.Module.__init__(moe)
+    moe.tp_size = 1
+    moe.is_sequence_parallel = False
+    moe.experts = runner
+
+    ascend_cfg = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_super_kernel=False))
+    monkeypatch.setattr(deepseek_v41_module, "get_ascend_config", lambda: ascend_cfg)
+    monkeypatch.setattr(deepseek_v41_module, "is_deepgemm_mega_moe_requested", lambda: True)
+    monkeypatch.setattr(moe_runner, "get_layer_from_name", lambda _: runner)
+    monkeypatch.setattr(mhc_ops, "mega_mhc_into", fake_mega_mhc_into)
+
+    def trace_ffn(x_in, residual_in, pre_in, post_in, comb_in, hc_fn, hc_scale, hc_base, norm_w, ids_in, mask_in):
+        layer_view = _layer()
+        layer_view.use_deepgemm_mega_mhc = True
+        layer_view.use_pcp = True
+        layer_view.hc_ffn_fn = hc_fn
+        layer_view.hc_ffn_scale = hc_scale
+        layer_view.hc_ffn_base = hc_base
+        layer_view.post_attention_layernorm = SimpleNamespace(weight=norm_w)
+        layer_view.mlp = moe
+        out_res, out_x, out_mixes = layer_view._forward_ffn(
+            x_in,
+            residual_in,
+            MHCMixes(pre=pre_in, post=post_in, comb=comb_in),
+            input_ids=ids_in,
+            image_token_mask=mask_in,
+        )
+        return out_res, out_x, out_mixes.post, out_mixes.comb, out_mixes.pre
+
+    args = (
+        x,
+        residual,
+        pre,
+        post,
+        comb,
+        layer.hc_ffn_fn.detach(),
+        layer.hc_ffn_scale.detach(),
+        layer.hc_ffn_base.detach(),
+        layer.post_attention_layernorm.weight.detach(),
+        input_ids,
+        image_mask,
+    )
+    graph = make_fx(trace_ffn, tracing_mode="fake")(*args)
+    op_nodes = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target is torch.ops.vllm_ascend.dsv41_mega_mhc_moe.default
+    ]
+    assert len(op_nodes) == 1
+    outputs = graph(*args)
+    runner.mega_mhc_mx_output.assert_called_once()
+    torch.testing.assert_close(runner.mega_mhc_mx_output.call_args.args[1], image_mask)
+    assert len(seen_masks) == 1
+    torch.testing.assert_close(seen_masks[0], image_mask)
+    torch.testing.assert_close(outputs[1], x + 1)
 
 
 def test_v41_hc_pre_dispatches_fused_operator_with_pre_mix():

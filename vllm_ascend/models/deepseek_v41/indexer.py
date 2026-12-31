@@ -789,6 +789,14 @@ def _sparse_select(view, query, scale, weights, candidates, plan, block_size, ou
     return visible, owners, pages, compact, schedule
 
 
+@dataclass(frozen=True)
+class CompactedC1Candidates:
+    """Candidate IDs survived replay compaction, but the full-batch row plan did not."""
+
+    cache_ptr: int
+    num_rows: int
+
+
 def select_c1_mqa(
     source_cache,
     source,
@@ -806,6 +814,12 @@ def select_c1_mqa(
     *,
     plan=None,
 ):
+    if not positions.numel():
+        # Replay can leave a PCP peer with only collective padding. No
+        # candidate plan or DeepSelect schedule is valid for that peer.
+        shared.flashmla_c1_plan = None
+        return shared.topk_indices[:0]
+
     import deep_select  # type: ignore[import-not-found]
 
     from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
@@ -828,9 +842,15 @@ def select_c1_mqa(
         state = shared.flashmla_c1_plan
         if state is None:
             return None
-        producer_key, sparse_plan = state
-        if producer_key != key:
-            raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
+        if isinstance(state, CompactedC1Candidates):
+            # Only the first consumer after compaction can rebind the page
+            # table. Rebuild visible lengths and the schedule from its rows.
+            if state.cache_ptr != view.data_ptr() or state.num_rows != tokens:
+                raise RuntimeError("C1 replay candidates must match the compact rows and original index K")
+        else:
+            producer_key, sparse_plan = state
+            if producer_key != key:
+                raise RuntimeError("C1 candidate producer and consumers must share the same index K and page table")
 
     # Decode shares the producer's full row table and the first consumer's
     # schedule across layers, including eager steps without a graph plan.
