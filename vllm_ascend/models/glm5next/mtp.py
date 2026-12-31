@@ -144,7 +144,7 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             return hidden_states, hidden_states
         hidden_states, _ = self.shared_head.norm(hidden_states, residual=residual)
         if sample_rows is not None and hidden_states.shape[0] != num_tokens:
-            full_hidden = hidden_states.new_empty((num_tokens, hidden_states.shape[-1]))
+            full_hidden = hidden_states.new_zeros((num_tokens, hidden_states.shape[-1]))
             full_hidden.index_copy_(0, sample_rows, hidden_states)
             hidden_states = full_hidden
         return hidden_states, hidden_states
