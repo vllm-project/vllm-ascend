@@ -77,6 +77,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
         )
 
+    def reset_hot_state(self) -> None:
+        super().reset_hot_state()
+        # Core calls this once the graphs are captured, which ran it with dummy rows.
+        for runtime in self.leader_runtimes:
+            fused = getattr(getattr(runtime, "cache_ops", None), "fused", None)
+            if fused is not None and fused.qlih_fe is not None:
+                fused.qlih_fe.invalidate()
+
     def _init_dma(self):
         super()._init_dma()
         initialize_worker_dma(self)

@@ -124,7 +124,6 @@ class AscendModelState(DefaultModelState):
     # Fused HiSparse decode (LIM + Copy-SFA). ``None`` keeps upstream's decode.
     speculator: Any = None
     hisparse_fused_decode: "FusedHiSparseDecode | None" = None
-    hisparse_plan_pipeline: Any = None
     # Rows taken over by new requests in this step; flushed by ``apply_staged_writes``.
     _hisparse_new_rows: list[int]
 
@@ -137,9 +136,9 @@ class AscendModelState(DefaultModelState):
 
         super().initialize_kv_cache(kv_cache_config, block_tables)
         if self.vllm_config.attention_config.hisparse_config is not None:
-            fused = bind_fused_hisparse_decode(self, getattr(self.speculator, "draft_attn_layer_names", set()))
-            self.hisparse_fused_decode = fused
-            self.hisparse_plan_pipeline = None if fused is None else fused.plan_pipeline
+            self.hisparse_fused_decode = bind_fused_hisparse_decode(
+                self, getattr(self.speculator, "draft_attn_layer_names", set())
+            )
 
     def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
         super().add_request(req_index, new_req_data)
@@ -158,8 +157,9 @@ class AscendModelState(DefaultModelState):
         """Join auxiliary metadata work even if input preparation failed."""
         try:
             # A forward that ended early may leave a plan waiting; drain it first.
-            if self.hisparse_plan_pipeline is not None:
-                self.hisparse_plan_pipeline.finish(failed=failed)
+            fused = self.hisparse_fused_decode
+            if fused is not None:
+                fused.plan_pipeline.finish(failed=failed)
         finally:
             if self.device_metadata is not None:
                 self.device_metadata.finish()

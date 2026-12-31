@@ -4,15 +4,19 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+import torch
 from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.hisparse import fused_ops
+from vllm_ascend.hisparse.fused_runner import _hook_plan
+from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 HISPARSE = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
@@ -31,6 +35,8 @@ SHARES_TOPK = SimpleNamespace(
     method="mtp",
     draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(index_share_for_mtp_iteration=True)),
 )
+# Stands in for the forward context a plan is primed with.
+CTX = object()
 
 
 def _config(dtype="int8", connector=None, **overrides):
@@ -152,6 +158,46 @@ class FusedOpsGateTest(unittest.TestCase):
             state.finish_execution(failed=True)
         fused.plan_pipeline.finish.assert_called_once_with(failed=True)
         state.device_metadata.finish.assert_called_once_with()
+
+        # Nothing wraps the models under graphs: their own forwards start and drain the plan.
+        plan = SimpleNamespace(draft=None, prime=Mock(), finish=Mock())
+        order = Mock()
+        order.attach_mock(plan.prime, "prime")
+        order.attach_mock(plan.finish, "finish")
+        fused.plan_pipeline = plan
+        model = torch.nn.Identity()
+        _hook_plan(model, state)
+        _hook_plan(model, state)  # Every KV layout binds again; the hooks must not pile up.
+        draft_model = torch.nn.Identity()
+        _hook_plan(draft_model, state, draft=True)
+        plan.draft = SimpleNamespace(prime=Mock(), finish=Mock())
+        with patch("vllm_ascend.hisparse.fused_runner.get_forward_context", return_value=CTX):
+            model(torch.zeros(1))
+            draft_model(torch.zeros(1))
+            with patch.object(model, "forward", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+                model(torch.zeros(1))
+        self.assertEqual(
+            order.mock_calls,
+            [call.prime(CTX), call.finish(failed=False), call.prime(CTX), call.finish(failed=True)],
+        )
+        self.assertEqual(plan.draft.prime.call_args_list, [call(CTX)])
+        self.assertEqual(plan.draft.finish.call_args_list, [call(failed=False)])
+        state.hisparse_fused_decode = None
+        model(torch.zeros(1))
+        self.assertEqual(len(order.mock_calls), 4)
+
+        # Core resets the connector once the graphs are captured; that drops their dummy history.
+        worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+        worker.leader_runtimes = [
+            SimpleNamespace(cache_ops=None),
+            SimpleNamespace(cache_ops=SimpleNamespace(fused=None)),
+            SimpleNamespace(cache_ops=SimpleNamespace(fused=SimpleNamespace(qlih_fe=None))),
+            SimpleNamespace(cache_ops=SimpleNamespace(fused=SimpleNamespace(qlih_fe=Mock()))),
+        ]
+        with patch.object(HiSparseConnectorWorker, "reset_hot_state") as reset:
+            worker.reset_hot_state()
+        reset.assert_called_once_with()
+        worker.leader_runtimes[-1].cache_ops.fused.qlih_fe.invalidate.assert_called_once_with()
 
     def test_what_does_not_fit_keeps_upstreams_decode(self):
         for device, dtype in DEVICES:

@@ -2,19 +2,50 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Model-state side of the fused HiSparse decode: LIM planning, eviction and MTP TopK reuse.
 
-AscendModelState calls into here from its own hooks, so the model runner stays unchanged.
+AscendModelState calls into here from its own hooks, and the models' forward hooks run the plan,
+so the model runner and the graph wrapper stay unchanged.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import torch
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.hisparse.fused_ops import fused_decode_unsupported_reason
+
+if TYPE_CHECKING:
+    from vllm_ascend.hisparse.plan_pipeline import AicpuPlanStream
+
+
+def _hook_plan(model: torch.nn.Module, model_state: Any, *, draft: bool = False) -> None:
+    """Run the plan where the model's own forward runs, inside captured graphs too.
+
+    The hooks look the plan up on every call because each KV layout binds a new one.
+    """
+
+    def plan() -> AicpuPlanStream | None:
+        fused = model_state.hisparse_fused_decode
+        return None if fused is None else fused.plan_pipeline.draft if draft else fused.plan_pipeline
+
+    def prime(module: torch.nn.Module, args: Any) -> None:
+        if (pipeline := plan()) is not None:
+            pipeline.prime(get_forward_context())
+
+    def finish(module: torch.nn.Module, args: Any, output: Any) -> None:
+        # Torch calls this hook with ``output=None`` when the forward, or the priming, raised.
+        if (pipeline := plan()) is not None:
+            pipeline.finish(failed=output is None)
+
+    if not getattr(model, "_hisparse_plan_hooked", False):
+        model._hisparse_plan_hooked = True
+        model.register_forward_pre_hook(prime)
+        model.register_forward_hook(finish, always_call=True)
 
 
 class FusedHiSparseDecode:
@@ -37,8 +68,9 @@ class FusedHiSparseDecode:
             max_query_rows=max(4, 1 + ((speculative.num_speculative_tokens if speculative else 0) or 0)),
         )
         self.plan_pipeline = AicpuPlanPipeline(layers, draft_layer_names)
+        _hook_plan(model_state.model, model_state)
         if speculator is not None:
-            speculator.hisparse_draft_pipeline = self.plan_pipeline.draft
+            _hook_plan(speculator.model, model_state, draft=True)
 
     def prepare_dummy(self) -> None:
         """Dummy batches run with the connector disabled and stage no request rows."""
