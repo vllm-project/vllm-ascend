@@ -312,6 +312,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._pending_sends: dict[Future, tuple[str, LayerTransferBatch]] = {}
         self._write_results: queue.SimpleQueue[Future] = queue.SimpleQueue()
         self._shared_writes: dict[int, set[Future]] = {}
+        self._shared_writes_lock = threading.Lock()
         self._inflight_writes: dict[str, int] = {}
         # Rotating cache entry name -> stage-local layer index.
         self._shared_layer_indices: dict[str, int] = {}
@@ -1135,7 +1136,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 del self._inflight_writes[engine_id]
             slot = self._shared_layer_indices.get(batch.layer_name)
             if slot is not None:
-                self._shared_writes[slot].remove(future)
+                with self._shared_writes_lock:
+                    self._shared_writes[slot].remove(future)
             try:
                 error = future.result()
             except Exception as exc:
@@ -1247,7 +1249,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 self._inflight_writes[engine_id] = self._inflight_writes.get(engine_id, 0) + 1
                 slot = self._shared_layer_indices.get(layer_name)
                 if slot is not None:
-                    self._shared_writes.setdefault(slot, set()).add(future)
+                    with self._shared_writes_lock:
+                        self._shared_writes.setdefault(slot, set()).add(future)
                 future.add_done_callback(self._write_results.put)
 
     def _send_done_after_transfers(
@@ -1349,9 +1352,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def wait_for_layer_reuse(self, layer_idx: int) -> None:
         # The source layer submits its WRITEs before the store's save completion.
         # The store waiter may run on a different thread. Snapshot only its slot.
-        pending = self._shared_writes.get(layer_idx)
-        if pending:
-            wait_futures(pending.copy())
+        with self._shared_writes_lock:
+            pending = self._shared_writes.get(layer_idx)
+            if not pending:
+                return
+            writes = pending.copy()
+        wait_futures(writes)
 
     def save_kv_layer(self, layer_name: str) -> None:
         if not self.kv_transfer_config.is_kv_producer or not self._prefilling_request_ids:

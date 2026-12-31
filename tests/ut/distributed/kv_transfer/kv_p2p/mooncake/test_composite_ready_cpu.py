@@ -185,6 +185,7 @@ def test_last_shared_hook_submits_writes_once():
     obj._pending_sends = {}
     obj._write_results = queue.SimpleQueue()
     obj._shared_writes = {}
+    obj._shared_writes_lock = threading.Lock()
     obj._inflight_writes = {"d": 1}
     obj._sender_executor = SimpleNamespace(submit=Mock(side_effect=[resident_write, shared_write]))
     obj._execute_layer_transfer = Mock()
@@ -212,7 +213,14 @@ def test_last_shared_hook_submits_writes_once():
     assert state.available_layers == {resident: (32, event)}
     obj._shared_writes[1] = {Future()}
     waited: list[Future[str | None]] = []
-    wait_futures = Mock(side_effect=waited.extend)
+
+    def wait_futures(writes):
+        assert not obj._shared_writes_lock.locked()
+        # Retiring the WRITE must not change the store waiter's snapshot.
+        with obj._shared_writes_lock:
+            obj._shared_writes[0].remove(shared_write)
+        waited.extend(writes)
+
     wait = load(PUSH, "wait_for_layer_reuse", {"wait_futures": wait_futures}, OWNER)
     wait(obj, 0)
     assert waited == [shared_write]
