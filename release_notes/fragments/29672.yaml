@@ -1,0 +1,8 @@
+pr: 29672
+entries:
+  - category: performance
+    text: >-
+      HiSparse limits background KV transfers during disaggregated decode.
+      In an Ascend A3 GLM-5.3 test with 32 decode ranks, 64 concurrent
+      requests, a shared 128K prefix and 1K output tokens, mean time per
+      output token decreased from 20.28 ms to 19.11 ms.
