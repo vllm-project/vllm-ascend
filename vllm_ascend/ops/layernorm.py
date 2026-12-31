@@ -21,6 +21,7 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm, RMSNormGated
 
 from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
 from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
@@ -120,6 +121,39 @@ class AscendRMSNorm(RMSNorm):
 
 
 class AscendGemmaRMSNorm(GemmaRMSNorm):
+    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
+        super().__init__(hidden_size, eps)
+        self.register_buffer("_rms_gamma", None, persistent=False)
+        self.register_load_state_dict_post_hook(self._refresh_after_state_dict)
+
+    @staticmethod
+    def _refresh_after_state_dict(module, incompatible_keys) -> None:
+        module.process_weights_after_loading()
+
+    @torch.inference_mode()
+    def process_weights_after_loading(self) -> None:
+        # Only this adaptor implements Gemma norm with a separate unit offset
+        # in both paths. Fused Q/K RoPE still consumes the raw checkpoint weight.
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            return
+        if self.weight.is_meta:
+            self._rms_gamma = None
+            return
+        gamma = self._rms_gamma
+        if gamma is None or gamma.device != self.weight.device or gamma.dtype != self.weight.dtype:
+            self._rms_gamma = 1.0 + self.weight
+        else:
+            # ACL graphs retain the buffer address across weight reloads.
+            torch.add(self.weight, 1.0, out=gamma)
+
+    def _apply(self, fn, recurse=True):
+        dtype = self.weight.dtype
+        super()._apply(fn, recurse=recurse)
+        if self._rms_gamma is not None and self.weight.dtype != dtype:
+            # Casting an already rounded offset can differ from adding in the new dtype.
+            self.process_weights_after_loading()
+        return self
+
     def forward_oot(
         self,
         x: torch.Tensor,
@@ -127,12 +161,20 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import torch_npu
 
+        gamma = self._rms_gamma
+        # Keep the differentiable weight addition when gradients are enabled.
+        # CPU offload can temporarily move just the parameters for a forward.
+        if torch.is_grad_enabled() or (gamma is not None and gamma.device != x.device):
+            gamma = None
         if residual is not None:
-            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, 1.0 + self.weight, self.variance_epsilon)
+            if gamma is None:
+                gamma = 1.0 + self.weight
+            x, _, residual = torch_npu.npu_add_rms_norm(x, residual, gamma, self.variance_epsilon)
             return x, residual
 
-        x = DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
-
+        if gamma is None:
+            return DeviceOperator.npu_gemma_rms_norm(x, self.weight, self.variance_epsilon)
+        x, _ = torch_npu.npu_rms_norm(x, gamma, self.variance_epsilon)
         return x
 
 

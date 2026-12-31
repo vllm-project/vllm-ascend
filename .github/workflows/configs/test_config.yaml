@@ -170,6 +170,9 @@ runner_mapping:
   # CANN V2 QLI selection and graph replay require A5.
   tests/e2e/pull_request/one_card/aclgraph/test_qli_metadata_a5\.py$:
     default: a5-1
+  # Both Gemma normalization paths consume the precomputed scale on A5.
+  tests/e2e/pull_request/one_card/aclgraph/test_gemma_rms_norm_offset_a5\.py$:
+    default: a5-1
   # MXFP8 QSA cache writes require the A5 device adaptor.
   tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5\.py$:
     default: a5-1
