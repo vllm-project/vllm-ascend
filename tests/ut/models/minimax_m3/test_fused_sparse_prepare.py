@@ -388,7 +388,8 @@ def test_compact_views_follow_layer_cache_lifetime(stacked):
     assert second() is None
 
 
-def test_wire_registration_advertises_compact_buffers_only_for_selected_layers():
+@pytest.mark.parametrize("split_heads", [False, True])
+def test_wire_registration_advertises_compact_buffers_only_for_selected_layers(split_heads):
     from vllm_ascend.models.minimax_m3 import fp8_wire
 
     capacity = 4
@@ -414,19 +415,23 @@ def test_wire_registration_advertises_compact_buffers_only_for_selected_layers()
     assert value.data_ptr() == key.data_ptr() + key[0].nbytes
     assert key.stride(0) == value.stride(0) == 2 * key[0].nbytes
 
+    if split_heads:
+        view = fp8_wire.head_transfer_views(worker, view)
+        assert [t.data_ptr() - storage.data_ptr() for t in view["middle"]] == [0, 8192, 10240, 18432]
+    components = view["middle"]
     metadata = SimpleNamespace(
         layer_names=["outer", "middle"],
         group_indices=[0, 0],
-        block_size_scales=[[1, 1], [0, 0]],
-        block_lens=[[16384, 16384], [10240, 10240]],
-        block_strides=[[16384, 16384], [key.stride(0), value.stride(0)]],
+        block_size_scales=[[1, 1], [0] * len(components)],
+        block_lens=[[16384, 16384], [t[0].nbytes for t in components]],
+        block_strides=[[16384, 16384], [t.stride(0) * t.element_size() for t in components]],
     )
-    writer.finalize_layout(metadata)
+    writer.finalize_layout(metadata, split_heads=split_heads)
     assert metadata.group_indices == [0, 1]
-    assert metadata.block_size_scales == [[1, 1], [1, 1]]
-    metadata.block_strides[1] = [10240, 10240]  # Reject the old planar stride.
+    assert metadata.block_size_scales == [[1, 1], [1] * len(components)]
+    metadata.block_strides[1] = [10240] * len(components)  # Reject the old planar stride.
     with pytest.raises(ValueError, match="incompatible transfer page"):
-        writer.finalize_layout(metadata)
+        writer.finalize_layout(metadata, split_heads=split_heads)
 
 
 def test_store_completion_does_not_release_pending_pull_pages():
