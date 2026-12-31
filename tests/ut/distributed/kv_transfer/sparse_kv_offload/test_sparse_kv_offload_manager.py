@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -7,6 +8,7 @@ import torch
 from torch import Tensor
 
 from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import (
     sparse_kv_offload_manager as manager_module,
 )
@@ -205,6 +207,44 @@ def _make_memory_plan_inputs(max_num_seqs=2):
 
 
 class TestSparseKVOffloadMemoryPlanning(unittest.TestCase):
+    def test_profile_and_reshape_use_each_host_layers_mla_dimensions(self):
+        spec = AscendMLAAttentionSpec(
+            block_size=2,
+            num_kv_heads=1,
+            head_size=6,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+            dtype=torch.bfloat16,
+            store_on_host=True,
+        )
+        specs = {
+            "host.0": spec,
+            "device": replace(spec, store_on_host=False),
+            "host.1": replace(spec, head_size=10, kv_lora_rank=6, qk_rope_head_dim=4),
+        }
+        runtime = SimpleNamespace(
+            speculative_config=None,
+            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=4),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)),
+        )
+        config = SimpleNamespace(topk_buffer_size=8, use_fused_copy_sfa=False)
+        backend = SimpleNamespace(get_kv_cache_shape=lambda *shape: shape)
+        k, v = torch.zeros(16, dtype=torch.int8), torch.zeros(8, dtype=torch.int8)
+
+        def cpu_empty(size, *, dtype, device):
+            self.assertEqual(device, "npu")
+            return _original_torch_empty(size, dtype=dtype)
+
+        with patch.object(torch, "empty", side_effect=cpu_empty):
+            buffers = manager_module.allocate_kv_offload_topk_profile_buffers(specs, runtime, config)
+            views = manager_module.reshape_kv_cache_tensors_for_sparse_kv_offload(
+                (k, v, k.clone(), v.clone(), spec.page_size_bytes), spec, backend, 0, runtime, config
+            )
+
+        self.assertEqual([(k.shape[-1], v.shape[-1]) for k, v in buffers], [(4, 2), (6, 4)])
+        self.assertEqual([t.shape for t in views[:4]], [(1, 2, 1, 4), (1, 2, 1, 2)] * 2)
+        self.assertEqual([t.shape for t in views[4:]], [(2, 8, 1, 4), (2, 8, 1, 2)])
+
     def test_non_a3_is_rejected(self):
         with (
             patch.object(manager_module, "_SPARSE_KV_OFFLOAD_MANAGER", None),

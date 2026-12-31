@@ -23,7 +23,6 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
 )
@@ -34,6 +33,7 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -119,15 +119,15 @@ def _sparse_kv_ops():
 def allocate_kv_offload_topk_buffer_pair(
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
+    kv_cache_spec: AscendMLAAttentionSpec,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     decode_width = 1
     if vllm_config.speculative_config is not None:
         decode_width += vllm_config.speculative_config.num_speculative_tokens
 
     topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
-    num_kv_heads = 1  # sparse kv offload only support sfa(mla) now.
-    k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
-    v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
+    num_kv_heads = kv_cache_spec.num_kv_heads
+    k_dim, v_dim = kv_cache_spec.split_dims
     max_num_topk_rows = min(
         vllm_config.scheduler_config.max_num_batched_tokens,
         vllm_config.scheduler_config.max_num_seqs * decode_width,
@@ -169,18 +169,19 @@ def allocate_kv_offload_topk_profile_buffers(
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    num_offload_layers = sum(bool(getattr(spec, "store_on_host", False)) for spec in kv_cache_spec.values())
-    if num_offload_layers == 0:
+    buffers = [
+        allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config, spec)
+        for spec in kv_cache_spec.values()
+        if isinstance(spec, AscendMLAAttentionSpec) and spec.store_on_host
+    ]
+    if not buffers:
         raise RuntimeError("Sparse KV offload profile did not find any host-resident SFA KV cache layers.")
 
-    buffers = [
-        allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
-    ]
     buffer_bytes = sum(tensor.numel() * tensor.element_size() for buffer_pair in buffers for tensor in buffer_pair)
     logger.info_once(
         "Sparse KV offload reserved %.2f GiB of KV offload topk buffers across %d layers for profile run.",
         buffer_bytes / (1 << 30),
-        num_offload_layers,
+        len(buffers),
     )
     return buffers
 
@@ -388,7 +389,7 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
 
 def reshape_kv_cache_tensors_for_sparse_kv_offload(
     raw_cache_tensors: tuple,
-    current_kv_cache_spec: AttentionSpec,
+    current_kv_cache_spec: AscendMLAAttentionSpec,
     attn_backend: type[AttentionBackend],
     tp_rank: int,
     vllm_config: VllmConfig,
@@ -404,8 +405,7 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
         current_kv_cache_spec.head_size,
     )
     mla_num_blocks, mla_block_size, num_kv_heads, _ = kv_cache_shape
-    k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
-    v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
+    k_dim, v_dim = current_kv_cache_spec.split_dims
     k_shape = (
         mla_num_blocks,
         mla_block_size,
@@ -430,7 +430,9 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
         k_cache_cpu = None
         v_cache_cpu = None
 
-    topk_buffer_k, topk_buffer_v = allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config)
+    topk_buffer_k, topk_buffer_v = allocate_kv_offload_topk_buffer_pair(
+        vllm_config, sparse_kv_offload_config, current_kv_cache_spec
+    )
     return (k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v)
 
 

@@ -116,8 +116,6 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
     attn_layers = {
         name: SimpleNamespace(
             prefix=name,
-            kv_lora_rank=512,
-            qk_rope_head_dim=64,
             get_attn_backend=lambda spec=spec: (
                 AscendSFAIndexerBackend if isinstance(spec, AscendSFAIndexerCacheSpec) else AscendSFABackend
             ),
@@ -125,11 +123,6 @@ def test_glm_dsa_reuses_mla_and_indexer_and_preserves_views(monkeypatch, dtype):
         for name, spec in specs.items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: attn_layers)
-    monkeypatch.setattr(
-        attn_utils,
-        "_get_attention_kv_cache_dims",
-        lambda name, _: (attn_layers[name].kv_lora_rank, attn_layers[name].qk_rope_head_dim),
-    )
     allocations = []
 
     def allocate(size, alignment, device):

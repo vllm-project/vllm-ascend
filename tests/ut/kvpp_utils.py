@@ -257,7 +257,6 @@ def make_attention_cache_case(packed, *, mla_cache_layout: str | None = None):
         )
         layer = MLAAttention.__new__(MLAAttention)
         torch.nn.Module.__init__(layer)
-        layer.kv_lora_rank, layer.qk_rope_head_dim = dims
         layer.num_heads = 1
         layer.kv_sharing_target_layer_name = None
         layer.get_attn_backend = lambda b=backend: b
