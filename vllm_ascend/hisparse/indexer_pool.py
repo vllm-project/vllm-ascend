@@ -64,9 +64,12 @@ class _PackedPagePool(SharedEventQueueBlockPool):
     def can_reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
         # vLLM main probes reset eligibility through this hook before clearing.
         # A write-back can keep device blocks busy after all logical pages are
-        # free, so keep the same device check on this hook. Deferred blocks
-        # belong to the device pool, not this logical page pool.
-        return self.device.get_usage() == 0 and self.get_num_free_blocks() == self.num_gpu_blocks - 1
+        # free, so keep the device check while nothing is deferred. Core pops
+        # blocks from every manager, so deferred blocks can be pages of this
+        # pool and must still allow the reset.
+        if not deferred_blocks and self.device.get_usage() != 0:
+            return False
+        return super().can_reset_prefix_cache(deferred_blocks)
 
     def _idle_slabs(self, blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         slab_ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)

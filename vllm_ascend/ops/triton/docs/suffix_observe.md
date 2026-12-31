@@ -15,7 +15,9 @@
 | --- | --- | --- | --- | --- |
 | `idx_mapping_ptr`, `num_sampled_ptr`, `num_rejected_ptr` | Input | Request slots and verification counts | int32 | `[B]` each |
 | `stats_ptr` | Input / Output | Counts by source/length bucket, draft position and accepted/observed field | int64 | `[18, K, 2]` |
-| `last_bucket_ptr`, `last_valid_ptr` | Input / Output | Previous bucket markers and valid draft counts; clearing writes only bucket markers | int32 | `[R]` each |
+| `last_bucket_ptr` | Input / Output | Previous bucket markers; clearing writes only bucket markers | int32 | `[R]` |
+| `num_drafted_ptr` | Input | Per-request valid draft counts | int32 | `[R]` |
+| `last_valid_ptr` | Input / Output (0.36.0 only) | Batch-ordered valid draft counts; replaced on main by per-request `num_drafted_ptr` | int32 | `[R]` |
 | `K`, `K_PO2`, `launch_options` | Attribute | Draft width, padded width and compiler options | Integers / mapping | Host values |
 
 ## Constraints
@@ -27,7 +29,7 @@ The wrapper derives the active count and its power-of-two reduction width from t
 ## Origin and Differences
 
 - **Origin**: [vLLM #60339](https://github.com/vllm-project/vllm/pull/60339).
-- **Differences**: Replace contended int64 atomics with int32 reductions followed by int64 updates. Non-power-of-two draft widths use scalar statistics accesses.
+- **Differences**: Replace contended int64 atomics with int32 reductions followed by int64 updates. Non-power-of-two draft widths use scalar statistics accesses. On vLLM main, read per-request valid draft counts from `num_drafted_ptr` instead of the 0.36.0 `last_valid_ptr` marker.
 
 ## Test Cases
 
