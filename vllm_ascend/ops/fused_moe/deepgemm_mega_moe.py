@@ -8,6 +8,7 @@ fused dispatch/GEMM/SwiGLU/combine operation, including the shared FP8 experts.
 Each EP rank owns a contiguous range of physical expert slots.
 """
 
+import inspect
 from typing import NamedTuple
 
 import torch
@@ -17,6 +18,7 @@ from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
@@ -24,6 +26,16 @@ DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 # The pinned kernel keeps its 32-block launch grid on both device variants.
 _SUPPORTED_DEEPGEMM_CUBE_COUNTS = (32, 36)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
+# Small batches and tail chunks cannot amortize MoonEP balance preparation;
+# bypass directly to the plain kernel when every EP rank has <= 512 tokens.
+_MOONEP_BYPASS_TOKEN_LIMIT = 512
+
+
+def _supports_load_balance_override(kernel) -> bool:
+    try:
+        return "load_balance" in inspect.signature(kernel).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
@@ -108,7 +120,8 @@ class DeepGemmExperts:
             raise ValueError("DeepGEMM symmetric scratch does not support overlapping microbatches")
         if config.lora_config is not None:
             raise ValueError("DeepGEMM fused experts do not support MoE LoRA")
-        rl_config = get_ascend_config().rl_config
+        ascend_config = get_ascend_config()
+        rl_config = ascend_config.rl_config
         # Extra cleanup tears down HCCL, and MegaMoE wake-up does not rebuild the symmetric buffer.
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             raise ValueError("DeepGEMM MegaMoE does not support RL sleep_mode_extra_cleanup. Disable extra cleanup.")
@@ -134,10 +147,6 @@ class DeepGemmExperts:
         self.topk = moe.experts_per_token
         self.activation_clamp = moe.swiglu_limit
         self.max_tokens = config.scheduler_config.max_num_batched_tokens
-        transfer = config.kv_transfer_config
-        # Select one mode for the EP group from its configured role and capacity.
-        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
-        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         self.mma_type = packed_weights.mma_type
         if self.mma_type not in ("fp8xfp4", "fp8xfp8"):
             raise ValueError(f"Unsupported DeepGEMM MegaMoE mma_type: {self.mma_type}")
@@ -145,7 +154,20 @@ class DeepGemmExperts:
         if self.use_activation_4bit and self.mma_type != "fp8xfp4":
             raise ValueError(f"{DEEPGEMM_MEGA_MOE_OPT_BACKEND} only supports W4A8 MXFP4 routed weights")
         deep_gemm = load_deepgemm()
+        moonep = ascend_config.enable_moonep
         moe_runtime = deep_gemm
+        if moonep:
+            if not 2 <= group.world_size <= 16:
+                raise ValueError("MoonEP requires 2 to 16 EP ranks")
+            if not callable(getattr(deep_gemm._C, "get_mega_moe_balance_metrics", None)):
+                raise RuntimeError(
+                    f"MoonEP requires a patched DeepGEMM-Ascend wheel. Loaded {deep_gemm.__file__}. "
+                    "Check whether vllm_ascend_kernels.deep_gemm shadows the standalone wheel."
+                )
+        transfer = config.kv_transfer_config
+        # Select one mode for the EP group from its configured role and capacity.
+        decode_only = transfer is not None and transfer.kv_role == "kv_consumer"
+        self._mode_kwargs = {"low_latency": True} if decode_only and self.max_tokens < _LOW_LATENCY_TOKEN_LIMIT else {}
         if self.use_activation_4bit:
             try:
                 import deep_gemm_pod  # type: ignore[import-not-found]
@@ -157,6 +179,8 @@ class DeepGemmExperts:
                 ) from exc
             moe_runtime = deep_gemm_pod
         self.kernel = moe_runtime.fp8_fp4_mega_moe
+        self.moonep = moonep
+        self._supports_balance_bypass = moonep and _supports_load_balance_override(self.kernel)
         self.mega_gate = deep_gemm.bf16_mega_gate
         self.num_shared_experts = packed_weights.num_shared_experts
         if not self.use_activation_4bit:
@@ -174,6 +198,9 @@ class DeepGemmExperts:
             self.mma_type,
         )
         cache_name = "_pod_a4w4_buffers" if self.use_activation_4bit else "_deepgemm_mega_moe_buffers"
+        if moonep:
+            # The base allocation and all draft views must share the same workspace layout.
+            cache_name = "_deepgemm_moonep_buffers"
         buffers = getattr(group, cache_name, None)
         if buffers is None:
             buffers = {}
@@ -189,6 +216,8 @@ class DeepGemmExperts:
                 options["input_dtype"] = torch.int8
             if self.mma_type != "fp8xfp4":
                 options["mma_type"] = self.mma_type
+            if moonep:
+                options["load_balance"] = True
             try:
                 buffer = moe_runtime.SymmBuffer(
                     group.device_group,
@@ -225,6 +254,12 @@ class DeepGemmExperts:
                 buffers[key].buffer.nbytes,
                 base is not None,
             )
+            if moonep:
+                logger.info_once(
+                    "DeepGEMM MegaMoE: load_balance=True EP=%d runtime=%s",
+                    group.world_size,
+                    deep_gemm.__file__,
+                )
             if self.use_activation_4bit:
                 logger.info("POD A4W4 URMA V0 buffer ready: experts=%d topk=%d", self.num_experts, self.topk)
         self.buffer = buffers[key]
@@ -282,10 +317,33 @@ class DeepGemmExperts:
                 **self._mode_kwargs,
                 **({"y_fp4": buffer.x_A4[:0]} if self.use_activation_4bit else {}),
             )
+            if self._supports_balance_bypass:
+                # Also pre-compile the plain bypass specialization over the same MoonEP workspace.
+                self.kernel(
+                    out,
+                    w13,
+                    w2,
+                    buffer,
+                    shared_l1_weights=shared_l1,
+                    shared_l2_weights=shared_l2,
+                    cumulative_local_expert_recv_stats=self.expert_tokens,
+                    activation_clamp=self.activation_clamp,
+                    load_balance=False,
+                    **self._mode_kwargs,
+                )
         finally:
             deep_gemm._C.set_dry_run(dry_run)
         torch.npu.synchronize()
         torch.distributed.barrier(group=group.cpu_group)
+
+    def _should_bypass_moonep(self) -> bool:
+        if not self._supports_balance_bypass:
+            return False
+        try:
+            max_tokens = _EXTRA_CTX.max_tokens_across_dp
+        except AssertionError:
+            return False
+        return max_tokens is not None and max_tokens <= _MOONEP_BYPASS_TOKEN_LIMIT
 
     @staticmethod
     def _shared_weight_pair(linear):
@@ -491,6 +549,7 @@ class DeepGemmExperts:
         if self.expert_tokens is not None:
             # The native counter accumulates. Clear it on the launch stream for each forward.
             self.expert_tokens.copy_(self.zero_expert_tokens, non_blocking=True)
+        balance_kwargs = {"load_balance": False} if self._should_bypass_moonep() else {}
         self.kernel(
             out,
             (layer.w13_weight, layer.w13_weight_scale),
@@ -501,6 +560,7 @@ class DeepGemmExperts:
             cumulative_local_expert_recv_stats=self.expert_tokens,
             activation_clamp=self.activation_clamp,
             **self._mode_kwargs,
+            **balance_kwargs,
             **fp4_args,
         )
         # Shared experts execute inside this kernel, so no side-stream
