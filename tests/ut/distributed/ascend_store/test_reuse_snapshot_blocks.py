@@ -191,7 +191,8 @@ class SnapshotTests(unittest.TestCase):
             w._prepare_load_gvas([m])
         query.assert_called_once()
         sleep.assert_not_called()
-        self.assertEqual(w._invalid_block_ids, {1})
+        # The 127-token snapshot occupies block 0. Block 1 is new this step.
+        self.assertEqual(w._invalid_block_ids, {0})
         self.assertFalse(m.can_save)
         self.assertFalse(m.load_keys)
 
@@ -218,7 +219,7 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(lease.call_count, 1 + expected_retries)
                 self.assertEqual(sleep.call_count, expected_retries)
                 self.assertTrue(all(call.args == (0.001,) for call in sleep.call_args_list))
-                self.assertEqual(w._invalid_block_ids, set() if recover else {1})
+                self.assertEqual(w._invalid_block_ids, set() if recover else {0})
                 self.assertEqual(bool(m.load_keys), recover)
 
     def test_other_data_planes_keep_their_save_range(self):

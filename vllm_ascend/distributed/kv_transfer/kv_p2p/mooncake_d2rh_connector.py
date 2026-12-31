@@ -1711,13 +1711,17 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         remote_host: str,
         remote_handshake_port: int,
         remote_port_send_num: dict[int, RemotePortInfo],
+        *,
+        participant: str | None = None,
     ) -> None:
         # D2RHThread already acknowledged the P-to-Host transfer. H2D reads
         # only the staged copy, so it must not complete the P request again.
         # Preserve base cleanup for CP peers that did not participate in a
         # pull and therefore received no first-hop completion notification.
         if remote_port_send_num and remote_port_send_num[remote_handshake_port]["num"] == 0:
-            super()._send_done_recv_signal(request_id, remote_host, remote_handshake_port, remote_port_send_num)
+            super()._send_done_recv_signal(
+                request_id, remote_host, remote_handshake_port, remote_port_send_num, participant=participant
+            )
 
     def _mark_request_task_done(self, request_id: str, all_task_done: bool) -> bool:
         # all_task_done marks the last SUBMITTED shard, not the last completed

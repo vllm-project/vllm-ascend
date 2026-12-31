@@ -11,10 +11,11 @@ Data plane (see zsc-sfa-kv-offload-merge-plan.md):
   cache as usual, then the layer's cache rows are committed D2H
   (``cache_cpu[slot] = cache_npu[slot]``) through the manager;
 - decode: no NPU main K/V cache at all (indexer K cache only). The current
-  token's K/V is produced compute-only. Fused LIM and Copy-SFA manage the
-  hot buffer and attend to the selected KV by default.
-- fused_overlap decode (optional via ``use_fused_overlap``): replace fused
-  LIM + Copy-SFA with ``npu_fused_sparse_attention_overlap``, reading full KV
+  token's K/V is produced compute-only and committed D2H directly; top-k
+  misses are loaded H2D into the resident (topk) buffer and a single
+  resident SFA attention runs.
+- fused_overlap decode (optional via ``use_fused_overlap``): replace resident
+  onload + SFA with ``npu_fused_sparse_attention_overlap``, reading full KV
   from the shared CPU pool while keeping a selection buffer on NPU.
 """
 
@@ -36,6 +37,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.v1.utils import CpuGpuBuffer
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -1111,11 +1113,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             or self._fused_overlap_selection_capacity[3] < cache_blocks_per_row
             or self.selection_kv_block_table.device != device
             or self.selection_kv_block_status.device != device
-            or self.selection_membership_map.device.type != "cpu"
+            or not get_sparse_kv_offload_manager().is_fused_membership_storage(self.selection_membership_map)
             or self.fused_overlap_last_req_ids.device != device
         )
         if needs_realloc:
-            if _EXTRA_CTX.capturing:
+            if get_forward_context().capturing:
                 raise RuntimeError(
                     "fused_overlap selection state must be preallocated before "
                     "NPUGraph capture: "
@@ -1181,7 +1183,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             raise RuntimeError("fused_overlap offload requires req_ids_tensor metadata for selection invalidation")
         device = last_req_ids.device
         token_to_req = attn_metadata.token_to_req[:num_tokens].to(device=device, dtype=torch.long)
-        if not _EXTRA_CTX.capturing:
+        if not get_forward_context().capturing and envs_ascend.VLLM_ASCEND_FSA_VALIDATE_DEVICE_METADATA:
             invalid_req_mapping = (token_to_req < 0) | (token_to_req >= num_reqs)
             if bool(invalid_req_mapping.any().item()):
                 raise RuntimeError(
@@ -1250,13 +1252,15 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
                 "fused_overlap full_kv_actual_seq must have one entry per decode "
                 f"request: got {full_kv_actual_seq.numel()} for num_reqs={num_reqs}"
             )
-        if _EXTRA_CTX.capturing:
+        if get_forward_context().capturing:
             return
         token_to_req = attn_metadata.token_to_req[:num_tokens]
         if token_to_req.numel() != num_tokens:
             raise RuntimeError(
                 f"fused_overlap token_to_req length mismatch: got {token_to_req.numel()} for num_tokens={num_tokens}"
             )
+        if not envs_ascend.VLLM_ASCEND_FSA_VALIDATE_DEVICE_METADATA:
+            return
         invalid_req_mapping = (token_to_req < 0) | (token_to_req >= num_reqs)
         if bool(invalid_req_mapping.any().item()):
             raise RuntimeError(
@@ -1296,7 +1300,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             .to(dtype=torch.int32)
             .contiguous()
         )
-        if not _EXTRA_CTX.capturing and bool((token_kv_lens <= 0).any().item()):
+        if (
+            not get_forward_context().capturing
+            and envs_ascend.VLLM_ASCEND_FSA_VALIDATE_DEVICE_METADATA
+            and bool((token_kv_lens <= 0).any().item())
+        ):
             raise RuntimeError(
                 "fused_overlap MTP flatten produced non-positive per-token kv lenses: "
                 f"token_kv_lens={token_kv_lens.detach().cpu().tolist()}"
@@ -1531,7 +1539,7 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             stable_prefix_lens_npu=common_inputs.stable_prefix_lens,
             visible_seq_lens_npu=full_kv_actual_seq,
             selection_membership_map=selection_membership_map,
-            capturing=bool(_EXTRA_CTX.capturing),
+            capturing=get_forward_context().capturing,
             skip_topk=self.skip_topk,
         )
         if not external_plan_prepared:
@@ -1573,11 +1581,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             num_tokens=num_tokens,
             selection_kv_cache=selection_kv_cache,
             selection_k_rope=selection_k_rope,
-            capturing=bool(_EXTRA_CTX.capturing),
+            capturing=get_forward_context().capturing,
         )
         attn_output = fused_op(**fused_inputs)
         attn_output = attn_output[..., : ql_nope_decode.shape[-1]].contiguous()
-        manager.wait_for_current_kv_writeback(bool(_EXTRA_CTX.capturing))
+        manager.wait_for_current_kv_writeback(get_forward_context().capturing)
         return attn_output
 
     def _execute_sparse_flash_attention_process(

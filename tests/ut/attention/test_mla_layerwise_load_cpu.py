@@ -45,6 +45,7 @@ def make_pool(has_load):
         layer_load_finished_events=[Event(), Event(), Event(), tracked_event],
         layer_load_tasks=[[], [], [], [object()] if has_load else []],
         prefetch_layer_map={},
+        prefill_slot_provider=None,
         external_slot_release_waiter=None,
         kv_recv_thread=SimpleNamespace(raise_if_failed=Mock()),
         _submit_ready_layer_loads=Mock(),
