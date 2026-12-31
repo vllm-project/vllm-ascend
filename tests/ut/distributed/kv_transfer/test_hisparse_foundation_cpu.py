@@ -52,6 +52,7 @@ from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
     hisparse_indexer_transfer_views,
+    prepare_hisparse_zero_views,
 )
 from vllm_ascend.hisparse.c8 import (
     C8_ROW_BYTES,
@@ -664,6 +665,15 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
         torch.testing.assert_close(view[block * stride, :, 0], original[block, 0])
     view[(blocks - 1) * stride, 1, 0, 2] = -73
     assert original[-1, 0, 1, 2] == -73
+
+    layer.kv_cache = caches["indexer"]
+    group = NS(layer_names=["indexer"], kernel_block_stride=0)
+    _, zero_context = prepare_hisparse_zero_views([group], {"indexer": layer})
+    expected = backing.clone()
+    expected.reshape(-1, page)[1::stride].zero_()
+    zero_context["indexer"].kv_cache[0].zero_()
+    assert torch.equal(backing, expected)
+    assert layer.kv_cache is caches["indexer"]
 
 
 @pytest.mark.parametrize("c8", [False, True])

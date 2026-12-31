@@ -10,6 +10,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
@@ -738,36 +739,41 @@ def test_pull_registers_producer_sources_and_consumer_destinations():
         engine.register_buffer.assert_called_once_with([10], [20])
 
 
+def _consumer_transfer(**extra):
+    return KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer", kv_connector_extra_config=extra)
+
+
 def test_memfabric_layout_validation_distinguishes_p_and_d():
+    pull = _consumer_transfer()
     cache = NS(hisparse_host_num_blocks=None)
     validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
     with pytest.raises(ValueError, match="requires HiSparse Host Source"):
-        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+        validate_hisparse_pd_config(pull, cache)
     cache.hisparse_host_num_blocks = 32
     cache.kv_cache_groups = [
         KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
         KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
     ]
-    validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+    validate_hisparse_pd_config(pull, cache)
     with pytest.raises(ValueError, match="ordinary Prefill KV"):
         validate_hisparse_pd_config(NS(is_kv_consumer=False), cache)
     source, indexer = cache.kv_cache_groups
     packed = IndexerManager.config(blocks_per_slab=4, other_blocks=1)
     cache.kv_cache_groups[1] = KVCacheGroup(indexer.kv_cache_specs, packed, indexer.block_size, role=indexer.role)
     with pytest.raises(ValueError, match="layerwise Push"):
-        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
-    validate_hisparse_pd_config(NS(is_kv_consumer=True, kv_connector_extra_config={"use_layerwise": True}), cache)
+        validate_hisparse_pd_config(pull, cache)
+    validate_hisparse_pd_config(_consumer_transfer(use_layerwise=True), cache)
     for dtype in (torch.int8, torch.float8_e4m3fn):
         window = SlidingWindowManager.layer_config(_packed_window_spec(dtype), sliding_window=128)
         cache.kv_cache_groups = [source, indexer, KVCacheGroup.from_layers({"loop2": window})]
-        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+        validate_hisparse_pd_config(pull, cache)
     unrelated = KVCacheGroup.from_layers({"unrelated": FullAttentionManager.layer_config(make_full_spec())})
     cache.kv_cache_groups = [source, indexer, unrelated]
     with pytest.raises(ValueError, match="packed C8 window"):
-        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+        validate_hisparse_pd_config(pull, cache)
     cache.kv_cache_groups = [source]
     with pytest.raises(ValueError, match="transfer groups"):
-        validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+        validate_hisparse_pd_config(pull, cache)
 
 
 @pytest.mark.parametrize(
@@ -1638,7 +1644,7 @@ def test_hisparse_push_registers_kda_states_from_strided_pages():
             state,
         ],
     )
-    transfer = NS(is_kv_consumer=True, kv_connector_extra_config={"use_layerwise": True})
+    transfer = _consumer_transfer(use_layerwise=True)
     validate_hisparse_pd_config(transfer, cache)
     worker = make_consumer_worker(cache, {})
     # Another layer occupies the start of every slab row.
@@ -1651,7 +1657,7 @@ def test_hisparse_push_registers_kda_states_from_strided_pages():
     assert temporal.data_ptr() == conv.data_ptr() + conv[0].nbytes
     assert torch.count_nonzero(slab) == torch.count_nonzero(slab[1, 1]) > 0
     with pytest.raises(ValueError, match="transfer groups"):
-        validate_hisparse_pd_config(NS(is_kv_consumer=True, kv_connector_extra_config={}), cache)
+        validate_hisparse_pd_config(_consumer_transfer(), cache)
     cache.kv_cache_groups[2] = replace(state, enable_kv_transfer=False)
     with pytest.raises(ValueError, match="state transfer"):
         validate_hisparse_pd_config(transfer, cache)

@@ -120,17 +120,13 @@ def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_
     num_blocks = 5856
     key, value = (torch.ones(num_blocks, 1, 1, 2) for _ in range(2))
     topk_key, topk_value = (torch.full((32, 4, 1, 2), 7.0) for _ in range(2))
-    # Dense HiSparse alias over a slab with one unrelated page between Indexer pages.
-    indexer = torch.ones(2 * num_blocks - 1, 1, 1, 2, dtype=torch.int8)
+    indexer = torch.ones(num_blocks, 1, 1, 2, dtype=torch.int8)
     # Empty host/device views do not need a zeroer. TopK components do not use
     # logical block IDs, even when device-resident paged K/V are also present.
     binding = container(
         (key if keep_device_kv else None, value if keep_device_kv else None, None, None, topk_key, topk_value)
     )
-    context = {
-        "main": SimpleNamespace(kv_cache=binding),
-        "indexer": SimpleNamespace(kv_cache=(indexer,), hisparse_block_stride=2),
-    }
+    context = {"main": SimpleNamespace(kv_cache=binding), "indexer": SimpleNamespace(kv_cache=(indexer,))}
     zeroer = v2_utils.AscendV2KVBlockZeroer(
         torch.device("cpu"),
         [_group(["main", "indexer"])],

@@ -1385,7 +1385,7 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
     else:
         # Layerwise Push sends the final KDA checkpoint through Mooncake's Mamba path.
         # Pull only understands packed C8 windows and single-page Indexer layout after Indexer.
-        push = bool((getattr(transfer, "kv_connector_extra_config", None) or {}).get("use_layerwise", False))
+        push = transfer.get_from_extra_config("use_layerwise", False)
         if _is_packed_indexer_group(transferable[1]) and not push:
             raise ValueError("Packed HiSparse Indexer PD transfer requires layerwise Push")
         for group in transferable[2:]:
