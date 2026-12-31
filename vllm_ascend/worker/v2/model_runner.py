@@ -111,6 +111,7 @@ from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
 from vllm_ascend.models.deepseek_v41.cache_config import uses_a5_packed_cache
 from vllm_ascend.models.host_offload import track_host_offload_owners
+from vllm_ascend.observability.ms_metrics.handlers.parallel import begin_ep_comm_step, flush_ep_comm_step
 from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -914,6 +915,7 @@ class NPUModelRunner(GPUModelRunner):
             buffers = getattr(self, "input_buffers", None)
             dummy_buffers = buffers if dummy_run and hasattr(buffers, "dummy_batch_shape") else None
             previous_dummy_shape = dummy_buffers.dummy_batch_shape if dummy_buffers is not None else None
+            begin_ep_comm_step(active=not dummy_run and not is_profile)
             try:
                 if dummy_buffers is not None:
                     # Nested dummy forwards outside this path must not inherit a logical shape.
@@ -941,6 +943,7 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+                flush_ep_comm_step(failed=forward_failed)
         if not dummy_run and not is_profile:
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False

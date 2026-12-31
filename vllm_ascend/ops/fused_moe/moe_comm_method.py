@@ -35,6 +35,12 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.observability.ms_metrics.handlers.parallel import (
+    ep_comm_timing_enabled,
+    record_ep_combine_span,
+    record_ep_comm_event,
+    record_ep_dispatch_span,
+)
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEFusedExpertsInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput, build_mlp_compute_input
@@ -181,10 +187,23 @@ class MoECommMethod(ABC):
 
         before_dispatch_evt = maybe_record_event()
 
+        record_ep_timing = self.moe_config.ep_size > 1 and not _EXTRA_CTX.capturing and ep_comm_timing_enabled()
+        ep_comm_name = ""
+        ep_rank = 0
+        if record_ep_timing:
+            comm_type = getattr(_EXTRA_CTX, "moe_comm_type", None)
+            ep_comm_name = getattr(comm_type, "name", str(comm_type)) if comm_type is not None else type(self).__name__
+            ep_rank = getattr(self.token_dispatcher, "ep_rank_id", None)
+            if ep_rank is None:
+                ep_rank = getattr(self.moe_config, "ep_rank", 0)
+
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
         )
+        dispatch_start_evt = record_ep_comm_event() if record_ep_timing else None
         token_dispatch_output = self.token_dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+        if dispatch_start_evt is not None:
+            record_ep_dispatch_span(ep_comm_name, ep_rank, dispatch_start_evt, record_ep_comm_event())
 
         mlp_compute_input = build_mlp_compute_input(
             fused_experts_input=fused_experts_input,
@@ -199,10 +218,13 @@ class MoECommMethod(ABC):
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
         before_combine_evt = maybe_record_event()
+        combine_start_evt = record_ep_comm_event() if record_ep_timing else None
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,
             combine_metadata=token_dispatch_output.combine_metadata,
         )
+        if combine_start_evt is not None:
+            record_ep_combine_span(ep_comm_name, ep_rank, combine_start_evt, record_ep_comm_event())
 
         return FusedExpertsResult(
             routed_out=routed_out,
