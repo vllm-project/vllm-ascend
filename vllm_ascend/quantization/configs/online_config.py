@@ -16,11 +16,8 @@
 #
 """Platform-local online quantization for floating-point checkpoints."""
 
-from functools import partial
-
 import torch
 from vllm import envs
-from vllm.config import get_current_vllm_config
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec, merge_quantization_config, quant_key_name
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
@@ -34,7 +31,7 @@ from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_c
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_METHODS
-from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
+from vllm_ascend.quantization.methods.online.mxfp8 import get_mxfp8_checkpoint_method
 
 
 def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool | None = None) -> type | None:
@@ -140,38 +137,7 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
     ) -> QuantizeMethodBase | None:
         if spec.weight != kMxfp8Static or spec.activation != default or spec.hadamard_size is not None:
             return None
-
-        from vllm.model_executor.layers.quantization.online.loading import quantize_on_load
-
-        from ..method_adapters import AscendFusedMoEMethod, AscendLinearMethod
-        from ..methods.w8a8.w8a8_mxfp8 import (
-            AscendW8A8MXFP8DynamicFusedMoEMethod,
-            AscendW8A8MXFP8DynamicLinearMethod,
-            quantize_mxfp8_weight,
-        )
-
-        if isinstance(layer, RoutedExperts):
-            if layer.moe_config.has_bias or layer.moe_config.w13_num_shards != 2:
-                raise NotImplementedError("Online Ascend MoE requires gated experts without bias.")
-            method = AscendFusedMoEMethod(AscendW8A8MXFP8DynamicFusedMoEMethod(), layer.moe_config)
-            names = ("w13_weight", "w2_weight")
-        elif isinstance(layer, LinearBase):
-            method = AscendLinearMethod(AscendW8A8MXFP8DynamicLinearMethod())
-            names = ("weight",)
-        else:
-            return None
-
-        # The transfer thread need not have the model construction context.
-        quantize = partial(quantize_mxfp8_weight, scale_alg=get_dynamic_mx_quant_scale_alg(get_current_vllm_config()))
-        create_weights = method.create_weights
-
-        def create_weights_quantized_on_load(layer, *args, **kwargs):
-            create_weights(layer, *args, **kwargs)
-            for name in names:
-                quantize_on_load(layer, name, quantize, f"{name}_scale")
-
-        method.create_weights = create_weights_quantized_on_load
-        return method
+        return get_mxfp8_checkpoint_method(layer)
 
     def get_quant_method(self, layer, prefix):
         # Choose the NPU fallback before upstream instantiates a default

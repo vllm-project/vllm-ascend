@@ -492,7 +492,7 @@ class WeightUpdateTestWorkerExtension:
         from vllm import envs
         from vllm.model_executor.model_loader.reload.direct import reloads_directly
 
-        from vllm_ascend.quantization.methods.w8a8.online_mxfp8 import (
+        from vllm_ascend.quantization.methods.online.mxfp8 import (
             AscendMxfp8OnlineLinearMethod,
             AscendMxfp8OnlineMoEMethod,
         )

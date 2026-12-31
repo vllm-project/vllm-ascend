@@ -18,7 +18,8 @@ from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import create_mock_vllm_config
 from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod, AscendLinearMethod
-from vllm_ascend.quantization.methods.w8a8 import online_mxfp8, w8a8_mxfp8
+from vllm_ascend.quantization.methods.online import mxfp8
+from vllm_ascend.quantization.methods.w8a8 import w8a8_mxfp8
 
 
 class TestOnlineMxfp8(TestBase):
@@ -48,8 +49,8 @@ class TestOnlineMxfp8(TestBase):
         experts.moe_config = Mock(w13_num_shards=2, has_bias=False)
         for mode, expected in (
             ("direct", AscendFusedMoEMethod),
-            ("layerwise", online_mxfp8.AscendMxfp8OnlineMoEMethod),
-            ("auto", online_mxfp8.AscendMxfp8OnlineMoEMethod),
+            ("layerwise", mxfp8.AscendMxfp8OnlineMoEMethod),
+            ("auto", mxfp8.AscendMxfp8OnlineMoEMethod),
         ):
             with self.subTest(mode=mode):
                 method = self._get_method(mode, experts, "mlp.experts")
@@ -85,7 +86,7 @@ class TestOnlineMxfp8(TestBase):
             set_current_vllm_config(create_mock_vllm_config()),
             patch.object(w8a8_mxfp8, "use_cann_megamoe", return_value=False),
             patch("vllm_ascend.utils._should_trans_nz", return_value=False),
-            patch.object(w8a8_mxfp8.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize) as quant,
+            patch.object(mxfp8.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize) as quant,
         ):
             layer.w13_weight.weight_loader(layer.w13_weight, w13)
             quant.assert_not_called()
@@ -104,7 +105,7 @@ class TestOnlineMxfp8(TestBase):
 
         layer = self.layer
         layer.quant_method = self._get_method("layerwise", layer, "proj")
-        self.assertIsInstance(layer.quant_method, online_mxfp8.AscendMxfp8OnlineLinearMethod)
+        self.assertIsInstance(layer.quant_method, mxfp8.AscendMxfp8OnlineLinearMethod)
         layer.skip_weight_nz_conversion = True
         layer.tp_rank, layer.tp_size = 0, 1
         with (
@@ -122,7 +123,7 @@ class TestOnlineMxfp8(TestBase):
             self.assertTrue(layer.weight.is_meta)
             self.assertEqual(layer.weight.dtype, torch.bfloat16)
             source = (torch.arange(64 * 96).reshape(64, 96) % 7 + value).to(torch.bfloat16)
-            with patch.object(w8a8_mxfp8.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize) as quant:
+            with patch.object(mxfp8.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize) as quant:
                 layer.weight.weight_loader(layer.weight, source)
             quant.assert_called_once()
             self.assertEqual(layer.weight.dtype, torch.float8_e4m3fn)
@@ -145,7 +146,7 @@ class TestOnlineMxfp8(TestBase):
             source = torch.full((64, 96), value, dtype=torch.bfloat16)
             expected = source.to(torch.float8_e4m3fn)
             scales = torch.arange(256, dtype=torch.uint8).reshape(64, 2, 2)
-            with patch.object(w8a8_mxfp8.torch_npu, "npu_dynamic_mx_quant", return_value=(expected, scales)) as quant:
+            with patch.object(mxfp8.torch_npu, "npu_dynamic_mx_quant", return_value=(expected, scales)) as quant:
                 layer.weight.weight_loader(layer.weight, source)
             quant.assert_called_once()
             self.assertTrue(torch.equal(layer.weight.view(torch.uint8), expected.view(torch.uint8)))

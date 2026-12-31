@@ -25,9 +25,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 from vllm_ascend.quantization.method_adapters import AscendOnlineFusedMoEMethod, AscendOnlineLinearMethod
-from vllm_ascend.quantization.methods.w8a8.online_mxfp8 import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
 
 from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
+from .mxfp8 import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
 
 # Only an omitted activation selects the default. Explicit null is a distinct key.
 DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey] = {
