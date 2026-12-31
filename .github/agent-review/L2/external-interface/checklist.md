@@ -29,13 +29,13 @@ stable IDs (`L2-external-interface#slug`).
 - `L2-external-interface#no-raw-dict-config` [Default: MUST-FIX]: New
   configuration keys must be parsed into typed fields in `AscendConfig`
   (`vllm_ascend/ascend_config.py`) following the existing sub-config pattern
-  (`EplbConfig`, `RlConfig`). Business code must consume those typed fields
-  instead of parsing raw dictionaries such as
-  `additional_config.get("key", default)` or equivalent scattered lookups.
-  New key names must generalize beyond the motivating model or workload.
-  Applies to new fields in `AscendConfig` and new `additional_config` keys.
-  Flag raw dictionary parsing of a new key, an untyped field, or a name tied
-  to one model or workload. User documentation is covered by
+  (`EplbConfig`, `RlConfig`). New key names must generalize beyond the
+  motivating model or workload, and the key must use the typed configuration
+  structure rather than remaining outside `AscendConfig`. Applies to new
+  fields in `AscendConfig` and new `additional_config` keys. Flag a new key
+  that is not parsed into a typed field, an untyped field, or a name tied to
+  one model or workload. Direct raw dictionary reads in business code are
+  covered by `L1#no-raw-dict-config`; user documentation is covered by
   `config-documentation`.
 
 - `L2-external-interface#config-derive-automatically` [Default: SHOULD-FIX]:
@@ -51,9 +51,10 @@ stable IDs (`L2-external-interface#slug`).
   type, default, valid range, and when it takes effect, plus migration notes
   when behavior changes. Applies to new fields in `AscendConfig` and new
   `additional_config` keys. Internal derived fields that are computed by
-  `AscendConfig` and explicitly reject user input (for example
-  `num_head_replica` and `enable_sparse_li_c4`) are not user-configurable and
-  are exempt. Flag a missing or incomplete entry for a user-configurable key.
+  `AscendConfig` and cannot be configured by users (for example
+  `num_head_replica` and `enable_sparse_li_c4`; user-supplied values are
+  ignored or explicitly rejected) are not user-configurable and are exempt.
+  Flag a missing or incomplete entry for a user-configurable key.
 
 - `L2-external-interface#config-startup-validation` [Default: MUST-FIX]:
   External parameters must be validated for unsupported hardware or combinations

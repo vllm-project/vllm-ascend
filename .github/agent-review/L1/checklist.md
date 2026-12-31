@@ -9,12 +9,22 @@ IDs (`L1#slug`) so agent findings can cite them.
 - `L1#env-var-source` [Default: MUST-FIX]: vLLM-Ascend must not add new environment variables;
   new configuration belongs in `AscendConfig` or `additional_config`. Business code may read
   environment variables that are defined by runtime dependencies, upstream vLLM, or another
-  component. Every `os.getenv`/`os.environ.get` read must have a comment stating where the
-  variable is defined or owned. Reference vLLM-Ascend-defined variables through
+  component. Every direct environment variable read, including `os.getenv()`,
+  `os.environ.get()`, and `os.environ[...]`, must have a comment identifying its source.
+  Reference vLLM-Ascend-defined variables through
   `vllm_ascend/envs.py`; adding such a variable is governed by
   `L2-external-interface#no-new-env-vars`. Do not read an environment variable that is neither
   defined in `envs.py` nor identified as owned by a documented external source. Applies to
   added or changed environment reads in all modules.
+- `L1#no-raw-dict-config` [Default: MUST-FIX]: Business code must not read configuration
+  through raw dictionary access on `additional_config`, such as
+  `getattr(vllm_config, "additional_config", None).get("key", default)`,
+  `vllm_config.additional_config.get("key", default)`, or `additional_config["key"]`.
+  New configuration keys are parsed into typed fields in `AscendConfig`; business code
+  consumes those typed fields. Applies to added or changed configuration reads in all
+  modules, including modules outside the external-interface domain. Flag a direct raw
+  dictionary read of a configuration key in business code. The typed-parsing, naming, and
+  documentation requirements for new keys are in `L2-external-interface#no-raw-dict-config`.
 
 ## Code style
 
@@ -83,9 +93,8 @@ IDs (`L1#slug`) so agent findings can cite them.
   explain why in a comment or the PR description. Applies to new variables, helpers, classes,
   and weight-handling code. Flag: (1) redefining a variable/helper that upstream already
   provides; (2) duplicated logic between two paths that can be normalized; (3) code that should
-  be merged into vLLM. The decision to propose a general optimization upstream is left to
-  maintainers; do not require an upstream PR or TODO solely because a local optimization could
-  live upstream.
+  be merged into vLLM.
+
 ## PR hygiene
 
 - `L1#release-note` [Default: SHOULD-FIX]: User-facing changes ship a release note fragment in
@@ -137,5 +146,4 @@ them; future reviews use the current rule that covers the same concern.
 | `L1#no-silent-none` | `general#runtime-crash`, `general#contract-break`, `general#logic-boundary`, `general#silent-corruption` |
 | `L1#no-model-branch` | Removed; model implementations are model-specific, not shared paths |
 | `L1#no-new-env-vars` | `L2-external-interface#no-new-env-vars` for new definitions and `L1#env-var-source` for reads |
-| `L1#no-raw-dict-config` | `L2-external-interface#no-raw-dict-config` |
 | `L1#perf-measured` | Removed; performance claims are checked by `general#claim-mismatch` and missing measurements are coverage gaps |
