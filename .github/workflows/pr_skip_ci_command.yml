@@ -43,7 +43,7 @@ permissions:
 jobs:
   skip-ci:
     name: Grant or revoke the revert CI waiver
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     timeout-minutes: 10
     steps:
       - name: Resolve command direction

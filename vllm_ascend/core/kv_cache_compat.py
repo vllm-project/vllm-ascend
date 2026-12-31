@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Temporary Ascend-only bridge for vLLM #61452 legacy cache consumers.
 
-Remove this bridge after Ascend's native manager-config migration lands.
+Remove this bridge after Ascend's native manager-config migration lands; see
+https://github.com/vllm-project/vllm-ascend/issues/26394. This module patches
+nothing process-wide: the legacy spec and group views stay local to Ascend's
+cache planners, and the upstream planner owns ``needs_kv_cache_zeroing``.
 """
 
 from collections import Counter

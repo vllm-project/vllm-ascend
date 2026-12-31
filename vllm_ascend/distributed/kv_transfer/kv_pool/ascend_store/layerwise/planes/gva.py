@@ -6,31 +6,45 @@
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import numpy as np
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
+    memcache_meta_prefetch_configured,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
+    LayerTransferTask,
+    SharedBlockData,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
+    LoadSpec,
     ReqMeta,
     block_hash_to_str,
     get_block_hashes,
 )
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.request import Request
+
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
         LayerwiseKVPoolWorker,
     )
@@ -64,6 +78,135 @@ def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> 
     return selected
 
 
+_SSD_WAIT_SECONDS = 30.0
+_SSD_RETRY_SECONDS = 0.02
+
+
+@dataclass
+class _ProbeState:
+    prefix: tuple[int, tuple[BlockHash, ...]] | None
+    spec: LoadSpec
+    result: tuple[int | None, bool]
+    deadline: float
+    probe_keys: list[str]
+    retry_at: float = 0.0
+
+
+class MemCacheLayerwiseKVPoolScheduler(LayerwiseKVPoolScheduler):
+    """Defer layerwise requests while Meta is populating their SSD-backed keys."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        use_layerwise: bool,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        super().__init__(vllm_config, use_layerwise, kv_cache_config)
+        self._wait_for_ssd_prefetch = self.use_scheduler_lookup and memcache_meta_prefetch_configured()
+        self._ssd_pending: dict[str, _ProbeState] = {}
+        if self._wait_for_ssd_prefetch:
+            self.store_scheduler.resident_only = True
+
+    def _ssd_prefetch_pending(self, state: _ProbeState, keys: list[str]) -> bool:
+        infos = self.store_scheduler.batch_get_key_info(keys)
+        if infos is None or len(infos) != len(keys):
+            return False
+        ssd_media_type = 2
+        ssd_keys = []
+        ssd_only = set()
+        for key, info in zip(keys, infos, strict=True):
+            if info is None or info.size() <= 0:
+                # A missing public key invalidates the cached prefix, even if all other keys are ready.
+                state.prefix = None
+                return True
+            media = info.type_list()
+            if ssd_media_type in media:
+                ssd_keys.append(key)
+                if len(media) == 1:
+                    ssd_only.add(key)
+        if not ssd_keys:
+            return False
+
+        results = self.store_scheduler.batch_add_lease(ssd_keys, LAYERWISE_READ_LEASE_TTL_MS)
+        if results is None or len(results) != len(ssd_keys):
+            return False
+        acquired = []
+        has_error = need_refetch = False
+        for key, status in zip(ssd_keys, results, strict=True):
+            if status == 0:
+                acquired.append(key)
+            elif status != MEMCACHE_UNMATCHED_STATE:
+                has_error = True
+            elif state.retry_at > 0 and key in ssd_only:
+                need_refetch = True
+
+        if acquired:
+            self._release_scheduler_read_keys(acquired)
+        if len(acquired) == len(ssd_keys) or has_error:
+            return False
+        if need_refetch:
+            # Recompute the prefix and restart prefetch next round without resetting the deadline.
+            state.prefix = None
+        return True
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int | None, bool]:
+        if not self._wait_for_ssd_prefetch or not self.enable_lookup:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+        request_id = request.request_id
+        block_hashes = tuple(request.block_hashes)
+        now = time.monotonic()
+        state = self._ssd_pending.get(request_id)
+        prefix = (num_computed_tokens, block_hashes)
+        if state is None or state.prefix != prefix:
+            self._ssd_pending.pop(request_id, None)
+            result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+            spec = self.load_specs.get(request_id)
+            if spec is None or not (result[0] or spec.can_load):
+                return result
+            deadline = state.deadline if state else time.monotonic() + _SSD_WAIT_SECONDS
+            # Allocation sets can_load later. Only the probe may plan reads now.
+            metadata = AscendConnectorMetadata(set())
+            metadata.add_request(
+                ReqMeta(request_id, block_hashes=request.block_hashes, load_spec=replace(spec, can_load=True))
+            )
+            state = _ProbeState(prefix, spec, result, deadline, sorted(self._scheduler_read_keys(metadata)))
+        elif now < min(state.retry_at, state.deadline):
+            return None, False
+
+        if time.monotonic() < state.deadline:
+            keys = state.probe_keys
+            try:
+                wait_for_prefetch = bool(keys) and self._ssd_prefetch_pending(state, keys)
+            except Exception:
+                logger.warning("MemCache prefetch readiness probe failed; using worker lookup", exc_info=True)
+                wait_for_prefetch = False
+            now = time.monotonic()
+            if wait_for_prefetch and (state.prefix is None or now < state.deadline):
+                state.retry_at = now + _SSD_RETRY_SECONDS
+                self._ssd_pending[request_id] = state
+                self.load_specs.pop(request_id, None)
+                return None, False
+
+        if time.monotonic() >= state.deadline:
+            # Keep the admission decision if allocation is retried before dispatch.
+            self._ssd_pending[request_id] = state
+        else:
+            self._ssd_pending.pop(request_id, None)
+        self.load_specs[request_id] = state.spec
+        return state.result
+
+    def request_finished(self, request: Request, block_ids: list[int]) -> tuple[bool, dict[str, Any] | None]:
+        self._ssd_pending.pop(request.request_id, None)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        self._ssd_pending.pop(request.request_id, None)
+        return super().request_finished_all_groups(request, block_ids)
+
+
 class GvaDataPlane(LayerwiseDataPlane):
     """GVA-addressed pooling: allocate write targets and lease readable GVAs.
 
@@ -77,6 +220,25 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
+        self._temporary_save_keys: list[str] = []
+
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        worker = self._worker
+        gbl = worker.group_block_len.get(group_id) or []
+        if not gbl:
+            return worker.page_size_bytes, 0
+
+        shard_bytes = sum(gbl)
+        # Only standalone DCP packs shards into a shared object. Replicated
+        # groups need one payload and stacked PCP+DCP uses a key per shard.
+        if (
+            worker.pcp_size == 1
+            and worker.put_step > 1
+            and worker.dcp_size > 1
+            and group_id not in worker.dcp_replicated_group_ids
+        ):
+            return shard_bytes * worker.dcp_size, shard_bytes * worker.dcp_rank
+        return shard_bytes, 0
 
     def prepare_sessions(self, requests: list[ReqMeta]) -> dict[int, list[ReqMeta]]:
         """GVA opens no pool sessions; resolve the transfer targets instead.
@@ -90,10 +252,82 @@ class GvaDataPlane(LayerwiseDataPlane):
         self._alloc_gvas_for_save(requests)
         return {}
 
-    def finish_sessions(self) -> None:
-        """GVA loads read through worker-held addresses, not pool sessions."""
+    @property
+    def has_temporary_saves(self) -> bool:
+        return bool(self._temporary_save_keys)
+
+    def finish_sessions(self, *, writes_complete: bool = False) -> None:
+        """Release temporary writes after the step's transfers end."""
+        worker = self._worker
+        keys, self._temporary_save_keys = self._temporary_save_keys, []
+        if not keys:
+            return
+        status = 0 if writes_complete else -1
+        for batch in worker._layerwise_key_batches(keys):
+            try:
+                results = worker.m_store.batch_write_finish(batch, [status] * len(batch))
+                if results is None or len(results) != len(batch) or any(result != 0 for result in results):
+                    logger.warning("Memcache could not finish all temporary KV writes")
+                if writes_complete:
+                    store = worker.m_store.store
+                    assert store is not None
+                    results = store.remove_batch(batch)
+                    if results is None or len(results) != len(batch) or any(result != 0 for result in results):
+                        logger.warning("Memcache could not remove all temporary KV keys")
+            except Exception:
+                logger.exception("Memcache temporary KV cleanup failed")
 
     # --- save path -----------------------------------------------------------
+
+    def allocate_temporary_saves(
+        self, requests: list[ReqMeta], group_id: int, local_saves: SharedBlockData | None = None
+    ) -> SharedBlockData | None:
+        """Allocate private write targets for KV that a later layer reads on this rank."""
+        worker = self._worker
+        block_size = worker.grouped_block_size[group_id]
+        blocks_to_save = []
+        for request in requests:
+            if not request.can_save:
+                continue
+            start_token = request.save_start_token
+            if request.load_spec is not None and request.load_spec.can_load:
+                start_token = max(start_token, request.load_spec.pool_hit_tokens)
+            if start_token >= request.target_token_len:
+                continue
+            ids: np.ndarray | list[int] | None = request.get_block_ids_array(group_id)
+            if ids is None:
+                ids = request.block_ids_by_group[group_id]
+            start = start_token // block_size
+            stop = (request.target_token_len + block_size - 1) // block_size
+            blocks_to_save.append(np.asarray(ids[start:stop], dtype=np.int64))
+
+        if not blocks_to_save:
+            return None
+        block_ids = np.unique(np.concatenate(blocks_to_save))
+        block_ids = block_ids[block_ids != 0]
+        if local_saves is not None:
+            # PCP may have assigned only a subset of the public writes to this rank.
+            block_ids = np.setdiff1d(block_ids, local_saves.block_ids_arr)
+        if not block_ids.size:
+            return None
+
+        # Only entries read by later layers need space on this rank.
+        alloc_size = worker._temporary_page_sizes[group_id]
+        key_prefix = f"layerwise-step/{uuid4().hex}/"
+        keys = [key_prefix + str(block_id) for block_id in block_ids]
+        gvas = []
+        for batch in worker._layerwise_key_batches(keys):
+            addresses = worker.m_store.batch_alloc(batch, [alloc_size] * len(batch), LAYERWISE_READ_LEASE_TTL_MS)
+            valid = []
+            if addresses is not None:
+                for key, address in zip(batch, addresses):
+                    if 0 < address < MEMCACHE_SSD_HIT_GVA:
+                        self._temporary_save_keys.append(key)
+                        valid.append(address)
+            if addresses is None or len(addresses) != len(batch) or len(valid) != len(batch):
+                raise RuntimeError(f"Memcache could not allocate temporary KV pages for group {group_id}")
+            gvas.extend(valid)
+        return SharedBlockData(block_ids, np.asarray(gvas, dtype=np.int64), [], [])
 
     def _alloc_gvas_for_save(self, requests: list[ReqMeta]) -> None:
         worker = self._worker
@@ -173,7 +407,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     endpoint_block = (request.target_token_len - 1) // effective_block_size
                     if endpoint_block >= len(block_ids_by_group) or block_ids_by_group[endpoint_block] == NULL_BLOCK_ID:
                         raise ValueError("Recurrent cache endpoint has no allocated state page")
-                alloc_size = worker._global_group_alloc_size(group_id)
+                alloc_size, _ = self.group_object_layout(group_id)
                 group_block_hashes = get_block_hashes(block_hashes, effective_block_size, worker.hash_block_size)
 
                 save_start_block = request.save_start_token // effective_block_size
@@ -350,6 +584,106 @@ class GvaDataPlane(LayerwiseDataPlane):
         return None
 
     # --- load path -----------------------------------------------------------
+
+    def build_cross_layer_load_data(
+        self,
+        requests: list[ReqMeta],
+        group_id: int,
+        source_load_task: LayerTransferTask | None,
+        step_save_data: SharedBlockData | None,
+        temporary_save_data: SharedBlockData | None = None,
+    ) -> tuple[SharedBlockData, SharedBlockData]:
+        """Build the reader's ordinary loads and reverse copies from the source layer's addresses."""
+        worker = self._worker
+        block_size = worker.grouped_block_size[group_id]
+        blocks_by_request = {}
+        for request in requests:
+            ids: np.ndarray | list[int] | None = request.get_block_ids_array(group_id)
+            if ids is None:
+                ids = request.block_ids_by_group[group_id]
+            count = (request.target_token_len + block_size - 1) // block_size
+            if len(ids) < count:
+                raise ValueError(f"Missing block table for cross-layer KV read in request {request.req_id}")
+            blocks_by_request[id(request)] = ids[:count]
+
+        pages = np.unique(np.concatenate(list(blocks_by_request.values())))
+        pages = pages[pages != 0]
+        leased_gvas = np.zeros(pages.size, dtype=np.int64)
+        written_gvas = np.zeros_like(leased_gvas)
+        source_load_data = source_load_task.shared_block_data if source_load_task is not None else None
+        for data, addresses in (
+            (source_load_data, leased_gvas),
+            (step_save_data, written_gvas),
+            (temporary_save_data, written_gvas),
+        ):
+            if data is None:
+                continue
+            assert data.block_gvas_arr is not None
+            positions = np.asarray(np.searchsorted(pages, data.block_ids_arr))
+            indices = np.flatnonzero((positions < pages.size) & (data.block_gvas_arr > 0))
+            indices = indices[pages[positions[indices]] == data.block_ids_arr[indices]]
+            addresses[positions[indices]] = data.block_gvas_arr[indices]
+
+        if source_load_task is not None:
+            # The source layer may load its old tail before appending this step's tokens.
+            partial_blocks = []
+            for block_range in source_load_task.block_ranges:
+                idx = block_range.partial_block_index
+                ids = blocks_by_request[id(block_range.request)]
+                if idx is not None and idx < len(ids):
+                    partial_blocks.append(ids[idx])
+            if partial_blocks:
+                leased_gvas[np.isin(pages, partial_blocks)] = 0
+
+        missing = (leased_gvas == 0) & (written_gvas == 0)
+        if missing.any():
+            # Save deduplication can skip a committed key or a key saved by another request.
+            relevant = {pages[pos]: pos for pos in np.flatnonzero(missing | (written_gvas > 0))}
+            keys_by_pos = {}
+            for request in requests:
+                hashes = get_block_hashes(request.block_hashes, block_size, worker.hash_block_size)
+                full_hashes = min(request.target_token_len // block_size, len(hashes))
+                for block_idx, block in enumerate(blocks_by_request[id(request)]):
+                    pos = relevant.get(block)
+                    if pos is None:
+                        continue
+                    if block_idx < full_hashes:
+                        keys_by_pos[pos] = worker._make_layerwise_full_key(
+                            group_id, block_hash_to_str(hashes[block_idx])
+                        )
+                        continue
+                    if not missing[pos]:
+                        continue
+                    snapshot = worker._snapshot_keys.get(request.req_id, {}).get(group_id, {})
+                    key = snapshot.get(block_idx)
+                    # A retained snapshot for an earlier chunk may omit this step's tokens.
+                    if key is not None and key == worker._make_layerwise_partial_key(
+                        request, group_id, block_idx, request.target_token_len
+                    ):
+                        keys_by_pos[pos] = key
+            written_by_key = {key: written_gvas[pos] for pos, key in keys_by_pos.items() if written_gvas[pos]}
+            committed = defaultdict(list)
+            for pos in np.flatnonzero(missing):
+                key = keys_by_pos.get(pos)
+                if key in written_by_key:
+                    written_gvas[pos] = written_by_key[key]
+                elif key is not None:
+                    committed[key].append(pos)
+            for keys in worker._layerwise_key_batches(list(committed)):
+                addresses = self._lease_load_gvas(keys)
+                if addresses is not None:
+                    for key, gva in zip(keys, addresses, strict=True):
+                        leased_gvas[committed[key]] = gva
+            if np.any((leased_gvas == 0) & (written_gvas == 0)):
+                raise RuntimeError("Cross-layer KV is missing from both the pool and this step's saves")
+
+        written = written_gvas > 0
+        current = SharedBlockData(pages[written], written_gvas[written], [], [])
+        if temporary_save_data is not None and step_save_data is not None:
+            # PCP can mix public and temporary saves. Match the final GVAs because
+            # deduplication can map several block IDs to the same saved page.
+            current.temporary_block_mask = np.isin(current.block_gvas_arr, temporary_save_data.block_gvas_arr)
+        return SharedBlockData(pages[~written], leased_gvas[~written], [], []), current
 
     def _prepare_load_gvas(self, requests: list[ReqMeta]) -> None:
         if not self._worker.use_layerwise_transfer:

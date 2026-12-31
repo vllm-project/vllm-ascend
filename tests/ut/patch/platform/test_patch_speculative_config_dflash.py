@@ -218,3 +218,22 @@ def test_kimi_dflash_preserves_composed_user_override():
 
     assert normalized is config
     assert _rope_parameters(normalized)["attention_factor"] == 1.0
+
+
+@pytest.mark.parametrize("override", ["hc_mix", "hc_mean"])
+def test_draft_hf_overrides_forward_aux_hidden_state(override):
+    # v0.36.0 forwards only RoPE keys upstream; the Ascend patch also forwards
+    # the DFlash aux-tap selection on that lane. Main already forwards it.
+    selected = SpeculativeConfig._select_draft_hf_overrides(
+        {"aux_hidden_state": override, "rope_theta": 50000.0, "vocab_size": 1}
+    )
+    assert selected == {"aux_hidden_state": override, "rope_theta": 50000.0}
+
+    nested = SpeculativeConfig._select_draft_hf_overrides(
+        {"text_config": {"aux_hidden_state": override, "vocab_size": 1}}
+    )
+    assert nested == {"text_config": {"aux_hidden_state": override}}
+
+    # A draft without the field keeps the upstream default source, and the
+    # selection never invents a value for it.
+    assert SpeculativeConfig._select_draft_hf_overrides({"vocab_size": 1}) == {}

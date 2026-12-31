@@ -144,7 +144,7 @@ class AscendUnquantizedFusedMoEMethod310(UnquantizedFusedMoEMethod):
 
 
 class AscendRoutedExperts310(AscendRoutedExperts):
-    def __init__(self, *args, n_shared_experts: int = 0, **kwargs):
+    def __init__(self, *args, n_shared_experts: int | None = None, **kwargs):
         super().__init__(*args, n_shared_experts=n_shared_experts, **kwargs)
         if self.quant_config is None:
             # Preserve the pre-refactor BF16 lifecycle: let upstream create

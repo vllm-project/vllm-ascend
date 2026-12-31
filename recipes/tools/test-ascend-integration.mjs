@@ -99,6 +99,36 @@ test("opt-in PD preset is checked with Ascend router and its edited Mooncake con
   assert.equal(checked.findings.filter((f) => f.severity === "error").length, 0);
 });
 
+test("DeepSeek-V4-Pro A2 PD keeps sleep mode without expandable segments on all eight nodes", async () => {
+  const source = new URL("../overlays/deepseek-ai/DeepSeek-V4-Pro.yaml", import.meta.url);
+  const { meta, variants, presets } = yaml.load(fs.readFileSync(source, "utf8"));
+  const recipes = fixture((o) => {
+    o.meta.hardware = { ascend_910b: meta.hardware.ascend_910b };
+    o.variants = { ascend_w4a8: variants.ascend_w4a8 };
+    o.presets = { ascend_pd_a2: presets.ascend_pd_a2 };
+  });
+  // The upstream model recipe enables sleep mode in both PD roles.
+  const base = path.join(tmp, "deepseek-v4-pro-core");
+  write(path.join(base, "models/test/Fixture.yaml"), { ...core,
+    model: { ...core.model, architecture: "moe" }, compatible_strategies: ["pd_cluster"],
+    strategy_overrides: { pd_cluster: {
+      prefill: { vllm_args: ["--enable-sleep-mode"] }, decode: { vllm_args: ["--enable-sleep-mode"] },
+    } },
+  });
+  const report = await run({ renderer, recipes, hardware: "ascend_910b", variant: "ascend_w4a8",
+    override: overrides.map((v) => v.startsWith("vllm=") ? `vllm=${base}` : v) });
+  const pd = report.results.find((r) => r.preset === "ascend_pd_a2");
+  assert.ok(pd, JSON.stringify(report.findings));
+  assert.deepEqual(pd.workers.map((w) => w.role), ["prefill", "decode"]);
+  for (const { role, node_commands } of pd.workers) {
+    assert.equal(node_commands.length, 4);
+    for (const node of node_commands) {
+      assert.ok(node.argv.includes("--enable-sleep-mode"));
+      assert.ok(!Object.hasOwn(node.env, "PYTORCH_NPU_ALLOC_CONF"), `${role} node ${node.node_rank}`);
+    }
+  }
+});
+
 test("every declared preset point is checked with its own image and JSON edits", async () => {
   const report = await run(presetConfig({ points: true, active: false }));
   const points = report.results.filter((r) => r.preset === "tuned");
@@ -249,6 +279,23 @@ test("undeclared restricted hardware does not create fallback errors for an inhe
   const report = await run(unrestrictedVariantConfig());
   assert.deepEqual(report.results.filter((r) => r.variant === "default").map((r) => r.hardware), ["ascend_910c"]);
   assert.equal(report.summary.blocking, 0);
+});
+
+test("supported_variants limits Baseline and hardware-wide presets only on listed profiles", async () => {
+  const options = unrestrictedVariantConfig(true);
+  const file = path.join(options.recipes, "overlays/test/Fixture.yaml");
+  const patch = yaml.load(fs.readFileSync(file, "utf8"));
+  patch.meta.supported_variants = { ascend_910c: ["ascend"] };
+  patch.presets = { tuned: { hardware: "ascend_910c", strategy: "single_node_tp", default: false } };
+  write(file, patch);
+
+  const report = await run(options);
+  assert.equal(report.summary.blocking, 0);
+  const listed = report.results.filter((r) => r.hardware === "ascend_910c");
+  assert.ok(listed.some((r) => r.preset === "baseline"));
+  assert.ok(listed.some((r) => r.preset === "tuned"));
+  assert.ok(listed.every((r) => r.variant === "ascend"));
+  assert.ok(report.results.some((r) => r.hardware === "ascend_950dt" && r.variant === "default"));
 });
 
 test("declared restricted hardware still reports missing Ascend installation settings as warnings", async () => {

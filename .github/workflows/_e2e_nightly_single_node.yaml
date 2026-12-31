@@ -1,4 +1,4 @@
-#
+﻿#
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -165,7 +165,11 @@ defaults:
 # and ignore the lint / 1 card / 4 cards test type
 concurrency:
   group: ascend-nightly-${{ github.workflow_ref }}-${{ github.ref }}-${{ inputs.vllm_ascend_branch }}-${{ inputs.config_file_path || inputs.tests }}${{ inputs.request_id && format('-{0}', inputs.request_id) || '' }}
-  cancel-in-progress: true
+  # Only cancel in-progress runs for PR-triggered / manual rerun requests (which
+  # carry a request_id). Scheduled nightly runs must not be preempted by a newer
+  # scheduled run of the same case: the older queued request wins the runner and
+  # would otherwise cancel a run that already started.
+  cancel-in-progress: ${{ inputs.request_id != '' }}
 
 permissions:
   contents: read
@@ -242,6 +246,7 @@ jobs:
         if: ${{ inputs.request_id != '' }}
         uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.vllm_ascend_ref }}
           path: ./temp-vllm-ascend
           fetch-depth: 1
@@ -447,7 +452,15 @@ jobs:
             pytest -sv tests/e2e/common/single_node/test_single_node.py 2>&1 | tee "$1"
           }
 
-          recipe_failure=""
+          # Report at the end of the step which configuration produced the final result.
+          report_result() {
+            echo "################################################################################"
+            echo "#  NIGHTLY RESULT: final=$1 ($2)"
+            echo "################################################################################"
+            echo "Nightly result: final=$1 ($2)." >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          recipe_status="not enabled"   # not enabled | failed | generation failed
           if [[ -n "$RECIPE_CONFIG_DIR" ]]; then
             echo "################################################################################"
             echo "#  RECIPE NIGHTLY: running the Recipe-rendered SIT configuration"
@@ -457,6 +470,7 @@ jobs:
                 run_sit "$RECIPE_CONFIG_DIR/pytest.log"; then
               cp "$RECIPE_CONFIG_DIR/pytest.log" /tmp/test-logs/yaml-test.log
               echo "Recipe Nightly passed." >> "$GITHUB_STEP_SUMMARY"
+              report_result "RECIPE passed" "recipe=passed, SIT=skipped"
               exit 0
             fi
             # Isolate failed Recipe outputs before the legacy test writes its results.
@@ -465,16 +479,28 @@ jobs:
                 mv -- "$output" "$RECIPE_CONFIG_DIR/"
               fi
             done
-            recipe_failure="pytest failed"
+            recipe_status="failed"
           elif [[ "$RECIPE_CONFIG_OUTCOME" == "failure" ]]; then
-            recipe_failure="configuration generation failed"
+            recipe_status="generation failed"
           fi
 
-          if [[ -n "$recipe_failure" ]]; then
-            echo "::warning::Recipe Nightly $recipe_failure. Running the original SIT configuration."
-            echo "Recipe Nightly $recipe_failure. Fallback: original SIT configuration." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$recipe_status" != "not enabled" ]]; then
+            echo "::warning::Recipe Nightly $recipe_status. Running the original SIT configuration."
+            echo "Recipe Nightly $recipe_status. Fallback: original SIT configuration." >> "$GITHUB_STEP_SUMMARY"
           fi
-          run_sit /tmp/test-logs/yaml-test.log
+          echo "################################################################################"
+          if [[ "$recipe_status" == "not enabled" ]]; then
+            echo "#  SIT: running the original SIT configuration"
+          else
+            echo "#  SIT: running the original SIT configuration (Recipe $recipe_status, falling back)"
+          fi
+          echo "################################################################################"
+          if run_sit /tmp/test-logs/yaml-test.log; then
+            report_result "SIT passed" "recipe=$recipe_status, SIT=passed"
+          else
+            report_result "SIT failed" "recipe=$recipe_status, SIT=failed"
+            exit 1
+          fi
 
       - name: Dispatch Daily Issue update
         id: daily-report

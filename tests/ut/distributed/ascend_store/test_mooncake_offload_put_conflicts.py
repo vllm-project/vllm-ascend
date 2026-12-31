@@ -79,7 +79,7 @@ def test_window_continuation_keeps_public_key_after_conflict(put_worker):
         group_uses_align_state=[False],
         group_block_len=[[128]],
         group_num_layers={0: 1},
-        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=127))]),
+        kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=127)]),
     )
     request = NS(
         req_id="r",

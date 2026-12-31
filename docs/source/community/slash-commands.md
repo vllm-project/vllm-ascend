@@ -44,15 +44,15 @@ Trigger specific nightly test cases on A2 and A3. Supports only PR comments. Tes
 | `/ci nightly <test_cases> --aop_enabled` | Enable AOP hooks (bisect / classify) on failure |
 | `/ci nightly <test_cases> --log-path <path>` | Upload a test file or directory as a downloadable artifact |
 | `/ci nightly <test_cases> --profile` | Capture profiling traces during selected YAML-driven AISBench performance benchmarks |
-| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vllm |
+| `/ci nightly <test_cases> --vllm-ref <ref>` | Install the given vLLM commit / tag / branch instead of the image-baked vLLM |
 
 Use `--branch <name>` to specify a target branch. Without `--branch`, all arguments are treated as test cases (separated by commas or spaces) and the branch defaults to `main`.
 
-Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vllm commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vllm version baked into the nightly image, exactly as before.
+Use `--vllm-ref <ref>` to override the upstream vLLM version. `<ref>` is a vLLM commit SHA (full 40-char SHA recommended — GitHub cannot fetch abbreviated SHAs directly), a release tag (e.g. `v0.29.0`), or a branch name (e.g. `main`). The ref is fetched into the image's editable checkout at `/vllm-workspace/vllm` and reinstalled with `VLLM_TARGET_DEVICE=empty` (no kernel compilation), on single-node, multi-node, and accuracy test jobs alike; on multi-node it is installed in every pod. This applies to `/ci weekly` as well. Not specifying `--vllm-ref` keeps the vLLM version baked into the nightly image, exactly as before.
 
 > **Note**: vLLM derives its version from git tags at build time. A release tag installs the exact version (e.g. `0.29.0+empty`), but a bare SHA or branch name carries no tag information, so the installed version falls back to `0.1.dev1+g<sha>` — a warning is printed in the job log when this happens. Version-gated code paths in vllm-ascend may misbehave under such a fallback version, so prefer release tags for reliable results.
 >
-> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vllm ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vllm to the version expected by each bisected commit.
+> **Note**: vllm-ascend only tracks a specific vLLM version per branch (see the `vLLM version:` line auto-maintained in the PR description). Passing an incompatible vLLM ref may fail at install time or at the runtime version check; for a dev commit, set the `VLLM_VERSION` env var as described in the [versioning policy](versioning_policy.md) if needed. Also note that with `--aop_enabled`, the bisect pipeline may re-switch vLLM to the version expected by each bisected commit.
 
 Use `--aop_enabled` to enable the AOP (Aspect-Oriented Programming) pipeline, which
 automatically captures test results, classifies failures (env vs. code), and triggers
@@ -195,7 +195,7 @@ Build a "pre-merge" smoke image of this PR by dispatching the nightly image-buil
 /ci presmoke all --publish
 ```
 
-Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
+Chip names are the only accepted positional arguments — any other positional value is rejected with a bot reply, and a bare `/ci presmoke` dispatches nothing. The build is full-scale (Ubuntu and openEuler on amd64 and arm64) unless `--os` selects a single variant. Pass `--branch <name>` to choose the branch whose standard tag is used (default `main`), so the tag names match the standard nightly images.
 
 By default the images stay in the isolated `-presmoke` CI repositories — the standard nightly image repositories and the quay.io / cn-north-4 syncs are never touched — so a presmoke build cannot leak into nightly test results. `--publish` overrides that and writes the build into the standard image repositories, which is why it requires write+ on top of the triage+ the command itself needs (a write member can already merge code, so publishing the image is not a higher risk).
 
@@ -290,23 +290,20 @@ Only merged PRs can be reverted. If the revert encounters merge conflicts (e.g. 
 
 ### /ci run
 
-Test the **latest** commit of this PR with the `PR CI` workflow. Pushing new
-commits does not start CI on its own (the commit then has no `ci-gate` status and the
-PR stays blocked), so use `/ci run` when the PR is ready.
+Test the **latest** commit of this PR with the `PR CI` workflow. For PRs targeting
+`main`, a push cancels the previous PR CI run without starting tests on the new
+commit. Comment `/ci run` when the PR is ready.
 
-Unlike `/ci rerun`, which only retries jobs that already failed inside an existing run,
-`/ci run` starts a fresh suite run against the current head commit. The suite scope
-follows the labels the PR currently carries: without any of them only the lightweight
-tier (`pre-commit` + `unit-test`, plus advisory `codeql`, skipped when `ci-basic` is already green on this commit)
-runs; `ready-precise` adds the precise NPU E2E;
-`main2main` dispatches the full dual-vLLM suite instead of the precise one. Each mode writes
-its own commit status, and the `ci-gate` bot aggregates them.
+One run covers the suites authorized by the current labels. With no test label,
+only the lightweight tier runs (`pre-commit`, `unit-test` and advisory `codeql`).
+`ready-precise` adds precise NPU E2E tests. `main2main` takes precedence and runs
+the full suite against both vLLM versions on `main`. The run reuses a passing `ci-basic`
+result for the same commit and reports each suite's status separately.
 
-`/ci run` refuses to double-start work for a commit, judged from the commit statuses
-and in-flight runs on the head commit:
+If another PR CI run is active on this PR, `/ci run` waits for it to finish before
+checking the commit and suite results.
 
-- If a PR CI run for the head commit is queued or in progress (or a required status is
-  pending), `/ci run` is a no-op.
+- If the PR head has changed, the request expires. Comment `/ci run` on the new commit.
 - If every suite authorized by the PR's **current** labels already **passed**, `/ci run`
   refuses — the commit is verified for that scope, so push a new commit if the code
   changed, or ask for a wider label (`ready-precise` / `main2main`) and

@@ -142,11 +142,16 @@ TITLES = {
     "tutorials/models/GLM4.x.md": {"en": "GLM-4.x(4.5/4.6/4.7)", "zh": "GLM-4.x(4.5/4.6/4.7)"},
     "tutorials/models/GLM5.2.md": {"en": "GLM-5.2 & GLM-5.3", "zh": "GLM-5.2 & GLM-5.3"},
     "tutorials/models/GLM5.3-Flash.md": {"en": "GLM-5.3-Flash", "zh": "GLM-5.3-Flash"},
+    "tutorials/models/GLM5.4.md": {"en": "GLM-5.4 (Experimental)", "zh": "GLM-5.4 (实验性支持)"},
     "tutorials/models/GLM5.md": {"en": "GLM-5 & GLM-5.1", "zh": "GLM-5 & GLM-5.1"},
     "tutorials/models/Hunyuan-A13B-Instruct.md": {"en": "Hunyuan-A13B-Instruct", "zh": "Hunyuan-A13B-Instruct"},
     "tutorials/models/Hy3-preview.md": {"en": "Hy3-preview", "zh": "Hy3-preview"},
     "tutorials/models/Hy4-preview.md": {"en": "Hy4-preview (Experimental)", "zh": "Hy4-preview (实验性支持)"},
     "tutorials/models/Hy4.md": {"en": "Hy4 (Experimental)", "zh": "Hy4 (实验性支持)"},
+    "tutorials/models/HY4.1-Flash.md": {
+        "en": "Hy4.1-Flash",
+        "zh": "Hy4.1-Flash",
+    },
     "tutorials/models/HY4-Flash.md": {
         "en": "Hy4-Flash",
         "zh": "Hy4-Flash",
@@ -167,6 +172,10 @@ TITLES = {
         "zh": "MiniMax-M3.1-Flash",
     },
     "tutorials/models/Minitron-8B-Base.md": {"en": "Minitron-8B-Base", "zh": "Minitron-8B-Base"},
+    "tutorials/models/Mistral-Large-4.md": {
+        "en": "Mistral Large 4 (Experimental)",
+        "zh": "Mistral Large 4 (实验性支持)",
+    },
     "tutorials/models/MuseGlimmer.md": {
         "en": "Muse Glimmer 1.5 30B (Experimental)",
         "zh": "Muse Glimmer 1.5 30B (Experimental)",
@@ -294,13 +303,18 @@ TITLES = {
         "en": "ShortRequestFirst Prefill Scheduling",
         "zh": "ShortRequestFirst 预填充调度",
     },
+    "user_guide/feature_guide/shared_engram.md": {"en": "Shared host-backed Engram", "zh": "共享主机后端 Engram"},
+    "user_guide/feature_guide/shared_engram_rdma.md": {
+        "en": "Shared host Engram over HIXL",
+        "zh": "基于 HIXL 的共享主机 Engram",
+    },
     "user_guide/feature_guide/sleep_mode.md": {"en": "Sleep Mode", "zh": "休眠模式"},
     "user_guide/feature_guide/speculative_decoding.md": {"en": "Speculative Decoding", "zh": "推测解码"},
     "user_guide/feature_guide/structured_output.md": {"en": "Structured Output", "zh": "结构化输出"},
     "user_guide/feature_guide/ucm_deployment.md": {"en": "UCM Deployment", "zh": "UCM 部署"},
     "user_guide/feature_guide/rl.md": {"en": "vLLM-Ascend for RL", "zh": "vLLM-Ascend 强化学习"},
     "user_guide/index.md": {"en": "Overview", "zh": "概览"},
-    "user_guide/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
+    "user_guide/configuration/ms_service_metric.md": {"en": "MS Service Metric", "zh": "MS 服务指标"},
     "user_guide/release_notes.md": {"en": "Release Notes", "zh": "发布说明"},
     "user_guide/support_matrix/feature_matrix.md": {"en": "Feature Matrix", "zh": "特性矩阵"},
     "user_guide/support_matrix/structured_decisions_models.md": {
@@ -364,7 +378,7 @@ def on_nav(nav, *, config, files, **kwargs):
 def on_page_markdown(markdown, page, **kwargs):
     """Override the page title for the active language (DOCS_LANG)."""
     lang = os.environ.get("DOCS_LANG", "en")
-    titles = TITLES.get(page.file.src_path)
+    titles = TITLES.get(page.file.src_uri)
     if titles and titles.get(lang):
         # ``title`` is a ``weak_property`` without a setter; assigning to
         # ``page.title`` shadows the descriptor with an instance attribute.

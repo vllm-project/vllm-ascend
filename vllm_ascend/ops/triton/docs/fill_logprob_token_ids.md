@@ -213,6 +213,6 @@ production path were verified on A3 and A5. Through the MRV2 entry point,
 and custom requests, full-vocabulary candidates, and both logits and logprob modes.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_fill_logprob_token_ids_kernel.py \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_topk_scores.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_fill_logprob_token_ids_kernel.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_topk_scores.py
 ```

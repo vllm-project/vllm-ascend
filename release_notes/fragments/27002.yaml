@@ -1,0 +1,8 @@
+pr: 27002
+entries:
+  - category: feature
+    text: >-
+      Added support for `hisparse_config.auto_total_host_mem_gib` with prefix
+      caching on Ascend NPUs, allowing `HiSparseConnector` and
+      `OffloadingConnector` to share a single per-rank host memory budget
+      automatically while preserving MemFabric P/D connector ordering.
