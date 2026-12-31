@@ -311,11 +311,11 @@
 #    Why:
 #       Upstream vLLM remaps most MTP/DSpark draft model_types/architectures
 #       natively (including MiniMax DSpark subfolder discovery and architecture
-#       preservation in vllm#64111). The remaining Ascend deltas are legacy
-#       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
-#       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
-#       with checkpoint layer numbers instead of expanded loop slots.
+#       preservation in vllm#64111, and Qwen3 DSpark remapping). The remaining
+#       Ascend deltas are legacy checkpoint normalizations upstream does not
+#       cover (Kimi K2.5 DFlash YaRN amplitude and the VL glm5_next_text
+#       wrapper). GLM Loop also needs a text-only draft with checkpoint layer
+#       numbers instead of expanded loop slots.
 #    How：
 #       Build the GLM Loop draft from the text config before architecture
 #       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
