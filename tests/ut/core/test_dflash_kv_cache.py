@@ -65,6 +65,7 @@ def _hybrid_config(tp, replay, prefix):
             tensor_parallel_size=tp,
             pipeline_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
         ),
         speculative_config=SimpleNamespace(method="dflash", num_speculative_tokens=5),
@@ -785,7 +786,6 @@ def _adaptive_fixture(monkeypatch, seqs=128):
     )
     config.parallel_config.cp_kv_cache_interleave_size = 16
     config.additional_config["dspark_independent_block_pool"] = True
-    config.parallel_config.max_dcp_size = 1
     config.scheduler_config.max_num_seqs = seqs
     config.scheduler_config.max_num_batched_tokens = 512
     config.model_config.max_model_len = 262144
