@@ -713,6 +713,12 @@ class HybridXliteBase(StandardXliteModel):
     _kda_layer_type: str = "linear_attention"
     """Decoder-layer marker classifying the KDA (linear-attention) family."""
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Widened MTP state-descriptor buffers per mamba group id: ``(table, span_cols)``.
+        self._mamba_state_tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._linear_conv_kernel_dim: int = self.xlite_config.linear_conv_kernel_dim
+
     def _pin_cache_geometry(self, backends: list[type[AttentionBackend]]) -> int:
         """Pin kernel page geometry before Model.init() copies the config.
 
@@ -850,6 +856,70 @@ class HybridXliteBase(StandardXliteModel):
         if ssm.dtype != ssm_dtype:
             raise ValueError(f"xlite hybrid: layer {layer} ssm pool must be {ssm_dtype}, got {ssm.dtype}")
         return conv, ssm
+
+    def _num_accepted_tokens(self) -> torch.Tensor | None:
+        """Per-request accepted counts from the native GDN metadata, if spec decode is active."""
+        attn_metadata = get_forward_context().attn_metadata
+        values = attn_metadata.values() if isinstance(attn_metadata, dict) else attn_metadata
+        for metadata in values if values is not None else ():
+            accepted = getattr(metadata, "num_accepted_tokens", None)
+            if accepted is None:
+                continue
+            # Accepted counts cover the speculative rows only; expand to the full batch.
+            mask = getattr(metadata, "spec_sequence_masks", None)
+            if mask is None:
+                return accepted
+            mask = mask.to(device=accepted.device, dtype=torch.bool)
+            if accepted.numel() < mask.numel():
+                # Batch padding: accepted stays compressed to the spec rows. Map with cumsum +
+                # torch.where instead of boolean-mask assignment, which forces a host sync to
+                # discover the number of selected elements.
+                if accepted.numel() == 0:
+                    return torch.zeros(mask.numel(), dtype=accepted.dtype, device=accepted.device)
+                indices = (torch.cumsum(mask.to(torch.int32), dim=0) - 1).clamp(min=0, max=accepted.numel() - 1)
+                return torch.where(mask, accepted[indices], torch.zeros_like(accepted[indices]))
+            if accepted.numel() == mask.numel():
+                # Graph padding: zero the dummy rows past the real requests.
+                return torch.where(mask, accepted, torch.zeros_like(accepted))
+            return accepted
+        return None
+
+    def _accepted_state_page(
+        self, group_id: int, table: torch.Tensor, num_accepted: torch.Tensor | None, lens: torch.Tensor
+    ) -> torch.Tensor:
+        """Build the widened MTP state descriptor ``[rows, W+4]`` from the mamba state table ``[rows, W]``."""
+        width = table.shape[1]
+        stride = width + 4  # 1 read page + W snapshot write pages + conv page + conv readRow/writeRows
+        rows = table.shape[0]
+        cached = self._mamba_state_tables.get(group_id)
+        if cached is not None and cached[0].shape[1] == stride and cached[0].shape[0] >= rows:
+            # Persistent buffer, zeroed in place on reuse; grow-only keeps its address stable across graph replays.
+            buf, span_cols = cached
+            buf.zero_()
+        else:
+            buf = torch.zeros((rows, stride), dtype=torch.int32, device=table.device)
+            span_cols = torch.arange(1, width + 1, device=table.device)
+            self._mamba_state_tables[group_id] = (buf, span_cols)
+        accepted = torch.zeros(rows, dtype=torch.int64, device=table.device)
+        if num_accepted is not None and num_accepted.numel() > 0:
+            kept = min(rows, num_accepted.numel())
+            accepted[:kept] = num_accepted[:kept].to(device=table.device, dtype=torch.int64)
+        is_spec_row = accepted > 0
+        accepted_page_col = (accepted - 1).clamp(min=0, max=width - 1)
+        live_pages = table[:rows, 0]
+        # Read page: the accepted-1 snapshot for spec rows, the live page otherwise.
+        buf[:rows, 0] = torch.where(is_spec_row, table.gather(1, accepted_page_col.unsqueeze(1)).squeeze(1), live_pages)
+        # Snapshot write pages: spec rows copy the state table; non-spec rows write the
+        # live page only at their span-length column and skip the other columns.
+        is_span_end = span_cols == lens[:rows, None]
+        buf[:rows, 1 : width + 1] = torch.where(
+            is_spec_row[:, None], table, torch.where(is_span_end, live_pages[:, None], 0)
+        )
+        conv_kernel_dim = self._linear_conv_kernel_dim
+        buf[:rows, width + 1] = live_pages  # conv page stays on the live page
+        buf[:rows, width + 2] = accepted_page_col
+        buf[:rows, width + 3] = torch.where(is_spec_row, lens[:rows] + (conv_kernel_dim - 2), conv_kernel_dim - 1)
+        return buf
 
     def extract_kv_cache(self, kv_caches: XliteLayerCaches, /) -> list[tuple[torch.Tensor, ...]]:
         """Map the per-layer cache groups to per-layer family tuples.
@@ -1740,11 +1810,11 @@ class XliteWrapper:
         align: bool,
         num_speculative_blocks: int,
     ) -> torch.Tensor:
-        """Resolve each request's active mamba state page using the native align rules."""
+        """Resolve the mamba state pages (live + MTP snapshot columns) with the native align rules."""
         from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
         state_table = mamba_get_block_table_tensor(table, seq_lens, spec, align, num_speculative_blocks)
-        return state_table[:, :1].to(dtype=torch.int32).contiguous()
+        return state_table.to(dtype=torch.int32).contiguous()
 
     def _append_extra_block_tables(
         self,
@@ -1761,7 +1831,24 @@ class XliteWrapper:
         attn_groups = getattr(self.npu_runner, "attn_groups", None) or []
         block_tables = getattr(self.npu_runner, "block_tables", None)
         input_block_tables = getattr(block_tables, "input_block_tables", None)
+        # Accepted counts are only consumed by the widened MTP descriptors below; the
+        # early return above already excludes non-hybrid adapters from this walk.
+        adapter = cast(HybridXliteBase, self.adapter_xlite_model)
+        num_accepted: torch.Tensor | None = None
+        if not is_dummy:
+            num_accepted = adapter._num_accepted_tokens()
         tables = []
+
+        def _group_table(gid: int) -> tuple[torch.Tensor, bool]:
+            """(table[:batch], from_common): common metadata table when it covers the batch, else the runner input."""
+            common = by_group.get(gid)
+            if common is not None and common.block_table_tensor is not None:
+                if common.block_table_tensor.shape[0] >= batch:
+                    return common.block_table_tensor[:batch], True
+            if input_block_tables is None or gid >= len(input_block_tables):
+                raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
+            return input_block_tables[gid][:batch], False
+
         for gid in extra_gids:
             if is_dummy:
                 tables.append(self._dummy_family_block_table)
@@ -1783,18 +1870,25 @@ class XliteWrapper:
                 params = group.manager_config.params
                 align = bool(params.enable_prefix_caching)
                 num_speculative_blocks = int(params.num_speculative_blocks)
+                table, from_common = _group_table(gid)
                 if align:
-                    common = by_group.get(gid)
-                    table = common.block_table_tensor if common is not None else None
-                    if common is not None and table is not None and table.shape[0] >= batch:
-                        table = table[:batch]
-                        seq_lens = common.seq_lens[:batch].to(dtype=torch.int32)
+                    if from_common:
+                        seq_lens = by_group[gid].seq_lens[:batch].to(dtype=torch.int32)
                     else:
-                        if input_block_tables is None or gid >= len(input_block_tables):
-                            raise ValueError(f"xlite hybrid: extra group {gid} has no block table")
-                        table = input_block_tables[gid][:batch]
                         seq_lens = (meta.cached_lens + meta.lens)[:batch].to(dtype=torch.int32)
-                    tables.append(self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks))
+                    # Native align rules resolve the full-length page table down to the same
+                    # [rows, num_spec+1] live+snapshot layout the scheduler emits directly
+                    # without prefix caching.
+                    table = self._mamba_state_table(table, seq_lens, mamba_spec, align, num_speculative_blocks)
+                # MTP widened state descriptors: the multi-column mamba table becomes the
+                # [rows, W+4] descriptor layout consumed by the xlite kernels.
+                if table.dim() == 2 and table.shape[1] > 1:
+                    tables.append(adapter._accepted_state_page(gid, table, num_accepted, meta.lens))
+                    continue
+                if align:
+                    # Width-1 align tables (spec decode off) keep the pre-patch contract: append the
+                    # align-resolved single state page, not the full scheduler block table below.
+                    tables.append(table)
                     continue
             if gid in by_group:
                 tables.append(by_group[gid].block_table_tensor)
