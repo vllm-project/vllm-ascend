@@ -1,0 +1,8 @@
+pr: 29582
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a source of token differences on 310P when GDN decode requests
+      run alongside prefill requests. If you previously selected the unsupported
+      DS convolution state layout, set VLLM_SSM_CONV_STATE_LAYOUT=SD.
+    hardware: [310P]
