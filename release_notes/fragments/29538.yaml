@@ -1,0 +1,4 @@
+pr: 29538
+entries:
+  - category: performance
+    text: With MooncakeConnectorV2 layerwise Push, prefill workers now spend less CPU time polling outstanding KV writes while later layers become ready. No configuration changes are required.
