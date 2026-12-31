@@ -60,7 +60,6 @@ def test_shutdown_weight_transfer_engine_is_inherited():
     (
         "reset_mm_cache",
         "compute_weight_checksums",
-        "reset_weights",
         "update_max_model_len",
         "update_config",
         "synchronize_device",
@@ -319,14 +318,15 @@ def worker_constructor(monkeypatch):
     monkeypatch.setattr(linear, "WEIGHT_LOADER_V2_SUPPORTED", ["UnquantizedLinearMethod", "Other"])
     monkeypatch.setattr(vllm.ir, "set_default_torch_wrap", Mock())
     monkeypatch.setattr(gpu_worker.torch, "set_float32_matmul_precision", Mock())
-    monkeypatch.setattr(gpu_worker, "validate_worker_profiler_config", record("validate_profiler"))
     executor_module = ModuleType("vllm.distributed.elastic_ep.elastic_execute")
     executor_module.ElasticEPScalingExecutor = Mock()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, executor_module.__name__, executor_module)
+    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     original_parent_init = gpu_worker.Worker.__init__
     parent_calls = Mock()
 
     def parent_init(worker, *args, **kwargs):
+        assert gpu_worker.HAS_TRITON is False
         events.append("parent")
         parent_calls(worker, *args, **kwargs)
         original_parent_init(worker, *args, **kwargs)
@@ -343,7 +343,7 @@ def worker_constructor(monkeypatch):
     )
 
 
-def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False):
+def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_encoder_only=False, profiler="torch"):
     import torch
 
     config = SimpleNamespace(
@@ -362,7 +362,7 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         gpu_iteration_timing=False,
         kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace(set_default=Mock())),
         compilation_config=SimpleNamespace(ir_enable_torch_wrap=False, cudagraph_capture_sizes=[]),
-        profiler_config=SimpleNamespace(profiler="torch"),
+        profiler_config=SimpleNamespace(profiler=profiler),
         quant_config=object(),
     )
     for name in (
@@ -418,7 +418,6 @@ def construct_worker(setup, worker_class=None, cache_dtype="auto", *, is_mm_enco
         "logging",
         "check_ascend_device_type",
         "parent",
-        "validate_profiler",
         "sleep_manager",
     ]
     return worker
@@ -432,27 +431,46 @@ def test_real_npu_worker_constructor_initializes_parent_and_npu_state(worker_con
     assert worker.cache_dtype == (torch.float16 if cache_dtype == "auto" else torch.float32)
 
 
-def test_310p_parent_constructor_restores_triton_availability(worker_constructor, monkeypatch):
+def test_310p_parent_constructor_restores_triton_availability(worker_constructor):
     """The 310P lanes run Model Runner V2 with Triton uninstalled."""
     from vllm.v1.worker import gpu_worker
 
     from vllm_ascend._310p.worker_310p import NPUWorker310
 
-    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     construct_worker(worker_constructor, NPUWorker310)
     assert gpu_worker.HAS_TRITON is False
 
 
-def test_parent_constructor_failure_restores_triton_availability(worker_constructor, monkeypatch):
+def test_parent_constructor_failure_restores_triton_availability(worker_constructor):
     from vllm.v1.worker import gpu_worker
 
-    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
-    gpu_worker.validate_worker_profiler_config.side_effect = RuntimeError("parent initialization failed")
-
-    with pytest.raises(RuntimeError, match="parent initialization failed"):
-        construct_worker(worker_constructor)
+    with pytest.raises(ValueError, match="torch NPU profiler"):
+        construct_worker(worker_constructor, profiler="cuda")
 
     assert gpu_worker.HAS_TRITON is False
+
+
+def test_310p_freezes_heap_before_memory_snapshot(worker_constructor, monkeypatch):
+    from vllm_ascend._310p import worker_310p
+
+    worker = construct_worker(worker_constructor, worker_310p.NPUWorker310)
+    worker.cache_config.gpu_memory_utilization = 0.5
+    worker.parallel_config.data_parallel_size = 1
+    worker.model_config.seed = 42
+    monkeypatch.setattr(worker, "_init_worker_distributed_environment", Mock())
+    monkeypatch.setattr(worker_310p, "set_random_seed", Mock())
+    monkeypatch.setattr(worker_310p, "is_rc_device", lambda: False)
+    monkeypatch.setattr(worker_310p.torch.npu, "set_device", Mock())
+
+    startup = Mock()
+    startup.snapshot.return_value = SimpleNamespace(total_memory=2000, free_memory=1000)
+    monkeypatch.setattr(worker_310p, "freeze_gc_heap", startup.freeze)
+    monkeypatch.setattr(worker_310p.torch.npu, "empty_cache", startup.empty_cache)
+    monkeypatch.setattr(worker_310p, "MemorySnapshot", startup.snapshot)
+
+    device = worker._init_device()
+
+    assert startup.mock_calls == [call.freeze(), call.empty_cache(), call.snapshot(device=device)]
 
 
 def test_310p_constructor_device_runner_and_export(worker_constructor, monkeypatch):

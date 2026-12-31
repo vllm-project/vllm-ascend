@@ -67,7 +67,7 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Select an image for your hardware and start a container on each node.
-Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+Refer to [Using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for details.
 
 For PD deployment on 950DT&950PR products, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
 
@@ -290,7 +290,7 @@ variable in the selected script. Use the same checkpoint path on all nodes.
       --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
       --kv-cache-dtype int8 \
       --attention_config.indexer_kv_dtype int8 \
-      --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "multistream_overlap_shared_expert": true, "enable_flashcomm1": true}' \
+      --additional-config '{"multistream_overlap_shared_expert": true, "enable_flashcomm1": true}' \
       --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -586,7 +586,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
-        --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}'  \
+        --additional-config '{"enable_fused_mc2": 1, "enable_flashcomm1": true}'  \
         --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -644,7 +644,7 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
-        --additional-config '{"scheduler_config": {"enable_balance_scheduling": true}, "enable_fused_mc2": 1, "enable_flashcomm1": true}' \
+        --additional-config '{"enable_fused_mc2": 1, "enable_flashcomm1": true}' \
         --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": true}'
     ```
 
@@ -707,7 +707,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
         --additional-config '{
-            "scheduler_config": {"enable_balance_scheduling": true},
             "ascend_compilation_config": {"fuse_muls_add": true},
             "multistream_overlap_shared_expert": true,
             "enable_flashcomm1": true
@@ -773,7 +772,6 @@ If you want to deploy a multi-node environment, first verify the data-plane netw
         --kv-cache-dtype int8 \
         --attention_config.indexer_kv_dtype int8 \
         --additional-config '{
-            "scheduler_config": {"enable_balance_scheduling": true},
             "ascend_compilation_config": {"fuse_muls_add": true},
             "multistream_overlap_shared_expert": true,
             "enable_flashcomm1": true
@@ -818,17 +816,7 @@ headless engines are then rejected with
 Keep the API node's rank implicit so all four EngineCores join the same
 DP group.
 
-Use `scheduler_config.enable_balance_scheduling` and
-`ascend_compilation_config.fuse_muls_add` inside `--additional-config`.
-The scheduler setting belongs under `scheduler_config` (the top-level form
-is deprecated); `fuse_muls_add` belongs under `ascend_compilation_config`.
-
-Balance scheduling itself is deprecated as of v0.33.0 and planned for removal
-in a future release. Enabled configurations remain active with a startup warning.
-Set `scheduler_config.enable_balance_scheduling=false` and remove the legacy
-top-level key to disable the global admission gate across DP ranks. This can
-change throughput, TTFT, and TPOT; remeasure them for your workload. See
-[RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
+Use `ascend_compilation_config.fuse_muls_add` inside `--additional-config`.
 
 **A2-specific environment variables:**
 
@@ -855,7 +843,7 @@ vLLM Ascend image at `/vllm-workspace/vllm-ascend`. On a separate proxy
 host, run them inside a vLLM Ascend container. For a source installation,
 replace that prefix with the actual checkout directory.
 
-Select the hardware tab below for the prefill and decode topology. Prefill and decode run on separate node groups and exchange KV cache through Mooncake.
+Select the hardware tab below for the Prefill and Decode topology. Prefill and Decode run on separate node groups and exchange KV cache through Mooncake.
 
 The ordinary PD examples use Mooncake for KV transfer between Prefill and
 Decode. KV pooling is configured separately in [Section 5.1.4](#514-memcache-kv-cache-pool-deployment): all three
@@ -1404,7 +1392,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2003,7 +1991,7 @@ layerwise setting and topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -2421,7 +2409,7 @@ layerwise setting and topology.
         10010 10011 10012 10013 10010 10011 10012 10013
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<PREFILL_NODE0_IP>"
@@ -3207,7 +3195,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     PROXY_IP="<REACHABLE_PROXY_IP>"
@@ -3237,7 +3225,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
     - Both roles set `use_layerwise=true` for `AscendStoreConnector`, which
       requires `PIECEWISE` graph mode on Decode. Only Prefill reads from and
       writes to the pool. Decode receives KV cache through Mooncake.
-    - Both Prefill nodes enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#use-scheduler-lookup)
+    - Both Prefill nodes enable [scheduler-side KV cache lookup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md)
       and prefetch four layers. Both roles set `lookup_rpc_port` to `520`.
     - Both roles enable prefix caching and FP8 attention and indexer KV caches
       with `VLLM_KV_CACHE_LAYOUT=HND`. Prefill uses fused MC2 mode 2.
@@ -4312,7 +4300,7 @@ Select the tab that matches the deployment hardware and its Prefill topology.
             10010 10011 10012 10013 10010 10011 10012 10013
         ```
 
-        Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+        Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
         ```shell
         P0_IP="<PREFILL_NODE0_IP>"
@@ -4896,7 +4884,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8000
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"
@@ -5955,7 +5943,7 @@ Select the tab that matches your deployment hardware.
         --decoder-ports 8000 8001 8000 8001
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="<P0_IP>"

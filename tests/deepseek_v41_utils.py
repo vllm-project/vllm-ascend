@@ -7,22 +7,24 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layer_layouts, get_group_layout
-from vllm_ascend.core.kv_cache_interface import (
-    AscendMLAAttentionSpec,
-    AscendSlidingWindowMLASpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
+
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
-    get_deepseek_v41_kv_cache_config,
-    group_cache_specs,
-    make_cache_groups,
+    group_layer_configs,
+    make_mla_cache_spec,
+    place_deepseek_v41_cache,
 )
 from vllm_ascend.models.deepseek_v41.model import build_layer_plan
 
 
-def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
+def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model") -> dict[str, KVCacheLayerConfig]:
     """Describe the source-shared cache graph for allocation tests."""
     block_size = vllm_config.cache_config.block_size
     if block_size <= 0 or block_size % 2:
@@ -30,46 +32,55 @@ def build_v41_cache_specs(config: Any, vllm_config: Any, prefix: str = "model"):
     width = config.head_dim
     index_width = config.index_head_dim
     window = config.sliding_window
-    specs = {}
+    configs: dict[str, KVCacheLayerConfig] = {}
     for role in build_layer_plan(config).layers:
         attn_prefix = f"{prefix}.layers.{role.layer_idx}.self_attn"
-        specs[f"{attn_prefix}.swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=width,
-            dtype=torch.bfloat16,
+        configs[f"{attn_prefix}.swa_cache"] = SlidingWindowManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=width,
+                dtype=torch.bfloat16,
+                model_version="deepseek_v41",
+            ),
             sliding_window=window,
-            model_version="deepseek_v41",
         )
         if not role.is_kv_source:
             continue
-        specs[f"{attn_prefix}.long_kv_cache"] = AscendMLAAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=width,
-            dtype=torch.bfloat16,
-            tokens_per_state=role.compress_ratio,
-            model_version="deepseek_v41",
+        configs[f"{attn_prefix}.long_kv_cache"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=width,
+                dtype=torch.bfloat16,
+                tokens_per_state=role.compress_ratio,
+                model_version="deepseek_v41",
+            )
         )
-        specs[f"{attn_prefix}.indexer.k_cache"] = AscendMLAAttentionSpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=index_width,
-            dtype=torch.int8,
-            tokens_per_state=role.compress_ratio,
-            model_version="deepseek_v41",
-            scale_dim=1,
-            scale_dtype=torch.float16,
+        configs[f"{attn_prefix}.indexer.k_cache"] = FullAttentionManager.layer_config(
+            AscendMLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=index_width,
+                dtype=torch.int8,
+                tokens_per_state=role.compress_ratio,
+                model_version="deepseek_v41",
+                scale_dim=1,
+                scale_dtype=torch.float16,
+            )
         )
         if role.compress_ratio == 2:
-            specs[f"{attn_prefix}.compressor.state_cache"] = CircularBufferSpec(
-                block_size=STATE_RING_ROWS,
-                num_kv_heads=1,
-                head_size=2 * width,
-                dtype=torch.float32,
-                head_size_v=0,
+            configs[f"{attn_prefix}.compressor.state_cache"] = CircularBufferManager.layer_config(
+                AttentionSpec(
+                    block_size=STATE_RING_ROWS,
+                    num_kv_heads=1,
+                    head_size=2 * width,
+                    dtype=torch.float32,
+                    head_size_v=0,
+                    dcp_sharded=False,
+                )
             )
-    return specs
+    return configs
 
 
 def scatter_cache(cache: torch.Tensor, slots: torch.Tensor, values: torch.Tensor) -> None:
@@ -266,7 +277,7 @@ def hc_post_reference(x, residual, post, comb):
     return y.to(x.dtype)
 
 
-def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=128, draft_layers=0):
+def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=128, draft_layers=0, int8_long_kv=False):
     config = SimpleNamespace(
         num_hidden_layers=40,
         compress_ratios=[0, 0] + [2] * 18 + [1] * 20,
@@ -288,42 +299,103 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
             prefix_cache_retention_interval=None,
         )
     )
-    specs = build_v41_cache_specs(config, runtime)
+    configs = build_v41_cache_specs(config, runtime)
+    if int8_long_kv:
+        for name, lc in list(configs.items()):
+            if name.endswith(".long_kv_cache"):
+                configs[name] = FullAttentionManager.layer_config(
+                    make_mla_cache_spec(
+                        block_size=block_size,
+                        head_size=head_size,
+                        compress_ratio=lc.spec.tokens_per_state,
+                        int8_long_kv=True,
+                    )
+                )
     for stage in range(draft_layers):
-        specs[f"mtp.{stage}.self_attn.swa_cache"] = AscendSlidingWindowMLASpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            head_size=head_size,
-            dtype=torch.bfloat16,
-            sliding_window=config.sliding_window,
-            cache_dtype_str="bfloat16",
-            model_version="deepseek_v41",
+        configs[f"mtp.{stage}.self_attn.swa_cache"] = KVCacheLayerConfig(
+            SlidingWindowManager.config(sliding_window=config.sliding_window),
+            AscendMLAAttentionSpec(
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=head_size,
+                dtype=torch.bfloat16,
+                cache_dtype_str="bfloat16",
+                model_version="deepseek_v41",
+            ),
+            is_draft=True,
         )
-    groups = make_cache_groups(group_cache_specs(specs))
-    return get_deepseek_v41_kv_cache_config(runtime, groups, num_blocks=num_blocks)
+    groups = group_layer_configs(configs)
+    return place_deepseek_v41_cache(runtime, groups, num_blocks=num_blocks)
 
 
 def allocate_cache_views(config, device="cpu"):
-    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
+    from vllm_ascend.attention.dsa_v41 import (
+        DeepseekV41AttentionBackend,
+        DeepseekV41CacheLayer,
+        DeepseekV41IndexerBackend,
+        DeepseekV41StateBackend,
+        DeepseekV41SWABackend,
+    )
     from vllm_ascend.worker.v2.attn_utils import (
         _get_cache_attention_groups,
         create_kv_cache_runtime_views,
     )
 
-    specs = {name: spec for group in config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()}
     context = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
-    layers = {name: DeepseekV41CacheLayer(context, name, spec) for name, spec in specs.items()}
+    layers = {}
+    for group in config.kv_cache_groups:
+        for name, spec in group.kv_cache_specs.items():
+            if issubclass(group.manager_cls, CircularBufferManager):
+                backend = DeepseekV41StateBackend
+            elif issubclass(group.manager_cls, SlidingWindowManager):
+                backend = DeepseekV41SWABackend
+            elif isinstance(spec, AscendMLAAttentionSpec) and spec.scale_dim:
+                backend = DeepseekV41IndexerBackend
+            else:
+                backend = DeepseekV41AttentionBackend
+            layers[name] = DeepseekV41CacheLayer(context, name, KVCacheLayerConfig(group.manager_config, spec), backend)
     raw = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8, device=device)
     caches = create_kv_cache_runtime_views(
         config,
         raw,
         _get_cache_attention_groups(config, layers, {}),
-        [get_group_layout(group).block_size for group in config.kv_cache_groups],
+        [group.block_size for group in config.kv_cache_groups],
         {},
     )
     for name, cache in caches.items():
         layers[name].bind_kv_cache(cache)
     return [raw], {name: layer.kv_cache for name, layer in layers.items()}
+
+
+def pack_test_caches(caches, layers, device_table, swa_table, swa_pages):
+    # Assign disjoint block IDs to the long group and each pair of SWA layers.
+    long_pages = device_table.numel()
+    blocks = 1 + long_pages + 20 * swa_pages
+    cfg = make_cache_config(blocks, int8_long_kv=True)
+    (backing,), packed = allocate_cache_views(cfg, device=device_table.device)
+    assert backing.numel() == blocks * (256 << 10)
+    packed_long_table = device_table + 1
+    packed_sources = {}
+    for owner, (cache, slots, latent) in caches.items():
+        view = packed[f"model.layers.{owner}.self_attn.long_kv_cache"]
+        view[1 : 1 + long_pages].copy_(cache)
+        mapped_slots = slots.clone()
+        mapped_slots[:, 0] = torch.where(slots[:, 0] >= 0, slots[:, 0] + 1, slots[:, 0])
+        packed_sources[owner] = (view, mapped_slots, latent)
+    packed_swa = {}
+    start = 1 + long_pages
+    for group in cfg.kv_cache_groups:
+        if not group.layer_names[0].endswith(".swa_cache"):
+            continue
+        table = swa_table + start
+        for name in group.layer_names:
+            layer = int(name.split(".")[2])
+            if layer in layers:
+                packed[name][start : start + swa_pages].copy_(layers[layer][3])
+                packed_swa[layer] = (packed[name], table)
+        start += swa_pages
+    assert start == blocks
+    return packed_sources, packed_long_table, packed_swa

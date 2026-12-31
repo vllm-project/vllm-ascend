@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import Any
 
@@ -20,6 +20,8 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
 SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]]
 
 
@@ -27,6 +29,7 @@ SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]
 class CacheReusePolicy:
     spec_reuse_rules: SpecReuseRules
     supported_backends: tuple[str, ...] = ()
+    preserve_native_cache_entry_bindings: bool = False
 
 
 @dataclass(frozen=True)
@@ -45,6 +48,8 @@ class LayerwiseReuseLayout:
     num_prefetch_layers: int
     reused_cache_names: frozenset[str]
     draft_entry_names: frozenset[str]
+    # Only readers whose source will have been overwritten need a transfer.
+    restore_entries: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_layer_reuse(self) -> bool:
@@ -156,7 +161,7 @@ def allocate_cache_backing(
     return result
 
 
-def get_physical_layer_index(layer_name: str, base_layers: int) -> int:
+def get_physical_layer_index(layer_name: str, base_layers: int, *, checkpoint_layers: int | None = None) -> int:
     match = re.search(
         r"(?:^|\.)mtp(?:\.layers)?\.(\d+)(?:\.|$)",
         layer_name,
@@ -165,7 +170,10 @@ def get_physical_layer_index(layer_name: str, base_layers: int) -> int:
         return base_layers + int(match.group(1))
     match = re.search(r"layers\.(\d+)", layer_name)
     if match:
-        return int(match.group(1))
+        layer = int(match.group(1))
+        if checkpoint_layers is not None and layer >= checkpoint_layers:
+            return base_layers + layer - checkpoint_layers
+        return layer
     match = re.search(r"(\d+)", layer_name)
     return int(match.group(1)) if match else 0
 
@@ -252,6 +260,42 @@ def _parse_int_config(value: Any, name: str) -> int:
         return int(value)
     except (TypeError, ValueError) as err:
         raise TypeError(f"{name} must be an integer, got {value!r}") from err
+
+
+def get_cache_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
+) -> dict[str, int]:
+    """Map every cache entry to its execution layer."""
+    indices = get_loop_layer_indices(specs, base_layers, hf_config)
+    if indices:
+        return indices
+    return {name: get_physical_layer_index(name, base_layers) for name in specs}
+
+
+def get_loop_layer_indices(
+    specs: Mapping[str, KVCacheSpec],
+    base_layers: int,
+    hf_config: Any,
+) -> dict[str, int]:
+    """Map all cache entries for an expanded loop. An empty map keeps the default lookup."""
+    checkpoint_layers = getattr(hf_config, "loop_physical_num_hidden_layers", None)
+    if checkpoint_layers is None or checkpoint_layers == base_layers:
+        return {}
+
+    indices = {}
+    for name, spec in specs.items():
+        is_draft = getattr(spec, "is_draft", False)
+        # MRV2 can build the indexer spec before marking the MLA layer as draft.
+        # Use the MLA's draft flag so both entries map to the same execution layer after loop expansion.
+        if not is_draft and isinstance(spec, AscendSFAIndexerCacheSpec) and name.endswith(".indexer.k_cache"):
+            main_name = name.removesuffix(".indexer.k_cache") + ".attn"
+            is_draft = getattr(specs.get(main_name), "is_draft", False)
+        indices[name] = get_physical_layer_index(
+            name, base_layers, checkpoint_layers=checkpoint_layers if is_draft else None
+        )
+    return indices
 
 
 def get_layerwise_kv_cache_specs(

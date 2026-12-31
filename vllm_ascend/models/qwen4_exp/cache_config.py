@@ -66,7 +66,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
         and get_kv_cache_compression_ratio(spec) > 1
     ):
         return QSA_COMPRESSED
-    if is_draft and isinstance(spec, AttentionSpec):
+    if is_draft and isinstance(spec, AttentionSpec) and not isinstance(spec, CircularBufferSpec):
         return DRAFT
     if (
         layer_name.endswith(_QSA_ROLE_SUFFIXES[QSA_MAIN])
@@ -138,7 +138,7 @@ def _collect_qwen4_role_members(
     qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
     missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
-        is_draft = getattr(group, "is_eagle_group", False)
+        is_draft = getattr(group, "is_eagle_group", False) or getattr(group, "draft_prefix_only", False)
         manager_config = getattr(group, "manager_config", None)
         is_dflash_window = False
         if manager_config is not None:
@@ -146,7 +146,7 @@ def _collect_qwen4_role_members(
             # the legacy group-level EAGLE flag.
             from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
 
-            is_dflash_window = manager_config.manager_cls is DFlashSlidingWindowManager
+            is_dflash_window = issubclass(manager_config.manager_cls, DFlashSlidingWindowManager)
         group_spec = getattr(group, "kv_cache_spec", None)
         missing = (
             set(group.layer_names) - group_spec.kv_cache_specs.keys()
@@ -515,10 +515,10 @@ def get_qwen4_exp_kv_cache_groups(
 
     compact_specs = kv_cache_spec.copy()
     strip_padding = is_qwen4_exp_model(vllm_config)
+    qsa_names = set.union(*owners)
     if strip_padding:
         # Keep QSA kernel pages, raw rings, and Mamba (GDN/PLE) specs compact
         # so GDN overlays onto QSA main slots whenever its real page fits.
-        qsa_names = set.union(*owners)
         for name, spec in list(compact_specs.items()):
             if name not in qsa_names and _classify_spec(name, spec, getattr(spec, "is_draft", False)) not in (
                 PLE,
@@ -529,7 +529,9 @@ def get_qwen4_exp_kv_cache_groups(
             assert isinstance(spec, (AttentionSpec, MambaSpec))
             if spec.page_size_padded is not None:
                 compact_specs[name] = replace(spec, page_size_padded=None)
-    draft_specs = {name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "is_draft", False)}
+    draft_specs = {
+        name: spec for name, spec in kv_cache_spec.items() if name not in qsa_names and getattr(spec, "is_draft", False)
+    }
     target_specs = {name: spec for name, spec in kv_cache_spec.items() if name not in draft_specs}
     groups = get_default_groups(vllm_config, _align_bucket(target_specs))
     if draft_specs:
