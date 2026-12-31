@@ -22,10 +22,9 @@ import gc
 import logging
 import subprocess
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
-from threading import RLock
 from types import NoneType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -68,7 +67,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
-from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu_worker import Worker as GPUWorker
 from vllm.v1.worker.startup_plan import (
@@ -158,26 +156,6 @@ torch._dynamo.trace_rules.torch_name_rule_map.append(torch_non_c_binding_in_grap
 torch.npu.config.allow_internal_format = True
 
 
-_GPU_WORKER_TRITON_LOCK = RLock()
-
-
-@contextmanager
-def allow_v2_model_runner_without_triton() -> Iterator[None]:
-    """Relax the GPU worker's Triton check during Ascend construction."""
-    # Serialize callers so overlapping constructors cannot restore the flag
-    # while another constructor using this context is still running.
-    with _GPU_WORKER_TRITON_LOCK:
-        has_triton = getattr(gpu_worker, "HAS_TRITON", True)
-        if has_triton:
-            yield
-            return
-        gpu_worker.HAS_TRITON = True
-        try:
-            yield
-        finally:
-            gpu_worker.HAS_TRITON = has_triton
-
-
 def _min_free_bytes_across_ranks(free_bytes: int) -> int:
     """Return the smallest warmup memory budget among the ranks running the batch.
 
@@ -265,18 +243,13 @@ class NPUWorker(GPUWorker):
         ft_enabled = vllm_config.parallel_config.enable_fault_tolerance
         vllm_config.parallel_config.enable_fault_tolerance = False
 
-        # 310P runs Model Runner V2 without Triton. Replace this context manager
-        # with a _validate_triton() override once all supported vLLM versions
-        # include the upstream hook.
-        # https://github.com/vllm-project/vllm/pull/68320
-        with allow_v2_model_runner_without_triton():
-            super().__init__(
-                vllm_config=vllm_config,
-                local_rank=local_rank,
-                rank=rank,
-                distributed_init_method=distributed_init_method,
-                is_driver_worker=is_driver_worker,
-            )
+        super().__init__(
+            vllm_config=vllm_config,
+            local_rank=local_rank,
+            rank=rank,
+            distributed_init_method=distributed_init_method,
+            is_driver_worker=is_driver_worker,
+        )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
         # Ascend's worker still owns the HCCL pipeline sends and their handles.
@@ -321,6 +294,9 @@ class NPUWorker(GPUWorker):
 
             signal.signal(signal.SIGTERM, signal_handler)
             signal.signal(signal.SIGINT, signal_handler)
+
+    def _validate_triton(self) -> None:
+        """Ascend workers (e.g. 310P) can run Model Runner V2 without Triton."""
 
     def checkpoint_prepare(self) -> None:
         raise NotImplementedError("GPUWorker.checkpoint_prepare is not validated on Ascend.")

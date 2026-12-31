@@ -321,10 +321,12 @@ def worker_constructor(monkeypatch):
     executor_module = ModuleType("vllm.distributed.elastic_ep.elastic_execute")
     executor_module.ElasticEPScalingExecutor = Mock()  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, executor_module.__name__, executor_module)
+    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     original_parent_init = gpu_worker.Worker.__init__
     parent_calls = Mock()
 
     def parent_init(worker, *args, **kwargs):
+        assert gpu_worker.HAS_TRITON is False
         events.append("parent")
         parent_calls(worker, *args, **kwargs)
         original_parent_init(worker, *args, **kwargs)
@@ -484,21 +486,18 @@ def test_node_shared_engram_rejects_reset_before_any_write(worker_constructor, m
     assert torch.all(target.weight == 1)
 
 
-def test_310p_parent_constructor_restores_triton_availability(worker_constructor, monkeypatch):
+def test_310p_parent_constructor_restores_triton_availability(worker_constructor):
     """The 310P lanes run Model Runner V2 with Triton uninstalled."""
     from vllm.v1.worker import gpu_worker
 
     from vllm_ascend._310p.worker_310p import NPUWorker310
 
-    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
     construct_worker(worker_constructor, NPUWorker310)
     assert gpu_worker.HAS_TRITON is False
 
 
-def test_parent_constructor_failure_restores_triton_availability(worker_constructor, monkeypatch):
+def test_parent_constructor_failure_restores_triton_availability(worker_constructor):
     from vllm.v1.worker import gpu_worker
-
-    monkeypatch.setattr(gpu_worker, "HAS_TRITON", False)
 
     with pytest.raises(ValueError, match="torch NPU profiler"):
         construct_worker(worker_constructor, profiler="cuda")

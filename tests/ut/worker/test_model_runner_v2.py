@@ -3032,7 +3032,9 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     "target_arch,draft_arch,draft_uses_fa3,kv_transfer,expected",
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", False, None, False),
         ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),
