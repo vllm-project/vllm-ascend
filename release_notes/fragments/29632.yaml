@@ -1,0 +1,7 @@
+pr: 29632
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a possible hang at the end of warmup or after the last request
+      finishes on Ascend when using Model Runner V2 with three or more
+      pipeline stages.
