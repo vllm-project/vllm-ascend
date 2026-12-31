@@ -412,10 +412,20 @@ def test_every_device_type_has_a_profile() -> None:
                     FlashAttentionNpu3Model.QWEN3,
                     FlashAttentionNpu3Model.DFLASH,
                     FlashAttentionNpu3Model.GEMMA4,
+                    FlashAttentionNpu3Model.GEMMA4_SWA,
                 }
             ),
         ),
-        (AscendDeviceType.A5, frozenset({FlashAttentionNpu3Model.STEP5, FlashAttentionNpu3Model.GEMMA4})),
+        (
+            AscendDeviceType.A5,
+            frozenset(
+                {
+                    FlashAttentionNpu3Model.STEP5,
+                    FlashAttentionNpu3Model.GEMMA4,
+                    FlashAttentionNpu3Model.GEMMA4_SWA,
+                }
+            ),
+        ),
         (AscendDeviceType._310P, frozenset()),
     ],
 )

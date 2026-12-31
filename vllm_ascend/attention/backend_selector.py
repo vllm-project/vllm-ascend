@@ -282,12 +282,16 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
-    """Select FA3 for A2/A3/A5 Gemma 4 decoder layers (SWA and full attention)."""
+    """Select FA3 for Gemma 4 decoder layers (all layers on A3/A5; 512-dim full only on A2)."""
     from vllm.v1.attention.backend import AttentionType
 
-    if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
+    fa3_models = get_current_hardware_profile().flash_attn_npu_3_models
+    if FlashAttentionNpu3Model.GEMMA4 not in fa3_models:
         return False
     if getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER:
+        return False
+    is_full_512 = getattr(selector, "head_size", None) == 512 and not getattr(selector, "has_sliding_window", False)
+    if not is_full_512 and FlashAttentionNpu3Model.GEMMA4_SWA not in fa3_models:
         return False
     hf_text_config = getattr(config.model_config, "hf_text_config", None)
     return getattr(hf_text_config, "model_type", None) in {
@@ -310,7 +314,7 @@ def _require_gemma4_fa3(config, selector) -> None:
         raise ValueError("Gemma 4 FA3 requires causal decoder attention (use_non_causal=False).")
     if util.find_spec("flash_attn_npu_3") is None:
         raise ValueError(
-            "Gemma 4 decoder attention on A2/A3/A5 requires flash_attn_npu_3 (FA3), "
+            "Gemma 4 decoder attention requires flash_attn_npu_3 (FA3), "
             "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
         )
     if getattr(getattr(config, "attention_config", None), "hisparse_config", None) is not None:
@@ -319,18 +323,45 @@ def _require_gemma4_fa3(config, selector) -> None:
     # query-only MTP layers may inherit it on full layers). Ascend FIA did not
     # consume mm_prefix_ranges either, so FA3 preserves existing causal behavior.
     # TODO: Consume mm_prefix_ranges via fa3_custom_mask for bidirectional vision masks.
-    if not (
-        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-        and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
+    reasons: list[str] = []
+    cache_dtype = config.cache_config.cache_dtype
+    if cache_dtype not in ("auto", "float16", "bfloat16"):
+        reasons.append(f"cache_dtype={cache_dtype!r} (expected auto/float16/bfloat16)")
+    if selector.dtype not in (torch.float16, torch.bfloat16):
+        reasons.append(f"dtype={selector.dtype!r} (expected float16/bfloat16)")
+    if selector.kv_cache_dtype not in (None, "auto", "float16", "bfloat16"):
+        reasons.append(f"kv_cache_dtype={selector.kv_cache_dtype!r} (expected auto/float16/bfloat16)")
+    if getattr(config.quant_config, "enable_c8_quant", False):
+        reasons.append("enable_c8_quant=True")
+    parallel = config.parallel_config
+    if parallel.decode_context_parallel_size != 1:
+        reasons.append(f"decode_context_parallel_size={parallel.decode_context_parallel_size}")
+    if config.speculative_config is not None and parallel.pipeline_parallel_size != 1:
+        reasons.append(f"pipeline_parallel_size={parallel.pipeline_parallel_size} with speculative decoding")
+    if getattr(config.speculative_config, "enable_adaptive_verification", False):
+        reasons.append("enable_adaptive_verification=True")
+    for flag in (
+        "has_sink",
+        "use_dcp",
+        "use_per_head_quant_scales",
+        "use_batch_invariant",
+        "use_adaptive_verification",
+        "use_rswa",
+    ):
+        if getattr(selector, flag, False):
+            reasons.append(f"{flag}=True")
+    if reasons or not (
+        _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
         and _validate_fa3_global_constraints(
             config,
             allow_local_draft=False,
             allow_pipeline_parallel=config.speculative_config is None,
         )
     ):
+        detail = "; ".join(reasons) if reasons else "unsupported attention/parallelism settings"
         raise ValueError(
-            "Gemma 4 decoder attention on A2/A3/A5 requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
-            "and supported attention/parallelism settings."
+            "Gemma 4 decoder attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
+            f"and supported attention/parallelism settings ({detail})."
         )
 
 

@@ -71,7 +71,7 @@ python -c "import vllm_ascend; print(vllm_ascend.__version__)"
 
 Expected result: the command prints the installed vLLM Ascend version without errors.
 
-> **Note**: On Atlas A2, Atlas A3, and 950PR&950DT Products (A5), all Gemma4 decoder attention layers (both sliding-window and full attention) require `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache (C8/FP8 KV cache quantization is not supported). Official A2/A3/A5 Docker images bundle this package; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
+> **Note**: On Atlas A3 and 950PR&950DT Products (A5), all Gemma4 decoder attention layers (both sliding-window and full attention) require `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache. On Atlas A2, 512-dimensional full attention requires `flash_attn_npu_3`, while 256-dimensional sliding-window attention remains on FIA pending A2 validation. Quantized KV caches (`C8`, `int8`, `mxfp8`, `fp8`) and unsupported FA3 combinations (`Gemma4ForSlotDecision`, `DCP > 1`, `VLLM_BATCH_INVARIANT=1`, `PP > 1` with MTP) are not supported and fail fast at startup; Gemma4 MTP speculative decoding requires all draft layers on FA3 (A3/A5). Official A2/A3/A5 Docker images bundle `flash_attn_npu`; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
@@ -344,6 +344,7 @@ Recommended tuning order:
 | Tensor parallelism | `--tensor-parallel-size` | Splits model computation across multiple NPUs. | Adjust according to model size and available devices. |
 | Expert parallelism | `--enable-expert-parallel` | Distributes experts for MoE variants. | Enable only for MoE deployment plans that use EP. |
 | MXFP4 quantization | `--quantization ascend` | Reduces weight and activation memory and uses Ascend MXFP4 operators. | Required for the MXFP4 checkpoints; omit it for BF16 weights. |
+| HND (`LBHNC`) KV cache layout | `export VLLM_KV_CACHE_LAYOUT=LBHNC` | Improves FA3 decode efficiency and avoids high-concurrency `LBNHC` decode overhead on A3/A5. | Recommended for both standard and MTP serving on Atlas A3 and 950PR&950DT Products. |
 
 ## 10 FAQ
 

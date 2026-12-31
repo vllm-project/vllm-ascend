@@ -3,18 +3,26 @@ entries:
   - category: breaking
     text: >-
       All Gemma 4 decoder attention layers (both sliding-window and full
-      attention) on Atlas A2, Atlas A3, and 950PR&950DT (A5) now require
+      attention) on Atlas A3 and 950PR&950DT (A5) now require
       `flash_attn_npu_3` (FA3) with an FP16/BF16 KV cache, replacing the
-      remaining FIA path. Install a matching `flash_attn_npu` wheel (bundled in
-      official A2/A3/A5 images) and avoid C8/FP8 KV cache quantization;
-      otherwise startup fails with a `ValueError`.
+      remaining FIA path (Atlas A2 keeps 512-dim full attention on FA3 and
+      256-dim sliding-window attention on FIA pending A2 verification).
+      Install a matching `flash_attn_npu` wheel (bundled in official A3/A5
+      images) and avoid unsupported KV cache quantization (`C8`, `int8`,
+      `mxfp8`, `fp8`) or unsupported combinations (`Gemma4ForSlotDecision`,
+      `DCP > 1`, `VLLM_BATCH_INVARIANT=1`, `PP > 1` with MTP); otherwise
+      startup fails fast with a `ValueError` detailing the failing setting.
+      Gemma 4 MTP speculative decoding requires all draft layers on FA3
+      (A3/A5).
     model: Gemma4
-    hardware: [A2, A3, A5]
+    hardware: [A3, A5]
   - category: performance
     text: >-
-      Gemma 4 MTP speculative decoding on Atlas A2, Atlas A3, and 950PR&950DT
-      (A5) now runs all draft layers on FA3, enabling fused multi-step draft
-      decode ACLGraphs with in-place device metadata updates and removing
-      per-step CPU sequence-length synchronization.
+      Gemma 4 decoder and MTP speculative decoding on Atlas A3 and 950PR&950DT
+      (A5) now run all layers on FA3, cutting ACLGraph capture memory by
+      40%-54% on A3 and 86%-91% on A5, enabling fused multi-step draft decode
+      ACLGraphs with in-place device metadata updates, and removing per-step
+      CPU sequence-length synchronization. Setting
+      `VLLM_KV_CACHE_LAYOUT=LBHNC` is recommended for best decode performance.
     model: Gemma4
-    hardware: [A2, A3, A5]
+    hardware: [A3, A5]

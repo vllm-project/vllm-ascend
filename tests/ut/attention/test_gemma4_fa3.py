@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU routing tests for A2/A3/A5 Gemma 4 all-FA3 decoder attention."""
+"""CPU routing tests for Gemma 4 FA3 decoder attention (all layers on A3/A5; 512-dim full on A2)."""
 
 from types import SimpleNamespace as NS
 
@@ -48,7 +48,8 @@ def _configure_gemma4(
     ("device", "head_size", "has_sliding_window", "expected_fa3"),
     [
         ("A2", 512, False, True),
-        ("A2", 256, True, True),
+        ("A2", 256, True, False),
+        ("A2", 512, True, False),
         ("A3", 512, False, True),
         ("A3", 256, True, True),
         ("A5", 512, False, True),
@@ -99,7 +100,7 @@ def test_gemma4_multimodal_text_config_and_mm_prefix_routing(selection):
     assert "flash_attention_v3" in selection.select()
 
     # Both SWA (256-dim, use_mm_prefix=True) and full (512-dim) decoder layers
-    # route to FA3 on A2/A3/A5.
+    # route to FA3 on A3/A5.
     selection.selector.head_size = 256
     selection.selector.has_sliding_window = True
     selection.selector.use_mm_prefix = True
@@ -153,16 +154,21 @@ def test_diffusion_gemma_bypasses_gemma4_fa3_guards(selection):
 
 
 def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):
-    for device in ("A2", "A3", "A5"):
+    for device, head_size, has_sw in (("A2", 512, False), ("A3", 256, True), ("A5", 256, True)):
         _configure_gemma4(
-            selection, device=device, installed=True, model_type="gemma4_text", head_size=256, has_sliding_window=True
+            selection,
+            device=device,
+            installed=True,
+            model_type="gemma4_text",
+            head_size=head_size,
+            has_sliding_window=has_sw,
         )
         selection.config.parallel_config.pipeline_parallel_size = 2
         assert "flash_attention_v3" in selection.select()
 
     _configure_gemma4(selection, device="A3", installed=True, model_type="gemma4_text", head_size=512, spec_state="mtp")
     selection.config.parallel_config.pipeline_parallel_size = 2
-    with pytest.raises(ValueError, match="supported attention/parallelism settings"):
+    with pytest.raises(ValueError, match="pipeline_parallel_size=2 with speculative decoding"):
         selection.select()
 
 
@@ -175,6 +181,7 @@ def test_gemma4_fa3_pipeline_parallel_non_spec_only(selection):
         "kv_cache_dtype",
         "cache_dtype",
         "fp8_cache_dtype",
+        "mxfp8_cache_dtype",
         "c8",
         "has_sink",
         "use_dcp",
@@ -208,6 +215,8 @@ def test_gemma4_fa3_guards_fail_fast(selection, device, head_size, has_sliding_w
         selection.config.cache_config.cache_dtype = "int8"
     elif fault == "fp8_cache_dtype":
         selection.config.cache_config.cache_dtype = "fp8"
+    elif fault == "mxfp8_cache_dtype":
+        selection.config.cache_config.cache_dtype = "mxfp8"
     elif fault == "c8":
         selection.config.quant_config = NS(enable_c8_quant=True)
     elif fault == "decode_context_parallel_size":
@@ -219,8 +228,21 @@ def test_gemma4_fa3_guards_fail_fast(selection, device, head_size, has_sliding_w
 
     expected_match = {
         "not_installed": "is not installed",
+        "dtype": "dtype=torch.float32",
+        "kv_cache_dtype": "kv_cache_dtype='int8'",
+        "cache_dtype": "cache_dtype='int8'",
+        "fp8_cache_dtype": "cache_dtype='fp8'",
+        "mxfp8_cache_dtype": "cache_dtype='mxfp8'",
+        "c8": "enable_c8_quant=True",
+        "has_sink": "has_sink=True",
+        "use_dcp": "use_dcp=True",
         "use_non_causal": "requires causal decoder attention",
+        "use_rswa": "use_rswa=True",
+        "use_batch_invariant": "use_batch_invariant=True",
+        "use_per_head_quant_scales": "use_per_head_quant_scales=True",
+        "use_adaptive_verification": "use_adaptive_verification=True",
+        "decode_context_parallel_size": "decode_context_parallel_size=2",
         "hisparse_config": "does not support HiSparse",
-    }.get(fault, "supported attention/parallelism settings")
+    }[fault]
     with pytest.raises(ValueError, match=expected_match):
         selection.select()

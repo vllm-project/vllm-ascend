@@ -18,6 +18,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
+import pytest
 import torch
 from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
@@ -106,8 +107,7 @@ def test_gemma4_speculator_mro():
     assert indices == sorted(indices), f"MRO order broken: {mro}"
     assert AscendGemma4Speculator.advance_draft_positions is Gemma4Speculator.advance_draft_positions
     assert AscendGemma4Speculator._share_embeddings is Gemma4Speculator._share_embeddings
-    # All Gemma 4 decoder layers use FA3, so no FIA-specific overrides remain.
-    assert AscendGemma4Speculator.set_attn is AscendTargetDependentARSpeculator.set_attn
+    # All Gemma 4 MTP draft layers use FA3; no FIA-specific prefill/param overrides remain.
     assert AscendGemma4Speculator._prefill is AscendTargetDependentARSpeculator._prefill
     assert AscendGemma4Speculator.build_fia_params is AscendTargetDependentARSpeculator.build_fia_params
 
@@ -179,3 +179,46 @@ def test_all_fa3_gemma4_draft_uses_fa3_architecture_and_enables_fused_decode_upd
     assert speculator.supports_decode_metadata_update is True
     assert speculator.advance_draft_positions is False
     assert model_state.draft_idx_mapping is speculator.idx_mapping
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_gemma4_speculator_rejects_non_fa3_draft_backends(mixed):
+    from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+
+    fa3_backend = _make_fake_fa3_backend()
+    speculator = AscendGemma4Speculator.__new__(AscendGemma4Speculator)
+    speculator.num_speculative_steps = 3
+    speculator.idx_mapping = torch.zeros(4, dtype=torch.int64)
+    first_backend = fa3_backend if mixed else AscendAttentionBackend
+    speculator.attn_groups = [
+        [
+            SimpleNamespace(
+                backend=first_backend,
+                layer_names=["full"],
+                metadata_builders=[object()],
+                supports_draft_decode_metadata_update=mixed,
+            )
+        ],
+        [
+            SimpleNamespace(
+                backend=AscendAttentionBackend,
+                layer_names=["swa"],
+                metadata_builders=[object()],
+                supports_draft_decode_metadata_update=False,
+            )
+        ],
+    ]
+
+    model_state = SimpleNamespace()
+    with (
+        patch.object(
+            AscendTargetDependentARSpeculator,
+            "attn_vllm_config",
+            new_callable=PropertyMock,
+            return_value=SimpleNamespace(),
+        ),
+        patch("vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.set_current_vllm_config"),
+        patch.object(TargetDependentARSpeculator, "set_attn"),
+        pytest.raises(ValueError, match="requires all Gemma 4 draft attention layers to use FA3"),
+    ):
+        speculator.set_attn(model_state, SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), [], [128, 128])

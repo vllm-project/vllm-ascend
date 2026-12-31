@@ -26,12 +26,36 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 )
 
 
+_FA3_BACKEND_FULL_CLS_NAME = (
+    "vllm_ascend.attention.flash_attention_v3",
+    "AscendFlashAttentionBackend",
+)
+
+
 class AscendGemma4Speculator(AscendTargetDependentARSpeculator, Gemma4Speculator):
     """Recombines the two methods both bases define (draft config, draft load).
 
-    All Gemma 4 decoder layers (SWA and full) use FA3, which supports device-side
-    in-place draft decode metadata updates and fused multi-step ACLGraph replay.
+    All Gemma 4 MTP draft layers (SWA and full) must use FA3, which supports
+    device-side in-place draft decode metadata updates and fused multi-step
+    ACLGraph replay.
     """
+
+    def set_attn(self, *args, **kwargs) -> None:
+        super().set_attn(*args, **kwargs)
+        non_fa3_backends = sorted(
+            {
+                group.backend.__name__
+                for groups in self.attn_groups
+                for group in groups
+                if group.backend.full_cls_name() != _FA3_BACKEND_FULL_CLS_NAME
+            }
+        )
+        if self.attn_architecture != "FA3" or non_fa3_backends:
+            raise ValueError(
+                "AscendGemma4Speculator requires all Gemma 4 draft attention layers to use FA3 "
+                f"(flash_attn_npu_3), but got attn_architecture={self.attn_architecture!r} "
+                f"and non-FA3 backend(s)={non_fa3_backends}."
+            )
 
     def _create_draft_vllm_config(self) -> VllmConfig:
         draft_vllm_config = super()._create_draft_vllm_config()
