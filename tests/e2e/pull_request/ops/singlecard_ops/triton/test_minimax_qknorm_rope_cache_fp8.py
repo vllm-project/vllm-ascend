@@ -12,6 +12,7 @@ from tests.e2e.pull_request.one_card.test_minimax_qknorm_rope_cache import (
     make_compile_case,
 )
 from vllm_ascend.ops.triton.msa.minimax_qknorm_rope_cache import minimax_qknorm_rope_cache
+from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
 
 
 def require_fp8_device():
@@ -208,3 +209,83 @@ def test_query_precision_variants_reuse_runtime_request_sizes(request):
             minimax_qknorm_rope_cache(*args, query_fp8=query_fp8, **kwargs)
     torch.npu.synchronize()
     assert jit_variant_count(kernel) == compile_spy.call_count == 2
+
+
+@pytest.mark.parametrize("heads,tokens,prefill", [(2, 135, True), (4, 88, False)])
+@torch.inference_mode()
+def test_tiled_mxfp4_replay_updates_independent_slots(heads, tokens, prefill):
+    """Check both replays against BF16 materialization and native MXFP4 insertion."""
+    from vllm_ascend.models.minimax_m3.ops.msa_m3_mxfp4 import pack_mxfp4_query_and_insert_cache
+
+    require_fp8_device()
+    torch.manual_seed(193)
+    actual = tokens - 2
+    q_heads = 16 * heads
+    packed = torch.randn(tokens, (q_heads + 3 * heads + 1) * 128, device="npu", dtype=torch.bfloat16)
+    weights = [packed.new_empty(128).normal_() for _ in range(4)]
+    rope = packed.new_empty(tokens, 64).normal_()
+    positions = torch.arange(tokens, device="npu")
+    slots = torch.arange(127, 127 + actual, device="npu", dtype=torch.int32)
+    index_slots = slots.long().flip(0)
+    # Each K/V page includes the codes and its BF16 scale region.
+    caches = torch.full((2, 3, 128, heads, 80), 165, device="npu", dtype=torch.uint8)
+    keys = torch.full((3, 128, 64), 165, device="npu", dtype=torch.uint8)
+    scales = keys.new_full((3, 128, 2, 2), 165)
+    expected = caches.clone(), keys.clone(), scales.clone()
+    qs = keys.new_empty(tokens, heads, 4)
+    scratch = packed.new_empty(tokens * (heads + 1), 128)
+
+    def run(main, index, **kw):
+        k, v = main.view(torch.float8_e4m3fn).unbind()
+        (pk, sk), (pv, sv) = compact_a8c4_cache_views((k, v))
+        return minimax_qknorm_rope_cache(
+            packed,
+            rope,
+            positions,
+            *weights,
+            k,
+            v,
+            index,
+            slots,
+            index_slots,
+            actual,
+            q_heads,
+            heads,
+            heads,
+            1e-6,
+            query_fp8=not prefill,
+            has_prefill=prefill,
+            compact_a8c4=True,
+            a8c4_cache=(pk, pv, sk, sv),
+            **kw,
+        )
+
+    run(caches, keys, mxfp4_scales=(qs, scales))
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        q, iq = run(caches, keys, mxfp4_scales=(qs, scales))
+    for buf in (caches, keys, scales):
+        buf.fill_(165)
+    for second in (False, True):
+        if second:
+            # Keep the first writes in place. Mask different rows of each map.
+            packed.copy_(torch.randn_like(packed))
+            slots[::2] = -1
+            index_slots[1::3] = -1
+            slots[3] = 7
+            index_slots[0] = 11
+        graph.replay()
+        torch.npu.synchronize()
+        ref, _ = run(
+            expected[0],
+            None,
+            index_query_out=scratch[: tokens * heads].view(tokens, -1),
+            index_key_out=scratch[tokens * heads :],
+        )
+        ref_iq, ref_qs = pack_mxfp4_query_and_insert_cache(expected[1:], scratch, heads, index_slots)
+        assert_same_bytes(q, ref)
+        assert_same_bytes(iq.view(tokens, heads, 64)[:actual], ref_iq)
+        assert_same_bytes(qs[:actual], ref_qs)
+        for got, want in zip((caches, keys, scales), expected, strict=True):
+            assert_same_bytes(got, want)

@@ -41,7 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
-| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
+| `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including recompute scheduling, Decoder Append-Prefill, DyntraLB, and ShortRequestFirst. |
 | `refresh`                           | bool | `False` | Whether to refresh global Ascend configuration content. This is usually used by RLHF or UT/E2E test case. |
 | `runtime_config_path`               | str  | `None`  | Path to Runtime Guard JSON config. Default: `<cwd>/runtime/config/runtime_config.json`. See [Runtime Guard](../feature_guide/runtime_guard.md). |
 | `runtime_config_hot_reload`         | bool | `False` | Enable hot-reload of `runtime_config.json` (startup-only; not a JSON field). |
@@ -55,6 +55,8 @@ The following table lists additional configuration options available in vLLM Asc
 | `force_eplb_peak_to_mean`           | float | `1.0` | Target ratio of maximum to mean routed assignments per EP rank. Values greater than 1 require `enable_force_eplb` and fixed linear expert placement. See [Synthetic EP Load](../feature_guide/expert_parallelism_load_balancer.md#performance-ceiling-analysis-enable_force_eplb) for limits and measurement. |
 | `multistream_overlap_shared_expert` | bool | `False` | Whether to enable multi-stream shared expert. This option only takes effect on MoE models with shared experts. |
 | `enable_cpu_binding`                | bool | `True`  | Enables Ascend-native CPU binding on ARM servers. Set to `False` to disable. See [CPU Binding](../feature_guide/cpu_binding.md). |
+| `pcp_decode_balance_policy`         | str | `"round_robin"` | MRV2 sharded PCP decode placement: `round_robin` or `load_balance`. See [PCP decode load balancing](#pcp-decode-load-balancing). |
+| `pcp_decode_balance_flatten_guard_tau` | float | `0.10` | Finite number at least `0.0`. Maximum fractional excess of the busiest rank's estimated attention work over the mean for a `load_balance` placement. |
 | `pa_shape_list`                     | list | `[]`    | The custom shape list of page attention ops.                                                              |
 | `enable_kv_nz`                      | bool | `False` | **Deprecated (no-op)**; planned for removal in 27Q1 (2027 Q1). Internal MLA KV-cache NZ layout support has been removed, so setting this option emits a startup deprecation warning and has no effect. Remove `enable_kv_nz` from `additional_config`. |
 | `kv_pool_range_debug`               | bool | `False` | Emit JSON audit logs for KV pool whole-key operations, per-layer ranges, and commits. Use instead of the legacy `VLLM_ASCEND_KVPOOL_RANGE_DEBUG` environment variable; keep disabled during normal operation to avoid per-layer logging overhead. |
@@ -273,6 +275,39 @@ must remain alive while consumers use the pool. Independent rejoining and
 elastic P/D scaling are unsupported; a failed member requires coordinated
 pool reinitialization. Use a new store URL when overlapping deployments.
 
+<span id="pcp-decode-load-balancing"></span>**PCP decode load balancing**
+
+Enable the optional placement policy with:
+
+```json
+{
+  "pcp_decode_balance_policy": "load_balance"
+}
+```
+
+Set this key in `--additional-config`. The default is `round_robin`.
+Load balancing applies to MRV2 models with sharded PCP decode
+(PCP greater than one and DCP equal to one), including KPool models when
+sharded PCP decode is enabled. When DCP is greater than one, decode queries
+are replicated on every participating rank and are excluded from load-balance
+planning.
+
+The planner estimates each decode request's attention work as its scheduled
+query token count times its computed-token count. It places the highest-cost
+requests first, preferring ranks with the fewest decode rows and breaking ties
+by the smallest estimated work.
+
+Each decode request stays on one rank. Prefill chunks consume capacity alongside
+decode queries. A candidate must fit the local request and token buffers and
+keep the maximum rank-local token count at or below the round-robin maximum.
+The planner uses round-robin unless the candidate lowers the peak estimated
+work and keeps it at or below
+`(1 + pcp_decode_balance_flatten_guard_tau) * mean_per_rank_work`.
+
+Fixed-query speculative verification supports this policy. Adaptive verification
+is not supported with context parallelism on Ascend and is rejected during
+configuration validation.
+
 <span id="runtime_guard"></span>**runtime_guard**
 
 Runtime Guard provides online anomaly detection, structured incident reports, and optional native KV cache dump. See the [Runtime Guard](../feature_guide/runtime_guard.md) for usage and the [runtime_config reference](./runtime_config.md) for JSON fields.
@@ -361,25 +396,10 @@ for the advanced STAIR fields and their defaults.
 
 <span id="scheduler_config"></span>**scheduler_config**
 
-The legacy top-level keys `enable_balance_scheduling`, `recompute_scheduler_enable`, and `short_request_first_config` remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
-
-!!! warning "Balance scheduling deprecated in v0.33.0"
-
-    Balance scheduling is deprecated as of v0.33.0 and is planned for removal in a future release. Enabling it through either configuration format still activates the feature and emits a startup warning. Moving an enabled value from the legacy key to `scheduler_config` does not remove the feature deprecation. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229).
-
-To migrate, merge the following setting into your existing `--additional-config`
-object and remove the legacy top-level `enable_balance_scheduling` key:
-
-```json
-{"scheduler_config": {"enable_balance_scheduling": false}}
-```
-
-This uses the normal scheduler path without the global admission gate. You can
-also remove both forms of the option, since the default is `false`.
+The legacy top-level keys `recompute_scheduler_enable` and `short_request_first_config` remain supported during the migration period, but are deprecated. If both formats provide the same field, the value in `scheduler_config` takes precedence.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `enable_balance_scheduling` | bool | `False` | **Deprecated as of v0.33.0**; planned for removal in a future release. Enabling balance scheduling emits a startup warning; keep `false` to use the normal scheduler path. See [RFC #23229](https://github.com/vllm-project/vllm-ascend/issues/23229). The legacy `VLLM_ASCEND_BALANCE_SCHEDULING` environment variable is no longer supported. |
 | `recompute_scheduler_enable` | bool | `False` | Whether to enable the recompute scheduler. **Only valid on PD-disaggregated D nodes** (`kv_role` is `kv_consumer`). **Do not enable on P nodes or in PD-mixed mode** (no `kv_transfer_config`, `kv_role` is `kv_producer`, or `kv_role` is `kv_both`); startup will fail with a clear error. |
 | `decoder_append_prefill_enable` | bool | `False` | Whether to enable local prefix-cache admission for Decoder Append-Prefill on PD-disaggregated D nodes (`kv_role` is `kv_consumer`). Requires `--enable-prefix-caching` on the Decoder and `--enable-decoder-append-prefill` on the proxy. See [Decoder Append-Prefill](../feature_guide/decoder_append_prefill.md) for details. |
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
@@ -422,7 +442,7 @@ Setting the legacy `enable_block_verify` flag to `true` fails at startup. To use
 
 **scheduler_config.short_request_first_config**
 
-ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It does not support batch-job-aware or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.
+ShortRequestFirst is a waiting-queue policy for FCFS synchronous or asynchronous scheduling on prefill and PD-mixed paths. It does not support custom `scheduler_cls` overrides, diffusion scheduling, batch-job-aware scheduling, or PD-disaggregated D-node scheduling. See [ShortRequestFirst Prefill Scheduling](../feature_guide/short_request_first.md) for usage, behavior, and tuning guidance.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

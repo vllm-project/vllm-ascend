@@ -21,7 +21,6 @@ import vllm_ascend.patch.platform.patch_glm54_config  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
-import vllm_ascend.patch.platform.patch_qwen4_config  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PATCH):
@@ -29,7 +28,6 @@ if get_current_hardware_profile().supports(HardwareCapability.STANDARD_MAMBA_PAT
 else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 
-import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
@@ -128,5 +126,3 @@ import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
-
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa: F401,E402

@@ -465,16 +465,20 @@ def test_assert_warns_once_for_shared_experts() -> None:
 )
 def test_decode_metadata_refreshes_no_lora(index_mapping, expected_no_lora) -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
-    wrapper.indices_len = [None] * 4
+    wrapper._use_torch_ops = False
+    wrapper._token_lora_indices = torch.tensor([0, 1, 1, 1])
+    wrapper.indices_len = [len(index_mapping), None, None, None]
     mapping = SimpleNamespace(index_mapping=index_mapping)
     wrapper._single_lora_mask = None
     with patch.object(PunicaWrapperBase, "update_metadata"):
         wrapper.update_metadata(mapping, [], 2, 100)
     assert wrapper.no_lora is expected_no_lora
+    torch.testing.assert_close(wrapper._token_lora_indices, torch.tensor([0, 1, -1, -1]))
 
 
 def test_single_lora_mask_follows_token_mapping() -> None:
     wrapper = object.__new__(PunicaWrapperNPU)
+    wrapper._use_torch_ops = False
     wrapper._token_lora_indices = torch.tensor([0, -1, 0, -1])
     wrapper._single_lora_mask = torch.empty(4, 1, dtype=torch.bfloat16)
     wrapper.indices_len = [4, 0, 0, 0]

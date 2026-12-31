@@ -21,7 +21,7 @@
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
 `vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
-in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
+in `vllm_ascend/hisparse/urma/prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -95,7 +95,7 @@ per-follower constants. Graph replay uses the limits captured for that graph.
 For N = rows × topk, a packet contains N source and N target INT64 byte
 addresses, N INT32 lengths and one INT32 used count per batch of up to
 `MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
-aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma/layout.py`
 and shared by bank allocation, Triton descriptor generation and frame unpacking.
 Column offsets use actual N even in a larger bank, while the physical packet
 stride comes from the allocated bank. The wrapper returns `None`. Ignore hole

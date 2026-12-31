@@ -43,7 +43,7 @@ from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.fast_residency import build_fast_residency_inputs, supports_fast_residency
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
-from vllm_ascend.hisparse.urma_group import (
+from vllm_ascend.hisparse.urma.group import (
     register_urma_index_layer,
     resolve_direct,
     select_batch_resolver,
