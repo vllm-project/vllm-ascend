@@ -561,11 +561,7 @@ def test_dsv41_flash_pd_memcache_64k() -> None:
 
 COLOCATION_LCM_BLOCK_SIZE = 16384
 COLOCATION_SEED_BLOCK_TOKENS = 128
-
-# Accuracy/hit input: four 16,384-token lcm blocks plus a 4-token tail, DP4 x TP4 colocation.
 COLOCATION_PROMPT_TOKENS = 64 * 1024 + 4
-# Perf input: 72,817 tokens per request at a 90% prefix hit. Four 16,384-token
-# lcm blocks are shared (65,536 = 90%) and every request recomputes its own tail.
 COLOCATION_PERF_SHARED_TOKENS = 4 * COLOCATION_LCM_BLOCK_SIZE  # 65,536
 COLOCATION_PERF_TAIL_TOKENS = COLOCATION_PERF_SHARED_TOKENS // 9  # 7,281
 COLOCATION_PERF_PROMPT_TOKENS = COLOCATION_PERF_SHARED_TOKENS + COLOCATION_PERF_TAIL_TOKENS  # 72,817
