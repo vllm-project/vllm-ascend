@@ -23,12 +23,12 @@ from vllm_ascend.ascend_config import (
     is_optimized_deepgemm_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType
+from vllm_ascend.device import device_config
 from vllm_ascend.device.hardware_profile import HardwareCapability, MoECommPolicy
 from vllm_ascend.ops.fused_moe import deepep_mega_moe
 from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.quant_type import QuantType
 
 
@@ -74,19 +74,38 @@ def _param(shape: tuple[int, ...], dtype: torch.dtype, fill: int = 0) -> torch.n
     return torch.nn.Parameter(torch.full(shape, fill, dtype=dtype) if fill else torch.zeros(shape, dtype=dtype), False)
 
 
-def _make_layer(*, num_experts=8, num_local_experts=4, hidden=128, intermediate=64, topk=2):
-    shared = SimpleNamespace(
-        layer=SimpleNamespace(
-            gate_up_proj=SimpleNamespace(
-                weight=_param((2 * intermediate, hidden), torch.float8_e4m3fn),
-                weight_scale=_param((2 * intermediate, hidden // 32), torch.uint8, 127),
-            ),
-            down_proj=SimpleNamespace(
-                weight=_param((hidden, intermediate), torch.float8_e4m3fn),
-                weight_scale=_param((hidden, intermediate // 32), torch.uint8, 127),
-            ),
+def _make_layer(
+    *,
+    num_experts=8,
+    num_local_experts=4,
+    hidden=128,
+    intermediate=64,
+    topk=2,
+    num_shared_experts=1,
+    shared_scale_fp32=False,
+    router=None,
+    fold_scale=1.0,
+):
+    shared = None
+    if num_shared_experts:
+        if shared_scale_fp32:
+            gate_up_scale = torch.nn.Parameter(torch.full((1, 1), 2.0, dtype=torch.float32), False)
+            down_scale = torch.nn.Parameter(torch.full((1, 1), 2.0, dtype=torch.float32), False)
+        else:
+            gate_up_scale = _param((2 * intermediate * num_shared_experts, hidden // 32), torch.uint8, 127)
+            down_scale = _param((hidden, intermediate * num_shared_experts // 32), torch.uint8, 127)
+        shared = SimpleNamespace(
+            layer=SimpleNamespace(
+                gate_up_proj=SimpleNamespace(
+                    weight=_param((2 * intermediate * num_shared_experts, hidden), torch.float8_e4m3fn),
+                    weight_scale=gate_up_scale,
+                ),
+                down_proj=SimpleNamespace(
+                    weight=_param((hidden, intermediate * num_shared_experts), torch.float8_e4m3fn),
+                    weight_scale=down_scale,
+                ),
+            )
         )
-    )
     return SimpleNamespace(
         moe_config=SimpleNamespace(
             num_experts=num_experts,
@@ -95,20 +114,40 @@ def _make_layer(*, num_experts=8, num_local_experts=4, hidden=128, intermediate=
             experts_per_token=topk,
             swiglu_limit=None,
             activation="silu",
-            deepgemm_packed_weights=DeepGemmPackedWeights(num_shared_experts=1, mma_type="fp8xfp4"),
+            deepgemm_packed_weights=DeepGemmPackedWeights(num_shared_experts=num_shared_experts, mma_type="fp8xfp4"),
         ),
         apply_router_weight_on_input=False,
-        router=None,
+        ascend_megamoe_fold_scale=fold_scale,
+        router=router,
         w13_weight=_param((num_local_experts, 2 * intermediate, hidden // 2), torch.uint8),
         w13_weight_scale=_param((num_local_experts, 2 * intermediate, hidden // 32), torch.uint8, 127),
         w2_weight=_param((num_local_experts, hidden, intermediate // 2), torch.uint8),
         w2_weight_scale=_param((num_local_experts, hidden, intermediate // 32), torch.uint8, 127),
-        _deepgemm_mega_moe_shared_experts=lambda: shared,
+        _deepgemm_mega_moe_shared_experts=(lambda: shared) if shared is not None else None,
+    )
+
+
+def _fake_mx_quant(x: torch.Tensor, *, dst_type: Any):
+    rows, hidden = x.shape
+    if dst_type == torch.float8_e4m3fn:
+        return (
+            torch.full((rows, hidden), 3, dtype=torch.uint8).view(torch.float8_e4m3fn),
+            torch.full((rows, hidden // 32), 129, dtype=torch.uint8),
+        )
+    return (
+        torch.full((rows, hidden // 2), 5, dtype=torch.uint8),
+        torch.full((rows, hidden // 32), 131, dtype=torch.uint8),
     )
 
 
 @contextmanager
-def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_backend="mte"):
+def _deepep_env(
+    *,
+    moe_backend=DEEPEP_MEGA_MOE_BACKEND,
+    uses_ll=False,
+    call_backend="mte",
+    enable_force_eplb=False,
+):
     layouts: list[str] = []
 
     def transform(first, second, *, shared=False, layout="auto", **options):
@@ -138,7 +177,7 @@ def _deepep_env(*, moe_backend=DEEPEP_MEGA_MOE_BACKEND, uses_ll=False, call_back
     )
     ascend_cfg = SimpleNamespace(
         rl_config=SimpleNamespace(enabled=False, sleep_mode_extra_cleanup=False),
-        enable_force_eplb=False,
+        enable_force_eplb=enable_force_eplb,
         force_eplb_peak_to_mean=1.0,
     )
     group = SimpleNamespace(world_size=4, device_group="dev", cpu_group="cpu", _deepep_supported=True)
@@ -178,6 +217,34 @@ def test_deepep_and_deepgemm_config_predicates():
             assert is_optimized_deepgemm_mega_moe_requested(cfg) is is_opt_dg
             assert is_deepep_mega_moe_requested(cfg) is is_deepep
             assert is_optimized_deepep_mega_moe_requested(cfg) is is_opt_de
+
+
+@pytest.mark.parametrize(
+    ("npu_attr", "expected"),
+    [
+        (None, None),
+        (
+            SimpleNamespace(
+                current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace(cube_core_num=28)
+            ),
+            28,
+        ),
+        (SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace()), None),
+        (
+            SimpleNamespace(
+                current_device=lambda: 0,
+                get_device_properties=MagicMock(side_effect=RuntimeError("no npu")),
+            ),
+            None,
+        ),
+    ],
+)
+def test_get_npu_cube_core_num(monkeypatch, npu_attr, expected):
+    if npu_attr is None:
+        monkeypatch.delattr(torch, "npu", raising=False)
+    else:
+        monkeypatch.setattr(torch, "npu", npu_attr, raising=False)
+    assert device_config.get_npu_cube_core_num() == expected
 
 
 @pytest.mark.parametrize(
@@ -327,23 +394,81 @@ def test_deepep_buffer_base_reuse_and_masked_apply(backend_name, kernel_name, ex
         assert getattr(mm, kernel_name).call_args.args[0].shape == (1, 128)
 
 
-def test_w4a8_mxfp4_process_weights_selects_deepep_experts():
-    experts_cls = MagicMock(return_value="deepep-experts")
-    layer = SimpleNamespace(
-        _mxfp4_transformed=False,
-        moe_config=SimpleNamespace(deepgemm_mega_moe=True, mega_moe_backend_cls=experts_cls),
-        w13_weight="w13",
-        w2_weight="w2",
-        w13_weight_scale="s13",
-        w2_weight_scale="s2",
+def test_deepep_apply_fp8_non_empty_no_shared_and_eplb_reset():
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("torch.float8_e8m0fnu is unavailable in this PyTorch build")
+    router = SimpleNamespace(eplb_state=SimpleNamespace(expert_replica_routing_table=torch.arange(8)))
+    layer = _make_layer(num_shared_experts=0, router=router, fold_scale=0.5)
+    x = torch.ones((2, 128), dtype=torch.bfloat16)
+    topk_weights = torch.full((2, 2), 2.0, dtype=torch.float32)
+    topk_ids = torch.tensor([[1, 3], [2, 5]], dtype=torch.int32)
+    with (
+        _deepep_env() as (mm, _),
+        patch.object(deepep_mega_moe.torch_npu, "npu_dynamic_mx_quant", side_effect=_fake_mx_quant, create=True) as q,
+    ):
+        experts = DeepEpMegaMoEExperts(layer)
+        assert experts.shared_l1_weights is None and experts.expert_tokens is not None
+        experts.expert_tokens.fill_(7)
+        res = experts.apply(layer, x, topk_weights, topk_ids)
+    q.assert_called_once_with(x, dst_type=torch.float8_e4m3fn)
+    assert res.routed_out.shape == (2, 128) and res.expert_tokens is experts.expert_tokens
+    assert experts.expert_tokens.tolist() == [0, 0, 0, 0]
+    assert experts.buffer.topk_idx[:2].tolist() == [[1, 3], [2, 5]]
+    assert experts.buffer.topk_weights[:2].tolist() == [[1.0, 1.0], [1.0, 1.0]]
+    assert experts.buffer.x[:2].view(torch.uint8).eq(3).all()
+    assert experts.buffer.x_sf[:2].eq(129).all()
+    assert mm.fp8_fp4_mega_moe.call_args.args[0].shape == (2, 128)
+
+
+def test_deepep_apply_a4_mega_gate_prequant_and_fp32_shared_scale():
+    if not hasattr(torch, "float8_e8m0fnu"):
+        pytest.skip("torch.float8_e8m0fnu is unavailable in this PyTorch build")
+    router = SimpleNamespace(
+        bias_vl=None,
+        routed_scaling_factor=1.5,
+        eplb_state=SimpleNamespace(expert_replica_routing_table=torch.arange(8)),
     )
-    AscendW4A8MXFPDynamicFusedMoEMethod.process_weights_after_loading(MagicMock(), layer)
-    experts_cls.assert_called_once_with(layer)
-    assert layer._deepgemm_mega_moe == "deepep-experts"
-    assert layer._mxfp4_transformed is True
-    assert AscendW4A8MXFPDynamicFusedMoEMethod.get_eplb_weight_views(layer) == ["w13", "w2", "s13", "s2"]
-    with pytest.raises(RuntimeError, match="packed DeepGEMM MXFP4"):
-        AscendW4A8MXFPDynamicFusedMoEMethod.restore_weights_for_rl_loading(MagicMock(), layer)
+    layer = _make_layer(shared_scale_fp32=True, router=router)
+    gate = SimpleNamespace(weight=torch.zeros((8, 128), dtype=torch.bfloat16), e_score_correction_bias=None)
+    x = torch.ones((2, 128), dtype=torch.bfloat16)
+
+    def fake_gate(*_args, out, **_kwargs):
+        gate_ids, routed_w = out
+        assert gate_ids.dtype == torch.int64
+        gate_ids.copy_(torch.tensor([[0, 1], [2, 3]], dtype=torch.int64))
+        routed_w.fill_(0.5)
+
+    with (
+        _deepep_env(moe_backend=DEEPEP_MEGA_MOE_OPT_BACKEND, enable_force_eplb=True) as (mm, _),
+        patch.object(deepep_mega_moe.torch_npu, "float4_e2m1fn_x2", "float4_e2m1fn_x2", create=True),
+        patch.object(deepep_mega_moe.torch_npu, "npu_dynamic_mx_quant", side_effect=_fake_mx_quant, create=True) as q,
+        patch.object(
+            deepep_mega_moe,
+            "get_force_eplb_topk",
+            return_value=torch.tensor([[4, 5], [6, 7]], dtype=torch.int64),
+        ),
+        patch.object(deepep_mega_moe, "map_to_physical_for_ascend", side_effect=lambda ids, _tbl: ids - 1),
+    ):
+        experts = DeepEpMegaMoEExperts(layer)
+        assert layer._deepgemm_mega_moe_shared_experts().layer.gate_up_proj.weight_scale.view(torch.uint8).eq(128).all()
+        experts.mega_gate = fake_gate
+
+        mx = experts.mx_activation_output(x)
+        assert mx is not None
+        experts.apply(layer, x, None, None, gate=gate, prequantized_mx=mx)
+        q.assert_not_called()
+        assert experts.buffer.topk_idx[:2].dtype == torch.int32
+        assert experts.buffer.topk_idx[:2].tolist() == [[3, 4], [5, 6]]
+        mm.fp4_fp4_mega_moe.assert_called_once()
+
+        bad_mx = tuple(t.clone() for t in mx)
+        with pytest.raises(RuntimeError, match="outside its symmetric buffer"):
+            experts.apply(layer, x, None, None, gate=gate, prequantized_mx=bad_mx)
+
+        experts.apply(layer, x, None, None, gate=gate, prequantized_mx=None)
+        assert q.call_count == 2
+        assert experts.buffer.x_fp4[:2].eq(5).all()
+        assert experts.buffer.x_fp4_sf[:2].eq(131).all()
 
 
 @pytest.mark.parametrize(

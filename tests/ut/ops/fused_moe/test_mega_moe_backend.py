@@ -207,17 +207,23 @@ def test_custom_mega_moe_backend_end_to_end_dispatch():
 
 def test_build_mega_moe_experts_resolves_requested_backend_and_legacy_fallback():
     layer = SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=True))
+    resolved_factory = MagicMock(return_value="resolved-deepep")
     with (
-        patch("vllm.platforms.current_platform", NPUPlatform),
         patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value=DEEPEP_MEGA_MOE_BACKEND),
-        patch.object(DeepEpMegaMoEExperts, "__new__", return_value="resolved-deepep") as de_new,
+        patch.object(
+            mega_moe_backend,
+            "get_registered_mega_moe_backends",
+            return_value={DEEPEP_MEGA_MOE_BACKEND: resolved_factory},
+        ),
     ):
         assert build_mega_moe_experts(layer) == "resolved-deepep"
-    de_new.assert_called_once_with(DeepEpMegaMoEExperts, layer)
+    resolved_factory.assert_called_once_with(layer)
 
-    with (
-        patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value=None),
-        patch.object(deepgemm_mega_moe, "DeepGemmExperts", return_value="fallback-dg") as dg_cls,
-    ):
-        assert build_mega_moe_experts(layer) == "fallback-dg"
-    dg_cls.assert_called_once_with(layer)
+    for requested_backend in (None, "auto"):
+        with (
+            patch("vllm.platforms.current_platform", NPUPlatform),
+            patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value=requested_backend),
+            patch.object(deepgemm_mega_moe, "DeepGemmExperts", return_value="fallback-dg") as dg_cls,
+        ):
+            assert build_mega_moe_experts(layer) == "fallback-dg"
+        dg_cls.assert_called_once_with(layer)

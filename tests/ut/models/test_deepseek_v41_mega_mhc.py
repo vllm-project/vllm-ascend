@@ -265,6 +265,23 @@ def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache
     load.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "import_kwargs",
+    [
+        {"side_effect": ModuleNotFoundError(name="flashinfer.deepseek_v4_1")},
+        {"side_effect": OSError("missing shared library")},
+        {"return_value": ModuleType("flashinfer.deepseek_v4_1")},
+    ],
+)
+def test_flashinfer_probe_returns_false_when_kernel_unavailable(clear_deepgemm_cache, import_kwargs):
+    with (
+        patch.object(adapter, "find_spec", return_value=object()),
+        patch.object(adapter, "import_module", **import_kwargs) as load,
+    ):
+        assert adapter.has_flashinfer_mega_mhc() is False
+    load.assert_called_once_with("flashinfer.deepseek_v4_1")
+
+
 @pytest.fixture
 def flashinfer_op():
     op = MagicMock()
