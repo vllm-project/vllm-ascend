@@ -1398,10 +1398,12 @@ class NPUModelRunner310V2(NPUModelRunner):
         dest = self.req_states.last_sampled_tokens
         req_idx = idx_mapping.long()
         counts = num_sampled.view(-1, 1)
-        last_col = (counts.long() - 1).clamp_min(0)
-        last = sampled_tokens.gather(1, last_col).to(dest.dtype)
+        last = sampled_tokens
+        if sampled_tokens.shape[1] > 1:
+            last_col = (counts - 1).clamp_min(0).long()
+            last = sampled_tokens.gather(1, last_col)
         previous = dest.index_select(0, req_idx)
-        dest.index_copy_(0, req_idx, torch.where(counts > 0, last, previous))
+        dest.index_copy_(0, req_idx, torch.where(counts > 0, last.to(dest.dtype), previous))
 
     def postprocess_sampled(
         self,

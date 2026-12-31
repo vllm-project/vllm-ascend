@@ -79,7 +79,7 @@ class Ascend310PBlockTables(BlockTables):
         self.block_tables_cpu = [tensor.numpy() for tensor in self._block_tables_cpu_tensors]
         # Only rotate on a cache miss. A hit still refers to the previous host layout.
         tables = [
-            torch.empty((staging_depth, *shape), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
+            torch.zeros((staging_depth, *shape), dtype=torch.int32, device="cpu", pin_memory=pin_memory)
             for shape in table_shapes
         ]
         table_slots = [[table[i] for table in tables] for i in range(staging_depth)]
