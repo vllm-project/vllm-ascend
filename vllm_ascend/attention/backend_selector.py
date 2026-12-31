@@ -9,7 +9,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+from vllm_ascend.attention.tree_attention.common_tree import tree_fa3_enabled
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -199,7 +199,7 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     from vllm.v1.attention.backend import AttentionType
 
     config = get_current_vllm_config_or_none()
-    if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
+    if config is None or not tree_fa3_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
     mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:

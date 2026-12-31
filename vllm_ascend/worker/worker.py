@@ -747,6 +747,22 @@ class NPUWorker(GPUWorker):
         return int(budget.final_planner_bytes)
 
     def _apply_kvpp_memory_budget(self, available_bytes: int) -> int:
+        from vllm_ascend.attention.tree_attention.common_tree import get_sparse_tree_config
+
+        tree = get_sparse_tree_config(self.vllm_config)
+        if tree is not None:
+            from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+            from vllm_ascend.models.deepseek_v41.cache_config import tree_tail_layout
+
+            # Both explicit and profiled budgets include private tail pages.
+            # Reserve before Core calculates the scheduler's logical block count.
+            groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(
+                self.vllm_config, self.get_kv_cache_layer_configs(), resolve_dcp_interleave=False
+            )
+            _, reserved, _ = tree_tail_layout(self.vllm_config, groups, tree)
+            if available_bytes <= reserved:
+                raise ValueError("Insufficient KV memory for tree scratch")
+            available_bytes -= reserved
         self.available_kv_cache_memory_bytes = available_bytes
         plan = self._kvpp_cache_allocation_plan
         if plan is None:

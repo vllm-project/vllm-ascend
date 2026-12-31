@@ -66,7 +66,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+from vllm_ascend.attention.tree_attention.common_tree import get_sparse_tree_config, tree_fa3_enabled
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -251,6 +251,8 @@ def build_attn_metadata(
     spec_tree_parents: torch.Tensor | None = None,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
+    pure_tree_decode: bool = False,
+    tree_batch: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
@@ -493,6 +495,8 @@ def build_attn_metadata(
                 )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
+                    pure_tree_decode=pure_tree_decode,
+                    tree_batch=tree_batch,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups
@@ -1027,7 +1031,7 @@ def _allocate_kv_cache(
                 if (
                     not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
-                    and not tree_spec_enabled(vllm_config)
+                    and not tree_fa3_enabled(vllm_config)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1537,7 +1541,12 @@ def allocate_kv_cache_main(
         raise NotImplementedError("Extensible KV cache allocation is not supported on Ascend.")
     vllm_config = get_current_vllm_config()
     _, shared_layers, attn_groups = _resolve_cache_attention_groups(vllm_config, kv_cache_config, kernel_block_sizes)
+    tree = get_sparse_tree_config(vllm_config)
     if _can_use_unified_kv_cache(vllm_config, kv_cache_config, layout, attn_groups, kernel_block_sizes):
+        if tree is not None:
+            from vllm_ascend.models.deepseek_v41.cache_config import tree_worker_allocation
+
+            kv_cache_config = tree_worker_allocation(vllm_config, kv_cache_config, tree)
         return unified_allocate_kv_cache(
             kv_cache_config,
             device,
@@ -1547,6 +1556,8 @@ def allocate_kv_cache_main(
             shared_layers=shared_layers,
         )
 
+    if tree is not None:
+        raise ValueError("DSpark tree scratch requires unified KV allocation")
     if get_kvpp_allocation_plan(kv_cache_config) is not None:
         raise ValueError("KVPP requires unified KV cache allocation.")
 

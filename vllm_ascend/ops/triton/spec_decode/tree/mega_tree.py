@@ -83,6 +83,8 @@ def _build_tree_best_first_kernel(
     slot_ids,
     out_tokens,
     out_parents,
+    child_counts,
+    num_nodes,
     budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
@@ -97,6 +99,10 @@ def _build_tree_best_first_kernel(
     slot_ids += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN
     lane = tl.arange(0, LANES)
     pending = tl.where(lane == 0, _add_edge(0.0, tl.load(values)), -float("inf"))
+    if child_counts is not None:
+        child_counts += req * DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH
+        pending = tl.where(tl.load(child_counts) > 0, pending, -float("inf"))
+        selected = tl.full((), 0, tl.int32)
     prefixes = tl.full((LANES,), 0.0, tl.float32)
     cursors = tl.full((LANES,), 0, tl.int32)
     descriptor = tl.full((LANES,), 0, tl.int32)
@@ -108,7 +114,15 @@ def _build_tree_best_first_kernel(
         own = lane == parent
         cursor = tl.sum(tl.where(own, cursors, 0), 0)
         prefix = tl.sum(tl.where(own, prefixes, 0.0), 0)
+        if child_counts is not None:
+            # A bounded DSpark frontier may run out before budget. Keep
+            # invalid lanes away from both the slot table and the next row.
+            active = best > -float("inf")
+            selected += active.to(tl.int32)
+            cursor = tl.where(active, cursor, 0)
         slot = tl.load(slot_ids + cursor).to(tl.int32)
+        if child_counts is not None:
+            slot = tl.where(active, slot, 0)
         depth = cursor // (NUM_CANDIDATES_PER_DEPTH * NUM_SORTED_CHILDREN)
         row = ((depth + 1) * NUM_CANDIDATES_PER_DEPTH + slot) * NUM_SORTED_CHILDREN
         next_score = _add_edge(
@@ -121,6 +135,11 @@ def _build_tree_best_first_kernel(
         )
         next_score = tl.where(cursor % NUM_SORTED_CHILDREN < NUM_SORTED_CHILDREN - 1, next_score, -float("inf"))
         child_score = tl.where(depth + 1 < DRAFT_DEPTH, child_score, -float("inf"))
+        if child_counts is not None:
+            siblings = tl.load(child_counts + cursor // NUM_SORTED_CHILDREN)
+            child_row = tl.minimum(row // NUM_SORTED_CHILDREN, DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH - 1)
+            next_score = tl.where(active & (cursor % NUM_SORTED_CHILDREN + 1 < siblings), next_score, -float("inf"))
+            child_score = tl.where(active & (tl.load(child_counts + child_row) > 0), child_score, -float("inf"))
         pending = tl.where(lane == node, child_score, tl.where(own, next_score, pending))
         cursors = tl.where(lane == node, row, tl.where(own, cursor + 1, cursors))
         prefixes = tl.where(lane == node, best, prefixes)
@@ -131,12 +150,25 @@ def _build_tree_best_first_kernel(
     all_tokens = tl.arange(0, ID_BLOCK)
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
     valid = lane < budget
-    tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
+    tokens = tl.gather(ids_ub, token_index, 0)
+    parents = descriptor // ID_BLOCK
+    if child_counts is not None:
+        tl.store(num_nodes + req, selected)
+        tokens = tl.where(lane < selected, tokens, 0)
+        parents = tl.where(lane < selected, parents, -1)
+    tl.store(out_tokens + req * token_stride + lane, tokens, valid)
+    tl.store(out_parents + req * (budget + 1) + lane + 1, parents, valid)
 
 
 def build_tree_from_sorted_child_scores(
-    candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
+    candidate_token_ids,
+    sorted_child_log_probs,
+    sorted_child_candidate_slots,
+    tokens,
+    parents,
+    *,
+    child_counts=None,
+    num_nodes=None,
 ):
     requests, depth, candidates = candidate_token_ids.shape
     budget = tokens.shape[1]
@@ -146,6 +178,8 @@ def build_tree_from_sorted_child_scores(
         sorted_child_candidate_slots,
         tokens,
         parents,
+        child_counts,
+        num_nodes,
         budget,
         tokens.stride(0),
         depth,

@@ -156,6 +156,7 @@ from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
     communicator_switch,
+    logical_kv_cache,
     prepare_v41_source_rope,
     torch_cuda_wrapper,
 )
@@ -165,6 +166,12 @@ if TYPE_CHECKING:
 
 
 def _should_skip_dp_metadata_sync(config: VllmConfig, collective_draft: bool) -> bool:
+    from vllm_ascend.attention.tree_attention.common_tree import get_sparse_tree_config
+
+    # This decision must be configuration-wide: a rank without local
+    # drafts still votes on the shared target and draft graph descriptors.
+    if get_sparse_tree_config(config) is not None:
+        return False
     if collective_draft:
         spec = config.speculative_config
         assert spec is not None
@@ -213,7 +220,7 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
-        # MegaTree can verify more nodes than DFlash2 predicts positions.
+        # MegaTree can verify more nodes than the drafter predicts positions.
         # TODO(vllm-project/vllm): [PATCH] Keep both widths until GPUModelRunner supports a distinct tree budget.
         draft_config = vllm_config
         if self.ascend_config.tree_spec_config is not None:
@@ -422,6 +429,8 @@ class NPUModelRunner(GPUModelRunner):
         if getattr(self.speculator, "spec_tree_parents", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
+            if getattr(self.speculator, "tree_verify_state", None) is not None:
+                self.model_state.tree_verify_state = self.speculator.tree_verify_state
             self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
@@ -505,6 +514,22 @@ class NPUModelRunner(GPUModelRunner):
         # Dummy GDN state writes can alias the reserved attention block.
         if self.kv_block_zeroer is not None:
             self.kv_block_zeroer.zero_block_ids([0])
+
+    def _init_tree_copy_views(self, shared_layers: dict[str, str]) -> None:
+        # Grouped CoW and its flat fallback both address logical blocks.
+        # Keep the connector's allocation and the layer bindings intact.
+        num_blocks = self.kv_cache_config.num_blocks
+        layers = self.compilation_config.static_forward_context
+        self.kv_caches_by_layer = {
+            name: logical_kv_cache(layers[shared_layers.get(name, name)], name, cache, num_blocks)
+            for name, cache in self.kv_caches_by_layer.items()
+        }
+        self.kv_caches = [
+            tensor
+            for cache in self.kv_caches_by_layer.values()
+            for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
+            if tensor is not None and tensor.device == self.device
+        ]
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
@@ -635,6 +660,13 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state._offload_draft_attn_groups = (
                 [] if resident_draft_names else getattr(self.speculator, "attn_groups", [])
             )
+        if (
+            getattr(self, "kv_caches_by_layer", None)
+            and getattr(self.model_state, "tree_verify_state", None) is not None
+        ):
+            from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
+
+            self._init_tree_copy_views(get_shared_kv_cache_layers(self.vllm_config))
         if any(issubclass(group.manager_cls, CircularBufferManager) for group in self.kv_cache_config.kv_cache_groups):
             from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 
@@ -838,6 +870,8 @@ class NPUModelRunner(GPUModelRunner):
                 size = super().capture_model(profile_only=profile_only)
         if not profile_only:
             self._zero_null_block()
+        elif (verify := getattr(getattr(self, "model_state", None), "tree_verify_state", None)) is not None:
+            verify.reset()
         return size
 
     # runtime_guard_step must stay INNER (below @torch.inference_mode()) so the
@@ -1075,6 +1109,21 @@ class NPUModelRunner(GPUModelRunner):
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
             self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+        if (
+            batch_state is not None
+            and getattr(getattr(self, "model_state", None), "tree_verify_state", None) is not None
+        ):
+            # Never replay the tree graph for a same-sized prompt or a
+            # truncated proposal. Keep upstream's dummy/idle DP dispatch.
+            drafts = batch_state.num_draft_tokens_np
+            if (
+                batch_state.has_prefill
+                or drafts is None
+                or not np.all(drafts == self.decode_query_len - 1)
+                or not np.all(batch_state.num_scheduled_tokens == self.decode_query_len)
+            ):
+                uniform_token_count = None
+                batch_state = batch_state._replace(decode_graph_eligible=False)
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 
@@ -1921,6 +1970,10 @@ def graph_manager_wrapper(model_runner):
         decode_query_lens: Mapping[int, int] | None = None,
     ):
         assert decode_query_lens is not None
+        if getattr(getattr(model_runner, "model_state", None), "tree_verify_state", None) is not None:
+            # Keep native uniform FULL buckets. Mixed requests have per-step scratch mappings.
+            decode = cudagraph_mode.decode_mode()
+            cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY if decode == CUDAGraphMode.FULL else CUDAGraphMode.NONE
         return ModelAclGraphManager(
             vllm_config,
             device,

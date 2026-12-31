@@ -28,3 +28,11 @@ def close_engram_on_init_failure(*resource_paths):
         return wrapped
 
     return decorate
+
+
+def tree_hash_inputs(batch):
+    """Keep references to the staged tree until the lookup stream consumes it."""
+    plan = getattr(batch, "tree_plan", None)
+    if plan is None:
+        return {}
+    return {"tree_parents": plan["parents"], "tree_num_nodes": plan["counts"]}

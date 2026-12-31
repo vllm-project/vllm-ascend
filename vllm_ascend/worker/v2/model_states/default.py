@@ -748,7 +748,10 @@ class AscendModelState(DefaultModelState):
             and isinstance(slot_mappings, torch.Tensor)
             else None
         )
+        tree_plan = getattr(input_batch, "tree_plan", None)
         self.attn_metadata = build_metadata(
+            tree_batch=tree_plan is not None,
+            pure_tree_decode=tree_plan is not None and not tree_plan["mixed"],
             attn_groups=attn_groups,
             num_reqs=num_reqs,
             num_actual_reqs=num_actual_reqs,

@@ -92,6 +92,9 @@ def _hash_ids_kernel(
     WRITE_MASK: tl.constexpr = False,
     BLOCKED_MASK: tl.constexpr = False,
     LAYER_FIRST: tl.constexpr = False,
+    tree_parents=None,
+    tree_num_nodes=None,
+    TREE_WIDTH: tl.constexpr = 0,
 ):
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
@@ -108,6 +111,12 @@ def _hash_ids_kernel(
     chunk_idx = tl.minimum(chunk_idx, num_tokens - 1).to(tl.int64)
     chunk_start = tl.load(positions + chunk_idx * position_stride)
     position = tl.load(positions + token * position_stride, valid, other=0).to(tl.int64)
+    if TREE_WIDTH:
+        count = tl.load(tree_num_nodes + req, token_valid, other=0)
+        tree = count > 0
+        local = token.to(tl.int64) - chunk_idx
+        token_valid = token_valid & (~tree | ((local >= 0) & (local <= count) & (local <= TREE_WIDTH)))
+        cursor = local
     head = tl.arange(0, BLOCK_H)
     blocked = ~token_valid if HAS_VALID_COUNT else tl.full((BLOCK_T,), False, tl.int1)
     rolling = tl.full((BLOCK_T,), 0, tl.int64)
@@ -115,13 +124,21 @@ def _hash_ids_kernel(
         lookback = position - shift
         in_batch = lookback >= chunk_start
         batch_idx = tl.maximum(token - shift, 0)
+        if TREE_WIDTH:
+            # Parent IDs are relative to the request root. After reaching
+            # that root the ordinary lookback window supplies committed IDs.
+            batch_idx = tl.where(tree, chunk_idx + cursor, batch_idx)
+            take_parent = token_valid & tree & (cursor > 0)
+            slot = tl.where(take_parent, cursor - 1, 0)
+            parent = tl.load(tree_parents + req * TREE_WIDTH + slot, take_parent, other=0)
+            cursor = tl.minimum(tl.maximum(parent.to(tl.int64), 0), tl.maximum(cursor - 1, 0))
         batch_token = tl.load(input_ids + batch_idx * input_stride, token_valid & in_batch, other=0)
         if FUSED_DEAD_MASK:
             batch_dead = (batch_token == image_token_id) | (batch_token == image_pad_token_id)
             batch_source = tl.load(token_map + batch_token, token_valid & in_batch & ~batch_dead, other=dead_id)
         else:
-            batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
-            batch_dead = tl.load(dead_mask + batch_idx * mask_stride, valid & in_batch, other=False)
+            batch_source = tl.load(token_map + batch_token, token_valid & in_batch, other=0)
+            batch_dead = tl.load(dead_mask + batch_idx * mask_stride, token_valid & in_batch, other=False)
         batch_source = tl.where(batch_dead, dead_id, batch_source)
         if WRITE_MASK and shift == 0:
             if layer == 0:
