@@ -258,6 +258,10 @@ a3-560t:
 a5:
   multi_node:
     test_config:
+      - name: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf
+        config_file_path: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf.yaml
+        config_base_path: tests/SIT/cases/models/configs/Kimi
+        size: 2
       - name: DeepSeek-V4.1-Flash-A5-PD
         config_file_path: DeepSeek-V4.1-Flash-A5-PD.yaml
         config_base_path: tests/SIT/cases/models/configs/DeepSeek
