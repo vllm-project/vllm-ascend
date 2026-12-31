@@ -121,10 +121,12 @@ def test_new_request_block_ids(scheduler_cls):
     scheduler.add_request(request)
     (new_req,) = scheduler.schedule().scheduled_new_reqs
     expected = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    # block_ids is the list view even when workers receive packed int32 arrays.
+    assert all(isinstance(group, list) for group in new_req.block_ids)
     assert new_req.block_ids == expected
     if not vllm_version_is("0.36.0"):
+        assert all(isinstance(group, array) and group.typecode == "i" for group in new_req.packed_block_ids)
         assert new_req.packed_block_ids == tuple(array("i", group) for group in expected)
-        assert all(group.typecode == "i" for group in new_req.packed_block_ids)
 
 
 @pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM #73393 changed encoder budget refunds on main")

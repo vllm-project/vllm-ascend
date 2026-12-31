@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ast
+from array import array
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
@@ -200,3 +203,57 @@ def test_kv_zeroing_preserves_only_async_loaded_groups(scheduler_cls, loaded_gro
     local_zeroed = set(local_output.new_block_ids_to_zero or [])
     assert local_block_ids <= local_zeroed
     assert local_zeroed.isdisjoint(block_id for group_blocks in blocks for block_id in group_blocks)
+
+
+@pytest.mark.parametrize("is_v036", [True, False])
+def test_get_new_request_block_ids_selects_standard_or_packed(monkeypatch, is_v036):
+    """get_new_request_block_ids must call get_block_ids() on v0.36.0 and
+    get_block_ids(packed=True) on vLLM main / Rust KVCacheManager."""
+    from vllm_ascend.core.scheduler_output import get_new_request_block_ids
+
+    calls: list[bool] = []
+
+    class _FakeBlocks:
+        def get_block_ids(self, *, packed: bool = False):
+            calls.append(packed)
+            return (array("i", [3, 5]),) if packed else ([3, 5],)
+
+    monkeypatch.setattr(
+        "vllm_ascend.core.scheduler_output.vllm_version_is",
+        lambda version: is_v036 and version == "0.36.0",
+    )
+
+    exported = get_new_request_block_ids(_FakeBlocks())
+
+    assert calls == [not is_v036]
+    if is_v036:
+        assert exported == ([3, 5],)
+        assert isinstance(exported[0], list)
+    else:
+        assert isinstance(exported[0], array)
+        assert exported[0].typecode == "i"
+        assert list(exported[0]) == [3, 5]
+
+
+@pytest.mark.parametrize("source", ["dyntra_lb_scheduler.py", "recompute_scheduler.py", "scheduler_output.py"])
+def test_custom_schedulers_do_not_access_kv_cache_manager_internals(source):
+    """Custom schedulers must use the public KVCacheManager API."""
+    repo_root = Path(__file__).resolve().parents[3]
+    path = repo_root / "vllm_ascend" / "core" / source
+    forbidden_attrs = {"coordinator", "block_pool"}
+    forbidden_names = {
+        "HybridKVCacheCoordinator",
+        "bind_gpu_block_pool",
+        "_CoordinatorFacade",
+        "_BlockPoolFacade",
+    }
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs:
+            pytest.fail(f"{path.name}:{node.lineno}: forbidden internal attribute access '.{node.attr}'")
+        if isinstance(node, ast.Name) and node.id in forbidden_names:
+            pytest.fail(f"{path.name}:{node.lineno}: forbidden internal reference '{node.id}'")
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in forbidden_names:
+                    pytest.fail(f"{path.name}:{node.lineno}: forbidden internal import '{alias.name}'")
