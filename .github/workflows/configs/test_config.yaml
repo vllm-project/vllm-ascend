@@ -106,8 +106,6 @@ skip_tests:
   - tests/e2e/pull_request/one_card/model_runner_v2/test_uva.py
   # Temporarily skipped due to flaky failures, pending investigation
   - tests/e2e/pull_request/two_card/test_qwen3_performance.py
-  # Temporarily skipped: this test is currently broken
-  - tests/e2e/pull_request/two_card/lora/test_llama32_lora_tp2.py
   # Temporarily skipped: capture/replay metrics unstable
   - tests/e2e/pull_request/two_card/aclgraph/test_aclgraph_capture_replay.py
   # Temporarily skipped: this test is currently broken
