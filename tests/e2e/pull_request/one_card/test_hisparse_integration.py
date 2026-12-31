@@ -29,9 +29,7 @@ def _require_mapped_host_device():
 
 def test_urma_triton_descriptors_replay_across_batch_boundary():
     from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
-    from vllm_ascend.hisparse.urma_prefetch import _device_builder
-
-    build = _device_builder()
+    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
     # Synthetic addresses only. No transfer or MemFabric connection is required.
     rows, topk, width, page = 33, 2048, 656, 128
@@ -46,7 +44,7 @@ def test_urma_triton_descriptors_replay_across_batch_boundary():
     torch.npu.synchronize()
     try:
         with torch.npu.graph(graph):
-            build(src, dst, counts, bank, bindings, layouts)
+            build_urma_descriptors(src, dst, counts, bank, bindings, layouts)
 
         # Replay across exact 65535 / 65536 / 65537 / 1 / 0 totals on the same captured graph.
         src[0, 0], src[0, 1] = 8, -1

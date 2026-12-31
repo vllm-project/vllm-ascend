@@ -69,9 +69,9 @@ The warmup tests check that runtime and registration select the same mode.
 The multi-card test exercises the registered operator with HCCL exchange.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_a2a.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_a2a.py
 pytest -q tests/ut/model_executor/warmup/test_kernel_warmup.py
-pytest -q tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_dcp_a2a.py
+pytest -q tests/e2e/pull_request/ops/multicard_ops_a3/test_dcp_a2a.py
 ```
 
 Eligible BF16 head-scatter shapes with a contiguous local contribution may use the rank-tiled kernel ahead of the row-weighted path. Its parallel FP32 reduction can round differently from the scalar kernel. The rank tile uses one 16x512 BF16 tile per job, so the FP32 temporaries stay at 32 KiB. It requires a compile-time rank-row stride to vectorize; with runtime head/token counts A3 lowered it to scalar-rate transfers and ran far slower than the scalar kernel.

@@ -10,8 +10,8 @@ import json
 from collections.abc import Callable
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Any
 
+from vllm.config import VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -19,7 +19,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import infer_group_block_sizes
 
 
-def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
+def layerwise_cp_layout_digest(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     """Fingerprint the layout shared by the scheduler and every projected PP stage."""
     parallel = vllm_config.parallel_config
     model = vllm_config.model_config
@@ -44,7 +44,7 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
     ]
     speculative = vllm_config.speculative_config
     load_config = getattr(vllm_config, "load_config", None)
-    revision = getattr(model, "revision", None)
+    revision = model.revision
     model_hash = getattr(model, "_ascend_cp_pool_model_hash", None)
     spec_hash = getattr(speculative, "_ascend_cp_pool_spec_hash", None)
     if speculative is not None and not isinstance(spec_hash, str):
@@ -52,7 +52,7 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
     identity = (
         str(model.model),
         str(getattr(revision, "resolved", revision)),
-        str(getattr(model, "code_revision", None)),
+        str(model.code_revision),
         model_hash if isinstance(model_hash, str) else hash_config(model),
         hash_config(cache),
         spec_hash,
@@ -65,6 +65,17 @@ def layerwise_cp_layout_digest(vllm_config: Any, kv_cache_config: KVCacheConfig,
         block_sizes,
     )
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def with_mtp_layer_order_namespace(vllm_config: VllmConfig, namespace: str) -> str:
+    """Keep stores written with the old GLM loop draft ordering out of hit checks."""
+    speculative_config = vllm_config.speculative_config
+    if speculative_config is None or speculative_config.method != "mtp":
+        return namespace
+    if getattr(vllm_config.model_config.hf_text_config, "loop_physical_num_hidden_layers", None) is None:
+        return namespace
+    version = "glm-loop-mtp-layer-order-v3"
+    return f"{namespace}:{version}" if namespace else version
 
 
 @dataclass(frozen=True)

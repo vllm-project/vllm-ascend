@@ -1134,7 +1134,21 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     from vllm_ascend.ops.conv import AscendConv3dLayer
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
     from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
+    from vllm_ascend.ops.fused_moe.pluggable import (
+        AscendGptOssRoutedExperts,
+        AscendSubstitutedRoutedExperts,
+        AscendTransformersMoERunner,
+        AscendTransformersRoutedExperts,
+    )
     from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.ops.fused_moe.router.pluggable import (
+        AscendBiasRouter,
+        AscendCustomRouter,
+        AscendGroupedRouter,
+        AscendSimulatorRouter,
+        AscendTopKRouter,
+        AscendZeroExpertRouter,
+    )
     from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, AscendRMSNorm, AscendRMSNormGated
     from vllm_ascend.ops.linear import (
         AscendColumnParallelLinear,
@@ -1194,6 +1208,16 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "BailingMoELinearAttention": AscendBailingMoELinearAttention,
         "MoERunner": AscendMoERunner,
         "RoutedExperts": AscendRoutedExperts,
+        "GptOssRoutedExperts": AscendGptOssRoutedExperts,
+        "SubstitutedRoutedExperts": AscendSubstitutedRoutedExperts,
+        "TransformersRoutedExperts": AscendTransformersRoutedExperts,
+        "TransformersMoERunner": AscendTransformersMoERunner,
+        "FusedTopKRouter": AscendTopKRouter,
+        "GroupedTopKRouter": AscendGroupedRouter,
+        "FusedTopKBiasRouter": AscendBiasRouter,
+        "CustomRoutingRouter": AscendCustomRouter,
+        "RoutingSimulatorRouter": AscendSimulatorRouter,
+        "ZeroExpertRouter": AscendZeroExpertRouter,
         "GateLinear": AscendGateLinear,
     }
     from vllm_ascend.ops.kimi_mla import AscendKimiK3MultiHeadLatentAttention
@@ -1212,6 +1236,11 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     if get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS):
         from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
         from vllm_ascend._310p.fused_moe.fused_moe import AscendMoERunner310, AscendRoutedExperts310
+        from vllm_ascend._310p.fused_moe.pluggable_router import (
+            AscendBiasRouter310,
+            AscendGroupedRouter310,
+            AscendTopKRouter310,
+        )
         from vllm_ascend._310p.ops.activation import AscendSiluAndMul310
         from vllm_ascend._310p.ops.conv import AscendConv3dLayer310
         from vllm_ascend._310p.ops.layernorm import (
@@ -1243,12 +1272,22 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
                 "MRotaryEmbedding": AscendMRotaryEmbedding310,
                 "MoERunner": AscendMoERunner310,
                 "RoutedExperts": AscendRoutedExperts310,
+                "FusedTopKRouter": AscendTopKRouter310,
+                "GroupedTopKRouter": AscendGroupedRouter310,
+                "FusedTopKBiasRouter": AscendBiasRouter310,
             }
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+
+        # Bailing KDA imports fla_npu, which is optional on 310P.
+        # vLLM 0.36.0 predates the Bailing KDA interface introduced in vllm#75175.
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
+
+            REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
@@ -1653,8 +1692,9 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
-    speculative_config = vllm_config.speculative_config
-    uniform_decode_query_len = 1 if not speculative_config else 1 + speculative_config.num_speculative_tokens
+    from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
+
+    uniform_decode_query_len = max_decode_width(vllm_config)
 
     # Use max cudagraph capture size if available, otherwise the maximal uniform
     # decode token count.

@@ -133,6 +133,17 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_pw_graph(self, model: nn.Module, model_inputs: dict[str, Any]) -> Any:
         try:
+            if self.use_breakable_cg:
+                model_state = self.model_runner.model_state
+                prepare_engram = getattr(model_state, "prepare_engram", None)
+                has_pending_engram = getattr(model_state, "has_pending_engram", False)
+                if prepare_engram is not None and has_pending_engram:
+                    # Breakable PIECEWISE capture replays its segments directly,
+                    # so the model forward pre-hook does not run on replay.
+                    # Refresh pending Engram lookups outside the graph, on the
+                    # current stream, writing the fixed buffers the captured
+                    # graph consumes.
+                    model_inputs.update(prepare_engram())
             return super().run_pw_graph(model, model_inputs)
         finally:
             if self.use_breakable_cg:
