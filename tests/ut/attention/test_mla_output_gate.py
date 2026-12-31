@@ -72,6 +72,7 @@ def test_mla_forward_preserves_output_gate(is_prefill, preprocess_path, gate_lay
 def test_skip_o_proj_mixed_batch_preserves_padding_and_kv_transfer():
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.use_pcp = impl.use_mla_rope = False
+    impl.is_pcp_decode_sharded = False
     impl.fa_quant_layer = impl.enable_mlapo = False
     impl.o_proj = MagicMock()
     metadata = SimpleNamespace(

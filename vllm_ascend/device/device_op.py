@@ -25,7 +25,6 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.triton_utils import HAS_TRITON
 
-from vllm_ascend.device import utils as device_utils
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -118,6 +117,57 @@ def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pr
         return (residual, None, mixes.post, mixes.comb, mixes.pre), None, None
     hidden, post, comb, pre = hc_pre(residual, projection, scale, base, mixes.pre)
     return (residual, norm(hidden), post, comb, pre), None, None
+
+
+def _prepare_fla_gdn_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    prebuilt_meta,
+):
+    """Prepare contiguous layout and compacted initial states for FLA GDN prefill."""
+    # The two-stage FLA checkpoint path packs once into BSND. Skip transpose
+    # probes when Q/K/V are already contiguous sequence-major tensors.
+    if q.shape[1] > 1 and q.shape[2] > 1 and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        layout = "BSND"
+    else:
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            q, k, v = head_first_qkv
+            layout = "BNSD"
+        else:
+            q, k, v = (x.contiguous() for x in (q, k, v))
+            layout = "BSND"
+    if g.dtype != torch.float32:
+        g = g.float()
+    if beta.dtype != v.dtype:
+        beta = beta.to(v.dtype)
+    g = g.contiguous()
+    beta = beta.contiguous()
+    initial_state = initial_state.contiguous()
+
+    cu_seqlens = prebuilt_meta.cu_seqlens_host
+    keep_meta = prebuilt_meta.keep_meta
+    initial_state_kern = initial_state
+    if keep_meta is not None:
+        cu_seqlens = prebuilt_meta.cu_seqlens_kern
+        initial_state_kern = initial_state[keep_meta]
+    return q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern
+
+
+def _restore_fla_final_state(
+    initial_state: torch.Tensor,
+    final_state: torch.Tensor,
+    keep_meta,
+) -> torch.Tensor:
+    if keep_meta is None:
+        return final_state
+    full_final_state = initial_state.clone()
+    full_final_state[keep_meta] = final_state
+    return full_final_state
 
 
 class BaseDeviceAdaptor:
@@ -486,58 +536,6 @@ class BaseDeviceAdaptor:
             value_cache=value_cache,
             slot_mapping=slot_mapping.contiguous(),
             cache_mode="Norm",
-        )
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-        # 512-dim global attention heads. The FIA path slices/replaces
-        # query/key/value before this wrapper, so large-head prefill fallback
-        # must use the original current-token K/V.
-        if head_size == device_utils.FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
-            return device_utils.npu_large_head_prefill_attention(
-                query,
-                current_key,
-                current_value,
-                attn_metadata,
-                key_cache=key_cache,
-                value_cache=value_cache,
-                num_heads=num_heads,
-                num_kv_heads=num_key_value_heads,
-                head_size=head_size,
-                scale=scale,
-                is_prefill_no_cache=is_prefill_no_cache,
-            )
-
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
         )
 
     @staticmethod
@@ -1236,27 +1234,11 @@ class BaseDeviceAdaptor:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -1267,7 +1249,7 @@ class BaseDeviceAdaptor:
             output_final_state=True,
             chunk_size=64,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=prebuilt_meta.chunk_indices_chunk64_host,
             scale=scale,
             layout=layout,
             use_exp2=False,
@@ -1277,11 +1259,7 @@ class BaseDeviceAdaptor:
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(
@@ -1634,39 +1612,6 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             key_cache = key_cache.permute(0, 2, 1, 3)
             value_cache = value_cache.permute(0, 2, 1, 3)
         super().reshape_and_cache(key, value, key_cache, value_cache, slot_mapping)
-
-    @classmethod
-    def npu_fused_infer_attention_score(
-        cls,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: Any,
-        *,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
-        num_heads: int,
-        num_key_value_heads: int,
-        head_size: int,
-        scale: float,
-        is_prefill_no_cache: bool,
-        **kwargs,
-    ):
-        if kwargs.get("block_table") is None:
-            key = key.contiguous()
-            value = value.contiguous()
-
-        return torch_npu.npu_fused_infer_attention_score(
-            query=query,
-            key=key,
-            value=value,
-            num_key_value_heads=num_key_value_heads,
-            num_heads=num_heads,
-            scale=scale,
-            **kwargs,
-        )
 
     @staticmethod
     def npu_moe_init_routing(
@@ -2504,28 +2449,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        # Conv1d head-first output is exposed as BSND views by GDN. Recover
-        # its contiguous BNSD storage instead of copying all three tensors.
-        # A token slice in a mixed batch may break contiguity; retain BSND
-        # packing for that case. Gates and output remain sequence-major.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         chunk_size = 32 if use_chunk32 else 64
         # Both descriptors use compacted sequence IDs and are shared by layers.
         chunk_indices = (
@@ -2556,11 +2482,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(

@@ -32,7 +32,11 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGrou
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
+    iter_pcp_segment_ranges,
+)
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -103,17 +107,36 @@ PREFIXES = {
 }
 
 
+def test_pcp_segment_ranges_match_across_layouts():
+    starts = np.array([0, 8, 20])
+    relative = [(0, 2, 3), (1, 1, 2), (1, 9, 3)]
+    expected = [(0, 2, 0, 3), (1, 9, 3, 2), (1, 17, 5, 3)]
+    absolute = [
+        SimpleNamespace(
+            global_batch_req_idx=req,
+            global_batch_slice=slice(start, start + length),
+            rank_local_batch_slice=slice(local, local + length),
+            num_tokens=length,
+        )
+        for req, start, local, length in expected
+    ]
+    assert list(iter_pcp_segment_ranges(relative, starts)) == expected
+    assert list(iter_pcp_segment_ranges(absolute, starts)) == expected
+    assert list(iter_pcp_segment_ranges([], starts)) == []
+
+
 def _rank_segments(batch, world, *, decode_sharded=False, dcp=1):
     if batch.is_dummy:
         return None
     manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=decode_sharded, dcp_world_size=dcp)
     prefilling = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
-    _, counts = manager._build_batch_layout(
+    segments, counts = manager._build_batch_layout(
         batch.num_scheduled_tokens, batch.num_computed_tokens_np, prefilling, batch.query_start_loc_np
     )
-    segments = manager._segments_by_rank
-    assert segments is not None
-    assert [sum(s.num_tokens for s in rank) for rank in segments] == counts
+    assert manager._segments_by_rank is segments
+    assert [
+        sum(length for _, _, _, length in iter_pcp_segment_ranges(rank, batch.query_start_loc_np)) for rank in segments
+    ] == counts
     return segments
 
 
@@ -279,6 +302,53 @@ def test_c2_metadata_uses_cached_short_prefill_decode_ownership(world, query_len
         assert metadata.ring_request_indices.tolist() == [0] + [1] * query_len
         assert metadata.ring_token_offsets.tolist() == [0] + list(range(query_len))
     np.testing.assert_array_equal(batch.is_prefilling_np, [False, True])
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_c2_metadata_reuses_load_balanced_segments(relative):
+    """C2 must follow decode owners [0, 1, 1] instead of round-robin [0, 1, 0]."""
+    batch = SimpleNamespace(is_dummy=False, num_reqs=3, num_tokens=3, query_start_loc_np=np.arange(4))
+    segments: list[list[Any]]
+    if relative:
+        segments = [[(0, 0, 1)], [(1, 0, 1), (2, 0, 1)]]
+    else:
+        segments = [
+            [
+                SimpleNamespace(
+                    global_batch_req_idx=0,
+                    global_batch_slice=slice(0, 1),
+                    rank_local_batch_slice=slice(0, 1),
+                    num_tokens=1,
+                )
+            ],
+            [
+                SimpleNamespace(
+                    global_batch_req_idx=1,
+                    global_batch_slice=slice(1, 2),
+                    rank_local_batch_slice=slice(0, 1),
+                    num_tokens=1,
+                ),
+                SimpleNamespace(
+                    global_batch_req_idx=2,
+                    global_batch_slice=slice(2, 3),
+                    rank_local_batch_slice=slice(1, 2),
+                    num_tokens=1,
+                ),
+            ],
+        ]
+    plans = [_c2_metadata(batch, segments, rank) for rank in range(2)]
+    assert [int(plan.send_valid_mask.sum()) for plan in plans] == [1, 2]
+    sent_rows = []
+    for plan, rows in zip(plans, ([0], [1, 2])):
+        payload = torch.full_like(plan.send_token_indices, -1)
+        payload[plan.send_valid_mask] = torch.tensor(rows)[plan.send_token_indices[plan.send_valid_mask]]
+        sent_rows.append(payload)
+    gathered = torch.cat(sent_rows)
+    for plan in plans:
+        assert gathered[plan.ring_source_row_indices].tolist() == [0, 1, 2]
+        assert plan.ring_request_indices.tolist() == [0, 1, 2]
+    assert plans[0].prev_token_row_indices.tolist() == [-1]
+    assert plans[1].prev_token_row_indices.tolist() == [-1, -1]
 
 
 # Scheduler token IDs owned by each rank, in DualChunkSwap order. Repeated
@@ -835,6 +905,13 @@ class TestPCPMetadata:
         else:
             assert run(scenario, 0) == run(scenario, 9)
 
+    def test_real_batch_requires_partition_segments(self, builders):
+        owners = builders(2, 1, specialized=True, decode_sharded=True)
+        batch = _batch(2, 1, "decode", decode_sharded=True)
+        batch.context = replace(batch.context, segments_by_rank=None)
+        with pytest.raises(ValueError, match="Missing PCP segments"):
+            _build_planes(owners, batch)
+
     def test_compact_replay_skips_c2_metadata(self, builders):
         batch = _batch(2, 0, "prefill")
         common = batch.local.replace(pcp_context=replace(batch.context, segments_by_rank=None))
@@ -857,6 +934,9 @@ class TestPCPMetadata:
                 addresses = current
             assert current == addresses
             assert c2_metadata.send_token_indices.numel() == batch.local.num_input_tokens
+            assert c2_metadata.ring_request_indices.numel() == batch.context.global_batch.num_tokens_after_padding
+            if scenario == "dummy":
+                assert torch.all(c2_metadata.prev_token_row_indices == -1)
             live = 0 if scenario == "dummy" else len(batch.positions)
             assert torch.all(c2_metadata.ring_request_indices[live:] == -1)
             assert c2_metadata.send_valid_mask.sum() == int(scenario != "dummy")

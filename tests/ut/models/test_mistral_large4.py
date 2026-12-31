@@ -1100,6 +1100,162 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
     torch.testing.assert_close(observed[2], second)
 
 
+@pytest.mark.parametrize(
+    "dcp,non_causal,tp,cache_dtype,enabled",
+    [
+        (1, False, 4, torch.float8_e4m3fn, True),
+        (2, False, 4, torch.float8_e4m3fn, False),
+        (1, True, 4, torch.float8_e4m3fn, False),
+        (1, False, 1, torch.float8_e4m3fn, False),
+        (1, False, 4, torch.int8, False),
+    ],
+)
+def test_qsfa_hook_registration(monkeypatch, dcp, non_causal, tp, cache_dtype, enabled):
+    impl = SimpleNamespace(enable_sparse_sfa_c8=True, c8_cache_dtype=cache_dtype, prefill_sfa_hook=None)
+    monkeypatch.setattr(ml4, "get_tensor_model_parallel_world_size", lambda: tp)
+    for name in ("ColumnParallelLinear", "RowParallelLinear"):
+        monkeypatch.setattr(ml4, name, Mock(return_value=torch.nn.Identity()))
+    monkeypatch.setattr(
+        ml4, "AscendMultiHeadLatentAttention", Mock(return_value=SimpleNamespace(mla_attn=SimpleNamespace(impl=impl)))
+    )
+    vllm_config = SimpleNamespace(
+        quant_config=None,
+        cache_config=None,
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
+    )
+    config = SimpleNamespace(
+        num_attention_heads=64,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        qk_nope_head_dim=128,
+        v_head_dim=128,
+        hidden_size=8192,
+        index_topk=2048,
+    )
+    spec = SimpleNamespace(
+        use_sparse=True, use_rope=True, shares_kv=True, kv_source_layer=0, has_indexer=False, layer_idx=1
+    )
+    ml4.AscendMistralMLAAttention(
+        vllm_config,
+        config,
+        spec,
+        "layers.1.self_attn",
+        None,
+        None,
+        (torch.empty(0), torch.empty(0)),
+        non_causal=non_causal,
+    )
+    assert impl.prefill_sfa_hook is (ml4.token_parallel_prefill if enabled else None)
+
+
+@pytest.mark.parametrize("tp,threshold", [(2, 4096), (4, 2048), (8, 2048)])
+def test_qsfa_prefill_threshold(tp, threshold):
+    from vllm_ascend.models.mistral_large4 import qsfa
+
+    eligible = qsfa._use_token_parallel_qsfa
+    heads = 64 // tp
+    assert eligible(threshold, heads, tp)
+    assert eligible(8192, heads, tp)
+    assert not eligible(threshold - tp, heads, tp)
+    assert not eligible(threshold + 1, heads, tp)
+    assert not eligible(8192 + tp, heads, tp)
+
+
+@pytest.mark.parametrize(
+    "batch,rank", [(batch, rank) for batch in ("prefill", "mixed", "pcp") for rank in range(4 if batch == "pcp" else 2)]
+)
+def test_qsfa_prefill_preserves_prefix_and_head_order(monkeypatch, rank, batch):
+    from vllm_ascend.models.mistral_large4 import qsfa
+
+    pcp = batch == "pcp"
+    tp = 4 if pcp else 2
+    rows = 8 // tp
+    override = torch.tensor([[11, 12], [21, 22]]) if pcp else None
+    mixed = batch == "mixed"
+    query_ends, kv_ends, max_query_len = {
+        "prefill": ([8], [136], 8),
+        "pcp": ([4, 8], [132, 256], 4),
+        "mixed": ([1, 8], [129, 135], 7),  # One decode and one prefill share a 128-token prefix.
+    }[batch]
+    group = SimpleNamespace(world_size=tp, rank_in_group=rank, device_group=object())
+    monkeypatch.setattr(qsfa, "get_tp_group", lambda: group)
+    monkeypatch.setattr(qsfa, "_use_token_parallel_qsfa", lambda *_: True)
+    queries = torch.randn(tp, 8, 2, 576, dtype=torch.bfloat16)
+    indices = torch.arange(8).view(8, 1, 1).expand(8, 1, 2048)
+    local = slice(rank * rows, (rank + 1) * rows)
+    expected = queries[:, local].transpose(0, 1).reshape(rows, tp * 2, 576)
+    exchanges = iter([(queries[rank], queries[:, local]), (queries[:, local, :, :512], queries[rank, :, :, :512])])
+
+    def exchange(out, x, group):
+        sent, received = next(exchanges)
+        assert torch.equal(x.reshape_as(sent), sent)
+        out.copy_(received.reshape_as(out))
+
+    def attention(impl, query, rope, cache, sparse, meta, q_len, kv_len, **kwargs):
+        assert torch.equal(query, expected)
+        assert rope is None
+        assert torch.equal(sparse, indices[local])
+        if mixed:
+            assert q_len.tolist() == [[1, 4], [0, 4]][rank]
+            assert kv_len.tolist() == [[129, 131], [129, 135]][rank]
+            assert kwargs["block_table"] is None
+        elif pcp:
+            assert q_len.item() == rows
+            assert kv_len.item() == [130, 132, 254, 256][rank]
+            assert kwargs["block_table"].tolist() == [[[11, 12]], [[21, 22]]][rank // 2]
+        else:
+            assert q_len.item() == rows
+            assert kv_len.item() == 128 + local.stop
+        return expected[..., :512].contiguous()
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    monkeypatch.setattr(qsfa, "DeviceOperator", SimpleNamespace(execute_sparse_flash_attention_process=attention))
+    meta = SimpleNamespace(
+        pcp_partitioned=pcp,
+        num_prefills=2 if pcp else 1,
+        num_decode_tokens=1 if mixed else 0,
+        num_actual_tokens=8,
+        max_query_len=max_query_len,
+        block_table=torch.tensor([[0, 1], [0, 2]]) if mixed else torch.arange(4).view(2, 2),
+    )
+    args = (
+        None,
+        *queries[rank].split([512, 64], dim=-1),
+        (torch.empty(1, 128, 1, 656, dtype=torch.float8_e4m3fn),),
+        indices,
+        meta,
+        torch.tensor(query_ends),
+        torch.tensor(kv_ends),
+    )
+    result = qsfa.token_parallel_prefill(*args, block_table=override)
+    assert torch.equal(result, queries[rank, :, :, :512])
+    if not mixed:
+        meta.num_decode_tokens = 1
+        assert qsfa.token_parallel_prefill(*args) is None
+        meta.num_decode_tokens = 0
+    meta.num_actual_tokens = 7
+    assert qsfa.token_parallel_prefill(*args) is None
+
+
+@pytest.mark.parametrize("ends", [[4, 12, 8192], [4, 8, 28, 8192], [1024, 2048, 3072, 8192], [333, 5637, 8192]])
+def test_qsfa_local_lengths(ends):
+    from vllm_ascend.models.mistral_large4.qsfa import _local_lengths
+
+    starts = [0, *ends[:-1]]
+    prefixes = [128 * i for i in range(len(ends))]
+    kv = [prefix + end - start for prefix, start, end in zip(prefixes, starts, ends)]
+    for offset in range(0, 8192, 1024):
+        q_local, kv_local = _local_lengths(torch.tensor(ends), torch.tensor(kv), offset, 1024)
+        cumulative = 0
+        for i, (start, end) in enumerate(zip(starts, ends)):
+            cumulative += max(0, min(offset + 1024, end) - max(offset, start))
+            assert q_local[i].item() == cumulative
+            assert kv_local[i].item() == prefixes[i] + max(0, min(end, offset + 1024) - start)
+        assert cumulative == 1024
+
+
 @pytest.mark.parametrize("tp,pcp,rank", [(8, 1, 0), (8, 1, 7), (2, 1, 1), (4, 2, 1), (4, 2, 2), (2, 4, 0), (1, 8, 0)])
 def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, tp, pcp, rank):
     """Check causal KV lengths and TopK row order across TP ranks, and fallback for unsupported layouts."""
@@ -1160,6 +1316,7 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     def native(query, scales, shape, weights, cache, k_slot, scale_slot, local, q_len, k_len, *flags, topk):
         assert query.shape == shape == (rows, 32, 128)
         assert scales.shape == (rows, 32)
+        torch.testing.assert_close(scales[:, 0], weights[:, 0])
         assert q_len.tolist() == [rows]
         assert k_len.tolist() == [full_lengths[segment].item() - (ranks_per_segment - offset - 1) * rows]
         assert local.qli_inputs.seq_lens is k_len
@@ -1185,7 +1342,8 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
     # Use global row IDs as scores so the mock TopK result reveals any reordering during gather.
     query = torch.empty((8192, 32, 128), dtype=torch.float8_e4m3fn)
     weights = torch.arange(8192, dtype=torch.float32).view(-1, 1).expand(-1, 32)
-    result = metadata.topk_selector(query, weights, indexer, metadata, torch.empty(8192 * 32))
+    query_scale = weights.contiguous().flatten()
+    result = metadata.topk_selector(query, weights, indexer, metadata, query_scale)
     torch.testing.assert_close(result.flatten(), torch.arange(8192, dtype=torch.int32))
 
     metadata.topk_selector = None

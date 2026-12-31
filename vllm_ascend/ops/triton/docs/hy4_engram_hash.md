@@ -32,7 +32,7 @@ The table groups parameters shared by the interfaces above; a parameter belongs 
 
 ## Constraints
 
-Checkpoint token_map and request-local lookback are required. The fused path is bounded by max_query_len (default 6); do not silently truncate longer request segments. Hash multiplication wraps as INT64 and negative remainders are corrected before offsets are added. Graph outputs and input address tables must outlive replay. The lookback adapter reuses the public shared lookback kernel; it does not change other models.
+Checkpoint token_map and request-local lookback are required. The fused kernel has capacity for eight query positions per request, including the anchor. Model dispatch accepts segments of zero through eight tokens. A batch containing a longer segment takes the fallback. Hash multiplication wraps as INT64 and negative remainders are corrected before offsets are added. Graph outputs and input address tables must outlive replay. The lookback adapter reuses the public shared lookback kernel; it does not change other models.
 
 ### JIT specialization and graph lifetime
 

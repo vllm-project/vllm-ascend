@@ -44,7 +44,7 @@ from vllm.model_executor.layers.linear import (  # noqa
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.utils import replace_parameter, set_weight_attrs
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter, set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
@@ -66,6 +66,9 @@ from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 if TYPE_CHECKING:
     from vllm.config import ParallelGroup
+
+if not vllm_version_is("0.36.0"):
+    from vllm.distributed import get_tp_group_override
 
 
 def unquantized_gemm(
@@ -134,6 +137,8 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
+        if is_weights_pre_processed():
+            return
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         # TransposeBatchMatMulWeightNz consumes the same logical 3D layout as
         # its ND variant. Finish the reshape before creating private storage;
@@ -235,8 +240,6 @@ class AscendQKVParallelLinear(QKVParallelLinear):
         parallel_group: "ParallelGroup | None" = None,
     ):
         if not vllm_version_is("0.36.0") and parallel_group is not None and not disable_tp:
-            from vllm.distributed import get_tp_group_override
-
             # Llama and Qwen3 pass Q_PROJ even for regular TP. A smaller QKV
             # group requires upstream FlashAttention's replicated-query layout.
             if get_tp_group_override(parallel_group) is not None:

@@ -29,6 +29,7 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
+    iter_pcp_segment_ranges,
 )
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -149,22 +150,22 @@ def build_v41_pcp_c2_metadata(
         num_reqs = 0
     elif rank_segments is None:
         raise ValueError("Missing PCP segments for V4.1 C2 metadata")
+    elif len(rank_segments) != world:
+        raise ValueError(f"Expected segments for {world} PCP ranks, got {len(rank_segments)}.")
 
     query_start_rows = batch.query_start_loc_np
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
-        for segment in peer_segments:
-            req_idx = segment.global_batch_req_idx
-            chunk_start_row = segment.global_batch_slice.start
-            chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
+        for req_idx, chunk_start_row, local_start, length in iter_pcp_segment_ranges(peer_segments, query_start_rows):
+            chunk_end_row = min(chunk_start_row + length, batch.num_tokens)
             if chunk_end_row <= chunk_start_row:
                 continue
             ring_tail_start_row = max(
                 chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
             )
             for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
-                global_to_local_rows[global_row] = segment.rank_local_batch_slice.start + global_row - chunk_start_row
+                global_to_local_rows[global_row] = local_start + global_row - chunk_start_row
         rank_send_rows.append(sorted(global_to_local_rows.items()))
     num_send_rows = max(1, min_send_rows, *(len(rows) for rows in rank_send_rows))
     global_to_gathered_rows: dict[int, int] = {}
@@ -173,8 +174,7 @@ def build_v41_pcp_c2_metadata(
             # Replicated tokens use the first copy in the rank-major gather.
             global_to_gathered_rows.setdefault(global_row, peer_rank * num_send_rows + send_row_idx)
     prev_token_row_indices = []
-    for segment in rank_segments[rank]:
-        req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
+    for req_idx, chunk_start_row, _, _ in iter_pcp_segment_ranges(rank_segments[rank], query_start_rows):
         # CPU lengths can be optimistic after draft rejection. The pooling
         # kernel uses the exact device start to decide whether it needs this row.
         prev_token_row_indices.append(

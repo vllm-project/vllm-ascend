@@ -23,7 +23,15 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @pytest.mark.parametrize(
     "lengths,with_rope,captured",
-    [([0, 1, 6, 0, 2], True, False), ([6] * 8, False, False), ([6] * 16, False, True), ([6] * 32, True, True)],
+    [
+        ([0, 1, 6, 0, 2], True, False),
+        ([6] * 8, False, False),
+        ([6] * 16, False, True),
+        ([6] * 32, True, True),
+        ([8] * 12, False, False),
+        ([8] * 8, True, True),
+        ([0, 8, 1, 7, 6, 8], True, True),
+    ],
 )
 @torch.inference_mode()
 def test_fused_hash_wrapper_preserves_history_padding_and_optional_rope(lengths, with_rope, captured):
@@ -34,6 +42,11 @@ def test_fused_hash_wrapper_preserves_history_padding_and_optional_rope(lengths,
     starts = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0).int()
     tokens = int(starts[-1]) + 4
     ids = torch.arange(tokens, dtype=torch.int32).remainder(32)
+    if 8 in lengths:
+        # Invalid predecessors in the last two lanes must never use the
+        # adjacent request's history or leak its hashes into padding.
+        start = int(starts[lengths.index(8)])
+        ids[start + 6 : start + 8] = torch.tensor([-1, 32], dtype=ids.dtype)
     mapping = torch.arange(nreq - 1, -1, -1, dtype=torch.int32)
     computed = torch.arange(nreq, dtype=torch.int32).remainder(5)
     histories = torch.arange(nreq * width, dtype=torch.int32).reshape(nreq, width).remainder(32)

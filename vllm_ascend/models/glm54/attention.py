@@ -4,12 +4,12 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 
 import vllm_ascend.models.glm54.qsmla as qsmla
 from vllm_ascend.attention.context_parallel.sfa_cp import (
@@ -21,8 +21,6 @@ from vllm_ascend.attention.context_parallel.sfa_cp import (
 from vllm_ascend.attention.indexer import (
     AscendHiSparseIndexerBackend,
     AscendHiSparseIndexerMetadataBuilder,
-    AscendSFAIndexerBackend,
-    AscendSFAIndexerMetadataBuilder,
 )
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata, AscendHiSparseMetadataBuilder
@@ -40,10 +38,11 @@ from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54 import catlass
-from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE
-from vllm_ascend.models.glm54.quantization import Glm54MXFP8IndexerProjection, Glm54MXFP8KVProjection
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE, uses_catlass_producer
+from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend as Glm54IndexerBackend
+from vllm_ascend.models.glm54.indexer import Glm54IndexerMetadataBuilder, uses_model_rope
+from vllm_ascend.models.glm54.quantization import Glm54MXFP8KVProjection
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 
 
 def _bank_state(
@@ -129,66 +128,13 @@ def use_loop_indices():
         _loop_indices.reset(token)
 
 
-def _uses_model_rope(vllm_config):
-    return "mrope_section" in (vllm_config.model_config.hf_text_config.rope_parameters or {})
-
-
 class _Glm54RoPEMixin:
     use_rope: bool
     vllm_config: VllmConfig
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.use_rope = self.use_rope and not _uses_model_rope(self.vllm_config)
-
-
-class Glm54IndexerMetadataBuilder(_Glm54RoPEMixin, AscendSFAIndexerMetadataBuilder):
-    pass
-
-
-class _Glm54IndexerMixin(AscendSFAIndexerBackend):
-    """Keep GLM-5.4 scoring independent of the cache writer and metadata builder."""
-
-    def __init__(self, vllm_indexer, qk_rope_head_dim):
-        super().__init__(vllm_indexer, qk_rope_head_dim)
-        wk = getattr(vllm_indexer, "wk", None)
-        method = getattr(wk, "quant_method", None)
-        if wk is not None and type(method) is DequantLinearMethod and getattr(wk, "weight_scale", None) is not None:
-            if wk.weight_scale.dtype == torch.uint8:
-                wk.quant_method = Glm54MXFP8IndexerProjection(method.base)
-        self.is_rope_neox_style = False
-        self.use_torch_npu_lightning_indexer = True
-
-    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
-        quant = vllm_config.quant_config
-        if (
-            vllm_config.model_config.hf_config.model_type != GLM54_MTP_TYPE
-            or quant is None
-            or quant.get_name() != ASCEND_QUANTIZATION_METHOD
-        ):
-            return super()._resolve_cache_quantization(vllm_config)
-        # The target's expanded layer IDs cannot identify the physical predictor.
-        description = getattr(quant, "quant_description", None)
-        if not isinstance(description, dict):
-            return False, False
-        prefix = self.k_cache.prefix.removesuffix(".k_cache")
-        quant_type = description.get(f"{prefix}.quant_type", description.get(f"{prefix}.wq_b.weight"))
-        dtype = vllm_config.attention_config.indexer_kv_dtype
-        c8 = dtype in ("int8", "fp8") and quant_type in ("INT8_DYNAMIC", "W8A8_MXFP8")
-        if dtype == "int8" and quant_type == "W8A8_DYNAMIC":
-            c8 = hardware_profile.get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
-        c4 = dtype == "mxfp4" and quant_type == "W8A8_MXFP8"
-        return c8, c4
-
-
-class Glm54IndexerBackend(_Glm54IndexerMixin):
-    @classmethod
-    def supports_fused_cache_store(cls) -> bool:
-        return True
-
-    @staticmethod
-    def get_builder_cls():
-        return Glm54IndexerMetadataBuilder
+        self.use_rope = self.use_rope and not uses_model_rope(self.vllm_config)
 
 
 class Glm54SFAMetadataBuilder(_Glm54RoPEMixin, AscendSFAMetadataBuilder):
@@ -243,6 +189,13 @@ class _Glm54SFAMixin(AscendSFAImpl):
         if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
             self.kv_b_proj.quant_method = Glm54MXFP8KVProjection(scheme)
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype):
+        super().process_weights_after_loading(act_dtype)
+        if self.preprocess_type == PreprocessType.PROLOG_V3 and self._quant_type is AscendW8A8MXFP8DynamicLinearMethod:
+            from vllm_ascend.models.glm54.mla_prolog import wrap_mla_prolog
+
+            self._prolog_v3_op = wrap_mla_prolog(self, self._prolog_v3_op)
+
     def retain_loop_topk(self) -> None:
         """Save this anchor's selection for the later passes sharing its buffer."""
         self.use_index_cache = True
@@ -257,6 +210,62 @@ class _Glm54SFAMixin(AscendSFAImpl):
 
 class Glm54SFAImpl(_Glm54SFAMixin):
     """The first pass owns the projections and the Top-K reused by later passes."""
+
+    _qsfa_op: Callable | None = None
+    _qsmla_csa_op: Callable | None = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        config = self.vllm_config
+        if not uses_catlass_producer(config):
+            return
+        if (
+            self.c8_cache_dtype != torch.float8_e4m3fn
+            or config.parallel_config.decode_context_parallel_size != 1
+            or self.num_heads not in (8, 64)
+            or not config.model_config.enforce_eager
+        ):
+            raise ValueError("GLM-5.4 KV producer requires eager FP8 CATLASS with DCP=1 and 8 or 64 local heads")
+        self._qsfa_op, self._qsmla_csa_op = catlass.resident_ops()
+
+    def _execute_sparse_flash_attention_process(
+        self,
+        ql_nope,
+        q_pe,
+        kv_cache,
+        topk_indices,
+        attn_metadata,
+        actual_seq_lengths_query,
+        actual_seq_lengths_key,
+        block_table=None,
+    ):
+        if self._qsfa_op is None:
+            return super()._execute_sparse_flash_attention_process(
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table,
+            )
+        count = attn_metadata.num_actual_tokens
+        out = catlass.resident_attention(
+            self._qsfa_op,
+            ql_nope[:count],
+            q_pe[:count],
+            kv_cache[0],
+            attn_metadata.block_table if block_table is None else block_table,
+            topk_indices[:count],
+            actual_seq_lengths_query,
+            actual_seq_lengths_key,
+            self.scale,
+        )
+        # PCP pads local inputs for collectives. Never expose those rows to paged attention.
+        if count < ql_nope.shape[0]:
+            out = F.pad(out, (0, 0, 0, 0, 0, ql_nope.shape[0] - count))
+        return out
 
     def get_loop_topk(self, positions: torch.Tensor) -> torch.Tensor:
         """Read the retained selection without modifying the shared buffer."""
@@ -333,6 +342,21 @@ class Glm54SFAImpl(_Glm54SFAMixin):
         return output
 
     def _attend_window(self, q_latent, q_rope, main_cache, window_cache, main_metadata, window_metadata, window_size):
+        if self._qsmla_csa_op is not None:
+            if window_size != 128:
+                raise ValueError("GLM-5.4 CATLASS CSA requires a 128-token window")
+            return catlass.resident_attention(
+                self._qsmla_csa_op,
+                q_latent,
+                q_rope,
+                main_cache[0],
+                main_metadata.block_table,
+                self._get_indexcache_topk_indices(q_latent.shape[0]),
+                main_metadata.cum_query_lens,
+                main_metadata.seq_lens,
+                self.scale,
+                window=(window_cache[0], window_metadata.block_table),
+            )
         indices = _loop_indices.get() or _LoopIndices()
         selected, local = indices.get(self, window_metadata, window_size)
         packed_query = None
@@ -396,11 +420,34 @@ class Glm54SFADCPImpl(AscendSFADCPImpl, Glm54SFAImpl):
         )
 
 
-class Glm54HiSparseIndexerMetadataBuilder(_Glm54RoPEMixin, AscendHiSparseIndexerMetadataBuilder):
+class Glm54HiSparseIndexerMetadataBuilder(Glm54IndexerMetadataBuilder, AscendHiSparseIndexerMetadataBuilder):
     pass
 
 
-class Glm54HiSparseIndexerBackend(_Glm54IndexerMixin, AscendHiSparseIndexerBackend):
+class Glm54HiSparseIndexerBackend(Glm54IndexerBackend, AscendHiSparseIndexerBackend):
+    def _build_cache_spec(self, source, vllm_config):
+        spec = super()._build_cache_spec(source, vllm_config)
+        # Four MX scale bytes occupy the same space as a single FP32 scale.
+        return replace(spec, cache_sparse_li_c8=True) if self.enable_sparse_li_mxfp8 else spec
+
+    def write_cache(
+        self,
+        k_li: torch.Tensor,
+        k_li_scale: torch.Tensor | None,
+        slot_mapping: torch.Tensor,
+        cache_scatter_indices: torch.Tensor | None = None,
+    ) -> None:
+        if not self.enable_sparse_li_mxfp8:
+            return super().write_cache(k_li, k_li_scale, slot_mapping, cache_scatter_indices)
+        if k_li_scale is None:
+            raise ValueError("HiSparse MXFP8 Indexer requires scales")
+
+        # MXFP8 uses the HiSparse page layout with four E8M0 bytes per key.
+        from vllm_ascend.hisparse.binding import write_hisparse_indexer_c8
+
+        key, scale = self.k_cache.kv_cache
+        write_hisparse_indexer_c8(key, scale, k_li, k_li_scale, slot_mapping.reshape(-1))
+
     @staticmethod
     def get_builder_cls():
         return Glm54HiSparseIndexerMetadataBuilder

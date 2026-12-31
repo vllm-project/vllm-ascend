@@ -108,6 +108,7 @@ def test_model_fp32_head_matches_original_projection(tokens, axes, bias, tp):
         (64, 1, 1, False),
         (64, 2, 6, False),
         (64, 8, 6, False),
+        (64, 8, 8, True),
         (64, 16, 6, True),
         (128, 2, 6, True),
         (128, 16, 6, False),
@@ -117,7 +118,7 @@ def test_model_fp32_head_matches_original_projection(tokens, axes, bias, tp):
 def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
     monkeypatch, page, batch, queries, clip_admission
 ):
-    """Exercise real C8 values, ring reuse, clipped Q6 and empty-rank replay."""
+    """Exercise real C8 values, ring reuse, clipped queries and empty-rank replay."""
     from vllm_ascend.models.hy_v4_flash import flashmla
     from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import attend_compact_c8, window_c8_selection
     from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import gather_packed_c8_rows
@@ -243,7 +244,7 @@ def test_public_flashmla_window_cache_matches_c8_on_changed_input_replay(
         elif mode == "graph_admission":
             # New owner/history arrives on an otherwise normal graph replay.
             # Reorder moves long requests to the front. Select the longest so
-            # a missing leading Q6 history cannot hide behind a short sequence.
+            # missing history cannot hide behind a short sequence.
             cold_request = int(lengths.argmax())
             owner = int(meta.flashmla_request_slots[cold_request])
             first_page = 1 + owner * layer.flashmla_ring_pages

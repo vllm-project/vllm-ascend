@@ -20,7 +20,7 @@ prepare TND metadata inputs when needed, and fuse paged INT8 cache writes.
 
 | Parameter | Direction | Shape and dtype | Meaning |
 | --- | --- | --- | --- |
-| `query` | Input | BF16 `[N, H, D]` | Main QSA query (`D` in `{128, 256}`) |
+| `query` | Input | FP16/BF16 `[N, H, D]` | Main QSA query (`D` in `{128, 256}`) |
 | `codes` | Output | INT8 `[N, H, D]` | Symmetric per-token/head quantized query |
 | `scales` | Output | FP32 `[N, H]` | `max(abs(x)) / 127` clamped to `eps` |
 
@@ -88,11 +88,9 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 | --- | --- | --- |
 | `_quantize_c8_query` | `DIM`, `BLOCK_ROWS`, `QUANT_MAX`, `SCALE_MIN` | `1` (`DIM=256, BLOCK_ROWS=16`) |
 | `_qsa_qli_query_kernel` (`APPLY_NORM_ROPE=False` via `prepare_qli_query`) | `NUM_INDEX_Q_HEADS`, `INDEX_HEAD_SIZE`, `PADDED_HEADS`, `BM_IQ`, `QLI_HEAD_WEIGHT`, `QUANT_MAX`, `SCALE_MIN` | `1` per TP geometry (e.g. `NUM_INDEX_Q_HEADS=4, PADDED_HEADS=4, INDEX_HEAD_SIZE=128`) |
-| `_store_c8_kv_rows` | `PAGE`, `HEADS`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `1` (`PAGE=128, HEADS=1, DIM=256`) |
+| `_qsa_main_kv_c8_kernel` (`APPLY_K_NORM_ROPE=False` via `store_qsa_c8_kv_rows`) | `MAIN_PAGE_SIZE`, `NUM_KV_HEADS`, `VS_HEADS`, `HEAD_SIZE`, `BM_KV` | `<= 2` (`BM_KV` in `{1, 8}` for `PAGE=128, HEADS=1, HEAD_SIZE=256`) |
 | `_store_c8_rows` | `PAGE`, `DIM`, `BLOCK`, `EVEN_DIM`, `QUANT_MAX`, `SCALE_MIN` | `0` when fused into `_compress_qsa_groups_kernel`, `1` (`PAGE=32, DIM=128`) otherwise |
 | `_compress_qsa_groups_kernel` (`qsa.py`, `FUSE_C8_STORE=True`) | `COMPRESSOR_STATE_SIZE`, `COMPRESS_RATIO`, `HEAD_DIM`, `BLOCK_D`, `LOAD_ROPE_POSITIONS`, `FUSE_NORM_STORE`, `FUSE_C8_STORE`, rotary/cache geometry | Up to 3 variants per pool geometry for `num_rows` (1, multiples of 16, other). `num_requests` stays dynamic. Skipped MTP layers may use a separate BF16 variant. |
-| `_restore_int8_pages` (`union_cache.py`) | `HEADS`, `HND`, `DIM`, `COL_BLOCK`, `EVEN_DIM`, `PAGE_SIZE`, `ROWS`, `USE_RESTORE_INDICES` | `<= 2` (`USE_RESTORE_INDICES` in `{False, True}` on prefill producer; `0` on decode) |
-| `_scatter_current` (`union_cache.py`) | `HEADS`, `HND`, `PAGE_SIZE`, `DIM`, `COL_BLOCK`, `EVEN_DIM` | `1` on prefill producer (`0` on decode) |
 | `_prepare_qli_metadata_inputs_kernel` | `TABLE_BLOCK`, `COMPRESS_RATIO` | `0` on A2/A3 when the request-batched path is selected (`mask_mode=3`); `1` only when the per-token TND fallback runs (e.g. PCP context or empty/out-of-range row sets), `TABLE_BLOCK = next_pow2(max_pages)` |
 
 ## Constraints
@@ -111,7 +109,7 @@ unit inner-dimension strides specialized for contiguous vector DMA and keeping
 ## Origin and differences
 
 Developed for vLLM-Ascend Qwen4Exp A2/A3 INT8 C8 execution alongside
-[qsa.md](qsa.md) and [union_cache.md](union_cache.md). Unlike the legacy
+[qsa.md](qsa.md) and [Union dispatch](qwen4_exp_qsa_dispatch.md). Unlike the legacy
 32-head-minimum padding, `prepare_qli_query` tiles `H_pad` to `{4, 8, 16, 32, 64}`
 so TP-sharded 4-head and 8-head indexers avoid redundant Cube/Vector work.
 
