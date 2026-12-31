@@ -57,13 +57,14 @@ def _check_int64_out(tensor: torch.Tensor, min_len: int, device: torch.device, n
 
 if HAS_TRITON:
 
-    @triton.jit(do_not_specialize=["num_rows", "num_token_lora", "ep_offset"])
+    @triton.jit(do_not_specialize=["num_rows", "num_token_lora", "num_padding", "ep_offset"])
     def _build_allgather_moe_lora_indices_kernel(
         expanded_row_idx_ptr,
         topk_ids_ptr,
         token_lora_ptr,
         adapter_enabled_ptr,
         group_list_ptr,
+        padding_mask_ptr,
         expert_out_ptr,
         lora_out_ptr,
         per_expert_out_ptr,
@@ -71,6 +72,7 @@ if HAS_TRITON:
         expand_2x_out_ptr,
         num_rows,
         num_token_lora,
+        num_padding,
         ep_offset,
         TOP_K: tl.constexpr,
         NUM_EXPERTS: tl.constexpr,
@@ -80,6 +82,7 @@ if HAS_TRITON:
         EXPAND_2X_SHARED: tl.constexpr,
         WRITE_EXPERT_LORA: tl.constexpr,
         USE_TAIL_CLEAR: tl.constexpr,
+        USE_PADDING_MASK: tl.constexpr,
         NUM_LOCAL_EXPERTS: tl.constexpr,
         GROUP_LIST_PAD: tl.constexpr,
         GROUP_LIST_IS_CUMSUM: tl.constexpr,
@@ -90,6 +93,7 @@ if HAS_TRITON:
         num_progs = tl.num_programs(0)
         num_rows_i64 = tl.cast(num_rows, tl.int64)
         num_token_lora_i64 = tl.cast(num_token_lora, tl.int64)
+        num_padding_i64 = tl.cast(num_padding, tl.int64)
         ep_offset_i64 = tl.cast(ep_offset, tl.int64)
         active_rows = num_rows_i64
         if USE_TAIL_CLEAR:
@@ -119,6 +123,11 @@ if HAS_TRITON:
             in_lora_table = (orig_tok >= 0) & (orig_tok < num_token_lora_i64)
             safe_tok = tl.where(in_lora_table, orig_tok, 0)
             lora_id = tl.load(token_lora_ptr + safe_tok, mask=valid_dst & in_lora_table, other=-1).to(tl.int64)
+            if USE_PADDING_MASK:
+                in_pad = (orig_tok >= 0) & (orig_tok < num_padding_i64)
+                safe_pad = tl.where(in_pad, orig_tok, 0)
+                is_pad = tl.load(padding_mask_ptr + safe_pad, mask=valid_dst & in_pad, other=0) != 0
+                lora_id = tl.where(is_pad, -1, lora_id)
 
             if WRITE_EXPERT_LORA:
                 tl.store(expert_out_ptr + dst, expert_id.to(expert_out_ptr.dtype.element_ty), mask=valid_dst)
@@ -285,6 +294,7 @@ def build_allgather_moe_lora_indices(
     write_expert_lora: bool = True,
     group_list: torch.Tensor | None = None,
     group_list_type: int = 1,
+    padding_mask: torch.Tensor | None = None,
 ) -> None:
     """Fuse AllGather routing scatter and MoE LoRA index construction into preallocated buffers."""
     expanded = expanded_row_idx.reshape(-1).contiguous()
@@ -327,6 +337,17 @@ def build_allgather_moe_lora_indices(
         gl_is_cumsum = group_list_type == 0
     else:
         gl_flat, num_local_experts, gl_pad, gl_is_cumsum = enabled_flat, 1, 1, False
+    use_padding_mask = padding_mask is not None
+    if use_padding_mask:
+        assert padding_mask is not None
+        pad_flat = padding_mask.reshape(-1).contiguous()
+        if pad_flat.dtype not in _VALID_ADAPTER_ENABLED_DTYPES:
+            raise ValueError(f"padding_mask must have bool, int32, or int64 dtype, got {pad_flat.dtype}.")
+        if pad_flat.device != expanded.device:
+            raise ValueError(f"padding_mask device ({pad_flat.device}) must match {expanded.device}.")
+        num_padding = pad_flat.numel()
+    else:
+        pad_flat, num_padding = enabled_flat, 0
     grid = (min(triton.cdiv(num_rows, MOE_LORA_META_BLOCK_SIZE), _MAX_GRID),)
     _build_allgather_moe_lora_indices_kernel[grid](
         expanded,
@@ -334,6 +355,7 @@ def build_allgather_moe_lora_indices(
         token_lora,
         enabled_flat,
         gl_flat,
+        pad_flat,
         expert_out,
         lora_out,
         per_expert_out,
@@ -341,6 +363,7 @@ def build_allgather_moe_lora_indices(
         expand_2x_out,
         num_rows,
         token_lora.numel(),
+        num_padding,
         ep_offset,
         TOP_K=top_k,
         NUM_EXPERTS=num_experts,
@@ -350,6 +373,7 @@ def build_allgather_moe_lora_indices(
         EXPAND_2X_SHARED=expand_2x_shared,
         WRITE_EXPERT_LORA=write_expert_lora,
         USE_TAIL_CLEAR=use_tail_clear,
+        USE_PADDING_MASK=use_padding_mask,
         NUM_LOCAL_EXPERTS=num_local_experts,
         GROUP_LIST_PAD=gl_pad,
         GROUP_LIST_IS_CUMSUM=gl_is_cumsum,
@@ -376,6 +400,7 @@ def _build_allgather_moe_lora_indices_fake(
     write_expert_lora: bool = True,
     group_list: torch.Tensor | None = None,
     group_list_type: int = 1,
+    padding_mask: torch.Tensor | None = None,
 ) -> None:
     return None
 

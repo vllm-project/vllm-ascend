@@ -65,6 +65,72 @@ def test_triton_metadata_ops_guards_and_grid_cap() -> None:
         assert fk.__getitem__.call_args.args == ((65535,),)
 
 
+def test_fused_padding_mask_skips_masked_fill_on_a3() -> None:
+    """Fused AllGather path forwards raw token slots + is_padding directly without calling masked_fill."""
+    w = _punica()
+    w._token_lora_indices, w.indices_len = torch.tensor([0, 0, 0, 0], dtype=torch.int64), [4, 0, 0, 0]
+    pad = torch.tensor([False, True, False, True], dtype=torch.bool)
+    ctx = SimpleNamespace(
+        punica_wrapper=w,
+        use_ep=True,
+        dp_size=1,
+        pcp_size=1,
+        ep_rank=0,
+        local_num_experts=2,
+        top_k=1,
+        adapter_enabled=torch.tensor([1], dtype=torch.int64),
+        w13_lora_a_stacked=(_z(1, 2, 4, 8),),
+        w13_lora_b_stacked=(_z(1, 2, 8, 4),),
+        precomputed_moe_lora_indices=None,
+    )
+    captured: dict[str, object] = {}
+
+    def _fake_op(*args):
+        captured["token_lora"] = args[2]
+        captured["padding_mask"] = args[18]
+
+    fm = "vllm_ascend.lora.fused_moe"
+    with ExitStack() as st:
+        st.enter_context(
+            patch.object(w, "_get_moe_lora_meta_buffer", lambda n, _d: torch.full((n,), -1, dtype=torch.int64))
+        )
+        st.enter_context(patch(f"{fm}._is_a3_triton_moe_lora_ready", return_value=True))
+        st.enter_context(patch(f"{fm}.is_forward_context_available", return_value=True))
+        st.enter_context(patch(f"{fm}.get_forward_context", return_value=SimpleNamespace(is_padding=pad)))
+        st.enter_context(patch.object(torch.Tensor, "masked_fill", side_effect=AssertionError("MaskedFill called!")))
+        st.enter_context(patch.object(torch.ops.vllm, "build_allgather_moe_lora_indices", side_effect=_fake_op))
+        fused_moe._recover_ep_allgather_rows(
+            ctx, torch.arange(4, dtype=torch.int64), torch.zeros(4, 1, dtype=torch.int64)
+        )
+    assert captured["token_lora"] is not None and captured["padding_mask"] is pad
+    with (
+        pytest.raises(ValueError, match="padding_mask must have"),
+        patch.object(mlm, "HAS_TRITON", True),
+        patch.object(mlm, "get_ascend_device_type", return_value=AscendDeviceType.A3),
+    ):
+        mlm.build_allgather_moe_lora_indices(
+            torch.arange(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.ones(1, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(2, dtype=torch.int64),
+            torch.zeros(4, dtype=torch.int64),
+            1,
+            0,
+            2,
+            False,
+            False,
+            False,
+            False,
+            None,
+            1,
+            torch.zeros(2, dtype=torch.float32),
+        )
+
+
 def test_alltoall_padding_a3_boundary_and_packed_parity() -> None:
     torch.manual_seed(0)
     w = _punica()

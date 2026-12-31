@@ -6,7 +6,7 @@
 - **Formulas**:
     - `build_allgather_moe_lora_indices`: For every flat `(token, k)` index `i` with `0 <= dst = expanded_row_idx[i] < num_rows`:
         - `expert_out[dst] = topk_ids[i] - ep_offset`
-        - `lora_out[dst] = token_lora_indices[i // top_k]` when `i // top_k < num_token_lora`, else `-1`
+        - `lora_out[dst] = token_lora_indices[i // top_k]` when `i // top_k < num_token_lora` and optional `padding_mask[i // top_k] == 0`, else `-1`
         - `active = (0 <= lora_id < num_slots) & (0 <= expert_id < num_experts) & (adapter_enabled[lora_id] != 0)`
         - `per_expert_out[dst] = lora_id * num_experts + expert_id` if `active` else `-1`
         - Optional `shared_out[dst] = lora_id` if `active` else `-1`
@@ -24,6 +24,7 @@
 | `token_lora_indices` / `token_lora_mapping` | Input | Per-token or per-row LoRA slot IDs (`-1` inactive) | int32 / int64 |
 | `adapter_enabled` | Input | Per-slot adapter enable flags `[num_slots]` | int32 / int64 / bool |
 | `group_list` | Input | Per-expert token counts (`group_list_type=1`) or prefix sums (`group_list_type=0`) bounding `active_rows` | int32 / int64 |
+| `padding_mask` | Input (optional) | Per-token graph padding flags `[num_tokens]`; non-zero entries force `lora_id = -1` without a separate `MaskedFill` launch | bool / int32 / int64 |
 | `expert_out`, `lora_out`, `per_expert_out`, `shared_out`, `expand_2x_out` | Output (in-place) | Preallocated fixed-address int64 workspace slices | int64 |
 
 ## Origin and Differences
