@@ -91,6 +91,9 @@ For one MooncakeConnectorV2 Pull pair on a trusted private network, the
 `just_in_time` uses recent chunk intervals and allocation latency to start
 closer to completion. It starts immediately on the first notice when history
 is missing. A missed notice can defer allocation until prefill completes.
+In that case the proxy returns HTTP 502 before decode if the lease is
+invalid or at least half its duration has elapsed. Without producer timing,
+the proxy counts the entire prefill round trip against the lease.
 
 Use matching engines, models and tokenizers. Set `pull_timing_endpoint` in
 `kv_connector_extra_config` on both engines to the same private proxy URL

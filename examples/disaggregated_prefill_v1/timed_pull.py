@@ -102,6 +102,18 @@ class Timing:
             await item.ready.wait()
             if task.done():
                 params = task.result()
+                # Direct handoff bypasses the scheduler's reservation age check.
+                elapsed = loop.time() - item.started
+                lease = params.get("remote_kv_lease_duration")
+                prefill_seconds = params.get("pull_prefill_seconds", 0.0)
+                if (
+                    type(lease) is not int
+                    or lease < 6
+                    or type(prefill_seconds) not in (int, float)
+                    or not 0 <= prefill_seconds <= elapsed
+                    or elapsed - prefill_seconds >= lease / 2
+                ):
+                    raise HTTPException(502, "Invalid or stale prefill lease")
             else:
                 item.dispatched = loop.time()
                 # Only an upgraded D turns this into an async KV load. Older
