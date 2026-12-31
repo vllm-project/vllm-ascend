@@ -24,7 +24,6 @@ from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 KV_POOL_READY_TIMEOUT_SECONDS = 300
 KV_POOL_STOP_TIMEOUT_SECONDS = 10
-MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO = 0.9
 MOONCAKE_EVICTION_RATIO = 0.1
 MOONCAKE_DEFAULT_KV_LEASE_TTL = 11000
 MOONCAKE_LIBRARY_PATHS = (
@@ -191,7 +190,7 @@ class SingleNodeMooncakeManager(SingleNodeKVPoolManager):
             "--metrics_port",
             str(self.mooncake_config.metrics_port),
             "--eviction_high_watermark_ratio",
-            str(MOONCAKE_EVICTION_HIGH_WATERMARK_RATIO),
+            str(self.mooncake_config.eviction_high_watermark_ratio),
             "--eviction_ratio",
             str(MOONCAKE_EVICTION_RATIO),
             "--default_kv_lease_ttl",

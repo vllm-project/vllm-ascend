@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
@@ -13,9 +15,11 @@ from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
 from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
+from tests.e2e.common.multi_node.external_dp.pool_ab import MooncakeStorageTierProbe, StorageTierEvidence
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import DPVllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
+    POOL_PROMPT_TOKEN_BASE,
     build_pool_watch_prompts,
     extract_pool_answer,
     resolve_model_path,
@@ -37,6 +41,14 @@ POOL_PERF_SHARED_TOKENS = 2 * POOL_LCM_BLOCK_SIZE
 POOL_MAX_MODEL_LEN = max(POOL_PROMPT_TOKENS, POOL_PERF_PROMPT_TOKENS) + 128
 POOL_BATCHED_TOKENS = 4096
 CASE_NAME = "a5_dsv41_dp8_mooncake_perf"
+SSD_CASE_NAME = "a5_dsv41_dp8_mooncake_ssd"
+SSD_QUOTA_BYTES = 20 * 1024**3  # Per DP rank.
+SSD_PRESSURE_PROMPTS = 48
+SSD_ENV = {
+    "MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES": str(SSD_QUOTA_BYTES),
+    "MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE": str(SSD_QUOTA_BYTES),
+    "MOONCAKE_OFFLOAD_BUCKET_EVICTION_POLICY": "lru",
+}
 STORE_ERROR_MARKERS = (
     "Failed to get ",
     "Failed to load blocks.",
@@ -88,7 +100,7 @@ def _build_mooncake_config() -> MooncakeKVPoolConfig:
 
 
 @contextmanager
-def _leg(use_pool: bool, case_name: str):
+def _leg(use_pool: bool, case_name: str, *, pool_config: MooncakeKVPoolConfig | None = None):
     with ExitStack() as stack:
         kwargs: dict[str, Any] = dict(
             data_parallel_size=DATA_PARALLEL_SIZE,
@@ -118,7 +130,7 @@ def _leg(use_pool: bool, case_name: str):
         )
         if use_pool:
             ensure_dockerenv_file()
-            manager = stack.enter_context(SingleNodeMooncakeManager(_build_mooncake_config(), case_name))
+            manager = stack.enter_context(SingleNodeMooncakeManager(pool_config or _build_mooncake_config(), case_name))
             stack.enter_context(patch.dict(os.environ, manager.server_envs))
             kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
         runner = stack.enter_context(DPVllmRunner(MODEL, **kwargs))
@@ -178,3 +190,66 @@ def test_dsv41_flash_a5_mooncake_perf() -> None:
         perf_assert_equal_hits=True,
         throughput_ratio=0.90,
     )
+
+
+def _build_ssd_config(root: str) -> MooncakeKVPoolConfig:
+    base = _build_mooncake_config()
+    return replace(
+        base,
+        config={
+            **base.config,
+            "global_segment_size": "512MB",
+            "enable_ssd_offload": True,
+            "ssd_offload_path": root,
+            "enable_ssd_prefetch": True,
+        },
+        # Offloading retains DRAM until the write completes. Leave room for incoming KV.
+        eviction_high_watermark_ratio=0.25,
+        master_extra_args=(
+            "--enable_offload=true",
+            "--offload_on_evict=true",
+            "--offload_force_evict=false",
+            "--client_ttl=120",
+        ),
+    )
+
+
+@pytest.mark.e2e_model(MODEL)
+@patch.dict(os.environ, {**POOL_ENV, **SSD_ENV})
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_dsv41_flash_a5_mooncake_ssd() -> None:
+    """Evict the oldest prefix to storage, then verify its retrieval and answer on DP8."""
+    tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
+    _, prompt = build_pool_watch_prompts(tokenizer, POOL_PROMPT_TOKENS, POOL_MAX_MODEL_LEN, secret="7391")
+    # Change the first block so each pressure request writes independent KV.
+    pressure = [[POOL_PROMPT_TOKEN_BASE + i, *prompt[1:]] for i in range(1, SSD_PRESSURE_PROMPTS + 1)]
+    with TemporaryDirectory(prefix=SSD_CASE_NAME) as root:
+        config = _build_ssd_config(root)
+        with _leg(True, SSD_CASE_NAME, pool_config=config) as runner:
+            probe = MooncakeStorageTierProbe(
+                metrics_url=f"http://127.0.0.1:{config.metrics_port}/metrics", offload_root=root
+            )
+            evidence = StorageTierEvidence(probe, store_ranks=DATA_PARALLEL_SIZE)
+            run_pool_hit_sequence(
+                runner,
+                block_size=POOL_BLOCK_SIZE,
+                prompt_tokens=POOL_PROMPT_TOKENS,
+                prompt_ids=prompt,
+                replicas=DATA_PARALLEL_SIZE,
+                lcm_block_size=POOL_LCM_BLOCK_SIZE,
+                min_hit_tokens=POOL_LCM_BLOCK_SIZE // 2,
+                check_cold_miss=True,
+                answer_secret="7391",
+                pressure_prompts=pressure,
+                pressure_settle_seconds=30,
+                storage_probe=evidence.mark,
+                tag=SSD_CASE_NAME,
+            )
+            evidence.check(tag=SSD_CASE_NAME)
+            before, after = evidence.marks["before_r2"], evidence.marks["after_r3"]
+            # Admission alone does not establish that a promotion completed.
+            assert any(after.get(key, 0) > before.get(key, 0) for key in ("file_cache_hits", "promotions_completed")), (
+                f"No SSD read-back: {evidence.marks}"
+            )
+            for key in ("put_alloc_failures", "put_failed_items", "offloads_failed"):
+                assert after.get(key, 0) == 0, f"Mooncake {key}: {after}"

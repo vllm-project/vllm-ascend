@@ -30,6 +30,7 @@ class MooncakeKVPoolConfig(KVPoolConfig):
     # Extra CLI flags for mooncake_master (e.g. ["--enable_offload=true"] for
     # the tier-3 SSD-offload scenarios). The harness owns flag spelling.
     master_extra_args: tuple[str, ...] = ()
+    eviction_high_watermark_ratio: float = 0.9
 
     @property
     def type(self) -> str:
