@@ -3063,12 +3063,18 @@ def test_gemma4_draft_cpu_length_sync(profile, head_size, window, expected):
     runner, _, _ = _device_length_runner("gemma4_text")
     runner.model_config.hf_config.architectures = ["Gemma4ForCausalLM"]
     runner.speculative_config.target_model_config = runner.model_config
-    config = SimpleNamespace(model_config=runner.model_config, speculative_config=runner.speculative_config)
     layers = {
         "full": SimpleNamespace(head_size=512, sliding_window=None),
         "other": SimpleNamespace(head_size=head_size, sliding_window=window),
     }
-    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    config = SimpleNamespace(
+        model_config=runner.model_config,
+        speculative_config=runner.speculative_config,
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        quant_config=None,
+    )
     fa3 = Mock()
     fa3.full_cls_name.return_value = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
     runner.speculator = SimpleNamespace(

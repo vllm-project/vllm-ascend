@@ -249,12 +249,13 @@ def supports_fa3_device_lengths(
             return True
 
     local_dflash = spec.method == "dflash" and _is_supported_flash_attn_draft(spec, model_tag)
-    if not (local_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config, model_tag)):
-        # Every draft layer must match the original Gemma 4 full-attention route.
-        if not draft_layer_names:
-            return False
-        layers = config.compilation_config.static_forward_context
-        return all(_uses_gemma4_fa3(config, layers.get(name)) for name in draft_layer_names)
+    if not (
+        local_dflash
+        or _uses_minimax_fa3(config)
+        or _uses_qwen_fa3(config, model_tag)
+        or _uses_gemma4_draft_fa3(config, draft_layer_names)
+    ):
+        return False
 
     cache_dtype = config.cache_config.cache_dtype
     draft = is_flash_attn_draft(spec, model_tag)
@@ -343,6 +344,14 @@ def _uses_gemma4_fa3(config, selector) -> bool:
         "gemma4_unified",
         "gemma4_unified_text",
     }
+
+
+def _uses_gemma4_draft_fa3(config: VllmConfig, draft_layer_names: set[str] | None) -> bool:
+    """Require every draft layer to match Gemma 4's original full-attention route."""
+    if not draft_layer_names:
+        return False
+    layers = config.compilation_config.static_forward_context
+    return all(_uses_gemma4_fa3(config, layers.get(name)) for name in draft_layer_names)
 
 
 def _require_gemma4_fa3(config, selector) -> None:
