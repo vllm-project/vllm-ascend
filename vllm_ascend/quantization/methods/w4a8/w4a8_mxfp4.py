@@ -16,7 +16,6 @@
 #
 
 
-from fnmatch import fnmatchcase
 from typing import Any
 
 import torch
@@ -38,6 +37,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     EplbExpertTensorList,
 )
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
+from vllm_ascend.quantization.reload import WeightPreservationPolicy, WeightReloadGroup
 from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
 from ..base import (
@@ -364,16 +364,15 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
                 "Use static EPLB with an expert placement file or disable EPLB."
             )
 
-        # The sender skips preserved parameters, but repacking reads all four tensors.
+        # In-place reloads called directly on the model bypass the worker preflight.
         patterns = getattr(self._sleep_config, "sleep_preserve_parameter_names", ())
         if patterns:
-            for name in layer._mxfp4_original_shapes:
-                full_name = f"{self._sleep_prefix}{layer.layer_name}.routed_experts.{name}"
-                if any(fnmatchcase(full_name, pattern) for pattern in patterns):
-                    raise RuntimeError(
-                        "W4A8 MXFP4 expert reload requires a full update, but "
-                        f"sleep_preserve_parameter_names matches {full_name}."
-                    )
+            layer._weight_reload_group.validate(
+                layer,
+                f"{self._sleep_prefix}{layer.layer_name}.routed_experts",
+                patterns,
+                is_direct=hasattr(layer.w13_weight, "_ckpt"),
+            )
 
         if self._defer_expert_storage:
             # Direct checks storage capacity before restoring the checkpoint layout.
@@ -397,6 +396,13 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         # Validate all four lists before modifying any graph-visible slot. A
         # broadcastable shape change would otherwise silently corrupt experts.
         reloading = any(hasattr(layer, f"{name}_list") for name in sources)
+        if not reloading:
+            # The sender skips preserved parameters, but repacking reads all four tensors.
+            layer._weight_reload_group = WeightReloadGroup(
+                names=tuple(sources),
+                direct=WeightPreservationPolicy.FULL_UPDATE_ONLY,
+                layerwise=WeightPreservationPolicy.FULL_UPDATE_ONLY,
+            )
         if reloading:
             for name, source in sources.items():
                 slots = getattr(layer, f"{name}_list", None)
