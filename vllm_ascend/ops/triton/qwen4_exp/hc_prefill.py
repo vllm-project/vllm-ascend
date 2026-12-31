@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from typing import NamedTuple
@@ -223,6 +224,77 @@ def _hc_up_mix_kernel(
     tl.store(mixed_ptr + m[:, None] * HIDDEN + n[None, :], mixed.to(tl.bfloat16), mask=active)
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _hc_gate_mix_sum_kernel(
+    gate_ptr,
+    norm_ptr,
+    mixed_ptr,
+    rows,
+    STREAMS: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+) -> None:
+    """Persistently fuse sigmoid(gate) * norm reduction across HC streams."""
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    n_c = tl.cdiv(HIDDEN, BLOCK_N)
+    n_m = (rows + BLOCK_M - 1) // BLOCK_M
+    total = n_m * n_c
+    rm = tl.arange(0, BLOCK_M)[:, None]
+    cn = tl.arange(0, BLOCK_N)[None, :]
+    inv_s: tl.constexpr = 1.0 / STREAMS
+    width: tl.constexpr = STREAMS * HIDDEN
+    for tile in range(pid, total, num_pids):
+        pm = tile // n_c
+        pn = tile % n_c
+        r = pm * BLOCK_M + rm
+        c0 = pn * BLOCK_N + cn
+        mask = (r < rows) & (c0 < HIDDEN)
+        r64 = r.to(tl.int64)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        for s in tl.static_range(STREAMS):
+            off = r64 * width + s * HIDDEN + c0
+            g = tl.load(gate_ptr + off, mask=mask, other=0.0).to(tl.float32)
+            v = tl.load(norm_ptr + off, mask=mask, other=0.0).to(tl.float32)
+            acc += v * (inv_s * tl.sigmoid(g))
+        tl.store(mixed_ptr + r64 * HIDDEN + c0, acc.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit(do_not_specialize=["rows", "down_stride"])
+def _hc_down_act_inject_bm_kernel(
+    down_out_ptr,
+    activated_ptr,
+    inj_out_ptr,
+    rows,
+    down_stride,
+    RANK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    STREAMS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HAS_INJ: tl.constexpr,
+) -> None:
+    """Persistently apply 1/S scaling, SiLU activation, and 2*sigmoid injection."""
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    rm = tl.arange(0, BLOCK_M)[:, None]
+    r_cols = tl.arange(0, BLOCK_R)[None, :]
+    r_col_mask = r_cols < RANK
+    s_cols = tl.arange(0, STREAMS)[None, :]
+    inv_s: tl.constexpr = 1.0 / STREAMS
+    n_tiles = (rows + BLOCK_M - 1) // BLOCK_M
+    for tile in range(pid, n_tiles, num_pids):
+        r = tile * BLOCK_M + rm
+        rmask = r < rows
+        r64 = r.to(tl.int64)
+        f_mask = rmask & r_col_mask
+        f = tl.load(down_out_ptr + r64 * down_stride + r_cols, mask=f_mask, other=0.0).to(tl.float32) * inv_s
+        tl.store(activated_ptr + r64 * RANK + r_cols, (f * tl.sigmoid(f)).to(tl.bfloat16), mask=f_mask)
+        if HAS_INJ:
+            g = tl.load(down_out_ptr + r64 * down_stride + RANK + s_cols, mask=rmask, other=0.0).to(tl.float32) * inv_s
+            tl.store(inj_out_ptr + r64 * STREAMS + s_cols, (2.0 * tl.sigmoid(g)).to(tl.bfloat16), mask=rmask)
+
+
 def supports_combine_shape(rows: int, streams: int, hidden: int) -> bool:
     """Check structural invariants for the single-row prefill residual combine kernel."""
     return (
@@ -234,9 +306,80 @@ def supports_combine_shape(rows: int, streams: int, hidden: int) -> bool:
 
 
 def _projection_tile(hidden: int) -> tuple[int, int, int]:
-    # The validated hidden size and both tile widths are powers of two.
     block_m, block_n, block_k = PROJECTION_TILE
+    if hidden >= 256 and hidden % 256 == 0:
+        return block_m, 256, 256
     return block_m, min(block_n, hidden), min(block_k, hidden)
+
+
+_ASCENDC_COMBINE_NORM_AVAILABLE: bool | None = None
+_ASCENDC_SAFE_UB_BYTES = 192 * 1024 - 8 * 1024
+
+
+def _has_ascendc_combine_norm() -> bool:
+    global _ASCENDC_COMBINE_NORM_AVAILABLE
+    if _ASCENDC_COMBINE_NORM_AVAILABLE is not None:
+        return _ASCENDC_COMBINE_NORM_AVAILABLE
+    with contextlib.suppress(ImportError, OSError):
+        import vllm_ascend.vllm_ascend_C  # type: ignore[import-untyped]  # noqa: F401
+    _ASCENDC_COMBINE_NORM_AVAILABLE = hasattr(torch.ops, "_C_ascend") and hasattr(
+        torch.ops._C_ascend, "hc_prefill_combine_norm_bf16"
+    )
+    return _ASCENDC_COMBINE_NORM_AVAILABLE
+
+
+def _is_nd_format(tensor: torch.Tensor) -> bool:
+    import torch_npu
+
+    return bool(torch_npu.get_npu_format(tensor) == 2)
+
+
+def _ascendc_combine_norm_ub_bytes(streams: int, hidden: int) -> int:
+    return (4 * streams + 26) * hidden + 384 * streams + 2112
+
+
+def _vectorcore_grid(num_tiles: int) -> int:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+
+    init_device_properties_triton()
+    cores = get_vectorcore_num()
+    if cores <= 0:
+        cores = 48
+    return max(1, min(cores, num_tiles))
+
+
+def _ensure_nd_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+    import torch_npu
+
+    if torch_npu.get_npu_format(tensor) != 2:  # ACL_FORMAT_ND
+        tensor = torch_npu.npu_format_cast(tensor, 2)
+    return tensor.contiguous()
+
+
+def _supports_ascendc_mix_columns(
+    width: int,
+    hidden: int,
+    streams: int,
+    gamma_width: int,
+    down_shape: tuple[int, int],
+    up_shape: tuple[int, int],
+) -> bool:
+    """Check column geometry for the eager AscendC combine_norm + CANN down_proj path."""
+    down_cols, down_width = down_shape
+    up_width, rank = up_shape
+    gate_cols = down_cols - rank
+    valid_hidden = 64 <= hidden <= _MAX_HIDDEN and hidden % 64 == 0
+    valid_rank = 16 <= rank <= _MAX_RANK and (_valid_tile_dim(rank, _CUBE_ALIGN, _MAX_RANK) or rank % 64 == 0)
+    valid_gates = gate_cols == 0 or streams <= gate_cols <= _MAX_GATE_COLS
+    return (
+        _has_ascendc_combine_norm()
+        and _valid_tile_dim(streams, 1, _MAX_STREAMS)
+        and valid_hidden
+        and _ascendc_combine_norm_ub_bytes(streams, hidden) <= _ASCENDC_SAFE_UB_BYTES
+        and width == streams * hidden == gamma_width == down_width == up_width
+        and valid_rank
+        and valid_gates
+    )
 
 
 def supports_mix_columns(
@@ -407,7 +550,10 @@ def _launch_mix(
     down: torch.Tensor,
     up: torch.Tensor,
     eps: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    *,
+    nz_down: torch.Tensor | None = None,
+    nz_up: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Launch residual+RMSNorm, down projection, and on-chip gated up-mixing."""
     rows, width = residual.shape
     hidden = block_output.shape[1]
@@ -434,6 +580,94 @@ def _launch_mix(
 
         init_device_properties_triton()
         chunk = min(rows, get_aicore_num() * block_m)
+    if (
+        not recompute
+        and not capturing
+        and chunk == rows
+        and width > 0
+        and rows <= 2147483647 // width
+        and _supports_ascendc_mix_columns(width, hidden, streams, gamma.numel(), down.shape, up.shape)
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and injection.dtype == torch.bfloat16
+        and gamma.dtype == torch.float32
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection.is_contiguous()
+        and gamma.is_contiguous()
+        and _is_nd_format(residual)
+        and _is_nd_format(block_output)
+        and _is_nd_format(injection)
+        and _is_nd_format(gamma)
+    ):
+        combined, norm = torch.ops._C_ascend.hc_prefill_combine_norm_bf16(
+            residual, block_output, injection, gamma, float(eps)
+        )
+        valid_nz_down = (
+            nz_down is not None
+            and nz_down.ndim == 2
+            and nz_down.shape[0] >= down.shape[0]
+            and nz_down.shape[1] == down.shape[1]
+            and nz_down.dtype == down.dtype
+            and nz_down.device == down.device
+        )
+        down_weight = nz_down if valid_nz_down else down
+        down_out = _ensure_nd_contiguous(torch.nn.functional.linear(norm, down_weight))
+        activated = residual.new_empty((rows, rank))
+        next_injection = injection.new_empty((rows, streams if gate_cols else 0))
+        block_r = triton.next_power_of_2(rank)
+        act_tiles = triton.cdiv(rows, 16)
+        _hc_down_act_inject_bm_kernel[(_vectorcore_grid(act_tiles),)](
+            down_out,
+            activated,
+            next_injection if gate_cols else activated,
+            rows,
+            down_out.stride(0),
+            RANK=rank,
+            BLOCK_R=block_r,
+            STREAMS=streams,
+            BLOCK_M=16,
+            HAS_INJ=bool(gate_cols),
+        )
+        mixed = block_output.new_empty(block_output.shape)
+        if rank == block_r and hidden % block_n == 0:
+            row_tiles = triton.cdiv(rows, block_m)
+            _launch_mix_kernel(
+                launchers,
+                "up",
+                _hc_up_mix_kernel,
+                (row_tiles, hidden // block_n),
+                (activated, up, norm, None, None, mixed),
+                (rows, streams, hidden, rank, block_m, block_n),
+                True,
+            )
+        else:
+            valid_nz_up = (
+                nz_up is not None
+                and nz_up.ndim == 2
+                and nz_up.shape == up.shape
+                and nz_up.dtype == up.dtype
+                and nz_up.device == up.device
+            )
+            up_weight = nz_up if valid_nz_up else up
+            gate = _ensure_nd_contiguous(torch.nn.functional.linear(activated, up_weight))
+            sum_bn = min(hidden, 512 if hidden % 512 == 0 else (256 if hidden % 256 == 0 else 128))
+            sum_tiles = triton.cdiv(rows, 16) * triton.cdiv(hidden, sum_bn)
+            _hc_gate_mix_sum_kernel[(_vectorcore_grid(sum_tiles),)](
+                gate,
+                norm,
+                mixed,
+                rows,
+                STREAMS=streams,
+                HIDDEN=hidden,
+                BLOCK_M=16,
+                BLOCK_N=sum_bn,
+            )
+        return combined, mixed, next_injection
+
+    if not supports_mix_columns(width, hidden, streams, gamma.numel(), down.shape, up.shape):
+        return None
+
     combined = residual.new_empty(residual.shape)
     mixed = block_output.new_empty(block_output.shape)
     next_injection = injection.new_empty((rows, streams if gate_cols else 0))

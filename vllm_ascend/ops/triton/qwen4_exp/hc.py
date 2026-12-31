@@ -688,6 +688,8 @@ def _can_prepare_hc_prefill_mix(
     gamma: torch.Tensor,
     down: torch.Tensor,
     up: torch.Tensor,
+    *,
+    allow_ascendc_eager: bool = False,
 ) -> bool:
     """Check metadata only. Dynamo cannot query physical NPU formats on FakeTensors."""
     if gamma.ndim != 1 or gamma.dtype != torch.float32 or gamma.device != residual.device:
@@ -695,9 +697,15 @@ def _can_prepare_hc_prefill_mix(
     matrices = (residual, block_output, injection, down, up)
     if any(t.ndim != 2 or t.dtype != torch.bfloat16 or t.device != residual.device for t in matrices):
         return False
-    return hc_prefill.supports_mix_columns(
+    if hc_prefill.supports_mix_columns(
         residual.shape[1], block_output.shape[1], injection.shape[1], gamma.shape[0], down.shape, up.shape
-    )
+    ):
+        return True
+    if allow_ascendc_eager and hc_prefill.TUNING is not None and not hc_prefill.TUNING.recompute_norm:
+        return hc_prefill._supports_ascendc_mix_columns(
+            residual.shape[1], block_output.shape[1], injection.shape[1], gamma.shape[0], down.shape, up.shape
+        )
+    return False
 
 
 def try_hc_combine_mix(
@@ -710,6 +718,8 @@ def try_hc_combine_mix(
     eps: float = 1e-6,
     *,
     use_combine: bool = True,
+    nz_down: torch.Tensor | None = None,
+    nz_up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
     """Check static model inputs, leaving concrete row counts and formats to runtime."""
     if injection is None or gamma is None or residual.device.type != "npu" or not _hc_prefill_supported():
@@ -721,10 +731,11 @@ def try_hc_combine_mix(
     if torch.compiler.is_compiling():
         if not _can_prepare_hc_prefill_mix(*inputs):
             return None
-        dispatch = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix
+        result = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix(*inputs, float(eps))
+    elif nz_down is not None or nz_up is not None:
+        result = _try_hc_prefill(*inputs, float(eps), nz_down=nz_down, nz_up=nz_up)
     else:
-        dispatch = _try_hc_prefill
-    result = dispatch(*inputs, float(eps))
+        result = _try_hc_prefill(*inputs, float(eps))
     if result is None or use_combine:
         return result
     return result[0], result[1], None
@@ -738,20 +749,27 @@ def _try_hc_prefill(
     down: torch.Tensor,
     up: torch.Tensor,
     eps: float = 1e-6,
+    *,
+    nz_down: torch.Tensor | None = None,
+    nz_up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     if residual.ndim != 2 or up.ndim != 2:
         return None
     rows, width = residual.shape
+    is_capturing = getattr(getattr(torch, "npu", None), "is_current_stream_capturing", None)
+    capturing = bool(callable(is_capturing) and is_capturing())
     if (
         not hc_prefill.supports_mix_rows(rows, width, up.shape[1])
-        or not _can_prepare_hc_prefill_mix(residual, block_output, injection, gamma, down, up)
+        or not _can_prepare_hc_prefill_mix(
+            residual, block_output, injection, gamma, down, up, allow_ascendc_eager=not capturing
+        )
         or block_output.shape[0] != rows
         or injection.shape[0] != rows
         or not _has_prefill_layout(residual, block_output, injection, down, up, gamma)
         or any(is_internal_npu_format(t) for t in (down, up, gamma))
     ):
         return None
-    return hc_prefill._launch_mix(
+    launch_args = (
         _hc_dense_input(residual),
         _hc_dense_input(block_output),
         _hc_dense_input(injection),
@@ -760,6 +778,9 @@ def _try_hc_prefill(
         up,
         eps,
     )
+    if nz_down is not None or nz_up is not None:
+        return hc_prefill._launch_mix(*launch_args, nz_down=nz_down, nz_up=nz_up)
+    return hc_prefill._launch_mix(*launch_args)
 
 
 def _hc_combine_final(

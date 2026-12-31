@@ -136,6 +136,8 @@ class AscendTextGatedResidual(GatedResidual):
         self._textgr_up = None
         self._textgr_nz_down = None
         self._textgr_nz_up = None
+        self._prefill_nz_down = None
+        self._prefill_nz_up = None
 
     def prepare_textgr_weights(self) -> None:
         """Prepare immutable inference views after normal checkpoint loading."""
@@ -161,6 +163,8 @@ class AscendTextGatedResidual(GatedResidual):
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
+        self._prefill_nz_down = None
+        self._prefill_nz_up = None
         # Keep the up view for NZ preparation. The CANN and prefill paths
         # read live parameters so they never retain stale down/gate slices.
         self._textgr_up = self.input_mix_weight_up.weight.detach().contiguous()
@@ -202,6 +206,8 @@ class AscendTextGatedResidual(GatedResidual):
         # Preserve captured graph addresses when weights are reloaded.
         refill_derived(self, "_textgr_nz_down", nz_down)
         refill_derived(self, "_textgr_nz_up", nz_up)
+        self._prefill_nz_down = None
+        self._prefill_nz_up = None
         return True
 
     def _can_mix_textgr_nz(self, hidden_states: torch.Tensor) -> bool:
@@ -287,6 +293,85 @@ class AscendTextGatedResidual(GatedResidual):
             use_combine=self.use_combine,
         )
 
+    def _get_or_prepare_prefill_nz_weights(
+        self, rows: int | None = None
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return FRACTAL_NZ prefill weights on supported eager NPU paths, invalidating cleanly on reload."""
+        if torch.compiler.is_compiling() or _hc_decomposed_scope_active():
+            return None, None
+        from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
+
+        if hc_prefill.TUNING is None or hc_prefill.TUNING.recompute_norm or not hc_prefill._has_ascendc_combine_norm():
+            return None, None
+        from vllm_ascend.ops.triton.qwen4_exp import hc as hc_ops
+
+        if not hc_ops._hc_prefill_supported():
+            return None, None
+        raw_down = self._merged_textgr_down().detach()
+        rank = self.config.hc_lowrank
+        if rows is not None and not hc_prefill.supports_mix_rows(rows, raw_down.shape[1], rank):
+            return None, None
+        raw_up = self.input_mix_weight_up.weight.detach()
+        streams = self.hc_count
+        if streams <= 0 or raw_down.shape[1] % streams != 0:
+            return None, None
+        hidden = raw_down.shape[1] // streams
+        if not hc_prefill._supports_ascendc_mix_columns(
+            raw_down.shape[1], hidden, streams, raw_down.shape[1], raw_down.shape, raw_up.shape
+        ):
+            return None, None
+        nz_down = getattr(self, "_textgr_nz_down", None)
+        nz_up = getattr(self, "_textgr_nz_up", None)
+        if nz_down is None:
+            nz_down = getattr(self, "_prefill_nz_down", None)
+            if nz_down is None:
+                if (
+                    raw_down.dtype == torch.bfloat16
+                    and raw_down.device.type == "npu"
+                    and raw_down.ndim == 2
+                    and raw_down.shape[1] % 16 == 0
+                ):
+                    import torch_npu
+
+                    is_capturing = getattr(torch_npu.npu, "is_current_stream_capturing", None)
+                    if not (callable(is_capturing) and is_capturing()):
+                        pad_rows = (16 - (raw_down.shape[0] % 16)) % 16
+                        padded = (
+                            torch.nn.functional.pad(raw_down, (0, 0, 0, pad_rows))
+                            if pad_rows
+                            else raw_down.contiguous()
+                        )
+                        try:
+                            cand = torch_npu.npu_format_cast(padded.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                            if torch_npu.get_npu_format(cand) == ACL_FORMAT_FRACTAL_NZ:
+                                nz_down = cand
+                                self._prefill_nz_down = nz_down
+                        except RuntimeError:
+                            nz_down = None
+        # Only prepare prefill NZ up weight for non-power-of-two low-rank widths (e.g. Qwen3.8 rank=320).
+        if nz_up is None and (rank & (rank - 1)) != 0:
+            nz_up = getattr(self, "_prefill_nz_up", None)
+            if nz_up is None:
+                if (
+                    raw_up.dtype == torch.bfloat16
+                    and raw_up.device.type == "npu"
+                    and raw_up.ndim == 2
+                    and raw_up.shape[0] % 16 == 0
+                    and raw_up.shape[1] % 16 == 0
+                ):
+                    import torch_npu
+
+                    is_capturing = getattr(torch_npu.npu, "is_current_stream_capturing", None)
+                    if not (callable(is_capturing) and is_capturing()):
+                        try:
+                            cand = torch_npu.npu_format_cast(raw_up.contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                            if torch_npu.get_npu_format(cand) == ACL_FORMAT_FRACTAL_NZ:
+                                nz_up = cand
+                                self._prefill_nz_up = nz_up
+                        except RuntimeError:
+                            nz_up = None
+        return nz_down, nz_up
+
     def combine_and_mix(
         self,
         hidden_states: torch.Tensor,
@@ -297,6 +382,13 @@ class AscendTextGatedResidual(GatedResidual):
             return super().combine_and_mix(hidden_states, prev_block_output, prev_injection)
         inputs = (hidden_states, prev_block_output, prev_injection)
         if not self._can_mix_textgr_nz(hidden_states):
+            prepare_nz = getattr(self, "_get_or_prepare_prefill_nz_weights", None)
+            nz_down, nz_up = prepare_nz(hidden_states.shape[0]) if callable(prepare_nz) else (None, None)
+            nz_kwargs = {}
+            if nz_down is not None:
+                nz_kwargs["nz_down"] = nz_down
+            if nz_up is not None:
+                nz_kwargs["nz_up"] = nz_up
             outputs = try_hc_combine_mix(
                 *inputs,
                 self._textgr_gamma,
@@ -304,6 +396,7 @@ class AscendTextGatedResidual(GatedResidual):
                 self.input_mix_weight_up.weight,
                 self.config.rms_norm_eps,
                 use_combine=self.use_combine,
+                **nz_kwargs,
             )
             if outputs is not None:
                 return outputs

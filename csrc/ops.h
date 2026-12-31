@@ -88,4 +88,18 @@ namespace vllm_ascend {
         uint32_t slice_offset,
         uint32_t output_full_dim);
 
+void hc_prefill_combine_norm_bf16_impl(
+    void* stream,
+    uint32_t blockDim,
+    void* residual,
+    void* blockOut,
+    void* injection,
+    void* gamma,
+    void* combined,
+    void* normalized,
+    uint32_t rows,
+    uint32_t streams,
+    uint32_t hidden,
+    float eps);
+
 }
