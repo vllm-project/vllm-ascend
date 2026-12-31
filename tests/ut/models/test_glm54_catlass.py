@@ -3,6 +3,7 @@
 
 import sys
 import unittest
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from weakref import ref
@@ -10,8 +11,9 @@ from weakref import ref
 import torch
 from vllm.config import KVTransferConfig
 
+from tests.ut.model_executor.warmup.helpers import make_mock_vllm_config, make_registry
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
-from vllm_ascend.models.glm54 import catlass
+from vllm_ascend.models.glm54 import catlass, flashinfer
 from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAImpl
 from vllm_ascend.models.glm54.hisparse import make_two_bank_attention
 
@@ -297,23 +299,82 @@ class TestGlm54Catlass(unittest.TestCase):
 
     def test_producer_requires_both_catlass_operators(self):
         with (
-            patch("vllm_ascend.models.glm54.flashinfer.catlass_available", return_value=True),
             patch.object(catlass, "load_op", side_effect=lambda name: None if name.startswith("mixed") else Mock()),
             self.assertRaisesRegex(RuntimeError, "CATLASS"),
         ):
             catlass.resident_ops()
 
-    def test_missing_wheel_entry_leaves_other_pass_available(self):
+    def test_producer_warms_only_prefill_kernels(self):
+        registry = make_registry()
+        with (
+            patch.object(catlass, "load_op", return_value=Mock()),
+            patch.object(catlass._PAGED_WARMUP, "compile") as compile_kernel,
+        ):
+            with registry.activate():
+                catlass.resident_ops()
+                catlass.resident_ops()
+            registry.warmup()
+        self.assertEqual(
+            [call.args[0] for call in compile_kernel.call_args_list],
+            [
+                ("quant_sparse_flash_attention", (True, False, False, False)),
+                ("mixed_quant_sparse_flash_mla", (False,)),
+            ],
+        )
+
+    def test_qli_alone_installs_the_shared_compile_lock(self):
+        flashinfer.catlass_available.cache_clear()
+        flashinfer.load_qli.cache_clear()
+        self.addCleanup(flashinfer.catlass_available.cache_clear)
+        self.addCleanup(flashinfer.load_qli.cache_clear)
+        qli = Mock()
+        with (
+            patch.object(flashinfer, "get_current_hardware_profile"),
+            patch.object(flashinfer, "HAS_CATLASS", True),
+            patch.object(flashinfer, "ensure_catlass_compile_lock") as install_lock,
+            patch.dict(
+                sys.modules,
+                {
+                    "flashinfer.config": SimpleNamespace(jit_disabled=lambda: False),
+                    "catlass.tla": SimpleNamespace(),
+                    "flashinfer.attention": SimpleNamespace(quant_lightning_indexer=qli),
+                },
+            ),
+        ):
+            self.assertIs(flashinfer.load_qli(), qli)
+            self.assertTrue(flashinfer.catlass_available())
+            install_lock.assert_called_once_with()
+
+    def test_missing_compile_hooks_disable_catlass(self):
+        flashinfer.catlass_available.cache_clear()
+        self.addCleanup(flashinfer.catlass_available.cache_clear)
+        with (
+            patch.object(flashinfer, "get_current_hardware_profile"),
+            patch.object(flashinfer, "HAS_CATLASS", True),
+            patch.dict(
+                sys.modules,
+                {
+                    "flashinfer.config": SimpleNamespace(jit_disabled=lambda: False),
+                    "catlass.tla": SimpleNamespace(),
+                    "catlass.execution": SimpleNamespace(_compile_kernel=Mock()),
+                },
+            ),
+        ):
+            self.assertFalse(flashinfer.catlass_available())
+
+    @patch.object(flashinfer, "catlass_available")
+    def test_missing_wheel_entry_leaves_other_pass_available(self, available):
         qsfa = Mock()
         wheel = SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=qsfa))
         catlass.load_op.cache_clear()
         self.addCleanup(catlass.load_op.cache_clear)
-        with patch.dict(sys.modules, {"flashinfer": wheel, "catlass.tla": None}):
-            self.assertIsNone(catlass.load_op("quant_sparse_flash_attention"))
-        catlass.load_op.cache_clear()
-        with patch.dict(sys.modules, {"flashinfer": wheel, "catlass.tla": Mock()}):
-            self.assertIsNone(catlass.load_op("mixed_quant_sparse_flash_mla"))
-            self.assertIs(catlass.load_op("quant_sparse_flash_attention"), qsfa)
+        with patch.dict(sys.modules, {"flashinfer": wheel}):
+            available.return_value = False
+            self.assertIsNone(catlass.load_op(flashinfer.QSFA))
+            catlass.load_op.cache_clear()
+            available.return_value = True
+            self.assertIsNone(catlass.load_op(flashinfer.QSMLA))
+            self.assertIs(catlass.load_op(flashinfer.QSFA), qsfa)
 
     def test_fp8_loads_available_operators_independently(self):
         def build():
@@ -325,13 +386,8 @@ class TestGlm54Catlass(unittest.TestCase):
 
         with (
             patch("vllm_ascend.models.glm54.attention._Glm54SFAMixin.__init__", return_value=None),
-            patch("vllm_ascend.device.hardware_profile.get_current_hardware_profile") as profile,
             patch.object(catlass, "load_op") as load,
         ):
-            profile.return_value.supports.return_value = False
-            build()
-            load.assert_not_called()
-            profile.return_value.supports.return_value = True
             qsfa, csa, gather = Mock(), Mock(), Mock()
             for first, later, fused in [
                 (qsfa, csa, gather),
@@ -344,10 +400,102 @@ class TestGlm54Catlass(unittest.TestCase):
                     "mixed_quant_sparse_flash_mla": later,
                     "mixed_qsfa_gather": fused,
                 }.get
-                impl = build()
+                registry = make_registry()
+                with registry.activate():
+                    impl = build()
+                    build()
+                self.assertEqual(len(registry), sum(op is not None for op in (first, later, fused)))
                 self.assertIs(impl._qsfa_op, first)
                 self.assertIs(impl._qsmla_csa_op, later)
                 self.assertIs(impl._qsfa_gather.gather_qsfa_kernel if impl._qsfa_gather else None, fused)
+
+    def test_paged_warmup_prepares_flashinfer_caches_without_launching(self):
+        registry = make_registry()
+        launch = Mock()
+        lock = Lock()
+
+        def prepare(op, kernel, tensors, scalars, constants, arch, scalar_types):
+            self.assertTrue(lock.locked())
+            self.assertEqual(op, f"glm_v5.{kernel}")
+            self.assertEqual(len(scalars), len(scalar_types))
+            return launch, False
+
+        launcher = SimpleNamespace(launch_attention=Mock(), _prepare=Mock(side_effect=prepare), _compile_lock=lock)
+        base = SimpleNamespace(NPU_ARCH="3510")
+        qsfa = SimpleNamespace(_cache={}, base=base, _SCALARS=(float, int), online_attention_kernel=flashinfer.QSFA)
+        qsmla = SimpleNamespace(_cache={}, base=base, _SCALARS=(float, int), csa_attention_kernel=flashinfer.QSMLA)
+        modules = {
+            f"{flashinfer.GLM_DSL_MODULE}.{flashinfer.QSFA}.kernels": qsfa,
+            f"{flashinfer.GLM_DSL_MODULE}.{flashinfer.QSMLA}.kernels": qsmla,
+            f"{flashinfer.GLM_DSL_MODULE}.{flashinfer.QSFA}.qsfa_launch": launcher,
+        }
+        with (
+            patch.object(catlass, "load_op", return_value=Mock()),
+            patch.object(flashinfer, "import_module", side_effect=modules.__getitem__),
+            patch.object(torch.npu, "current_device", return_value="cpu"),
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+            patch.object(catlass, "_PAGED_WARMUP", catlass._PagedAttentionWarmup()),
+        ):
+            with registry.activate():
+                catlass.load_attention_ops(enable_gather=False)
+            launcher._prepare.assert_not_called()
+            registry.warmup()
+            registry.warmup()
+        self.assertEqual(launcher._prepare.call_count, 3)
+        self.assertEqual({key[2] for key in qsfa._cache}, {(False, False, False, False), (True, False, False, False)})
+        self.assertEqual([key[2] for key in qsmla._cache], [(False,)])
+        launcher.launch_attention.assert_not_called()
+        launch.assert_not_called()
+
+    def test_paged_warmup_skips_unavailable_flashinfer_kernels(self):
+        for error in (ModuleNotFoundError, OSError):
+            with (
+                self.subTest(error=error),
+                patch.object(flashinfer, "import_module", side_effect=error) as load,
+                patch.object(torch.npu, "current_device") as device,
+            ):
+                self.assertIsNone(flashinfer.prepare_paged_attention(flashinfer.QSFA, (True, False, False, False)))
+                load.assert_called_once_with(f"{flashinfer.GLM_DSL_MODULE}.{flashinfer.QSFA}.kernels")
+                device.assert_not_called()
+
+    def test_paged_warmup_supports_legacy_launch_args(self):
+        kernels = SimpleNamespace(
+            _cache={}, base=SimpleNamespace(NPU_ARCH="3510"), _SCALARS=(float,), online_attention_kernel=object()
+        )
+        launcher = SimpleNamespace(launch_args=Mock())
+        with (
+            patch.object(flashinfer, "import_module", side_effect=[kernels, launcher]),
+            patch.object(torch.npu, "current_device", return_value="cpu"),
+        ):
+            flashinfer.prepare_paged_attention(flashinfer.QSFA, (True, False, False, False))
+        self.assertIs(launcher.launch_args.call_args.args[0], kernels._cache)
+        launcher.launch_args.return_value.assert_not_called()
+
+    def test_gather_warmup_only_compiles_reachable_wave_counts(self):
+        config = make_mock_vllm_config(max_num_seqs=64)
+        registry = make_registry(config)
+        compiled = []
+
+        def gather(q, *args, compile_only=False, **kwargs):
+            self.assertTrue(compile_only)
+            self.assertTrue(kwargs["decode_batch"])
+            self.assertEqual(kwargs["miss_counts"].shape, (len(q),))
+            compiled.append(len(q))
+
+        with (
+            patch.object(catlass, "load_op", side_effect=lambda name: gather if name == "mixed_qsfa_gather" else None),
+            patch.object(torch.npu, "current_device", return_value="cpu"),
+            patch.object(torch.npu, "is_current_stream_capturing", return_value=False),
+            patch.object(torch.npu, "get_device_properties", return_value=SimpleNamespace(cube_core_num=32)),
+            patch.object(catlass, "_GATHER_WARMUP", catlass._GatherWarmup()),
+        ):
+            with registry.activate():
+                catlass.load_attention_ops(enable_gather=True)
+            for capture_rows, expected in [(None, [1, 2, 33]), (128, [1, 2, 33, 65])]:
+                config.compilation_config.max_cudagraph_capture_size = capture_rows
+                compiled.clear()
+                registry.warmup()
+                self.assertEqual(compiled, expected)
 
     @patch.object(catlass, "_supported_query", return_value=True)
     def test_paged_prefill_skips_decode_prefix(self, _):

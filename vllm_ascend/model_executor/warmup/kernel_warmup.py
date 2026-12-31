@@ -15,7 +15,7 @@
 #
 """JIT kernel warmup orchestration on Ascend NPU.
 
-Kernels register themselves declaratively (Ascend Triton or TileLang
+Kernels register themselves declaratively (Ascend Triton, TileLang or CATLASS
 wrappers) into the upstream ``JitWarmupRegistry`` during model runner
 construction; this module expands those registrations and compiles every
 kernel/key pair once, before ACL graph capture.
@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
+from vllm_ascend.ops.catlass import HAS_CATLASS
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 
 if TYPE_CHECKING:
@@ -192,6 +193,12 @@ def _prune_unlaunchable_registrations(registry) -> int:
         from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 
         supported_types += (AscendTileLangJitKernel,)
+
+    if HAS_CATLASS:
+        from vllm_ascend.ops.catlass.ascend_jit_warmup import AscendCatlassJitKernel
+
+        supported_types += (AscendCatlassJitKernel,)
+
     pruned = [kernel for kernel in registry._registrations if not isinstance(kernel, supported_types)]
     for kernel in pruned:
         del registry._registrations[kernel]
