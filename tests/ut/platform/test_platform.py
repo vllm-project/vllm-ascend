@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     adjust_dcp_kv_cache_interleave_size,
     validate_dcp_kv_interleave,
 )
+from vllm_ascend.core.history_req_lens_scheduler import HistoryReqLensAsyncScheduler, HistoryReqLensScheduler
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstAsyncScheduler, ShortRequestFirstScheduler
@@ -1361,6 +1362,7 @@ class TestNPUPlatform(TestBase):
         mock_ascend_config.enable_shared_expert_dp = False
         mock_ascend_config.scheduler_config.short_request_first_config.enabled = False
         mock_ascend_config.scheduler_config.dyntra_lb_config.enabled = False
+        mock_ascend_config.scheduler_config.history_req_lens_config.enabled = False
         mock_ascend_config.scheduler_config.decoder_append_prefill_enable = False
         mock_ascend_config.update_compile_ranges_split_points = MagicMock()
         return mock_ascend_config
@@ -2992,6 +2994,110 @@ class TestNPUPlatform(TestBase):
                 self.assertTrue(ascend_config.scheduler_config.short_request_first_config.enabled)
                 self.assertEqual(vllm_config.scheduler_config.scheduler_cls, expected_scheduler_cls)
                 self.assertIn("recompute_scheduler_enable is ignored", mock_warning.call_args.args[0])
+
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    @patch("vllm_ascend.ascend_config.init_ascend_config")
+    def test_check_and_update_config_history_req_lens_selects_scheduler(
+        self, mock_init_ascend, mock_soc_version, mock_auto_detect
+    ):
+        from vllm_ascend import platform
+
+        importlib.reload(platform)
+        self.platform = platform.NPUPlatform()
+        for async_scheduling, default_cls, history_cls in (
+            (False, Scheduler, HistoryReqLensScheduler),
+            (True, AsyncScheduler, HistoryReqLensAsyncScheduler),
+        ):
+            expected_scheduler_cls = f"{history_cls.__module__}.{history_cls.__qualname__}"
+            default_path = f"{default_cls.__module__}.{default_cls.__qualname__}"
+            for scheduler_cls in (None, default_path, default_cls, expected_scheduler_cls, history_cls):
+                with self.subTest(async_scheduling=async_scheduling, scheduler_cls=scheduler_cls):
+                    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+                    ascend_config.scheduler_config.history_req_lens_config.enabled = True
+                    mock_init_ascend.return_value = ascend_config
+                    vllm_config = TestNPUPlatform.mock_vllm_config()
+                    vllm_config.scheduler_config.policy = "fcfs"
+                    vllm_config.scheduler_config.async_scheduling = async_scheduling
+                    vllm_config.scheduler_config.scheduler_cls = scheduler_cls
+                    vllm_config.kv_transfer_config = None
+
+                    with patch.object(platform, "_fix_incompatible_config"):
+                        self.platform.check_and_update_config(vllm_config)
+                        self.platform.check_and_update_config(vllm_config)
+
+                    self.assertEqual(vllm_config.scheduler_config.scheduler_cls, expected_scheduler_cls)
+
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    @patch("vllm_ascend.ascend_config.init_ascend_config")
+    def test_check_and_update_config_history_req_lens_rejects_custom_scheduler_without_overwriting(
+        self, mock_init_ascend, mock_soc_version, mock_auto_detect
+    ):
+        from vllm_ascend import platform
+
+        class CustomScheduler:
+            pass
+
+        importlib.reload(platform)
+        self.platform = platform.NPUPlatform()
+        for scheduler_cls in ("custom.CustomScheduler", CustomScheduler):
+            for async_scheduling, enabled in product((False, True), repeat=2):
+                with self.subTest(scheduler_cls=scheduler_cls, async_scheduling=async_scheduling, enabled=enabled):
+                    ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+                    ascend_config.scheduler_config.history_req_lens_config.enabled = enabled
+                    mock_init_ascend.return_value = ascend_config
+                    vllm_config = TestNPUPlatform.mock_vllm_config()
+                    vllm_config.scheduler_config.policy = "fcfs"
+                    vllm_config.scheduler_config.async_scheduling = async_scheduling
+                    vllm_config.scheduler_config.scheduler_cls = scheduler_cls
+                    vllm_config.kv_transfer_config = None
+
+                    with patch.object(platform, "_fix_incompatible_config"):
+                        if enabled:
+                            with pytest.raises(ValueError, match="HistoryReqLens.*custom scheduler_cls"):
+                                self.platform.check_and_update_config(vllm_config)
+                        else:
+                            self.platform.check_and_update_config(vllm_config)
+
+                    self.assertIs(vllm_config.scheduler_config.scheduler_cls, scheduler_cls)
+
+    @patch("vllm_ascend.quantization.utils.maybe_auto_detect_quantization")
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A3),
+    )
+    @patch("vllm_ascend.ascend_config.init_ascend_config")
+    def test_check_and_update_config_history_req_lens_rejects_diffusion_config(
+        self, mock_init_ascend, mock_soc_version, mock_auto_detect
+    ):
+        from vllm_ascend import platform
+
+        importlib.reload(platform)
+        self.platform = platform.NPUPlatform()
+        for async_scheduling, enabled in product((False, True), repeat=2):
+            with self.subTest(async_scheduling=async_scheduling, enabled=enabled):
+                ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
+                ascend_config.scheduler_config.history_req_lens_config.enabled = enabled
+                mock_init_ascend.return_value = ascend_config
+                vllm_config = TestNPUPlatform.mock_vllm_config()
+                vllm_config.scheduler_config.policy = "fcfs"
+                vllm_config.scheduler_config.async_scheduling = async_scheduling
+                vllm_config.diffusion_config = SimpleNamespace()
+                vllm_config.kv_transfer_config = None
+
+                with patch.object(platform, "_fix_incompatible_config"):
+                    if enabled:
+                        with pytest.raises(ValueError, match="HistoryReqLens.*diffusion_config"):
+                            self.platform.check_and_update_config(vllm_config)
+                    else:
+                        self.platform.check_and_update_config(vllm_config)
 
     def test_validate_kv_load_failure_policy_rejects_hybrid_recompute(self):
         vllm_config = TestNPUPlatform.mock_vllm_config()
