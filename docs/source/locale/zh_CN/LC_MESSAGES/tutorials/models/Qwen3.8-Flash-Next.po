@@ -46,7 +46,7 @@ msgid "### 5.1 Single-Node Online Deployment"
 msgstr "### 5.1 单节点在线部署"
 
 msgid "=== \"A3 series\""
-msgstr "=== \"A3系列产品\""
+msgstr "=== \"Atlas A3系列产品\""
 
 msgid "## 6 Functional Verification"
 msgstr "## 6 功能验证"
