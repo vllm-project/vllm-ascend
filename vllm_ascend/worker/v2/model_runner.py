@@ -106,7 +106,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
-from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -150,6 +149,7 @@ from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
@@ -355,10 +355,11 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
-        from vllm_ascend.lora.utils import finalize_mla_lora
+        from vllm_ascend.lora.utils import finalize_mla_lora, prepare_model_for_lora
 
+        prepare_model_for_lora(model)
         model = super().load_lora_model(model, vllm_config, device)
-        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None, lora_manager=self.lora_manager)
         return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -470,7 +471,21 @@ class NPUModelRunner(GPUModelRunner):
             mirror.join_pending()
         return output
 
+    @torch.inference_mode()
     def pool(self):
+        state = self.execute_model_state
+        if state is not None and self.pcp_manager is not None:
+            # TODO: Remove this adaptation when upstream pool() handles PCP.
+            # It counts local rows, so supply the global batch on every stage
+            # and restore token order only where the pooler runs.
+            hidden_states = state.hidden_states
+            if self.is_last_pp_rank:
+                assert hidden_states is not None
+                hidden_states = self.pcp_manager.restore_hidden_states(hidden_states)
+            self.execute_model_state = state._replace(
+                input_batch=self.pcp_manager.global_batch, hidden_states=hidden_states
+            )
+
         output = super().pool()
         # Pooling models never go through sample_tokens() in the v2
         # architecture: the worker calls pool() directly, and the engine skips
@@ -933,13 +948,8 @@ class NPUModelRunner(GPUModelRunner):
             self.model.compute_logits(self.execute_model_state.hidden_states[dummy_indices])
         self.kvpp.complete_forward()
 
-        if dump_forward:
-            if dummy_run:
-                self._finalize_dump_data(dump=False)
-            elif isinstance(output, IntermediateTensors) and self.is_pooling_model:
-                # Non-last pooling ranks do not reach pool(). Decoding ranks
-                # finalize after sample_tokens(), including non-last PP ranks.
-                self._finalize_dump_data()
+        if dump_forward and dummy_run:
+            self._finalize_dump_data(dump=False)
 
         return output
 
@@ -1621,7 +1631,11 @@ class NPUModelRunner(GPUModelRunner):
                     and spec is not None
                     and spec.method == "dflash"
                     and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and bool(
+                        {"DFlash2DraftModel", "LiLiCorrDraftModel"}.intersection(
+                            spec.draft_model_config.architectures or ()
+                        )
+                    )
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )

@@ -402,7 +402,7 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
             self.skipTest("Per-layer QKV groups require vLLM #71466")
         from vllm.config import ParallelGroup
 
-        with patch("vllm.distributed.get_tp_group_override", return_value=None) as override:
+        with patch("vllm_ascend.ops.linear.get_tp_group_override", return_value=None) as override:
             qkv = AscendQKVParallelLinear(8, 2, 4, bias=False, parallel_group=ParallelGroup.Q_PROJ)
             override.assert_called_once_with(ParallelGroup.Q_PROJ)
             self.assertEqual(qkv.num_heads * qkv.tp_size, 4)

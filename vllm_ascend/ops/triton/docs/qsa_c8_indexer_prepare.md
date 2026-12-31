@@ -24,7 +24,7 @@
 
 - **Algorithm flow**:
   1. `_qsa_qli_query_kernel` tiles `num_live_tokens` by `BM_IQ = min(4, max(1, 16 // PADDED_HEADS))` across persistent AIV programs, optionally applying RMSNorm + MRoPE (`APPLY_NORM_ROPE = True`) or quantizing pre-normalized `prepare_qli_query` inputs directly (`APPLY_NORM_ROPE = False`), and padding `INT8` codes, `FP16` scales, and `FP16` score weights when `index_num_q_heads < PADDED_HEADS`.
-  2. `_qsa_idx_k_compress_kernel` dispatches `BG_K = 8` vectorized 8-group tiles on dense prefill pages (`COMP_DENSE_TOK = True`, `num_work >= 32` and `num_work >= 2 * num_requests`) for interior request groups (`work_in_request >= 1`) and `BG_K = 1` per-request parallel work items on decode, boundary groups (`work_in_request == 0`), or padded FP8 intra-page token strides (`COMP_DENSE_TOK = False`), committing the retained `min(query_len, state_size)` raw keys and 3D MRoPE coordinates to `compressor_state_cache` / `rope_position_cache` on `work_in_request == 0` after `tl.debug_barrier()`.
+  2. `_qsa_idx_k_compress_kernel` tiles `num_live_tokens` directly using `token_to_req` and `query_start_loc` (no `k_work_metadata` required): it dispatches `BG_K = 8` vectorized 8-group (`32`-token) tiles on dense prefill pages (`COMP_DENSE_TOK = True`, `num_live_tokens >= 128` and `num_live_tokens >= 8 * num_requests`) for interior tiles (`t0 >= qs + 4` and `t0 + 32 <= qe`) and `BG_K = 1` per-token parallel dispatch on decode, boundary tiles, or padded FP8 intra-page token strides (`COMP_DENSE_TOK = False`), committing the retained `min(query_len, state_size)` raw keys and 3D MRoPE coordinates to `compressor_state_cache` / `rope_position_cache` on each request's unique commit row `min(first_erow, qe - 1)` after `tl.debug_barrier()`.
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products (`INT8` C8 `[P, 32, 1, 132]` planar compressed-key pages and `FP8_E4M3` separate-scale pages, including padded intra-page FP8 token strides and strided weights/projections/metadata), supporting eager and `NPUGraph` execution. Contract violations raise `ValueError` deterministically without operator-level fallback branches.
 
 ## Parameters
@@ -41,7 +41,7 @@
 | `raw_slots`, `compressed_slots` | Input | Ring-cache and compressed-page slot mappings `[num_live_tokens]` | `int32` / `int64` | 1D |
 | `query_start_loc` | Input | Cumulative request query offsets `[num_reqs + 1]` | `int32` / `int64` | 1D |
 | `logical_positions` | Input | Per-token logical sequence positions `[num_live_tokens]` | `int32` / `int64` | 1D |
-| `k_work_metadata` | Input | `(request_idx, work_in_request)` pairs `[num_k_work, 2]` | `int32` / `int64` | 2D |
+| `token_to_req` | Input | Per-token request index mapping `[num_live_tokens]` | `int32` / `int64` | 1D |
 | `compressed_cache` | Input/Output | Paged compressed-key cache (`[P, 32, 1, 132]` planar `int8` or `[P, page, 1, 128]` `fp8_e4m3fn` with arbitrary `stride(1)`) | `int8` / `fp8_e4m3fn` | Paged 4D (`stride(-1) == 1`) |
 | `num_live_tokens` | Attribute | Active token count (`0 < num_live_tokens <= index_qk.shape[0]`) | `int` | Scalar |
 | `index_num_q_heads`, `index_head_size` | Attribute | Local Indexer query heads (`1..64`) and head width (`128`) | `int` | Scalar |
@@ -53,8 +53,8 @@
 
 ## Constraints
 
-- Requires `index_head_size == 128`, `rope_dim == 64`, `compress_ratio == 4`, `0 < index_num_q_heads <= 64`, `compressor_state_cache.shape[1] >= 3`, and non-empty `k_work_metadata`; INT8 C8 planar `[P, 32, 1, 132]` pages require `stride(1) == 132`, whereas FP8 `[P, page, 1, 128]` pages support arbitrary intra-page `stride(1)` natively via `s_comp_tok`. Invalid contracts raise `ValueError`.
-- Cross-core WAR safety on `compressor_state_cache` / `rope_position_cache`: within any request chunk `[chunk_start, chunk_end]`, only `work_in_request == 0` reads historical ring entries and commits the retained tail `min(query_len, state_size)` entries after `tl.debug_barrier()`.
+- Requires `index_head_size == 128`, `rope_dim == 64`, `compress_ratio == 4`, `0 < index_num_q_heads <= 64`, and `compressor_state_cache.shape[1] >= 3`; INT8 C8 planar `[P, 32, 1, 132]` pages require `stride(1) == 132`, whereas FP8 `[P, page, 1, 128]` pages support arbitrary intra-page `stride(1)` natively via `s_comp_tok`. Invalid contracts raise `ValueError`.
+- Cross-core WAR safety on `compressor_state_cache` / `rope_position_cache`: within any request chunk `[qs, qe)`, only the request's unique commit row `min(first_erow, qe - 1)` can read historical ring entries and commit the retained tail `min(query_len, state_size)` entries after `tl.debug_barrier()`.
 - All dynamic token/work/request counts, pool capacities, and tensor strides are marked `do_not_specialize=(...)`.
 - Upstream override registration: N/A (Ascend QSA Indexer model-layer operator).
 
@@ -68,5 +68,5 @@
 `qli_codes`, `qli_scales`, `qli_weights`, `compressor_state_cache`, and `rope_position_cache` match the unfused reference chain bit-for-bit (`torch.equal`), and `compressed_cache` matches within `rtol=1e-6, atol=1e-7` on FP16 scales and `<= 1` INT8 code step across `2` and `4` index query heads, small/decode and tiled (`T > 256`) batches, strided views, and padded FP8 intra-page token strides.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
 ```

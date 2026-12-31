@@ -269,5 +269,5 @@ graph, connector, and distributed configuration claimed as supported.
 Representative NPU commands are:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mamba_state_index.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_state_index.py
 ```

@@ -42,6 +42,7 @@ def qsa_gbsa_attention(
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
     saved_row_lengths: bool = False,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
@@ -73,8 +74,10 @@ def qsa_gbsa_attention(
     if p_scale is not None:
         if k_scale is not None and k_scale.ndim == 4 and k_scale.shape[-1] == 1:
             k_scale = k_scale.squeeze(-1)
-        if query.dtype != torch.bfloat16 or key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
-            raise ValueError("QSA INT8 GBSA requires BF16 query and INT8 K/V cache")
+        if query.dtype not in (torch.float16, torch.bfloat16) or output.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("QSA INT8 GBSA requires FP16/BF16 query and output")
+        if key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
+            raise ValueError("QSA INT8 GBSA requires INT8 K/V cache")
         if (
             k_scale is None
             or k_scale.shape != (key_cache.shape[0], num_kv_heads, GBSA_PAGE_SIZE)
@@ -217,7 +220,7 @@ def qsa_gbsa_attention(
         is_consistent_topk=False,
     )
     if is_int8:
-        q_input, q_scale = quantize_qsa_query(query)
+        q_input, q_scale = prequantized_c8_query if prequantized_c8_query is not None else quantize_qsa_query(query)
     else:
         q_input = query.contiguous()
     metadata = prepared_metadata
@@ -292,6 +295,7 @@ def qsa_int8_c8_attention(
     p_scale: torch.Tensor,
     *,
     key_scales: torch.Tensor,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     prefill_kv_length: int | None = None,
     layer: object = None,
     attn_metadata: object = None,
@@ -361,6 +365,7 @@ def qsa_int8_c8_attention(
         query_start_loc=cu_q,
         max_query_len=max_q,
         saved_row_lengths=saved_row_lengths,
+        prequantized_c8_query=prequantized_c8_query,
         k_scale=key_scales,
         v_scale=v_scale,
         p_scale=p_scale,
