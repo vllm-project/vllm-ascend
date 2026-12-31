@@ -15,9 +15,12 @@
 # This file is a part of the vllm-ascend project.
 
 
+from functools import lru_cache
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.utils import maybe_disable_graph_partition
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
@@ -44,6 +47,28 @@ def maybe_record_event() -> torch.npu.Event | None:
     if overlap:
         return torch.npu.current_stream().record_event()
     return None
+
+
+def _swiglu_limit_native(hidden_states: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
+    """Clamped SwiGLU as a pure formula; unlike the eager path, the input is not mutated."""
+    gate, up = hidden_states.chunk(2, dim=-1)
+    gate = torch.clamp(gate, max=swiglu_limit)
+    up = torch.clamp(up, min=-swiglu_limit, max=swiglu_limit)
+    return torch.nn.functional.silu(gate) * up
+
+
+@lru_cache(maxsize=1)
+def _get_compiled_swiglu_limit():
+    """Compile the clamped-SwiGLU formula once per process.
+
+    The cached callable only holds the torch.compile wrapper; compilation and
+    autotuning happen on its first call. The cache is process-global and never
+    invalidated because the compile options are fixed; worker processes each
+    build their own. lru_cache provides the thread-safety for concurrent access.
+    """
+    options = maybe_disable_graph_partition("inductor")
+    options["npu_backend"] = "triton_experimental"
+    return torch.compile(_swiglu_limit_native, dynamic=True, backend="inductor", options=options)
 
 
 def apply_moe_mlp(
@@ -115,10 +140,9 @@ def _unified_apply_activation(
         hidden_states = hidden_states.relu().square_()
     else:
         if mlp_compute_input.swiglu_limit > 0:
-            gate, up = hidden_states.chunk(2, dim=-1)
-            gate.clamp_(max=mlp_compute_input.swiglu_limit)
-            up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)
-        hidden_states = torch_npu.npu_swiglu(hidden_states)
+            hidden_states = _get_compiled_swiglu_limit()(hidden_states, mlp_compute_input.swiglu_limit)
+        else:
+            hidden_states = torch_npu.npu_swiglu(hidden_states)
 
     return hidden_states
 

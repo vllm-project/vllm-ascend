@@ -175,6 +175,9 @@ runner_mapping:
     default: a5-1
   tests/e2e/pull_request/one_card/test_tilelang_integration\.py$:
     default: a5-1
+  # The compiled clamped-SwiGLU regression targets the Ascend 950 backend.
+  tests/e2e/pull_request/one_card/test_glm5next_swiglu_limit_compile\.py$:
+    default: a5-1
   # FP8 MLA decode layout operators require Ascend 950.
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5\.py$:
     default: a5-1

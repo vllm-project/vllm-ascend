@@ -1,0 +1,4 @@
+pr: 29058
+entries:
+  - category: feature
+    text: Clamped SwiGLU activations are now compiled with the `triton_experimental` backend, fusing clamp, SiLU, and multiplication into one kernel.

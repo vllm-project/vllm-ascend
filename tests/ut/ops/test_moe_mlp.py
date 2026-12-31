@@ -10,7 +10,7 @@ from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
-from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation, apply_moe_mlp
+from vllm_ascend.ops.fused_moe.moe_mlp import _swiglu_limit_native, _unified_apply_activation, apply_moe_mlp
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8 import AscendW4A8DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
@@ -629,13 +629,61 @@ class TestUnifiedApplyActivation(unittest.TestCase):
         self.assertEqual(out, "out")
         mock_act.assert_called_once_with("x")
 
-    def test_silu_clamped_when_limit_set(self):
+    def test_silu_clamped_formula(self):
         x = torch.randn(4, 8)
-        with patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act:
-            _unified_apply_activation(_mlp_compute_input(swiglu_limit=2.0), x.clone(), self._quant_method())
-        gate, up = mock_act.call_args.args[0].chunk(2, dim=-1)
-        self.assertLessEqual(gate.max().item(), 2.0)
-        self.assertLessEqual(up.abs().max().item(), 2.0)
+        out = _swiglu_limit_native(x.clone(), 2.0)
+        gate, up = x.chunk(2, dim=-1)
+        expected = torch.nn.functional.silu(gate.clamp(max=2.0)) * up.clamp(min=-2.0, max=2.0)
+        self.assertTrue(torch.equal(out, expected))
+
+    def test_silu_limit_compile_uses_compiled_path(self):
+        x = torch.randn(4, 8)
+        compiled = MagicMock(return_value="out")
+        with (
+            patch(f"{MOE_MLP}._get_compiled_swiglu_limit", return_value=compiled) as mock_get,
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", create=True) as mock_act,
+        ):
+            out = _unified_apply_activation(_mlp_compute_input(swiglu_limit=2.0), x, self._quant_method())
+        self.assertEqual(out, "out")
+        mock_get.assert_called_once_with()
+        compiled.assert_called_once_with(x, 2.0)
+        mock_act.assert_not_called()
+
+    def test_silu_limit_compile_skipped_without_limit(self):
+        with (
+            patch(f"{MOE_MLP}._get_compiled_swiglu_limit") as mock_get,
+            patch(f"{MOE_MLP}.torch_npu.npu_swiglu", return_value="out", create=True) as mock_act,
+        ):
+            out = _unified_apply_activation(_mlp_compute_input(), "x", self._quant_method())
+        self.assertEqual(out, "out")
+        mock_get.assert_not_called()
+        mock_act.assert_called_once_with("x")
+
+    def test_silu_limit_compile_skipped_for_other_activation(self):
+        with (
+            patch(f"{MOE_MLP}._get_compiled_swiglu_limit") as mock_get,
+        ):
+            _unified_apply_activation(
+                _mlp_compute_input(activation=MoEActivation.GELU, swiglu_limit=2.0),
+                torch.randn(4, 8),
+                self._quant_method(),
+            )
+        mock_get.assert_not_called()
+
+    def test_swiglu_limit_native_matches_reference_and_preserves_input(self):
+        limit = 2.0
+        x = torch.tensor(
+            [
+                [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 0.5],
+                [3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -0.5],
+            ]
+        )
+        original = x.clone()
+        out = _swiglu_limit_native(x, limit)
+        gate, up = original.chunk(2, dim=-1)
+        expected = torch.nn.functional.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
+        self.assertTrue(torch.equal(out, expected))
+        self.assertTrue(torch.equal(x, original))
 
     def test_swigluoai_uses_oai_forward(self):
         with patch(f"{MOE_MLP}.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="out") as mock_act:
