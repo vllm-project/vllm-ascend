@@ -1649,6 +1649,16 @@ guide_sections:
     single-node serving. For MemCache, check the additional device and
     configuration mounts below before creating containers.
 
+    **Decode batch size tuning.** On decode-only instances with fine-grained
+    Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`),
+    set `--max-num-seqs` close to the expected number of concurrent requests per
+    DP rank. Allow for traffic spikes and uneven load across ranks. At low
+    concurrency, setting `--max-num-seqs` too high may increase decode latency.
+
+    With speculative decoding, start with `--max-num-batched-tokens` set to
+    `max_num_seqs × (1 + num_speculative_tokens)`, where `num_speculative_tokens`
+    comes from `--speculative-config`.
+
     #### Atlas 800I A3
 
     Use the [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
