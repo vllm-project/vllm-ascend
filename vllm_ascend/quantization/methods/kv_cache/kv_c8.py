@@ -216,13 +216,23 @@ class AscendQFAKVCacheAttentionMethod(AscendAttentionScheme):
     """
 
     def create_weights(self, layer: torch.nn.Module) -> None:
-        if hasattr(layer, "impl"):
+        impl = getattr(layer, "impl", None)
+        if (
+            impl is not None
+            and getattr(layer, "sliding_window", None) is None
+            and getattr(layer, "kv_cache_torch_dtype", torch.int8) == torch.int8
+        ):
+            from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+
             from vllm_ascend.attention.attention_int8_gqa import (
                 AscendQFA3Int8Impl,
                 AscendQFAInt8AttentionBackend,
             )
 
-            if isinstance(layer.impl, AscendQFA3Int8Impl):
+            if isinstance(impl, AscendQFA3Int8Impl) and getattr(layer, "attn_type", AttentionType.DECODER) not in (
+                AttentionType.ENCODER_ONLY,
+                AttentionType.ENCODER_DECODER,
+            ):
                 layer.attn_backend = AscendQFAInt8AttentionBackend
 
         # FP32 regardless of the model dtype: the scale is consumed as FP32 by

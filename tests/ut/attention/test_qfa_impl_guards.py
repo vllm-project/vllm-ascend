@@ -172,6 +172,7 @@ class _Spec:
     num_kv_heads: int
     block_size: int
     head_size: int
+    head_size_v: int | None = None
     dtype: torch.dtype = torch.bfloat16
     state_content_bytes: int = 0
 
@@ -179,23 +180,26 @@ class _Spec:
 def test_cache_spec_pow2_geometry_passes():
     spec = qfa_int8_cache_spec(_Spec(num_kv_heads=4, block_size=128, head_size=256))
     assert spec.dtype == torch.int8
-    assert spec.state_content_bytes > 0
+    assert spec.state_content_bytes == 2 * 256 + 4
 
 
 @pytest.mark.parametrize(
-    ("num_kv_heads", "head_size", "match"),
+    ("num_kv_heads", "head_size", "head_size_v", "match"),
     [
-        (6, 256, "power-of-two"),
+        (6, 256, None, "power-of-two"),
         # D192 is six 32-byte fragments: the packet planner used to accept it
         # and the scatter wrappers rejected it only at the first cache write
         # (review finding); planning now fails fast.
-        (4, 192, "power-of-two"),
-        (4, 130, "multiple-of-32"),
+        (4, 192, None, "power-of-two"),
+        (4, 130, None, "multiple-of-32"),
+        (4, 128, 64, "equal K and V head sizes"),
     ],
 )
-def test_cache_spec_rejects_invalid_geometry_at_planning(num_kv_heads, head_size, match):
+def test_cache_spec_rejects_invalid_geometry_at_planning(num_kv_heads, head_size, head_size_v, match):
     with pytest.raises(ValueError, match=match):
-        qfa_int8_cache_spec(_Spec(num_kv_heads=num_kv_heads, block_size=128, head_size=head_size))
+        qfa_int8_cache_spec(
+            _Spec(num_kv_heads=num_kv_heads, block_size=128, head_size=head_size, head_size_v=head_size_v)
+        )
 
 
 class _Layer(torch.nn.Module):
@@ -205,19 +209,27 @@ class _Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    ("cache_dtype", "expected_backend", "expected_impl"),
+    ("cache_dtype", "sliding_window", "kv_torch_dtype", "attn_type", "expected_backend", "expected_impl"),
     [
-        ("auto", AscendAttentionBackend, AscendAttentionBackendImpl),
-        ("int8", AscendQFAInt8AttentionBackend, AscendQFA3Int8Impl),
+        ("auto", None, torch.bfloat16, AttentionType.DECODER, AscendAttentionBackend, AscendAttentionBackendImpl),
+        ("int8", None, torch.int8, AttentionType.DECODER, AscendQFAInt8AttentionBackend, AscendQFA3Int8Impl),
+        ("int8", 2048, torch.int8, AttentionType.DECODER, AscendAttentionBackend, AscendQFA3Int8Impl),
+        ("int8", 2048, torch.bfloat16, AttentionType.DECODER, AscendAttentionBackend, AscendQFA3Int8Impl),
+        ("int8", None, torch.int8, AttentionType.ENCODER_ONLY, AscendAttentionBackend, AscendQFA3Int8Impl),
     ],
 )
-def test_qfa_recipe_binds_qfa_backend_only_when_int8_enabled(cache_dtype, expected_backend, expected_impl):
+def test_qfa_recipe_binds_qfa_backend_only_for_int8_full_decoder_layers(
+    cache_dtype, sliding_window, kv_torch_dtype, attn_type, expected_backend, expected_impl
+):
     config = _config()
     config.cache_config.cache_dtype = cache_dtype
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     method = AscendQFAKVCacheAttentionMethod()
     layer = _Layer(4)
     layer.attn_backend = AscendAttentionBackend
+    layer.sliding_window = sliding_window
+    layer.kv_cache_torch_dtype = kv_torch_dtype
+    layer.attn_type = attn_type
     with patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=config):
         layer.impl = object.__new__(layer.attn_backend.get_impl_cls())
     method.create_weights(layer)

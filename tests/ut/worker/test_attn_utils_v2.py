@@ -3542,27 +3542,42 @@ def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
 
 
 def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
+    from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
+    from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
+
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     spec = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    layer_configs = {
-        "full": (AscendQFAInt8AttentionBackend, FullAttentionManager.layer_config(spec)),
-        "sliding": (AscendAttentionBackend, SlidingWindowManager.layer_config(spec, sliding_window=2048)),
-        "hidden": (
-            AscendAttentionBackend,
+    method = AscendQFAKVCacheAttentionMethod()
+
+    def _make_qfa_candidate(cfg, *, sliding_window=None, with_qfa_impl=True):
+        layer = torch.nn.Module()
+        layer.num_kv_heads = spec.num_kv_heads
+        layer.sliding_window = sliding_window
+        layer.kv_cache_torch_dtype = cfg.spec.dtype
+        layer.attn_backend = AscendAttentionBackend
+        if with_qfa_impl:
+            layer.impl = object.__new__(AscendQFA3Int8Impl)
+            method.create_weights(layer)
+        layer.is_draft_layer = False
+        layer.get_attn_backend = lambda lyr=layer: lyr.attn_backend
+        layer.get_kv_cache_config = lambda _, c=cfg: c
+        return layer
+
+    layers = {
+        "full": _make_qfa_candidate(FullAttentionManager.layer_config(spec)),
+        "sliding": _make_qfa_candidate(
+            SlidingWindowManager.layer_config(spec, sliding_window=2048), sliding_window=2048
+        ),
+        "hidden": _make_qfa_candidate(
             FullAttentionManager.layer_config(
                 HiddenStateCacheSpec(block_size=512, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
             ),
+            with_qfa_impl=False,
         ),
     }
-    layers = {
-        name: SimpleNamespace(
-            is_draft_layer=False,
-            get_attn_backend=lambda b=backend: b,
-            get_kv_cache_config=lambda _, cfg=cfg: cfg,
-        )
-        for name, (backend, cfg) in layer_configs.items()
-    }
+    assert layers["full"].attn_backend is AscendQFAInt8AttentionBackend
+    assert layers["sliding"].attn_backend is AscendAttentionBackend
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     with set_current_vllm_config(config):
         assert AscendAttentionBackend.customize_spec(spec) == spec
@@ -3662,11 +3677,19 @@ def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
 def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
+    with pytest.raises(ValueError, match="equal K and V head sizes"):
+        AscendQFAInt8AttentionBackend.customize_spec(replace(original, head_size_v=128))
+    with pytest.raises(ValueError, match="padded page is smaller"):
+        AscendQFAInt8AttentionBackend.customize_spec(
+            replace(original, page_size_padded=original.unpadded_page_size_bytes)
+        )
     spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
     with pytest.raises(ValueError, match="equal K and V head sizes"):
         AscendQFAInt8AttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, head_size_v=128), 2)
     with pytest.raises(ValueError, match="must divide"):
         AscendQFAInt8AttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
+    with pytest.raises(ValueError, match="packed INT8 cache spec"):
+        AscendQFAInt8AttentionBackend.get_runtime_shapes_and_dtypes(_plain_full_attention_spec(), 2)
 
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
