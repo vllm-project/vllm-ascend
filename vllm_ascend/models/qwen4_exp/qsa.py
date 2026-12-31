@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import fields, replace
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeAlias, cast
 
 import torch
@@ -43,7 +43,6 @@ from vllm.model_executor.parameter import BlockQuantScaleParameter
 from vllm.models.qwen4_exp.amd import model as _upstream_model  # noqa: F401
 from vllm.models.qwen4_exp.amd import qsa as upstream_qsa
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -55,7 +54,6 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, AttentionImplBase, CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -103,7 +101,6 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
     QSAIndexerCacheOutput,
     QSAIndexerMetadataBatch,
-    build_qsa_indexer_metadata,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
@@ -2279,15 +2276,42 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         and qsa_metadata.HAS_TRITON
         and common.query_start_loc.shape[0] > 1
     ):
+        finalizers = getattr(common, "step_finalizers", None)
+        rows = common.num_actual_tokens
+        if finalizers is not None and rows > 0 and len(buffers) == 4 and common._token_to_req_indices_cache is None:
+            batch = finalizers.get_or_create(QSAIndexerMetadataBatch)
+            if batch is not None:
+                live = getattr(common, "num_mapped_tokens", None)
+                if live is None:
+                    live = int(common.query_start_loc_cpu[-1])
+                requests, positions, visible, slots = (buffer[:rows] for buffer in buffers)
+                ring = kwargs.get("circular_buffer_size", 0)
+                ratio = kwargs["compress_ratio"]
+                if not ring and ratio == 1:
+                    slots = common.slot_mapping[:rows]
+                batch.add(
+                    common,
+                    live,
+                    QSAIndexerCacheOutput(
+                        block_table=common.block_table_tensor,
+                        common_slots=common.slot_mapping,
+                        token_to_req=requests,
+                        logical_positions=positions,
+                        slot_mapping=slots,
+                        ring_size=ring,
+                        compress_ratio=ratio,
+                        storage_block_size=kwargs["storage_block_size"],
+                        visible_blocks=visible,
+                    ),
+                    lambda: qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs),
+                )
+                return requests, positions, visible, slots
         return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
 
 
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
-_QSA_METADATA_HAS_COMMON_SLOT_MAPPING = any(
-    field.name == "common_slot_mapping" for field in fields(qsa_indexer.QSAIndexerMetadata)
-)
 
 class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     # Like the main QSA builder, rebuild draft metadata through the Ascend dispatcher.
@@ -2318,6 +2342,9 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
         self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        # Context-parallel builders can consume coordinates during this call.
+        if getattr(common_attn_metadata, "step_finalizers", None) is not None:
+            common_attn_metadata = common_attn_metadata.replace(step_finalizers=None)
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
@@ -2328,10 +2355,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 query_start_loc_cpu=query_start_loc_cpu,
                 _token_to_req_indices_cache=None,
             )
-        # DCP reads logical positions and rewrites compressed slots in this build.
-        # Use the synchronous builder so no deferred kernel can overwrite them.
-        build = QSAIndexerMetadataBuilder.build if use_dcp else AscendQSAStateMetadataBuilder.build
-        metadata = build(self, common_prefix_len, common_attn_metadata, fast_build)
+        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         write_common = common_attn_metadata
         write = metadata
         if context is not None and (full_pcp_graph or context.local_token_indices is not None):
@@ -2341,7 +2365,6 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
             num_write_reqs = batch.num_reqs_after_padding if full_pcp_graph else batch.num_reqs
             write_common = get_sfa_pcp_global_metadata(common_attn_metadata, context, group).replace(
                 num_actual_tokens=num_write_tokens,
-                num_mapped_tokens=batch.num_tokens,
                 num_input_tokens=num_write_tokens,
                 num_reqs=num_write_reqs,
                 seq_lens=batch.seq_lens[:num_write_reqs],
@@ -2354,7 +2377,7 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 _token_to_req_indices_cache=None,
             )
             metadata.pcp_context = context
-            write = metadata.write_metadata = build(self.write_builder, common_prefix_len, write_common, fast_build)
+            write = metadata.write_metadata = self.write_builder.build(common_prefix_len, write_common, fast_build)
         if use_dcp and not self.is_circular_buffer:
             assert self.vllm_config is not None
             parallel = self.vllm_config.parallel_config
@@ -3271,10 +3294,6 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             if projected_index_query is None or projected_index_key is None:
                 projected_index_query, projected_index_key = self.indexer.project_qk(hidden_states, positions)
             self.indexer._update_and_compress(projected_index_key, positions, side_metadata, compressed)
-            # The fused Ascend builder leaves visibility metadata empty.
-            visible_blocks = compressed.visible_blocks
-            if visible_blocks.numel():
-                visible_blocks = visible_blocks.index_select(0, select_rows)
             # Rebuild the read-only view after the full cache update. replace()
             # drops precomputed schedules and Union plans for the original rows.
             side_metadata = replace(
@@ -3289,7 +3308,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 query_start_loc=torch.arange(out_rows + 1, device=query.device, dtype=compressed.query_start_loc.dtype),
                 token_to_req=compressed.token_to_req.index_select(0, select_rows),
                 logical_positions=compressed.logical_positions.index_select(0, select_rows),
-                visible_blocks=visible_blocks,
+                visible_blocks=compressed.visible_blocks.index_select(0, select_rows),
             )
             selected = self.indexer._select(projected_index_query.index_select(0, select_rows), side_metadata, selected)
             query = query.index_select(0, select_rows)

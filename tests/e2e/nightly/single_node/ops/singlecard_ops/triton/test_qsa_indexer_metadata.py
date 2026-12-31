@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -30,7 +30,7 @@ def make_builder(ring, ratio, capacity):
     builder.logical_positions_buffer = torch.full((capacity,), -99, dtype=torch.int64, device="npu")
     builder.slot_mapping_buffer = torch.full_like(builder.logical_positions_buffer, -99)
     builder.visible_blocks_buffer = torch.full_like(builder.token_to_req_buffer, -99)
-    builder.k_work_metadata_buffer = torch.full((capacity, 2), -99, dtype=torch.int32, device="npu")
+    builder.k_work_metadata_buffer = torch.empty((0, 2), dtype=torch.int32, device="npu")
     return builder
 
 
@@ -62,7 +62,7 @@ def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, co
     tables = torch.arange(seq.numel() * columns * 2, dtype=torch.int32).view(-1, columns * 2)
     tables[1, 2] = -1
     finalizers = StepMetadataFinalizers()
-    tensors = SimpleNamespace(
+    tensors = AscendCommonAttentionMetadata(
         num_actual_tokens=rows,
         num_mapped_tokens=live,
         num_reqs=seq.numel(),
@@ -71,6 +71,7 @@ def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, co
         query_start_loc=device_starts.to("npu"),
         query_start_loc_cpu=starts,
         seq_lens=seq.to("npu"),
+        block_table_tensor=tables.to("npu"),
         slot_mapping=common_slots.to("npu"),
         step_finalizers=finalizers,
         _token_to_req_indices_cache=None,
@@ -84,9 +85,8 @@ def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, co
         table[0, column] = 0
         if ring_size:
             table[-2, column] = 1 << 25  # slot multiplication must be int64
-        tensors.block_table_tensor = table.to("npu")[:, column::2]
         builder = make_builder(ring_size, compress_ratio, rows + 3)
-        actual = builder.build(0, tensors)
+        actual = builder.build(0, tensors.replace(block_table_tensor=table.to("npu")[:, column::2]))
         reference = SimpleNamespace(
             num_actual_tokens=rows,
             query_start_loc_cpu=starts,
@@ -115,22 +115,22 @@ def test_fused_build_matches_torch(query_lens, lengths, padding, ring, ratio, co
         results.append((builder, actual, expected))
     with patch.object(op, "build_qsa_indexer_metadata", wraps=op.build_qsa_indexer_metadata) as launch:
         finalizers.finalize()
-        assert launch.call_count == int(rows > 0)
-        if rows:
-            assert (launch.call_args.args[2] is not None) == (owners != "compressed")
-            assert (launch.call_args.args[3] is not None) == (owners != "raw")
+        assert launch.call_count == int(rows > 0 and owners == "paired")
     for builder, actual, expected in results:
         for got, want in zip(
-            (actual.token_to_req, actual.logical_positions, actual.slot_mapping),
-            (expected[0], expected[1], expected[3]),
+            (actual.token_to_req, actual.logical_positions, actual.visible_blocks, actual.slot_mapping),
+            expected,
         ):
             torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
-        assert actual.visible_blocks.numel() == actual.k_work_metadata.numel() == 0
+        assert actual.k_work_metadata.numel() == 0
         if hasattr(actual, "common_slot_mapping"):
             assert actual.common_slot_mapping is tensors.slot_mapping
-        for unused in (builder.visible_blocks_buffer, builder.k_work_metadata_buffer):
-            assert (unused.cpu() == -99).all()
-        for buffer in (builder.token_to_req_buffer, builder.logical_positions_buffer, builder.slot_mapping_buffer):
+        for buffer in (
+            builder.token_to_req_buffer,
+            builder.logical_positions_buffer,
+            builder.visible_blocks_buffer,
+            builder.slot_mapping_buffer,
+        ):
             assert (buffer[rows:].cpu() == -99).all()
 
 
@@ -159,14 +159,12 @@ def test_paired_metadata_mtp_prefill_selects_request_tails(monkeypatch):
     raw = make_builder(768, 1, 5).build(0, common)
     compressed = make_builder(0, 4, 5).build(0, compressed_common)
     finalizers.finalize()
-    assert compressed.visible_blocks.numel() == 0
-
-    # A cached map selects the existing Torch fallback for both builders.
+    assert compressed.visible_blocks.numel() == 5
     cached_map = torch.tensor([0, 0, 1, 1, 1], dtype=torch.int32, device="npu")
-    torch_raw = make_builder(768, 1, 5).build(0, common.replace(_token_to_req_indices_cache=cached_map))
-    torch_builder = make_builder(0, 4, 5)
-    torch_builder.request_capacity = common.num_reqs
-    torch_compressed = torch_builder.build(0, compressed_common.replace(_token_to_req_indices_cache=cached_map))
+    with patch.object(qsa.qsa_metadata, "HAS_TRITON", False):
+        torch_raw = make_builder(768, 1, 5).build(0, common.replace(_token_to_req_indices_cache=cached_map))
+        torch_builder = make_builder(0, 4, 5)
+        torch_compressed = torch_builder.build(0, compressed_common.replace(_token_to_req_indices_cache=cached_map))
     assert torch_compressed.visible_blocks.numel() == 5
 
     ctx = SimpleNamespace(attn_metadata=None)
@@ -202,9 +200,8 @@ def test_paired_metadata_mtp_prefill_selects_request_tails(monkeypatch):
 
     expected = select_tails(torch_raw, torch_compressed)
     actual = select_tails(raw, compressed)
-    assert actual.visible_blocks.numel() == 0
     torch.testing.assert_close(expected.visible_blocks, torch_compressed.visible_blocks.index_select(0, rows))
-    for field in ("query_start_loc", "token_to_req", "logical_positions", "seq_lens", "slot_mapping"):
+    for field in ("query_start_loc", "token_to_req", "logical_positions", "seq_lens", "slot_mapping", "visible_blocks"):
         torch.testing.assert_close(getattr(actual, field), getattr(expected, field), atol=0, rtol=0)
 
 
@@ -310,13 +307,17 @@ def test_separate_local_and_global_layouts():
     global_view = SimpleNamespace(query_start_loc=offsets, seq_lens=lengths[1:], num_actual_tokens=4)
     raw = SimpleNamespace(ring_size=768)
     compressed = SimpleNamespace(ring_size=0)
+    build_raw = Mock()
+    build_compressed = Mock()
     batch = op.QSAIndexerMetadataBatch()
-    batch.add(local, 4, raw)
-    batch.add(global_view, 4, compressed)
+    batch.add(local, 4, raw, build_raw)
+    batch.add(global_view, 4, compressed, build_compressed)
     with patch.object(op, "build_qsa_indexer_metadata") as launch:
         batch.finalize()
         batch.finalize()
-    assert launch.call_args_list == [call(local, 4, raw, None), call(global_view, 4, None, compressed)]
+    launch.assert_not_called()
+    build_raw.assert_called_once_with()
+    build_compressed.assert_called_once_with()
 
 
 @pytest.mark.parametrize("capture", [False, True])

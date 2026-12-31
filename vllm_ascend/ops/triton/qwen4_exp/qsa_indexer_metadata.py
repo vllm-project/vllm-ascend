@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build Qwen4Exp QSA side-cache metadata on Ascend."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from itertools import zip_longest
 
@@ -32,11 +33,13 @@ def _build_qsa_indexer_metadata_kernel(
     raw_requests_ptr,
     raw_positions_ptr,
     raw_slots_ptr,
+    raw_visible_ptr,
     raw_rows,
     compressed_table_ptr,
     compressed_requests_ptr,
     compressed_positions_ptr,
     compressed_slots_ptr,
+    compressed_visible_ptr,
     common_slots_ptr,
     compressed_rows,
     compressed_columns,
@@ -66,10 +69,13 @@ def _build_qsa_indexer_metadata_kernel(
     query_end = tl.load(query_start_loc_ptr + (request + 1) * QUERY_STRIDE, mask=mapped, other=0)
     seq_len = tl.load(seq_lens_ptr + request * SEQ_STRIDE, mask=mapped, other=0)
     position = tl.where(mapped, seq_len + (token - query_end), -1)
+    visible = tl.maximum(tl.minimum(position + 1, seq_len), 0)
 
     if raw_requests_ptr is not None:
         tl.store(raw_requests_ptr + token, request, mask=in_bounds)
         tl.store(raw_positions_ptr + token, position.to(tl.int64), mask=in_bounds)
+        if raw_visible_ptr is not None:
+            tl.store(raw_visible_ptr + token, visible, mask=in_bounds)
         keep = mapped & (position >= 0) & (query_end - token <= RING_SIZE) & (request < raw_rows)
         safe_row = tl.where(keep, request, 0).to(tl.int64)
         block = tl.load(raw_table_ptr + safe_row * RAW_TABLE_STRIDE, mask=keep, other=0)
@@ -80,6 +86,8 @@ def _build_qsa_indexer_metadata_kernel(
     if compressed_requests_ptr is not None:
         tl.store(compressed_requests_ptr + token, request, mask=in_bounds)
         tl.store(compressed_positions_ptr + token, position.to(tl.int64), mask=in_bounds)
+        if compressed_visible_ptr is not None:
+            tl.store(compressed_visible_ptr + token, visible // COMPRESS_RATIO, mask=in_bounds)
         if COMPRESS_RATIO != 1:
             compressed_position = tl.maximum(position, 0) // COMPRESS_RATIO
             logical_block = compressed_position // STORAGE_BLOCK_SIZE
@@ -112,6 +120,7 @@ class QSAIndexerCacheOutput:
     ring_size: int
     compress_ratio: int
     storage_block_size: int
+    visible_blocks: torch.Tensor | None = None
 
 
 def build_qsa_indexer_metadata(
@@ -154,11 +163,13 @@ def build_qsa_indexer_metadata(
         raw.token_to_req if raw is not None else None,
         raw.logical_positions if raw is not None else None,
         raw.slot_mapping if raw is not None else None,
+        raw.visible_blocks if raw is not None else None,
         raw_rows,
         compressed.block_table if compressed is not None else None,
         compressed.token_to_req if compressed is not None else None,
         compressed.logical_positions if compressed is not None else None,
         compressed.slot_mapping if compressed is not None else None,
+        compressed.visible_blocks if compressed is not None else None,
         compressed.common_slots if compressed is not None else None,
         compressed_rows,
         compressed_columns,
@@ -180,8 +191,8 @@ def build_qsa_indexer_metadata(
 class _QueryLayout:
     common: CommonAttentionMetadata
     num_mapped_tokens: int
-    raw: list[QSAIndexerCacheOutput] = field(default_factory=list)
-    compressed: list[QSAIndexerCacheOutput] = field(default_factory=list)
+    raw: list[tuple[QSAIndexerCacheOutput, Callable[[], object]]] = field(default_factory=list)
+    compressed: list[tuple[QSAIndexerCacheOutput, Callable[[], object]]] = field(default_factory=list)
 
 
 class QSAIndexerMetadataBatch:
@@ -190,7 +201,13 @@ class QSAIndexerMetadataBatch:
     def __init__(self) -> None:
         self._layouts: dict[tuple[int, ...], _QueryLayout] = {}
 
-    def add(self, common: CommonAttentionMetadata, num_mapped_tokens: int, output: QSAIndexerCacheOutput) -> None:
+    def add(
+        self,
+        common: CommonAttentionMetadata,
+        num_mapped_tokens: int,
+        output: QSAIndexerCacheOutput,
+        build_single: Callable[[], object],
+    ) -> None:
         query = common.query_start_loc
         lengths = common.seq_lens
         # The physical tables differ by cache owner. Pair only identical query
@@ -210,10 +227,16 @@ class QSAIndexerMetadataBatch:
             layout = _QueryLayout(common, num_mapped_tokens)
             self._layouts[key] = layout
         outputs = layout.raw if output.ring_size else layout.compressed
-        outputs.append(output)
+        outputs.append((output, build_single))
 
     def finalize(self) -> None:
         for layout in self._layouts.values():
             for raw, compressed in zip_longest(layout.raw, layout.compressed):
-                build_qsa_indexer_metadata(layout.common, layout.num_mapped_tokens, raw, compressed)
+                if raw is None:
+                    assert compressed is not None
+                    compressed[1]()
+                elif compressed is None:
+                    raw[1]()
+                else:
+                    build_qsa_indexer_metadata(layout.common, layout.num_mapped_tokens, raw[0], compressed[0])
         self._layouts.clear()

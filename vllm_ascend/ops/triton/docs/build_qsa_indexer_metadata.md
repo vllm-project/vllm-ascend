@@ -11,9 +11,9 @@ including graph padding, and 64 token rows for larger outputs.
 Each lane searches the device query boundaries for its request and computes
 the logical position as `seq_len + (row - query_end)`. The two owners receive
 the same coordinates in their respective buffers to retain stable addresses.
-An individual owner can also be built on its own.
-The builder delegates to the existing metadata dispatch when the Qwen model
-state selects the scoped HiSparse indexer path.
+The existing mainline builders handle unmatched owners, HiSparse, and
+context-parallel layouts. Explicit requests for compression work lists keep
+the existing upstream dispatch.
 
 ## Parameters and constraints
 
@@ -23,17 +23,15 @@ state selects the scoped HiSparse indexer path.
 | `num_mapped_tokens` | Live extent taken from the final live CPU boundary. Per-request boundaries come from the device. |
 | `raw` | Optional ring descriptor, its strided 2-D block table and positive ring size. Only the last ring of each query may write and block zero owns no ring. |
 | `compressed` | Optional compressed descriptor, its strided 2-D block table, original slot map, positive compression ratio and keys per kernel block. Only completed groups with a valid original slot may write. Ratio one reuses the original slots. |
-| Output views | Contiguous request IDs (int32), logical positions and slots (int64), sized for every output row, on the same device as the inputs. Padding receives request zero, position −1 and slot −1 for computed slot maps. |
+| Output views | Contiguous request IDs and visible-block counts (int32), logical positions and slots (int64), sized for every output row, on the same device as the inputs. Padding receives zero for request IDs and visible-block counts, and −1 for positions and computed slots. |
 
 ## Origin and differences
 
 The integer semantics follow vLLM's Qwen4Exp Torch indexer builder. The Ascend
 kernel writes both owners in one pass using their individual kernel block tables.
-Ascend key compression consumes slots directly and LightningIndexer consumes
-per-request lengths, so the builder returns empty views for `visible_blocks`
-and `k_work_metadata`. MTP prefill tail selection preserves an empty
-`visible_blocks` view and selects tail rows when the Torch builder populates
-the field. Union prefill retains its separate visible-length input.
+The fused kernel preserves per-token `visible_blocks` for MTP prefill tail
+selection. The standard Ascend builder's empty work-list contract applies to
+the paired path.
 Request and token counts are runtime parameters. Tile size, layout strides, ring
 size, compression geometry and the presence of each owner specialize the kernel.
 

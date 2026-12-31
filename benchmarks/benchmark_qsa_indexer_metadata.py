@@ -54,6 +54,7 @@ def make_cache(
         ring_size=ring_size,
         compress_ratio=ratio,
         storage_block_size=storage_block_size,
+        visible_blocks=torch.empty(rows, dtype=torch.int32, device=slots.device),
     )
 
 
@@ -111,7 +112,7 @@ def make_benchmark(
             ratio=output.compress_ratio,
             storage_block_size=output.storage_block_size,
         )
-        visible = torch.empty_like(reference.token_to_req)
+        visible = reference.visible_blocks
         # Same work-buffer size as the original QSAIndexerMetadataBuilder.
         work_rows = (rows + (ratio - 1) * total_requests) // ratio
         work = None if output.ring_size else torch.empty((work_rows, 2), dtype=torch.int32, device=device)
@@ -161,7 +162,7 @@ def make_benchmark(
 
         baseline = ascend_unpaired_build
 
-    fields = ("token_to_req", "logical_positions", "slot_mapping")
+    fields = ("token_to_req", "logical_positions", "visible_blocks", "slot_mapping")
     torch_build()
     for _, actual, _, _, _ in owners:
         for field in fields:
