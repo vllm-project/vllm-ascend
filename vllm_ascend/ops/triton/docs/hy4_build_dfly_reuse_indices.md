@@ -46,10 +46,10 @@ Copied from paired upstream vLLM `9d86a6a39254f81fc16a0d45b6c1c4c6162f9d27`. Onl
 
 ## Test Cases
 
-The A5 nightly case calls the upstream public wrapper after normal platform registration and compares all indices to an independent CPU reference: two layer slots, Top-K 1024, local window 128, causal width 6, 31 requests padded to 32 and inactive requests. Snapshot bytes must remain unchanged.
+The A5 test case calls the upstream public wrapper after normal platform registration and compares all indices to an independent CPU reference: two layer slots, Top-K 1024, local window 128, causal width 6, 31 requests padded to 32 and inactive requests. Snapshot bytes must remain unchanged.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_dfly_build_reuse_indices.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_hy4_dfly_build_reuse_indices.py
 ```
 
 Operator tests do not establish full-model accuracy or performance.

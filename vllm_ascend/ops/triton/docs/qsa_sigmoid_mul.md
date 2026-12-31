@@ -47,6 +47,6 @@
 The reference evaluates `src.float() * sigmoid(gate.float())` for active visible rows, casts to the output dtype, and sets masked-out or tail rows to zero. At least 99% of elements must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`; all elements must meet the maximum absolute error limit (`0.1` FP16, `1.0` BF16, `0.01` FP32).
 
 ```bash
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_sigmoid_mul.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_qsa_sigmoid_mul.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/qwen4_exp/test_gate.py
 ```

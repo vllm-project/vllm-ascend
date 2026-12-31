@@ -75,5 +75,5 @@ precopy_mamba_align_fused_kernel[grid](
 ## test ut
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_precopy.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_precopy.py
 ```

@@ -41,9 +41,9 @@
 
 ## Test Cases
 
-The single-card nightly test compares packed output bit-exactly with the expected rank permutation and checks decoded LSE against FP32 input. It covers both scatter axes, non-contiguous inputs, BF16/FP16/FP32 payloads, shared dispatch boundaries, and a partial eight-row tile. The multi-card test exercises the payload through HCCL All-to-All. The output-data comparison uses `atol=0, rtol=0`; decoded LSE uses the tolerances in the test.
+The single-card test compares packed output bit-exactly with the expected rank permutation and checks decoded LSE against FP32 input. It covers both scatter axes, non-contiguous inputs, BF16/FP16/FP32 payloads, shared dispatch boundaries, and a partial eight-row tile. The multi-card test exercises the payload through HCCL All-to-All. The output-data comparison uses `atol=0, rtol=0`; decoded LSE uses the tolerances in the test.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_a2a.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_dcp_a2a.py
 pytest -sv tests/e2e/pull_request/ops/multicard_ops_a3/test_dcp_a2a.py
 ```

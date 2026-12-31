@@ -151,8 +151,8 @@ test checks the Triton listener for compilation or cache loads during both
 output layouts at 508, 511, 512, 513 and 516 rows.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_fused_gdn_prepare.py
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_fused_gdn_prepare.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_fused_gdn_prepare.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_fused_gdn_prepare.py
 ```
 
 The CPU tests cover shared FLA dispatch, Prepare warmup and packed Norm warmup.

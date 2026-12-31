@@ -197,14 +197,14 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 
 | Test function | Cases | Verification performed |
 | --- | ---: | --- |
-| [test_accuracy_gates](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L33) | 3 | Self-tests the 99% boundary and worst-element limit for FP16, BF16, and FP32. |
-| [test_verify_preserves_head_padding](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L47) | 1 | Padded head strides, strided source indices, and exact checkpoint and replay padding checks. |
-| [test_verify_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L74) | 6 | Ragged K/V tiles, small and zero Q/K norms, custom gates, strided INT64 offsets and supplied output. |
-| [test_verify_small_norms_against_ascendc](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L114) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
-| [test_verify_empty_and_null_rows](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L121) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
-| [test_verify_configured_window_dispatch](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L136) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
-| [test_verify_strided_gqa](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L164) | 4 | GQA 1–4, custom softplus, optional normalization, strided A/B, strided log decay and bias, empty rows and null pages on the general recurrence. |
-| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py#L206) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense B2, ragged B6, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width, non-MIX scalar options, and separate Q/K/V allocations with fused norm before any writes, while verifying unfused separate Q/K/V falls back to the general recurrence. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
+| [test_accuracy_gates](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L33) | 3 | Self-tests the 99% boundary and worst-element limit for FP16, BF16, and FP32. |
+| [test_verify_preserves_head_padding](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L47) | 1 | Padded head strides, strided source indices, and exact checkpoint and replay padding checks. |
+| [test_verify_ragged_tiles_and_small_norms](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L74) | 6 | Ragged K/V tiles, small and zero Q/K norms, custom gates, strided INT64 offsets and supplied output. |
+| [test_verify_small_norms_against_ascendc](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L114) | 4 | Token outputs against the AscendC recurrence at four input magnitudes. |
+| [test_verify_empty_and_null_rows](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L121) | 3 | Empty batch and page IDs 0 or -1, with zero or empty outputs and unchanged cache backing. |
+| [test_verify_configured_window_dispatch](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L136) | 6 | Windows 1/2/4/5/9, FP32 and BF16 checkpoints, and tile/grid checks. |
+| [test_verify_strided_gqa](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L164) | 4 | GQA 1–4, custom softplus, optional normalization, strided A/B, strided log decay and bias, empty rows and null pages on the general recurrence. |
+| [test_verify_sigmoid_norm](../../../../tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py#L206) | 7 | Qwen4 and Qwen3.8 Flash Next A3 MTP3 MIX layouts at B1, dense B2, ragged B6, shrunk B10/B16 grids, sparse B16 with four live rows for GQA3, and B32 multi-wave ping-pong reuse. Compare against the FP64 recurrence rounded to BF16 before gated RMSNorm. Reject truncated gate width, non-MIX scalar options, and separate Q/K/V allocations with fused norm before any writes, while verifying unfused separate Q/K/V falls back to the general recurrence. Check untouched replay slots, checkpoint preservation, and NPUGraph replay with NaN-filled buffers, changing lengths and page IDs. |
 
 The 34 cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
@@ -215,7 +215,7 @@ Run from the repository root with the Ascend NPU test stack.
 
 ```bash
 pytest -sv -o junit_family=xunit1 \
-  tests/e2e/pull_request/ops/singlecard_ops/triton/test_gdn_recoverssm_verify_npu.py \
+  tests/e2e/pull_request/two_card/ops/triton/test_gdn_recoverssm_verify_npu.py \
   --junitxml=gdn_recoverssm_verify.xml
 ```
 

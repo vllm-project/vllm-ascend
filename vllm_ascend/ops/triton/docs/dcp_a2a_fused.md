@@ -97,14 +97,14 @@ not execute a collective.
 
 ## Validation
 
-The single-card nightly test covers BF16/FP16, both scatter dimensions,
+The single-card test covers BF16/FP16, both scatter dimensions,
 head dimensions 96/128/160/256, non-contiguous inputs, invalid LSE rows, and
 finite FP32 LSE values outside FP16 range. The multi-card A3 nightly test starts
 a real two-rank HCCL group and invokes the registered custom operator end to
 end for both scatter dimensions.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_a2a.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_dcp_a2a.py
 pytest -sv tests/e2e/pull_request/ops/multicard_ops_a3/test_dcp_a2a.py
 ```
 

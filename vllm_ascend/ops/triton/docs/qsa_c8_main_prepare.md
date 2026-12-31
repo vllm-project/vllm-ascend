@@ -63,5 +63,5 @@
 BF16 outputs (`gate_output`, `q_out`, `kv_out`) and static-scale INT8 `main_value_cache` match the unfused kernel chain bit-for-bit (`torch.equal`), and dynamic INT8 codes (`q_codes`, `main_key_cache`) match CPU FP32 `round(x / device_scale).clamp(-127, 127)` (`0` ULP against stored device FP32 scales, `<= 1` INT8 code step against unfused 1D scalar scale reduction) across `LBNHC`/`LBHNC`, `(8, 2)` and `(12, 1)` head configs, decode, small prefill, strided views, and cross-page (`slot + 5`) tiled prefill.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py -k "main_prepare or rounding"
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_c8.py -k "main_prepare or rounding"
 ```

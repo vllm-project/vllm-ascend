@@ -57,7 +57,7 @@ All public entry-point parameters below are required. `T` is the token count, `K
 
 ## Test Cases
 
-The nightly NPU suite checks exact integer equality (`rtol=0`, `atol=0`) against independent PyTorch indexing and count-decoding references.
+The NPU suite checks exact integer equality (`rtol=0`, `atol=0`) against independent PyTorch indexing and count-decoding references.
 
 - Mapping covers Qwen3-30B-A3B decode and prefill, additional `(E, K) = (896, 16)` geometry, both ID dtypes, invalid IDs, table wrapping, and tile tails and transitions.
 - Recording covers `C = 64/255/256/257/896`, both group-list types, all int32/int64 count/load combinations, integer wraparound, nonzero initial loads and local starts, and record-off behavior.
@@ -67,6 +67,6 @@ The nightly NPU suite checks exact integer equality (`rtol=0`, `atol=0`) against
 The Qwen3-30B-A3B W8A8 workload used TP2/EP2. Observed mapping inputs were int32 `[33, 8]` and `[32, 8]` in prefill and `[1, 8]` in decode. Recording used int64 `[64]` counts and int32 `[128]` load with local starts 0 and 64. The PR description records the measurement revisions and conditions.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_eplb.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_eplb.py
 pytest -q tests/ut/model_executor/warmup/test_eplb_map_warmup.py
 ```

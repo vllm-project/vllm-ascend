@@ -65,7 +65,7 @@
 
 ## Test Cases
 
-The A5 nightly tests run each operator on the current NPU and compare the
+The A5 tests run each operator on the current NPU and compare the
 results against a bit-exact CPU reference. Descriptor cases cover contexts from one
 token to 1M, partial pages and empty requests within a group. Index cases
 exercise 2,047/2,048/2,049 query rows and groups of eight and nine requests
@@ -78,5 +78,5 @@ A composed test checks that the resulting indices select the expected physical
 KV rows.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dsv41_flashmla_prefill.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_dsv41_flashmla_prefill.py
 ```

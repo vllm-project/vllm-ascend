@@ -94,12 +94,12 @@ capacity as runtime. The change adds no extra graph capture.
 
 ## Test Cases
 
-The existing IndexPool nightly file now checks `copy_pool_keys` against CPU
+The existing IndexPool test file now checks `copy_pool_keys` against CPU
 addressing, including output sentinels, FP32/BF16 destinations, zero padding,
 changed page tables and device lengths during graph replay:
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_select_indexpool.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_hy4_select_indexpool.py
 ```
 
 The combined candidate passed all 22 cases on Ascend 950DT/CANN 9.3.0.P253,
@@ -121,7 +121,7 @@ Prefill copy and paged-field regression, including64/128 pages, strided keys,
 nonzero backing offsets and changed graph inputs:
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_gather_paged_field.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_hy4_gather_paged_field.py
 ```
 
 Host/model regression entry:

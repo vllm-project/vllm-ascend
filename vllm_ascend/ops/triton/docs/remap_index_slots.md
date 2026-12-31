@@ -27,7 +27,7 @@ Only shard count, page size and tile are constexpr; rank and slot count are
 runtime arguments. Warmup and graph capture use the same public wrapper.
 
 `test_indexer_dcp_group_slots_on_graph_replay` in
-`tests/e2e/pull_request/ops/singlecard_ops/triton/test_msa_m3_index_postprocess.py`
+`tests/e2e/pull_request/two_card/ops/triton/test_msa_m3_index_postprocess.py`
 checks TP2/TP4, shared/split tables, cross-page writes, padding and replay
 addresses against an independent PyTorch oracle.
 
@@ -50,7 +50,7 @@ The three independent extents are
 
 Only the four outputs above are mutated. Prefill-only batches use the
 slot-only entry. Runtime lengths, capacity and rank are unspecialized.
-Run `pytest tests/e2e/pull_request/ops/singlecard_ops/triton/test_remap_index_slots.py -k prepare_index_decode`
+Run `pytest tests/e2e/pull_request/two_card/ops/triton/test_remap_index_slots.py -k prepare_index_decode`
 for exact comparisons against an independent CPU reference. The test covers
 INT32 and INT64 source boundaries, INT64 output, mixed batches and shrinking batches.
 The graph replay test changes input values at fixed addresses for all four CP ranks.

@@ -120,7 +120,7 @@ A separate one-step eager run with `topc=512` submitted 69 requests in waves of 
 
 ## Test Cases
 
-The nightly latent test checks eager execution for all three synthetic cases and changed-input replay for five steps. The measurements above extend replay to one and 15 steps.
+The latent test checks eager execution for all three synthetic cases and changed-input replay for five steps. The measurements above extend replay to one and 15 steps.
 
 The same file checks one Top-C pass through the upstream head against an independent CPU PyTorch reference for candidate logits and winning vocabulary IDs. Outside a worker, register the Ascend kernel overrides before loading the head. Run both tests from the repository root on a single Ascend NPU:
 
@@ -130,7 +130,7 @@ import pytest
 from vllm_ascend.triton_kernel_overrides import register_triton_kernels
 
 register_triton_kernels()
-test = "tests/e2e/pull_request/ops/singlecard_ops/triton/test_xpress_latent_pass.py"
+test = "tests/e2e/pull_request/two_card/ops/triton/test_xpress_latent_pass.py"
 raise SystemExit(pytest.main(["-q", test]))
 PY
 ```
