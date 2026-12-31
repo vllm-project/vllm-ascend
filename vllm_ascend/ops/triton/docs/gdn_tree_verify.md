@@ -56,9 +56,9 @@
 
 - **Origin**: Extended from `vllm_ascend/ops/triton/gdn/gdn_recoverssm_verify.py` (RecoverSSM chain verify).
 - **Differences**:
-  - Supports arbitrary ragged DFS trees (`parent`, `ancestors`, `depth`) with zero-overhead chain fast path (`parent[i] == i - 1`).
-  - Adds compact batch-indexed `replay_indices` (`[max_batch + 1, HV, T_MAX, V + K + 1]`, reducing replay memory across 48 layers from ~8.4 GB page-indexed to ~1.6 GB).
-  - Bit-exact against `gdn_recoverssm_verify` on chains and against per-path sequential rebuilds on trees.
+    - Supports arbitrary ragged DFS trees (`parent`, `ancestors`, `depth`) with zero-overhead chain fast path (`parent[i] == i - 1`).
+    - Adds compact batch-indexed `replay_indices` (`[max_batch + 1, HV, T_MAX, V + K + 1]`, reducing replay memory across 48 layers from ~8.4 GB page-indexed to ~1.6 GB).
+    - Bit-exact against `gdn_recoverssm_verify` on chains and against per-path sequential rebuilds on trees.
 
 ## Test Cases
 

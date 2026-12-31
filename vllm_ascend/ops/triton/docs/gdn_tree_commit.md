@@ -42,9 +42,9 @@
 
 - **Origin**: Extended from `vllm_ascend/ops/triton/gdn/gdn_recoverssm_commit.py`.
 - **Differences**:
-  - Indexes `accepted_pos[pid_b, step_idx]` directly inside the kernel rather than assuming contiguous `0 .. commit_len - 1` chain slots, eliminating per-layer replay-compaction copies and host syncs.
-  - Supports compact batch-indexed `replay_indices` (`~1.6 GB` total across 48L vs. `~8.4 GB` page-indexed).
-  - Bit-exact (`max_diff = 0.0`) against `gdn_recoverssm_commit` on chains (including `align_mode=True`).
+    - Indexes `accepted_pos[pid_b, step_idx]` directly inside the kernel rather than assuming contiguous `0 .. commit_len - 1` chain slots, eliminating per-layer replay-compaction copies and host syncs.
+    - Supports compact batch-indexed `replay_indices` (`~1.6 GB` total across 48L vs. `~8.4 GB` page-indexed).
+    - Bit-exact (`max_diff = 0.0`) against `gdn_recoverssm_commit` on chains (including `align_mode=True`).
 
 ## Test Cases
 

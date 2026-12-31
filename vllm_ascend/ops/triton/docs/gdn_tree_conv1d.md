@@ -16,8 +16,8 @@
   y[bos + i] = act(bias + sum_{w=0}^{W-1} weight[w] * val_w)
   ```
 - **Algorithm flow**:
-  - `gdn_tree_conv1d` (grid `(B, cdiv(D, BLOCK_D))`): Loads `W - 1` committed history rows and weights into registers before any mutation, computes all `query_len` tree outputs using `ancestors`/`depth`, and writes `[h_1..h_{W-2}, x_0..x_{query_len-1}]` to `conv_state[block, 0 : (W - 2) + query_len]`.
-  - `tree_compact_conv_state` (grid `(cdiv(D, BLOCK_D), B, num_layers)`): Loads all `W - 1` accepted-path history rows into registers before storing back to slots `0 .. W - 2` (in-place safe when `final_state_indices[b] == state_indices[b]`).
+    - `gdn_tree_conv1d` (grid `(B, cdiv(D, BLOCK_D))`): Loads `W - 1` committed history rows and weights into registers before any mutation, computes all `query_len` tree outputs using `ancestors`/`depth`, and writes `[h_1..h_{W-2}, x_0..x_{query_len-1}]` to `conv_state[block, 0 : (W - 2) + query_len]`.
+    - `tree_compact_conv_state` (grid `(cdiv(D, BLOCK_D), B, num_layers)`): Loads all `W - 1` accepted-path history rows into registers before storing back to slots `0 .. W - 2` (in-place safe when `final_state_indices[b] == state_indices[b]`).
 - **Supported modes**: Atlas A2, Atlas A3, and 950PR & 950DT (A5) Products; Eager and `FULL_DECODE_ONLY` ACL graph capture/replay.
 
 ## Parameters
@@ -47,9 +47,9 @@
 
 - **Origin**: Built to match the layout of `vllm_ascend/ops/triton/mamba/causal_conv1d.py` (`causal_conv1d_update_varlen`) and `vllm_ascend/ops/triton/mamba/compact_conv_state.py`.
 - **Differences**:
-  - Replaces sequential `i - 1, i - 2, i - 3` taps with tree-ancestor indexing via `ancestors` and `depth`.
-  - Adds `hist_offset` for mixed prefill+decode step transitions.
-  - Compacts arbitrary accepted tree paths in-place across all layers in 1 Triton launch.
+    - Replaces sequential `i - 1, i - 2, i - 3` taps with tree-ancestor indexing via `ancestors` and `depth`.
+    - Adds `hist_offset` for mixed prefill+decode step transitions.
+    - Compacts arbitrary accepted tree paths in-place across all layers in 1 Triton launch.
 
 ## Test Cases
 
