@@ -1997,6 +1997,27 @@ class XliteGraphConfig:
             )
 
 
+def xlite_draft_aclgraph_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether xlite full mode should keep the target eager and graph-capture the draft.
+
+    The xlite target is a custom eager model, but AR drafters (MTP/EAGLE) are
+    regular vLLM models with their own ACL graph managers. full_mode forces
+    ``cudagraph_mode=NONE`` globally, which leaves every draft step eager and
+    dominates low-concurrency latency; this predicate selects the draft-only
+    graph policy automatically for supported speculative methods.
+    """
+    try:
+        xlite_config = get_ascend_config().xlite_graph_config
+    except Exception:
+        return False
+    if not (xlite_config.enabled and xlite_config.full_mode):
+        return False
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None or spec.enforce_eager:
+        return False
+    return str(spec.method) in ("mtp", "eagle3", "draft_model")
+
+
 @config
 class BatchJobSchedConfig:
     """Configuration for batch-job-aware scheduler.

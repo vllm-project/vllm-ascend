@@ -1,0 +1,17 @@
+pr: 29585
+entries:
+  - category: feature
+    text: >-
+      MTP speculative decoding now works with xlite full mode on hybrid models
+      such as Qwen3.6-35B-A3B; accepted-state pages are tracked across
+      speculative spans so long-prompt and prefix-cached requests commit to the
+      correct state pages.
+    model: Qwen3.6-35B-A3B
+    hardware: [A3]
+  - category: performance
+    text: >-
+      xlite full mode now compiles speculative draft models and captures their
+      decode and prompt-prefill steps in ACL graphs automatically while the xlite
+      target stays eager, reducing low-concurrency draft latency. No extra
+      configuration is required.
+    hardware: [A3]

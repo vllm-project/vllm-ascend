@@ -64,7 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, xlite_draft_aclgraph_enabled
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -296,7 +296,9 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         self.update_stream = None
-        if self.compilation_config.cudagraph_mode.has_full_cudagraphs():
+        if self.compilation_config.cudagraph_mode.has_full_cudagraphs() or xlite_draft_aclgraph_enabled(
+            self.vllm_config
+        ):
             self.update_stream = torch.npu.Stream()
 
         del self.input_buffers
@@ -817,6 +819,55 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.c2_calibration = None
         manager.set_initial_cost_curves([sample for sample in timings if calibration.fits(sample.num_reqs)])
 
+    def _draft_graph_capture_needed(self) -> bool:
+        """Whether the draft speculator has ACL graphs left to capture."""
+        speculator = getattr(self, "speculator", None)
+        if speculator is None:
+            return False
+        managers = (
+            getattr(speculator, "prefill_cudagraph_manager", None),
+            getattr(speculator, "decode_cudagraph_manager", None),
+        )
+        return any(manager is not None and manager.needs_capture() for manager in managers)
+
+    def _capture_draft_only(self, *, profile_only: bool = False) -> int:
+        """Capture draft ACL graphs while the xlite target stays eager.
+
+        Mirrors the speculator part of upstream ``capture_model`` (freeze GC,
+        draft context/workspace lane, empty cache and workspace locking) without
+        touching the target model's graph manager, which is intentionally NONE.
+        """
+        import time
+
+        from vllm.compilation.counter import compilation_counter
+        from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+        from vllm.v1.worker.workspace import lock_workspace
+
+        compilation_counter.num_gpu_runner_capture_triggers += 1
+        start_time = time.perf_counter()
+        with freeze_gc_for_cudagraph_capture():
+            torch.accelerator.empty_cache()
+            start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+            with self.maybe_setup_dummy_loras(self.lora_config):
+                with self.draft_context():
+                    self.speculator.capture()
+                kv_connector = getattr(self, "kv_connector", None)
+                reset_capture_state = getattr(kv_connector, "reset_capture_state", None)
+                if reset_capture_state is not None:
+                    reset_capture_state()
+            torch.accelerator.empty_cache()
+            end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+        if not profile_only:
+            lock_workspace()
+        elapsed_time = time.perf_counter() - start_time
+        cuda_graph_size = start_free_gpu_memory - end_free_gpu_memory
+        logger.info(
+            "Graph capturing finished in %.0f secs, took %.2f GiB (draft only; target eager)",
+            elapsed_time,
+            cuda_graph_size / (1 << 30),
+        )
+        return cuda_graph_size
+
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
         """Capture decoder and multimodal encoder graphs on Ascend."""
@@ -830,12 +881,25 @@ class NPUModelRunner(GPUModelRunner):
         # type check expects the CUDA symbol. Temporarily bind that symbol to
         # NPUCommunicator, as is already done for decoder ACL graph capture.
         with torch_cuda_wrapper(), communicator_switch():
-            if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
-                if profile_only:
-                    raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
-                size = super().capture_model()
+            encoder_runner = getattr(getattr(self, "model_state", None), "encoder_runner", None)
+            has_encoder_graphs = getattr(encoder_runner, "has_cudagraph", None)
+            capture_encoder = bool(
+                hasattr(self, "model_state")
+                and getattr(self.model_state, "supports_mm_inputs", False)
+                and callable(has_encoder_graphs)
+                and has_encoder_graphs()
+            )
+            cudagraph_manager = getattr(self, "cudagraph_manager", None)
+            capture_decoder = cudagraph_manager is not None and cudagraph_manager.needs_capture()
+            if capture_encoder or capture_decoder or not self._draft_graph_capture_needed():
+                if "profile_only" not in inspect.signature(GPUModelRunner.capture_model).parameters:
+                    if profile_only:
+                        raise NotImplementedError("Graph memory profiling is unavailable in this vLLM version.")
+                    size = super().capture_model()
+                else:
+                    size = super().capture_model(profile_only=profile_only)
             else:
-                size = super().capture_model(profile_only=profile_only)
+                size = self._capture_draft_only(profile_only=profile_only)
         if not profile_only:
             self._zero_null_block()
         return size
