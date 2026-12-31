@@ -7,15 +7,13 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.logger import logger
-from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
 from vllm_ascend.ops.tilelang.gdn_recoverssm import PLAN_BOUNDARY_PAGE, PLAN_BOUNDARY_STEP, PLAN_FINAL_PAGE, PLAN_ROWS
 from vllm_ascend.ops.tilelang.gdn_recoverssm._jit import dtype_name, flatten_strided
 from vllm_ascend.ops.tilelang.gdn_recoverssm.commit import PlanJitKernel, PlanKey, plan_grid_blocks
 from vllm_ascend.ops.tilelang.gdn_recoverssm.compact import CompactJitKernel, CompactKey
-from vllm_ascend.ops.tilelang.kda import HEAD_DIM, supports_kda
+from vllm_ascend.ops.tilelang.kda import HEAD_DIM, KDAJitKernel, supports_kda
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
@@ -38,19 +36,12 @@ class CommitLayout:
     window: int
 
 
-class CommitKernel(AscendTileLangJitKernel[str]):
+class CommitKernel(KDAJitKernel[str]):
     """Recover final and optional boundary checkpoints across all layers."""
 
     def __init__(self, layout: CommitLayout):
         super().__init__()
-        self._jit_impl = None
         self.layout = layout
-
-    def get_warmup_keys(self, keys):
-        return keys
-
-    def warmup_inputs(self, compile_key):
-        return {"key": compile_key}
 
     def _make_kernel(self):
         import tilelang
@@ -66,23 +57,6 @@ class CommitKernel(AscendTileLangJitKernel[str]):
             return _make_commit(layout, index_dtype)
 
         return commit
-
-    def kernel(self):
-        if self._jit_impl is None:
-            self._jit_impl = self._make_kernel()
-        return self._jit_impl
-
-    @kernel_launcher
-    def __call__(self, key: str):
-        return (), (key,)
-
-    def executor(self, index_dtype: str):
-        self._check_device()
-        if torch.npu.is_current_stream_capturing() and (
-            self._jit_impl is None or not self.is_jit_cached(self._jit_impl, (index_dtype,))
-        ):
-            return None
-        return self(index_dtype)
 
 
 class CommitKernels:
@@ -256,14 +230,18 @@ class BoundCommit:
             logger.debug_once("TileLang KDA Commit skipped because sampler metadata does not cover the batch.")
             return False
         args = (num_accepted_tokens, state_indices, query_start_loc, request_indices, block_table, num_computed_tokens)
-        if any(
-            t.dtype not in (torch.int32, torch.int64) or t.device != self.plan.device for t in args if t is not None
-        ):
-            logger.debug_once("TileLang KDA Commit requires INT32 or INT64 metadata on the plan device.")
-            return False
+        mixed = False
+        for t in args:
+            if t is None:
+                continue
+            if t.dtype not in (torch.int32, torch.int64) or t.device != self.plan.device:
+                logger.debug_once("TileLang KDA Commit requires INT32 or INT64 metadata on the plan device.")
+                return False
+            mixed |= t.dtype != state_indices.dtype
 
         index_dtype = dtype_name(state_indices.dtype)
-        executor = kernels.state.executor(index_dtype)
+        capturing = torch.npu.is_current_stream_capturing()
+        executor = kernels.state.executor(index_dtype, capturing=capturing)
         if executor is None:
             logger.debug_once("TileLang KDA Commit state kernel was not warmed before graph capture.")
             return False
@@ -278,7 +256,7 @@ class BoundCommit:
             self.plan,
         )
         plan_key = kernels.plan_keys[index_dtype, request_indices is not None]
-        if col_stride != 1 or any(t.dtype != ids.dtype for t in inputs[:-1]):
+        if mixed or col_stride != 1:
             plan_key = replace(
                 plan_key, dtypes=tuple(dtype_name(t.dtype) for t in inputs[:-1]), table_col_stride=col_stride
             )
@@ -286,7 +264,7 @@ class BoundCommit:
         plan_args = (batch, width, stride, requests, self.pages)
         compact_args = (self.state_table, self.conv_table, ids, self.plan, batch, self.pages)
         # A capture miss must select the full fallback before either cache is modified.
-        if torch.npu.is_current_stream_capturing() and (
+        if capturing and (
             not kernels.plan.is_jit_cached(kernels.plan.kernel(), (*inputs, *plan_args), {"key": plan_key})
             or not kernels.compact.is_jit_cached(kernels.compact.kernel(), compact_args, {"key": compact_key})
         ):

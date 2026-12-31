@@ -7,12 +7,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from vllm.logger import logger
-from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
-from vllm_ascend.ops.tilelang.kda import HEAD_DIM, SUPPORTED_VERIFY_WINDOWS, supports_kda
+from vllm_ascend.ops.tilelang.kda import HEAD_DIM, SUPPORTED_VERIFY_WINDOWS, KDAJitKernel, supports_kda
 from vllm_ascend.ops.tilelang.kda.verify_kernel import (
     BETA_ALIGNMENT,
     GLM_CONV_WIDTH,
@@ -45,20 +43,13 @@ class VerifyCompileKey:
     norm_eps: float | None = None
 
 
-class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
+class VerifyKernel(KDAJitKernel[VerifyCompileKey]):
     """Immutable compiled executors shared only within one NPU worker/layout."""
 
     def __init__(self, layout: VerifyLayout):
         super().__init__()
-        self._jit_impl = None
         self.layout = layout
         self._device_index = layout.device.index
-
-    def get_warmup_keys(self, keys):
-        return keys
-
-    def warmup_inputs(self, compile_key):
-        return {"key": compile_key}
 
     def _make_kernel(self):
         import tilelang
@@ -80,29 +71,9 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
 
         return verify
 
-    def kernel(self):
-        if self._jit_impl is None:
-            self._jit_impl = self._make_kernel()
-        return self._jit_impl
-
     @staticmethod
     def _args(key: VerifyCompileKey):
         return (key.norm_eps,)
-
-    @kernel_launcher
-    def __call__(self, key: VerifyCompileKey):
-        return (), self._args(key)
-
-    def executor(self, key: VerifyCompileKey):
-        self._check_device()
-        if torch.npu.is_current_stream_capturing() and (
-            self._jit_impl is None or not self.is_jit_cached(self._jit_impl, self._args(key))
-        ):
-            logger.debug_once(
-                "TileLang KDA Verify was not warmed before graph capture (fused=%s).", key.norm_eps is not None
-            )
-            return None
-        return self(key)
 
 
 @dataclass(frozen=True)
@@ -321,8 +292,11 @@ class GlmVerify:
             logger.debug_once("TileLang KDA Verify skipped due to batch, request metadata or activation layout.")
             return False
         assert self.kernel is not None and self.records is not None
-        executor = self.kernel.executor(key)
+        executor = self.kernel.executor(key, capturing=torch.npu.is_current_stream_capturing())
         if executor is None:
+            logger.debug_once(
+                "TileLang KDA Verify was not warmed before graph capture (fused=%s).", key.norm_eps is not None
+            )
             return False
         records = self.records
         executor(
