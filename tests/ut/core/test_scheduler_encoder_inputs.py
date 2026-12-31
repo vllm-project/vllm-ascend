@@ -243,6 +243,7 @@ def _mooncake_consumer() -> tuple[AscendECMooncakeConnector, AscendECMooncakeSch
     consumer._needs = {}
     consumer._dropped = []
     if not vllm_version_is("0.36.0"):
+        consumer._store_loading = None
         consumer._released = {}
         consumer._request_users = {}
         consumer._push_users = {}

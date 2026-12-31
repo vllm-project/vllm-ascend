@@ -140,7 +140,7 @@ def test_init_speculator_requires_speculative_config():
 def _install_310p_spec_decode_patch(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode import target_dependent_ar
 
-    # Isolate the three CPU input helpers and the dispatch map between cases.
+    # Isolate the patched CPU input helpers and the dispatch map between cases.
     monkeypatch.setattr(target_dependent_ar, "speculator", SimpleNamespace(), raising=False)
     monkeypatch.setattr(
         v2_spec_decode, "_UPSTREAM_TO_ASCEND_SPECULATOR", v2_spec_decode._UPSTREAM_TO_ASCEND_SPECULATOR.copy()

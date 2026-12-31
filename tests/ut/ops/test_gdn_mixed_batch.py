@@ -139,12 +139,6 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         "other_device": AscendDeviceType._310P,
     }.get(backend, AscendDeviceType.A5)
     with ExitStack() as stack:
-        stack.enter_context(
-            patch(
-                "vllm_ascend.attention.gdn.get_current_hardware_profile",
-                return_value=get_hardware_profile(device_type),
-            )
-        )
         _get_fla_gdn_prefill_op.cache_clear()
         stack.callback(_get_fla_gdn_prefill_op.cache_clear)
         fla_module = ModuleType("fla_npu.ops.ascendc")
@@ -501,17 +495,20 @@ def test_mixed_non_spec_splits_conv_per_slice(initial_state) -> None:
 
 
 @pytest.mark.parametrize(
-    "speculative,adaptive,recover,dtype",
+    "speculative,adaptive,recover,dtype,norm_path",
     [
-        (False, False, False, torch.float16),
-        (False, False, False, torch.bfloat16),
-        (True, False, False, torch.float32),
-        (True, False, True, torch.float32),
-        (True, True, False, torch.float32),
-        (True, True, True, torch.float32),
+        (False, False, False, torch.float16, None),
+        (False, False, False, torch.bfloat16, None),
+        (True, False, False, torch.float32, None),
+        (True, False, True, torch.float32, None),
+        (True, True, False, torch.float32, None),
+        (True, True, True, torch.float32, None),
+        (True, False, False, torch.float32, "separate"),
+        (True, False, True, torch.float32, "separate"),
+        (True, False, True, torch.float32, "fused"),
     ],
 )
-def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dtype):
+def test_decode_forward_does_not_reconcat_qkv(monkeypatch, speculative, adaptive, recover, dtype, norm_path):
     layer = _make_layer(num_blocks=9)
     layer.use_gdn_recoverssm = recover
     if recover:
@@ -554,6 +551,9 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         conv_metadata.cache_indices = metadata.non_spec_state_indices_tensor
         metadata.non_spec_decode_metadata.actual_seq_lengths = torch.tensor([0, 1, 1, 1, 1, 0], dtype=torch.int32)
     output = torch.empty(4, 1, 2, dtype=dtype)
+    z = torch.ones_like(output) if norm_path else None
+    layer.norm = Mock(activation="sigmoid", norm_before_gate=True, group_size=None, bias=None)
+    layer.norm.forward_oot.side_effect = lambda x, gate, out: out.copy_(x)
     context = ForwardContext(
         no_compile_layers={layer.prefix: layer},
         attn_metadata={layer.prefix: metadata},
@@ -622,7 +622,18 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         assert state_indices.shape == (2,) and spec_query_len == layer.num_spec + 1
         torch.testing.assert_close(q, packed[:, :2].reshape(1, 4, 1, 2))
         torch.testing.assert_close(k, packed[:, 2:4].reshape(1, 4, 1, 2))
+        if norm_path == "fused":
+            gate, weight, eps = kwargs["sigmoid_norm"]
+            torch.testing.assert_close(gate, z)
+            assert weight is layer.norm.weight and eps is layer.norm.eps
+            return kwargs["out"].copy_(v)
+        assert kwargs.get("sigmoid_norm") is None
         return v.clone()
+
+    if norm_path == "fused":
+        monkeypatch.setattr(
+            "vllm_ascend.attention.gdn.prepare_verify_norm", lambda qkv, state, replay, out, norm, *_: norm
+        )
 
     # Reject the inherited concat helper for all real decode inputs.
     original = layer.rearrange_mixed_qkv.side_effect
@@ -644,13 +655,17 @@ def test_decode_forward_does_not_reconcat_qkv(speculative, adaptive, recover, dt
         ) as varlen_conv,
         patch("vllm_ascend.attention.gdn.recurrent_gated_delta_rule", side_effect=recurrent) as native,
         patch("vllm_ascend.attention.gdn.fused_recurrent_gated_delta_rule", side_effect=upstream_recurrent) as upstream,
-        patch("vllm_ascend.attention.gdn.gdn_recoverssm_verify", side_effect=verify) as recovery,
+        patch(
+            "vllm_ascend.device.hardware_profile._CURRENT_HARDWARE_PROFILE", get_hardware_profile(AscendDeviceType.A3)
+        ),
+        patch("vllm_ascend.ops.tilelang.gdn_recoverssm_adapter._triton_verify", side_effect=verify) as triton,
         patch("vllm_ascend.attention.gdn.maybe_save_kv_layer_to_connector"),
     ):
-        AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output)
+        AscendGatedDeltaNetAttention._forward_core(layer, packed, torch.zeros(4, 1), torch.zeros(4, 1), output, z=z)
     torch.testing.assert_close(output, packed[:, 4:].reshape(4, 1, 2))
-    assert recovery.call_count == int(speculative and recover)
-    expect_upstream = dtype == torch.float16 or (speculative and adaptive and not recover)
+    assert triton.call_count == int(speculative and recover)
+    assert layer.norm.forward_oot.call_count == int(norm_path == "separate")
+    expect_upstream = not (speculative and recover) and (dtype == torch.float16 or (speculative and adaptive))
     assert native.call_count == int(not expect_upstream and not (speculative and recover))
     assert upstream.call_count == int(expect_upstream)
     if speculative:
@@ -963,6 +978,7 @@ def test_fused_recurrent_raw_inputs_and_prefill_boundary(mode):
 
     if use_recovery:
         recovery.assert_called_once()
+        assert recovery.call_args.kwargs["use_tilelang"]
         fallback.assert_not_called()
         gate.assert_not_called()
         norm.assert_not_called()
@@ -1058,3 +1074,52 @@ def test_recurrent_gate_bias_refresh_preserves_loaded_values_and_storage():
     assert layer._recurrent_dt_bias_fp32.data_ptr() == ptr
     torch.testing.assert_close(layer._recurrent_dt_bias_fp32, layer.dt_bias.float(), rtol=0, atol=0)
     assert "_recurrent_dt_bias_fp32" not in layer.state_dict()
+
+
+def test_prepare_verify_norm_guards_mix_requirements(monkeypatch):
+    from vllm_ascend.ops.triton.gdn import gdn_recoverssm_verify as verify_mod
+
+    monkeypatch.setattr(verify_mod, "scope", object())
+    tokens, hk, hv, dim, window = 8, 8, 24, 128, 4
+    qkv = torch.empty(tokens, (2 * hk + hv) * dim, dtype=torch.bfloat16)
+    state = torch.empty(3, hv, dim, dim, dtype=torch.bfloat16)
+    replay = torch.empty(3, hv, window, 2 * dim + 1, dtype=torch.float32)
+    out = torch.empty(tokens + 4, hv, dim, dtype=torch.bfloat16)
+    z = torch.empty(tokens, hv, dim, dtype=torch.bfloat16)
+    weight = torch.ones(dim)
+    starts = torch.tensor([0, 4, 8], dtype=torch.int32)
+    a_log = torch.zeros(hv)
+    bias = torch.zeros(hv, dtype=torch.bfloat16)
+
+    def check(**overrides):
+        args = dict(
+            qkv=qkv,
+            state=state,
+            replay=replay,
+            out=out,
+            norm=(z, weight, 1e-6),
+            starts=starts,
+            a_log=a_log,
+            bias=bias,
+            tokens=tokens,
+            hk=hk,
+            window=window,
+        )
+        args.update(overrides)
+        return verify_mod.prepare_verify_norm(**args)
+
+    assert check()
+    padded_state = torch.empty(3, hv, dim * dim + 16, dtype=torch.bfloat16)[..., :-16].unflatten(-1, (dim, dim))
+    padded_replay = torch.empty(3, hv, window * (2 * dim + 1) + 16)[..., :-16].unflatten(-1, (window, 2 * dim + 1))
+    strided_1d = torch.zeros(2 * hv)[::2]
+    assert not check(state=padded_state)
+    assert not check(replay=padded_replay)
+    assert not check(starts=torch.tensor([0, -1, 4, -1, 8], dtype=torch.int32)[::2])
+    assert not check(a_log=strided_1d)
+    assert not check(bias=strided_1d)
+    assert not check(qkv=torch.empty(tokens, (2 * hk + hv) * dim + 16, dtype=torch.bfloat16)[:, :-16])
+    assert not check(hk=4)
+    assert not check(window=3)
+    assert not check(qkv=qkv.float())
+    monkeypatch.setattr(verify_mod, "scope", None)
+    assert not check()

@@ -12,6 +12,7 @@ variants:
       covered.
     supported_hardware:
       - ascend_910b4
+    supported_frontends: [python]
     hardware_overrides:
       ascend_910b4:
         docker_image: quay.io/ascend/vllm-ascend:v0.30.0@sha256:28351d337b7f9367073344240fa4e28d99794d549d577eaf317689950064150a
@@ -43,7 +44,7 @@ meta:
   supported_variants:
     ascend_910b4: [ascend_bf16]
   hardware:
-    ascend_910b4: supported
+    ascend_910b4: verified
 # The selected 910B4 profile is one non-scalable NPU; do not inherit the
 # core recipe's multi-node TP option for this single-device deployment.
 strategy_hardware:
@@ -130,10 +131,9 @@ guide_sections:
     which was the previous 910B4 builder pin. The platform did not expose the native
     container image ID, so that lookup is recorded separately from its measured
     source/package identity. No normal Docker CLI launch or future-main support
-    is claimed. Metadata remains supported rather than verified. Generated
-    Docker examples assume a host exposing `/dev/davinci0`; the native HiDevLab
-    run used its exposed `/dev/davinci3` and does not validate that Docker device
-    binding.
+    is claimed. Generated Docker examples assume a host exposing
+    `/dev/davinci0`. The native HiDevLab run used `/dev/davinci3` and
+    does not validate that Docker device binding.
 
 
     All 1355 unchanged original OmniDocBench v1.5 images then produced Markdown:

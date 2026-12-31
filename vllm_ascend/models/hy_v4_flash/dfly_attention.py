@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.spec_decode.dfly.target_reuse import DFlyTargetAttention
 
 FP8 = torch.float8_e4m3fn
-# HY4 QSFA handles at most 768 decode rows. Bound the eager path's expanded KV separately.
+# Bound the DFly slot staging buffers independently of the QSFA tiling limits.
 _MAX_QSFA_ROWS = 768
 _HY4_QSFA_LOCAL_HEADS = (4, 8, 16, 32)
 ATTENTION_BATCH_CHUNK = 8

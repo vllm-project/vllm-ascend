@@ -200,7 +200,8 @@ template <bool Decode, bool Dfly = false, int HeadTile = Heads,
 __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_ADDR out, GM_ADDR scratch, int batch,
                            int sq, int sk, float scale, GM_ADDR sinks, GM_ADDR local = nullptr,
                            uint32_t stride = RecordBytes, int queryHeads = Heads, GM_ADDR table = nullptr,
-                           int pages = 0, int columns = 0, uint32_t pageSize = PageUnit, uint32_t pageMultiplier = 0) {
+                           int pages = 0, int columns = 0, uint32_t pageSize = PageUnit, uint32_t pageMultiplier = 0,
+                           int indexWidth = Width) {
     // Extended IDs overlap the original bias region; keep the upstream layout for ordinary rows.
     constexpr int Bias = Dfly || Paged ? Ub::End : Ub::Bias;
     constexpr int Slots = (Width + KTile - 1) / KTile * KTile;
@@ -208,7 +209,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     constexpr bool trim = Decode && Width > 512;
     static_assert(!Paged || RawPaged || TableUb + 64 * sizeof(uint32_t) <= 256 * 1024);
     static_assert(!RawPaged || TableUb + MaxTablePages * sizeof(uint32_t) <= Ub::Pack);
-    static_assert(Ub::Id + Width * sizeof(uint32_t) <= Ub::Raw && Bias + Width * sizeof(float) <= 256 * 1024);
+    static_assert(Ub::Id + Slots * sizeof(uint32_t) <= Ub::Raw && Bias + Slots * sizeof(float) <= 256 * 1024);
     int core = GetBlockIdx();
     if ASCEND_IS_AIV {
         core /= 2;
@@ -235,8 +236,9 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
     }
     Credits(true);
     for (int row = core; row < batch * sq * Groups; row += GetBlockNum()) {
-        const int request = row / Groups;
-        const int b = Decode && !Dfly ? request : 0;
+        // Query IDs vary per token. Lengths, page tables and dense KV are shared by a request.
+        const int token = row / Groups;
+        const int b = Decode && !Dfly ? token / sq : 0;
         const int used = Decode && !Dfly && !RawPaged ? Global<int32_t>(lens).GetValue(b) : sk;
         // HY4 supplies causal visibility in the explicit sparse indices (mode 0).
         const int visible = used < 0 ? 0 : (used > sk ? sk : used);
@@ -248,15 +250,14 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                     DataCopy(Local<float>(Ub::Sink, HalfHeads), Global<float>(sinks)[first], HalfHeads);
                 }
                 auto idx = Local<int32_t>(Ub::Id, Slots);
-                auto src = Global<int32_t>(ids)[static_cast<int64_t>(request) * Width];
+                auto src = Global<int32_t>(ids)[static_cast<int64_t>(token) * indexWidth];
                 if constexpr (Paged) {
-                    DataCopyPad(idx, src, DataCopyExtParams{1, Width * 4, 0, 0, 0},
+                    // Width determines UB capacity. Only copy the actual unpadded row.
+                    DataCopyPad(idx, src, DataCopyExtParams{1, static_cast<uint32_t>(indexWidth * 4), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{});
-                    const int count = RawPaged ? columns : 33;
-                    const int tableRow = RawPaged ? request / sq : request;
                     DataCopyPad(Local<int32_t>(TableUb, RawPaged ? MaxTablePages : 64),
-                                Global<int32_t>(table)[tableRow * count],
-                                DataCopyExtParams{1, static_cast<uint32_t>(count * 4), 0, 0, 0},
+                                Global<int32_t>(table)[static_cast<int64_t>(b) * columns],
+                                DataCopyExtParams{1, static_cast<uint32_t>(columns * 4), 0, 0, 0},
                                 DataCopyPadExtParams<int32_t>{});
                 } else {
                     DataCopy(idx, src, Width);
@@ -266,10 +267,12 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 if constexpr (Paged) {
                     if (pageSize != PageUnit) {
                         ResolvePagedIds<trim, Width, true>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
-                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages, pageSize, pageMultiplier);
+                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages,
+                            pageSize, pageMultiplier, indexWidth);
                     } else {
                         ResolvePagedIds<trim, Width>(UbPtr<uint32_t>(Ub::Id), UbPtr<float>(Bias),
-                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages, PageUnit, 0);
+                            UbPtr<int32_t>(Ub::Stats + 512), visible, UbPtr<uint32_t>(TableUb), pages,
+                            PageUnit, 0, indexWidth);
                     }
                     if constexpr (RawPaged) {
                         Fence<HardEvent::V_MTE2>(0);
@@ -341,7 +344,7 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 if (!Decode && sk >= 524288) kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                 if constexpr (Decode && !Dfly) {
                     // Single-token decode waves have little cross-query KV reuse.
-                    if (!Paged && sk >= TopK && batch > 2 * GetBlockNum()) {
+                    if (!Paged && sq == 1 && sk >= TopK && batch > 2 * GetBlockNum()) {
                         kv.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
                     }
                 }
@@ -393,6 +396,15 @@ __aicore__ inline void Run(GM_ADDR q, GM_ADDR k, GM_ADDR ids, GM_ADDR lens, GM_A
                 Send<PIPE_MTE3>(RowDone);
             } else {
                 Receive<PIPE_S>(RowDone);
+            }
+            // Empty rows have no QK handshake. Acknowledge the row before another
+            // empty query can publish CountReady and RowDone on the same channels.
+            if (tiles == 0) {
+                if ASCEND_IS_AIC {
+                    Send<PIPE_S>(RowDone);
+                } else {
+                    Receive<PIPE_S>(RowDone);
+                }
             }
         }
     }
