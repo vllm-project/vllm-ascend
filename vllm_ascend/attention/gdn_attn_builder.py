@@ -927,6 +927,16 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             graph_request_count,
         )
 
+    def _build_prefill_chunks(
+        self, cu_seqlens_cpu: torch.Tensor, device: torch.device, *, pure_prefill: bool
+    ) -> GDNChunkedPrefillMetadata:
+        return _build_non_spec_chunked_prefill_metadata(
+            self,
+            cu_seqlens_cpu,
+            device,
+            build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+        )
+
     def _build_fused_metadata(
         self,
         m: CommonAttentionMetadata,
@@ -1258,7 +1268,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_has_initial_state: torch.Tensor | None = None
         checkpoint = None
         active_prefill_rows = None
-        non_spec_chunked_prefill_metadata: GDNChunkedPrefillMetadata | None = None
+        chunk_metadata: GDNChunkedPrefillMetadata | None = None
         if num_prefills > 0:
             if spec_sequence_masks is None and num_decodes > 0:
                 assert non_spec_query_start_loc is not None
@@ -1299,15 +1309,13 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     checkpoint.checkpoint_offsets.masked_fill_(~valid_state_mask, 0)
                     checkpoint.valid_state_mask = valid_state_mask
             if self._USE_COMMON_KERNEL_METADATA:
-                non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
-                    self,
-                    prefill_query_start_loc_cpu,
-                    query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                pure_prefill = num_decodes == 0 and num_spec_decodes == 0
+                chunk_metadata = self._build_prefill_chunks(
+                    prefill_query_start_loc_cpu, query_start_loc.device, pure_prefill=pure_prefill
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
-                chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64
-                chunk_offsets = non_spec_chunked_prefill_metadata.chunk_offsets_chunk64
+                chunk_indices = chunk_metadata.chunk_indices_chunk64
+                chunk_offsets = chunk_metadata.chunk_offsets_chunk64
 
         if num_prefills > 0:
             has_initial_state = self._build_prefill_has_initial_state(
@@ -1369,9 +1377,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             self._pad_decode_metadata(attn_metadata, graph_request_count)
             non_spec_conv1d_cache_indices = attn_metadata.non_spec_state_indices_tensor
         # Attach once, using the final graph-stable Tensor references.
-        self._attach_non_spec_prefill_metadata(
-            attn_metadata, non_spec_chunked_prefill_metadata, non_spec_conv1d_cache_indices
-        )
+        self._attach_non_spec_prefill_metadata(attn_metadata, chunk_metadata, non_spec_conv1d_cache_indices)
         self._attach_spec_decode_metadata(attn_metadata)
         self._attach_non_spec_decode_metadata(attn_metadata, non_spec_conv1d_cache_indices)
         # NPU gathers must use device indices, avoiding host-mask transfers on
@@ -1694,7 +1700,31 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    pass
+    _cached_pcp_chunk: GDNChunkedPrefillMetadata | None = None
+
+    def _build_prefill_chunks(
+        self, cu_seqlens_cpu: torch.Tensor, device: torch.device, *, pure_prefill: bool
+    ) -> GDNChunkedPrefillMetadata:
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        if (
+            not pure_prefill
+            or self._ascend_gdn_checkpoints
+            or self.vllm_config.model_config.dtype != torch.bfloat16
+            or not AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
+        ):
+            return super()._build_prefill_chunks(cu_seqlens_cpu, device, pure_prefill=pure_prefill)
+
+        # Equal token counts can have different request boundaries.
+        cached = self._cached_pcp_chunk
+        if cached is not None and cached.cu_seqlens_host == tuple(cu_seqlens_cpu.tolist()):
+            return copy(cached)
+
+        chunk = _build_non_spec_chunked_prefill_metadata(self, cu_seqlens_cpu, device, build_device_metadata=False)
+        # Empty sequences require device-side compaction masks that must stay batch-local.
+        if chunk.keep_meta is None:
+            self._cached_pcp_chunk = copy(chunk)
+        return chunk
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):
