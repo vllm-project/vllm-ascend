@@ -232,6 +232,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.push_aborted_requests: dict[str, dict[str, Any]] = {}
         # D request ID -> whether the failed metaserver call never dispatched P.
         self.push_failed_requests: dict[str, bool] = {}
+        self.failed_pull_reservations: set[str] = set()
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
 

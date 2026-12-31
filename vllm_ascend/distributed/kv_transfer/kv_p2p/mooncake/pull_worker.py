@@ -193,6 +193,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Complete a health probe without reading producer KV cache."""
         self.finished_requests.put((request_id, False))
 
+    def fail_reservation(self, request_id: str) -> None:
+        """Report a cancelled or expired reservation that never issued a READ."""
+        self.finished_requests.put((request_id, True))
+
     @staticmethod
     def _get_pull_transfer_mode(vllm_config: VllmConfig) -> str:
         assert vllm_config.kv_transfer_config is not None
@@ -1786,6 +1790,10 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
         """Start the pull operations described by scheduler metadata."""
+        if metadata.failed_pull_reservations:
+            assert self._recving_thread is not None
+            for rid in metadata.failed_pull_reservations:
+                self._recving_thread.fail_reservation(rid)
         if not metadata.requests:
             return
         if self.kv_transfer_config.is_kv_consumer:
