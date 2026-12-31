@@ -72,6 +72,7 @@ def _categorical_prepare_mass_kernel(
     logits_cache_stride_0,
     logits_cache_stride_1,
     logits_cache_col_ptr,
+    logits_cache_row_mapping_ptr,
     logits_ptr,
     logits_stride,
     expanded_idx_mapping_ptr,
@@ -111,17 +112,27 @@ def _categorical_prepare_mass_kernel(
         )
 
         if logits_cache_ptr is not None:
+            cache_row = req_state_idx
+            if logits_cache_row_mapping_ptr is not None:
+                cache_row = tl.load(
+                    logits_cache_row_mapping_ptr + req_state_idx,
+                    mask=is_valid_req,
+                    other=-1,
+                ).to(tl.int64)
             if logits_cache_col_ptr is not None:
                 if PER_TOKEN_COL:
-                    col = tl.load(logits_cache_col_ptr + token_idx)
+                    col = tl.load(logits_cache_col_ptr + token_idx).to(tl.int64)
                 else:
-                    col = tl.load(logits_cache_col_ptr)
+                    col = tl.load(logits_cache_col_ptr).to(tl.int64)
             else:
                 col = 0
+            # Clamp negative rows to 0 for safe address arithmetic only; the
+            # mask suppresses writes for unowned and padded requests.
+            safe_cache_row = tl.maximum(cache_row, 0)
             tl.store(
-                logits_cache_ptr + req_state_idx * logits_cache_stride_0 + col * logits_cache_stride_1 + offsets,
+                logits_cache_ptr + safe_cache_row * logits_cache_stride_0 + col * logits_cache_stride_1 + offsets,
                 logits,
-                mask=mask & is_valid_req,
+                mask=mask & is_valid_req & (cache_row >= 0),
             )
 
         if temp != 0.0 and APPLY_TEMPERATURE:
@@ -386,6 +397,7 @@ def _fused_sample_kernel(
     logits_cache_stride_0,
     logits_cache_stride_1,
     logits_cache_col_ptr,
+    logits_cache_row_mapping_ptr,
     num_tokens,
     vocab_size,
     num_blocks,
@@ -414,12 +426,21 @@ def _fused_sample_kernel(
 
         # ---- stage 1: single scan of the row (prepare logic, registers) ----
         cache_col = 0
+        cache_row = req_state_idx
         if logits_cache_ptr is not None:
+            if logits_cache_row_mapping_ptr is not None:
+                cache_row = tl.load(
+                    logits_cache_row_mapping_ptr + req_state_idx,
+                    mask=is_valid_req,
+                    other=-1,
+                ).to(tl.int64)
             if logits_cache_col_ptr is not None:
                 if PER_TOKEN_COL:
                     cache_col = tl.load(logits_cache_col_ptr + token_idx).to(tl.int64)
                 else:
                     cache_col = tl.load(logits_cache_col_ptr).to(tl.int64)
+        safe_cache_row = tl.maximum(cache_row, 0)
+        write_cache = is_valid_req & (cache_row >= 0)
 
         block_max_v = tl.full((NUM_BLOCKS,), float("-inf"), tl.float32)
         block_argmax_v = tl.zeros((NUM_BLOCKS,), tl.int64)
@@ -444,11 +465,11 @@ def _fused_sample_kernel(
             if logits_cache_ptr is not None:
                 tl.store(
                     logits_cache_ptr
-                    + req_state_idx * logits_cache_stride_0
+                    + safe_cache_row * logits_cache_stride_0
                     + cache_col * logits_cache_stride_1
                     + offsets,
                     logits,
-                    mask=mask & is_valid_req,
+                    mask=mask & write_cache,
                 )
 
             if APPLY_TEMPERATURE:
@@ -611,6 +632,7 @@ def _categorical_sample(
     use_fp64: bool = False,
     *,
     is_drafting: bool = False,
+    logits_cache_row_mapping: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample token ids from logits with categorical sampling.
 
@@ -623,17 +645,59 @@ def _categorical_sample(
 
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
-    if logits_cache_col is not None:
-        logits_cache_col = logits_cache_col.contiguous()
 
     num_tokens, vocab_size = logits.shape
+    if logits_cache_col is not None:
+        if logits_cache_col.device != logits.device:
+            raise ValueError("logits_cache_col must be on the same device as logits.")
+        if logits_cache_col.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"logits_cache_col must be int32 or int64, got {logits_cache_col.dtype}.")
+        if logits_cache_col.ndim == 0:
+            per_token_col = False
+        elif logits_cache_col.ndim == 1 and logits_cache_col.shape[0] == num_tokens:
+            per_token_col = True
+        else:
+            raise ValueError(
+                f"logits_cache_col must be 0D or 1D of length {num_tokens}, got shape {tuple(logits_cache_col.shape)}."
+            )
+        logits_cache_col = logits_cache_col.contiguous()
+    else:
+        per_token_col = False
+
     if logits_cache is not None:
+        if logits_cache.stride(-1) != 1:
+            raise ValueError("logits_cache vocabulary dimension must be contiguous.")
         assert logits_cache.size(-1) >= vocab_size, (
             f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
             f"than the sampled logits ({vocab_size}). Cached logits would be truncated."
         )
+        if logits_cache_row_mapping is not None:
+            if logits_cache_row_mapping.ndim != 1:
+                raise ValueError(
+                    f"logits_cache_row_mapping must be 1D, got shape {tuple(logits_cache_row_mapping.shape)}."
+                )
+            if logits_cache_row_mapping.dtype not in (torch.int32, torch.int64):
+                raise ValueError(
+                    f"logits_cache_row_mapping must be int32 or int64, got {logits_cache_row_mapping.dtype}."
+                )
+            if logits_cache_row_mapping.device != logits.device:
+                raise ValueError("logits_cache_row_mapping must be on the same device as logits.")
+            if logits_cache_row_mapping.shape[0] < temperature.shape[0]:
+                raise ValueError(
+                    f"logits_cache_row_mapping length ({logits_cache_row_mapping.shape[0]}) must cover "
+                    f"request slots ({temperature.shape[0]})."
+                )
+            logits_cache_row_mapping = logits_cache_row_mapping.contiguous()
+    else:
+        logits_cache_row_mapping = None
+
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
+
+    # Bind cache column as the speculative step only when a cache is supplied so
+    # cache-absent calls never alter RNG seeds based on column indices.
+    draft_step = logits_cache_col if logits_cache is not None else None
+    per_token_col_active = per_token_col and draft_step is not None
 
     num_blocks_f = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
     padded_f = triton.next_power_of_2(num_blocks_f)
@@ -646,10 +710,6 @@ def _categorical_sample(
     ):
         sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
         grid = (min(vectorcore_num, num_tokens),)
-        # Mirror the two-kernel dispatch: the draft step is bound only when
-        # the logits cache is present, so sampling is invariant to batch
-        # size and path selection for cache-absent calls.
-        draft_step = logits_cache_col if logits_cache is not None else None
         _fused_sample_kernel[grid](
             sampled,
             logits,
@@ -662,6 +722,7 @@ def _categorical_sample(
             logits_cache.stride(0) if logits_cache is not None else 0,
             logits_cache.stride(1) if logits_cache is not None else 0,
             draft_step,
+            logits_cache_row_mapping,
             num_tokens,
             vocab_size,
             num_blocks_f,
@@ -673,7 +734,7 @@ def _categorical_sample(
             NUM_BLOCKS=padded_f,
             APPLY_TEMPERATURE=apply_temperature,
             IS_DRAFTING=is_drafting,
-            PER_TOKEN_COL=draft_step is not None and draft_step.dim() > 0,
+            PER_TOKEN_COL=per_token_col_active,
         )
         return sampled
 
@@ -685,7 +746,6 @@ def _categorical_sample(
     block_mass_workspace = torch.empty(num_tokens, num_blocks, dtype=torch.float32, device=logits.device)
     fine_mass = torch.empty(num_tokens, num_blocks, _NUM_FINE_BLOCKS, dtype=torch.float32, device=logits.device)
     sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
-    per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
 
     total_tasks = num_tokens * num_blocks
     num_workers = min(_get_vectorcore_num(), total_tasks)
@@ -703,7 +763,8 @@ def _categorical_sample(
         logits_cache,
         logits_cache.stride(0) if logits_cache is not None else 0,
         logits_cache.stride(1) if logits_cache is not None else 0,
-        logits_cache_col,
+        draft_step,
+        logits_cache_row_mapping,
         logits,
         logits.stride(0),
         expanded_idx_mapping,
@@ -715,7 +776,7 @@ def _categorical_sample(
         FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
         NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
         APPLY_TEMPERATURE=apply_temperature,
-        PER_TOKEN_COL=per_token_col,
+        PER_TOKEN_COL=per_token_col_active,
     )
 
     sample_workers = min(_get_vectorcore_num(), num_tokens)
@@ -734,7 +795,7 @@ def _categorical_sample(
         logits.stride(0),
         expanded_idx_mapping,
         seed,
-        logits_cache_col if logits_cache is not None else None,
+        draft_step,
         pos,
         temperature,
         num_tokens,
@@ -748,7 +809,7 @@ def _categorical_sample(
         PADDED_NUM_BLOCKS=padded_num_blocks,
         APPLY_TEMPERATURE=apply_temperature,
         IS_DRAFTING=is_drafting,
-        PER_TOKEN_COL=per_token_col,
+        PER_TOKEN_COL=per_token_col_active,
     )
     return sampled
 
@@ -771,11 +832,8 @@ def _categorical_sample_main(
     logits_cache_row_mapping: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    # Upstream may shard the logits cache across TP ranks and expose the
-    # per-row mapping. The NPU kernels index the cache by request state and
-    # support neither sharding nor a row mapping.
-    if logits_cache_row_mapping is not None:
-        raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
+    # Both fused and two-kernel paths map request states to rank-local cache
+    # rows while keeping temperature, seed, and position indexed by request state.
     if logits_cache_source is not None:
         raise NotImplementedError("A separate draft-logits cache source is not supported on NPU.")
     if bias is not None:
@@ -794,6 +852,7 @@ def _categorical_sample_main(
         logits_cache_col,
         use_fp64,
         is_drafting=is_drafting,
+        logits_cache_row_mapping=logits_cache_row_mapping,
     )
 
 

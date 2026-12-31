@@ -119,6 +119,10 @@ def resample(
     seed: torch.Tensor,
     pos: torch.Tensor,
     has_draft_logits: bool | None = None,
+    cumulative_log_p: torch.Tensor | None = None,
+    use_block_verification: bool = False,
+    draft_temperature: torch.Tensor | None = None,
+    draft_logits_row_mapping: torch.Tensor | None = None,
 ) -> None:
 ```
 
@@ -128,15 +132,19 @@ def resample(
 | `num_sampled` | Input/Output | `[num_reqs]` | int32. On entry it is the rejected/bonus step. On return it is `step + 1`. |
 | `target_logits` | Input | `[num_logits, vocab_size]` | fp16, bf16, or fp32. Vocabulary dimension must be contiguous. |
 | `target_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected row. |
-| `draft_logits` | Input | `[max_num_reqs, num_speculative_steps, vocab_size]` or `None` | fp16, bf16, or fp32. `None` selects one-hot draft semantics. Vocabulary dimension must be contiguous when present. |
+| `draft_logits` | Input | `[num_cache_rows, num_speculative_steps, draft_vocab_size]` or `None` | fp16, bf16, or fp32. `None` selects one-hot draft semantics. `num_cache_rows` is `max_num_reqs` when replicated or `ceil(max_num_reqs / tp_size)` when batch-sharded. Vocabulary dimension must be contiguous when present. |
 | `draft_rejected_logsumexp` | Input | `[num_reqs]` | fp32 LSE for each rejected draft row. |
 | `cu_num_logits` | Input | `[num_reqs + 1]` | int32 prefix sum of logit rows. Request lengths may be ragged. |
 | `expanded_idx_mapping` | Input | `[num_logits]` | int32 mapping from global logit row to request-state row. |
 | `draft_sampled` | Input | `[num_logits]` | int32 shifted draft-token stream. One-hot rejection reads `draft_sampled[row + 1]`. |
 | `temperature` | Input | `[max_num_reqs]` | fp32. Zero is the greedy sentinel; non-zero selects random sampling. |
 | `seed` | Input | `[max_num_reqs]` | int64 request-state seed. |
-| `pos` | Input | `[num_logits]` | int64 logical position; currently cast to int32 by the NPU random path. |
+| `pos` | Input | `[num_logits]` | int64 logical per-token position indexed by `resample_token_idx`; currently cast to int32 by the NPU random path. |
 | `has_draft_logits` | Attribute | scalar | If `None`, inferred from `draft_logits is not None`. Pass `False` when an upper layer replaced `None` with a dummy tensor. |
+| `cumulative_log_p` | Input | `[num_logits]` or `None` | Optional fp32 cumulative log-probability prefix for block verification. |
+| `use_block_verification` | Attribute | scalar | Enables block-verification residual scaling when `True`. |
+| `draft_temperature` | Input | `[max_num_reqs]` or `None` | Optional per-request draft temperature; defaults to `temperature`. |
+| `draft_logits_row_mapping` | Input | `[max_num_reqs]` or `None` | Optional contiguous 1-D int32/int64 request-state to local cache-row mapping (`-1` for unowned rows). Requires `has_draft_logits=True`. |
 
 `temperature` is used here to distinguish greedy and random rows. The surrounding rejection path owns the logits/LSE preprocessing contract.
 
@@ -267,3 +275,13 @@ pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_resample.py
 ```
 
 Performance is validated separately with `msprof op`; the numerical UT does not use Python wall time as an operator-performance metric.
+
+## Batch-Sharded Draft Logits Caches
+
+`resample(..., draft_logits_row_mapping=...)` directly reads a rank-local sharded cache of shape `[num_cache_rows, num_steps, draft_vocab_size]` without copying vocabulary rows.
+
+- `draft_logits_row_mapping` must be `None` (replicated cache) or a contiguous 1-D `int32`/`int64` tensor on the same device as `target_logits` covering all request slots (`shape[0] >= temperature.shape[0]`). Passing a non-`None` mapping when `has_draft_logits=False` raises `ValueError`.
+- `temperature`, `draft_temperature`, and `seed` remain indexed by the original request-state slot (`req_state_idx`), while `pos` remains indexed per token row (`resample_token_idx`), never by the local cache row.
+- Callers (`rejection_sample`) validate `draft_logits_row_mapping` and mask stale overwritten drafts (via `DraftLogitsCache.stale_drafts()`) as well as contract-violating out-of-draft-vocab draft IDs (`draft_vocab_size <= draft_id < target_vocab_size`) to `-1` in a non-in-place verification copy before invoking verification or resampling.
+- Both `_resample_kernel` and `_categorical_finalize_kernel` map `req_state_idx` through `draft_logits_row()` and fold `draft_row >= 0` into `is_valid_rejected_draft` so unowned or stale rows fall back to the target distribution without applying `RESAMPLE_NOISE_SALT`.
+- In `_categorical_finalize_kernel`, the `draft_logits` load sits outside an `if is_random_residual:` branch, so it preserves the full mask (`valid_token_mask & (token_ids < draft_vocab_size) & is_random_residual & has_total_mass & (draft_row >= 0)`) and guards step addressing with `safe_resample_idx = tl.where(is_random_residual, resample_idx, 0)` to prevent out-of-bounds reads on full K-step acceptance (`resample_idx == K`) at the last compact cache row.

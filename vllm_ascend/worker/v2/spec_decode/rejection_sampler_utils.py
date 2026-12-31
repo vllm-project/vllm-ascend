@@ -18,11 +18,15 @@
 # This file is a part of the vllm-ascend project.
 
 
+import functools
+import inspect
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import _TL_RAND_MIN, spec_step_seed
+from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_cumulative_log_p_kernel,
     _compute_global_residual_mass,
@@ -50,6 +54,125 @@ if TYPE_CHECKING:
 _ENTROPY_EPSILON = 1e-10
 
 
+def _validate_draft_logits_row_mapping(
+    row_mapping: torch.Tensor,
+    *,
+    device: torch.device,
+    expected_num_slots: int,
+) -> None:
+    """Validate sharded draft-logits row mapping before any kernel launch."""
+    if row_mapping.ndim != 1:
+        raise ValueError(f"draft_logits_row_mapping must be 1D, got shape {tuple(row_mapping.shape)}.")
+    if row_mapping.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"draft_logits_row_mapping must be int32 or int64, got {row_mapping.dtype}.")
+    if row_mapping.device != device:
+        raise ValueError("draft_logits_row_mapping must be on the same device as target_logits.")
+    if not row_mapping.is_contiguous():
+        raise ValueError("draft_logits_row_mapping must be contiguous.")
+    if row_mapping.shape[0] < expected_num_slots:
+        raise ValueError(
+            f"draft_logits_row_mapping length ({row_mapping.shape[0]}) must cover request slots ({expected_num_slots})."
+        )
+
+
+@functools.lru_cache(maxsize=8)
+def _class_stale_drafts_arity(cache_cls: type) -> int | None:
+    stale_fn = getattr(cache_cls, "stale_drafts", None)
+    if not callable(stale_fn):
+        return None
+    params = list(inspect.signature(stale_fn).parameters.values())
+    if params and params[0].name == "self":
+        params = params[1:]
+    positional = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    return len(positional)
+
+
+def _stale_drafts_arity(draft_logits_cache: object) -> int:
+    arity = _class_stale_drafts_arity(type(draft_logits_cache))
+    if arity is not None:
+        return arity
+    stale_fn = getattr(draft_logits_cache, "stale_drafts", None)
+    if not callable(stale_fn):
+        return 0
+    params = list(inspect.signature(stale_fn).parameters.values())
+    positional = [
+        p for p in params if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if positional:
+        return len(positional)
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return 1
+    return 0
+
+
+def _prepare_verify_draft_sampled(
+    draft_logits_cache: "torch.Tensor | DraftLogitsCache | None",
+    draft_sampled: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    *,
+    target_vocab_size: int,
+    target_device: torch.device,
+    expected_num_slots: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
+    """Resolve draft_logits_cache and build a non-in-place verification copy of draft_sampled.
+
+    Supports all three caller shapes (None, raw Tensor, DraftLogitsCache):
+    - None: pass through untouched.
+    - Raw Tensor: no row mapping or stale_drafts check; still mask draft tokens
+      outside a physically narrower draft vocabulary to -1.
+    - DraftLogitsCache: validate row_mapping before any kernel launch, enforce
+      stale_drafts ownership checking when sharded (compatible with both pre- and
+      post-vllm#70479 signatures), and mask out-of-draft-vocab draft tokens to -1.
+    """
+    if draft_logits_cache is None:
+        return None, None, draft_sampled
+
+    if isinstance(draft_logits_cache, torch.Tensor):
+        draft_logits = draft_logits_cache
+        verify_drafts = draft_sampled
+        if draft_logits.size(-1) < target_vocab_size:
+            oob_draft = (expanded_local_pos > 0) & (verify_drafts >= draft_logits.size(-1))
+            verify_drafts = verify_drafts.masked_fill(oob_draft, -1)
+        return draft_logits, None, verify_drafts
+
+    draft_logits = draft_logits_cache.values
+    draft_logits_row_mapping = draft_logits_cache.row_mapping
+    verify_drafts = draft_sampled
+    if draft_logits_row_mapping is not None:
+        _validate_draft_logits_row_mapping(
+            draft_logits_row_mapping,
+            device=target_device,
+            expected_num_slots=expected_num_slots,
+        )
+        arity = _stale_drafts_arity(draft_logits_cache)
+        if arity == 0:
+            raise RuntimeError("Sharded DraftLogitsCache requires stale_drafts() ownership validation.")
+        # TODO: Drop the 1-arg InputBatch shim once the pinned vLLM includes
+        # upstream vllm#70479 (2-arg stale_drafts(expanded_idx_mapping, expanded_local_pos)).
+        if arity >= 2:
+            stale = draft_logits_cache.stale_drafts(expanded_idx_mapping, expanded_local_pos)
+        else:
+            chunk_view = SimpleNamespace(
+                expanded_idx_mapping=expanded_idx_mapping,
+                expanded_local_pos=expanded_local_pos,
+            )
+            stale = draft_logits_cache.stale_drafts(chunk_view)
+        if stale is None:
+            raise RuntimeError("Sharded DraftLogitsCache.stale_drafts() unexpectedly returned None.")
+        verify_drafts = verify_drafts.masked_fill(stale, -1)
+
+    if draft_logits.size(-1) < target_vocab_size:
+        # Reject contract-violating draft IDs in [draft_vocab_size, target_vocab_size)
+        # up front so finite target log-probs cannot falsely pass ratio tests
+        # against a -inf draft log-prob.
+        oob_draft = (expanded_local_pos > 0) & (verify_drafts >= draft_logits.size(-1))
+        verify_drafts = verify_drafts.masked_fill(oob_draft, -1)
+    return draft_logits, draft_logits_row_mapping, verify_drafts
+
+
 @triton.jit
 def _probabilistic_rejection_kernel(
     # [num_reqs, num_speculative_steps + 1]
@@ -75,10 +198,13 @@ def _probabilistic_rejection_kernel(
     target_local_sumexp_stride,
     # [num_logits]
     draft_sampled_ptr,
-    # [max_num_reqs, num_speculative_steps, V]
+    # [num_cache_rows, num_speculative_steps, V]
     draft_logits_ptr,
     draft_logits_stride_0,
     draft_logits_stride_1,
+    draft_vocab_size,
+    # [max_num_reqs] Request state -> local cache row; None when replicated.
+    draft_logits_row_mapping_ptr,
     # [num_logits, num_blocks]
     draft_local_max_ptr,
     draft_local_max_stride,
@@ -120,6 +246,11 @@ def _probabilistic_rejection_kernel(
     # offsets in int32, which overflows when num_logits exceeds INT32_MAX
     # (upstream vllm #46560).
     req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    draft_row = req_state_idx
+    if HAS_DRAFT_LOGITS:
+        draft_row = draft_logits_row(req_state_idx, draft_logits_row_mapping_ptr)
+    safe_draft_row = tl.maximum(draft_row, 0)
+    has_draft_row = draft_row >= 0
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     num_tokens = end_idx - start_idx
@@ -171,6 +302,8 @@ def _probabilistic_rejection_kernel(
                     tl.store(sampled_ptr + req_idx * sampled_stride + i, target_argmax)
             elif USE_BLOCK_VERIFICATION:
                 accepted = draft_sampled >= 0
+                if HAS_DRAFT_LOGITS:
+                    accepted &= has_draft_row
                 if accepted:
                     u_pos = tl.load(pos_ptr + logit_idx).to(tl.int32)
                     # An uncommitted position can be verified again at a
@@ -233,6 +366,8 @@ def _probabilistic_rejection_kernel(
                 # -1 is used for placeholder draft token ids that should be
                 # rejected.
                 is_valid_draft = draft_sampled >= 0
+                if HAS_DRAFT_LOGITS:
+                    is_valid_draft &= has_draft_row & (draft_sampled < draft_vocab_size)
                 # Avoid possible OOB ptr access.
                 draft_sampled = tl.maximum(0, draft_sampled)
                 target_logit = tl.load(target_logits_ptr + logit_idx * target_logits_stride + draft_sampled).to(
@@ -262,9 +397,11 @@ def _probabilistic_rejection_kernel(
                 if HAS_DRAFT_LOGITS:
                     draft_logit = tl.load(
                         draft_logits_ptr
-                        + req_state_idx * draft_logits_stride_0
+                        + safe_draft_row * draft_logits_stride_0
                         + i * draft_logits_stride_1
-                        + draft_sampled
+                        + draft_sampled,
+                        mask=is_valid_draft,
+                        other=float("-inf"),
                     ).to(tl.float32)
                     # Match the temperature-scaled block statistics.
                     draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
@@ -395,22 +532,19 @@ def rejection_sample(
     assert draft_temperature.shape == temperature.shape
     if use_fp64:
         raise NotImplementedError("FP64 rejection sampling is not supported on NPU.")
-    # Upstream passes a `DraftLogitsCache` (values plus an optional per-row
-    # mapping); public callers (and the frozen one-card E2E) still pass
-    # the raw per-step tensor, which never carries a per-row mapping.
-    if draft_logits_cache is None:
-        draft_logits = None
-        draft_logits_row_mapping = None
-    elif isinstance(draft_logits_cache, torch.Tensor):
-        draft_logits = draft_logits_cache
-        draft_logits_row_mapping = None
-    else:
-        draft_logits_row_mapping = draft_logits_cache.row_mapping
-        draft_logits = draft_logits_cache.values
-    if draft_logits_row_mapping is not None:
-        # vLLM #63554 can shard the draft logits cache across TP ranks;
-        # the NPU kernels index it by request state, so reject sharding.
-        raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
+    # Resolve None / raw Tensor / DraftLogitsCache, validate any sharded row
+    # mapping before launching the stats kernels, and rebind draft_sampled to a
+    # non-in-place masked copy so all four downstream calls (cumulative_log_p,
+    # residual_mass, rejection, and resample) observe identical stale/OOB masks.
+    draft_logits, draft_logits_row_mapping, draft_sampled = _prepare_verify_draft_sampled(
+        draft_logits_cache,
+        draft_sampled,
+        expanded_idx_mapping,
+        expanded_local_pos,
+        target_vocab_size=target_logits.shape[1],
+        target_device=target_logits.device,
+        expected_num_slots=temperature.shape[0],
+    )
     if fly_window_size > 0:
         raise NotImplementedError("FLy rejection sampling is not supported on NPU.")
     if (
@@ -610,6 +744,8 @@ def rejection_sample(
         draft_logits,
         draft_logits.stride(0),
         draft_logits.stride(1),
+        draft_vocab_size,
+        draft_logits_row_mapping,
         draft_local_max,
         draft_local_max.stride(0),
         draft_local_sumexp,
@@ -655,5 +791,6 @@ def rejection_sample(
         draft_temperature=draft_temperature,
         cumulative_log_p=cumulative_log_p,
         use_block_verification=use_block_verification,
+        draft_logits_row_mapping=draft_logits_row_mapping if has_draft_logits else None,
     )
     return sampled, num_sampled

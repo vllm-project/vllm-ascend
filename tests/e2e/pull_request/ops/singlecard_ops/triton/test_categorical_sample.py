@@ -49,6 +49,7 @@ def _sample(
     is_drafting: bool = False,
     logits_cache: torch.Tensor | None = None,
     logits_cache_col: torch.Tensor | None = None,
+    logits_cache_row_mapping: torch.Tensor | None = None,
     use_fp64: bool = False,
 ) -> torch.Tensor:
     """Call the version-compatible public categorical entry explicitly."""
@@ -62,6 +63,7 @@ def _sample(
         is_drafting=is_drafting,
         logits_cache=logits_cache,
         logits_cache_col=logits_cache_col,
+        logits_cache_row_mapping=logits_cache_row_mapping,
         use_fp64=use_fp64,
     )
 
@@ -1176,3 +1178,50 @@ def test_categorical_sample_near_one_uniform_stays_in_support(monkeypatch, path)
         assert set(sampled_cpu.tolist()).issubset(support), (
             f"out-of-support ids in {path} round {round_idx}: {set(sampled_cpu.tolist()) - support}"
         )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("path", ["fused", "two_kernel"])
+@torch.inference_mode()
+def test_categorical_sample_sharded_row_mapping_sentinel_slice(monkeypatch, path):
+    """Sharded row_mapping writes only owned slots inside the compact cache slice."""
+    torch.manual_seed(809)
+    max_num_reqs, compact_rows, num_steps, vocab_size = 10, 3, 2, 1031
+    poison = 777.0
+    backing = torch.full((max_num_reqs + 2, num_steps, vocab_size), poison, dtype=torch.float32, device=DEVICE)
+    compact_cache = backing[2 : 2 + compact_rows]
+    row_mapping = torch.full((max_num_reqs,), -1, dtype=torch.int32, device=DEVICE)
+    row_mapping[9] = 2
+    row_mapping[1] = 0
+    idx_mapping = torch.tensor([9, 5, 1, -1], dtype=torch.int32, device=DEVICE)
+    temperature = torch.linspace(0.5, 1.4, max_num_reqs, dtype=torch.float32, device=DEVICE)
+    seed, pos = _seed_and_pos(4, max_num_reqs)
+    logits = torch.randn(4, vocab_size, dtype=torch.float32, device=DEVICE)
+    monkeypatch.setattr(
+        categorical_sample_module,
+        "get_current_hardware_profile",
+        lambda: SimpleNamespace(supports=lambda _: path == "fused"),
+    )
+
+    sampled = _sample(
+        logits,
+        idx_mapping,
+        temperature,
+        seed,
+        pos,
+        apply_temperature=True,
+        is_drafting=True,
+        logits_cache=compact_cache,
+        logits_cache_col=torch.tensor([0, 1, 1, 0], dtype=torch.int32, device=DEVICE),
+        logits_cache_row_mapping=row_mapping,
+    )
+    torch.npu.synchronize()
+    assert torch.all(backing[:2] == poison)
+    assert torch.all(backing[2 + compact_rows :] == poison)
+    torch.testing.assert_close(compact_cache[2, 0], logits[0], rtol=0, atol=0)
+    torch.testing.assert_close(compact_cache[0, 1], logits[2], rtol=0, atol=0)
+    assert torch.all(compact_cache[1] == poison)
+    assert ((sampled[:3] >= 0) & (sampled[:3] < vocab_size)).all()

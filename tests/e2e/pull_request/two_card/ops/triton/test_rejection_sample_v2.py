@@ -4,12 +4,18 @@
 
 import gc
 from itertools import product
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import unconditional_to_conditional_rates
+from vllm.v1.worker.gpu.spec_decode import draft_logits as draft_logits_module
+from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_sampler_module
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+    RejectionSampler,
+    unconditional_to_conditional_rates,
+)
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -823,3 +829,458 @@ def test_nan_draft_logits_rejected_and_resampled_from_target(use_block_verificat
     else:
         assert num_sampled.tolist() == [1] * num_trials
         assert set(sampled[:, 0].tolist()) == {tok_tile0, tok_tile1}
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@torch.inference_mode()
+def test_sharded_overwritten_stale_row_matches_target_only_bitwise(monkeypatch, use_block_verification):
+    """Overwritten cache rows with row_mapping >= 0 must recover from target without reading new owner's q."""
+    torch.manual_seed(601)
+    device = "npu"
+    vocab_size, num_steps = 128, 2
+    max_num_reqs = 4
+
+    monkeypatch.setattr(
+        draft_logits_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+    )
+    cache = draft_logits_module.DraftLogitsCache(
+        max_num_reqs,
+        num_steps,
+        vocab_size,
+        dtype=torch.float32,
+        fill=0.0,
+        device=device,
+        sharded=True,
+    )
+    # Step 1: req 0 owns compact row 0.
+    cache.assign(torch.tensor([0, 1], dtype=torch.int32, device=device), np.array([0, 1], dtype=np.int32))
+    # Step 2: req 0 is skipped while req 2 overwrites compact row 0.
+    # req 0 keeps row_mapping[0] == 0 >= 0, while inverse_row_mapping[0] == 2 != 0!
+    cache.assign(torch.tensor([2, 3], dtype=torch.int32, device=device), np.array([2, 3], dtype=np.int32))
+    assert int(cache.row_mapping[0].item()) == 0
+    assert int(cache.inverse_row_mapping[0].item()) == 2
+
+    # Populate row 0 with req 2's sharp logits (completely different from req 0).
+    cache.values[0].fill_(-20.0)
+    cache.values[0, :, 11] = 20.0
+
+    # Verify req 0 (stale, row_mapping >= 0) and req 2 (live owner of row 0).
+    target_logits = torch.randn(2 * (num_steps + 1), vocab_size, dtype=torch.float32, device=device)
+    draft_sampled = torch.tensor([5, 11, 11, 7, 11, 11], dtype=torch.int64, device=device)
+    original_drafts = draft_sampled.clone()
+    cu_num_logits = torch.tensor([0, 3, 6], dtype=torch.int32, device=device)
+    pos = torch.arange(6, dtype=torch.int32, device=device) * 3 + 1
+    idx_mapping = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    expanded_idx = torch.tensor([0, 0, 0, 2, 2, 2], dtype=torch.int32, device=device)
+    expanded_local_pos = torch.tensor([0, 1, 2, 0, 1, 2], dtype=torch.int32, device=device)
+    temperature = torch.full((max_num_reqs,), 0.8, dtype=torch.float32, device=device)
+    seed = torch.tensor([101, 202, 303, 404], dtype=torch.int64, device=device)
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=cache,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    # Caller's draft_sampled must stay untouched.
+    assert torch.equal(draft_sampled, original_drafts)
+    assert num_sampled[0].item() == 1
+
+    # Pure target-only reference for stale req 0 (draft_sampled masked to -1,
+    # draft_logits_cache=None -> no RESAMPLE_NOISE_SALT added).
+    ref_sampled, ref_counts = rejection_sample(
+        target_logits=target_logits[:3],
+        draft_logits_cache=None,
+        draft_sampled=torch.tensor([5, -1, -1], dtype=torch.int64, device=device),
+        cu_num_logits=torch.tensor([0, 3], dtype=torch.int32, device=device),
+        pos=pos[:3],
+        idx_mapping=torch.tensor([0], dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.tensor([0, 0, 0], dtype=torch.int32, device=device),
+        expanded_local_pos=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    assert ref_counts[0].item() == 1
+    assert sampled[0, 0].item() == ref_sampled[0, 0].item()
+
+    # Live new owner req 2 (batch index 1, owns compact row 0) must match a
+    # replicated cache holding req 2's logits at slot 2 bitwise.
+    replicated = torch.zeros((max_num_reqs, num_steps, vocab_size), dtype=torch.float32, device=device)
+    replicated[2] = cache.values[0]
+    live_sampled, live_counts = rejection_sample(
+        target_logits=target_logits[3:6],
+        draft_logits_cache=replicated,
+        draft_sampled=draft_sampled[3:6],
+        cu_num_logits=torch.tensor([0, 3], dtype=torch.int32, device=device),
+        pos=pos[3:6],
+        idx_mapping=torch.tensor([2], dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.tensor([2, 2, 2], dtype=torch.int32, device=device),
+        expanded_local_pos=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    assert num_sampled[1].item() == live_counts[0].item()
+    n_live = int(live_counts[0].item())
+    assert torch.equal(sampled[1, :n_live], live_sampled[0, :n_live])
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("cache_kind", ["raw_tensor", "sharded_cache"])
+@pytest.mark.parametrize("mode", ["standard", "block", "entropy"])
+@pytest.mark.parametrize("draft_case", ["oob_draft_id", "valid_draft_rejected_to_target_only_col"])
+@torch.inference_mode()
+def test_narrow_draft_vocab_rejects_oob_draft_ids_and_allows_target_only_residual(
+    monkeypatch, cache_kind, mode, draft_case
+):
+    """OOB draft IDs are rejected; valid drafts rejected still sample target-only columns (q=0)."""
+    device = "npu"
+    draft_vocab_size, target_vocab_size = 64, 80
+    num_steps, num_reqs = 2, 4
+
+    # Target puts overwhelming mass on target-only token 75 (>= draft_vocab_size)
+    # and negligible mass on token 5 (< draft_vocab_size).
+    target_logits = torch.full((num_reqs * (num_steps + 1), target_vocab_size), -30.0, device=device)
+    target_logits[:, 70] = 0.0
+    target_logits[:, 75] = 25.0
+
+    if cache_kind == "raw_tensor":
+        cache = torch.full((num_reqs, num_steps, draft_vocab_size), -20.0, dtype=torch.float32, device=device)
+        cache[:, :, 5] = 20.0
+    else:
+        monkeypatch.setattr(
+            draft_logits_module,
+            "get_tp_group",
+            lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+        )
+        cache = draft_logits_module.DraftLogitsCache(
+            num_reqs,
+            num_steps,
+            draft_vocab_size,
+            dtype=torch.float32,
+            fill=-20.0,
+            device=device,
+            sharded=True,
+        )
+        cache.assign(
+            torch.arange(num_reqs, dtype=torch.int32, device=device),
+            np.arange(num_reqs, dtype=np.int32),
+        )
+        cache.values[:, :, 5] = 20.0
+
+    draft_id = 70 if draft_case == "oob_draft_id" else 5
+    draft_sampled = torch.tensor([0, draft_id, draft_id], dtype=torch.int64, device=device).repeat(num_reqs)
+    cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=device) * (num_steps + 1)
+    pos = torch.arange(num_reqs * (num_steps + 1), dtype=torch.int32, device=device)
+    idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device)
+    expanded_idx = idx_mapping.repeat_interleave(num_steps + 1)
+    expanded_local_pos = torch.arange(num_steps + 1, dtype=torch.int32, device=device).repeat(num_reqs)
+
+    sampled, num_sampled = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=cache,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        temperature=torch.ones(num_reqs, dtype=torch.float32, device=device),
+        seed=torch.arange(num_reqs, dtype=torch.int64, device=device) + 7,
+        num_speculative_steps=num_steps,
+        use_block_verification=(mode == "block"),
+        use_entropy_verify=(mode == "entropy"),
+        posterior_threshold=0.5,
+        posterior_alpha=0.2,
+    )
+    # Both OOB draft tokens (70 >= 64) and rejected valid drafts (5 < 64) must
+    # resample to target-only extension column 75 where q = 0.
+    assert num_sampled.cpu().tolist() == [1] * num_reqs
+    assert sampled[:, 0].cpu().tolist() == [75] * num_reqs
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_sharded_rejection_sample_mixed_temp_multichunk_and_zero_residual(monkeypatch):
+    """Cover mixed temps, distinct draft_temperature, real _verify_in_chunks, AV, unowned, and synthetic 0/1."""
+    torch.manual_seed(709)
+    device = "npu"
+    vocab_size, num_steps, num_reqs = 256, 2, 4
+
+    monkeypatch.setattr(
+        draft_logits_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=2, rank_in_group=0),
+    )
+    cache = draft_logits_module.DraftLogitsCache(
+        num_reqs,
+        num_steps,
+        vocab_size,
+        dtype=torch.float32,
+        fill=0.0,
+        device=device,
+        sharded=True,
+    )
+    cache.assign(
+        torch.arange(num_reqs, dtype=torch.int32, device=device),
+        np.arange(num_reqs, dtype=np.int32),
+    )
+    # Owned slots on rank 0: slot 0 -> row 0, slot 2 -> row 1. Slots 1 & 3 are unowned (-1).
+    cache.values.normal_()
+    # Slot 2 exercises zero-residual fallback with valid target_argmax == 0.
+    cache.values[1].fill_(float("-inf"))
+    cache.values[1, 0, 0] = 20.0
+    cache.values[1, 0, 5] = 6.0
+
+    target_logits = torch.randn(num_reqs * (num_steps + 1), vocab_size, dtype=torch.float32, device=device)
+    target_logits[6:9].fill_(float("-inf"))
+    target_logits[6:9, 0] = 20.0
+
+    draft_sampled = torch.tensor(
+        [0, 1, 2, 0, 3, 4, 0, 5, 5, 0, 6, 7],
+        dtype=torch.int64,
+        device=device,
+    )
+    cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32) * (num_steps + 1)
+    cu_num_logits = torch.from_numpy(cu_num_logits_np).to(device)
+    pos = torch.arange(num_reqs * (num_steps + 1), dtype=torch.int32, device=device) + 5
+    idx_mapping_np = np.arange(num_reqs, dtype=np.int32)
+    idx_mapping = torch.from_numpy(idx_mapping_np).to(device)
+    expanded_idx = idx_mapping.repeat_interleave(num_steps + 1)
+    expanded_local_pos = torch.arange(num_steps + 1, dtype=torch.int32, device=device).repeat(num_reqs)
+    # Mixed greedy (req 3) and positive temperatures, plus distinct draft_temperature.
+    temperature = torch.tensor([0.7, 0.9, 1.0, 0.0], dtype=torch.float32, device=device)
+    draft_temperature = torch.tensor([0.5, 0.6, 1.0, 0.0], dtype=torch.float32, device=device)
+    seed = torch.tensor([11, 22, 33, 44], dtype=torch.int64, device=device)
+
+    full_sampled, full_counts = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=cache,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        temperature=temperature,
+        draft_temperature=draft_temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_entropy_verify=False,
+    )
+    # Req 2 (zero residual): must recover valid target_argmax == 0.
+    assert full_counts[2].item() == 1
+    assert full_sampled[2, 0].item() == 0
+
+    # Real upstream RejectionSampler._verify_in_chunks: multi-chunk (max_chunk_logits=6
+    # splits into [0:2] and [2:4] with second chunk lo > 0) and AV compacted single-chunk.
+    # Route upstream rejection_sample to the Ascend implementation with explicit
+    # use_entropy_verify=False so standalone operator runs never require an initialized AscendConfig.
+    monkeypatch.setattr(
+        rejection_sampler_module,
+        "rejection_sample",
+        lambda *args, **kwargs: rejection_sample(*args, use_entropy_verify=False, **kwargs),
+    )
+    rs = RejectionSampler.__new__(RejectionSampler)
+    rs.num_speculative_steps = num_steps
+    rs.use_block_verification = False
+    rs.fly_window_size = 0
+    rs.fly_entropy_threshold = 0.0
+    rs.fly_entropy_top_k = 0
+    rs.synthetic_conditional_rates = None
+    rs.watermark_key = None
+    rs.sampler = SimpleNamespace(
+        apply_sampling_params=lambda logits, *args, **kwargs: logits,
+        sampling_states=SimpleNamespace(
+            temperature=SimpleNamespace(gpu=temperature),
+            draft_temperature=SimpleNamespace(gpu=temperature),
+            seeds=SimpleNamespace(gpu=seed),
+        ),
+        use_fp64_gumbel=False,
+        may_mask_logits=np.zeros(num_reqs, dtype=bool),
+        trace_replay_state=None,
+        logprobs_mode="raw_logprobs",
+        return_sampling_mask=False,
+    )
+    input_batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        cu_num_logits=cu_num_logits,
+        cu_num_logits_np=cu_num_logits_np,
+        idx_mapping=idx_mapping,
+        idx_mapping_np=idx_mapping_np,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        seq_lens_cpu_upper_bound=torch.full((num_reqs,), 32, dtype=torch.int32),
+    )
+
+    single_ref_sampled, single_ref_counts = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=cache,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_entropy_verify=False,
+    )
+    rs.enable_adaptive_verification = False
+    chunked_sampled, chunked_counts, _, _ = rs._verify_in_chunks(
+        target_logits, input_batch, cache, draft_sampled, pos, max_chunk_logits=6, logprobs_dims=None
+    )
+    assert torch.equal(chunked_counts, single_ref_counts)
+    for i in range(num_reqs):
+        n = int(single_ref_counts[i].item())
+        assert torch.equal(chunked_sampled[i, :n], single_ref_sampled[i, :n])
+
+    # Adaptive verification compacts device tensors (here 2 logits/req -> 8 total)
+    # while leaving cu_num_logits_np at the uncompacted pre-AV host layout (12 total).
+    # With max_chunk_logits=8 (< 12 == cu_num_logits_np[-1]), _verify_in_chunks must
+    # take the AV compacted single-chunk branch rather than splitting on cu_num_logits_np.
+    av_keep = expanded_local_pos <= 1
+    av_target_logits = target_logits[av_keep].contiguous()
+    av_draft_sampled = draft_sampled[av_keep].contiguous()
+    av_pos = pos[av_keep].contiguous()
+    av_expanded_idx = expanded_idx[av_keep].contiguous()
+    av_expanded_local_pos = expanded_local_pos[av_keep].contiguous()
+    av_cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=device) * 2
+    assert av_target_logits.shape[0] == 8 < int(cu_num_logits_np[-1])
+
+    av_batch = SimpleNamespace(
+        num_reqs=num_reqs,
+        cu_num_logits=av_cu_num_logits,
+        cu_num_logits_np=cu_num_logits_np,
+        idx_mapping=idx_mapping,
+        idx_mapping_np=idx_mapping_np,
+        expanded_idx_mapping=av_expanded_idx,
+        expanded_local_pos=av_expanded_local_pos,
+        seq_lens_cpu_upper_bound=torch.full((num_reqs,), 32, dtype=torch.int32),
+    )
+    av_ref_sampled, av_ref_counts = rejection_sample(
+        target_logits=av_target_logits,
+        draft_logits_cache=cache,
+        draft_sampled=av_draft_sampled,
+        cu_num_logits=av_cu_num_logits,
+        pos=av_pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=av_expanded_idx,
+        expanded_local_pos=av_expanded_local_pos,
+        temperature=temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_entropy_verify=False,
+    )
+    rs.enable_adaptive_verification = True
+    av_sampled, av_counts, _, _ = rs._verify_in_chunks(
+        av_target_logits,
+        av_batch,
+        cache,
+        av_draft_sampled,
+        av_pos,
+        max_chunk_logits=av_target_logits.shape[0],
+        logprobs_dims=None,
+    )
+    assert torch.equal(av_counts, av_ref_counts)
+    for i in range(num_reqs):
+        n = int(av_ref_counts[i].item())
+        assert torch.equal(av_sampled[i, :n], av_ref_sampled[i, :n])
+
+    # Independent draft_temperature != temperature must match pre-scaled draft logits bitwise.
+    scaled_cache = draft_logits_module.DraftLogitsCache(
+        num_reqs, num_steps, vocab_size, dtype=torch.float32, fill=0.0, device=device, sharded=True
+    )
+    scaled_cache.assign(idx_mapping, idx_mapping_np)
+    scaled_cache.values[0] = cache.values[0] / draft_temperature[0]
+    scaled_cache.values[1] = cache.values[1] / draft_temperature[2]
+    scaled_sampled, scaled_counts = rejection_sample(
+        target_logits=target_logits,
+        draft_logits_cache=scaled_cache,
+        draft_sampled=draft_sampled,
+        cu_num_logits=cu_num_logits,
+        pos=pos,
+        idx_mapping=idx_mapping,
+        expanded_idx_mapping=expanded_idx,
+        expanded_local_pos=expanded_local_pos,
+        temperature=temperature,
+        draft_temperature=torch.ones_like(temperature),
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_entropy_verify=False,
+    )
+    assert torch.equal(full_counts, scaled_counts)
+    for i in range(num_reqs):
+        n = int(full_counts[i].item())
+        assert torch.equal(full_sampled[i, :n], scaled_sampled[i, :n])
+
+    # Unowned req 1 (row_mapping == -1) must match target-only even though stats
+    # kernel reads row 0 with unrelated logits.
+    ref1_sampled, ref1_counts = rejection_sample(
+        target_logits=target_logits[3:6],
+        draft_logits_cache=None,
+        draft_sampled=torch.tensor([0, -1, -1], dtype=torch.int64, device=device),
+        cu_num_logits=torch.tensor([0, 3], dtype=torch.int32, device=device),
+        pos=pos[3:6],
+        idx_mapping=torch.tensor([1], dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.tensor([1, 1, 1], dtype=torch.int32, device=device),
+        expanded_local_pos=torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        temperature=temperature,
+        draft_temperature=draft_temperature,
+        seed=seed,
+        num_speculative_steps=num_steps,
+        use_entropy_verify=False,
+    )
+    assert full_counts[1].item() == ref1_counts[0].item() == 1
+    assert full_sampled[1, 0].item() == ref1_sampled[0, 0].item()
+
+    # Synthetic 0/1 acceptance rates with sharded cache: owned rows follow exact 0/1 rates,
+    # while unowned/stale rows still reject to 1.
+    for rate, expected_owned in ((0.0, 1), (1.0, num_steps + 1)):
+        _, synth_counts = rejection_sample(
+            target_logits=target_logits,
+            draft_logits_cache=cache,
+            draft_sampled=draft_sampled,
+            cu_num_logits=cu_num_logits,
+            pos=pos,
+            idx_mapping=idx_mapping,
+            expanded_idx_mapping=expanded_idx,
+            expanded_local_pos=expanded_local_pos,
+            temperature=temperature,
+            draft_temperature=draft_temperature,
+            seed=seed,
+            num_speculative_steps=num_steps,
+            synthetic_conditional_rates=torch.full((num_steps,), rate, dtype=torch.float32, device=device),
+            use_entropy_verify=False,
+        )
+        assert synth_counts[0].item() == expected_owned
+        assert synth_counts[2].item() == expected_owned
+        assert synth_counts[1].item() == 1
+        assert synth_counts[3].item() == 1

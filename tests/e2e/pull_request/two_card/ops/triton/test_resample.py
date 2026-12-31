@@ -6,6 +6,7 @@
 # PyTorch/analytic references; no Triton implementation is reproduced here.
 
 import gc
+import inspect
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
-from vllm_ascend.ops.triton.spec_decode.resample import resample
+from vllm_ascend.ops.triton.spec_decode.resample import _categorical_finalize_kernel, resample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
@@ -1129,3 +1130,241 @@ def test_entropy_verify_uses_unscaled_recovery():
     assert selected.sum() > num_reqs // 4
     assert (sampled[selected, 0] == 1).all()
     _assert_distribution(sampled[selected, 1], torch.tensor([0.0, 0.4, 0.6, 0.0]))
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("seed_offset", [0, 17, 101, 409])
+@torch.inference_mode()
+def test_resample_sharded_row_mapping_parity_and_missing_row_fallback(seed_offset):
+    """Mapped rows match replicated resample bitwise; unowned (-1) rows match target-only without salt."""
+    torch.manual_seed(511 + seed_offset)
+    vocab_size, num_steps = 1031, 2
+    max_num_reqs, compact_rows = 10, 3
+    req_slots = [9, 4, 2]
+    lengths = [num_steps + 1] * len(req_slots)
+    # target_logits passed to resample() are already temperature-scaled by the caller.
+    target_logits = torch.randn(sum(lengths), vocab_size, dtype=torch.float32, device=DEVICE)
+    replicated_draft = torch.randn(max_num_reqs, num_steps, vocab_size, dtype=torch.float32, device=DEVICE)
+    compact_draft = torch.full((compact_rows, num_steps, vocab_size), float("nan"), dtype=torch.float32, device=DEVICE)
+    compact_draft[2] = replicated_draft[9]
+    compact_draft[0] = replicated_draft[2]
+
+    row_mapping = torch.full((max_num_reqs,), -1, dtype=torch.int32, device=DEVICE)
+    row_mapping[9] = 2
+    row_mapping[2] = 0
+    # Slot 4 is unowned (row_mapping[4] == -1).
+
+    temperature, seed = _request_state_tensors(req_slots, [0.8, 0.9, 1.1])
+    seed = seed + seed_offset
+    cu_num_logits = _cu_num_logits(lengths)
+    expanded_idx = _expanded_mapping(lengths, req_slots)
+    pos = _position_tensor(sum(lengths))
+    draft_sampled = torch.tensor([-1, 5, 6, -1, 7, 8, -1, 9, 10], dtype=torch.int64, device=DEVICE)
+
+    # Compute target_lse directly from the passed target_logits (no second temperature divide).
+    target_lse = torch.logsumexp(target_logits[:: num_steps + 1], dim=-1)
+    draft_lse = torch.stack(
+        [torch.logsumexp(replicated_draft[slot, 0] / temperature[slot], dim=-1) for slot in req_slots]
+    )
+
+    sampled_sharded = torch.full((len(req_slots), num_steps + 1), -1, dtype=torch.int64, device=DEVICE)
+    num_sampled_sharded = torch.zeros(len(req_slots), dtype=torch.int32, device=DEVICE)
+    resample(
+        sampled_sharded,
+        num_sampled_sharded,
+        target_logits,
+        target_lse,
+        compact_draft,
+        draft_lse,
+        cu_num_logits,
+        expanded_idx,
+        draft_sampled,
+        temperature,
+        seed,
+        pos,
+        has_draft_logits=True,
+        draft_logits_row_mapping=row_mapping,
+    )
+
+    sampled_rep = torch.full_like(sampled_sharded, -1)
+    num_sampled_rep = torch.zeros_like(num_sampled_sharded)
+    resample(
+        sampled_rep,
+        num_sampled_rep,
+        target_logits,
+        target_lse,
+        replicated_draft,
+        draft_lse,
+        cu_num_logits,
+        expanded_idx,
+        draft_sampled,
+        temperature,
+        seed,
+        pos,
+        has_draft_logits=True,
+    )
+
+    # For unowned slot 4 (batch index 1), mask draft_sampled to -1 in an independent
+    # copy so the target-only reference takes the same non-salted pure-target path
+    # instead of one-hot excluding token 7 with RESAMPLE_NOISE_SALT.
+    ref_target_draft_sampled = draft_sampled.clone()
+    ref_target_draft_sampled[1 * (num_steps + 1) + 1] = -1
+    sampled_target = torch.full_like(sampled_sharded, -1)
+    num_sampled_target = torch.zeros_like(num_sampled_sharded)
+    resample(
+        sampled_target,
+        num_sampled_target,
+        target_logits,
+        target_lse,
+        None,
+        draft_lse,
+        cu_num_logits,
+        expanded_idx,
+        ref_target_draft_sampled,
+        temperature,
+        seed,
+        pos,
+        has_draft_logits=False,
+    )
+
+    # Owned slots (0 -> slot 9, 2 -> slot 2) match replicated residual bitwise.
+    assert sampled_sharded[0, 0].item() == sampled_rep[0, 0].item()
+    assert sampled_sharded[2, 0].item() == sampled_rep[2, 0].item()
+    # Unowned slot (1 -> slot 4, row_mapping == -1) matches pure target-only bitwise.
+    assert sampled_sharded[1, 0].item() == sampled_target[1, 0].item()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("case", ["full_accept_bonus", "stale_draft", "zero_residual_mass"])
+@torch.inference_mode()
+def test_resample_finalize_last_row_guards_full_accept_stale_and_zero_mass(case):
+    """Last compact row must never read past row end on full accept, stale, or zero mass."""
+    # Static IR/source guard: verify finalize preserves all 5 mask terms and
+    # int64 safe_resample_idx so K-step full acceptance cannot address row+1.
+    # Unwrap triton.runtime.JITFunction via `.fn` because triton-ascend does not set __wrapped__.
+    finalize_src = inspect.getsource(getattr(_categorical_finalize_kernel, "fn", _categorical_finalize_kernel))
+    assert "safe_resample_idx = tl.where(is_random_residual, resample_idx, 0).to(tl.int64)" in finalize_src
+    for term in (
+        "valid_token_mask",
+        "(token_ids < draft_vocab_size)",
+        "is_random_residual",
+        "has_total_mass",
+        "(draft_row >= 0)",
+    ):
+        assert term in finalize_src
+
+    vocab_size, num_steps = 1025, 2
+    compact_rows = 3
+    # Allocate one extra poison row right after the compact cache slice so any
+    # unmasked load at safe_draft_row=2, step=K (==2) reads NaN into finalize.
+    backing = torch.full((compact_rows + 1, num_steps, vocab_size), float("nan"), dtype=torch.float32, device=DEVICE)
+    compact_draft = backing[:compact_rows]
+    compact_draft[2].fill_(float("-inf"))
+
+    row_mapping = torch.full((6,), -1, dtype=torch.int32, device=DEVICE)
+    row_mapping[5] = 2  # Last compact row.
+
+    target_logits = torch.full((num_steps + 1, vocab_size), float("-inf"), dtype=torch.float32, device=DEVICE)
+    cu_num_logits = _cu_num_logits([num_steps + 1])
+    expanded_idx = _expanded_mapping([num_steps + 1], [5])
+    pos = _position_tensor(num_steps + 1)
+
+    if case == "zero_residual_mass":
+        # Zero residual mass (p == q at token 0) -> must fall back to valid target argmax == 0.
+        temperature, seed = _request_state_tensors([5], [1.0])
+        target_logits[0, 0] = 20.0
+        compact_draft[2, 0, 0] = 20.0
+        draft_sampled = torch.tensor([-1, 1, 1], dtype=torch.int64, device=DEVICE)
+        num_sampled = torch.tensor([0], dtype=torch.int32, device=DEVICE)
+        target_lse = torch.tensor([20.0], dtype=torch.float32, device=DEVICE)
+        draft_lse = torch.tensor([20.0], dtype=torch.float32, device=DEVICE)
+        sampled = torch.full((1, num_steps + 1), -1, dtype=torch.int64, device=DEVICE)
+        resample(
+            sampled,
+            num_sampled,
+            target_logits,
+            target_lse,
+            compact_draft,
+            draft_lse,
+            cu_num_logits,
+            expanded_idx,
+            draft_sampled,
+            temperature,
+            seed,
+            pos,
+            has_draft_logits=True,
+            draft_logits_row_mapping=row_mapping,
+        )
+        assert sampled[0, 0].item() == 0
+        assert num_sampled[0].item() == 1
+        return
+
+    # Multi-support target distribution across several seeds verifies both zero
+    # OOB reads on the last compact row and the exact non-salted RNG domain
+    # (neither bonus nor stale applies RESAMPLE_NOISE_SALT).
+    support_tokens = (17, 41, 259, 901)
+    resample_col = num_steps if case == "full_accept_bonus" else 0
+    for tok in support_tokens:
+        target_logits[resample_col, tok] = 5.0
+    target_lse = torch.logsumexp(target_logits[resample_col : resample_col + 1], dim=-1)
+    if case == "full_accept_bonus":
+        compact_draft[2, :, 17] = 0.0
+        draft_sampled = torch.tensor([-1, 3, 4], dtype=torch.int64, device=DEVICE)
+    else:
+        compact_draft[2, 0].fill_(float("nan"))
+        draft_sampled = torch.tensor([-1, -1, -1], dtype=torch.int64, device=DEVICE)
+    draft_lse = torch.tensor([0.0], dtype=torch.float32, device=DEVICE)
+
+    observed_tokens = set()
+    for seed_val in range(16):
+        temperature, seed = _request_state_tensors([5], [1.0])
+        seed = seed + seed_val * 31
+        num_sampled = torch.tensor([resample_col], dtype=torch.int32, device=DEVICE)
+        sampled = torch.full((1, num_steps + 1), -1, dtype=torch.int64, device=DEVICE)
+        resample(
+            sampled,
+            num_sampled,
+            target_logits,
+            target_lse,
+            compact_draft,
+            draft_lse,
+            cu_num_logits,
+            expanded_idx,
+            draft_sampled,
+            temperature,
+            seed,
+            pos,
+            has_draft_logits=True,
+            draft_logits_row_mapping=row_mapping,
+        )
+
+        ref_num = torch.tensor([resample_col], dtype=torch.int32, device=DEVICE)
+        ref_sampled = torch.full_like(sampled, -1)
+        ref_drafts = torch.full_like(draft_sampled, -1)
+        resample(
+            ref_sampled,
+            ref_num,
+            target_logits,
+            target_lse,
+            None,
+            draft_lse,
+            cu_num_logits,
+            expanded_idx,
+            ref_drafts,
+            temperature,
+            seed,
+            pos,
+            has_draft_logits=False,
+        )
+        tok_id = sampled[0, resample_col].item()
+        assert tok_id in support_tokens
+        assert tok_id == ref_sampled[0, resample_col].item()
+        assert num_sampled[0].item() == resample_col + 1
+        observed_tokens.add(tok_id)
+    assert len(observed_tokens) >= 2, "Multi-support draw should vary across seeds to validate RNG salt domain"
