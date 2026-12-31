@@ -6,6 +6,7 @@
 
 import json
 import os
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,6 +56,29 @@ def test_suite_consumers_subscribe_to_tests_only(pr_ci, filename):
     workflows = load_workflow(filename)["on"]["workflow_run"]["workflows"]
     assert pr_ci["name"] in workflows
     assert load_workflow("pr_cancel_command.yml")["name"] not in workflows
+
+
+def test_auto_merge_only_after_publishing_main2main_success(pr_ci):
+    steps = pr_ci["jobs"]["publish-suite-status"]["steps"]
+    publish = next(i for i, step in enumerate(steps) if step.get("id") == "publish")
+    enable = next(i for i, step in enumerate(steps) if "main2main_automerge.py" in step.get("run", ""))
+    gate = next(i for i, step in enumerate(steps) if "ci-gate-evaluate" in step.get("run", ""))
+    assert publish < enable < gate
+    step = steps[enable]
+    assert " ".join(step["if"].split()) == (
+        "${{ !cancelled() && github.event_name == 'repository_dispatch' && "
+        "needs.prepare.outputs.mode == 'main2main' && needs.prepare.outputs.base_ref == 'main' && "
+        "steps.verdict.outputs.state == 'success' && steps.publish.outcome == 'success' }}"
+    )
+    assert step["env"]["HEAD_SHA"] == "${{ needs.prepare.outputs.head_sha }}"
+    assert step["env"]["GH_TOKEN"] == "${{ secrets.GITHUB_TOKEN }}"
+    assert step["env"]["PAT_TOKEN"] == "${{ secrets.PAT_TOKEN }}"
+    assert step["continue-on-error"] == "true"
+    # No token means no download or GitHub request, even on a successful suite.
+    result = subprocess.run(
+        ["bash", "-ec", step["run"]], env={"PAT_TOKEN": ""}, capture_output=True, text=True, check=True
+    )
+    assert "PAT_TOKEN is unset" in result.stdout
 
 
 @pytest.fixture(scope="module")

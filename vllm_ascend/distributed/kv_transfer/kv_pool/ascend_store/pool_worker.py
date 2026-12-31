@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 import torch
 import vllm.envs as envs
 from packaging.version import InvalidVersion, Version
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_dcp_group,
     get_pcp_group,
@@ -48,6 +48,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config impor
     get_group_cache_family,
     get_sharded_mamba_group_ids,
     infer_group_cache_families,
+    infer_kv_head_put_step,
     infer_tp_mismatch_info,
     uses_hybrid_kv_cache,
 )
@@ -192,12 +193,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     ) -> tuple[list[str], list[int], list[int]]:
         """Build the storage keys for a group lookup."""
 
-    def _init_parallelism_info(self, model_config, parallel_config) -> None:
+    def _init_parallelism_info(self, model_config: ModelConfig, parallel_config: ParallelConfig) -> None:
         self.local_rank = envs.LOCAL_RANK
 
-        self.use_mla = False
-        if hasattr(model_config, "use_mla") and isinstance(model_config.use_mla, bool) and model_config.use_mla:
-            self.use_mla = True
+        self.use_mla = model_config.use_mla
         self.use_sparse = hasattr(model_config.hf_text_config, "index_topk")
 
         self.tp_rank = get_tensor_model_parallel_rank()
@@ -290,18 +289,10 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
     def _compute_use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return uses_hybrid_kv_cache(vllm_config.scheduler_config, kv_cache_groups)
 
-    def _init_key_head_config(self, model_config) -> None:
+    def _init_key_head_config(self, model_config: ModelConfig) -> None:
         self.current_layer = 0
 
-        if self.use_mla:
-            self.num_kv_head = 1
-        else:
-            self.num_kv_head = model_config.get_total_num_kv_heads()
-
-        if self.num_kv_head < self.tp_size:
-            self.put_step = self.tp_size // self.num_kv_head
-        else:
-            self.put_step = 1
+        self.num_kv_head, self.put_step = infer_kv_head_put_step(model_config, self.tp_size)
         if self.use_kvpp:
             # Every owner saves all blocks of its layer shard, including its MTP replica.
             self.put_step = 1

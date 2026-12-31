@@ -1,0 +1,14 @@
+pr: 24279
+entries:
+  - category: feature
+    text: >-
+      Added `--attention_config.indexer_kv_dtype mxfp4` for DeepSeek-V4 on
+      Ascend 950 (A5), storing the indexer KV cache as packed MXFP4 rows
+      (E2M1 values with E8M0 scales) that shrink each compressed row from 132
+      to 68 bytes while keeping the same KV capacity. `auto` still selects FP8
+      on A5 and INT8 on A2/A3, so existing deployments need no change; A2/A3
+      reject `mxfp4` at startup, and both PD roles must use the same value.
+      On A5 the FP8 and MXFP4 indexer paths now require the packaged CANN
+      operators from the current release image (CANN `cann_ops_transformer`).
+    model: DeepSeek-V4
+    hardware: [A5]

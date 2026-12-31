@@ -13,22 +13,23 @@
 # public, reproducible settings. Check image tags, versions, memory and topology. The
 # examples illustrate syntax and carry no hardware validation claims.
 
-# A01–A11  Hardware, images and installation
-# B01–B18  Checkpoints, quantization, features and frontends
+# A01–A14  Hardware, images and installation
+# B01–B20  Checkpoints, quantization, features and frontends
 # C01–C19  Single-node and multi-node parallelism
-# D01–D31  Prefill/decode disaggregation and KV caching
-# E01–E09  Excerpts from full recipes only
+# D01–D32  Prefill/decode disaggregation and KV caching
+# E01–E10  Excerpts from full recipes only
 # F  Renderer limits and related open PRs
 
 # The 0.34 cross-check covers deployment patterns in 27 model guides on vLLM-Ascend
 # releases/v0.34.0. Another 30 pages only link to older guides. Other examples do not imply
 # support in that release.
 
+# Renderer baseline on 2026-12-29, vllm-project/recipes main at 214af18.
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
 # ---------------------------------------------------------------------------
-# A01–A11  Hardware, images and installation
+# A01–A14  Hardware, images and installation
 
 # Declare restricted profiles by exact ID in meta.hardware. Use supported for declared
 # support, verified after end-to-end tests and unsupported for a confirmed blocker.
@@ -54,6 +55,7 @@
 # features the base does not define.
 # The note matches all three conditions. The guide section fills the matching overlay marker
 # or appends to the base guide.
+# See B20 before combining this example with another checkpoint.
 # BEGIN A01
 meta:
   hardware:
@@ -159,16 +161,10 @@ guide_sections:
 # END A03
 
 # A04  Private shared memory or host IPC by profile
-# Merge into the W4A8 variant in B04. Use exact profile IDs for docker_shm_size and
-# docker_ipc. Select one per profile. Host IPC shares the host namespace and requires an
-# environment where this is appropriate.
-# Under an exact Ascend profile, declare only extra resources the model needs.
-# docker_devices accepts [/dev/loop0] when the host provides a dedicated loop device.
-# docker_volumes: [/etc/hccn.conf] binds that file read-only on every worker.
-# docker_pd_volumes: [/etc/hixlep] limits this additional mount to PD workers and pools.
-# If only one KV pool preset needs a mount, use pd_launch.container.volumes in that preset.
-# docker_memlock: unlimited requests unlimited locked memory where the host allows it.
-# See SCHEMA.md in vllm-project/recipes for supported paths and hardware defaults.
+# Merge into the W4A8 variant in B04. Choose docker_shm_size or docker_ipc per exact profile.
+# Host IPC shares the host namespace. Use it only where that is appropriate.
+# See A12 for additional devices, mounts and locked memory. For a mount specific to a pool
+# preset, use pd_launch.container.volumes as in D15.
 # BEGIN A04
 # variants:
 #   ascend_w4a8:
@@ -202,9 +198,10 @@ guide_sections:
 # END A05
 
 # A06  NPU defaults and per-strategy network settings
-# Recipe and variant family overrides combine unless a strategy family override replaces
-# them. Exact profile settings apply separately. Feature and mode overrides replace args or
-# env by specificity. Set IFACE_NAME on each host.
+# For family defaults, the first matching key wins in this order, arch:<isa>, generation,
+# lowercase brand, default. On Ascend, npu takes precedence over huawei. The exact profile
+# adds its settings. Check args and env again after applying feature and mode overrides.
+# Set IFACE_NAME on each host.
 # BEGIN A06
 # hardware_overrides:
 #   npu:
@@ -239,10 +236,12 @@ guide_sections:
 # END A07
 
 # A08  Unified Bus mounts for a 950DT container
-# As in A01, omit supported_hardware if the base variant has no allowlist. Enable docker_ub
-# only on ascend_950dt or ascend_950dt_8x when the deployment needs Unified Bus. Check the
-# UMMU and UB devices and read-only topology and tool mounts in the generated Docker command.
-# The pool container in D14 inherits them for this variant.
+# Omit supported_hardware unless the base has an allowlist. Both 950DT profiles and
+# ascend_950pr_8x get /dev/ummu, /dev/uburma and urma_admin by default, plus unlimited
+# memlock for PD. Only ascend_950dt and ascend_950dt_8x accept docker_ub. Enable it when all
+# three read-only mounts exist and are needed by the service and its pool in D14.
+# /etc/hccl_rootinfo.json, /etc/hixlep and /lib/route.conf must be present on each host.
+# For automatic discovery omit docker_ub. A12 shows how to request one path for PD only.
 # BEGIN A08
 # meta:
 #   hardware: {ascend_950dt: supported}
@@ -319,11 +318,81 @@ guide_sections:
 #       Start and stop profiling around a short workload in an isolated environment.
 # END A11
 
-# ---------------------------------------------------------------------------
-# B01–B18  Checkpoints, quantization, features and frontends
+# A12  Add Docker resources by device profile and deployment type
+# Use exact variant hardware entries. On A3, request /dev/loop0 only for a dedicated device
+# and remove it otherwise. Verify every path on the host. Use literal absolute paths without
+# variables or bind syntax. The firmware mount is read-only. The 950DT example adds
+# /etc/hixlep only for PD workers and their pools. Leave docker_ub unset for automatic
+# topology discovery. Check the host allows unlimited locked memory.
+# PD on 910B and 910C already mounts /etc/hccn.conf read-only. Avoid duplicate destinations.
+# BEGIN A12
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_devices: [/dev/loop0]
+#         docker_volumes: [/usr/local/Ascend/firmware]
+#         docker_memlock: unlimited
+#       ascend_950dt:
+#         docker_pd_volumes: [/etc/hixlep]
+# END A12
 
-# Restrict every new variant to its Ascend profiles. For vram_minimum_gb use the renderer
-# convention of ceil(resident weight bytes / 1e9 × 1.2), including all resident MoE experts.
+# A13  Remove inherited environment variables by profile or checkpoint
+# Assume the base sets both variables. The first removal covers all variants on 910B. The
+# second is specific to the default variant on 910C. Under hardware_overrides, remove_env
+# requires an exact Huawei profile. Features and modes do not accept it. Matching is
+# case-sensitive. Removal wins within a layer. Later settings can restore a key. Check the
+# final exports, Docker arguments and JSON env.
+# BEGIN A13
+# hardware_overrides:
+#   ascend_910b:
+#     remove_env: [VLLM_USE_DEEP_GEMM]
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
+# END A13
+
+# A14  Omit and restore a variable for Decode
+# The preset omits an inherited GPU setting on both roles and sets OMP_NUM_THREADS on
+# Prefill. Decode omits the thread count at the first point. The second point sets it to 2 on
+# Decode. Removing a generated assignment leaves any shell or image default in effect. For an
+# explicit shell unset in pool launches, see D15.
+# BEGIN A14
+# presets:
+#   pd_role_env:
+#     label: Per-role thread settings
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     remove_env: [VLLM_DEEP_GEMM_WARMUP]
+#     env: {OMP_NUM_THREADS: "1"}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tp, tp: 8}
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 8
+#         remove_env: [OMP_NUM_THREADS]
+#     points:
+#       omit: {label: Omit Decode thread count, default: true}
+#       restore:
+#         label: Two Decode threads
+#         roles:
+#           decode:
+#             env: {OMP_NUM_THREADS: "2"}
+# END A14
+
+# ---------------------------------------------------------------------------
+# B01–B20  Checkpoints, quantization, features and frontends
+
+# Restrict each new variant to its Ascend profiles. New variants do not inherit the default
+# variant's image. Set the image, serve command and install options under hardware_overrides
+# for each exact hardware ID. When using A04, A05 or A07, replace the matching B04 settings.
+# For vram_minimum_gb use the renderer convention of ceil(resident weight bytes / 1e9 × 1.2),
+# including all resident MoE experts.
 # Check capacity again with the target context, KV cache and concurrency.
 # Set hub on the variant to select ModelScope. Inspect the generated VLLM_USE_MODELSCOPE
 # setting and the cache mount. Check inherited features, modes and variants against the base
@@ -342,6 +411,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     tp: 2
 #     extra_args: ["--enable-expert-parallel"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B01
 
 # B02  Extend an existing FP8 variant
@@ -371,6 +445,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910c]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mxfp8:
 #     model_id: example-org/example-w8a8-mxfp8
 #     hub: modelscope
@@ -379,6 +458,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_950dt]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B03
 
 # B04  W4A8 defaults and a Python-only frontend
@@ -401,6 +485,15 @@ guide_sections:
 #     tp: {ascend_910b: 2, ascend_910c: 2}
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mxfp:
 #     model_id: example-org/example-w4a8-mxfp
 #     hub: modelscope
@@ -410,6 +503,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B04
 
 # B05  W8A8C8 with an INT8 KV cache
@@ -425,6 +523,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910b]
 #     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B05
 
 # B06  Selectable and fixed MTP configurations
@@ -441,6 +544,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mtp:
 #     model_id: example-org/example-w8a8-mtp
 #     hub: modelscope
@@ -450,6 +558,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mtp:
 #     model_id: example-org/example-w4a8-mtp
 #     hub: modelscope
@@ -463,6 +576,11 @@ guide_sections:
 #       - "ascend"
 #       - "--speculative-config"
 #       - '{"method":"mtp","num_speculative_tokens":2}'
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B06
 
 # B07  Native MXFP8 and a fixed 1M context layout
@@ -471,7 +589,16 @@ guide_sections:
 # fixed when the strategy changes.
 # The first three layers keep their original cache precision. Check the layer indices for the
 # model.
+# These variants share a checkpoint and one promoted JSON endpoint. On the parent link select
+# variant=ascend_mxfp8_1m for 1M. On the checkpoint link omit variant for automatic
+# selection. Explicit variant=default selects that checkpoint's own default.
+# /example-org/example-mxfp8.json?hardware=ascend_950dt_8x
 # BEGIN B07
+# meta:
+#   hardware: {ascend_950dt_8x: supported}
+#   supported_variants:
+#     ascend_950dt_8x: [ascend_mxfp8, ascend_mxfp8_1m]
+#   default_variant: {ascend_950dt_8x: ascend_mxfp8}
 # variants:
 #   ascend_mxfp8:
 #     model_id: example-org/example-mxfp8
@@ -481,6 +608,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt_8x]
 #     tp: 4
 #     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_mxfp8_1m:
 #     model_id: example-org/example-mxfp8
 #     hub: modelscope
@@ -509,6 +641,11 @@ guide_sections:
 #       - "0"
 #       - "1"
 #       - "2"
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B07
 
 # B08  Tool calling and single-method MTP
@@ -632,6 +769,11 @@ guide_sections:
 #       - "--enable-prefix-caching"
 #       - "--prefix-match-unit"
 #       - "16"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B13
 
 # B14  Compressed FP8 weights with grouped CPU offloading
@@ -664,6 +806,11 @@ guide_sections:
 #       - "--offload-prefetch-step"
 #       - "1"
 #       - "--no-async-scheduling"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B14
 
 # B15  TP1 sharded W8A8SC weights on 310P3
@@ -692,6 +839,11 @@ guide_sections:
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #       - "--compilation-config"
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B15
 
 # B16  W4A4 MXFP4 weights with two dense TP4 replicas
@@ -709,6 +861,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     tp: 4
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # presets:
 #   dense_replicas:
 #     label: TP4 x DP2
@@ -746,6 +903,11 @@ guide_sections:
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,16]}'
 #       - "--additional-config"
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B17
 
 # B18  W4A4C8 weights with FP8 KV and indexer caches
@@ -779,6 +941,58 @@ guide_sections:
 #         docker_serve_command: vllm serve
 #         install: {pip: false}
 # END B18
+
+# B19  Single-node HiSparse with INT8 on A3 and FP8 on 950DT
+# Pair with E10 for an SFA model running on Model Runner V2. Match the main and indexer KV
+# formats to the checkpoint. Reserve static huge pages for the 950DT host pool. Enable
+# HiSparse under KV Offload or set features=hisparse. Keep DCP at 1, disable
+# sparse_kv_offload_config and remove duplicate attention or KV flags.
+# Size host_pool_gib for each replica's context and concurrency on that hardware. With PCP
+# above 1, budget a separate pool per worker.
+# For shared models, check the owner's hardware, strategy and variant restrictions in E10.
+# Even when selection.adjusted is empty, verify that the command includes HiSparseConnector
+# in --kv-transfer-config and hisparse_config in --attention-config.
+# BEGIN B19
+# features:
+#   hisparse:
+#     hardware_overrides:
+#       ascend_910c:
+#         args:
+#           - "--block-size"
+#           - "128"
+#           - "--kv-cache-dtype"
+#           - "int8"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
+#         kv_connector:
+#           kv_connector_extra_config: {host_pool_gib: 56, transfer_backend: memfabric}
+#       ascend_950dt:
+#         args:
+#           - "--block-size"
+#           - "128"
+#           - "--kv-cache-dtype"
+#           - "fp8"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
+#         kv_connector:
+#           kv_connector_extra_config: {host_pool_gib: 56, transfer_backend: memfabric}
+# END B19
+
+# B20  Offer two checkpoints on A3 and one on 950DT
+# Combine B03 with a base whose default variant runs on A3. Replace A01's local lists before
+# publishing. An overlay cannot change a list already in the base. Keep each preset within
+# its hardware list. The A3 recommendation selects W8A8. 950DT uses its sole entry.
+# Use exact profile IDs. Check supported_hardware, precision and capacity separately. To
+# disable a profile, mark it unsupported and omit its list.
+# BEGIN B20
+# meta:
+#   hardware: {ascend_910c: supported, ascend_950dt: supported}
+#   supported_variants:
+#     ascend_910c: [default, ascend_w8a8]
+#     ascend_950dt: [ascend_w8a8_mxfp8]
+#   default_variant:
+#     ascend_910c: ascend_w8a8
+# END B20
 
 # ---------------------------------------------------------------------------
 # C01–C19  Single-node and multi-node parallelism
@@ -832,6 +1046,9 @@ guide_sections:
 # C03  Full-node TEP, DEP and DPA+TP with a router
 # Use these layouts only with a compatible MoE runtime. DPA+TP replicates attention and
 # tensor-shards experts. Match the companion ID to companions[].feature in the rendered JSON.
+# For attention_dp, the local point runs the router on loopback and sets NO_PROXY for that
+# process only. The default point drops this export. Preserve any other required bypass
+# addresses. If you change the number of ranks or the engine port, update the custom command.
 # BEGIN C03
 # presets:
 #   full_tep:
@@ -852,12 +1069,30 @@ guide_sections:
 #     companion_overrides:
 #       "strategy:single_node_dpa_tp":
 #         description: Start the router once all local ranks are ready.
+#         env: {NO_PROXY: "localhost,127.0.0.1"}
+#     points:
+#       inherited:
+#         label: Inherit proxy settings
+#         default: true
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             env: {NO_PROXY: null}
+#       local:
+#         label: Loopback router with proxy bypass
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             command: |
+#               vllm-router --host 127.0.0.1 --port 8000 --policy consistent_hash \
+#                 --intra-node-data-parallel-size 8 --worker-urls http://127.0.0.1:8100 \
+#                 --worker-startup-timeout-secs 1800
 # END C03
 
 # C04  TP and prefill context parallelism on one or two nodes
 # With inferred DP, set tp and pcp on the TP preset or point. Each replica needs TP × PCP
 # devices here. Enable long_context only when the base defines it. For explicit DP and PP see
 # C12.
+# Link the two-node point with nodes=2. Drop nodes when returning to local_context.
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=multi_node_tp&nodes=2&preset=distributed_context&point=context
 # BEGIN C04
 # presets:
 #   local_context:
@@ -1255,7 +1490,7 @@ guide_sections:
 # END C19
 
 # ---------------------------------------------------------------------------
-# D01–D31  Prefill/decode disaggregation and KV caching
+# D01–D32  Prefill/decode disaggregation and KV caching
 
 # For Ascend pd_cluster, set pd_router to ascend and pd_connector to mooncake_ascend on the
 # active preset. This connector handles live Prefill-to-Decode transfer. KV Offload selects a
@@ -1274,6 +1509,9 @@ guide_sections:
 # With external balancing, Prefill exposes two endpoints and Decode exposes four. Internal
 # balancing gives each single-node DEP pool one endpoint. Each point inherits the preset
 # independently, so keep the connector choice consistent across both roles.
+# vLLM-Ascend v0.35.0 deprecated MooncakeHybridConnector. Use hybrid only to reproduce
+# older deployments. To migrate, follow external and use MooncakeConnectorV2 on both roles
+# with kv_connector_extra_config.use_layerwise set to false (the default). Keep each kv_port.
 # BEGIN D01
 # presets:
 #   pd_dedicated:
@@ -1297,7 +1535,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: external
 #     points:
-#       external: {label: One port per rank, default: true}
+#       external:
+#         label: One port per rank
+#         default: true
+#         json_args:
+#           --kv-transfer-config:
+#             MooncakeConnectorV2:
+#               kv_connector_extra_config: {use_layerwise: false}
 #       internal:
 #         label: One port per role
 #         roles:
@@ -1309,7 +1553,7 @@ guide_sections:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
 #       hybrid:
-#         label: Hybrid connector
+#         label: Legacy hybrid connector (deprecated in v0.35.0)
 #         roles:
 #           prefill:
 #             json_args:
@@ -1373,10 +1617,10 @@ guide_sections:
 #         shared_node: false
 # END D02
 
-# D03  Dedicated device lists and a Prefill CPU cache
-# List unique local IDs in the required order on each dedicated host. The cache point adds
-# Simple to the Prefill connector and leaves Decode on V2. Edit the named connector to
-# preserve the surrounding MultiConnector.
+# D03  Dedicated devices and a separate router port
+# List unique local IDs in the required order on each dedicated host. Both points keep
+# MooncakeConnectorV2 for live transfer. The second changes only the router port. For a
+# Prefill-only Ascend Store pool, see D20. For other pool layouts, see D14–D18.
 # BEGIN D03
 # presets:
 #   pd_devices:
@@ -1390,16 +1634,7 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
 #     points:
 #       direct: {label: Direct transfer, default: true}
-#       cache:
-#         label: CPU cache for Prefill
-#         router_port: 9001
-#         select: {kv_offload: simple}
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 SimpleCPUOffloadConnector:
-#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#       alternate_port: {label: Router on port 9001, router_port: 9001}
 # END D03
 
 # D04  External DEP with Prefill context parallelism
@@ -1487,40 +1722,49 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
 # END D07
 
-# D08  Single-node CPU KV offload
-# Budget 8 GiB of host memory per rank for Simple. For a shared Mooncake store on Ascend use
-# D14 or D16. The generic Mooncake storage strategy remains unavailable on Huawei profiles.
+# D08  Single-node CPU KV offload with OffloadingConnector
+# D08 and D09 set --kv-transfer-config directly. Leave KV Offload at Off so another option
+# cannot replace the preset's connector. To remove the preset settings, select Baseline.
+# Start with a model that fits on one 910B. Size cpu_bytes_to_use across all workers.
+# The example reserves 8 GiB in total. For a shared Ascend Store pool see D14–D18.
 # BEGIN D08
 # presets:
 #   cpu_kv:
-#     label: 8 GiB of CPU memory per rank
+#     label: CPU KV offload with 8 GiB total
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: simple, frontend: python}
-#     json_args:
-#       --kv-transfer-config:
-#         SimpleCPUOffloadConnector:
-#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"CPUOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8}}
 # END D08
 
-# D09  Single-node LMCache companion
-# Check LMCache support in the target NPU environment before using single-node TP, TEP or
-# DEP. The command replaces the active companion command, so keep the server port aligned
-# with LMCacheMPConnector.
+# D09  Single-node CPU and filesystem KV tiers
+# Use a runtime that supports TieringOffloadingSpec and the fs backend. The CPU tier has
+# 8 GiB in total. Set root_dir to a private, writable directory with enough free space.
+# Mount it read-write inside the container before launching the engine. For a shared
+# Mooncake or MemCache pool use D14–D18. For LMCache installation see F2.
 # BEGIN D09
 # presets:
-#   lmcache_local:
-#     label: Local LMCache server
+#   tiered_kv:
+#     label: CPU KV offload with a filesystem tier
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: lmcache, frontend: python}
-#     companion_overrides:
-#       kv_offload:lmcache:
-#         description: Start this server on the engine host before serving.
-#         command: |
-#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8,
+#         "secondary_tiers":[{"type":"fs","root_dir":"/srv/example-kv"}]}}
 # END D09
 
 # D10  Legacy paired points for separate worker commands
@@ -1649,7 +1893,7 @@ guide_sections:
 # END D13
 
 # D14  Mooncake pool with separate hosts and multi-port Decode
-# Bind HOST_P and HOST_D to separate hosts. Use A08 if the deployment needs UB. Start one
+# Bind HOST_P and HOST_D to separate hosts. See A08 for topology files. Start one
 # container per host. Use a fresh writable path for each JSON file to avoid overwriting an
 # existing configuration. Start the master once and follow stages for workers and proxy.
 # Replace the guide and image and size each memory segment for your workload.
@@ -1679,7 +1923,6 @@ guide_sections:
 #       proxy: {host: p, bind: "$HOST_P"}
 #       container:
 #         shm_size: 64g
-#         volumes: ["/etc/hccn.conf:/etc/hccn.conf:ro"]
 #       pool_config:
 #         - id: mooncake
 #           path: "$MOONCAKE_CONFIG_PATH"
@@ -1733,11 +1976,9 @@ guide_sections:
 # Assign both processes to the same host, with disjoint devices and ports. Set HOST_PD and an
 # absolute MEMCACHE_CONFIG_DIR on the host. This A2 example assumes RoCE. The default
 # pool_mode=existing checks the approved files and endpoints.
-# For pool_mode=new use a fresh directory and check the image templates and per-role
-# transport settings. Every file here specifies memcache_template so Pool Config can show its
-# INI overrides (MemCache 1.5 ships a unified mmc.conf template). For a complete INI set
-# memcache_template to false. Keep SSD storage disabled
-# in this DRAM example.
+# For pool_mode=new choose a fresh directory. With memcache_template set to false, each text
+# block supplies a complete INI. Check transport and the ConfigStore URLs in each file. Keep
+# SSD storage disabled. See F2 for MemCache 1.5.
 # For local weights, set WEIGHTS_DIR to the parent of the example-checkpoint directory. Keep
 # the checkpoint ID in the variant. Remove model_path and the weight mount for a hub download.
 # Only unset proxy variables if required by the deployment.
@@ -1775,7 +2016,7 @@ guide_sections:
 #         - id: meta
 #           host: pd
 #           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1783,7 +2024,7 @@ guide_sections:
 #         - id: local-p
 #           roles: [prefill]
 #           path: "$MEMCACHE_CONFIG_DIR/p.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1795,7 +2036,7 @@ guide_sections:
 #         - id: local-d
 #           roles: [decode]
 #           path: "$MEMCACHE_CONFIG_DIR/d.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2142,6 +2383,7 @@ guide_sections:
 # configuration directory and load its runtime. For a new DRAM pool, start the provider once
 # and confirm its registered capacity before either engine starts. Both workers use the client
 # file. For an existing pool, verify registration and reuse its files.
+# As in D15, supply complete INI files and use the same ConfigStore URL throughout.
 # BEGIN D22
 # presets:
 #   pd_standalone:
@@ -2166,7 +2408,7 @@ guide_sections:
 #       pool_config:
 #         - id: client
 #           path: "$MEMCACHE_CONFIG_DIR/client.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2177,7 +2419,7 @@ guide_sections:
 #             ock.mmc.local_service.storage.enabled = false
 #         - id: provider
 #           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2325,11 +2567,17 @@ guide_sections:
 # END D24
 
 # D25  Co-located roles with different Engram, graph and draft settings
-# Choose an FP8 MoE checkpoint with embedded DFly weights. Use A08 for UB access and supply
-# the endpoint directory on both sides. Prefill uses eager execution. Decode shares the
-# offloaded table across four local ranks and drafts five tokens. Check the runtime supports
-# these settings.
+# Choose an FP8 MoE checkpoint with embedded DFly weights. See A08 for topology files.
+# On the host, place ub_endpoint_npu_<id>.json for each physical NPU in /srv/example-ub.
+# docker_pd_volumes mounts this directory read-only for both roles. Keep the path in sync
+# with ascend_local_comm_res_path. Prefill uses eager execution. Decode shares the offloaded
+# table across four local ranks and drafts five tokens. Check runtime support.
 # BEGIN D25
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_pd_volumes: [/srv/example-ub]
 # presets:
 #   pd_draft:
 #     label: Shared TP4 Prefill and DP4 Decode with DFly
@@ -2377,6 +2625,7 @@ guide_sections:
 # For D26–D28 the renderer treats each backend as a separate node. Resolve the node
 # placeholders in the proxy and workers consistently. If running in containers, make sure they
 # can all reach the same service IP.
+# For the 950DT pair, use A12 to mount /etc/hixlep when that is the only path needed.
 # BEGIN D26
 # presets:
 #   pd_pair_a3:
@@ -2532,7 +2781,7 @@ guide_sections:
 # D28  One 950DT host with four TP1 Prefill instances and one TP1 Decode
 # Follow the manual device and port checks in D27. The five logical nodes share one host. Only
 # Decode has a fixed device list. Use the image and communication mounts for this device
-# profile. A08 illustrates UB access.
+# profile. A08 shows optional topology mounts.
 # BEGIN D28
 # presets:
 #   pd_manual_4p1d:
@@ -2776,13 +3025,77 @@ guide_sections:
 #                     "kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}
 # END D31
 
-# ---------------------------------------------------------------------------
-# E01–E09  Excerpts from full recipes only
+# D32  A3 MemFabric Pull with HiSparse on Decode
+# Use two TP2 hosts with the same INT8 C8 SFA checkpoint and Model Runner V2. Keep PP, PCP
+# and DCP at 1. Disable the generic HiSparse toggle for PD. Even with pd_roles: [decode],
+# Recipes inserts feature connectors after live transfer. Ascend needs HiSparse first here.
+# Clear the inherited topology on the wrapper and supply it on the Mooncake child.
+# BEGIN D32
+# presets:
+#   pd_hisparse:
+#     label: MemFabric Pull with HiSparse on Decode
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     args: ["--block-size", "128", "--kv-cache-dtype", "int8"]
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [0, 1]
+#         args: ["--port", "8001", "--attention-config", '{"indexer_kv_dtype":"int8"}']
+#         json_args:
+#           --kv-transfer-config:
+#             kv_port: 36000
+#             kv_connector_extra_config:
+#               transfer_backend: memfabric
+#               memfabric_transfer_protocol: sdma
+#               use_layerwise: false
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [0, 1]
+#         args:
+#           - "--port"
+#           - "8002"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MultiConnector
+#             kv_role: kv_consumer
+#             kv_port: null
+#             kv_connector_extra_config:
+#               prefill: null
+#               decode: null
+#               connectors:
+#                 - kv_connector: HiSparseConnector
+#                   kv_role: kv_consumer
+#                   kv_connector_extra_config: {host_pool_gib: 56}
+#                 - kv_connector: MooncakeConnectorV2
+#                   kv_role: kv_consumer
+#                   kv_port: 36100
+#                   kv_connector_extra_config:
+#                     transfer_backend: memfabric
+#                     memfabric_transfer_protocol: sdma
+#                     use_layerwise: false
+#                     prefill: {dp_size: 1, tp_size: 2, pp_size: 1}
+#                     decode: {dp_size: 1, tp_size: 2, pp_size: 1}
+# END D32
 
-# These excerpts require the remaining fields of a full recipe, including metadata and guide.
-# Use E03 in vllm-omni. For the other excerpts, edit the model owner's full recipe. Only use
-# recipes/models/<org>/<repo>.yaml in vllm-ascend if the model is exclusive to Huawei and
-# no other source owns the ID. The client block belongs to the owner.
+# ---------------------------------------------------------------------------
+# E01–E10  Excerpts from full recipes only
+
+# Complete the metadata and guide in the owning repository. Set date_added to the public
+# model release date and date_updated to the latest material recipe change. Keep client with
+# the owner. Use vllm-omni for E03.
+# Use vllm-ascend recipes/models/ only for IDs without an existing owner. When vllm adds the
+# same ID, its recipe takes precedence. Move Huawei settings to an overlay.
+# An Ascend-owned recipe may gain unverified NVIDIA and AMD variants for its own checkpoint.
+# Put device-specific flags in hardware_overrides. Different checkpoints as in E04 and
+# absolute paths in arguments prevent automatic derivation for that variant.
 
 # E01  Embedding requests for a pooling model
 # For a vision embedding checkpoint, keep the pooling runner and replace the input with the
@@ -2900,8 +3213,11 @@ guide_sections:
 # replace the JPEG placeholder with literal base64. Replace E01's entire client. In the
 # benchmark working directory, create images.jsonl with one client-readable absolute image
 # path per row, e.g. {"prompt":"","image_files":["/srv/example-media/sample.jpg"]}.
+# This example assumes the encoder requires an Ascend-only kernel. Set generic_variants to
+# false only for a confirmed dependency like this. Omit the key for a portable model.
 # BEGIN E05
 # meta:
+#   generic_variants: false
 #   tasks: [embedding, multimodal]
 #   default_hardware: ascend_310p3
 #   hardware: {ascend_310p3: supported}
@@ -2918,8 +3234,6 @@ guide_sections:
 #     - '{"image":1}'
 #     - "--compilation-config"
 #     - '{"cudagraph_capture_sizes":[64,32]}'
-#     - "--additional-config"
-#     - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #     - "--dtype"
 #     - "float16"
 #     - "--max-model-len"
@@ -2932,6 +3246,9 @@ guide_sections:
 #     tp: 1
 #     hardware_overrides:
 #       ascend_310p3:
+#         extra_args:
+#           - "--additional-config"
+#           - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
 #         docker_serve_command: vllm serve
 #         install: {pip: false}
@@ -2997,10 +3314,13 @@ guide_sections:
 # END E06
 
 # E07  Text completions with a fixed synthetic workload
-# Use a text generation recipe. Keep just one client per recipe. Put additional endpoints in
-# the guide. Compare the rendered client model ID and port with the running service,
-# especially if you set --served-model-name or --port.
+# Keep one client per recipe. Append the alias to existing model.base_args. Verify uses the
+# first served name. Bench keeps --model for the checkpoint and adds --served-model-name for
+# the API. Omit request_body.model and renderer-managed flags from benchmark.args.
+# Check the generated port separately (F3).
 # BEGIN E07
+# model:
+#   base_args: ["--served-model-name", "example-service"]
 # client:
 #   endpoint: /v1/completions
 #   request_body:
@@ -3014,10 +3334,17 @@ guide_sections:
 # END E07
 
 # E08  One image and one local video in a chat request
-# Replace E04's media limits. Mount a dedicated read-only media directory at the same path on
-# every server that needs the file. Client JSON is literal. Supply the JPEG data before
-# rendering. The random benchmark below measures text only.
+# Replace E04's media limits and merge docker_volumes into the same profile, keeping its
+# image settings. Place sample.mp4 in /srv/example-media on each server. Docker mounts the
+# directory read-only at the same path. If it changes, update the mount, the value of
+# --allowed-local-media-path and the file:// URL together. Client JSON is literal. Supply
+# the JPEG data before rendering. The random benchmark below measures text only.
 # BEGIN E08
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_volumes: [/srv/example-media]
 # model:
 #   base_args:
 #     - "--limit-mm-per-prompt"
@@ -3081,49 +3408,79 @@ guide_sections:
 #     args: ["--num-prompts", "32"]
 # END E09
 
+# E10  Owner declaration for the HiSparse toggle
+# For an Ascend-owned recipe, merge B19 into this feature and append hisparse to the owner's
+# opt-in list. Limit it to compatible variants. Only the owner can declare the connector and
+# gate it by strategy and hardware. D32 covers disaggregated serving separately.
+# For shared models, keep Huawei keys in the overlay. If the owner's features.hisparse.hardware
+# defaults to unsupported, the target profile must be allowed. B19's hardware_overrides cannot
+# lift this restriction. Ask the owner to extend the feature's hardware support first.
+# BEGIN E10
+# features:
+#   hisparse:
+#     label: HiSparse
+#     description: Cache sparse attention KV rows in host memory.
+#     hardware: {default: unsupported, ascend_910c: supported, ascend_950dt: supported}
+#     strategies: [single_node_tp]
+#     kv_connector: {kv_connector: HiSparseConnector, kv_role: kv_both}
+# opt_in_features: [hisparse]
+# END E10
+
 # ---------------------------------------------------------------------------
 # F  Renderer limits and related open PRs
 
-# These Recipes PRs were open on 2026-12-14. Recheck their status before using proposed
-# fields.
+# The linked proposals were open on 2026-12-29. Check them again before relying on them.
 
 # F1  Device profiles and container mounts
 
-# B15 uses a single 48 GB ascend_310p3. A lower-memory chip or a two- or four-chip deployment
-# needs a matching profile. #1207 proposes one and two chips only.
+# B15 uses one 48 GB ascend_310p3. Lower-memory chips and multi-chip deployments need
+# matching profiles. #1207 covers one and two chips only.
 # https://github.com/vllm-project/recipes/pull/1207
 
-# Check Docker devices in A10. #1215 derives the device count from single-node TP and DP.
-# Document extra mounts and checkpoint subdirectories for ordinary deployments in runbook or
-# guide_sections.ascend. D15 uses pd_launch.model_path and container.volumes for pooled
-# workers.
+# Check A10's Docker device list independently of TP and DP. #1215 proposes automatic sizing
+# for single-node deployments. A12 adds literal paths. For ordinary deployments document
+# custom bind destinations and local checkpoint subdirectories in the runbook or guide. For
+# pools see D15's pd_launch.model_path and container.volumes.
 # https://github.com/vllm-project/recipes/pull/1215
 
-# F2  Environment and command export
+# F2  Environment, command export and KV offload
 
-# In A11, check that Bash preserves the double quotes inside JSON. For affected commands,
-# single-quote the value in the shell. Keep the YAML value as a JSON string. #1309 addresses
-# shell quoting.
-# https://github.com/vllm-project/recipes/pull/1309
+# Keep JSON as a string in A11. Recipes quotes it for the shell. Use remove_env as in A13 and
+# A14 to omit inherited assignments. An empty string still sets a variable. For companion
+# exports, use null as in C03.
 
-# To omit an inherited environment key, change the layer that defines it. An empty string
-# still sets the key. #1298 proposes remove_env. Pool launch steps have their own unset_env.
-# https://github.com/vllm-project/recipes/pull/1298
-
-# For ordinary multi-node deployments such as C12, get the worker Docker commands from JSON
-# (worker_docker_commands). #1294 adds them to Markdown.
+# For ordinary multi-node deployments such as C12, get worker Docker commands from JSON
+# (worker_docker_commands). #1294 proposes including them in Markdown.
 # https://github.com/vllm-project/recipes/pull/1294
+
+# Recipes #1364 proposes hiding Simple and LMCache on Ascend. Avoid both selectors even
+# where they still appear. For shared Ascend Store pools see D14–D18.
+# vLLM-Ascend removed SimpleCPUOffloadConnector in v0.34.0rc1. Unset
+# VLLM_USE_SIMPLE_KV_OFFLOAD if previously enabled. Use OffloadingConnector as in D08–D09.
+# Ascend supports LMCacheMPConnector with LMCache and LMCache-Ascend built from source.
+# The default lmcache==0.5.1 wheel in Recipes does not provide this setup.
+# https://github.com/vllm-project/recipes/pull/1364
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/lmcache_deployment.md
+
+# MemCache 1.5 ships mmc.conf. Recipes accepts only mmc-meta.conf, mmc-local.conf or false
+# for memcache_template. D15 and D22 use false to write separate files without reading an
+# image template. Keep the two ConfigStore URLs identical. The MetaService key takes
+# precedence in 1.5.
 
 # F3  Preset selection and client requests
 
-# Link both variant and preset if the opening preset requires a different variant from the
-# hardware default. #1299 addresses hardware-only links. Inspect selection.adjusted.
-# https://github.com/vllm-project/recipes/pull/1299
+# An explicit preset can select a compatible variant when variant is omitted. A hardware-only
+# link can miss a preset that requires a different variant. Include the preset, strategy and
+# point as in C04.
 
-# With C13 or E07, check the request model against --served-model-name and the URL against
-# --port. Correct the client manually if they differ. #1295 addresses aliases in curl and
-# benchmarks. Check custom ports separately.
-# https://github.com/vllm-project/recipes/pull/1295
+# With B20, an excluded variant or a preset incompatible with the hardware or variant returns
+# HTTP 422 without commands for dynamic JSON and Markdown. Check selection.adjusted for
+# strategy and node-count fallbacks on successful responses.
+
+# For C13 and E07, verify the alias in curl and Bench. Generated curl brackets IPv6 hosts. A
+# plain server's custom --port can still leave clients using 8000. Match the target URL and
+# benchmark port to the running service.
 
 # F4  PD layouts that need a separate launch guide
 
@@ -3139,6 +3496,10 @@ guide_sections:
 # one per rank. A separate proxy argument list, one endpoint per host spanning several local
 # ranks, and host-specific base ports within an instance require manual steps. See D21 and D24
 # for pooled examples.
+
+# Use pd_router: ascend with mooncake_ascend. Recipes #1377 proposes the MindIE Motor
+# Coordinator as an alternative. Wait for renderer support before adding its router keys.
+# https://github.com/vllm-project/recipes/pull/1377
 
 # F5  Work outside the generated commands
 
@@ -3163,7 +3524,15 @@ guide_sections:
 # node "$SRC/tools/validate-ascend.mjs" --renderer . --recipes "$SRC" --report ascend.json
 #
 # /<org>/<repo>.json?hardware=ascend_910c
+# /<org>/<repo>.json?hardware=ascend_950dt_8x&variant=ascend_mxfp8_1m
+# /<org>/<repo>.md?hardware=ascend_910c&strategy=single_node_tp&features=hisparse
+# /<org>/<repo>.md?hardware=ascend_950dt&strategy=single_node_tp&features=hisparse
+# /<org>/<repo>.json?hardware=ascend_910c&strategy=pd_cluster&preset=pd_hisparse
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_dpa_tp&preset=attention_dp&point=local
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=cpu_kv
+# /<org>/<repo>.md?hardware=ascend_910b&strategy=single_node_tp&preset=tiered_kv
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_devices&point=alternate_port
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1

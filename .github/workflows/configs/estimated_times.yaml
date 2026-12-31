@@ -59,6 +59,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/lora/test_qwen3_multi_loras.py: 170
   tests/e2e/pull_request/one_card/lora/test_qwen3_reranker_lora.py: 270
   tests/e2e/pull_request/one_card/lora/test_qwenvl_lora.py: 610
+  tests/e2e/pull_request/one_card/model_runner_v2/test_preload.py: 180
   tests/e2e/pull_request/one_card/model_runner_v2/test_deepseek_v2_lite_w8a8_basic.py: 270
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_dflash.py: 570
   tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_8b_draft_model.py: 260
@@ -225,6 +226,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/test_eplb_placement_export.py: 50
   tests/e2e/pull_request/two_card/test_kimi_kda_fused_norm_gate.py: 80
   tests/e2e/pull_request/one_card/test_linear_quantization.py: 50
+  tests/e2e/pull_request/one_card/test_online_quantization.py: 60
   tests/e2e/pull_request/one_card/test_gumbel_sampling.py: 200
   tests/e2e/pull_request/one_card/test_thinking_budget.py: 60
   tests/e2e/pull_request/one_card/test_mla_fp8_decode_layout_a5.py: 40

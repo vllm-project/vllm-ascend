@@ -263,6 +263,7 @@ def _create_vllm_config_for_vwn(
     # parallel_config
     vllm_config.parallel_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
+    vllm_config.parallel_config.for_group.return_value = vllm_config.parallel_config
     vllm_config.parallel_config.data_parallel_rank = 0
     vllm_config.parallel_config.data_parallel_size = 1
     vllm_config.parallel_config.prefill_context_parallel_size = 1
