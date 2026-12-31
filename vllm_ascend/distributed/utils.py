@@ -26,6 +26,18 @@ def all_gather_async(
     return output, dist.all_gather_into_tensor(output, input, group=group.device_group, async_op=async_op)
 
 
+def sync_dp_metadata_from_tp_leaders(tensor: torch.Tensor, tp: GroupCoordinator, dp: GroupCoordinator) -> None:
+    """Each TP leader contributes disjoint DP columns, then shares the result with its peers."""
+    if tp.rank_in_group == 0:
+        gathered = [torch.empty_like(tensor) for _ in dp.ranks] if dp.rank_in_group == 0 else None
+        dist.gather(tensor, gathered, dst=dp.ranks[0], group=dp.cpu_group)
+        if gathered is not None:
+            # Ascend's batch-invariant sum does not support out=.
+            tensor.copy_(torch.stack(gathered).sum(dim=0, dtype=tensor.dtype))
+        dist.broadcast(tensor, src=dp.ranks[0], group=dp.cpu_group)
+    dist.broadcast(tensor, src=tp.ranks[0], group=tp.cpu_group)
+
+
 def split_tensor_along_first_dim(
     tensor: torch.Tensor,
     num_partitions: int,

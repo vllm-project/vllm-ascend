@@ -407,6 +407,7 @@ def build_attn_metadata(
     copy_sfa_draft_index: int | None = None,
     copy_sfa_restore_tails: bool = False,
     draft_layer_names: set[str] | None = None,
+    mm_req_doc_ranges: dict[int, list[tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     if skip_ring_state_update is None:
@@ -510,6 +511,7 @@ def build_attn_metadata(
             is_prefilling,
         )
         common_attn_metadata = AscendCommonAttentionMetadata(
+            mm_req_doc_ranges=mm_req_doc_ranges,
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
