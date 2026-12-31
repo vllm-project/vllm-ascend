@@ -38,7 +38,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_ascend.ascend_config import KVPPConfig, use_dspark_independent_block_pool
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
-from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools, resize_dspark_window
+from vllm_ascend.core.dflash_kv_cache import compact_dflash_pages, get_dflash_pools
 from vllm_ascend.core.dspark_block_pool import DSparkWindowManager
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
@@ -174,7 +174,7 @@ def _draft_pool_scale(memory: int, target_bytes: int, draft_bytes: int, required
 def plan_dspark_decode_pools(
     config: VllmConfig, available_memory: list[int], groups: list[KVCacheGroup]
 ) -> list[KVCacheGroup]:
-    """Plan once before vLLM projects global groups into worker views."""
+    """Size private windows on local and P/D engines before projecting worker views."""
     # This hook also runs for non-Ascend planners. Only a private window
     # needs Ascend configuration or pool sizing.
     draft = next(
@@ -182,20 +182,17 @@ def plan_dspark_decode_pools(
     )
     if draft is None or not use_dspark_independent_block_pool(config):
         return groups
-    transfer = config.kv_transfer_config
-    if (
-        transfer is None
-        or transfer.kv_role != "kv_consumer"
-        or config.parallel_config.pipeline_parallel_size != 1
-        or config.cache_config.num_gpu_blocks_override is not None
-    ):
+    if config.parallel_config.pipeline_parallel_size != 1 or config.cache_config.num_gpu_blocks_override is not None:
         return groups
     params = draft.manager_config.params
     scheduler = config.scheduler_config
-    # One full verification step consumes the bonus token and K draft tokens.
-    # This is a sizing estimate, never a hard admission or scheduling limit.
-    batched = scheduler.max_num_batched_tokens // (params.num_speculative_tokens + 1)
-    lanes = min(scheduler.max_num_seqs, max(1, batched))
+    # Prefill may park one tail per active request. A decode verification
+    # step consumes one bonus token and K draft tokens per active lane.
+    lanes = scheduler.max_num_seqs
+    transfer = config.kv_transfer_config
+    if transfer is None or transfer.kv_role != "kv_producer":
+        batched = scheduler.max_num_batched_tokens // (params.num_speculative_tokens + 1)
+        lanes = min(lanes, max(1, batched))
     # v0.36 and main differ on whether tail_tokens includes extra_retained_tokens.
     tail = (
         params.sliding_window
@@ -431,9 +428,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     return native_groups
         if groups is None:
             native = super().get_kv_cache_groups(vllm_config, configs)
-            speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
-                return resize_dspark_window(vllm_config, native)
             return compact_dflash_pages(vllm_config, native)
         return [
             KVCacheGroup.from_layers(

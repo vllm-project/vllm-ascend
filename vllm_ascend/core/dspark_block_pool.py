@@ -106,6 +106,23 @@ class DSparkWindowManager(DFlashSlidingWindowManager):
 
         scheduler.kv_cache_manager.allocate_slots = allocate_slots
 
+        # Report the limiting pool to telemetry and routing. Keep each
+        # allocator's own free count and usage in its local units.
+        make_stats = scheduler.make_stats
+
+        def usage():
+            return max(scheduler.kv_cache_manager.usage, self.block_pool.get_usage())
+
+        @wraps(make_stats)
+        def make_pool_stats(*args, **kwargs):
+            stats = make_stats(*args, **kwargs)
+            if stats is not None:
+                stats.kv_cache_usage = max(stats.kv_cache_usage, self.block_pool.get_usage())
+            return stats
+
+        scheduler.get_kv_cache_usage = usage
+        scheduler.make_stats = make_pool_stats
+
     def _target_charge(self, required: int) -> int:
         # Core sums the managers' answers against the target pool. Like
         # HiSparseHostManager, signal a private-pool miss with an impossible

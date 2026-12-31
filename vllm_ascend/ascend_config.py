@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, get_args
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
@@ -172,15 +172,6 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
         return TypeAdapter(bool).validate_python(value)
     except ValueError as exc:
         raise ValueError(f"{path} must be a boolean, got {value!r}.") from exc
-
-
-DSparkSWABlockSize = Annotated[int, Field(strict=True, gt=0)]
-
-
-def get_dspark_swa_block_size(vllm_config: VllmConfig) -> int | None:
-    """Resolve the optional manager span in processes without a global AscendConfig."""
-    value = (vllm_config.additional_config or {}).get("dspark_swa_block_size")
-    return None if value is None else TypeAdapter(DSparkSWABlockSize).validate_python(value)
 
 
 def use_dspark_independent_block_pool(vllm_config: VllmConfig) -> bool:
@@ -788,7 +779,6 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "kv_pool_range_debug": false,
-            "dspark_swa_block_size": null,
             "dspark_independent_block_pool": false,
             "kv_pool_get_merge_layers": 1,
             "sfa_dcp_force_tmajor_restore": false,
@@ -929,7 +919,6 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     kv_pool_range_debug: bool = False
-    dspark_swa_block_size: DSparkSWABlockSize | None = None
     dspark_independent_block_pool: bool = False
     kv_pool_get_merge_layers: int = Field(default=1, ge=1, strict=True)
     sfa_dcp_force_tmajor_restore: bool = False

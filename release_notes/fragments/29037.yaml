@@ -2,13 +2,11 @@ pr: 29037
 entries:
   - category: performance
     text: >-
-      Qwen3.6-35B-A3B with INT8 QFA and a BF16 DSpark draft can use fewer
-      KV cache blocks for the same sliding window. With LBHNC and 4096-token
-      target blocks, set `dspark_swa_block_size` to `2048` in
-      `--additional-config` to opt in.
-      For local serving or Mooncake pull transfers with LBHNC, TP1 and PP1 on
-      both sides, set `dspark_independent_block_pool` to `true`
-      on its own to isolate draft allocations and prefix-cache eviction
-      while retaining the native draft block size. Mooncake pull decode workers
-      can reserve more draft blocks within the same KV memory budget when the
-      sliding window would otherwise limit concurrency.
+      With LBHNC, INT8 QFA and 4096-token target blocks, Qwen3.6-35B-A3B
+      automatically packs BF16 DSpark sliding windows into 2048-token
+      management blocks. This reduces the active draft blocks for a 4K
+      prompt with seven speculative tokens from 18 to 3 while preserving
+      the 128-token kernel pages. Remove the old `dspark_swa_block_size`
+      setting. For separate draft eviction, set `dspark_independent_block_pool`
+      to `true` in `--additional-config`. Local engines and supported Mooncake
+      pull workers can reserve extra draft blocks within the KV memory budget.

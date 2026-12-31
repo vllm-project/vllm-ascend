@@ -37,6 +37,7 @@ def _hybrid_config(tp, replay, prefix):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_kv_cache_grouping=False,
+            max_model_len=131072,
             hf_config=SimpleNamespace(model_type="qwen3_5_moe"),
             dtype=torch.bfloat16,
             use_mla=False,
@@ -158,8 +159,13 @@ def _dspark_35b(monkeypatch, prefix=False):
 @pytest.mark.parametrize("prefix", [False, True])
 def test_dspark_preserves_budget_and_kernel_views(monkeypatch, prefix):
     config, layers = _dspark_35b(monkeypatch, prefix)
-    native = _plan(config, layers)
-    config.additional_config["dspark_swa_block_size"] = 2048
+    from vllm_ascend.core.kv_cache_config_builder import _annotate_dspark_groups
+
+    raw = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, layers)
+    native = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
+        config, _annotate_dspark_groups(raw, layers), num_blocks=2
+    )
+    config.model_config.hf_config.model_type = "structurally_compatible"
     plan = _plan(config, layers)
     state_block = 4096 if prefix else 262144
     sizes = [state_block] * 3 + [4096]
@@ -188,7 +194,7 @@ def test_dspark_window_reduces_live_blocks(monkeypatch, context):
     config, layers = _dspark_35b(monkeypatch)
     budget = 64
     for span, expected in [(128, 18), (2048, 3)]:
-        config.additional_config["dspark_swa_block_size"] = span
+        config.cache_config.prefix_match_unit = span
         plan = _plan(config, layers, num_blocks=budget)
         scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
         manager = KVCacheManager(
@@ -201,18 +207,9 @@ def test_dspark_window_reduces_live_blocks(monkeypatch, context):
         assert manager.block_pool.get_num_free_blocks() == budget - 1 - 3 - target_blocks - expected
 
 
-@pytest.mark.parametrize("value", [0, -128, True, "2048", 2048.0])
-def test_dspark_block_size_requires_positive_integer(monkeypatch, value):
-    config, layers = _dspark_35b(monkeypatch)
-    config.additional_config["dspark_swa_block_size"] = value
-    with pytest.raises(ValueError):
-        _plan(config, layers)
-
-
 def test_dspark_native_layout_fallback(monkeypatch):
     config, layers = _dspark_35b(monkeypatch, prefix=True)
     config.cache_config.kv_cache_layout = "LBNHC"
-    config.additional_config["dspark_swa_block_size"] = 2048
     assert _plan(config, layers).kv_cache_groups[-1].block_size == 128
 
 
@@ -236,7 +233,7 @@ def test_dspark_private_storage(monkeypatch, layout, span):
     config, layers = _dspark_35b(monkeypatch, prefix=True)
     config.cache_config.kv_cache_layout = layout.name
     if span != 128:
-        config.additional_config["dspark_swa_block_size"] = span
+        config.cache_config.prefix_match_unit = span
     plan, manager, draft = _private_manager(config, layers, budget=2)
     assert isinstance(draft, DSparkWindowManager)
     assert plan.dspark_draft_only_group_ids == (4,)
@@ -260,6 +257,7 @@ def test_dspark_private_capacity_uses_larger_demand(monkeypatch, length):
     config, layers = _dspark_35b(monkeypatch)
     config.model_config.max_model_len = length
     config.max_in_flight_tokens = 32768
+    config.cache_config.prefix_match_unit = 128
     native = _plan(config, layers)
     required = [g.max_allocated_blocks_per_request(config) for g in native.kv_cache_groups]
     config.additional_config["dspark_independent_block_pool"] = True
@@ -348,12 +346,19 @@ def test_private_admission_accounts_for_watermark_and_live_pulls(monkeypatch):
     scheduler = SimpleNamespace(
         kv_cache_manager=manager,
         scheduler_config=SimpleNamespace(watermark=0.125),
+        make_stats=lambda enabled=True: SimpleNamespace(kv_cache_usage=manager.usage) if enabled else None,
         _decode_step_tokens=8,
         _parked_reservations={parked: 10},
         _inflight_prefills={inflight},
         max_model_len=262144,
     )
     draft.bind_admission(scheduler)
+    assert scheduler.make_stats(False) is None
+    assert scheduler.make_stats().kv_cache_usage == scheduler.get_kv_cache_usage() == pool.get_usage()
+    primary = manager.block_pool.get_new_blocks(10)
+    assert scheduler.make_stats().kv_cache_usage == scheduler.get_kv_cache_usage() == manager.usage
+    assert manager.usage > pool.get_usage()
+    manager.block_pool.free_blocks(primary)
     # Seven free blocks exactly cover the two-block request, two-block
     # watermark and three outstanding private pages, regardless of target debt.
     assert manager.allocate_slots(new, 0, delay_cache_blocks=True, reserved_blocks=10) == 0
@@ -427,12 +432,13 @@ def test_dspark_private_pool_fallback(monkeypatch, source):
     assert _plan(config, layers).kv_cache_groups[-1].manager_cls is DFlashSlidingWindowManager
 
 
-@pytest.mark.parametrize("span,unit", [(192, None), (4096, None), (2048, 128)])
-def test_dspark_incompatible_span_keeps_original_groups(monkeypatch, span, unit):
-    config, layers = _dspark_35b(monkeypatch)
-    config.additional_config["dspark_swa_block_size"] = span
+@pytest.mark.parametrize("unit,span", [(None, 2048), (128, 128), (512, 512), (1024, 1024), (2048, 2048)])
+def test_dspark_prefix_unit_constrains_automatic_span(monkeypatch, unit, span):
+    config, layers = _dspark_35b(monkeypatch, prefix=True)
     config.cache_config.prefix_match_unit = unit
-    assert _plan(config, layers).kv_cache_groups[-1].block_size == 128
+    plan = _plan(config, layers)
+    assert plan.kv_cache_groups[-1].block_size == span
+    assert resolve_kv_cache_block_sizes(plan, config) == (4096, span)
 
 
 @pytest.mark.parametrize("tp,window", [(2, 1152), (4, 2304)])
@@ -544,12 +550,14 @@ def test_prefix_hit_preserves_block_ownership(monkeypatch, tp):
                     assert owners.setdefault(block.block_id, group_id) == group_id
 
 
-@pytest.mark.parametrize("tp,unit", [(2, BLOCK), (2, 2304), (4, 1152)])
-def test_explicit_prefix_unit_matches_window(monkeypatch, tp, unit):
+@pytest.mark.parametrize(
+    "tp,unit,span", [(2, BLOCK, BLOCK), (2, 2304, 2304), (4, 1152, 1152), (2, 128, BLOCK), (2, 1152, 1152)]
+)
+def test_explicit_prefix_unit_preserves_lookup_granularity(monkeypatch, tp, unit, span):
     config, layers = _hybrid(monkeypatch, tp)
     config.cache_config.prefix_match_unit = unit
     plan = _plan(config, layers)
-    assert [g.block_size for g in plan.kv_cache_groups] == [BLOCK] * 4 + [unit]
+    assert [g.block_size for g in plan.kv_cache_groups] == [BLOCK] * 4 + [span]
     assert resolve_kv_cache_block_sizes(plan, config) == (BLOCK, unit)
     target = plan.kv_cache_groups[0].kv_cache_specs["target0"]
     window = plan.kv_cache_groups[-1].kv_cache_specs["swa0"]
@@ -557,15 +565,25 @@ def test_explicit_prefix_unit_matches_window(monkeypatch, tp, unit):
     assert plan.kv_cache_tensors[0].size < 2 * 16 * 18 * MIB // tp
 
 
+@pytest.mark.parametrize("limit,expected", [(4096, BLOCK), (131072, 512)])
+def test_long_context_changes_split_cost(monkeypatch, limit, expected):
+    config, layers = _hybrid(monkeypatch)
+    config.model_config.max_model_len = limit
+    config.cache_config.prefix_match_unit = 512
+    plan = _plan(config, layers)
+    assert plan.kv_cache_groups[-1].block_size == expected
+    assert resolve_kv_cache_block_sizes(plan, config) == (BLOCK, 512)
+
+
 @pytest.mark.parametrize("block_size,window", [(6400, 1280), (3456, 1152), (2432, 2432)])
-def test_sub_kernel_prefix_unit(monkeypatch, block_size, window):
+@pytest.mark.parametrize("unit", [None, 64])
+def test_window_cost_uses_bounded_tail(monkeypatch, block_size, window, unit):
     config, layers = _hybrid(monkeypatch, block_size=block_size)
-    config.cache_config.prefix_match_unit = 64
-    monkeypatch.setattr(DFlashSlidingWindowManager, "supports_fine_grained_hash_lookup", True)
+    config.cache_config.prefix_match_unit = unit
     plan = _plan(config, layers)
     groups = plan.kv_cache_groups
     assert [g.block_size for g in groups] == [block_size] * 4 + [window]
-    assert resolve_kv_cache_block_sizes(plan, config) == (block_size, 64)
+    assert resolve_kv_cache_block_sizes(plan, config) == (block_size, unit or window)
     if window < block_size:
         assert groups[-1].kv_cache_specs["swa0"].page_size_bytes == groups[0].kv_cache_specs["target0"].page_size_bytes
 
@@ -595,7 +613,7 @@ def test_dspark_mooncake_private_addresses(monkeypatch, role, span):
     config.parallel_config.cp_kv_cache_interleave_size = 16
     config.additional_config["dspark_independent_block_pool"] = True
     if span != 128:
-        config.additional_config["dspark_swa_block_size"] = span
+        config.cache_config.prefix_match_unit = span
     plan = _plan(config, layers)
     assert plan.kv_cache_groups[-1].manager_cls is DSparkWindowManager
     assert plan.kv_cache_groups[-1].block_size == span
@@ -850,9 +868,10 @@ def test_dspark_adaptive_fallback(monkeypatch):
     assert planner(config, [42_709_811_200], groups) is groups
     config.cache_config.num_gpu_blocks_override = None
     config.kv_transfer_config.kv_role = "kv_producer"
-    assert planner(config, [42_709_811_200], groups) is groups
+    producer = planner(config, [42_709_811_200], groups)
     config.kv_transfer_config = None
-    assert planner(config, [42_709_811_200], groups) is groups
+    local = planner(config, [42_709_811_200], groups)
+    assert producer[-1].draft_pool_percent > local[-1].draft_pool_percent > 100
 
 
 def test_dspark_adaptive_planning_entry(monkeypatch):
