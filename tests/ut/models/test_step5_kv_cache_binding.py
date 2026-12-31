@@ -329,7 +329,8 @@ def test_blnhc_keeps_dense_backend_layout_guards(backend):
 
 
 @pytest.mark.parametrize(
-    "model_type, shared", [("step5", True), ("step5_vl", True), ("step5_mtp", True), ("other", False)]
+    "model_type, shared",
+    [("step5", True), ("step5_vl", True), ("step5_mtp", True), ("gemma4_text", False), ("other", False)],
 )
 def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_type, shared):
     # A PP stage may have only dense layers and still use the layout resolved by the other stages.

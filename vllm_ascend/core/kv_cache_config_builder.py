@@ -51,6 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     KVCacheBackingLayout,
     get_shared_backing_layers,
     may_override_num_blocks,
+    supports_unified_kv_cache_layout,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -458,7 +459,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         for spec in get_group_layer_layouts(group).values()
                     )
                     if has_host_offload or (
-                        layout is not None and not (layout.is_layer_compact and layout.is_block_compact)
+                        layout is not None and not supports_unified_kv_cache_layout(model_type, layout)
                     ):
                         specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
                         if sum(bool(group.layer_names) for group in device_groups) > 1 and all(

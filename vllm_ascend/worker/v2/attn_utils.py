@@ -79,8 +79,10 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
 )
 from vllm_ascend.core.kv_cache_interface import (
+    UNIFIED_BLNHC_MODEL_TYPES,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    supports_unified_kv_cache_layout,
 )
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
@@ -1458,9 +1460,7 @@ _UNIFIED_KV_CACHE_MODEL_TYPES = (
     "qwen4_exp_mtp",
     "step3p5",
     "step3p7",
-    "step5",
-    "step5_vl",
-    "step5_mtp",
+    *UNIFIED_BLNHC_MODEL_TYPES,
 )
 
 
@@ -1476,7 +1476,9 @@ def _can_use_unified_kv_cache(
     kvpp_plan = get_kvpp_allocation_plan(kv_cache_config)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and kvpp_plan is None:
         return False
-    if not layout.is_block_compact or (layout.is_block_outermost and kvpp_plan is not None):
+    if not supports_unified_kv_cache_layout(model_type, layout) or (
+        layout.is_block_outermost and kvpp_plan is not None
+    ):
         return False
     for group in kv_cache_config.kv_cache_groups:
         if getattr(group, "host_resident", False) or any(
