@@ -398,6 +398,8 @@ class HardwareProfile:
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
+    # A3 INT8 GBSA reads one contiguous page per KV head. Keep A2's existing byte order.
+    minimax_m3_int8_bnbd: bool = False
     # Fixed GDN verification uses the strided recurrent kernel at/above this
     # query length to work around native operator numerical failures. None
     # retains native dispatch; this is a stack workaround, not a silicon limit.
@@ -556,6 +558,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             moe_comm_policy=MoECommPolicy.FUSED_OR_CAPACITY,
             memcache_requires_standalone=True,
             megamoe_requires_dp_sync=True,
+            minimax_m3_int8_bnbd=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES

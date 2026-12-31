@@ -1033,13 +1033,15 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """MSA keeps token-major pages for both pool layouts, including the 80-byte A8C4 container."""
+        """Select the GBSA page order independently of the pool layout."""
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("MiniMax attention kernel block size must divide the manager block size.")
         blocks = num_blocks * (spec.block_size // block_size)
         if isinstance(spec, AscendMiniMaxM3Int8CacheSpec):
-            shapes, dtypes = spec.get_packed_cache_layout(block_size)
+            shapes, dtypes = spec.get_packed_cache_layout(
+                block_size, head_major=get_current_hardware_profile().minimax_m3_int8_bnbd
+            )
             return tuple((blocks, *shape) for shape in shapes), dtypes
         key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)[1:]
         return (key_shape, (*key_shape[:-1], spec.head_size_v)), (spec.dtype, spec.dtype)

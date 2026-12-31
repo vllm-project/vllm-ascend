@@ -22,7 +22,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention, MiniMaxM3SparseForCausalLM
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
@@ -734,8 +734,8 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
     monkeypatch.setattr(msa_m3_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"attn": md}))
     query = torch.empty(17, 16 * 128, dtype=torch.bfloat16)
     cache = (
-        torch.empty(3, 128, 1, 128, dtype=torch.int8),
-        torch.empty(3, 128, 1, 128, dtype=torch.int8),
+        torch.empty(3, 1, 128, 128, dtype=torch.int8),
+        torch.empty(3, 1, 128, 128, dtype=torch.int8),
         torch.ones(3, 1, 128, 1),
     )
     indices = torch.zeros(1, 17, 16, dtype=torch.int32)
@@ -4083,6 +4083,53 @@ def test_sparse_impl_resets_reused_metadata_before_warmup_or_capture() -> None:
     assert cache_sizes == [0, 1, 0, 1]
 
 
+@pytest.mark.parametrize("device_type,layout", [(AscendDeviceType.A2, "PA_BBND"), (AscendDeviceType.A3, "PA_BNBD")])
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_int8_gbsa_cache_and_decode_layout(device_type, layout, heads, mock_gbsa_ops, monkeypatch):
+    profile = get_hardware_profile(device_type)
+    for module in (msa_m3_module, msa_m3_npu_module):
+        monkeypatch.setattr(module, "get_current_hardware_profile", lambda: profile)
+    spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=heads, head_size=128, dtype=torch.int8)
+    shapes, dtypes = AscendMiniMaxM3SparseBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=128)
+    axes = (heads, 128) if layout == "PA_BNBD" else (128, heads)
+    assert shapes == ((4, *axes, 128), (4, *axes, 128), (4, heads, 128, 1))
+    k, v, ks = (torch.empty(shape, dtype=dtype) for shape, dtype in zip(shapes, dtypes))
+    q = torch.zeros(1, heads * 16, 128, dtype=torch.bfloat16)
+    seq = torch.tensor([128], dtype=torch.int32)
+    metadata, attention = mock_gbsa_ops
+    attention.return_value = (q, None)
+    msa_m3_npu_module.prepare_decode_gbsa_metadata(
+        seq, torch.tensor([0, 1]), 1, heads * 16, heads, 128, 16, 4, torch.int8
+    )
+    assert metadata.call_args.kwargs["layout_kv"] == layout
+    metadata.reset_mock()
+    with patch.object(
+        msa_m3_npu_module.torch_npu,
+        "npu_dynamic_quant",
+        return_value=(q.flatten(0, 1).to(torch.int8), torch.ones(heads * 16)),
+    ):
+        minimax_m3_sparse_attn_decode_npu(
+            q,
+            (k, v),
+            torch.zeros(heads, 1, 16, dtype=torch.int32),
+            torch.zeros(1, 4, dtype=torch.int32),
+            seq,
+            heads,
+            128**-0.5,
+            torch.empty_like(q),
+            1,
+            int8_k_scale=ks.squeeze(-1),
+            int8_v_scale=torch.ones(heads, 128),
+            int8_p_scale=torch.tensor([127.0]),
+        )
+    for op in (metadata, attention):
+        assert op.call_args.kwargs["layout_kv"] == layout
+        assert op.call_args.kwargs["quant_mode"] == 7
+        assert op.call_args.kwargs["softmax_precision"] == 0
+    assert attention.call_args.args[1] is k and attention.call_args.args[2] is v
+    assert attention.call_args.kwargs["k_dequant_scale"].shape == (4, heads, 128)
+
+
 @pytest.mark.parametrize("tp,compact", [(1, True), (2, True), (4, True), (8, True), (1, False), (2, False)])
 def test_head_major_gbsa_metadata_matches_decode(tp, compact, mock_gbsa_ops, monkeypatch):
     from vllm_ascend.models.minimax_m3.fp8_wire_cache import fp8_bnbd_views
@@ -4202,6 +4249,7 @@ def test_prequantized_fp8_query_bypasses_clamp_and_preserves_storage():
         (AscendDeviceType.A3, torch.bfloat16, 0),
         (AscendDeviceType.A5, torch.bfloat16, 1),
         (AscendDeviceType.A5, torch.float8_e4m3fn, 1),
+        (AscendDeviceType.A2, torch.int8, 0),
         (AscendDeviceType.A3, torch.int8, 0),
     ],
 )
@@ -4217,7 +4265,9 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
 ) -> None:
     """Retain GBSA dtype and quantization behavior without the retired operators."""
     q = torch.tensor([[[500.0, -500.0, 1.0, -1.0]]] * 5, dtype=torch.bfloat16)
-    cache = torch.zeros(2, 3, 128, 1, 4, dtype=dtype)
+    bnbd = dtype == torch.int8 and device_type == AscendDeviceType.A3
+    axes = (1, 128) if bnbd else (128, 1)
+    cache = torch.zeros(2, 3, *axes, 4, dtype=dtype)
     kv_cache = cache if cache_layout == "tensor" else (cache[0], cache[1])
     if cache_layout == "list":
         kv_cache = list(kv_cache)
@@ -4301,6 +4351,7 @@ def test_sparse_attn_prefill_uses_cann_gbsa(
         assert kwargs["p_quant_scale"] is int8_scales["int8_p_scale"]
         assert kwargs["attention_out_dtype"] == torch.bfloat16
         assert kwargs["quant_mode"] == 7
+        assert kwargs["layout_kv"] == metadata_kwargs["layout_kv"] == ("PA_BNBD" if bnbd else "PA_BBND")
     else:
         assert args[0] is q
         assert kwargs["quant_mode"] == 0

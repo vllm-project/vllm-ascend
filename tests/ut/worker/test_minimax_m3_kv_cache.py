@@ -161,6 +161,10 @@ def _config(tp, max_len):
     ],
 )
 def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_format):
+    monkeypatch.setattr(
+        "vllm_ascend.models.minimax_m3.msa_m3.get_current_hardware_profile",
+        lambda: get_hardware_profile(AscendDeviceType.A3),
+    )
     layer = SimpleNamespace(
         num_kv_heads=1,
         head_dim=128,
@@ -183,7 +187,8 @@ def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_for
         groups = builder.get_kv_cache_groups(runtime, layers, resolve_dcp_interleave=False)
         config = builder.get_kv_cache_config_from_groups(runtime, groups, 3)
         k, v, *scales = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), layout, [128])["msa"]
-    assert k.shape == v.shape == (3, 128, 1, 80 if cache_format == "a8c4" else 128)
+    axes = (1, 128) if dtype == torch.int8 else (128, 1)
+    assert k.shape == v.shape == (3, *axes, 80 if cache_format == "a8c4" else 128)
     assert v.data_ptr() - k.data_ptr() == k[0].nbytes
     assert k.stride(0) == v.stride(0) == spec.page_size_bytes // dtype.itemsize
     if dtype == torch.int8:

@@ -595,16 +595,28 @@ def test_fused_op_routes_to_layer_and_fake_has_no_side_effects():
 
 
 @pytest.mark.parametrize(
-    "use_dspark,prefills,decodes,tiled",
-    [(False, 0, 3, False), (True, 0, 3, False), (False, 1, 0, True), (False, 1, 1, False)],
+    "use_dspark,prefills,decodes,tiled,int8_heads",
+    [
+        (False, 0, 3, False, 0),
+        (True, 0, 3, False, 0),
+        (False, 1, 0, True, 0),
+        (False, 1, 1, False, 0),
+        (True, 0, 3, False, 4),
+        (False, 1, 0, True, 2),
+    ],
 )
-def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills, decodes, tiled):
+def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills, decodes, tiled, int8_heads):
     layer = make_layer()
     layer._tile_qk = True
     layer.use_dspark = use_dspark
     layer.layer_name = "main"
     layer.num_heads, layer.num_kv_heads, layer.num_idx_heads = 16, 1, 1
     layer.kv_cache = torch.empty(2, 4, 16, 1, 128)
+    if int8_heads:
+        layer.num_kv_heads = int8_heads
+        layer.int8_v_scale = torch.ones(int8_heads, 128)
+        pages = torch.zeros(4, 2, int8_heads, 128, 128, dtype=torch.int8)
+        layer.kv_cache = (*pages.unbind(1), torch.ones(4, int8_heads, 128, 1))
     index_cache = torch.empty(4, 16, 128)
     order = []
 
@@ -631,6 +643,11 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills,
 
     def run_kernel(*args, **kwargs):
         order.append("insert")
+        if int8_heads:
+            for cache in args[7:9]:
+                assert cache.shape == (4, 128, int8_heads, 128)
+                cache[1, 79, 1, 3] = 37
+            assert kwargs["k_scale"].shape == (4, int8_heads, 128)
         return q, iq
 
     kernel = Mock(side_effect=run_kernel)
@@ -649,6 +666,10 @@ def test_fused_cache_insert_precedes_indexer_and_attention(use_dspark, prefills,
     ):
         MiniMaxM3SparseAttention._run_fused_sparse_attention(layer, torch.empty(4, 2560), torch.arange(4), q)
     assert order == ["wait", "insert", "index", "attention", "save"]
+    if int8_heads:
+        for cache in layer.kv_cache[:2]:
+            assert cache[1, 1, 79, 3] == 37
+            assert cache.count_nonzero() == 1
     assert kernel.call_args.args[10] is main_slots
     assert kernel.call_args.args[11] is index_slots
     assert kernel.call_args.args[12] == 3
