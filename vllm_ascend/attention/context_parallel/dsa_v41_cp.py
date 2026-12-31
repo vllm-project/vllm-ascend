@@ -152,7 +152,7 @@ def build_v41_pcp_c2_metadata(
     elif rank_segments is None:
         raise ValueError("Missing PCP segments for V4.1 C2 metadata")
     elif len(rank_segments) != world:
-        raise ValueError(f"V4.1 C2 expects segments for {world} PCP ranks, got {len(rank_segments)}")
+        raise ValueError(f"Expected segments for {world} PCP ranks, got {len(rank_segments)}.")
 
     query_start_rows = batch.query_start_loc_np
     rank_send_rows = []

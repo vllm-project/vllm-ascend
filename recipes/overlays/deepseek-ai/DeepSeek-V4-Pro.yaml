@@ -115,6 +115,7 @@ strategy_min_gpus:
     multi_node_tp_dp: 32
     pd_cluster: 64
   ascend_910b:
+    multi_node_dep: 32
     pd_cluster: 64
   ascend_950dt:
     multi_node_dep: 16

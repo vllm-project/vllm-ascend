@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -469,7 +470,7 @@ class MooncakeBaseConnectorScheduler:
             for spec in get_group_distinct_specs(group):
                 if not isinstance(spec, MambaSpec):
                     continue
-                block_ids = [block.block_id for block in blocks.blocks[group_id] if not block.is_null]
+                block_ids = [block_id for block_id in blocks.get_block_ids()[group_id] if block_id != NULL_BLOCK_ID]
                 logger.info(
                     "Mamba request allocation: engine=%s request=%s group=%s "
                     "num_speculative_blocks=%s allocated_blocks=%s block_ids=%s "
