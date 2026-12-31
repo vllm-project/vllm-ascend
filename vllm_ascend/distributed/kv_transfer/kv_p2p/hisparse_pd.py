@@ -1028,6 +1028,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                         manager_size = getattr(context[name], "hisparse_manager_block_size", parts[0].shape[1])
                         self._indexer_pages_per_block[name] = manager_size // parts[0].shape[1]
                     caches[name] = [cache[::stride] for cache in parts]
+            if _is_packed_indexer_group(group):
+                # Packed IDs address logical pages directly, regardless of the backing slab stride.
+                self._indexer_pages_per_block.update(dict.fromkeys(group.layer_names, 1))
 
     def _bind_sfa_destination_caches(self, caches, device_groups, context) -> None:
         groups = list(device_groups)
@@ -1097,10 +1100,6 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                 if remainder or not scale or len(scales[index]) != 1:
                     raise ValueError("Expected packed Indexer blocks composed of whole Indexer pages")
                 scales[index] = [scale]
-            elif _is_packed_indexer_group(config.kv_cache_groups[group_id]):
-                # Packed Indexer groups expose num_blocks * blocks_per_slab logical
-                # pages indexed 1:1 by logical block IDs with uniform page_stride.
-                scales[index] = [1] * len(scales[index])
             elif group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]

@@ -256,11 +256,14 @@ def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
     assert region.base_tensor.data_ptr() % 4096 == 0
 
 
-@pytest.mark.parametrize("dp_size", [1, 4])
-def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk, dp_size, monkeypatch):
+@pytest.mark.parametrize(("dp_size", "port"), [(1, 12345), (4, None), (4, 12345)])
+def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(
+    shared_offload_sdk, dp_size, port, monkeypatch
+):
     import vllm.distributed as distributed
     from vllm.utils import network_utils
 
+    monkeypatch.setitem(vars(network_utils.envs), "VLLM_PORT", port)
     monkeypatch.setattr(network_utils, "get_open_port", lambda: 12345)
     monkeypatch.setattr(distributed, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(distributed, "get_dp_group", lambda: NS(world_size=dp_size))
@@ -271,7 +274,7 @@ def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared
     assert allocations == [1024**3]
     assert [config.alloc_size for config in configs] == [1024**3, 0]
     assert all(config.flags == sdk.OFFLOAD_FLAG_HOST_SHM for config in configs)
-    assert (configs[0].store_url == "tcp://127.0.0.1:12345") == (dp_size == 1)
+    assert (configs[0].store_url == "tcp://127.0.0.1:12345") == (dp_size == 1 or port is None)
     assert all(config.scene == "shared" for config in configs)
     assert [config.rank_id for config in configs] == [0, 1]
     assert all(config.world_size == 2 for config in configs)

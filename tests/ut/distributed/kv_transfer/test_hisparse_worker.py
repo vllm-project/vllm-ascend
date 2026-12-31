@@ -172,39 +172,13 @@ def test_worker_extends_core_dma_setup(monkeypatch):
     assert calls == ["core", "ascend"]
 
 
-def test_worker_inherits_core_dma_and_finish():
+def test_worker_inherits_core_step_dma_and_finish():
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
-    for name in ("_submit_dma_descriptors", "finish_forward"):
+    for name in ("start_step", "_submit_dma_descriptors", "finish_forward"):
         assert getattr(AscendHiSparseConnectorWorker, name) is getattr(HiSparseConnectorWorker, name)
-
-
-def test_worker_scatters_multi_page_residency_after_core_step(monkeypatch):
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorMetadata
-    from vllm.v1.hisparse.types import HiSparseResidencyUpdate
-
-    from vllm_ascend.hisparse import worker
-
-    updates = {
-        "b": HiSparseResidencyUpdate(list(range(25)), ([0] * 25, list(range(25)))),
-        "a": HiSparseResidencyUpdate([2], ([7], [8])),
-    }
-    metadata = HiSparseConnectorMetadata(None, (), (), {}, False, updates)
-    state = worker.AscendHiSparseConnectorWorker.__new__(worker.AscendHiSparseConnectorWorker)
-    state.residency = torch.full((2, 4, 32), -1, dtype=torch.int32)
-    expected = state.residency.clone()
-    expected[0, 1, :25] = 0
-    expected[1, 1, :25] = torch.arange(25)
-    expected[:, 3, 2] = torch.tensor([7, 8])
-    start_step = Mock()
-    monkeypatch.setattr(worker._core.HiSparseConnectorWorker, "start_step", start_step)
-    monkeypatch.setattr(worker, "async_tensor_h2d", torch.tensor)
-    state.start_step(metadata, torch.tensor([3, 1]), ["a", "b"], 2)
-    assert not start_step.call_args.args[0].residency_updates
-    assert metadata.residency_updates is updates
-    assert torch.equal(state.residency, expected)
 
 
 def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch):

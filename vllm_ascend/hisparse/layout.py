@@ -37,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse.config import is_builtin_hisparse_connector, supports_packed_indexer_pd
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
@@ -631,16 +632,6 @@ class _HiSparseMambaGroup(KVCacheGroup):
         return super().max_allocated_blocks_per_request(_with_native_block_size(vllm_config, self.block_size))
 
 
-def _is_builtin_hisparse_connector(transfer) -> bool:
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
-
-    connector = KVConnectorFactory.get_connector_class(transfer)
-    # TODO: Allow other external hits once Core can zero imported pages without treating
-    # logical page IDs as physical block IDs (vllm-project/vllm#71224).
-    return connector.get_num_new_matched_tokens is HiSparseConnector.get_num_new_matched_tokens
-
-
 def _supports_packed_indexer_transfer(vllm_config: VllmConfig) -> bool:
     """Allow packed Indexer pages on local HiSparse and layerwise MemFabric PD Decode."""
     transfer = vllm_config.kv_transfer_config
@@ -653,42 +644,8 @@ def _supports_packed_indexer_transfer(vllm_config: VllmConfig) -> bool:
 
             (child,) = transfer.kv_connector_extra_config["connectors"]
             transfer = MultiConnector._build_child_config(transfer, child)
-        return _is_builtin_hisparse_connector(transfer)
-
-    # Layerwise HiSparse PD Decode (HiSparseConnector + MooncakeConnectorV2 consumer)
-    # indexes packed pages directly via logical page IDs and uniform page_stride
-    # with block_size_scales=[1, ...] in _HiSparseDestinationCaches._set_host_handshake_layout,
-    # and IndexerManager.allocate_external_computed_blocks maps zeroing to physical slabs.
-    if (
-        transfer.kv_connector != "MultiConnector"
-        or transfer.kv_connector_module_path
-        or not transfer.is_kv_consumer
-        or transfer.is_kv_producer
-        or len(names) != 2
-        or set(names) != {"HiSparseConnector", "MooncakeConnectorV2"}
-    ):
-        return False
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
-
-    children = (transfer.kv_connector_extra_config or {}).get("connectors", [])
-    hisparse_ok = mooncake_ok = False
-    for child in children:
-        name = child.get("kv_connector")
-        if name == "HiSparseConnector":
-            child_cfg = MultiConnector._build_child_config(transfer, child)
-            hisparse_ok = not child_cfg.kv_connector_module_path and _is_builtin_hisparse_connector(child_cfg)
-        elif name == "MooncakeConnectorV2":
-            child_cfg = MultiConnector._build_child_config(transfer, child)
-            extra = child_cfg.kv_connector_extra_config or {}
-            mooncake_ok = (
-                child_cfg.is_kv_consumer
-                and not child_cfg.is_kv_producer
-                and not child_cfg.kv_connector_module_path
-                and extra.get("transfer_backend") == "memfabric"
-                and bool(extra.get("use_layerwise", False))
-            )
-    return hisparse_ok and mooncake_ok
+        return is_builtin_hisparse_connector(transfer)
+    return supports_packed_indexer_pd(transfer)
 
 
 def _uses_native_checkpoint_alignment(

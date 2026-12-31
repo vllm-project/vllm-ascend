@@ -23,6 +23,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm import envs
 from vllm.logger import logger
 from vllm.triton_utils import triton
 
@@ -85,7 +86,7 @@ class MemFabricSharedHostRegion:
             try:
                 # Offload commits the physical pool in initialize(), before empty().
                 check_hisparse_host_memory(pool_size)
-                if multi_dp:
+                if multi_dp and envs.VLLM_PORT is not None:
                     # Concurrent TP leaders would all start scanning from the same VLLM_PORT.
                     reserved = _get_reserved_port_range()
                     while port is None or port in reserved:

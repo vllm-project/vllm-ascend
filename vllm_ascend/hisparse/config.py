@@ -10,13 +10,55 @@ from vllm_ascend.hisparse.utils import URMA_PREFETCH_KEY as _URMA_KEY
 from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import KVTransferConfig, VllmConfig
 
 _ASCEND_UNSUPPORTED_EXTERNAL_STORE_CONNECTORS = (
     "MooncakeConnectorStoreV1",
     "UCMConnector",
     "UCMConnectorV1",
 )
+
+
+def hisparse_decode_topology_error(transfer: KVTransferConfig) -> str | None:
+    """Share Decode requirements between layout selection and startup validation."""
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+    children = transfer.kv_connector_extra_config.get("connectors", ())
+    if transfer.kv_connector_module_path or any(child.get("kv_connector_module_path") for child in children):
+        return "HiSparse Decode capacity requires built-in connectors"
+    if not uses_memfabric_pd(transfer):
+        return "HiSparse Decode requires a supported PD transport with transfer_backend=memfabric"
+    # MultiConnector derives its effective roles from all children.
+    if transfer.is_kv_producer:
+        return "HiSparse Decode capacity requires consumer-only children"
+    return None
+
+
+def is_builtin_hisparse_connector(transfer: KVTransferConfig) -> bool:
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
+
+    connector = KVConnectorFactory.get_connector_class(transfer)
+    # TODO: Allow other external hits once Core can zero imported pages without treating
+    # logical page IDs as physical block IDs (vllm-project/vllm#71224).
+    return connector.get_num_new_matched_tokens is HiSparseConnector.get_num_new_matched_tokens
+
+
+def supports_packed_indexer_pd(transfer: KVTransferConfig) -> bool:
+    """Only layerwise Push can address packed logical Indexer pages on Decode."""
+    children = transfer.kv_connector_extra_config.get("connectors", ())
+    if len(children) != 2 or transfer.connector_names() != ["HiSparseConnector", "MooncakeConnectorV2"]:
+        return False
+    if hisparse_decode_topology_error(transfer) is not None:
+        return False
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+
+    hisparse, mooncake = children
+    extra = mooncake.get("kv_connector_extra_config") or {}
+    return bool(extra.get("use_layerwise")) and is_builtin_hisparse_connector(
+        MultiConnector._build_child_config(transfer, hisparse)
+    )
 
 
 def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:
