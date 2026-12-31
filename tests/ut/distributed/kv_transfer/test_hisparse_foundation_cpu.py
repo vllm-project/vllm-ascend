@@ -554,6 +554,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     # tensors below are real CPU storage, not a replacement resolver algorithm.
     native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
+    monkeypatch.setattr("vllm_ascend.hisparse.backend.get_aux_stream", Mock())
     backend = AscendHiSparseBackend()
 
     def group(*, overlap=False):
@@ -1108,6 +1109,37 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
 
 @pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
+def test_resolver_groups_share_copy_stream_per_device(monkeypatch, prepare_workspaces):
+    from vllm_ascend.hisparse import backend
+
+    monkeypatch.setattr(backend, "_allocate_resolver_workspace", lambda runtime: object())
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
+    streams: dict[tuple[torch.device, bool], object] = {}
+
+    def select(device, name, *, avoid_current=False):
+        return streams.setdefault((device, avoid_current), object())
+
+    monkeypatch.setattr(backend, "get_aux_stream", select)
+    leaders = []
+    for dev in (torch.device("cpu:0"), torch.device("cpu:0"), torch.device("cpu:1")):
+        group = NS(copy_stream=object(), followers=[])
+        group.leader = NS(index_group=group, device=dev, kv_dtype=torch.bfloat16)
+        leaders.append(group.leader)
+
+    prepare_workspaces(leaders)
+    first, second, other = (leader.index_group for leader in leaders)
+    assert first.copy_stream is second.copy_stream
+    assert first.copy_stream is not other.copy_stream
+    assert first._ascend_profiled_resolver is not second._ascend_profiled_resolver
+
+    before = first.copy_stream
+    backend.ensure_hisparse_prefetch_streams({str(i): NS(hisparse_cache=NS(runtime=r)) for i, r in enumerate(leaders)})
+    assert first.copy_stream is second.copy_stream
+    assert first.copy_stream is not before
+    assert first.copy_stream is not other.copy_stream
+
+
+@pytest.mark.parametrize("prepare_workspaces", [True], indirect=True)
 def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, prepare_workspaces):
     from vllm.utils import torch_utils
 
@@ -1136,7 +1168,7 @@ def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, pre
     selected = first.index_group.copy_stream
     assert selected.stream_id == 10
     assert second.index_group.copy_stream is selected
-    assert single.index_group.copy_stream.stream_id == 11
+    assert single.index_group.copy_stream is selected
 
     forward_context = {
         f"layer_{i}": NS(hisparse_cache=NS(runtime=runtime)) for i, runtime in enumerate([first, second, single])
@@ -1151,7 +1183,7 @@ def test_c8_prefetch_shares_aux_stream_and_avoids_capture_alias(monkeypatch, pre
     switched = first.index_group.copy_stream
     assert switched.stream_id == 12
     assert second.index_group.copy_stream is switched
-    assert single.index_group.copy_stream.stream_id == 11
+    assert single.index_group.copy_stream is switched
     switched.wait_stream.assert_called_once_with(selected)
 
     # Active capture must never mutate the shared copy stream.
@@ -1431,6 +1463,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     monkeypatch.setattr(
         hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     )
+    monkeypatch.setattr("vllm_ascend.hisparse.backend.get_aux_stream", Mock())
     backend = AscendHiSparseBackend()
     group = NS(copy_stream=NS(device=torch.device("cpu")))
     runtime = NS(
