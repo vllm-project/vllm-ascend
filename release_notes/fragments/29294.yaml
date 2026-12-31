@@ -1,0 +1,8 @@
+pr: 29294
+entries:
+  - category: feature
+    text: >-
+      Added automatic FlashInfer MegaGDN speculative decode support on Ascend A3
+      for eligible Qwen4 and Qwen3.8 Flash-Next TP1 and TP2 deployments when a
+      compatible FlashInfer AOT op-package is installed.
+    hardware: [A3]

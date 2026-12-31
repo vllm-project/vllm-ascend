@@ -1625,8 +1625,17 @@ class NPUWorker(GPUWorker):
 
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
+    def _refresh_mega_gdn_weights(self) -> None:
+        # TODO: Remove once FlashInfer consumes native linear weight layouts directly.
+        if not get_current_hardware_profile().supports(HardwareCapability.FLASHINFER_MEGA_GDN):
+            return
+        from vllm_ascend.attention.mega_gdn import refresh_mega_gdn_weights
+
+        refresh_mega_gdn_weights(self.model_runner.get_model())
+
     def _refresh_after_weight_update(self) -> None:
         self._refresh_recurrent_gate_biases()
+        self._refresh_mega_gdn_weights()
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
