@@ -1,0 +1,8 @@
+pr: 29680
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a shape mismatch during Qwen3-VL MoE startup profiling with
+      tensor and expert parallelism and `enable_flashcomm1` enabled.
+      On short inputs, different tokens could also receive the same
+      visual features.
