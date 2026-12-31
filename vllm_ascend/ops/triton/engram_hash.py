@@ -81,7 +81,7 @@ def _hash_ids_kernel(
     num_layers = tl.num_programs(1)
     valid = token < num_tokens
     if HAS_PADDING:
-        token_valid = valid & ~tl.load(is_padding_ptr + token, valid, other=True)
+        token_valid = valid & ~tl.load(is_padding_ptr + token, valid, other=True).to(tl.int1)
     else:
         token_valid = valid
     # The request search lives in _engram_req_index_kernel (see its docstring).
@@ -101,9 +101,10 @@ def _hash_ids_kernel(
         if FUSED_DEAD_MASK:
             batch_dead = batch_token == IMAGE_TOKEN_ID
         else:
-            batch_dead = tl.load(dead_mask + batch_idx * mask_stride, valid & in_batch, other=False)
+            batch_dead = tl.load(dead_mask + batch_idx * mask_stride, valid & in_batch, other=False).to(tl.int1)
         live = token_valid & in_batch & ~batch_dead
-        batch_source = tl.load(token_map + tl.where(live, batch_token, 0), live, other=dead_id)
+        # Triton-Ascend can miscompile both token_map gathers if live also selects the address.
+        batch_source = tl.load(token_map + tl.where(batch_dead, 0, batch_token), live, other=dead_id)
         if WRITE_MASK and shift == 0:
             if layer == 0:
                 active = token_valid & ~batch_dead
@@ -112,9 +113,10 @@ def _hash_ids_kernel(
         col = chunk_start - 1 - lookback
         in_window = token_valid & ~in_batch & (col >= 0) & (col < lookback_depth)
         col = tl.minimum(tl.maximum(col, 0), lookback_depth - 1)
+        # Both indices are bounded. Apply in_window after loading to avoid incorrect sparse gathers on A3.
         window_token = tl.load(
             lookback_token_ids + req * lookback_row_stride + col * lookback_col_stride,
-            in_window,
+            valid,
             other=-1,
         )
         known = in_window & (window_token >= 0)
@@ -123,11 +125,11 @@ def _hash_ids_kernel(
         else:
             window_dead = tl.load(
                 lookback_dead_mask + req * lookback_mask_row_stride + col * lookback_mask_col_stride,
-                known,
+                valid,
                 other=False,
-            )
+            ).to(tl.int1)
         live = known & ~window_dead
-        window_source = tl.load(token_map + tl.where(live, window_token, 0), live, other=dead_id)
+        window_source = tl.load(token_map + tl.where(window_dead, 0, tl.maximum(window_token, 0)), live, other=dead_id)
 
         source = tl.where(in_batch, batch_source, tl.where(known, window_source, pad_id)).to(tl.int64)
         blocked |= (lookback < 0) | (source == dead_id)
