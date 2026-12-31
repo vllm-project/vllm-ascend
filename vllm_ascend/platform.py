@@ -698,14 +698,24 @@ class NPUPlatform(Platform):
         cache = vllm_config.cache_config
         if cache.enable_extensible_kv_cache is None:
             cache.enable_extensible_kv_cache = False
-        elif cache.enable_extensible_kv_cache is True:
-            if reason := cls.extensible_kv_cache_unsupported_reason(vllm_config):
-                raise ValueError(f"enable_extensible_kv_cache: {reason}.")
 
         device_config = getattr(vllm_config, "device_config", None)
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
             logger.debug("Skipping Ascend-specific config updates for device type %s.", device_config.device_type)
             return
+
+        if cache.enable_extensible_kv_cache is True:
+            if reason := cls.extensible_kv_cache_unsupported_reason(vllm_config):
+                raise ValueError(f"enable_extensible_kv_cache: {reason}.")
+            utilization = cache.gpu_memory_utilization
+            if utilization is not None and utilization < 1.0:
+                logger.warning_once(
+                    "Extensible KV cache on Ascend overrides gpu_memory_utilization=%s with 1.0. "
+                    "Disable extensible KV cache to keep a lower memory limit.",
+                    utilization,
+                )
+                # Resolve to 1.0 while enabled and the fixed-cache default on runtime fallback.
+                cache.gpu_memory_utilization = None
 
         if vllm_config.model_config is None:
             logger.warning("Model config is missing. Skipping Ascend-specific config updates.")

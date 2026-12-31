@@ -9,7 +9,7 @@ interaction with `ASCEND_RT_VISIBLE_DEVICES`, and DP, PD, and Ray examples.
 
 On Ascend A3 and A5, pass `--enable-extensible-kv-cache` to size the KV cache after warmup and ACLGraph capture. In offline inference, set `enable_extensible_kv_cache=True` in `LLM`. Ascend reserves virtual addresses before capture and maps HBM for the final block count without moving the cache. Level-1 sleep releases those pages and wake-up maps them again.
 
-The feature is off by default. With the feature enabled, the default `--gpu-memory-utilization` changes from `0.92` to `1.0`. This value caps the memory budget. The worker still reserves space for measured activation peaks and allocator growth. Set a lower limit if another process will need HBM later.
+The feature is off by default. When enabled, Ascend uses a memory budget of `1.0` and warns if it overrides a lower `--gpu-memory-utilization` or `gpu_memory_utilization` value. The worker still reserves space for measured activation peaks and allocator growth. If you need to reserve HBM for another process, disable extensible KV cache and set a lower limit. If vLLM falls back to a fixed cache at runtime, the overridden limit reverts to the fixed-cache default of `0.92`.
 
 Use a standard worker with Triton and device-resident caches. The worker supports block-interleaved caches such as dense GQA and unpadded contiguous components such as MLA, SFA and indexer keys and scales. Each contiguous component grows independently at a fixed address.
 

@@ -5,5 +5,6 @@ entries:
       Users running colocated prefill and decode on Ascend A3 or A5 can set
       `--enable-extensible-kv-cache` to size the KV cache from available HBM
       after warmup and graph capture. The feature is off by default.
-      When enabled, `--gpu-memory-utilization` defaults to 1.0.
+      When enabled, Ascend overrides lower `--gpu-memory-utilization` values
+      with 1.0 and logs a warning.
     hardware: [A3, A5]

@@ -27,6 +27,31 @@ from vllm_ascend.worker.worker import NPUWorker
 
 
 class TestExtensibleConfig(unittest.TestCase):
+    def test_memory_utilization(self):
+        for enabled, requested, expected in (
+            (True, 0.92, 1.0),
+            (True, 0.5, 1.0),
+            (True, 1.0, 1.0),
+            (True, None, 1.0),
+            (False, 0.5, 0.5),
+            (None, 0.5, 0.5),
+        ):
+            with (
+                self.subTest(enabled=enabled, requested=requested),
+                patch.object(NPUPlatform, "extensible_kv_cache_unsupported_reason", return_value=None),
+                patch.object(npu_platform.logger, "warning_once") as warn,
+            ):
+                cache = CacheConfig(enable_extensible_kv_cache=enabled, gpu_memory_utilization=requested)
+                config = SimpleNamespace(cache_config=cache, additional_config={}, model_config=None)
+                NPUPlatform.check_and_update_config(config)
+                self.assertEqual(cache.resolved_gpu_memory_utilization, expected)
+                if enabled and requested is not None and requested < 1.0:
+                    warn.assert_called_once()
+                    cache.enable_extensible_kv_cache = False
+                    self.assertEqual(cache.resolved_gpu_memory_utilization, 0.92)
+                else:
+                    warn.assert_not_called()
+
     def test_cpu_scheduler_defaults_off_without_ascend_config(self):
         config = SimpleNamespace(
             additional_config={}, cache_config=CacheConfig(), device_config=SimpleNamespace(device_type="cpu")
