@@ -345,6 +345,16 @@ def test_minimax_qknorm_rope_cache_int8_v_divides_in_fp32():
     ],
 )
 def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
+    _check_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch, packed_bf16=False)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A3, reason="A3 tiled prepare")
+@pytest.mark.parametrize("case", ["at", "cross_page", "invalid", "decode_cp", "decode_pad"])
+def test_a3_tiled_prepare_packed_bf16(case, monkeypatch):
+    _check_a3_tiled_prepare(torch.bfloat16, 3584, 32, case, monkeypatch, packed_bf16=True)
+
+
+def _check_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch, *, packed_bf16):
     """Check the actual dispatch and all outputs against the original kernel."""
     from vllm_ascend.ops.triton.msa import minimax_qknorm_rope_cache as op
 
@@ -408,6 +418,8 @@ def test_a3_tiled_prepare(dtype, minimum, tile, case, monkeypatch):
                 v_scale=torch.full((1, 128), 0.02, device="npu"),
                 index_scale=torch.zeros((pages, 1, 128), device="npu"),
             )
+        elif packed_bf16:
+            key, value = torch.zeros((pages, 2, 128, 1, 128), device="npu", dtype=dtype).unbind(1)
         else:
             key, value = torch.zeros((2, pages, 128, 1, 128), device="npu", dtype=dtype).unbind()
         q, iq = minimax_qknorm_rope_cache(

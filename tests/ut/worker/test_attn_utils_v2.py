@@ -284,9 +284,8 @@ def test_main_allocator_attention_layout(
         assert value_cache.is_contiguous()
         assert key_cache.untyped_storage().data_ptr() != value_cache.untyped_storage().data_ptr()
     if cache_kind == "mixed":
-        assert second_key.is_contiguous()
-        assert second_value.is_contiguous()
-        assert second_key.untyped_storage().data_ptr() != second_value.untyped_storage().data_ptr()
+        assert second_key.stride() == key_cache.stride()
+        assert second_value.stride() == value_cache.stride()
 
     key_cache[1].fill_(3)
     value_cache[2].fill_(5)
@@ -469,8 +468,8 @@ def test_hybrid_attention_layout_preserves_padding(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("sparse_backend", [False, True])
-def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch, sparse_backend):
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_padded_full_attention_allocation_rejects_dcp(monkeypatch, dcp_size):
     name = "model.layers.0.self_attn.attn"
     spec = FullAttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16, page_size_padded=64)
     config = KVCacheConfig(
@@ -491,22 +490,20 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         cache_config=SimpleNamespace(cache_dtype="auto"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
         quant_config=None,
     )
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
     impl.sliding_window = None
-    layer = SimpleNamespace(
-        get_attn_backend=lambda: SparseAttentionBackend if sparse_backend else AscendAttentionBackend,
-        impl=impl,
-    )
+    layer = SimpleNamespace(impl=impl)
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled=True)
     assert attention_utils.using_paged_attention(None, vllm_config)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda *_args: False)
-    if sparse_backend:
-        with pytest.raises(ValueError, match="unpadded FullAttention pages"):
+    if dcp_size > 1:
+        with pytest.raises(ValueError, match="DCP requires unpadded FullAttention pages"):
             attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
     else:
         raw_caches = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
@@ -4839,6 +4836,48 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
             {},
             layout=KVCacheLayout.LBNHC,
         )
+
+
+def test_minimax_dense_gqa_uses_per_block_kv():
+    runtime = _c8_mxfp_vllm_config("auto")
+    runtime.model_config.hf_text_config.model_type = "minimax_m3_text"
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    plan, backing, groups, _ = _build_runtime_view_fixture([("dense", spec, AscendAttentionBackend)])
+    assert attn_utils._can_use_unified_kv_cache(runtime, plan, KVCacheLayout.LBNHC, groups)
+    k, v = attn_utils.create_kv_cache_runtime_views(plan, backing, groups, [128], {})["dense"]
+    assert v.data_ptr() - k.data_ptr() == k[0].nbytes
+    assert k.stride(0) == v.stride(0) == 2 * k[0].numel()
+
+
+@pytest.mark.parametrize(
+    "model_type,layout,block_size,kv_heads,window,fa3",
+    [
+        ("minimax_m3_text", KVCacheLayout.LBNHC, 128, 2, 1024, False),
+        ("minimax_m3_vl_text", KVCacheLayout.LBHNC, 512, 1, 4096, True),
+    ],
+)
+def test_unshared_dspark_layout(monkeypatch, model_type, layout, block_size, kv_heads, window, fa3):
+    backend = AscendAttentionBackend
+    if fa3:
+        monkeypatch.setitem(
+            sys.modules, "flash_attn_npu_3", SimpleNamespace(flash_attn_with_kvcache=None, get_scheduler_metadata=None)
+        )
+        from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
+
+        backend = AscendFlashAttentionBackend
+    runtime = _c8_mxfp_vllm_config("auto")
+    runtime.model_config.hf_text_config.model_type = model_type
+    runtime.additional_config = {}
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=kv_heads, head_size=128, dtype=torch.bfloat16)
+    draft = SlidingWindowManager.layer_config(spec, sliding_window=window)
+    spec = attn_utils.bridge_attention_layout(replace(draft, is_draft=True))
+    config, backing, groups, _ = _build_runtime_view_fixture([("draft", spec, backend)])
+    assert attn_utils._can_use_unified_kv_cache(runtime, config, layout, groups)
+    k, v = attn_utils.create_kv_cache_runtime_views(config, backing, groups, [128], {}, layout)["draft"]
+    assert k.shape[0] == v.shape[0] == config.num_blocks * (block_size // 128)
+    assert v.data_ptr() - k.data_ptr() == k[0].nbytes
+    assert k.stride(0) == v.stride(0) == 2 * k[0].numel()
+    _assert_runtime_views_isolated(backing, (k, v))
 
 
 def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
