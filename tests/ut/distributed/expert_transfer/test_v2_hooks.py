@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.ascend_config import ExpertOffloadConfig
+from vllm_ascend.ascend_config import ExpertOffloadConfig, is_local_uva_engram
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import DSparkExpertPool
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
@@ -78,6 +78,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         "NPUModelRunner",
         {
             "load_model",
+            "_check_engram_reload",
             "execute_model",
             "gather_batch_req_state",
             "shutdown",
@@ -86,6 +87,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
         Parent,
         {
             "torch": torch,
+            "is_local_uva_engram": is_local_uva_engram,
             "HAS_TILELANG": False,
             "expert_offload": expert_offload,
             "logger": Mock(),
@@ -123,6 +125,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
     runner._start_dump_data = Mock()
     runner._finalize_dump_data = Mock()
     runner.ascend_config = SimpleNamespace(
+        shared_engram=None,
         ascend_compilation_config=SimpleNamespace(enable_static_kernel=False),
         expert_offload_config=ExpertOffloadConfig(enabled=manager is not None, num_device_experts=2),
     )

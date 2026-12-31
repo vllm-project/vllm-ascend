@@ -67,6 +67,7 @@ def _prefill_runner(
 ):
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner._msprobe = None
+    runner.ascend_config = SimpleNamespace(shared_engram=None)
     runner.model_state = SimpleNamespace()
     runner.prompt_logprobs_worker = None
     runner.is_pooling_model = False

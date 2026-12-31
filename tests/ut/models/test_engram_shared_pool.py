@@ -275,7 +275,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
     spec.loader.exec_module(cli)
     monkeypatch.setattr(cli.signal, "signal", lambda *args: None)
     monkeypatch.setattr(cli, "threading", types.SimpleNamespace(Event=lambda: types.SimpleNamespace(wait=lambda: None)))
-    monkeypatch.setattr(cli, "checkpoint_identity", lambda _: "model-a")
+    monkeypatch.setattr(pool_module, "checkpoint_identity", lambda _: "model-a")
     monkeypatch.setattr(cli, "load_tables", lambda *args: None)
     captured = []
 
@@ -292,7 +292,7 @@ def test_owner_cli_uses_shared_backend_and_endpoint(pool_module, monkeypatch):
         def close(self, timeout):
             self.closed = True
 
-    monkeypatch.setattr(cli, "SharedPoolOwner", Owner)
+    monkeypatch.setattr(pool_module, "SharedPoolOwner", Owner)
     monkeypatch.setattr(
         sys, "argv", ["shared_engram", "--backend", "a3", "--model", "model", "--endpoint", "owner:29500"]
     )
@@ -441,6 +441,8 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     calls = []
 
     class Embedding:
+        _tracked_host_owner = False
+
         def __init__(self, rows, dim, heads, slot, **kwargs):
             self.client = pool_module.SharedPoolClient(owner.endpoint, "model-a", device="npu:0")
             if slot == 1:
@@ -458,6 +460,7 @@ def test_model_construction_rolls_back_first_layer_when_second_attach_fails(pool
     model_obj = types.SimpleNamespace(
         engram_layout=types.SimpleNamespace(primes=[[[32]], [[32]]]),
         engram_weight_root="unused",
+        engram_node_shared=None,
         engram_dp_shared_memory=False,
         layers=[layer, layer],
         engram_offload_pool=None,
@@ -514,6 +517,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     layer = types.SimpleNamespace(engram=types.SimpleNamespace(embed_tokens=None), self_attn=attn)
     model_obj = types.SimpleNamespace(
         engram_layout=types.SimpleNamespace(primes=[[[32]]]),
+        engram_node_shared=None,
         engram_weight_root="unused",
         engram_root="unused",
         engram_dp_shared_memory=dp_shared_memory,
@@ -666,7 +670,7 @@ def test_outer_model_init_failure_releases_attached_engram(pool_module, owner, c
         get_pp_group=lambda: types.SimpleNamespace(is_last_rank=True),
         ParallelLMHead=fail_head,
         ExitStack=ExitStack,
-        rollback_shared_engram=pool_module.rollback_shared_engram,
+        rollback_shared_tables=pool_module.rollback_shared_tables,
     )
     exec(compile(tree, str(path), "exec"), ns)
     ns["Model"].model_cls = staticmethod(lambda **kwargs: inner)
@@ -740,7 +744,7 @@ def test_vl_constructor_failure_releases_language_model_lease(pool_module, owner
         nn=torch.nn,
         torch=torch,
         maybe_prefix=lambda *args: "language_model",
-        rollback_shared_engram=pool_module.rollback_shared_engram,
+        rollback_shared_tables=pool_module.rollback_shared_tables,
     )
     exec(compile(tree, str(path), "exec"), ns)
     ns["VL"].language_model_cls = Language
@@ -818,7 +822,7 @@ def test_embedding_constructor_failure_after_mapping_releases_lease(pool_module,
         client.close()
 
     embedding = types.SimpleNamespace(
-        _shared_pool_client=types.SimpleNamespace(close=close), _weight_loader=None, vocab_start_idx=0
+        _shared_pool_client=types.SimpleNamespace(close=close), _node_lease=None, _weight_loader=None, vocab_start_idx=0
     )
 
     def fail_attributes(*args):
