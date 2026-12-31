@@ -40,6 +40,8 @@ Which suites `/ci run` executes is decided by the labels and by the changed path
 
 Only users with triage permission or above can add a label. The PR author cannot.
 
+For PRs targeting `main`, the `main2main` label also authorizes GitHub auto-merge, including for PRs from personal forks. After the full suite passes, CI requests auto-merge if the label is still present and the tested commit is still the PR head. GitHub still requires the usual reviews and checks.
+
 A pull request that changes source code cannot merge until a `/ci run` with `ready-precise` or `main2main` has passed. These paths count as source code:
 
 - `vllm_ascend/`, `setup.py`, `csrc/`, `cmake/`, `CMakeLists.txt`

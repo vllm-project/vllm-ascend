@@ -67,8 +67,6 @@ def broadcast_union_inputs(
     kv_heads: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Replicate ``(union_idx, union_count, exact)`` across ``kv_heads`` in one AIV launch."""
-    if len(union_inputs) != 3 or any(t.device.type != "npu" or t.ndim < 2 or t.shape[0] != 1 for t in union_inputs):
-        raise ValueError("broadcast_union_inputs expects three NPU tensors with leading singleton head dim [1, ...]")
     if kv_heads <= 1:
         return union_inputs
     srcs = tuple(t.contiguous() for t in union_inputs)

@@ -2858,6 +2858,10 @@ if __name__ == "__main__":
 
     **Key Parameter Descriptions — A2 series**
 
+    - Set `indexer_kv_dtype` to `int8` for an INT8 Lightning Indexer cache on both the target and MTP models.
+      When a ModelSlim checkpoint only specifies `W8A8_DYNAMIC` for the Indexer query projection, `auto`
+      leaves the cache unquantized. An explicit Indexer `quant_type` such as `FLOAT` takes precedence.
+
     - Prefill uses one MTP token and up to 32 sequences. Decode uses three MTP tokens and up to 48 sequences per engine.
     - The Mooncake base KV ports are `30800` on Prefill and `31800` on Decode.
     - MemCache uses port `5000` for metadata, `6000` for the configuration store and `8009` for metrics.

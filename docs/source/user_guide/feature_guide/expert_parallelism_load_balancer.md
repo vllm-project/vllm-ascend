@@ -1,5 +1,7 @@
 # Expert Parallelism Load Balancer (EPLB)
 
+This document introduces the Expert Parallelism Load Balancer (EPLB) feature for MoE models in LLM serving, covering when and when not to enable EPLB, how many redundant experts to configure, the EPLB parameters and constraints, and the performance ceiling analysis, and is intended for users deploying MoE models with expert parallelism on Ascend NPUs.
+
 ## Feature Introduction
 
 Expert balancing for MoE (Mixture of Experts) models in LLM (Large Language Model) serving is essential for optimal performance.
@@ -33,7 +35,7 @@ Leave EPLB disabled in the following scenarios, where balancing tokens cannot re
 - **HBM-constrained long-context workloads**: reserving redundant expert slots consumes extra HBM across all MoE layers; if that reduces KV-cache capacity enough to cap concurrency (`B_loc`), keep `num_redundant_experts = 0` or leave EPLB disabled.
 - **Nearly balanced workloads (`rho_0` close to `1.0`)**: when rank-level routing skew is negligible, there is little straggler latency left to recover.
 
-#### Estimating the Break-Even Threshold (`B_loc,crit`)
+#### Estimating the Break-Even Threshold (B_loc,crit)
 
 Define `B_loc` as the **effective tokens entering MoE per die per step**:
 
@@ -65,7 +67,7 @@ Treat `B_loc,crit` as an approximate break-even boundary rather than a sharp cut
 | **950DT Products** | ~70 | ~139 | ~148 | ~74 | ~143 | ~136 |
 | **950PR Products** | ~170 | ~339 | ~384 | ~180 | ~349 | ~325 |
 
-#### Choosing the Number of Redundant Experts (`num_redundant_experts`)
+#### Choosing the Number of Redundant Experts (num_redundant_experts)
 
 `(E + num_redundant_experts)` must be divisible by `EP`. In a standard MoE deployment where `E` is divisible by `EP`, set `num_redundant_experts = r * EP` to add `r` redundant physical expert slots to every die (adding `r / E_loc` extra routed-MoE weight memory and per-step HBM weight-read traffic per die). Choose `r` according to your hardware, workload headroom, and routing skew:
 
@@ -368,8 +370,8 @@ Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported;
 vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
-- elastic expert parallelism,
-- communicators other than Gloo and HIXL,
+- elastic expert parallelism.
+- communicators other than Gloo and HIXL.
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
 
