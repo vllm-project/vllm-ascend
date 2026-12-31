@@ -229,6 +229,7 @@ jobs:
         # NPU test jobs use fail-on-cache-miss instead.
         build-args: |
           COMPILE_CUSTOM_KERNELS=${{ steps.cache-csrc.outputs.cache-hit == 'true' && '0' || '1' }}
+          CANN_REGISTRY=swr.cn-north-12.myhuaweicloud.com/atlas_inference
           MAX_JOBS=16
           CARGO_BUILD_JOBS=16
         provenance: false

@@ -14,7 +14,8 @@
 # limitations under the License.
 # This file is a part of the vllm-ascend project.
 #
-FROM quay.io/ascend/cann:9.3.0-910b-ubuntu22.04-py3.12
+ARG CANN_REGISTRY=quay.io/ascend
+FROM ${CANN_REGISTRY}/cann:9.3.0-910b-ubuntu22.04-py3.12
 
 WORKDIR /workspace
 
