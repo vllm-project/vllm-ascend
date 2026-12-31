@@ -31,6 +31,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         "_hc_combine_final_norm_segmented": Mock(return_value=(combined, normalized)),
     }
     scope = {"GatedResidual": object, "torch": torch, **selectors}
+    scope["try_hc_combine_mix"] = Mock(return_value=None)
     constants = [
         n
         for n in tree.body
@@ -43,6 +44,9 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         _textgr_enabled=True,
         _textgr_gamma=normalized[0],
         _can_mix_textgr_nz=Mock(return_value=enabled),
+        _merged_textgr_down=Mock(),
+        input_mix_weight_up=Mock(),
+        use_combine=True,
         config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=16),
         hc_count=4,
         combine=Mock(return_value=combined),

@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -15,6 +16,7 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
@@ -223,6 +225,62 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertNotEqual(layer.weight_scale.data_ptr(), scales.data_ptr())
         self.assertTrue(layer.weight_scale.is_contiguous())
         torch.testing.assert_close(layer.weight_scale, expected.transpose(0, 1))
+
+        qmm_weight_ptr = layer.weight.data_ptr()
+        qmm_scale_ptr = layer.weight_scale.data_ptr()
+        v3_weight = layer.agmm_v3_weight
+        v3_scale = layer.agmm_v3_scale
+        for restore in ("direct", "direct", "manual"):
+            new_weight = torch.randn(weight.shape).to(weight.dtype)
+            new_scales = torch.randint(0, 255, scales.shape, dtype=scales.dtype)
+            if restore == "manual":
+                # Manual restore exposes a transposed view with different strides.
+                self.scheme.restore_weights_for_rl_loading(layer)
+            else:
+                # Direct reload uses checkpoint views over the existing QMM storage.
+                layer.weight.data = layer.weight.data.view_as(new_weight)
+                layer.weight_scale.data = layer.weight_scale.data.view_as(new_scales)
+                del layer._already_called_process_weights_after_loading
+            layer.weight.data.copy_(new_weight)
+            layer.weight_scale.data.copy_(new_scales)
+            self.scheme.process_weights_after_loading(layer)
+
+            self.assertIs(layer.agmm_v3_weight, v3_weight)
+            self.assertIs(layer.agmm_v3_scale, v3_scale)
+            self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
+            self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
+            self.assertEqual(layer.weight.data_ptr(), qmm_weight_ptr)
+            self.assertEqual(layer.weight_scale.data_ptr(), qmm_scale_ptr)
+            expected_scale = new_scales.reshape(128, 4, 2)
+            torch.testing.assert_close(layer.agmm_v3_weight.float(), new_weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(layer.agmm_v3_scale, expected_scale)
+            torch.testing.assert_close(layer.weight.float(), new_weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(layer.weight_scale, expected_scale.transpose(0, 1))
+
+    def test_agmm_v3_refreshes_nd_views_on_layerwise_reload(self):
+        layer = nn.Module()
+        layer.quant_method = AscendLinearMethod(self.scheme)
+        layer.weight = nn.Parameter(torch.zeros(32, 128, dtype=torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(32, 4, dtype=torch.uint8), requires_grad=False)
+        layer.register_buffer("agmm_v3_weight", None, persistent=False)
+        layer.register_buffer("agmm_v3_scale", None, persistent=False)
+        layerwise.record_metadata_for_reloading(layer)
+        self.scheme.process_weights_after_loading(layer)
+        v3_weight = layer.agmm_v3_weight
+        v3_scale = layer.agmm_v3_scale
+
+        for _ in range(2):
+            weight = torch.randn(32, 128).to(torch.float8_e4m3fn)
+            scale = torch.randint(0, 255, (32, 4), dtype=torch.uint8)
+            layerwise.initialize_layerwise_reload(layer)
+            layer.weight.weight_loader(layer.weight, weight)
+            layer.weight_scale.weight_loader(layer.weight_scale, scale)
+            layerwise.finalize_layerwise_reload(layer, create_mock_vllm_config().model_config)
+
+            self.assertIs(layer.agmm_v3_weight, v3_weight)
+            self.assertIs(layer.agmm_v3_scale, v3_scale)
+            torch.testing.assert_close(v3_weight.float(), weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(v3_scale, scale.reshape(32, 2, 2))
 
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
@@ -849,8 +907,17 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         for call, original in zip(nz_weights.call_args_list, originals[:2]):
             torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
-        self.assertIs(weight_views[0], weights.w1)
-        self.assertIs(weight_views[2], weights.w1_scale)
+        self._check_eplb_weight_views(weight_views, weights)
+
+    def _check_eplb_weight_views(self, views, weights):
+        for view, experts in zip(views[:2], (weights.w1, weights.w2), strict=True):
+            for tensor, expert in zip(view, experts, strict=True):
+                self.assertIs(tensor, expert)
+            # Gloo allocates receive buffers from the registered byte views.
+            buffer = torch.empty_like(view.view(torch.uint8))
+            self.assertEqual(buffer.nz_cast_spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+        self.assertIs(views[2], weights.w1_scale)
+        self.assertIs(views[3], weights.w2_scale)
 
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
         npu_clone = Mock()
@@ -948,10 +1015,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         weight_views = self.scheme.get_eplb_weight_views(layer)
         fused_weights = self.scheme.get_fused_mc2_weights(layer)
         self.assertTrue(self.scheme.supports_eplb)
-        self.assertIs(weight_views[0], layer.w13_weight_list)
-        self.assertIs(weight_views[1], layer.w2_weight_list)
-        self.assertIs(weight_views[2], layer.w13_weight_scale_list)
-        self.assertIs(weight_views[3], layer.w2_weight_scale_list)
+        self._check_eplb_weight_views(weight_views, fused_weights)
         self.assertIs(fused_weights.w1, layer.w13_weight_list)
         self.assertIs(fused_weights.w2, layer.w2_weight_list)
         self.assertIs(fused_weights.w1_scale, layer.w13_weight_scale_list)

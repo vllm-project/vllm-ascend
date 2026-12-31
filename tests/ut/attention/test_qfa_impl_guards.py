@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
@@ -27,8 +28,7 @@ def _profile(supported: bool):
 
 
 def _impl_with(vllm_config):
-    # object.__new__ bypasses the full backend __init__ (NPU-bound); the
-    # guards only read vllm_config, mirroring the mxfp ut pattern.
+    # Bypass the NPU-bound backend initializer.
     impl = object.__new__(AscendQFA3Int8Impl)
     impl.vllm_config = vllm_config
     return impl
@@ -43,24 +43,61 @@ def _config(pcp=1, skip_layers=()):
 
 def test_supported_config_passes():
     with patch(PROFILE_PATCH, return_value=_profile(True)):
-        _impl_with(_config())._validate_supported_config()
-
-
-def test_rejects_prefill_context_parallelism():
-    with (
-        patch(PROFILE_PATCH, return_value=_profile(True)),
-        pytest.raises(NotImplementedError, match="prefill context parallelism"),
-    ):
         _impl_with(_config(pcp=2))._validate_supported_config()
 
 
-@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
-def test_replicated_draft_allows_physical_pcp(tag):
-    from vllm.compilation.backends import set_model_tag
+@pytest.mark.parametrize("sharded", [False, True], ids=["replicated-decode", "sharded-decode"])
+def test_pcp_gathers_kv_before_int8_scatter(sharded):
+    impl = _impl_with(_config(pcp=2))
+    impl.is_pcp_decode_sharded = sharded
+    metadata = SimpleNamespace(
+        pcp_partitioned=True,
+        pcp_local_num_input_tokens=3,
+        num_actual_tokens=2,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([1, 2, -1, 131 if sharded else 1, 132, -1]),
+    )
+    x = torch.arange(4.0).view(4, 1, 1)
+    cache = torch.empty(2, 1, 1, 128, 1)
+    with (
+        patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
+        patch("torch_npu.npu_dynamic_quant", side_effect=lambda k, **kw: (k * 2, k.squeeze(-1)), create=True),
+        patch("torch_npu.npu_quantize", side_effect=lambda v, *a, **kw: v * 3, create=True),
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_kv_payload") as payload,
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_k_descale") as descale,
+        patch("vllm_ascend.attention.attention_int8_gqa.notify_kv_cache_written"),
+    ):
+        group.return_value.world_size = 2
+        group.return_value.all_gather.side_effect = lambda t, dim: torch.cat((t, t + 10))
+        impl.reshape_and_cache(x, x, x + 20, (cache,) * 3, metadata, v_scale=torch.ones(1))
 
-    impl = _impl_with(_config(pcp=4))
-    with set_model_tag(tag), patch(PROFILE_PATCH, return_value=_profile(True)):
-        impl._validate_supported_config()
+    expected = torch.tensor([0.0, 1, 2, 10, 11, 12] if sharded else [0.0, 1, 2, 11, 12])
+    slots = torch.tensor([1, 2, 0, 131, 132, 0] if sharded else [1, 2, 0, 132, 0])
+    key, value = payload.call_args_list
+    for call, data in ((key, expected * 2), (value, (expected + 20) * 3), (descale.call_args, expected)):
+        torch.testing.assert_close(call.args[0].flatten(), data)
+        pages, offsets = call.args[2]
+        torch.testing.assert_close(pages, slots // 128)
+        torch.testing.assert_close(offsets, slots % 128)
+
+
+def test_pcp_idle_rank_participates_in_cache_write():
+    impl = _impl_with(_config(pcp=2))
+    impl.attn_type = AttentionType.DECODER
+    impl.sliding_window = None
+    impl.kv_sharing_target_layer_name = None
+    impl.num_kv_heads = 1
+    layer = SimpleNamespace(v_cache_scale=torch.ones(1))
+    metadata = SimpleNamespace(pcp_partitioned=True, num_actual_tokens=0)
+    x = torch.empty(2, 1, 1)
+    output = torch.empty_like(x)
+    with (
+        patch.object(impl, "reshape_and_cache") as write,
+        patch("vllm_ascend.attention.attention_int8_gqa.attention_transfer_window") as window,
+    ):
+        assert impl.forward(layer, x, x, x, (x,) * 3, metadata, output) is output
+    write.assert_called_once()
+    window.return_value.__enter__.assert_called_once()
 
 
 def test_rejects_skip_layers():

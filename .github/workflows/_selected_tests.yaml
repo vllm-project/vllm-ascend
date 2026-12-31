@@ -379,6 +379,16 @@ jobs:
           NPU_TYPE: ${{ matrix.group.npu_type }}
         run: uv pip install --no-deps "flashinfer-ascend-${NPU_TYPE}===0.1.0b4"
 
+      - name: Install FlashAttention NPU for A2 and A3 Gemma 4 selected tests
+        if: ${{ (matrix.group.npu_type == 'a2' || matrix.group.npu_type == 'a3') && contains(matrix.group.tests, 'test_gemma4') }}
+        run: |
+          set -euo pipefail
+          # Pin the exact +npu910 wheel so uv neither builds the PyPI source distribution
+          # nor selects +npu950/+npuall by PEP 440 ordering.
+          uv pip install --no-deps --only-binary=flash-attn-npu \
+            "flash-attn-npu===0.6.0.post2+npu910cann93torch213torchnpu2130post1apiallabitrue"
+          python3 -c "import flash_attn_npu_3"
+
       - name: Install FlashInfer Ascend for A5 selected tests
         if: ${{ matrix.group.npu_type == 'a5' }}
         run: uv pip install --no-deps flashinfer-ascend-a5==0.1.0.dev20261223
@@ -407,8 +417,9 @@ jobs:
         timeout-minutes: 10
         run: |
           set -eo pipefail
-          if [[ "$(uname -m)" != "aarch64" ]]; then
-            echo "Skipping deep-build on $(uname -m)"
+          arch="$(uname -m)"
+          if [[ "$arch" != "aarch64" && "$arch" != "x86_64" ]]; then
+            echo "Skipping deep-build on $arch"
             exit 0
           fi
           source /usr/local/Ascend/ascend-toolkit/set_env.sh

@@ -170,7 +170,7 @@ Run on an applicable Ascend device with the matching vLLM/Ascend environment:
 
 ```bash
 python3 -m pytest -sv \
-    tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_cann_keypool.py
+    tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm5next_cann_keypool.py
 ```
 
 The same module includes BF16/FP8 cache-write and graph regressions. FP8 is restricted to hardware advertising `POOL_KEY_INDEXER_FP8`; circular integer mapping itself has no 950-only branch. CPU wrapper/reference tests are separate:
@@ -185,7 +185,7 @@ The nightly fused test runs BF16 cases on A2, A3, and A5 and FP8 cases on Ascend
 Operator sweeps passed on Ascend 950 for BF16 and FP8 and on A3 for BF16 with fusion enabled in the test fixture. The A3 BF16 nightly cases and 64-bit destination regression passed on device. A2 on-device validation and full-model serving with the expanded dispatch are pending.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_fused_keypool.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm5next_fused_keypool.py
 ```
 
 At least 99% of checked numerical values must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`. The worst error must also stay within the listed limit. Tail gate copies, skipped slots, page padding and eager-versus-replay outputs use exact comparisons.
@@ -201,7 +201,7 @@ The FP8 relative tolerance uses the E4M3FN spacing at one. The absolute floor us
 The INT8 NPU tests compare complete managed pages byte-for-byte after valid, invalid and page-boundary writes, including untouched padding. They also compare CANN `PoolKeyIndexer` outputs from managed strided pages against contiguous key/scale tensors in eager and graph modes.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm5next_int8_kpool_cache.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm5next_int8_kpool_cache.py
 ```
 
 ## Example

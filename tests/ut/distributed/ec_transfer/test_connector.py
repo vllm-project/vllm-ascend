@@ -106,8 +106,14 @@ def test_cpu_scheduler_respects_explicit_p2p_disable(monkeypatch):
     config = SimpleNamespace(
         ec_transfer_config=ec_config,
         ec_events_config=None,
+        is_mm_encoder_only=False,
         model_config=SimpleNamespace(dtype=torch.float32),
-        parallel_config=SimpleNamespace(distributed_executor_backend="uni"),
+        parallel_config=SimpleNamespace(
+            distributed_executor_backend="uni",
+            use_ray=False,
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
     )
     monkeypatch.setattr(scheduler, "create_ec_shared_region", lambda cfg: SimpleNamespace(num_blocks=1))
     setup_nixl = Mock()

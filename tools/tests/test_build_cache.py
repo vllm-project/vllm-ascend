@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -29,11 +30,7 @@ def _load_engine(name: str):
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _write_builder(tmp_path: Path) -> Path:
@@ -81,69 +78,6 @@ else:
     return builder
 
 
-def _run_cache(
-    *,
-    cache_root: Path,
-    prepared_inputs: list[Path],
-    output_dir: Path,
-    builder: Path,
-    counter: Path,
-    recipe_values: list[str] | None = None,
-    environment_values: list[str] | None = None,
-    domain: str = "custom_operator",
-    operator_source: Path | None = None,
-    artifact_includes: list[str] | None = None,
-    builder_mode: str = "counted",
-    artifact_name: str = "kernel.o",
-    action: str = "TestOperator-0",
-    stage_dir: Path | None = None,
-    publish_state_dir: Path | None = None,
-    normalize_paths: list[Path] | None = None,
-    set_env_values: list[str] | None = None,
-    excludes: list[str] | None = None,
-) -> subprocess.CompletedProcess[str]:
-    is_custom = domain == "custom_operator"
-    actual_output = output_dir
-    if is_custom:
-        safe_action = re.sub(r"[^A-Za-z0-9_.-]", "_", action)
-        stage_dir = stage_dir or (output_dir.parent / "private-stages" / safe_action)
-        publish_state_dir = publish_state_dir or (output_dir.parent / "publish-state")
-        actual_output = stage_dir
-        if operator_source is None:
-            operator_source = prepared_inputs[0]
-
-    command = build_cache_command(
-        cache_root=cache_root,
-        domain=domain,
-        unit="test_unit",
-        output_dir=actual_output,
-        environment_profile="ascendc" if is_custom else "host-cxx",
-        prepared_inputs=prepared_inputs,
-        recipe_values=recipe_values or ["recipe=stable"],
-        environment_values=environment_values or ["abi=test"],
-        environment_tools=[sys.executable],
-        normalize_paths=normalize_paths or [],
-        artifact_includes=artifact_includes or [],
-        set_env_values=set_env_values or [],
-        excludes=excludes or [],
-        build_command=[
-            sys.executable,
-            str(builder),
-            str(actual_output),
-            str(counter),
-            builder_mode,
-            artifact_name,
-        ],
-        soc="ascend910b" if is_custom else None,
-        operator="test_operator" if is_custom else None,
-        action=action if is_custom else None,
-        operator_source=operator_source if is_custom else None,
-        publish_dir=output_dir if is_custom else None,
-        publish_state_dir=publish_state_dir if is_custom else None,
-    )
-    return run_command(command)
-
-
 def _assert_success(proc: subprocess.CompletedProcess[str]) -> None:
     assert proc.returncode == 0, f"returncode={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
@@ -183,13 +117,9 @@ def _manifest(entry: Path) -> dict:
     return json.loads((entry / "manifest.json").read_text(encoding="utf-8"))
 
 
-def _artifact_kind(artifact: dict) -> str:
-    return artifact.get("kind", "file")
-
-
 def _first_file_artifact(entry: Path) -> tuple[dict, Path]:
     manifest = _manifest(entry)
-    files = [artifact for artifact in manifest.get("artifacts", []) if _artifact_kind(artifact) == "file"]
+    files = [artifact for artifact in manifest.get("artifacts", []) if artifact.get("kind", "file") == "file"]
     assert files, f"entry has no regular-file artifacts: {entry}"
     artifact = files[0]
     return artifact, entry / "artifacts" / artifact["path"]
@@ -211,100 +141,137 @@ def _make_operator_inputs(tmp_path: Path) -> tuple[Path, Path]:
     return source, prepared
 
 
-def test_custom_operator_miss_then_hit_and_restore(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+class _Build:
+    """Use the same cache CLI for single and concurrent builds."""
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    def __init__(self, root: Path, source: Path | None, prepared: Path, output: Path | None = None):
+        self.source = source
+        self.prepared = prepared
+        self.output = output or root / "output"
+        self.output.mkdir()
+        self.cache_root = root / "cache"
+        self.counter = root / "counter"
+        self.builder = _write_builder(root)
+
+    def command(
+        self,
+        *,
+        counter: Path | None = None,
+        cache_root: Path | None = None,
+        action: str = "TestOperator-0",
+        builder_mode: str = "counted",
+        artifact_name: str = "kernel.o",
+        recipe_values: Sequence[str] = ("recipe=stable",),
+        environment_values: Sequence[str] = ("abi=test",),
+        stage_dir: Path | None = None,
+        prepared_inputs: list[Path] | None = None,
+        **options,
+    ) -> list[str]:
+        custom = self.source is not None
+        output = self.output
+        if custom:
+            safe_action = re.sub(r"[^A-Za-z0-9_.-]", "_", action)
+            output = stage_dir or self.output.parent / "private-stages" / safe_action
+
+        return build_cache_command(
+            cache_root=cache_root or self.cache_root,
+            domain="custom_operator" if custom else "third_party",
+            unit="test_unit",
+            output_dir=output,
+            environment_profile="ascendc" if custom else "host-cxx",
+            prepared_inputs=prepared_inputs or [self.prepared],
+            recipe_values=recipe_values,
+            environment_values=environment_values,
+            environment_tools=[sys.executable],
+            build_command=[
+                sys.executable,
+                str(self.builder),
+                str(output),
+                str(counter or self.counter),
+                builder_mode,
+                artifact_name,
+            ],
+            soc="ascend910b" if custom else None,
+            operator="test_operator" if custom else None,
+            action=action if custom else None,
+            operator_source=self.source,
+            publish_dir=self.output if custom else None,
+            publish_state_dir=self.output.parent / "publish-state" if custom else None,
+            **options,
+        )
+
+    def run(self, **options) -> subprocess.CompletedProcess[str]:
+        return run_command(self.command(**options))
+
+    def spawn(self, *, builder_mode="sleep", **options) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            self.command(builder_mode=builder_mode, **options),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+
+def _operator_build(root: Path, output_name: str = "output") -> _Build:
+    return _Build(root, *_make_operator_inputs(root), output=root / output_name)
+
+
+def _third_party_build(root: Path, filename: str) -> _Build:
+    prepared = root / "prepared"
+    prepared.mkdir()
+    (prepared / filename).write_text("source\n", encoding="utf-8")
+    return _Build(root, None, prepared)
+
+
+def test_custom_operator_miss_then_hit_and_restore(tmp_path: Path):
+    build = _operator_build(tmp_path)
+
+    first = build.run()
     _assert_success(first)
     assert "[build-cache] MISS" in first.stdout
     assert "[build-cache] SAVED" in first.stdout
-    assert counter.read_text() == "1"
-    marker = cache_root / ".updated"
+    assert build.counter.read_text() == "1"
+    marker = build.cache_root / ".updated"
     assert marker.is_file()
     marker.unlink()
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    second = build.run()
     _assert_success(second)
     assert "[build-cache] HIT" in second.stdout
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
     assert not marker.exists()
-    assert (output / "kernel.o").read_text(encoding="utf-8") == "artifact-1"
+    assert (build.output / "kernel.o").read_text(encoding="utf-8") == "artifact-1"
 
 
 def test_prepared_input_change_invalidates_and_revert_reuses_prior_entry(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    original = (prepared / "kernel.cpp").read_text(encoding="utf-8")
+    original = (build.prepared / "kernel.cpp").read_text(encoding="utf-8")
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     key_original = _extract_key(first)
 
-    (prepared / "kernel.cpp").write_text("int prepared = 2;\n", encoding="utf-8")
-    _fresh_dir(output)
+    (build.prepared / "kernel.cpp").write_text("int prepared = 2;\n", encoding="utf-8")
+    _fresh_dir(build.output)
 
-    changed = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    changed = build.run()
     _assert_success(changed)
     key_changed = _extract_key(changed)
     assert "[build-cache] MISS" in changed.stdout
     assert key_changed != key_original
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
-    (prepared / "kernel.cpp").write_text(original, encoding="utf-8")
-    _fresh_dir(output)
+    (build.prepared / "kernel.cpp").write_text(original, encoding="utf-8")
+    _fresh_dir(build.output)
 
-    reverted = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    reverted = build.run()
     _assert_success(reverted)
     assert "[build-cache] HIT" in reverted.stdout
     assert _extract_key(reverted) == key_original
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
 
 def _prepared_path_key(
@@ -329,17 +296,10 @@ def _prepared_path_key(
         semantic_input.write_bytes(semantic_input_payload)
         prepared_inputs.append(semantic_input)
 
-    output = root / "output"
-    output.mkdir()
-    proc = _run_cache(
-        cache_root=tmp_path / "cache",
+    build = _Build(tmp_path, source, prepared, output=root / "output")
+    proc = build.run(
         prepared_inputs=prepared_inputs,
-        operator_source=source,
-        output_dir=output,
-        builder=_write_builder(tmp_path),
-        counter=tmp_path / "counter",
         stage_dir=root / "stage",
-        publish_state_dir=root / "publish-state",
         normalize_paths=[root] if normalize_root else [],
     )
     _assert_success(proc)
@@ -564,44 +524,26 @@ def test_custom_operator_shared_backslash_input_invalidates_without_operator_cha
     (operator_source / "kernel.cpp").write_text("int stable_operator = 1;\n", encoding="utf-8")
     shared_input = tmp_path / "shared" / "value.h"
     shared_input.parent.mkdir()
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _Build(tmp_path, operator_source, shared_input)
 
     shared_input.write_text('#define VALUE "\\n"\n', encoding="utf-8")
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[shared_input],
-        operator_source=operator_source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     first_key = _extract_key(first)
-    first_manifest = _manifest(_only_entry(cache_root, "custom_operator", first_key))
+    first_manifest = _manifest(_only_entry(build.cache_root, "custom_operator", first_key))
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
     shared_input.write_text('#define VALUE "/n"\n', encoding="utf-8")
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[shared_input],
-        operator_source=operator_source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    second = build.run()
     _assert_success(second)
     second_key = _extract_key(second)
-    second_manifest = _manifest(_only_entry(cache_root, "custom_operator", second_key))
+    second_manifest = _manifest(_only_entry(build.cache_root, "custom_operator", second_key))
 
     assert "[build-cache] MISS" in second.stdout
     assert second_key != first_key
     assert second_manifest["operator_text_hash"] == first_manifest["operator_text_hash"]
     assert second_manifest["prepared_input_hash"] != first_manifest["prepared_input_hash"]
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
 
 def test_recipe_normalizes_ephemeral_cmake_path_without_hiding_semantic_changes(
@@ -698,363 +640,163 @@ def test_recipe_normalizes_ephemeral_cmake_path_without_hiding_semantic_changes(
 
 @pytest.mark.parametrize("changed_field", ["recipe_values", "environment_values"])
 def test_semantic_configuration_change_invalidates_cache(tmp_path: Path, changed_field: str):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        recipe_values=["setting=before"] if changed_field == "recipe_values" else None,
-        environment_values=["setting=before"] if changed_field == "environment_values" else None,
-    )
+    first = build.run(**{changed_field: ["setting=before"]})
     _assert_success(first)
     key_a = _extract_key(first)
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        recipe_values=["setting=after"] if changed_field == "recipe_values" else None,
-        environment_values=["setting=after"] if changed_field == "environment_values" else None,
-    )
+    second = build.run(**{changed_field: ["setting=after"]})
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
     assert _extract_key(second) != key_a
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
 
 def test_set_env_change_invalidates_compiler_action(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        builder_mode="env",
-        set_env_values=["TILINGKEY_PAR_COMPILE=0"],
-    )
+    first = build.run(builder_mode="env", set_env_values=["TILINGKEY_PAR_COMPILE=0"])
     _assert_success(first)
-    assert (output / "kernel.o").read_text() == "0"
+    assert (build.output / "kernel.o").read_text() == "0"
 
-    _fresh_dir(output)
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        builder_mode="env",
-        set_env_values=["TILINGKEY_PAR_COMPILE=1"],
-    )
+    _fresh_dir(build.output)
+    second = build.run(builder_mode="env", set_env_values=["TILINGKEY_PAR_COMPILE=1"])
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
-    assert (output / "kernel.o").read_text() == "1"
-    assert counter.read_text() == "2"
+    assert (build.output / "kernel.o").read_text() == "1"
+    assert build.counter.read_text() == "2"
 
-    _fresh_dir(output)
-    third = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        builder_mode="env",
-        set_env_values=["TILINGKEY_PAR_COMPILE=1"],
-    )
+    _fresh_dir(build.output)
+    third = build.run(builder_mode="env", set_env_values=["TILINGKEY_PAR_COMPILE=1"])
     _assert_success(third)
     assert "[build-cache] HIT" in third.stdout
-    assert (output / "kernel.o").read_text() == "1"
-    assert counter.read_text() == "2"
+    assert (build.output / "kernel.o").read_text() == "1"
+    assert build.counter.read_text() == "2"
 
 
 def test_operator_text_hash_is_identity_namespace_not_action_key(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     key = _extract_key(first)
-    assert len(_find_entries(cache_root, "custom_operator", key)) == 1
+    assert len(_find_entries(build.cache_root, "custom_operator", key)) == 1
 
-    (source / "kernel.cpp").write_text("int source = 2;\n", encoding="utf-8")
-    _fresh_dir(output)
+    (build.source / "kernel.cpp").write_text("int source = 2;\n", encoding="utf-8")
+    _fresh_dir(build.output)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    second = build.run()
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
     assert _extract_key(second) == key
-    assert counter.read_text() == "2"
-    assert len(_find_entries(cache_root, "custom_operator", key)) == 2
-
-
-def test_active_corrupted_artifact_rebuilds_repairs_then_hits(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
-
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(first)
-    key = _extract_key(first)
-    entry = _only_entry(cache_root, "custom_operator", key)
-
-    artifact_meta, cached_artifact = _first_file_artifact(entry)
-    expected_sha = artifact_meta["sha256"]
-    assert _sha256_file(cached_artifact) == expected_sha
-
-    cached_artifact.write_bytes(cached_artifact.read_bytes() + b"\nCORRUPTED\n")
-    assert _sha256_file(cached_artifact) != expected_sha
-
-    _fresh_dir(output)
-
-    rebuilt = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(rebuilt)
-    assert _extract_key(rebuilt) == key
-    assert "[build-cache] MISS" in rebuilt.stdout
-    assert "[build-cache] SAVED" in rebuilt.stdout
-    assert counter.read_text() == "2"
-
-    repaired_entry = _only_entry(cache_root, "custom_operator", key)
-    repaired_meta, repaired_artifact = _first_file_artifact(repaired_entry)
-    assert _sha256_file(repaired_artifact) == repaired_meta["sha256"]
-
-    _fresh_dir(output)
-
-    warm = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(warm)
-    assert "[build-cache] HIT" in warm.stdout
-    assert _extract_key(warm) == key
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
+    assert len(_find_entries(build.cache_root, "custom_operator", key)) == 2
 
 
 @pytest.mark.parametrize(
-    "malformation",
-    ["parent", "absolute", "missing-path", "wrong-shape"],
+    "malformation", ["bytes", "encoding", "non-object", "parent", "absolute", "missing-path", "wrong-shape"]
 )
-def test_untrusted_artifact_manifest_is_a_cache_miss(tmp_path: Path, malformation: str):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+def test_corrupt_entry_rebuilds_repairs_then_hits(tmp_path: Path, malformation: str):
+    build = _operator_build(tmp_path)
+    first = build.run()
+    _assert_success(first)
+    key = _extract_key(first)
+    entry = _only_entry(build.cache_root, "custom_operator", key)
 
-    cold = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
-    _assert_success(cold)
-    entry = _only_entry(cache_root, "custom_operator", _extract_key(cold))
     manifest_path = entry / "manifest.json"
     manifest = _manifest(entry)
     outside = tmp_path / "outside-artifact"
     outside.write_text("outside", encoding="utf-8")
 
-    if malformation == "parent":
-        manifest["artifacts"][0]["path"] = "../../outside-artifact"
-    elif malformation == "absolute":
-        manifest["artifacts"] = [
-            {
-                "path": str(outside),
-                "kind": "file",
-                "sha256": _sha256_file(outside),
-            }
-        ]
-    elif malformation == "missing-path":
-        manifest["artifacts"] = [{"kind": "file", "sha256": "0" * 64}]
+    if malformation == "bytes":
+        meta, cached = _first_file_artifact(entry)
+        assert _sha256_file(cached) == meta["sha256"]
+        cached.write_bytes(cached.read_bytes() + b"CORRUPTED")
+    elif malformation == "encoding":
+        manifest_path.write_bytes(b"\xff")
+    elif malformation == "non-object":
+        manifest_path.write_text("[]")
     else:
-        manifest["artifacts"] = {"path": "kernel.o"}
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        if malformation == "parent":
+            manifest["artifacts"][0]["path"] = "../../outside-artifact"
+        elif malformation == "absolute":
+            manifest["artifacts"] = [
+                {
+                    "path": str(outside),
+                    "kind": "file",
+                    "sha256": _sha256_file(outside),
+                }
+            ]
+        elif malformation == "missing-path":
+            manifest["artifacts"] = [{"kind": "file", "sha256": "0" * 64}]
+        else:
+            manifest["artifacts"] = {"path": "kernel.o"}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    _fresh_dir(output)
-    rebuilt = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    rebuilt = build.run()
     _assert_success(rebuilt)
+    assert _extract_key(rebuilt) == key
     assert "[build-cache] MISS" in rebuilt.stdout
     assert "[build-cache] SAVED" in rebuilt.stdout
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
+
+    repaired_entry = _only_entry(build.cache_root, "custom_operator", key)
+    repaired_meta, repaired_artifact = _first_file_artifact(repaired_entry)
+    assert _sha256_file(repaired_artifact) == repaired_meta["sha256"]
+
+    _fresh_dir(build.output)
+
+    warm = build.run()
+    _assert_success(warm)
+    assert "[build-cache] HIT" in warm.stdout
+    assert _extract_key(warm) == key
+    assert build.counter.read_text() == "2"
     assert outside.read_text(encoding="utf-8") == "outside"
 
 
 def test_identical_rebuild_output_is_still_cacheable(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        recipe_values=["recipe=a"],
-        builder_mode="fixed",
-    )
+    first = build.run(recipe_values=["recipe=a"], builder_mode="fixed")
     _assert_success(first)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        recipe_values=["recipe=b"],
-        builder_mode="fixed",
-    )
+    second = build.run(recipe_values=["recipe=b"], builder_mode="fixed")
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
     assert "[build-cache] SAVED" in second.stdout
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
 
 def test_third_party_whole_unit_restores_regular_product(tmp_path: Path):
-    prepared = tmp_path / "prepared"
-    prepared.mkdir()
-    (prepared / "third_party.cc").write_text("source\n", encoding="utf-8")
+    build = _third_party_build(tmp_path, "third_party.cc")
 
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
-
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["*.a"],
-        artifact_name="libtest.a",
-    )
+    first = build.run(artifact_includes=["*.a"], artifact_name="libtest.a")
     _assert_success(first)
     assert "[build-cache] MISS" in first.stdout
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["*.a"],
-        artifact_name="libtest.a",
-    )
+    second = build.run(artifact_includes=["*.a"], artifact_name="libtest.a")
     _assert_success(second)
     assert "[build-cache] HIT" in second.stdout
-    assert counter.read_text() == "1"
-    assert (output / "libtest.a").read_text(encoding="utf-8") == "artifact-1"
+    assert build.counter.read_text() == "1"
+    assert (build.output / "libtest.a").read_text(encoding="utf-8") == "artifact-1"
 
 
 def test_third_party_symlink_restores_link_and_internal_target(tmp_path: Path):
-    prepared = tmp_path / "prepared"
-    prepared.mkdir()
-    (prepared / "protobuf.cc").write_text("source\n", encoding="utf-8")
+    build = _third_party_build(tmp_path, "protobuf.cc")
 
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
-
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["protoc"],
-        builder_mode="symlink",
-    )
+    first = build.run(artifact_includes=["protoc"], builder_mode="symlink")
     _assert_success(first)
     assert "[build-cache] MISS" in first.stdout
 
     key = _extract_key(first)
-    entry = _only_entry(cache_root, "third_party", key)
+    entry = _only_entry(build.cache_root, "third_party", key)
     manifest = _manifest(entry)
     artifacts = {artifact["path"]: artifact for artifact in manifest["artifacts"]}
 
@@ -1062,125 +804,94 @@ def test_third_party_symlink_restores_link_and_internal_target(tmp_path: Path):
     assert artifacts["protoc"]["target"] == "ascend_protoc"
     assert artifacts["ascend_protoc"]["kind"] == "file"
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["protoc"],
-        builder_mode="symlink",
-    )
+    second = build.run(artifact_includes=["protoc"], builder_mode="symlink")
     _assert_success(second)
     assert "[build-cache] HIT" in second.stdout
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
-    protoc = output / "protoc"
-    target = output / "ascend_protoc"
+    protoc = build.output / "protoc"
+    target = build.output / "ascend_protoc"
     assert protoc.is_symlink()
     assert os.readlink(protoc) == "ascend_protoc"
     assert target.is_file()
     assert os.access(protoc, os.X_OK)
 
 
-def test_corrupted_cached_symlink_rebuilds(tmp_path: Path):
-    prepared = tmp_path / "prepared"
-    prepared.mkdir()
-    (prepared / "protobuf.cc").write_text("source\n", encoding="utf-8")
+def test_multihop_symlink_validation_and_restore(tmp_path: Path, monkeypatch):
+    engine = _load_engine("build_cache_multihop_test")
+    monkeypatch.chdir(tmp_path)
+    entry = Path("entry")
+    root = entry / "artifacts"
+    root.mkdir(parents=True)
+    (root / "lib.so").symlink_to("lib.so.1")
+    (root / "lib.so.1").symlink_to("lib.so.1.2")
+    (root / "lib.so.1.2").write_bytes(b"library")
 
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    paths = engine._collect_artifacts(root, {}, ["lib.so"])
+    artifacts = engine._describe_artifacts(root, paths)
+    assert engine._validate_artifacts(root, artifacts)
+    output = tmp_path / "out"
+    engine._restore_entry(entry, output, {"artifacts": artifacts})
+    assert (output / "lib.so").read_bytes() == b"library"
+    assert os.readlink(output / "lib.so") == "lib.so.1"
+    assert os.readlink(output / "lib.so.1") == "lib.so.1.2"
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["protoc"],
-        builder_mode="symlink",
-    )
+    incomplete = [item for item in artifacts if item["path"] != "lib.so.1"]
+    for base in (root, tmp_path / "entry" / ".." / root):
+        assert not engine._validate_artifacts(base, incomplete)
+
+
+def test_invalid_symlink_target_leaves_output_untouched(tmp_path: Path):
+    engine = _load_engine("build_cache_invalid_target_test")
+    output = tmp_path / "out"
+    artifact = {"path": "bin/protoc", "kind": "symlink", "target": None}
+    with pytest.raises(RuntimeError, match="invalid symlink artifact target"):
+        engine._atomic_publish_artifact(tmp_path, output, artifact)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("damage", ["retarget", "missing-record", "missing-hop", "cycle"])
+def test_corrupted_cached_symlink_rebuilds(tmp_path: Path, damage: str):
+    build = _third_party_build(tmp_path, "protobuf.cc")
+    options = {"artifact_includes": ["protoc"], "builder_mode": "symlink"}
+    first = build.run(**options)
     _assert_success(first)
 
     key = _extract_key(first)
-    entry = _only_entry(cache_root, "third_party", key)
+    entry = _only_entry(build.cache_root, "third_party", key)
     cached_link = entry / "artifacts" / "protoc"
     assert cached_link.is_symlink()
-    cached_link.unlink()
-    cached_link.symlink_to("wrong_target")
+    manifest = _manifest(entry)
+    link = next(item for item in manifest["artifacts"] if item["path"] == "protoc")
+    if damage == "missing-record":
+        # The target still exists in the cache, but restore only copies listed paths.
+        manifest["artifacts"] = [link]
+    elif damage == "retarget":
+        cached_link.unlink()
+        cached_link.symlink_to("wrong_target")
+    else:
+        if damage == "missing-hop":
+            cached_link.with_name("alias").symlink_to("ascend_protoc")
+        link["target"] = "alias" if damage == "missing-hop" else "protoc"
+        cached_link.unlink()
+        cached_link.symlink_to(link["target"])
+    (entry / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    _fresh_dir(output)
-
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["protoc"],
-        builder_mode="symlink",
-    )
+    _fresh_dir(build.output)
+    second = build.run(**options)
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
     assert "[build-cache] SAVED" in second.stdout
     assert _extract_key(second) == key
-    assert counter.read_text() == "2"
 
-
-def _spawn_cache(**kwargs) -> subprocess.Popen[str]:
-    cache_root = kwargs["cache_root"]
-    prepared_inputs = kwargs["prepared_inputs"]
-    output_dir = kwargs["output_dir"]
-    builder = kwargs["builder"]
-    counter = kwargs["counter"]
-    operator_source = kwargs.get("operator_source") or prepared_inputs[0]
-    action = kwargs.get("action", "TestOperator-0")
-    artifact_name = kwargs.get("artifact_name", "kernel.o")
-    builder_mode = kwargs.get("builder_mode", "sleep")
-    recipe_values = kwargs.get("recipe_values") or ["recipe=stable"]
-    publish_state_dir = kwargs.get("publish_state_dir") or (output_dir.parent / "publish-state")
-    safe_action = re.sub(r"[^A-Za-z0-9_.-]", "_", action)
-    stage_dir = kwargs.get("stage_dir") or (output_dir.parent / "private-stages" / safe_action)
-
-    command = build_cache_command(
-        cache_root=cache_root,
-        domain="custom_operator",
-        unit="test_unit",
-        output_dir=stage_dir,
-        environment_profile="ascendc",
-        prepared_inputs=prepared_inputs,
-        recipe_values=recipe_values,
-        environment_values=["abi=test"],
-        environment_tools=[sys.executable],
-        soc="ascend910b",
-        operator="test_operator",
-        action=action,
-        operator_source=operator_source,
-        publish_dir=output_dir,
-        publish_state_dir=publish_state_dir,
-        build_command=[
-            sys.executable,
-            str(builder),
-            str(stage_dir),
-            str(counter),
-            builder_mode,
-            artifact_name,
-        ],
-    )
-    return subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    _fresh_dir(build.output)
+    warm = build.run(**options)
+    _assert_success(warm)
+    assert "[build-cache] HIT" in warm.stdout
+    assert os.access(build.output / "protoc", os.X_OK)
+    assert build.counter.read_text() == "2"
 
 
 def _finish_process(proc: subprocess.Popen[str]) -> tuple[str, str]:
@@ -1190,46 +901,21 @@ def _finish_process(proc: subprocess.Popen[str]) -> tuple[str, str]:
 
 
 def test_parallel_actions_have_exact_artifact_ownership(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    state = tmp_path / "publish-state"
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path, output_name="shared-output")
 
-    first = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=tmp_path / "counter-a",
-        action="TestOperator-0",
-        artifact_name="A.o",
-        recipe_values=["recipe=A"],
-    )
-    second = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=tmp_path / "counter-b",
-        action="TestOperator-1",
-        artifact_name="B.o",
-        recipe_values=["recipe=B"],
+    first = build.spawn(counter=tmp_path / "counter-a", artifact_name="A.o", recipe_values=["recipe=A"])
+    second = build.spawn(
+        counter=tmp_path / "counter-b", action="TestOperator-1", artifact_name="B.o", recipe_values=["recipe=B"]
     )
     out_a, _ = _finish_process(first)
     out_b, _ = _finish_process(second)
     assert "[build-cache] SAVED" in out_a
     assert "[build-cache] SAVED" in out_b
-    assert (output / "A.o").is_file()
-    assert (output / "B.o").is_file()
+    assert (build.output / "A.o").is_file()
+    assert (build.output / "B.o").is_file()
 
     manifests = []
-    for manifest_path in (cache_root / "custom_operator").rglob("manifest.json"):
+    for manifest_path in (build.cache_root / "custom_operator").rglob("manifest.json"):
         manifests.append(json.loads(manifest_path.read_text(encoding="utf-8")))
     assert len(manifests) == 2
     by_action = {manifest["action"]: manifest for manifest in manifests}
@@ -1239,54 +925,22 @@ def test_parallel_actions_have_exact_artifact_ownership(tmp_path: Path):
 
 
 def test_parallel_cache_hits_publish_without_shared_output_race(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    state = tmp_path / "publish-state"
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path, output_name="shared-output")
 
     for action, artifact, recipe, counter_name in [
         ("TestOperator-0", "A.o", "recipe=A", "counter-a"),
         ("TestOperator-1", "B.o", "recipe=B", "counter-b"),
     ]:
-        proc = _run_cache(
-            cache_root=cache_root,
-            prepared_inputs=[prepared],
-            operator_source=source,
-            output_dir=output,
-            publish_state_dir=state,
-            builder=builder,
-            counter=tmp_path / counter_name,
-            action=action,
-            artifact_name=artifact,
-            recipe_values=[recipe],
-        )
+        proc = build.run(counter=tmp_path / counter_name, action=action, artifact_name=artifact, recipe_values=[recipe])
         _assert_success(proc)
 
-    _fresh_dir(output)
+    _fresh_dir(build.output)
     shutil.rmtree(tmp_path / "private-stages", ignore_errors=True)
 
-    first = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=tmp_path / "counter-a",
-        action="TestOperator-0",
-        artifact_name="A.o",
-        recipe_values=["recipe=A"],
-        builder_mode="counted",
+    first = build.spawn(
+        counter=tmp_path / "counter-a", artifact_name="A.o", recipe_values=["recipe=A"], builder_mode="counted"
     )
-    second = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
+    second = build.spawn(
         counter=tmp_path / "counter-b",
         action="TestOperator-1",
         artifact_name="B.o",
@@ -1297,261 +951,112 @@ def test_parallel_cache_hits_publish_without_shared_output_race(tmp_path: Path):
     out_b, _ = _finish_process(second)
     assert "[build-cache] HIT" in out_a
     assert "[build-cache] HIT" in out_b
-    assert (output / "A.o").is_file()
-    assert (output / "B.o").is_file()
+    assert (build.output / "A.o").is_file()
+    assert (build.output / "B.o").is_file()
     assert (tmp_path / "counter-a").read_text() == "1"
     assert (tmp_path / "counter-b").read_text() == "1"
 
 
 def test_same_key_parallel_requests_compile_once(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    state = tmp_path / "publish-state"
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
-    counter = tmp_path / "counter"
+    build = _operator_build(tmp_path, output_name="shared-output")
 
-    first = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=counter,
-        action="TestOperator-0",
-        artifact_name="A.o",
-        recipe_values=["recipe=A"],
-    )
+    first = build.spawn(artifact_name="A.o", recipe_values=["recipe=A"])
     time.sleep(0.05)
-    second = _spawn_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=counter,
-        action="TestOperator-0",
-        artifact_name="A.o",
-        recipe_values=["recipe=A"],
-    )
+    second = build.spawn(artifact_name="A.o", recipe_values=["recipe=A"])
     out_a, _ = _finish_process(first)
     out_b, _ = _finish_process(second)
     combined = out_a + out_b
     assert combined.count("[build-cache] MISS") == 1
     assert combined.count("[build-cache] HIT") == 1
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
 
 def test_same_action_removes_stale_published_artifact(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    state = tmp_path / "publish-state"
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
-    counter = tmp_path / "counter"
+    build = _operator_build(tmp_path, output_name="shared-output")
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=counter,
-        action="TestOperator-0",
-        artifact_name="old.o",
-        recipe_values=["recipe=old"],
-    )
+    first = build.run(artifact_name="old.o", recipe_values=["recipe=old"])
     _assert_success(first)
-    assert (output / "old.o").is_file()
+    assert (build.output / "old.o").is_file()
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=counter,
-        action="TestOperator-0",
-        artifact_name="new.o",
-        recipe_values=["recipe=new"],
-    )
+    second = build.run(artifact_name="new.o", recipe_values=["recipe=new"])
     _assert_success(second)
-    assert not (output / "old.o").exists()
-    assert (output / "new.o").is_file()
+    assert not (build.output / "old.o").exists()
+    assert (build.output / "new.o").is_file()
 
 
 def test_legacy_custom_operator_model_is_rebuilt(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     key = _extract_key(first)
-    entry = _only_entry(cache_root, "custom_operator", key)
+    entry = _only_entry(build.cache_root, "custom_operator", key)
     manifest_path = entry / "manifest.json"
     manifest = _manifest(entry)
     manifest.pop("artifact_model")
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    _fresh_dir(output)
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    second = build.run()
     _assert_success(second)
     assert "[build-cache] MISS" in second.stdout
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
 
 def test_third_party_entry_without_artifact_model_uses_legacy_model(tmp_path: Path):
-    prepared = tmp_path / "prepared"
-    prepared.mkdir()
-    (prepared / "third_party.cc").write_text("source\n", encoding="utf-8")
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _third_party_build(tmp_path, "third_party.cc")
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["*.a"],
-        artifact_name="libtest.a",
-    )
+    first = build.run(artifact_includes=["*.a"], artifact_name="libtest.a")
     _assert_success(first)
     key = _extract_key(first)
-    entry = _only_entry(cache_root, "third_party", key)
+    entry = _only_entry(build.cache_root, "third_party", key)
     manifest_path = entry / "manifest.json"
     manifest = _manifest(entry)
     manifest.pop("artifact_model")
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    _fresh_dir(output)
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-        domain="third_party",
-        artifact_includes=["*.a"],
-        artifact_name="libtest.a",
-    )
+    _fresh_dir(build.output)
+    second = build.run(artifact_includes=["*.a"], artifact_name="libtest.a")
     _assert_success(second)
     assert "[build-cache] HIT" in second.stdout
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
 
 def test_cache_lock_failure_is_fail_open_for_custom_operator(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "output"
-    output.mkdir()
-    builder = _write_builder(tmp_path)
-    counter = tmp_path / "counter"
+    build = _operator_build(tmp_path)
 
     blocker = tmp_path / "not-a-directory"
     blocker.write_text("block cache mkdir", encoding="utf-8")
     unusable_cache = blocker / "cache"
 
-    proc = _run_cache(
-        cache_root=unusable_cache,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    proc = build.run(cache_root=unusable_cache)
     _assert_success(proc)
     assert "[build-cache] BYPASS" in proc.stdout
-    assert (output / "kernel.o").is_file()
-    assert counter.read_text() == "1"
+    assert (build.output / "kernel.o").is_file()
+    assert build.counter.read_text() == "1"
 
 
 def test_different_actions_cannot_publish_same_relative_path(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    state = tmp_path / "publish-state"
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path, output_name="shared-output")
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=tmp_path / "counter-a",
-        action="TestOperator-0",
-        artifact_name="same.o",
-        recipe_values=["recipe=A"],
-    )
+    first = build.run(counter=tmp_path / "counter-a", artifact_name="same.o", recipe_values=["recipe=A"])
     _assert_success(first)
 
-    second = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=state,
-        builder=builder,
-        counter=tmp_path / "counter-b",
-        action="TestOperator-1",
-        artifact_name="same.o",
-        recipe_values=["recipe=B"],
+    second = build.run(
+        counter=tmp_path / "counter-b", action="TestOperator-1", artifact_name="same.o", recipe_values=["recipe=B"]
     )
     assert second.returncode != 0
     assert "artifact ownership collision" in second.stderr
 
 
 def test_first_isolated_publish_cleans_legacy_shared_output(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
-    output = tmp_path / "shared-output"
-    output.mkdir()
-    (output / "legacy-stale.o").write_text("stale", encoding="utf-8")
-    cache_root = tmp_path / "cache"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path, output_name="shared-output")
+    (build.output / "legacy-stale.o").write_text("stale", encoding="utf-8")
 
-    proc = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        publish_state_dir=tmp_path / "publish-state",
-        builder=builder,
-        counter=tmp_path / "counter",
-        artifact_name="current.o",
-    )
+    proc = build.run(artifact_name="current.o")
     _assert_success(proc)
-    assert not (output / "legacy-stale.o").exists()
-    assert (output / "current.o").is_file()
+    assert not (build.output / "legacy-stale.o").exists()
+    assert (build.output / "current.o").is_file()
 
 
 def test_top_level_prepared_input_symlink_tracks_link_and_target_content(
@@ -1571,70 +1076,38 @@ def test_top_level_prepared_input_symlink_tracks_link_and_target_content(
     prepared = tmp_path / "prepared"
     prepared.symlink_to(target_a.name, target_is_directory=True)
 
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _Build(tmp_path, source, prepared)
 
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     key_a = _extract_key(first)
     assert "[build-cache] MISS" in first.stdout
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
-    _fresh_dir(output)
-    warm = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    warm = build.run()
     _assert_success(warm)
     assert "[build-cache] HIT" in warm.stdout
     assert _extract_key(warm) == key_a
-    assert counter.read_text() == "1"
+    assert build.counter.read_text() == "1"
 
-    prepared.unlink()
-    prepared.symlink_to(target_b.name, target_is_directory=True)
-    _fresh_dir(output)
-    retargeted = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    build.prepared.unlink()
+    build.prepared.symlink_to(target_b.name, target_is_directory=True)
+    _fresh_dir(build.output)
+    retargeted = build.run()
     _assert_success(retargeted)
     key_b = _extract_key(retargeted)
     assert "[build-cache] MISS" in retargeted.stdout
     assert key_b != key_a
-    assert counter.read_text() == "2"
+    assert build.counter.read_text() == "2"
 
     (target_b / "kernel.cpp").write_text("int prepared = 2;\n", encoding="utf-8")
-    _fresh_dir(output)
-    changed = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    changed = build.run()
     _assert_success(changed)
     assert "[build-cache] MISS" in changed.stdout
     assert _extract_key(changed) != key_b
-    assert counter.read_text() == "3"
+    assert build.counter.read_text() == "3"
 
 
 def test_normalized_prepared_path_keeps_referenced_semantic_input_sensitive(
@@ -1713,50 +1186,23 @@ def test_save_entry_rolls_back_old_entry_if_publish_replace_fails(
 
 
 def test_nested_prepared_symlink_tracks_target_content(tmp_path: Path):
-    source, prepared = _make_operator_inputs(tmp_path)
+    build = _operator_build(tmp_path)
     nested_target = tmp_path / "generated.py"
     nested_target.write_text("VALUE = 1\n", encoding="utf-8")
-    (prepared / "nested.py").symlink_to(nested_target)
+    (build.prepared / "nested.py").symlink_to(nested_target)
 
-    output = tmp_path / "output"
-    output.mkdir()
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
-
-    first = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    first = build.run()
     _assert_success(first)
     first_key = _extract_key(first)
 
-    _fresh_dir(output)
-    warm = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    warm = build.run()
     _assert_success(warm)
     assert "[build-cache] HIT" in warm.stdout
 
     nested_target.write_text("VALUE = 2\n", encoding="utf-8")
-    _fresh_dir(output)
-    changed = _run_cache(
-        cache_root=cache_root,
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=output,
-        builder=builder,
-        counter=counter,
-    )
+    _fresh_dir(build.output)
+    changed = build.run()
     _assert_success(changed)
     assert "[build-cache] MISS" in changed.stdout
     assert _extract_key(changed) != first_key
@@ -1882,22 +1328,12 @@ def test_restore_action_skips_l1_when_snapshot_key_fails():
 @pytest.mark.parametrize("trigger", ["HIT", "SAVED"])
 def test_operator_version_limit_prunes_whole_hashes(tmp_path: Path, trigger: str):
     engine = _load_engine("build_cache_version_limit_test")
-    source, prepared = _make_operator_inputs(tmp_path)
-    cache_root = tmp_path / "cache"
-    counter = tmp_path / "counter"
-    builder = _write_builder(tmp_path)
+    build = _operator_build(tmp_path)
+    source = build.source
+    cache_root = build.cache_root
 
     def run_action(action: str) -> subprocess.CompletedProcess[str]:
-        return _run_cache(
-            cache_root=cache_root,
-            prepared_inputs=[prepared],
-            operator_source=source,
-            output_dir=tmp_path / "output",
-            builder=builder,
-            counter=counter,
-            action=action,
-            artifact_name=f"{action}.o",
-        )
+        return build.run(action=action, artifact_name=f"{action}.o")
 
     versions = []
     # Start with two versions, or an oversized restored snapshot on the HIT path.
@@ -1924,7 +1360,7 @@ def test_operator_version_limit_prunes_whole_hashes(tmp_path: Path, trigger: str
     assert len(list(versions[0].parent.glob("[0-9a-f]" * 64))) == 3
     marker.unlink()
     engine.prune(cache_root)
-    assert counter.read_text() == ("6" if trigger == "HIT" else "5")
+    assert build.counter.read_text() == ("6" if trigger == "HIT" else "5")
     assert versions[0].exists() == (trigger == "HIT")
     assert versions[-1].is_dir()
     assert not versions[1 if trigger == "HIT" else 0].exists()
@@ -2042,6 +1478,7 @@ vllm_ascend_build_cache_command(
     OUTPUT_DIR "{output_dir}"
     ENVIRONMENT_PROFILE host-cxx
     PREPARED_INPUT "{prepared}"
+    RECIPE_VALUE OFF 0
     COMMAND "/builder with space" "--value=argument with space"
 )
 list(JOIN CACHE_COMMAND "\n" RENDERED)
@@ -2060,9 +1497,9 @@ file(WRITE "{result}" "${{RENDERED}}\n")
     assert str(cache_root) in arguments
     assert "unit with space" in arguments
     assert str(output_dir) in arguments
-    assert str(prepared) in arguments
-    assert "/builder with space" in arguments
-    assert "--value=argument with space" in arguments
+    i = arguments.index("--prepared-input")
+    assert arguments[i + 1 : i + 6] == [str(prepared), "--recipe-value", "OFF", "--recipe-value", "0"]
+    assert arguments[-3:] == ["--", "/builder with space", "--value=argument with space"]
 
 
 def test_cmake_adapter_defaults_cache_under_csrc(tmp_path: Path):
@@ -2111,32 +1548,23 @@ file(WRITE "{result}" "${{VLLM_ASCEND_BUILD_CACHE_DIR}}")
     ],
 )
 def test_exclusions_apply_to_prepared_inputs_and_operator_namespace(tmp_path, relative, excludes, expected):
-    source, prepared = _make_operator_inputs(tmp_path)
+    build = _operator_build(tmp_path)
+    source, prepared = build.source, build.prepared
     for root in (source, prepared):
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("before\n")
-    counter = tmp_path / "counter"
-    arguments = dict(
-        cache_root=tmp_path / "cache",
-        prepared_inputs=[prepared],
-        operator_source=source,
-        output_dir=tmp_path / "output",
-        builder=_write_builder(tmp_path),
-        counter=counter,
-        excludes=excludes,
-    )
-    first = _run_cache(**arguments)
+    first = build.run(excludes=excludes)
     _assert_success(first)
     assert "[build-cache] MISS" in first.stdout
     for root in (source, prepared):
         (root / relative).write_text("after\n")
     # Force restoration rather than accepting the previous output in place.
     (tmp_path / "output/kernel.o").unlink()
-    second = _run_cache(**arguments)
+    second = build.run(excludes=excludes)
     _assert_success(second)
     assert f"[build-cache] {expected}" in second.stdout
-    assert counter.read_text() == ("1" if expected == "HIT" else "2")
+    assert build.counter.read_text() == ("1" if expected == "HIT" else "2")
 
 
 @pytest.mark.skipif(shutil.which("env") is None, reason="production command uses POSIX env")

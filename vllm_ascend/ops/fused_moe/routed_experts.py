@@ -16,7 +16,7 @@
 #
 from collections.abc import Iterable
 from functools import lru_cache
-from typing import cast
+from typing import TypeGuard, cast
 
 import torch
 import torch_npu
@@ -28,7 +28,7 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERou
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
@@ -57,6 +57,7 @@ from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import AscendFusedTopKRouter
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+from vllm_ascend.ops.fused_moe.router.pluggable import AscendBiasRouter, AscendGroupedRouter, AscendTopKRouter
 from vllm_ascend.quantization.nz import NzCastSpec
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -67,6 +68,18 @@ from vllm_ascend.utils import (
     npu_stream_switch,
     transpose_expert_weight_last_two_dims,
 )
+
+_ASCEND_FUSED_ROUTERS = (
+    AscendFusedTopKRouter,
+    AscendTopKRouter,
+    AscendGroupedRouter,
+    AscendBiasRouter,
+)
+_ASCEND_BUILTIN_ROUTERS = (*_ASCEND_FUSED_ROUTERS, AscendGroupedTopKRouter)
+
+
+def _is_native_fused_router(router: FusedMoERouter | None) -> TypeGuard[AscendFusedTopKRouter]:
+    return type(router) in _ASCEND_FUSED_ROUTERS
 
 
 @lru_cache(maxsize=1)
@@ -85,6 +98,7 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """
 
     quant_type = QuantType.NONE
+    pre_processed_weight_names = ("w13_weight", "w2_weight")
 
     def __init__(self, moe: FusedMoEConfig = None):
         super().__init__(moe=moe)
@@ -125,6 +139,23 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
     def process_weights_after_loading(self, layer):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
+        if is_weights_pre_processed():
+            num_experts = layer.local_num_experts
+            hidden_size = layer.hidden_size
+            intermediate_size = layer.intermediate_size_per_partition
+            gate_up_size = 2 * intermediate_size if layer.moe_config.is_act_and_mul else intermediate_size
+            # Grouped matmul reads weights in [expert, input, output] layout.
+            expected_shapes = ((num_experts, hidden_size, gate_up_size), (num_experts, intermediate_size, hidden_size))
+            for name, shape in zip(self.pre_processed_weight_names, expected_shapes, strict=True):
+                weight = getattr(layer, name, None)
+                if weight is None or weight.is_meta:
+                    raise ValueError(f"Missing pre-processed MoE weight {name}")
+                if weight.shape != shape or weight.dtype != layer.params_dtype:
+                    raise ValueError(
+                        f"Pre-processed MoE weight {name} has an incompatible shape or dtype. "
+                        f"Expected {shape} and {layer.params_dtype}, got {tuple(weight.shape)} and {weight.dtype}"
+                    )
+            return
 
         # Keep expert-aware loaders attached for later online weight updates.
         enable_fused_mc2 = get_ascend_config().enable_fused_mc2
@@ -399,7 +430,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
     def __init__(
         self,
         *args,
-        n_shared_experts: int = 0,
+        n_shared_experts: int | None = None,
         **kwargs,
     ):
         with expert_offload_weights(self, get_ascend_config()):
@@ -411,6 +442,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.router: FusedMoERouter | None = None
         ascend_config = get_ascend_config()
         vllm_config = get_current_vllm_config()
+        if n_shared_experts is None:
+            # Upstream FusedMoEConfig does not carry n_shared_experts; when
+            # upstream fused shared experts are enabled, ExpertMapManager holds
+            # the count instead.
+            n_shared_experts = getattr(getattr(self, "expert_map_manager", None), "num_fused_shared_experts", 0)
         self.n_shared_experts = n_shared_experts
         self.mix_placement = getattr(ascend_config, "mix_placement", False)
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
@@ -583,7 +619,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         # The native fused router uses only the metadata of the routed
         # activation. Down QMM may still be writing its values.
         if (
-            type(router) is not AscendFusedTopKRouter
+            not _is_native_fused_router(router)
             or enable_force_load_balance
             or router.scoring_func not in ("sigmoid", "softmax")
             or router.bias_vl is not None
@@ -607,6 +643,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         return weights, ids, topk_done
 
     def _can_route_on_owner(self, moe_comm_method, enable_force_load_balance: bool) -> bool:
+        router = self.router
         return (
             self.quant_type == QuantType.W4A8
             and not enable_force_load_balance
@@ -616,12 +653,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and isinstance(moe_comm_method.prepare_finalize, PrepareAndFinalizeWithAllGather)
             and not self.moe_config.is_sequence_parallel
             and moe_comm_method.prepare_finalize.can_use_owner_routes()
-            and type(self.router) is AscendFusedTopKRouter
-            and self.router.eplb_state is None
-            and self.router.capture_fn is None
-            and self.router.custom_routing_function is None
-            and self.router._expert_pool_binding is None
-            and self.router.scoring_func == "sqrtsoftplus"
+            and _is_native_fused_router(router)
+            and router.eplb_state is None
+            and router.capture_fn is None
+            and router.custom_routing_function is None
+            and router._expert_pool_binding is None
+            and router.scoring_func == "sqrtsoftplus"
             and not self.apply_router_weight_on_input
             and not self.mix_placement
             and not get_ascend_config().enable_force_eplb
@@ -747,7 +784,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             and (
                 self.apply_router_weight_on_input
                 # Subclasses can override expert selection and read activation values.
-                or type(self.router) not in (AscendFusedTopKRouter, AscendGroupedTopKRouter)
+                or type(self.router) not in _ASCEND_BUILTIN_ROUTERS
             )
         ):
             prepare_quant_type = QuantType.NONE
