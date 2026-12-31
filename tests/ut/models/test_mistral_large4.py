@@ -1254,3 +1254,105 @@ def test_qsfa_local_lengths(ends):
             assert q_local[i].item() == cumulative
             assert kv_local[i].item() == prefixes[i] + max(0, min(end, offset + 1024) - start)
         assert cumulative == 1024
+
+
+@pytest.mark.parametrize("tp,pcp,rank", [(8, 1, 0), (8, 1, 7), (2, 1, 1), (4, 2, 1), (4, 2, 2), (2, 4, 0), (1, 8, 0)])
+def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, tp, pcp, rank):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadata
+    from vllm_ascend.models.mistral_large4 import qli
+
+    config = qli.QLIMetadataConfig(num_heads_q=32, head_dim=128, quant_mode=1, topk=2048)
+    rows = 8192 // tp
+    num_segments = 2 if pcp > 1 else 1
+    ends = [0, 8192] if pcp == 1 else [0, 4096, 8192]
+    full_lengths = torch.tensor([16384] if pcp == 1 else [16384, 32768], dtype=torch.int32)
+    full_qli = QLIMetadata(config, torch.tensor(ends, dtype=torch.int32), full_lengths, torch.empty(0))
+    metadata = AscendSFAIndexerMetadata(
+        8192,
+        torch.empty(0),
+        full_lengths,
+        full_qli.query_start_loc[1:],
+        torch.arange(num_segments).view(num_segments, 1),
+        torch.empty(0),
+        torch.empty(0),
+    )
+    metadata.qli_inputs = full_qli
+    metadata.pcp_partitioned = pcp > 1
+    monkeypatch.setattr(qli.AscendSFAIndexerMetadataBuilder, "_build", lambda *_: metadata)
+    group = SimpleNamespace(world_size=tp, rank_in_group=rank, device_group=object())
+    get_tp_group = Mock(return_value=group)
+    monkeypatch.setattr(qli, "get_tp_group", get_tp_group)
+    monkeypatch.setattr(qli.DeviceOperator, "get_indexer_metadata_op", lambda: (lambda **_: torch.empty(0)))
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, decode_context_parallel_size=1, prefill_context_parallel_size=pcp
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=qli.CUDAGraphMode.FULL_DECODE_ONLY),
+    )
+    monkeypatch.setattr(
+        qli.AscendSFAIndexerMetadataBuilder,
+        "__init__",
+        lambda self, *_: setattr(self, "_qli_metadata_buffers", SimpleNamespace(config=config)),
+    )
+    builder = qli.MistralQLIMetadataBuilder(None, [], vllm_config, torch.device("cpu"))
+    common = SimpleNamespace(
+        num_reqs=num_segments,
+        num_actual_tokens=8192,
+        num_input_tokens=8192,
+        query_start_loc_cpu=torch.tensor(ends),
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(num_reqs=1)) if pcp > 1 else None,
+    )
+    assert builder._build(common, None, False, False) is metadata
+    if pcp in (4, 8):
+        assert metadata.topk_selector is None
+        get_tp_group.assert_not_called()
+        return
+
+    assert metadata.topk_selector is not None
+    ranks_per_segment = tp // num_segments
+    segment, offset = divmod(rank, ranks_per_segment)
+
+    def native(query, scales, shape, weights, cache, k_slot, scale_slot, local, q_len, k_len, *flags, topk):
+        assert query.shape == shape == (rows, 32, 128)
+        assert scales.shape == (rows, 32)
+        torch.testing.assert_close(scales[:, 0], weights[:, 0])
+        assert q_len.tolist() == [rows]
+        assert k_len.tolist() == [full_lengths[segment].item() - (ranks_per_segment - offset - 1) * rows]
+        assert local.qli_inputs.seq_lens is k_len
+        torch.testing.assert_close(local.block_table, metadata.block_table[segment : segment + 1])
+        assert topk == 2048
+        return weights[:, 0].to(torch.int32).reshape(-1, 1, 1)
+
+    def gather(output, part, group):
+        assert part.flatten().tolist() == list(range(rank * rows, (rank + 1) * rows))
+        output.copy_(torch.arange(8192, dtype=torch.int32).view(-1, 1, 1))
+
+    monkeypatch.setattr(qli.DeviceOperator, "indexer_select_post_process", native)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
+    indexer = SimpleNamespace(
+        n_head=32,
+        head_dim=128,
+        k_cache=SimpleNamespace(kv_cache=()),
+        enable_sparse_li_c8=True,
+        enable_sparse_li_c4=False,
+        use_torch_npu_lightning_indexer=False,
+        topk_tokens=2048,
+    )
+    query = torch.empty((8192, 32, 128), dtype=torch.float8_e4m3fn)
+    weights = torch.arange(8192, dtype=torch.float32).view(-1, 1).expand(-1, 32)
+    query_scale = weights.contiguous().flatten()
+    result = metadata.topk_selector(query, weights, indexer, metadata, query_scale)
+    torch.testing.assert_close(result.flatten(), torch.arange(8192, dtype=torch.int32))
+
+    metadata.topk_selector = None
+    common.num_reqs = num_segments + 1
+    assert builder._build(common, None, False, False).topk_selector is None
+
+    common.num_reqs = num_segments
+    metadata.pcp_partitioned = not metadata.pcp_partitioned
+    assert builder._build(common, None, False, False).topk_selector is None
+    metadata.pcp_partitioned = not metadata.pcp_partitioned
+
+    vllm_config.parallel_config.decode_context_parallel_size = 2
+    disabled = qli.MistralQLIMetadataBuilder(None, [], vllm_config, torch.device("cpu"))
+    assert disabled._build(common, None, False, False).topk_selector is None
