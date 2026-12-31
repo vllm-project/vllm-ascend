@@ -152,6 +152,12 @@ def test_colocated_hisparse_pp_revalidation():
     assert config.kv_transfer_config is transfer
     assert config.attention_config.hisparse_config is options
 
+    config.parallel_config.decode_context_parallel_size = 1
+    config.model_config = None
+    defer_colocated_hisparse(config)
+    assert config.kv_transfer_config is transfer
+    assert config.attention_config.hisparse_config is options
+
 
 @pytest.mark.parametrize("cut", [1, 2])
 def test_colocated_hisparse_pp_host_budget(monkeypatch, cut):

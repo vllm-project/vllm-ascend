@@ -43,6 +43,7 @@ def defer_colocated_hisparse(config: VllmConfig) -> None:
         and (config.speculative_config is None or config.speculative_config.method != "dspark")
         and config.scheduler_config.scheduler_reserve_full_isl
         and config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
+        and config.model_config is not None
         and hasattr(config.model_config.hf_text_config, "index_topk")
     ):
         config._ascend_hisparse_pp = (transfer, hisparse)
