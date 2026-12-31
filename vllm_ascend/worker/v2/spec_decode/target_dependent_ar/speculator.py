@@ -48,7 +48,7 @@ from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
+from vllm_ascend.attention.mla_v1 import AscendMLACommonBackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -454,7 +454,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
         if issubclass(self.attn_backend, AscendDSABackend):
             self.attn_architecture = "DSA"
-        elif issubclass(self.attn_backend, AscendMLABackend):
+        elif issubclass(self.attn_backend, AscendMLACommonBackend):
             self.attn_architecture = "MLA"
         elif issubclass(self.attn_backend, (AscendSFABackend, AscendSFAIndexerBackend)):
             self.attn_architecture = "SFA"

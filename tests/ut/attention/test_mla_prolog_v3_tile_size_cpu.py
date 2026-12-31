@@ -13,7 +13,7 @@ import pytest
 def _load_run_prolog_v3(torch, torch_npu):
     source = Path(__file__).resolve().parents[3] / "vllm_ascend/attention/mla_v1.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    impl = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendMLAImpl")
+    impl = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AscendMLACommonImpl")
     method = next(node for node in impl.body if isinstance(node, ast.FunctionDef) and node.name == "_run_prolog_v3")
     method.decorator_list = []
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)

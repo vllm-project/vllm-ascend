@@ -12,6 +12,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[3]
 MLA = "vllm_ascend/attention/mla_v1.py"
+FLASH_MLA = "vllm_ascend/attention/flashmla.py"
 
 
 def load(path, name, scope, owner=None):
@@ -145,9 +146,9 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
         "_get_dcp_current_kv_workspace",
         "forward",
     ):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLACommonImpl"), impl))
     cp_path = "vllm_ascend/attention/context_parallel/mla_cp.py"
-    owner = "AscendMlaDCPImpl" if dcp else "AscendMLAImpl"
+    owner = "AscendMlaDCPImpl" if dcp else "AscendMLACommonImpl"
     for name in ("reorg_decode_q", "_decode_requires_current_kv", "_prefill_requires_current_kv"):
         setattr(impl, name, MethodType(load(cp_path if dcp else MLA, name, scope, owner), impl))
 
@@ -181,8 +182,8 @@ def test_external_forward_reuses_upstream_dcp_prolog(dcp, causal, speculative, h
             return torch.bmm(latent, weight).transpose(0, 1)
 
         scope["torch_npu"].npu_transpose_batchmatmul = transpose_batchmatmul
-        impl._v_up_proj = MethodType(load(MLA, "_v_up_proj", scope, "AscendMLAImpl"), impl)
-        external = load(MLA, "_forward_external_flashmla", scope, "AscendMLAImpl")
+        impl._v_up_proj = MethodType(load(MLA, "_v_up_proj", scope, "AscendMLACommonImpl"), impl)
+        external = load(FLASH_MLA, "_forward_external_flashmla", scope, "AscendFlashMLAImpl")
         impl._forward_external_flashmla = Mock(wraps=MethodType(external, impl))
     impl._forward_decode = Mock(side_effect=AssertionError("external decode must not call FIA"))
     output = torch.empty(tokens, heads * 128)
@@ -288,7 +289,7 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
         "_validate_mla_cache_layout",
         "exec_context_kv_prolog_v3",
     ):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLACommonImpl"), impl))
     args = (torch.zeros(4, 16), object(), object(), history, slots)
     if context_write:
         impl.exec_context_kv_prolog_v3(*args)
@@ -314,7 +315,7 @@ def test_prolog_writer_stages_interleaved_cache_and_preserves_guards(interleaved
 def test_prolog_tile_size_is_independent_of_writer_pages(page_size, use_flashmla, quantized_kv, quantize_query):
     operator = Mock(return_value=object())
     scope = {"torch": torch, "torch_npu": SimpleNamespace(npu_mla_prolog_v3=operator)}
-    run = load(MLA, "_run_prolog_v3", scope, "AscendMLAImpl")
+    run = load(MLA, "_run_prolog_v3", scope, "AscendMLACommonImpl")
     cache = (torch.empty(1, page_size, 1, 512), torch.empty(1, page_size, 1, 64))
     slots = torch.tensor([0, 1, page_size - 1], dtype=torch.int64)
     weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
@@ -366,7 +367,7 @@ def test_flashmla_writer_workspace_preserves_addresses_and_rejects_overflow(page
         ),
     )
     for name in ("_prepare_flashmla_writer_buffers", "_prolog_v3_writer_workspace"):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLACommonImpl"), impl))
     impl._prepare_flashmla_writer_buffers()
     buffers = impl._flashmla_writer_buffers
     assert buffers[0].shape[1] == min(page_size, 1024)
@@ -492,8 +493,9 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
     )
     for name in ("_quantize_flashmla_query", "_quantize_flashmla_kv_rows"):
         load(MLA, name, scope)
+    external = load(FLASH_MLA, "_forward_external_flashmla", scope, "AscendFlashMLAImpl")
+    impl._forward_external_flashmla = MethodType(external, impl)
     for name in (
-        "_forward_external_flashmla",
         "_unpack_prolog_decode_q",
         "_preprocess_quant_flashmla_with_prolog",
         "_prolog_v3_writer_workspace",
@@ -502,7 +504,7 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         "_is_token_fused_mla_cache",
         "forward",
     ):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLACommonImpl"), impl))
 
     if fallback == "dcp":
         impl.use_dcp = True

@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""A3 split-Q MLA provider boundary for flash-attention-npu's 910 release.
+"""A3 FlashAttention 3 MLA backend with separate latent and RoPE cache views.
 
-The existing FlashMLA batch builder owns buffers and stream ordering. This
+The shared MLA device metadata builder owns buffers and stream ordering. This
 adapter translates its normalized inputs without imposing the A5 cache ABI.
 Each packed Q segment is wholly live or wholly padding; the builder sets
 padding KV lengths to zero before either operator consumes them.
 """
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -17,6 +16,20 @@ from typing import Any
 
 import torch
 from packaging.version import Version
+from vllm.logger import logger
+
+from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, AscendMlaDCPMetadataBuilder
+from vllm_ascend.attention.mla_v1 import (
+    FLASHMLA_BAND_MASK_MODE,
+    FLASHMLA_CAUSAL_MASK_MODE,
+    AscendMLACommonBackend,
+    AscendMLACommonImpl,
+    AscendMLACommonMetadataBuilder,
+    MLADecodeKernels,
+    MLADecodeLayer,
+    MLADeviceMetadataBuilder,
+)
+from vllm_ascend.attention.utils import is_dcp_enabled, is_k3_target, use_component_major_mla_pd_layout
 
 ROPE_DIM = 64
 LATENT_DIM = 512
@@ -42,9 +55,7 @@ def get_a3_mla_ops():
             return None
         raise
     except ImportError as exc:
-        from vllm_ascend.logger import init_logger_ascend
-
-        init_logger_ascend(__name__).warning_once(
+        logger.warning_once(
             "flash-attn-npu is installed but its native module failed to "
             "import (%s); falling back to the default MLA attention path. "
             "Rebuild flash-attn-npu against the installed torch-npu to "
@@ -91,49 +102,42 @@ class A3MLAConfig:
             raise ValueError("query capacity must be nonnegative")
 
 
-def is_k3_target(cfg) -> bool:
-    # Draft layers and the cache allocator may see different model configs.
-    target = getattr(cfg.speculative_config, "target_model_config", None) or cfg.model_config
-    return getattr(target, "architecture", None) == "KimiK3ForConditionalGeneration"
-
-
-def supports_a3_mla(
-    impl, *, is_a3: bool, is_draft: bool, supports_pd_layout: Callable[[Any], bool], dflash_draft_window: bool = False
-) -> bool:
-    """Static selection before cache allocation; no tensor-content reads."""
-    if not is_a3 or not is_draft:
-        return False
+def a3_mla_unsupported_reason(impl, *, is_draft: bool, dflash_draft_window: bool = False) -> str | None:
+    """Check the A3 operator contract before allocating KV. No device tensor reads."""
     cfg = impl.vllm_config
-    spec = cfg.speculative_config
-    if spec is None:
-        return False
+    method = getattr(cfg.speculative_config, "method", None)
     if impl.num_kv_heads != 1 or impl.kv_lora_rank != LATENT_DIM or impl.qk_rope_head_dim != ROPE_DIM:
-        return False
+        return "FA3 requires one latent KV head with 512 latent and 64 RoPE dimensions"
     if impl.fa_quant_layer or impl.dtype not in (torch.float16, torch.bfloat16):
-        return False
-    # Split DCP must understand the provider's separate Q/KV components and
-    # normalize empty local rows before merging their LSE contributions.
+        return "split-Q FA3 requires unquantized FP16 or BF16 attention"
     if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
-        return False
-    # The caller shares A5's component-major cache transfer gate. Keep this
-    # provider boundary independent of vLLM's cache/connector imports.
-    if impl.use_pcp or not supports_pd_layout(cfg):
-        return False
-    if spec.method == "dspark" and is_k3_target(cfg):
-        # K3 drafts use split Q/Qv and full history regardless of target PP.
-        if impl.sliding_window is not None or dflash_draft_window or not supports_a3_mla_window():
-            return False
-        # Auto sizing still has a placeholder until MLA resolves 128-token pages.
+        return "the DCP implementation cannot exchange split queries"
+
+    if not is_draft or impl.use_pcp:
+        return "A3 MLA requires a draft with replicated queries"
+    if not use_component_major_mla_pd_layout(cfg, impl=impl):
+        return "A3 draft KV transfer requires a compatible component-major layout"
+    if method == "dspark" and is_k3_target(cfg):
+        if impl.sliding_window is not None or dflash_draft_window:
+            return "K3 DSpark requires full attention"
+        if not supports_a3_mla_window():
+            return "split Q/Qv requires flash-attn-npu >= 0.5.1.post1"
+        # The cache manager resolves automatic sizing to 128-token kernel pages later.
         if getattr(cfg.cache_config, "user_specified_block_size", True) is False:
-            return True
-    elif cfg.model_config.hf_config.model_type != "kimi_k31" or cfg.parallel_config.pipeline_parallel_size != 1:
-        return False
-    elif spec.method == "dflash":
+            return None
+    elif (
+        getattr(cfg.model_config.hf_config, "model_type", None) != "kimi_k31"
+        or cfg.parallel_config.pipeline_parallel_size != 1
+    ):
+        return "outside the supported Kimi K3 and K3.1 draft scope"
+    elif method == "dflash":
         if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
-            return False
-    elif spec.method != "dspark":
-        return False
-    return cfg.cache_config.block_size > 0 and cfg.cache_config.block_size % PAGE_SIZE == 0
+            return "K3.1 DFlash requires a window-capable FA3 provider, a windowed layer and DCP1"
+    elif method != "dspark":
+        return "K3.1 draft FA3 is enabled only for DSpark and windowed DFlash"
+    if cfg.cache_config.block_size <= 0 or cfg.cache_config.block_size % PAGE_SIZE:
+        return "the KV block must be a positive multiple of the 128-token FA3 page"
+    return None
 
 
 @dataclass(frozen=True)
@@ -191,7 +195,7 @@ class A3MLAAdapter:
         return batch
 
     def build_metadata(self, cache_seqlens, cu_seqlens_q, seqused_q=None):
-        # FlashMLAMetadataBuilder zeros dummy-request lengths once per batch.
+        # MLADeviceMetadataBuilder zeros dummy-request lengths once per batch.
         # Both operators consume that same tensor; do not remask it per layer.
         batch = self._check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
         cfg = self.config
@@ -318,3 +322,103 @@ class A3MLAAdapter:
                 lse.masked_fill_(output_mask[None, :], -torch.inf)
         # Existing MLA V-up and DCP adaptation consume NTD output and NT LSE.
         return output.transpose(0, 1), lse
+
+
+class AscendFlashAttnV3MLABackend(AscendMLACommonBackend):
+    """A3 split-Q decode with the shared FIA prefill implementation."""
+
+    # TODO: Add A3 FA3 prefill independently of paged decode selection.
+    @staticmethod
+    def select_kernels(layer: MLADecodeLayer, *, draft: bool, dflash_draft_window: bool) -> MLADecodeKernels | None:
+        reason = a3_mla_unsupported_reason(
+            layer,
+            is_draft=draft,
+            dflash_draft_window=dflash_draft_window,
+        )
+        if reason is None:
+            ops = get_a3_mla_ops()
+            if ops is not None:
+                return MLADecodeKernels(ops, layer.sliding_window if dflash_draft_window else None)
+            reason = "flash_attn_npu_3 attention or scheduler operator is unavailable"
+        if not layer.fa_quant_layer:
+            logger.info_once("A3 MLA %s decode uses FIA: %s", "draft" if draft else "target", reason)
+        return None
+
+    @staticmethod
+    def get_name() -> str:
+        return "ASCEND_FLASH_ATTN_V3_MLA"
+
+    @classmethod
+    def is_mla(cls) -> bool:
+        return True
+
+    @staticmethod
+    def get_builder_cls():
+        return AscendFlashAttnV3MLADCPMetadataBuilder if is_dcp_enabled() else FA3MLAMetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return AscendFlashAttnV3MLADCPImpl if is_dcp_enabled() else FA3MLADecodeImpl
+
+
+class FA3MLAMetadataBuilder(AscendMLACommonMetadataBuilder):
+    use_a3_mla_sink = True
+
+    def _make_decode_state(self, impl, device, max_num_seqs) -> MLADeviceMetadataBuilder:
+        # Bind after Kimi has applied YaRN, before deriving the DCP history and current adapters.
+        kernels = impl.decode_kernels
+        config = A3MLAConfig(
+            impl.num_heads,
+            impl.scale,
+            dtype=impl.dtype,
+            mask_mode=FLASHMLA_BAND_MASK_MODE if kernels.window is not None else FLASHMLA_CAUSAL_MASK_MODE,
+            sliding_window=kernels.window,
+        )
+        return MLADeviceMetadataBuilder(
+            impl,
+            device,
+            max_num_seqs,
+            attn_mask=None,
+            adapter=A3MLAAdapter(config, *kernels.ops),
+            max_query_len=self.decode_threshold,
+        )
+
+
+class FA3MLADecodeImpl(AscendMLACommonImpl):
+    use_a3_mla_sink = True
+
+    def _init_decode_backend(self, **kwargs) -> None:
+        self.decode_kernels = kwargs["decode_kernels"]
+        self.fa_quant_layer = False
+        self.dtype = self.vllm_config.model_config.dtype
+
+    def _forward_external_flashmla(self, preprocessed, fused_cache, metadata):
+        flash = metadata.external_flashmla
+        assert flash is not None
+        inputs = flash.draft_window or flash
+        latent, _ = flash.adapter.attention(
+            (preprocessed.ql_nope, preprocessed.q_pe),
+            fused_cache,
+            block_table=inputs.block_table,
+            cache_seqlens=inputs.cache_lens,
+            cu_seqlens_q=inputs.cu,
+            seqused_q=inputs.used_q,
+            metadata=flash.schedule,
+            output_mask=flash.output_mask,
+            return_softmax_lse=False,
+        )
+        return self._v_up_proj(latent)
+
+
+# DCP owns rank-local lengths, history/current dispatch and LSE reduction.
+class AscendFlashAttnV3MLADCPMetadataBuilder(AscendMlaDCPMetadataBuilder, FA3MLAMetadataBuilder):
+    """Build the common device schedule using DCP metadata."""
+
+
+class AscendFlashAttnV3MLADCPImpl(AscendMlaDCPImpl, FA3MLADecodeImpl):
+    """Use split Q and Qv for both DCP attention calls."""
+
+
+# Preserve the names imported by existing model integrations.
+AscendFlashAttnV3MLAMetadataBuilder = FA3MLAMetadataBuilder
+AscendFlashAttnV3MLAImpl = FA3MLADecodeImpl

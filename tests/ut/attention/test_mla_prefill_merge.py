@@ -10,6 +10,8 @@ import torch
 
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as attention_utils
+from vllm_ascend.attention.flash_attention_v3_mla import FA3MLADecodeImpl
+from vllm_ascend.attention.flashmla import AscendFlashMLAImpl
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 
 GROUP_COUNTS = (1, 2, 15, 16, 17, 30, 31, 32, 33, 46, 64, 65)
@@ -52,6 +54,40 @@ def _prepare_update(lses, previous_anchor):
     if previous_anchor is not None:
         relative[0] = lses[0] + (previous_anchor - anchor)
     return tuple(relative), anchor
+
+
+class TestMLAPrefillImpl(unittest.TestCase):
+    def test_decode_backends_share_fia_prefill(self):
+        mask = torch.ones(1, 1, dtype=torch.bool)
+        metadata = SimpleNamespace(
+            actual_seq_lengths_q=[2],
+            attn_mask=mask,
+            chunked_context=SimpleNamespace(chunk_actual_seq_lengths_kv_list=[[1]]),
+        )
+        for impl, heads, padding, rope_dim in (
+            (FA3MLADecodeImpl, 2, 0, 64),
+            (AscendFlashMLAImpl, 3, 1, 64),
+            (mla_v1.FIADecodeImpl, 2, 0, 0),
+        ):
+            with self.subTest(decode=impl.__name__, heads=heads, rope_dim=rope_dim):
+                provider = impl.prefill_impl
+                q = torch.zeros(2, heads, 128, dtype=torch.float16)
+                rope = q.new_zeros(2, heads, rope_dim)
+                query = provider.prepare_query(q, rope, padding)
+                with patch.object(mla_v1, "torch_npu") as npu:
+                    fia = npu.npu_fused_infer_attention_score
+                    fia.return_value = (q, torch.zeros(heads, 2))
+                    for chunk, n in ((None, 2), (0, 1)):
+                        provider.run(query, q[:n], rope[:n], q[:n], metadata, 0.25, chunk)
+                        args, kwargs = fia.call_args
+                        self.assertTrue(all(x.dtype == torch.bfloat16 for x in args))
+                        self.assertEqual(args[0].shape[-1], 192 if padding else 128)
+                        self.assertEqual(args[1].shape[-1], args[0].shape[-1])
+                        self.assertEqual("query_rope" in kwargs, not padding and rope_dim > 0)
+                        self.assertEqual("key_rope" in kwargs, "query_rope" in kwargs)
+                        self.assertIs(kwargs["atten_mask"], mask if chunk is None else None)
+                        self.assertEqual(kwargs["sparse_mode"], 3 if chunk is None else 0)
+                        self.assertEqual(kwargs["actual_seq_lengths_kv"], [n])
 
 
 class TestMLAPrefillMerge(unittest.TestCase):

@@ -18,6 +18,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.base import TestBase
 from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.attention import backend_selector, flash_attention_v3_mla, flashmla, mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import (
     AscendMLAAttention,
@@ -333,11 +334,14 @@ def test_mxfp8_mla_fused_preprocess_owns_nz_conversion(
         ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=enable_mlapo),
         patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=fa_quant_layer),
-        patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=fa_quant_layer),
         patch("vllm_ascend.utils._should_trans_nz", return_value=True),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone()) as cast,
     ):
-        impl = AscendMLAImpl(
+        impl_cls = flashmla.AscendFlashMLAImpl if fa_quant_layer else AscendMLAImpl
+        impl = impl_cls(
+            decode_kernels=mla_v1.MLADecodeKernels((MagicMock(), MagicMock()), quantized=True)
+            if fa_quant_layer
+            else None,
             num_heads=2,
             head_size=64,
             scale=1.0,
@@ -1260,6 +1264,7 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         self.mock_vllm_config.parallel_config.decode_context_parallel_size = 1
         self.mock_vllm_config.speculative_config = None
         static_forward_context = self.mock_vllm_config.compilation_config.static_forward_context
+        static_forward_context.__getitem__.return_value.impl.use_flashmla = False
         static_forward_context.__getitem__.return_value.impl.rope_metadata_source = None
         static_forward_context.__getitem__.return_value.impl.model_rotary = None
         self.mock_device = torch.device("cpu")
@@ -1315,6 +1320,59 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
         )
         self.assertEqual(pcp_builder.pcp_size, 2)
         self.assertIs(pcp_builder.metadata_cls, AscendMLAMetadata)
+
+    def test_external_decode_groups_use_final_layer_parameters(self):
+        from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+
+        config = self.mock_vllm_config
+        builder = flash_attention_v3_mla.AscendFlashAttnV3MLAMetadataBuilder
+        spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+        context = config.compilation_config.static_forward_context = {}
+        ops = (MagicMock(), MagicMock())
+        for name in ("a", "b"):
+            layer = AscendMLAAttention.__new__(AscendMLAAttention)
+            torch.nn.Module.__init__(layer)
+            layer.impl = SimpleNamespace(
+                vllm_config=config,
+                num_heads=8,
+                scale=0.25,
+                dtype=spec.dtype,
+                use_mla_rope=True,
+                use_a3_mla_sink=True,
+                use_quant_flashmla=False,
+                sliding_window=256,
+                decode_kernels=mla_v1.MLADecodeKernels(ops, 256),
+            )
+            layer.non_causal_multi_token_decode = False
+            layer.is_draft_layer = True
+            context[name] = layer
+
+        def layer_spec(name):
+            return context[name].get_kv_cache_spec(config).copy_with_new_block_size(128)
+
+        with (
+            patch.object(MLAAttention, "get_kv_cache_config", return_value=FullAttentionManager.layer_config(spec)),
+            patch.object(AscendMLAAttention, "_get_ascend_cache_layout", return_value=spec),
+        ):
+            shared = layer_spec("a")
+            self.assertEqual(shared, layer_spec("b"))
+            state = builder(shared, ["a", "b"], config, self.mock_device).flashmla_state
+            self.assertEqual(state.current_adapter.config.sliding_window, 256)
+            # A change after grouping must also be caught before sharing the adapter.
+            for attr, value in (
+                ("scale", 0.5),
+                ("num_heads", 16),
+                ("use_quant_flashmla", True),
+                ("use_mla_rope", False),
+                ("sliding_window", 512),
+                ("decode_kernels", mla_v1.MLADecodeKernels(ops, 512)),
+            ):
+                with self.subTest(attr=attr), patch.object(context["b"].impl, attr, value):
+                    changed = layer_spec("b")
+                    self.assertNotEqual(shared, changed)
+                    self.assertEqual(shared.page_size_bytes, changed.page_size_bytes)
+                    with self.assertRaisesRegex(ValueError, "a and b"):
+                        builder(shared, ["a", "b"], config, self.mock_device)
 
     @patch("vllm_ascend.attention.mla_v1.get_cos_and_sin_mla")
     @patch("vllm_ascend.attention.mla_v1.torch.zeros", wraps=torch.zeros)
@@ -1494,6 +1552,24 @@ class TestAscendMLAMetadataBuilderBuild(TestBase):
             self.assertEqual(metadata.num_prefills, 0)
             self.assertEqual(metadata.prefill.pcp_local_num_input_tokens, 4)
             self.assertEqual(metadata.prefill.input_positions.tolist(), [3])
+            # FA3 must also keep this rank in the prefill KV gather. Its
+            # three decode queries must not consume the padded fourth row.
+            with patch.object(builder, "flashmla_state", MagicMock()) as state:
+                state.build.return_value = SimpleNamespace(
+                    slots=torch.arange(3),
+                    positions=torch.arange(3),
+                    block_table=torch.zeros(3, 1),
+                    cache_lens=torch.tensor([4, 5, 6]),
+                    cos=None,
+                    sin=None,
+                )
+                metadata = builder.build(0, common_attn_metadata)
+                self.assertTrue(metadata.pcp_idle_prefill)
+                self.assertTrue(state.build.call_args.args[3])
+                self.assertEqual(metadata.num_decode_tokens, 3)
+                self.assertIs(metadata.slot_mapping, common_attn_metadata.slot_mapping)
+                self.assertEqual(metadata.prefill.pcp_local_num_input_tokens, 4)
+                self.assertEqual(metadata.prefill.input_positions.tolist(), [3])
             global_batch.prefill_runs_as_decode_np = global_batch.is_prefilling_np
             metadata = builder.build(0, common_attn_metadata)
             self.assertFalse(metadata.pcp_idle_prefill)
@@ -1930,7 +2006,6 @@ class TestAscendMLAImpl(TestBase):
         with (
             patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=config),
             patch("vllm_ascend.attention.mla_v1.enable_fa_quant", return_value=True) as fa_quant,
-            patch.object(AscendMLAImpl, "_can_use_quant_flashmla", return_value=False) as supported,
         ):
             for tag in ("backbone", "dspark_head"):
                 with (
@@ -1939,10 +2014,6 @@ class TestAscendMLAImpl(TestBase):
                     self.assertRaisesRegex(ValueError, "require QuantFlashMLA"),
                 ):
                     self._rebuild_impl()
-            supported.return_value = True
-            with set_model_tag("dspark_head"):
-                self.assertTrue(self._rebuild_impl().use_flashmla)
-            supported.return_value = False
             fa_quant.return_value = False
             self.assertFalse(self._rebuild_impl().use_quant_flashmla)
 
@@ -3483,6 +3554,20 @@ def test_split_fused_qkv_lora_peels_kimi_output_gate():
     torch.testing.assert_close(gate, qkv_lora[:, 9:])
 
 
+def _select_mla_decode(config, name="model.layers.0.self_attn.attn", *, recipe=None, window=None):
+    return backend_selector.select_mla_decode_backend(
+        config,
+        layer_name=name,
+        num_heads=8,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cache_config=config.cache_config,
+        quant_config=recipe,
+        sliding_window=window,
+        dflash_draft_window=config.speculative_config.method == "dflash" and window is not None,
+    )
+
+
 @pytest.mark.parametrize(
     ("model_tag", "expected_use_pcp", "kimi_a3"),
     [
@@ -3549,12 +3634,18 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=vllm_config),
         patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
         patch("vllm_ascend.attention.utils.get_ascend_device_type", return_value=AscendDeviceType.A3),
-        patch("vllm_ascend.attention.mla_v1.get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
+        patch("vllm_ascend.device.device_config.get_ascend_device_type", return_value=AscendDeviceType.A3),
+        patch.object(flash_attention_v3_mla, "get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
+        patch("vllm.v1.attention.selector.get_attn_backend", return_value=AscendMLABackend),
+        patch.object(flash_attention_v3_mla, "is_dcp_enabled", return_value=not kimi_a3),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),
     ):
-        impl = AscendMLAImpl(
+        backend, kernels = _select_mla_decode(vllm_config)
+        assert (backend is flash_attention_v3_mla.AscendFlashAttnV3MLABackend) is kimi_a3
+        impl_cls = backend.get_impl_cls() if backend is not None else AscendMLAImpl
+        impl = impl_cls(
+            decode_kernels=kernels,
             num_heads=8,
             head_size=576,
             scale=1.0,
@@ -3635,3 +3726,128 @@ def test_mla_runtime_pcp_paths_follow_metadata_layout() -> None:
     assert dcp_impl.get_context_block_table(metadata) is local_table
     metadata.pcp_partitioned = True
     assert dcp_impl.get_context_block_table(metadata) is global_table
+
+
+def test_fp8_skip_layers_override_the_dspark_recipe(monkeypatch):
+    from vllm_ascend.quantization import utils as quant_utils
+    from vllm_ascend.quantization.configs import modelslim_config
+
+    recipe = modelslim_config.AscendModelSlimConfig(
+        {
+            "fa_quant_type": "FAKQuant",
+            "model.layers.3.self_attn.fa_k.scale": "FAQuant",
+            "model.layers.4.self_attn.fa_k.scale": "FAQuant",
+        }
+    )
+    draft = SimpleNamespace(use_mla=True, hf_config=SimpleNamespace(model_type="k3_dspark"))
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16, runner_type="generate"),
+        speculative_config=SimpleNamespace(method="dspark", draft_model_config=draft, kv_cache_dtype="fp8"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        cache_config=SimpleNamespace(cache_dtype="fp8", kv_cache_dtype_skip_layers=["3"]),
+        kv_transfer_config=None,
+    )
+    monkeypatch.setattr(backends, "model_tag", "dspark_head")
+    monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: AscendDeviceType.A5)
+    for module in (flashmla, quant_utils, modelslim_config):
+        monkeypatch.setattr(module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    platform = MagicMock(return_value=AscendMLABackend)
+    monkeypatch.setattr("vllm.v1.attention.selector.get_attn_backend", platform)
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: (MagicMock(), MagicMock()))
+    monkeypatch.setattr(flashmla, "get_quant_flashmla_ops", lambda: (MagicMock(), MagicMock()))
+    for index, dtype in ((3, "auto"), (4, "fp8")):
+        name = f"model.layers.{index}.self_attn.attn"
+        assert recipe.enabling_fa_quant(cfg, name)
+        backend, kernels = _select_mla_decode(cfg, name, recipe=recipe)
+        assert platform.call_args.args[2] == dtype
+        assert backend is flashmla.AscendFlashMLABackend
+        assert kernels.quantized is (index == 4)
+    assert cfg.cache_config.cache_dtype == "fp8"
+
+    monkeypatch.setattr(flashmla, "get_quant_flashmla_ops", lambda: None)
+    with pytest.raises(ValueError, match="require QuantFlashMLA"):
+        _select_mla_decode(cfg, "model.layers.4.self_attn.attn", recipe=recipe)
+
+    # If the floating operator is missing, initializing FIA must honor the same skip.
+    monkeypatch.setattr(flashmla, "get_flashmla_ops", lambda: None)
+    name = "model.layers.3.self_attn.attn"
+    assert _select_mla_decode(cfg, name, recipe=recipe) == (None, None)
+    impl = SimpleNamespace(vllm_config=cfg, layer_name=name, kv_cache_dtype="auto", _is_k3_dspark_draft=True)
+    AscendMLAImpl._init_decode_backend(impl, layer_quant_config=recipe)
+    assert not impl.fa_quant_layer and impl.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize(
+    "architecture,method,window,dcp",
+    [
+        ("KimiK3ForConditionalGeneration", "dspark", None, 8),
+        ("KimiK31ForConditionalGeneration", "dflash", 512, 1),
+    ],
+)
+def test_a3_fa3_only_for_draft(monkeypatch, architecture, method, window, dcp):
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            hf_config=SimpleNamespace(model_type="kimi_k31" if method == "dflash" else "kimi_k3"),
+            dtype=torch.bfloat16,
+        ),
+        speculative_config=SimpleNamespace(method=method),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=dcp
+        ),
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto", kv_cache_dtype_skip_layers=[]),
+        kv_transfer_config=None,
+    )
+    loader = MagicMock(return_value=(MagicMock(), MagicMock()))
+    platform = MagicMock(return_value=AscendMLABackend)
+    monkeypatch.setattr("vllm_ascend.device.device_config.get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setattr("vllm.v1.attention.selector.get_attn_backend", platform)
+    monkeypatch.setattr(flash_attention_v3_mla, "get_a3_mla_ops", loader)
+    monkeypatch.setattr(flash_attention_v3_mla, "version", lambda _: "0.6.0.post2")
+    monkeypatch.setattr(backends, "model_tag", "backbone")
+    assert _select_mla_decode(cfg) == (None, None)
+    loader.assert_not_called()
+    with set_model_tag(f"{method}_head"):
+        backend, kernels = _select_mla_decode(cfg, window=window)
+        assert backend is flash_attention_v3_mla.AscendFlashAttnV3MLABackend
+        assert kernels.window == window
+        platform.return_value = object()
+        assert _select_mla_decode(cfg, window=window) == (None, None)
+        loader.assert_called_once()
+
+
+@pytest.mark.parametrize("dcp", [False, True])
+@pytest.mark.parametrize(
+    "backend", [flash_attention_v3_mla.AscendFlashAttnV3MLABackend, flashmla.AscendFlashMLABackend]
+)
+def test_decode_never_switches_to_fia_after_selection(monkeypatch, backend, dcp):
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl, AscendMlaDCPMetadataBuilder
+
+    cfg = SimpleNamespace(parallel_config=SimpleNamespace(decode_context_parallel_size=8 if dcp else 1))
+    monkeypatch.setattr("vllm_ascend.attention.utils.get_current_vllm_config", lambda: cfg)
+    impl_cls = backend.get_impl_cls()
+    assert issubclass(impl_cls, AscendMlaDCPImpl) is dcp
+    assert issubclass(backend.get_builder_cls(), AscendMlaDCPMetadataBuilder) is dcp
+    impl = impl_cls.__new__(impl_cls)
+    impl.num_heads = impl.v_head_dim = impl.kv_lora_rank = 1
+    impl.use_pcp = impl.fa_quant_layer = impl.enable_mlapo = False
+    impl._decode_requires_current_kv = impl._prefill_requires_current_kv = lambda _: False
+    impl._uses_strided_kv_adapter = lambda: False
+    impl._cache_requires_prolog_v3_writer = lambda _: False
+    impl._mla_preprocess = lambda *_: (object(), None, None)
+    impl._forward_decode = MagicMock()
+    impl._forward_external_flashmla = MagicMock(return_value=torch.full((1, 1), 2.0))
+    impl.o_proj = lambda x: (x,)
+    monkeypatch.setattr(mla_v1, "_EXTRA_CTX", SimpleNamespace(num_tokens=1))
+    monkeypatch.setattr(mla_v1, "maybe_save_kv_layer_to_connector", MagicMock())
+    metadata = SimpleNamespace(
+        num_actual_tokens=1, num_decodes=1, num_prefills=0, num_decode_tokens=1, external_flashmla=None
+    )
+    cache = torch.empty(1, 128, 1, 2) if impl.use_flashmla else (torch.empty(1, 128, 1, 1),) * 2
+    args = ("layer", torch.ones(1, 1), cache, metadata, torch.empty(1, 1))
+    with pytest.raises(RuntimeError, match="requires device metadata"):
+        impl.forward(*args)
+    metadata.external_flashmla = object()
+    assert impl.forward(*args).item() == 2
+    assert impl._forward_external_flashmla.call_args.args[1] is cache
+    impl._forward_decode.assert_not_called()

@@ -825,6 +825,14 @@ def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp
         get_layers.assert_not_called()
 
 
+def test_split_mla_cache_uses_layer_dtype_with_global_fp8(monkeypatch):
+    config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="fp8"))
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: True)
+    for dtype in (torch.bfloat16, torch.float16, torch.float8_e4m3fn):
+        spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=dtype)
+        assert attn_utils._uses_quantized_cache_components(config, spec) is (dtype == torch.float8_e4m3fn)
+
+
 def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeypatch):
     layer_name = "draft.model.layers.0.self_attn.attn"
     target_config = SimpleNamespace(kv_transfer_config=None, sparse=True)

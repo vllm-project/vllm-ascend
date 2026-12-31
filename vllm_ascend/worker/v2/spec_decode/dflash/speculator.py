@@ -23,8 +23,7 @@ from vllm.v1.worker.utils import groups_with_metadata_builders
 from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
-from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLACommonBackend, AscendMLACommonImpl, MLADeviceMetadataBuilder
 from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dflash_inputs_triton
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -37,12 +36,12 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
     """Return the draft architecture and whether all MLA groups use FlashMLA or the A3 sink."""
     backend = _get_graph_update_backend(attn_groups)
-    if issubclass(backend, AscendMLABackend):
+    if issubclass(backend, AscendMLACommonBackend):
         builders = [
             group.get_metadata_builder(0)
             for groups in attn_groups
             for group in groups_with_metadata_builders(groups)
-            if issubclass(group.backend, AscendMLABackend)
+            if issubclass(group.backend, AscendMLACommonBackend)
         ]
         use_a3 = all(getattr(builder, "use_a3_mla_sink", False) for builder in builders)
         use_flashmla = all(
@@ -115,7 +114,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
 
     use_a3_mla_sink: bool = False
     _windowed_fia_layers: tuple[str, ...] = ()
-    _windowed_flashmla_builders: tuple[FlashMLAMetadataBuilder, ...] = ()
+    _windowed_flashmla_builders: tuple[MLADeviceMetadataBuilder, ...] = ()
 
     if not vllm_version_is("0.33.0"):
 
@@ -296,7 +295,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 layer = attn_layers[layer_name]
                 attn_backends[layer_name] = layer.get_attn_backend()
                 impl = getattr(layer, "impl", None)
-                if layer_name not in draft_causal or not isinstance(impl, AscendMLAImpl) or impl.sliding_window is None:
+                if (
+                    layer_name not in draft_causal
+                    or not isinstance(impl, AscendMLACommonImpl)
+                    or impl.sliding_window is None
+                ):
                     continue
                 if not draft_causal[layer_name]:
                     raise ValueError(f"Windowed MLA draft layers must be causal (layer {layer_name}).")

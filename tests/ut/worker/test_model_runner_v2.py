@@ -38,6 +38,8 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
+from vllm_ascend.attention.flash_attention_v3_mla import AscendFlashAttnV3MLABackend
+from vllm_ascend.attention.flashmla import AscendFlashMLABackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.mxfp_v_scale import (
     MXFPVScale,
@@ -255,6 +257,25 @@ def _make_batch_state(
         prefill_runs_as_decode_np=prefill_runs_as_decode,
         decode_graph_eligible=bool((prefill_runs_as_decode | ~is_prefilling).all()),
     )
+
+
+@pytest.mark.parametrize(
+    "backend,expected",
+    [
+        (AscendAttentionBackend, True),
+        (AscendMLABackend, True),
+        (AscendFlashAttnV3MLABackend, True),
+        (AscendFlashMLABackend, True),
+        (AscendFlashAttentionBackend, False),
+    ],
+)
+def test_adaptive_verification_preserves_target_mla_boundaries(backend, expected):
+    runner = _make_runner()
+    group = SimpleNamespace(backend=backend, layer_names=["draft.0"])
+    runner.attn_groups = [[group]]
+    assert not runner._needs_adaptive_fia_padding({"draft.0"})
+    group.layer_names.append("target.0")
+    assert runner._needs_adaptive_fia_padding({"draft.0"}) is expected
 
 
 @pytest.mark.parametrize(
@@ -3285,13 +3306,22 @@ def _kimi_dflash_device_length_runner(draft_backend=AscendMLABackend, dcp_size=1
     return runner, output, batch
 
 
-@pytest.mark.parametrize("draft_backend", [AscendMLABackend, AscendFlashAttentionBackend])
+@pytest.mark.parametrize(
+    "draft_backend", [AscendMLABackend, AscendFlashAttnV3MLABackend, AscendFlashMLABackend, AscendFlashAttentionBackend]
+)
 @pytest.mark.parametrize("dcp_size", [1, 2])
 def test_kimi_dflash2_device_lengths_skip_cpu_sync(draft_backend, dcp_size):
     runner, _, _ = _kimi_dflash_device_length_runner(draft_backend, dcp_size)
     assert runner._can_skip_spec_cpu_length_sync() is False
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is True
+    if draft_backend in (AscendFlashAttnV3MLABackend, AscendFlashMLABackend):
+        runner.speculator.attn_backends["full"] = AscendMLABackend
+        runner.initialize_spec_cpu_length_sync()
+        assert runner._can_skip_spec_cpu_length_sync() is True
+        runner.speculator.attn_backends["full"] = AscendFlashAttentionBackend
+        runner.initialize_spec_cpu_length_sync()
+        assert runner._can_skip_spec_cpu_length_sync() is False
     runner.speculator.attn_backends = {}
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is False

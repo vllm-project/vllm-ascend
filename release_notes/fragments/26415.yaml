@@ -1,0 +1,8 @@
+pr: 26415
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend A5, Kimi DSpark with FP8 KV cache no longer rejects supported
+      query head counts when prefill and decode context parallelism are combined.
+      MLA layers listed in `--kv-cache-dtype-skip-layers` keep floating-point
+      KV even when the quantization recipe includes them.

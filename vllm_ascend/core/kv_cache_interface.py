@@ -234,6 +234,18 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     return connector == "MooncakePullConnector"
 
 
+@dataclass(frozen=True)
+class MLADecodeParams:
+    """Per-layer values shared by a single FA3 or FlashMLA decode adapter."""
+
+    num_heads: int
+    scale: float
+    window: int | None
+    sliding_window: int | None
+    quantized: bool
+    use_rope: bool
+
+
 @dataclass(frozen=True, kw_only=True)
 class AscendMLAAttentionSpec(MLAAttentionSpec):
     """MLA cache spec with Ascend-specific layout metadata.
@@ -253,7 +265,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
-    # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
+    # vLLM groups metadata by backend, per-layer spec and Q heads. Include
+    # late-bound YaRN scales and windows even with a full-context KV manager.
+    mla_decode_params: MLADecodeParams | None = None
     mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
     # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
     # False keeps components within a page or interleaves them per token.

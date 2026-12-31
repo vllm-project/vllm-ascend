@@ -168,6 +168,8 @@ def make_forward(path, batch, wait):
         qk_head_dim=4,
         use_output_gate=False,
         fa_quant_layer=False,
+        use_a3_mla_sink=False,
+        use_flashmla=False,
         enable_mlapo=path == "fused",
         use_mla_rope=True,
         use_pcp=False,
@@ -202,7 +204,7 @@ def make_forward(path, batch, wait):
         o_proj=lambda x, **_kwargs: (x,),
     )
     for name in ("forward", "_mla_preprocess", "mla_preprocess_prolog_v3", "_unpack_prolog_decode_q"):
-        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLACommonImpl"), impl))
     return impl, metadata, cache, writes, scope
 
 
@@ -419,7 +421,7 @@ def test_decode_attention_runs_for_speculative_and_regular_paths(speculative):
         causal=True,
         decode=SimpleNamespace(block_table=None, seq_lens_list=[4], actual_seq_lengths_q=[4], attn_mask=None),
     )
-    decode = load(MLA, "_forward_decode", scope, "AscendMLAImpl")
+    decode = load(MLA, "_forward_decode", scope, "FIADecodeImpl")
     decode(impl, result, 128, metadata)
     assert attention_calls == [True]
 
