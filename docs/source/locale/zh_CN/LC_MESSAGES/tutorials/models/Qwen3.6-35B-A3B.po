@@ -1821,3 +1821,18 @@ msgstr ""
 "- **A3：** 在四个独立终端中运行 `bash run_p_pool.sh 0`、`bash run_p_pool.sh 1`、`bash run_d_pool.sh 0` 和 `bash run_d_pool.sh 1`。如果你已将池化片段直接应用到 `run_p.sh` 和 `run_d.sh`，请使用这些文件名并传入相同参数。\n"
 "    - **A2：** 先启动 MetaService，然后在四个独立终端中运行 `bash run_p_pool.sh 0` 到 `bash run_p_pool.sh 3`，最后在第五个终端中运行 `bash run_d_pool.sh`。这五个进程共享一个容器和一个网络命名空间。先启动 Prefill 可保证池提供程序注册的确定性，并让 Decode worker 能找到已填充的缓存池。\n"
 "    - **950DT：** 在 Prefill 容器中运行 `bash run_p.sh`，在 Decode 容器中运行 `bash run_d.sh`。"
+
+msgid "Use the A2 container from [Section 5.2](#52-a2-series), but expose six devices instead of the three that the single-P example uses: start the container with `ASCEND_VISIBLE_DEVICES=0,1,2,3,4,5` so that Prefill 0 to Prefill 3 can run on devices 0 to 3 and Decode on devices 4 and 5. Reserve host DRAM for the pool, and keep `/etc/hccn.conf` and `/usr/local/Ascend/driver` available inside the container so that MemFabric can initialize."
+msgstr "使用[第 5.2 节](#52-a2-series)中的 A2 容器，但暴露六个设备而不是单个 P 示例所用的三个：启动容器时使用 `ASCEND_VISIBLE_DEVICES=0,1,2,3,4,5`，这样 Prefill 0 到 Prefill 3 可以运行在设备 0 到 3 上，Decode 运行在设备 4 和 5 上。为缓存池预留主机 DRAM，并确保容器内可以访问 `/etc/hccn.conf` 和 `/usr/local/Ascend/driver`，以便 MemFabric 能够初始化。"
+
+msgid "2. Follow the proxy and functional verification steps in the [A3 tab](#52-a3-proxy-and-functional-verification) or the [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. For A2, start the same script with the four Prefill endpoints and the Decode endpoint of this example:"
+msgstr "2. 按照第 5.2 节中 [A3 选项卡](#52-a3-proxy-and-functional-verification)或 950DT 选项卡的 proxy 与功能验证步骤操作。对 A2，用本示例的四个 Prefill 端点和 Decode 端点启动同一个脚本："
+
+msgid ""
+"The proxy command in the A2 tab of Section 5.2 sends Decode to port `30070` and registers only one Prefill, so it does not match this 4P1D layout. Check all five HTTP endpoints (`30080`, `30180`, `30280`, `30380`, and `30570`) before starting the proxy, and confirm that a short request returns generated text and that the P and D logs show a successful Mooncake KV transfer.\n"
+"3. Send a long prompt through the proxy to model `qwen3.6-35b` on A3 or `qwen3.6` on 950DT. After Prefill saves the prefix to MemCache, send another request with the same token prefix and a different suffix.\n"
+"4. Use Prefill logs or metrics to correlate the repeat request with external cache lookup and load activity. Confirm that the proxy returns a valid response. A faster repeat request can also result from a local prefix-cache hit, so use external cache logs or metrics to confirm Memcache reuse."
+msgstr ""
+"第 5.2 节 A2 选项卡中的 proxy 命令把 Decode 指向端口 `30070` 且只注册了一个 Prefill，因此与本 4P1D 布局不匹配。启动 proxy 前先检查全部五个 HTTP 端点（`30080`、`30180`、`30280`、`30380` 和 `30570`），并确认一个短请求返回生成的文本、P 和 D 的日志显示 Mooncake KV 传输成功。\n"
+"3. 通过 proxy 向 A3 上的 `qwen3.6-35b` 或 950DT 上的 `qwen3.6` 模型发送一个长提示。在 Prefill 把前缀保存到 MemCache 后，用相同的 token 前缀和不同的后缀再发一次请求。\n"
+"4. 用 Prefill 日志或指标关联重复请求与外部缓存查找及加载活动。确认 proxy 返回有效响应。更快的重复请求也可能来自本地前缀缓存命中，因此要用外部缓存日志或指标确认 Memcache 复用。"

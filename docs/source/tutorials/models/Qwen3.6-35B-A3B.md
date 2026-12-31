@@ -1877,7 +1877,7 @@ export PYTHONHASHSEED=0
 
     ##### Prepare the A2 container
 
-    Use the A2 container from [Section 5.2](#52-a2-series) and reserve host DRAM for the pool. Keep `/etc/hccn.conf` and `/usr/local/Ascend/driver` available inside the container so that MemFabric can initialize.
+    Use the A2 container from [Section 5.2](#52-a2-series), but expose six devices instead of the three that the single-P example uses: start the container with `ASCEND_VISIBLE_DEVICES=0,1,2,3,4,5` so that Prefill 0 to Prefill 3 can run on devices 0 to 3 and Decode on devices 4 and 5. Reserve host DRAM for the pool, and keep `/etc/hccn.conf` and `/usr/local/Ascend/driver` available inside the container so that MemFabric can initialize.
 
     A2 uses `device_rdma` over RoCE, not `device_sdma` or `device_urma`. Confirm that the RoCE ports used by the workers are active:
 
@@ -2300,7 +2300,19 @@ export PYTHONHASHSEED=0
 
     Verify LocalService registration and DRAM capacity in the Memcache logs or at the configured MetaService metrics endpoint.
 
-2. Follow the proxy and functional verification steps in the [A3 tab](#52-a3-proxy-and-functional-verification) or the [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. Wait for all four A3 HTTP endpoints or both 950DT HTTP endpoints to respond before starting the proxy. Check that a short request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
+2. Follow the proxy and functional verification steps in the [A3 tab](#52-a3-proxy-and-functional-verification) or the [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. For A2, start the same script with the four Prefill endpoints and the Decode endpoint of this example:
+
+    ```bash
+    python3 load_balance_proxy_server_example.py \
+      --prefiller-hosts "$LOCAL_SERVICE_IP" "$LOCAL_SERVICE_IP" "$LOCAL_SERVICE_IP" "$LOCAL_SERVICE_IP" \
+      --prefiller-ports 30080 30180 30280 30380 \
+      --decoder-hosts "$LOCAL_SERVICE_IP" \
+      --decoder-ports 30570 \
+      --host "$LOCAL_SERVICE_IP" \
+      --port 8000
+    ```
+
+    The proxy command in the A2 tab of Section 5.2 sends Decode to port `30070` and registers only one Prefill, so it does not match this 4P1D layout. Check all five HTTP endpoints (`30080`, `30180`, `30280`, `30380`, and `30570`) before starting the proxy, and confirm that a short request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
 3. Send a long prompt through the proxy to model `qwen3.6-35b` on A3 or `qwen3.6` on 950DT. After Prefill saves the prefix to MemCache, send another request with the same token prefix and a different suffix.
 4. Use Prefill logs or metrics to correlate the repeat request with external cache lookup and load activity. Confirm that the proxy returns a valid response. A faster repeat request can also result from a local prefix-cache hit, so use external cache logs or metrics to confirm Memcache reuse.
 
