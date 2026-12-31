@@ -79,7 +79,8 @@ class NodeInfo:
     def devices_per_rank(self) -> int:
         base = self.tp_size * self.cp_size * self.sp_size
         if self.nnodes > 1:
-            return base
+            local_pp = max(1, (self.pp_size + self.nnodes - 1) // self.nnodes)
+            return base * local_pp
         return base * self.pp_size
 
     @property

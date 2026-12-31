@@ -378,6 +378,323 @@ class TestNightlyPDRecipe(unittest.TestCase):
         assigned_four, _ = comm_resource_signature({"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"})
         self.assertEqual(assigned_four, ("0", "1", "2", "3"))
 
+    def test_pd_recipe_strips_served_model_name(self) -> None:
+        self.render["prefill"]["node_commands"][0]["argv"].extend(
+            ["--served-model-name", "chat", "chat-v2", "--enforce-eager"]
+        )
+        self.render["decode"]["node_commands"][0]["argv"].append("--served-model-name=dsv41")
+        result = nightly_recipe.apply_render(self.config, self.render)
+        for template in result["templates"]:
+            for forbidden in ("--served-model-name", "chat", "chat-v2", "dsv41"):
+                self.assertNotIn(forbidden, template["server_cmd_template"])
+        self.assertIn("--enforce-eager", result["templates"][0]["server_cmd_template"])
+
+    def _mpnd_config(
+        self,
+        num_p: int,
+        num_d: int,
+        *,
+        npu_per_node: int = 8,
+        rpc_ports: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        total = num_p + num_d
+        configs = [{"node_index": i} for i in range(total)]
+        if rpc_ports is not None:
+            for i in range(total):
+                configs[i]["dp_rpc_port"] = rpc_ports[0 if i < num_p else 1]
+        return {
+            **self.config,
+            "num_nodes": total,
+            "npu_per_node": npu_per_node,
+            "routing": {
+                "type": "disaggregated_prefill",
+                "groups": {"prefiller": list(range(num_p)), "decoder": list(range(num_p, total))},
+            },
+            "config": configs,
+            "templates": [{"node_index": i, "envs": {}} for i in range(total)],
+        }
+
+    @staticmethod
+    def _pd_cmd(role: str, node_rank: int, extra_args: list[str]) -> dict[str, Any]:
+        self_var = f"${role.upper()}_NODE_{node_rank + 1}"
+        return {
+            "node_rank": node_rank,
+            "argv": ["vllm", "serve", "org/checkpoint", "--host", "0.0.0.0", *extra_args],
+            "env": {"HCCL_IF_IP": self_var, "VLLM_HOST_IP": self_var, "HCCL_SOCKET_IFNAME": "$IFACE_NAME"},
+        }
+
+    def test_pd_recipe_supports_mpnd_dp_modes_and_rejects_bad_topology(self) -> None:
+        def dp_args(addr: str, dp_size: int, start_rank: int) -> list[str]:
+            return [
+                "--served-model-name",
+                "alias",
+                "--port",
+                "7100",
+                "--tensor-parallel-size",
+                "1",
+                "--data-parallel-size",
+                str(dp_size),
+                "--data-parallel-size-local",
+                "8",
+                "--data-parallel-start-rank",
+                str(start_rank),
+                "--data-parallel-address",
+                addr,
+                "--data-parallel-rpc-port",
+                "12321",
+                "--data-parallel-multi-port-external-lb",
+            ]
+
+        for mode, shared, dp_size, starts in (
+            ("shared_dp", True, 16, (0, 8)),
+            ("independent", False, 8, (0, 0)),
+        ):
+            with self.subTest(mode=mode):
+                cfg = self._mpnd_config(2, 2, npu_per_node=8)
+                render = {
+                    **self.render,
+                    "prefill": {
+                        "nodes": 2,
+                        "node_commands": [
+                            self._pd_cmd(
+                                "prefill",
+                                r,
+                                dp_args("$PREFILL_NODE_1" if shared else f"$PREFILL_NODE_{r + 1}", dp_size, starts[r]),
+                            )
+                            for r in range(2)
+                        ],
+                    },
+                    "decode": {
+                        "nodes": 2,
+                        "node_commands": [
+                            self._pd_cmd(
+                                "decode",
+                                r,
+                                dp_args("$DECODE_NODE_1" if shared else f"$DECODE_NODE_{r + 1}", dp_size, starts[r]),
+                            )
+                            for r in range(2)
+                        ],
+                    },
+                }
+                effective = nightly_recipe.apply_render(cfg, render)
+                self.assertEqual([n["dp_rank_start"] for n in effective["config"]], [*starts, *starts])
+                expected_addrs = (
+                    ["${NODE_0_IP}", "${NODE_0_IP}", "${NODE_2_IP}", "${NODE_2_IP}"]
+                    if mode == "shared_dp"
+                    else ["${NODE_0_IP}", "${NODE_1_IP}", "${NODE_2_IP}", "${NODE_3_IP}"]
+                )
+                self.assertEqual([n["dp_address"] for n in effective["config"]], expected_addrs)
+                for template in effective["templates"]:
+                    self.assertNotIn("--served-model-name", template["server_cmd_template"])
+
+                banner = StringIO()
+                with redirect_stdout(banner):
+                    nightly_recipe.print_pd_recipe_banner(effective)
+                self.assertTrue(all(f"(node {i}):" in banner.getvalue() for i in range(4)))
+
+                with TemporaryDirectory() as directory:
+                    path = Path(directory) / "case_2p2d.yaml"
+                    path.write_text(yaml.safe_dump(effective), encoding="utf-8")
+                    loaded = ExternalDPConfigLoader.from_yaml(
+                        str(path), cluster_ips=[f"192.0.2.{10 + i}" for i in range(4)]
+                    )
+                    proxy = runtime.build_proxy_server_cmd(loaded, RankResolver(loaded).resolve())
+                    self.assertIn("192.0.2.11", proxy)
+                    self.assertIn("192.0.2.13", proxy)
+
+        # Asymmetric 2P1D succeeds; node count mismatch and duplicate node_rank fail.
+        cfg_2p1d = self._mpnd_config(2, 1, npu_per_node=16)
+        p0 = self.render["prefill"]["node_commands"][0]
+        p1 = {
+            "node_rank": 1,
+            "argv": [a.replace("$PREFILL_NODE_1", "$PREFILL_NODE_2") for a in p0["argv"]],
+            "env": dict(p0["env"]),
+        }
+        self.assertEqual(
+            nightly_recipe.apply_render(cfg_2p1d, {**self.render, "prefill": {"nodes": 2, "node_commands": [p0, p1]}})[
+                "config"
+            ][2]["dp_address"],
+            "${NODE_2_IP}",
+        )
+        with self.assertRaisesRegex(ValueError, "must contain 2 node command"):
+            nightly_recipe.apply_render(cfg_2p1d, self.render)
+        with self.assertRaisesRegex(ValueError, "duplicate node_rank"):
+            nightly_recipe.apply_render(
+                cfg_2p1d, {**self.render, "prefill": {"nodes": 2, "node_commands": [p0, dict(p0)]}}
+            )
+
+    def test_pd_recipe_supports_a2_multinode_pp_and_a3_rpc_port_placeholders(self) -> None:
+        # A2 2P4D: multi-node PP Prefill (tp=4, pp=4, nnodes=2 -> 8 NPUs/node, rank 1 headless) + 4-node DP Decode.
+        cfg_a2 = self._mpnd_config(2, 4, npu_per_node=8)
+        p_cmds = [
+            self._pd_cmd(
+                "prefill",
+                r,
+                [
+                    "--port",
+                    "8000",
+                    "--tensor-parallel-size",
+                    "4",
+                    "--pipeline-parallel-size",
+                    "4",
+                    "--nnodes",
+                    "2",
+                    "--node-rank",
+                    str(r),
+                    "--master-addr",
+                    "$PREFILL_NODE_1",
+                    "--master-port",
+                    "29501",
+                    "--distributed-executor-backend",
+                    "mp",
+                    "--data-parallel-size",
+                    "1",
+                    *(["--headless"] if r == 1 else []),
+                ],
+            )
+            for r in range(2)
+        ]
+        d_cmds = [
+            self._pd_cmd(
+                "decode",
+                r,
+                [
+                    "--port",
+                    "8000",
+                    "--tensor-parallel-size",
+                    "4",
+                    "--data-parallel-size",
+                    "8",
+                    "--data-parallel-size-local",
+                    "2",
+                    "--data-parallel-address",
+                    "$DECODE_NODE_1",
+                    "--data-parallel-start-rank",
+                    str(r * 2),
+                    "--data-parallel-rpc-port",
+                    "12321",
+                    "--data-parallel-multi-port-external-lb",
+                ],
+            )
+            for r in range(4)
+        ]
+        eff_a2 = nightly_recipe.apply_render(
+            cfg_a2,
+            {
+                **self.render,
+                "prefill": {"nodes": 2, "node_commands": p_cmds},
+                "decode": {"nodes": 4, "node_commands": d_cmds},
+            },
+        )
+        self.assertEqual(
+            (eff_a2["config"][0]["nnodes"], eff_a2["config"][0]["master_addr"], eff_a2["config"][1]["is_headless"]),
+            (2, "${NODE_0_IP}", True),
+        )
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "a2_2p4d.yaml"
+            path.write_text(yaml.safe_dump(eff_a2), encoding="utf-8")
+            loaded = ExternalDPConfigLoader.from_yaml(str(path), cluster_ips=[f"192.0.2.{10 + i}" for i in range(6)])
+            ranks = RankResolver(loaded).resolve()
+            self.assertEqual(
+                runtime.ServerCommandBuilder(loaded)._build_variables(ranks[0])["VISIBLE_DEVICES"], "0,1,2,3,4,5,6,7"
+            )
+            proxy = runtime.build_proxy_server_cmd(loaded, ranks)
+            self.assertEqual(
+                proxy[proxy.index("--prefiller-hosts") + 1 : proxy.index("--prefiller-ports")], ["192.0.2.10"]
+            )
+            self.assertEqual(len(proxy[proxy.index("--decoder-hosts") + 1 : proxy.index("--decoder-ports")]), 8)
+
+        # A3 2P2D: dp_size_local=1 (--data-parallel-rank), RPC port placeholders, and multi-port guard.
+        cfg_a3 = self._mpnd_config(2, 2, npu_per_node=16, rpc_ports=(29500, 29600))
+        a3_p = [
+            self._pd_cmd(
+                "prefill",
+                r,
+                [
+                    "--port",
+                    "8001",
+                    "--tensor-parallel-size",
+                    "16",
+                    "--data-parallel-size",
+                    "2",
+                    "--data-parallel-size-local",
+                    "1",
+                    "--data-parallel-address",
+                    "$PREFILL_NODE_1",
+                    "--data-parallel-rpc-port",
+                    "$PREFILL_DP_RPC_PORT",
+                    "--data-parallel-rank",
+                    str(r),
+                ],
+            )
+            for r in range(2)
+        ]
+        a3_d = [
+            self._pd_cmd(
+                "decode",
+                r,
+                [
+                    "--port",
+                    "8002",
+                    "--tensor-parallel-size",
+                    "4",
+                    "--data-parallel-size",
+                    "8",
+                    "--data-parallel-size-local",
+                    "4",
+                    "--data-parallel-address",
+                    "$DECODE_NODE_1",
+                    "--data-parallel-rpc-port",
+                    "$DECODE_DP_RPC_PORT",
+                    "--data-parallel-start-rank",
+                    str(r * 4),
+                    "--data-parallel-multi-port-external-lb",
+                ],
+            )
+            for r in range(2)
+        ]
+        eff_a3 = nightly_recipe.apply_render(
+            cfg_a3,
+            {
+                **self.render,
+                "prefill": {"nodes": 2, "node_commands": a3_p},
+                "decode": {"nodes": 2, "node_commands": a3_d},
+            },
+        )
+        self.assertEqual([n["dp_rpc_port"] for n in eff_a3["config"]], [29500, 29500, 29600, 29600])
+        self.assertEqual([n["dp_rank_start"] for n in eff_a3["config"]], [0, 1, 0, 4])
+        bad_d = [{**c, "argv": [a for a in c["argv"] if a != "--data-parallel-multi-port-external-lb"]} for c in a3_d]
+        with self.assertRaisesRegex(ValueError, "multi-port external LB"):
+            nightly_recipe.apply_render(
+                cfg_a3,
+                {
+                    **self.render,
+                    "prefill": {"nodes": 2, "node_commands": a3_p},
+                    "decode": {"nodes": 2, "node_commands": bad_d},
+                },
+            )
+        no_local_d = [
+            {
+                **c,
+                "argv": [
+                    a
+                    for i, a in enumerate(c["argv"])
+                    if a != "--data-parallel-size-local"
+                    and (i == 0 or c["argv"][i - 1] != "--data-parallel-size-local")
+                ],
+            }
+            for c in a3_d
+        ]
+        with self.assertRaisesRegex(ValueError, "missing --data-parallel-size-local"):
+            nightly_recipe.apply_render(
+                cfg_a3,
+                {
+                    **self.render,
+                    "prefill": {"nodes": 2, "node_commands": a3_p},
+                    "decode": {"nodes": 2, "node_commands": no_local_d},
+                },
+            )
+
 
 class TestRecipePointSelection(unittest.TestCase):
     def test_selects_default_point(self) -> None:
