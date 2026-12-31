@@ -11,6 +11,8 @@ covered by the Triton operator tests instead.
 """
 
 from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import torch
@@ -20,7 +22,7 @@ pytest.importorskip("torch_npu")
 from vllm_ascend.device.device_config import get_ascend_device_type  # noqa: E402
 from vllm_ascend.device.hardware import AscendDeviceType  # noqa: E402
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES  # noqa: E402
-from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps  # noqa: E402
+from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps, ResolverWorkspace  # noqa: E402
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host  # noqa: E402
 from vllm_ascend.utils import bootstrap_custom_op_env  # noqa: E402
 
@@ -2248,3 +2250,563 @@ def test_hisparse_resolve_residency_coop_multigroup_matches_reference(group_coun
     torch.testing.assert_close(tags.cpu(), exp_tags)
     torch.testing.assert_close(lru.cpu(), exp_lru)
     torch.testing.assert_close(stats.cpu(), exp_stats)
+
+
+def _make_two_segment_rows(
+    gen: torch.Generator, bs: int, rows_per_req: int, topk: int, max_token: int, *, short_tail: bool = False
+) -> torch.Tensor:
+    """Build native 2-segment ascending Indexer rows [sorted GT | sorted EQ | -1...]."""
+    logical = torch.full((bs * rows_per_req, topk), -1, dtype=torch.int32)
+    pool_size = min(max_token, max(topk * 2, topk + 128))
+    for req in range(bs):
+        req_pool = torch.randperm(max_token, generator=gen)[:pool_size]
+        for rr in range(rows_per_req):
+            vl = topk - 7 if (short_tail and rr == rows_per_req - 1 and topk > 16) else topk
+            picks = req_pool[torch.randperm(pool_size, generator=gen)[:vl]].tolist()
+            sp = max(1, vl - 13)
+            if sp % 4 == 0:
+                sp -= 1
+            ordered = sorted(picks[:sp]) + sorted(picks[sp:])
+            logical[req * rows_per_req + rr, :vl] = torch.tensor(ordered, dtype=torch.int32)
+    return logical
+
+
+def _make_unified_state(
+    bs: int,
+    rows_per_req: int | list[int],
+    topk: int,
+    hot_size: int,
+    block: int,
+    *,
+    src_cols: int | None = None,
+    attn_stride: int | None = None,
+    has_resident: bool = True,
+    overlap: bool = False,
+    seed: int = SEED,
+    short_tail: bool = False,
+    logical_cpu: torch.Tensor | None = None,
+) -> SimpleNamespace:
+    req_lens = [rows_per_req] * bs if isinstance(rows_per_req, int) else list(rows_per_req)
+    rows = sum(req_lens)
+    hot_pages = (hot_size + block - 1) // block
+    src_cols = src_cols or max(64, (topk * 4 + block - 1) // block)
+    attn_stride = block if attn_stride is None else attn_stride
+    hot_blocks = bs * hot_pages + 32
+    dev = torch.device("npu")
+
+    source_cpu = torch.arange(1, bs * src_cols + 1, dtype=torch.int32).view(bs, src_cols)
+    resident_cpu = torch.zeros((bs, src_cols), dtype=torch.int32) if has_resident else None
+    hot_table_cpu = torch.arange(0, bs * hot_pages, dtype=torch.int32).view(bs, hot_pages)
+    if logical_cpu is None:
+        gen = torch.Generator().manual_seed(seed)
+        logical_cpu = torch.cat(
+            [_make_two_segment_rows(gen, 1, n, topk, src_cols * block, short_tail=short_tail) for n in req_lens]
+        )
+    starts_list = [0]
+    req_ids: list[int] = []
+    for r, n in enumerate(req_lens):
+        starts_list.append(starts_list[-1] + n)
+        req_ids.extend([r] * n)
+
+    return SimpleNamespace(
+        bs=bs,
+        rows=rows,
+        req_lens=req_lens,
+        topk=topk,
+        hot_size=hot_size,
+        block=block,
+        hot_pages=hot_pages,
+        hot_blocks=hot_blocks,
+        src_cols=src_cols,
+        host_rows=(bs * src_cols + 64) * block,
+        hot_rows=hot_blocks * block,
+        attn_stride=attn_stride,
+        attn_cap=hot_blocks * attn_stride + attn_stride if overlap else 0,
+        overlap=overlap,
+        source_cpu=source_cpu,
+        resident_cpu=resident_cpu,
+        hot_table_cpu=hot_table_cpu,
+        logical_cpu=logical_cpu,
+        source=source_cpu.to(dev),
+        resident=resident_cpu.to(dev) if resident_cpu is not None else None,
+        hot_table=hot_table_cpu.to(dev),
+        logical=logical_cpu.to(dev),
+        dgi=torch.full((bs, hot_size), -1, dtype=torch.int32, device=dev),
+        cached=torch.full((bs, hot_size), -1, dtype=torch.int32, device=dev),
+        lru=torch.arange(hot_size, dtype=torch.int16).view(1, hot_size).repeat(bs, 1).contiguous().to(dev),
+        starts=torch.tensor(starts_list, dtype=torch.int32, device=dev),
+        requests=torch.tensor(req_ids, dtype=torch.int32, device=dev),
+        states=torch.arange(bs, dtype=torch.int32, device=dev),
+        physical=torch.full((rows, topk), -9, dtype=torch.int32, device=dev),
+        attention=torch.full((rows, topk), -9, dtype=torch.int32, device=dev),
+        counts=torch.full((rows,), -9, dtype=torch.int32, device=dev),
+        resolved=torch.full((rows, topk + (8 if overlap else 0)), -9, dtype=torch.int32, device=dev),
+        errors=torch.full((rows, 8), 5, dtype=torch.int32, device=dev),
+        sh=torch.full((rows, topk), -9, dtype=torch.int32, device=dev),
+        sd=torch.full((rows, topk), -9, dtype=torch.int32, device=dev),
+        sc=torch.full((rows,), -9, dtype=torch.int32, device=dev),
+        stats=torch.zeros((2,), dtype=torch.int64, device=dev),
+    )
+
+
+def _call_unified(
+    s: SimpleNamespace,
+    *,
+    with_swap: bool = True,
+    with_stats: bool = True,
+    union_rows: int | None = None,
+    seq_lens: torch.Tensor | None = None,
+    slot_mapping: torch.Tensor | None = None,
+    counts: torch.Tensor | None = None,
+    sync: bool = True,
+) -> None:
+    op = _resolve_op().c8 if s.overlap else _resolve_op()
+    op(
+        s.logical,
+        s.hot_table,
+        s.requests,
+        s.states,
+        s.source,
+        s.resident,
+        None,
+        s.dgi,
+        s.lru,
+        s.physical,
+        s.resolved,
+        s.errors,
+        s.attention,
+        s.counts if counts is None else counts,
+        s.sh if with_swap else None,
+        s.sd if with_swap else None,
+        s.sc if with_swap else None,
+        None,
+        s.stats if with_stats else None,
+        s.host_rows,
+        s.block,
+        s.block,
+        s.block if s.resident is not None else 0,
+        0,
+        s.attn_stride,
+        s.hot_size if union_rows is None else union_rows,
+        s.attn_cap,
+        s.cached,
+        s.starts,
+        seq_lens,
+        slot_mapping,
+        s.bs,
+        s.hot_rows,
+    )
+    if sync:
+        torch.npu.synchronize()
+
+
+def _assert_unified_invariants(
+    s: SimpleNamespace,
+    *,
+    counts_cpu: torch.Tensor | None = None,
+    reqs: list[int] | None = None,
+) -> None:
+    """Verify exact logical-to-physical mapping and Hot/LRU/cached_tokens invariants."""
+    phys_cpu = s.physical.cpu()
+    attn_cpu = s.attention.cpu()
+    cnt_cpu = s.counts.cpu() if counts_cpu is None else counts_cpu
+    dgi_cpu, ct_cpu, lru_cpu = s.dgi.cpu(), s.cached.cpu(), s.lru.cpu()
+    starts = [0]
+    for n in s.req_lens:
+        starts.append(starts[-1] + n)
+
+    for req in range(s.bs) if reqs is None else reqs:
+        assert sorted(lru_cpu[req].tolist()) == list(range(s.hot_size))
+        slot_to_host: dict[int, int] = {}
+        for slot in range(s.hot_size):
+            tag, tok = int(dgi_cpu[req, slot]), int(ct_cpu[req, slot])
+            if tag < 0:
+                assert tok == -1
+            else:
+                assert tok >= 0 and tag == int(s.source_cpu[req, tok // s.block]) * s.block + (tok % s.block)
+                slot_to_host[int(s.hot_table_cpu[req, slot // s.block]) * s.block + (slot % s.block)] = tag
+
+        for row in range(starts[req], starts[req + 1]):
+            in_toks = [int(t) for t in s.logical_cpu[row].tolist() if t >= 0]
+            assert int(cnt_cpu[row]) == len(in_toks)
+            phys_vals, attn_vals = phys_cpu[row].tolist(), attn_cpu[row].tolist()
+            assert all(p < 0 for p in phys_vals[len(in_toks) :])
+            for col, tok in enumerate(in_toks):
+                p = int(phys_vals[col])
+                assert p >= 0
+                pg, off = divmod(tok, s.block)
+                res_blk = int(s.resident_cpu[req, pg]) if s.resident_cpu is not None else -1
+                if res_blk > 0:
+                    assert p == res_blk * s.block + off
+                else:
+                    assert slot_to_host.get(p) == int(s.source_cpu[req, pg]) * s.block + off
+                assert int(attn_vals[col]) == (p // s.block) * s.attn_stride + (p % s.block)
+            if s.overlap:
+                assert all(a < 0 for a in attn_vals[len(in_toks) :])
+
+
+@_a5_only
+@pytest.mark.parametrize(
+    ("block", "topk", "hot_size", "overlap"),
+    [
+        (128, 2048, 8192, True),
+        (64, 1024, 4096, False),
+        (96, 512, 1024, True),
+        (128, 2048, 24576, True),
+        (64, 2048, 24576, False),
+        (96, 1024, 20480, False),
+    ],
+)
+def test_hisparse_resolve_residency_a5_unified_cached_tokens(block, topk, hot_size, overlap):
+    """Verify all 6 unified A5 TilingKeys (Fixed128/Pow2/General x <=16K/>16K..32K) and C8 overlap."""
+    s = _make_unified_state(
+        2,
+        4,
+        topk,
+        hot_size,
+        block,
+        src_cols=max(128, (topk * 4 + block - 1) // block),
+        attn_stride=block + 16,
+        overlap=overlap,
+        seed=SEED + block + topk + hot_size,
+        short_tail=True,
+    )
+    for r in range(s.bs):
+        s.resident_cpu[r, :4] = s.hot_pages * s.bs + r * 8 + torch.arange(1, 5, dtype=torch.int32)
+    s.resident = s.resident_cpu.npu()
+
+    _call_unified(s)
+    assert torch.all(s.errors.cpu() == 0).item()
+    assert int(s.stats[1].item()) == int(s.sc.sum().item()) > 0
+    _assert_unified_invariants(s)
+
+
+@_a5_only
+def test_hisparse_resolve_residency_a5_unified_32k_missing_page_fails_closed():
+    """Verify real 32K (32768) workspace init and hot-page checks covering slot 32767."""
+    bs, rows_per_req, topk, hot_size, block = 2, 4, 2048, 32768, 128
+    ws = ResolverWorkspace(
+        bs * rows_per_req,
+        hot_size,
+        rows_per_req * topk,
+        torch.device("npu"),
+        max_topk=topk,
+        overlap=True,
+        cached_tokens_requests=bs,
+    )
+    assert ws.fast_residency_resolver is not None
+    s = _make_unified_state(bs, rows_per_req, topk, hot_size, block, src_cols=256, seed=SEED + 32768)
+    base_ht = s.hot_table.clone()
+
+    for bad_page in (0, 1, 7, 31, s.hot_pages // 2, s.hot_pages - 1):
+        s.hot_table = base_ht.clone()
+        s.hot_table[0, bad_page] = s.hot_blocks + 5
+        s.dgi.fill_(-1)
+        s.cached.fill_(-1)
+        s.lru = torch.arange(hot_size, dtype=torch.int16).view(1, hot_size).repeat(bs, 1).contiguous().npu()
+        bad_slot = hot_size - 1 if bad_page == s.hot_pages - 1 else bad_page * block
+        s.lru[0, 0], s.lru[0, bad_slot] = s.lru[0, bad_slot].clone(), s.lru[0, 0].clone()
+        dgi0, ct0, lru0 = s.dgi.clone(), s.cached.clone(), s.lru.clone()
+        s.errors.zero_()
+        _call_unified(s, with_swap=False, with_stats=False, union_rows=rows_per_req * topk)
+        assert int(s.errors[0, 0].item()) == -1 and int(s.errors[rows_per_req, 0].item()) == 0
+        assert torch.equal(s.dgi[0], dgi0[0]) and torch.equal(s.cached[0], ct0[0]) and torch.equal(s.lru[0], lru0[0])
+
+
+@_a5_only
+@requires_npu_graph
+def test_hisparse_resolve_residency_a5_unified_graph_cross_stream_and_no_resident():
+    """Verify NPUGraph capture with cross-stream wait, resident=None, strided valid_counts, and C8 overlap."""
+    s = _make_unified_state(
+        2, 4, 1024, 4096, 128, src_cols=128, has_resident=False, overlap=True, seed=SEED + 99, short_tail=True
+    )
+    dgi0, ct0, lru0 = s.dgi.clone(), s.cached.clone(), s.lru.clone()
+    counts_buf = torch.full((s.rows, 3), -5, dtype=torch.int32, device="npu")
+    counts_strided = counts_buf[:, 0]
+
+    def forward():
+        _call_unified(s, with_swap=False, with_stats=False, counts=counts_strided, sync=False)
+
+    side = torch.npu.Stream()
+    with _replay_graph(forward) as (graph, stream):
+        with torch.npu.graph(graph, stream=stream):
+            ev_fork, ev_join = torch.npu.Event(), torch.npu.Event()
+            ev_fork.record(stream)
+            side.wait_event(ev_fork)
+            with torch.npu.stream(side):
+                ev_join.record(side)
+            stream.wait_event(ev_join)
+            forward()
+        s.dgi.copy_(dgi0)
+        s.cached.copy_(ct0)
+        s.lru.copy_(lru0)
+        counts_buf.fill_(-5)
+        graph.replay()
+        torch.npu.synchronize()
+
+    assert torch.all(s.errors.cpu() == 0).item() and torch.all(counts_buf[:, 1:].cpu() == -5).item()
+    _assert_unified_invariants(s, counts_cpu=counts_strided.cpu())
+
+
+@_a5_only
+def test_hisparse_resolve_residency_a5_unified_ops_fallback_sync_and_empty_req():
+    """Verify HiSparseNPUOps fast -> fallback auto-sync -> fast round-trip and leading-empty-request fallback."""
+    s = _make_unified_state(2, 2, 512, 2048, 128, src_cols=64, seed=SEED + 5)
+    dev = torch.device("npu")
+    host_cache = torch.empty((s.host_rows, 8), dtype=torch.uint8)
+    hot_cache = torch.empty((s.hot_blocks, s.block, 8), dtype=torch.uint8, device=dev)
+    ws = ResolverWorkspace(s.rows, s.hot_size, s.hot_size, dev, max_topk=s.topk, cached_tokens_requests=s.bs)
+    ops = HiSparseNPUOps(cast(Any, None), ws)
+    logical2 = _make_two_segment_rows(
+        torch.Generator().manual_seed(SEED + 6), s.bs, 2, s.topk, s.src_cols * s.block
+    ).to(dev)
+
+    def _call_ops(log_in, req_in, fast_in, *, out_phys=s.physical, sc_out=s.sc):
+        ops.fast_residency_inputs = fast_in
+        r_cnt = log_in.size(0)
+        ops.hisparse_resolve_residency(
+            host_cache,
+            hot_cache,
+            s.hot_table,
+            log_in,
+            out_phys[:r_cnt],
+            s.dgi,
+            s.lru,
+            s.states,
+            s.hot_size,
+            s.hot_size,
+            s.stats,
+            None,
+            s.block,
+            req_in,
+            s.source,
+            s.block,
+            None,
+            s.sh[:r_cnt],
+            s.sd[:r_cnt],
+            sc_out[:r_cnt],
+            s.resident,
+            s.block,
+        )
+        torch.npu.synchronize()
+
+    # Step 1: fast path populates Hot cache from cold miss.
+    _call_ops(s.logical, s.requests, (s.starts, None, None))
+    assert ops.fast_residency_inputs is None and int(s.sc.sum().item()) > 0
+    # Step 2: legacy fallback loads logical2; HiSparseNPUOps must auto-sync cached_tokens.
+    _call_ops(logical2, s.requests, None)
+    assert int(s.sc.sum().item()) > 0 and not hasattr(s.dgi, "_ascend_cached_tokens")
+    # Step 3: fast path re-runs logical2 without resetting cache -> 100% Hot hits (0 misses).
+    misses_before = int(s.stats[1].item())
+    _call_ops(logical2, s.requests, (s.starts, None, None))
+    assert int(s.sc.sum().item()) == 0 and int(s.stats[1].item()) == misses_before
+    # Step 4: leading empty request (starts=[0, 0, 1], rows=1) falls back cleanly and overwrites row 0.
+    phys_s = torch.full((1, s.topk), -9, dtype=torch.int32, device=dev)
+    sc_s = torch.full((1,), -9, dtype=torch.int32, device=dev)
+    empty_starts = torch.tensor([0, 0, 1], dtype=torch.int32, device=dev)
+    _call_ops(
+        logical2[2:3],
+        torch.tensor([1], dtype=torch.int32, device=dev),
+        (empty_starts, None, None),
+        out_phys=phys_s,
+        sc_out=sc_s,
+    )
+    assert torch.all(phys_s.cpu() >= 0).item() and int(sc_s[0].item()) == 0
+
+
+@_a5_only
+@pytest.mark.parametrize(
+    "bad_tokens",
+    [
+        (0, 6_000_000),
+        (0x40000005,),
+        (10, 0x20400000, 5),
+        tuple([0, 0x40000001] + list(range(2, 128))),
+    ],
+    ids=["gt-1m", "bit30-set", "two-seg-float-wrap", "prefix-bit30-set"],
+)
+def test_hisparse_resolve_residency_a5_unified_out_of_range_token_fails_closed(bad_tokens):
+    """Verify out-of-range / bit-30 / float-wrap logical tokens fail closed without corrupting peers."""
+    logical_cpu = torch.full((2, 128), -1, dtype=torch.int32)
+    for col, tok in enumerate(bad_tokens):
+        logical_cpu[0, col] = tok
+    logical_cpu[1, :] = torch.arange(128, dtype=torch.int32)
+    s = _make_unified_state(2, 1, 128, 4096, 128, src_cols=64, logical_cpu=logical_cpu)
+    dgi0, ct0, lru0 = s.dgi.clone(), s.cached.clone(), s.lru.clone()
+
+    _call_unified(s, with_stats=False)
+    assert int(s.errors[0, 0].item()) == -1 and torch.all(s.errors[0, 1:].cpu() == 0).item()
+    assert torch.equal(s.dgi[0], dgi0[0]) and torch.equal(s.cached[0], ct0[0]) and torch.equal(s.lru[0], lru0[0])
+    assert torch.all(s.physical[0].cpu() == -1).item() and torch.all(s.attention[0].cpu() == -1).item()
+    assert int(s.counts[0].item()) == 0 and int(s.sc[0].item()) == 0
+    assert torch.all(s.errors[1].cpu() == 0).item() and int(s.counts[1].item()) == 128
+
+
+@_a5_only
+@pytest.mark.parametrize("req_rows", [(9, 2), (2, 9)], ids=["first-exceeds", "second-exceeds"])
+def test_hisparse_resolve_residency_a5_unified_row_limit_exceeded_fails_closed(req_rows):
+    """Active request with end - first > 8 must report errors[first, 0] == -1 without corrupting peers."""
+    bad_req = 0 if req_rows[0] > 8 else 1
+    ok_req = 1 - bad_req
+    bounds = [0, req_rows[0], sum(req_rows)]
+    bf, be, of, oe = bounds[bad_req], bounds[bad_req + 1], bounds[ok_req], bounds[ok_req + 1]
+
+    s = _make_unified_state(
+        2, list(req_rows), 128, 4096, 128, src_cols=64, seed=SEED + 908 + req_rows[0], short_tail=True
+    )
+    s.resident_cpu[ok_req, 0] = s.bs * s.hot_pages + 1
+    s.resident = s.resident_cpu.npu()
+    dgi0, ct0, lru0 = s.dgi.clone(), s.cached.clone(), s.lru.clone()
+
+    _call_unified(s, with_stats=False)
+    err = s.errors.cpu()
+    assert int(err[bf, 0].item()) == -1 and torch.all(err[bf, 1:] == 0).item()
+    assert torch.all(err[bf + 1 : be] == 0).item()
+    assert torch.all(s.physical[bf:be].cpu() == -1).item() and torch.all(s.attention[bf:be].cpu() == -1).item()
+    assert torch.all(s.counts[bf:be].cpu() == 0).item() and torch.all(s.sc[bf:be].cpu() == 0).item()
+    assert torch.all(s.sh[bf:be].cpu() == -1).item() and torch.all(s.sd[bf:be].cpu() == -1).item()
+    assert torch.equal(s.dgi[bad_req], dgi0[bad_req]) and torch.equal(s.cached[bad_req], ct0[bad_req])
+    assert torch.equal(s.lru[bad_req], lru0[bad_req]) and torch.all(err[of:oe] == 0).item()
+    _assert_unified_invariants(s, reqs=[ok_req])
+
+
+@_a5_only
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_hisparse_resolve_residency_a5_unified_write_slots_and_masked_rows(slot_dtype):
+    """Verify real seq_lens + int32/int64 slot_mapping causal boundaries, masked rows, and seq_lens < rows."""
+    bs, rpr, topk, hot_size, block = 2, 4, 256, 2048, 128
+    seq_lens_cpu = torch.tensor([516, 388], dtype=torch.int32)
+    wb = bs * (hot_size // block) + 5
+    slots_cpu = torch.tensor(
+        [
+            wb * block + 1,
+            wb * block + 2,
+            -1,
+            wb * block + 4,
+            7,
+            (wb + 1) * block + 1,
+            (wb + 1) * block + 2,
+            (wb + 1) * block + 3,
+        ],
+        dtype=slot_dtype,
+    )
+    logical_cpu = torch.full((bs * rpr, topk), -1, dtype=torch.int32)
+    for req in range(bs):
+        base = int(seq_lens_cpu[req]) - rpr
+        sel = sorted(list(range(0, 64)) + list(range(128, 192)) + [base + d for d in range(rpr)])
+        logical_cpu[req * rpr : (req + 1) * rpr, : len(sel)] = torch.tensor(sel, dtype=torch.int32)
+    s = _make_unified_state(bs, rpr, topk, hot_size, block, src_cols=32, logical_cpu=logical_cpu)
+    s.resident_cpu[0, 0] = bs * s.hot_pages + 1
+    s.resident = s.resident_cpu.npu()
+
+    _call_unified(s, with_swap=False, with_stats=False, seq_lens=seq_lens_cpu.npu(), slot_mapping=slots_cpu.npu())
+    assert torch.all(s.errors.cpu() == 0).item()
+    phys_cpu, cnt_cpu = s.physical.cpu(), s.counts.cpu()
+    for req in range(bs):
+        for rr in range(rpr):
+            row = req * rpr + rr
+            exp_curr = [
+                int(slots_cpu[req * rpr + d])
+                for d in range(rpr)
+                if d <= rr and int(slots_cpu[req * rpr + d]) >= 0 and (int(slots_cpu[req * rpr + d]) // block) != 0
+            ]
+            assert int(cnt_cpu[row]) == 128 + len(exp_curr)
+            assert phys_cpu[row, 128 : int(cnt_cpu[row])].tolist() == exp_curr
+            assert torch.all(phys_cpu[row, int(cnt_cpu[row]) :] == -1).item()
+
+    # Masked row (requests[0] == -1) with stale out-of-range/bit-30 tokens + seq_lens < rows must not
+    # fail-close or trap active sibling rows 1..3 in either non-overlap or .c8 overlap mode.
+    mask_log = torch.full((4, 128), -1, dtype=torch.int32)
+    mask_log[:, :8] = torch.arange(8, dtype=torch.int32)
+    mask_log[0, 0] = 1 << 20
+    mask_log[0, 1] = 0x40000005
+    for use_overlap in (False, True):
+        sm = _make_unified_state(1, 4, 128, 4096, 128, src_cols=32, overlap=use_overlap, logical_cpu=mask_log)
+        sm.requests = torch.tensor([-1, 0, 0, 0], dtype=torch.int32, device="npu")
+        _call_unified(
+            sm,
+            with_swap=False,
+            with_stats=False,
+            seq_lens=torch.tensor([1], dtype=torch.int32, device="npu"),
+            slot_mapping=torch.full((4,), 999, dtype=slot_dtype, device="npu"),
+        )
+        assert torch.all(sm.errors.cpu() == 0).item()
+        assert int(sm.counts[0].item()) == 0 and torch.all(sm.physical[0].cpu() == -1).item()
+        if use_overlap:
+            assert torch.all(sm.resolved[0, :128].cpu() == -1).item()
+            assert torch.all(sm.resolved[0, 128:].cpu() == 0).item()
+        for r in range(1, 4):
+            assert int(sm.counts[r].item()) == 8 and torch.all(sm.physical[r, :8].cpu() >= 0).item()
+            assert torch.all(sm.physical[r, :8].cpu() != 999).item()
+            assert torch.all(sm.physical[r, 8:].cpu() == -1).item()
+
+
+@_a5_only
+def test_hisparse_resolve_residency_a5_unified_mtp7_overflow_c8_bitmap_and_multi_wave():
+    """Verify MTP7 >4096 unique tokens, C8 signed refill plan/bitmap boundaries, and multi-wave scheduling."""
+    topk, hot_size, block = 2048, 16384, 128
+    row_specs = [
+        list(range(0, 2048)),
+        list(range(0, 1024)) + list(range(10240, 11264)),
+        list(range(2048, 4096)),
+        list(range(4096, 6144)),
+        list(range(8192, 10240)),
+        list(range(16384, 18432)),
+        list(range(24576, 26624)),
+        list(range(30721, 32768)),
+    ]
+    logical_cpu = torch.full((8, topk), -1, dtype=torch.int32)
+    for rr, picks in enumerate(row_specs):
+        seg1, seg2 = picks[:10] + picks[27:], picks[10:27]
+        assert len(seg1) % 4 != 0 and seg2[0] < seg1[-1]
+        logical_cpu[rr, : len(picks)] = torch.tensor(seg1 + seg2, dtype=torch.int32)
+    s = _make_unified_state(1, 8, topk, hot_size, block, src_cols=256, overlap=True, logical_cpu=logical_cpu)
+
+    _call_unified(s, with_swap=False)
+    assert torch.all(s.errors.cpu() == 0).item()
+    _assert_unified_invariants(s)
+
+    plan_cpu, phys_cpu, dgi_cpu = s.resolved.cpu(), s.physical.cpu(), s.dgi.cpu()
+    hot_blk_to_page = {int(s.hot_table_cpu[0, p]): p for p in range(s.hot_pages)}
+    expected_all: set[int] = set()
+    writers: dict[int, int] = {}
+    dup_count = 0
+    for rr, picks in enumerate(row_specs):
+        expected_row = {int(s.source_cpu[0, t // block]) * block + (t % block) for t in picks}
+        expected_all.update(expected_row)
+        row_plan = plan_cpu[rr, :topk].tolist()
+        bm0, bm1 = int(plan_cpu[rr, topk].item()) & 0xFFFFFFFF, int(plan_cpu[rr, topk + 1].item()) & 0xFFFFFFFF
+        assert all(int(plan_cpu[rr, topk + t].item()) == 0 for t in range(2, 8))
+        for g in range(64):
+            has_miss = any(row_plan[32 * g + k] != -1 for k in range(32))
+            assert (((bm0 if g < 32 else bm1) >> (g & 31)) & 1) == int(has_miss)
+        seen_row: set[int] = set()
+        for col, ref in enumerate(row_plan):
+            if col >= len(picks):
+                assert ref == -1
+                continue
+            host_row = ref if ref >= 0 else -2 - ref
+            p_row = int(phys_cpu[rr, col])
+            assert ref != -1 and int(dgi_cpu[0, hot_blk_to_page[p_row // block] * block + (p_row % block)]) == host_row
+            seen_row.add(host_row)
+            if ref >= 0:
+                writers[host_row] = writers.get(host_row, 0) + 1
+            else:
+                dup_count += 1
+        assert seen_row == expected_row
+    assert set(writers.keys()) == expected_all and len(writers) > 4096 and all(c == 1 for c in writers.values())
+    assert dup_count == sum(len(p) for p in row_specs) - len(expected_all)
+
+    # Step 2: identical rows are now 100% Hot hits -> all routes -1, bitmap 0, residency unchanged.
+    misses_before, dgi_step1, ct_step1 = int(s.stats[1].item()), s.dgi.clone(), s.cached.clone()
+    _call_unified(s, with_swap=False)
+    plan2 = s.resolved.cpu()
+    assert int(s.stats[1].item()) == misses_before
+    assert torch.all(plan2[:, :topk] == -1).item() and torch.all(plan2[:, topk:] == 0).item()
+    assert torch.equal(s.dgi, dgi_step1) and torch.equal(s.cached, ct_step1)
+
+    # Part B: multi-wave scheduling (BS=40 exceeds single-wave AIV teams on 64/72-core A5).
+    mw = _make_unified_state(40, 4, 256, 2048, block, src_cols=16, seed=SEED + 777, short_tail=True)
+    _call_unified(mw, with_swap=False, with_stats=False)
+    assert torch.all(mw.errors.cpu() == 0).item()
+    _assert_unified_invariants(mw)

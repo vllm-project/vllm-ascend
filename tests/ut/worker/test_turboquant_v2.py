@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor
@@ -239,7 +240,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         ],
     )
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in (*names, alias_name)}
-    consumer = Mock(spec=attn_utils.Attention, kv_sharing_target_layer_name=names[1])
+    consumer = Mock(spec=Attention, kv_sharing_target_layer_name=names[1])
     runtime = SimpleNamespace(
         additional_config={},
         kv_transfer_config=object() if kv_transfer else None,

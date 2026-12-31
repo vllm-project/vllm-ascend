@@ -51,6 +51,7 @@ from vllm_ascend.core.kv_cache_interface import (
     KVCacheBackingLayout,
     get_shared_backing_layers,
     may_override_num_blocks,
+    supports_unified_kv_cache_layout,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
@@ -103,13 +104,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
     is_qsa_hisparse_enabled,
     is_qwen4_exp_kv_cache_groups,
-)
-from vllm_ascend.models.step5.cache_config import (
-    get_step5_kv_cache_config_from_groups,
-    get_step5_kv_cache_groups,
-    get_step5_pool_bytes_per_block,
-    is_step5_groups,
-    is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -243,9 +237,6 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
     "cohere_asr",
     # Exercised by tests/e2e/models/configs/gemma-3-4b-it.yaml.
     "gemma3_text",
-    "minimax_m3",
-    "minimax_m3_text",
-    "minimax_m3_vl_text",
     "muse_glimmer",
     "muse_glimmer_text",
     # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
@@ -309,9 +300,8 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             )
             return [legacy_group_view(group) for group in native]
 
-        if is_step5_kv_cache_spec(specs):
-            groups = get_step5_kv_cache_groups(vllm_config, specs, default_groups)
-        elif vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        groups: list[KVCacheGroupSpec] | None
+        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_cache_groups(vllm_config, configs)
         elif any(is_glm5_next_cache_spec(spec) for spec in specs.values()):
             groups = get_glm5_next_kv_cache_groups(vllm_config, specs)
@@ -372,8 +362,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 legacy_groups = [legacy_group_view(group) for group in kv_cache_groups]
                 if _get_glm5_next_cache_layout(legacy_groups) is not None:
                     config = get_glm5_next_kv_cache_config(vllm_config, legacy_groups, num_blocks)
-                elif is_step5_groups(legacy_groups):
-                    config = get_step5_kv_cache_config_from_groups(vllm_config, legacy_groups, num_blocks)
                 elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
                     config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
                 elif (pools := _get_native_replicated_draft_pools(kv_cache_groups)) is not None:
@@ -436,8 +424,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if qwen_bytes is not None:
             return qwen_bytes
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
-        if is_step5_groups(kv_cache_groups):
-            return get_step5_pool_bytes_per_block(kv_cache_groups)
         if (pools := _get_native_replicated_draft_pools(native_groups)) is not None:
             return sum(_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools)
         if is_deepseek_v41_cache(native_groups):
@@ -473,7 +459,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                         for spec in get_group_layer_layouts(group).values()
                     )
                     if has_host_offload or (
-                        layout is not None and not (layout.is_layer_compact and layout.is_block_compact)
+                        layout is not None and not supports_unified_kv_cache_layout(model_type, layout)
                     ):
                         specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
                         if sum(bool(group.layer_names) for group in device_groups) > 1 and all(
@@ -595,8 +581,6 @@ def get_ascend_kv_cache_config_from_groups(
         kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks
         )
-    elif is_step5_groups(kv_cache_groups):
-        kv_cache_config = get_step5_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
     elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
         kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
         assert kv_cache_config is not None

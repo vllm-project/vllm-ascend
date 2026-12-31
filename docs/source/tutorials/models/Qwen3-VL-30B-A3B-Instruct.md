@@ -163,7 +163,6 @@ Single-node deployment runs both Prefill and Decode on the same node. The follow
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     # Reduce memory fragmentation and avoid out-of-memory errors.
-
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3-VL-30B-A3B-Instruct-w8a8-mxfp8 \
       --host 0.0.0.0 \
