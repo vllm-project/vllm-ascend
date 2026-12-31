@@ -26,7 +26,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.utils import get_potential_max_tokens
+from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
@@ -472,8 +472,8 @@ class TestNPUWorker(TestBase):
             worker.parallel_config.enable_fault_tolerance = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.5
+            worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
+            worker.cache_config = CacheConfig(gpu_memory_utilization=0.5)
 
             # Freeze startup objects before taking the baseline for weight loading.
             startup = MagicMock()
@@ -1683,7 +1683,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker._weight_update_active = False
         worker._static_kernel_runtime_initialized = False
         worker._weight_update_is_draft = False
-        worker._incomplete_weight_updates = set()
+        if vllm_version_is("0.36.0"):
+            worker._incomplete_weight_updates = set()
+        else:
+            worker._weight_update_states = {}
         worker._kv_cache_reclaimable = False
         worker._weight_update_kv_cache_loan = ExitStack()
         worker.vllm_config = SimpleNamespace(
@@ -1747,7 +1750,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.start_weight_update.assert_not_called()
         self.assertFalse(worker._weight_update_active)
-        self.assertFalse(worker._incomplete_weight_updates)
+        self.assertFalse(worker.has_incomplete_weight_update())
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
@@ -1756,10 +1759,14 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = self._make_worker(engine=engine)
         worker.start_weight_update()
 
-        with self.assertRaisesRegex(RuntimeError, "already active"):
+        if vllm_version_is("0.36.0"):
+            with self.assertRaisesRegex(RuntimeError, "already active"):
+                worker.start_weight_update()
+            engine.start_weight_update.assert_called_once_with()
+        else:
             worker.start_weight_update()
-
-        engine.start_weight_update.assert_called_once_with()
+            self.assertEqual(engine.start_weight_update.call_count, 2)
+            self.assertTrue(worker._weight_update_active)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_nz(self, mock_get_ascend_config):

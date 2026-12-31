@@ -370,7 +370,11 @@ class DeepseekV41MoE(nn.Module):
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
             is_sequence_parallel=self.is_sequence_parallel,
-            n_shared_experts=config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
+            # Ascend mix_placement fuses shared experts without ROCm AITER's
+            # fuse_shared_experts flag, so pass the count directly to AscendRoutedExperts.
+            routed_experts_args={
+                "n_shared_experts": config.n_shared_experts if self.is_fusion_moe_shared_experts_enabled else 0,
+            },
             hash_indices_table=self.gate.tid2eid,
         )
 

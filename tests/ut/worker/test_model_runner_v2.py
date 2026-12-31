@@ -1502,7 +1502,8 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     @contextmanager
     def cuda_wrapper():
         # Model the CUDA-to-NPU stream mapping only for the duration of the wrapper.
-        with patch.object(torch.cuda, "Stream", return_value=copy_stream):
+        stream_target = torch.cuda if vllm_version_is("0.36.0") else torch
+        with patch.object(stream_target, "Stream", return_value=copy_stream):
             yield
 
     def parent_init(self, config, device):
@@ -3026,7 +3027,9 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     "target_arch,draft_arch,draft_uses_fa3,kv_transfer,expected",
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", False, None, False),
         ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),

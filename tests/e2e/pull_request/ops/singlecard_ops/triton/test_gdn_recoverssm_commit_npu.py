@@ -21,6 +21,7 @@ from tests.e2e.pull_request.ops.singlecard_ops.triton.gdn_recoverssm_test_utils 
     replay_commit,
     trace_launches,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile  # noqa: E402
 from vllm_ascend.ops.triton.gdn import gdn_recoverssm_commit as gdn  # noqa: E402
 
 npu = pytest.fixture(npu_device, name="npu")
@@ -127,30 +128,33 @@ def test_commit_small_norms_against_ascendc(npu, record_property, amplitude):
         check_accuracy(checkpoint[1], prefixes[count - 1], record_property, f"ascendc_prefix{count}")
 
 
-@pytest.mark.parametrize("page", [0, -1])
-def test_commit_null_rows(npu, page):
-    layer, backing = packed_layer(npu, 3, 2, 4, 16, 16, 3, torch.float32, True)
+@pytest.mark.parametrize("page,count", [(0, 3), (-1, 3), (1, 0)])
+def test_commit_inactive_rows(npu, page, count):
+    layer, backing = packed_layer(npu, 3, 2, 4, 128, 128, 4, torch.bfloat16, True)
     _, state, replay = layer.kv_cache
     before = backing.clone()
     indices = torch.tensor([page], dtype=torch.int32, device=npu)
 
-    commit_state(state, replay, indices, 3, 3)
+    commit_state(state, replay, indices, count, replay.shape[2])
 
     torch.testing.assert_close(backing, before, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("accepted,final_page", [(2, 2), (4, 3)], ids=["exact", "cross"])
-def test_commit_wrapper_writes_boundary_and_final_states(npu, accepted, final_page):
-    spec_query_len = 4
-    state = torch.full((4, 4, 128, 128), 8.0, dtype=torch.float32, device=npu)
-    replay = torch.zeros((4, 4, spec_query_len, 257), dtype=torch.float32, device=npu)
-    replay[1, :, :, -1] = 0.5
+def test_commit_wrapper_writes_boundary_and_final_states(npu, record_property, accepted, final_page):
+    hk, hv, head_dim, spec_query_len = 2, 4, 128, 4
+    boundary_index, boundary_steps = 2, 2
+    layer, _ = packed_layer(npu, 4, hk, hv, head_dim, head_dim, spec_query_len, torch.float32, True)
+    _, state, replay = layer.kv_cache
+    inputs = model_inputs(npu, accepted, hk, hv, head_dim, head_dim)
+    _, histories, records = cpu_reference(inputs, state, [0, accepted], [1])
+    load_replay(replay, records)
     source = torch.tensor([1], dtype=torch.int32, device=npu)
-    boundary_page = torch.full_like(source, 2)
-    boundary_length = torch.full_like(source, 2)
+    boundary_page = torch.full_like(source, boundary_index)
+    boundary_length = torch.full_like(source, boundary_steps)
     expected = state.clone()
-    expected[2].fill_(8.0 * 0.5**2)
-    expected[final_page].fill_(8.0 * 0.5**accepted)
+    expected[boundary_index].copy_(histories[0][boundary_steps])
+    expected[final_page].copy_(histories[0][accepted])
 
     gdn.gdn_recoverssm_commit(
         state,
@@ -165,7 +169,8 @@ def test_commit_wrapper_writes_boundary_and_final_states(npu, accepted, final_pa
         align_mode=True,
     )
 
-    torch.testing.assert_close(state, expected, atol=0, rtol=0)
+    check_accuracy(state[boundary_index:], expected[boundary_index:], record_property, "boundary_commit")
+    torch.testing.assert_close(state[:boundary_index], expected[:boundary_index], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("hk,hv,key,value,spec_query_len,state_dtype,graph_mode", WINDOW_CASES)
@@ -174,7 +179,8 @@ def test_commit_wrapper_writes_boundary_and_final_states(npu, accepted, final_pa
 def test_commit_configured_window_dispatch(
     npu, monkeypatch, record_property, hk, hv, key, value, spec_query_len, state_dtype, graph_mode
 ):
-    batch = max(3, math.ceil(96 / hv)) if key == value == 128 and hv % 2 == 0 else 3
+    # Commit dispatch depends on head geometry and window, not the Verify grid.
+    batch = 3
     layer, backing = packed_layer(npu, batch + 1, hk, hv, key, value, spec_query_len, state_dtype, True)
     _, state, replay = layer.kv_cache
     pages = list(range(1, batch + 1))
@@ -208,16 +214,25 @@ def test_commit_configured_window_dispatch(
         )
 
     replay_commit(launch, [backing], graph_mode)
-    a5 = gdn.is_950()
-    selected = grouped if a5 and key == value == 128 and hv % 2 == 0 else ordinary
+    profile = get_current_hardware_profile()
+    wide_tiles = profile.supports(HardwareCapability.GDN_RECOVERSSM_WIDE_TILES)
+    selected = grouped if wide_tiles and key == value == 128 and hv % 2 == 0 else ordinary
     assert {name for name, _, _ in launches} == {selected}
     for name, grid, args in launches:
         tiles = math.ceil(value / args["BV"])
         assert args["SPEC_QUERY_LEN"] == spec_query_len
         heads_per_program = 2 if name == grouped else 1
         assert grid == (tiles * (hv // heads_per_program) * batch,)
-        assert args["BV"] * args["BK"] * heads_per_program * 2 * 4 <= gdn.get_ub_size_bytes()
+        # Both the running state and its update use FP32 replay precision.
+        tile_bytes = args["BV"] * args["BK"] * heads_per_program * replay.element_size()
+        assert 2 * tile_bytes <= gdn.get_ub_size_bytes()
         if name == ordinary:
-            assert args["UNROLL_COMMIT"] == a5
+            short_window = (
+                profile.supports(HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW)
+                and key == value == 128
+                and spec_query_len <= 4
+            )
+            assert args["A3_SHORT_WINDOW"] == short_window
+            assert args["UNROLL_COMMIT"] == (wide_tiles or short_window)
     check_accuracy(state, expected_state, record_property, "dispatch_commit")
     record_property("commit_kernel", selected)

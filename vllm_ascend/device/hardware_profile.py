@@ -123,6 +123,14 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
+    # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_SHORT_WINDOW = auto()
+    # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_WIDE_TILES = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -130,6 +138,9 @@ class HardwareCapability(Enum):
     FP8_ATTENTION = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
+    # Fused multi-core bitmap residency planning inside HisparseResolveResidency
+    # (requires Ascend 950 SIMT+Vector execution and 256 KiB UB budget).
+    HISPARSE_FAST_RESIDENCY = auto()
     CROSS_DP_HBM_ENGRAM = auto()
     # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.
     HISPARSE_URMA_PREFETCH = auto()
@@ -146,6 +157,8 @@ class HardwareCapability(Enum):
     FUSED_CATEGORICAL_SAMPLING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
+    # The fused dequant-SwiGLU-quant V2 operator rejects a zero clamp limit (EZ0026).
+    FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
@@ -212,6 +225,9 @@ class HardwareCapability(Enum):
     NPU_TOP_K_TOP_P = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
     PAGED_ATTENTION = auto()
+    # Enable the preload weight-cache Tensor IPC path on supported A2/A3 stacks.
+    # This is the preload support scope, not a general hardware IPC capability.
+    PRELOAD_WEIGHT_CACHE = auto()
     # Use eight-row Qwen4Exp HC gate-mix tiles for large prefill batches.
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
@@ -447,6 +463,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
         HardwareCapability.NPUGRAPH_EX,
         HardwareCapability.PAGED_ATTENTION,
+        HardwareCapability.PRELOAD_WEIGHT_CACHE,
         HardwareCapability.RUNTIME_CUSTOM_OPS,
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
@@ -459,6 +476,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
@@ -499,6 +517,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+                HardwareCapability.NATIVE_INT8_SPARSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
@@ -622,13 +641,16 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+                    HardwareCapability.GDN_RECOVERSSM_WIDE_TILES,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,
+                    HardwareCapability.HISPARSE_FAST_RESIDENCY,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+                    HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,

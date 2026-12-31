@@ -15,35 +15,37 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 GLM54_MTP_PREFIX = "mtp"
 
 
-class Glm54MXFP8IndexerProjection(DequantLinearMethod):
-    """Decode the Indexer wk scale before Core dequantizes the weight on device."""
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if layer.weight.dtype != torch.float8_e4m3fn:
-            return super().process_weights_after_loading(layer)
-        # Ascend cannot cast E8M0 to FP32 directly. Preserve the checkpoint bytes for reloads.
-        scale = layer.weight_scale
-        encoded = scale.data
-        scale.data = encoded.cpu().view(torch.float8_e8m0fnu).float().to(encoded.device)
-        try:
-            super().process_weights_after_loading(layer)
-        finally:
-            scale.data = encoded
-
-
-class Glm54MXFP8KVProjection(AscendLinearMethod):
-    """Restore the local kv_b_proj shard before SFA absorbs it into W_UK and W_UV."""
+class _Glm54MXFP8Projection(AscendLinearMethod):
+    """Restore a BF16 projection before the MXFP8 matmul path packs the checkpoint."""
 
     quant_method: AscendW8A8MXFP8DynamicLinearMethod
+
+    def dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
+        # TODO: Use Core's conversion once the NPU supports E8M0 -> FP32.
+        # Decode the exponent bytes on device. UE8M0 reserves 0xff for NaN.
+        exponents = layer.weight_scale.view(torch.uint8)
+        scales = torch.exp2(exponents.float() - 127)
+        scales.masked_fill_(exponents == 255, torch.nan)
+        return resolve_block_scales(layer.weight, scales, 1, self.quant_method.group_size, torch.bfloat16)
+
+
+def configure_indexer_wk(indexer: torch.nn.Module) -> None:
+    """Keep Core's BF16 wk/weights_proj storage and reload hooks intact."""
+    method = getattr(getattr(indexer, "wk", None), "quant_method", None)
+    if not isinstance(method, DequantLinearMethod) or type(method.base) is not AscendLinearMethod:
+        return
+    scheme = method.base.quant_method
+    if isinstance(scheme, AscendW8A8MXFP8DynamicLinearMethod):
+        method.base = _Glm54MXFP8Projection(scheme)
+
+
+class Glm54MXFP8KVProjection(_Glm54MXFP8Projection):
+    """Restore the local kv_b_proj shard before SFA absorbs it into W_UK and W_UV."""
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.weight.dtype == torch.bfloat16:
             return
-        # The loader stores UE8M0 exponent bytes. SFA needs the original [out, in]
-        # orientation, before the MXFP8 matmul path transposes and packs the scales.
-        scales = torch.exp2(layer.weight_scale.float() - 127)
-        weight = resolve_block_scales(layer.weight, scales, 1, self.quant_method.group_size, torch.bfloat16)
-        replace_parameter(layer, "weight", weight)
+        replace_parameter(layer, "weight", self.dequantize_weight(layer))
         retire_parameter(layer, "weight_scale")
 
 

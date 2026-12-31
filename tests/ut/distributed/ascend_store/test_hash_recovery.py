@@ -117,12 +117,21 @@ def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_h
     scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
     scheduler.original_block_size = [16, 16]
     scheduler.cache_transfer_granularity = 16
+    scheduler._lookup_prefixes = None
     scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
     request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
 
     # The checkpoint at 28 can be reused once the prompt has both proof tokens.
     result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
     assert result is not None and result.hit_length == expected_hit
+
+    # Local lookup must recover the same length and tail keys without the client.
+    scheduler.client = None
+    scheduler.cache_coordinator = coord
+    scheduler.kv_role = kv_role
+    scheduler.store_scheduler = store
+    scheduler._lookup_prefixes = {g: [db._get_key_prefix(g)] for g in coord.cacheable_group_ids}
+    assert scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16) == result
 
 
 class ByteStore:

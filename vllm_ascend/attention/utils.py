@@ -72,6 +72,26 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
     return bool(flags.any())
 
 
+def iter_pcp_segment_ranges(segments: list[Any], query_start_loc_np: np.ndarray) -> Iterator[tuple[int, int, int, int]]:
+    """Yield (request index, global start, rank-local start, length) in partition order."""
+    # TODO(vllm-project/vllm#71466): Drop the absolute RankSegment slices and
+    # their import once all supported versions return request-relative QuerySegments.
+    if segments and hasattr(segments[0], "global_batch_slice"):
+        for segment in segments:
+            yield (
+                segment.global_batch_req_idx,
+                segment.global_batch_slice.start,
+                segment.rank_local_batch_slice.start,
+                segment.num_tokens,
+            )
+        return
+
+    local_start = 0
+    for req, offset, length in segments:
+        yield req, int(query_start_loc_np[req]) + offset, local_start, length
+        local_start += length
+
+
 # Native npu_attention_update accepts at most 16 output/LSE pairs.
 ATTENTION_UPDATE_MAX_INPUTS = 16
 SFA_QSFA_TILE_SIZE = 128

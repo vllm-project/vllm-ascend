@@ -146,7 +146,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/recoverssm.py](kda/recoverssm.py) | KDA RecoverSSM operators and commit context; [operator documentation](docs/kda_recoverssm.md) |
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
-| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing and invalidation; see [operator documentation](docs/hisparse.md). |
+| [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing, invalidation and cached-token fallback sync; see [operator documentation](docs/hisparse.md). |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |
@@ -192,6 +192,8 @@ calls shared normalization, activation and attention-gate operators directly.
 | [qwen4_exp/prepare_qli_query.py](qwen4_exp/prepare_qli_query.py) | [A2/A3/A5 INT8 C8 and FP8 QLI-v2 query optional RMSNorm+MRoPE, quantization and head padding](docs/qsa_c8_indexer_prepare.md) |
 | [qwen4_exp/qsa.py](qwen4_exp/qsa.py) | [Compressed-key preparation](docs/qsa_compress_groups_with_ratio.md) and [FP8 indexer and MXFP8 cache writes](docs/qsa.md) |
 | [qwen4_exp/qsa_c8_idx_k_compress.py](qwen4_exp/qsa_c8_idx_k_compress.py) | [A2/A3/A5 INT8 C8 and FP8 QSA Indexer K 4:1 group compression and ring-tail commit](docs/qsa_c8_indexer_prepare.md) |
+| [qwen4_exp/qsa_c8_main_kv.py](qwen4_exp/qsa_c8_main_kv.py) | [A2/A3 INT8 C8 QSA main K/V RMSNorm+MRoPE and paged KV cache writer](docs/qsa_c8_main_prepare.md) |
+| [qwen4_exp/qsa_c8_main_q_gate.py](qwen4_exp/qsa_c8_main_q_gate.py) | [A2/A3 INT8 C8 QSA main Q RMSNorm+MRoPE, Gate split and C8 Q quantization](docs/qsa_c8_main_prepare.md) |
 | [qwen4_exp/qsa_hisparse.py](qwen4_exp/qsa_hisparse.py) | [QSA HiSparse index expansion](docs/qsa_hisparse.md) |
 | [qwen4_exp/qsa_metadata.py](qwen4_exp/qsa_metadata.py) | [QSA, GBSA and PLE step metadata](docs/qwen4_exp_step_metadata.md) |
 | [qwen4_exp/quantize_qsa_query.py](qwen4_exp/quantize_qsa_query.py) | [A2/A3 INT8 GBSA query quantization](docs/qwen4_exp_c8.md) |

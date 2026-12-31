@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 
+from vllm_ascend.attention.utils import iter_pcp_segment_ranges
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.models.glm54.catlass import _history_pages, _window_pages
@@ -155,20 +156,19 @@ def pcp_window_layout(config, common, metadata) -> tuple[tuple[int, int, int], .
     batch = ctx.global_batch
     starts = batch.query_start_loc_np
     layout = []
-    for i, (segment, bound) in enumerate(zip(segments, bounds.tolist())):
-        req = segment.global_batch_req_idx
-        src, dst = segment.global_batch_slice, segment.rank_local_batch_slice
+    for i, ((req, src_start, dst_start, length), bound) in enumerate(
+        zip(iter_pcp_segment_ranges(segments, starts), bounds.tolist())
+    ):
+        src_stop = src_start + length
+        dst_stop = dst_start + length
         if (
             not 0 <= req < batch.num_reqs
-            or src.step not in (None, 1)
-            or dst.step not in (None, 1)
-            or not starts[req] <= src.start < src.stop <= starts[req + 1]
-            or (dst.start, dst.stop) != (cu[i], cu[i + 1])
-            or src.stop - src.start != dst.stop - dst.start
-            or bound != int(batch.num_computed_tokens_np[req]) + src.stop - int(starts[req])
+            or not starts[req] <= src_start < src_stop <= starts[req + 1]
+            or (dst_start, dst_stop) != (cu[i], cu[i + 1])
+            or bound != int(batch.num_computed_tokens_np[req]) + src_stop - int(starts[req])
         ):
             return None
-        layout.append((req, dst.stop, bound))
+        layout.append((req, dst_stop, bound))
     return tuple(layout)
 
 
