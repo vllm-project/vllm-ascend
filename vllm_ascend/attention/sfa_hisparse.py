@@ -309,7 +309,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
         # Without the model shape the fused kernels take, the layer keeps upstream's decode.
-        self._fused_enabled = fused_ops_enabled(self.vllm_config) and layer_fused_unsupported_reason(self) is None
+        self._fused_enabled: bool = fused_ops_enabled(self.vllm_config) and layer_fused_unsupported_reason(self) is None
         eligible = (
             not self._fused_enabled
             and self.enable_sparse_sfa_c8

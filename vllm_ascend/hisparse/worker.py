@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy
 
@@ -32,6 +33,9 @@ def _resolve_slot_invalidator(invalidate):
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
     _restore_executor = None
+    # vllm's worker builds it in its __init__. Declared here because mypy does not
+    # follow vllm, and __init__ replaces it with a wrapper of the same shape.
+    _invalidate_written_slots: Callable[..., None]
 
     def initialize(
         self,

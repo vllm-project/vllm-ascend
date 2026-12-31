@@ -24,7 +24,7 @@ from vllm_ascend.utils import bootstrap_custom_op_env
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
-    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadata
     from vllm_ascend.hisparse.plan_pipeline import AicpuPlanStream
     from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
 
@@ -288,8 +288,8 @@ def _same_view(a: torch.Tensor | None, b: torch.Tensor | None) -> bool:
 def compatible_group_inputs(
     cache: HiSparseCacheHandle,
     leader: HiSparseCacheHandle,
-    metadata: AscendSFAMetadata,
-    leader_metadata: AscendSFAMetadata,
+    metadata: AscendHiSparseMetadata,
+    leader_metadata: AscendHiSparseMetadata,
 ) -> bool:
     """Compare input views without reading stale per-forward state during lookahead."""
     runtime, first = cache.runtime, leader.runtime
@@ -439,7 +439,7 @@ class AscendHiSparseFusedOps:
     def prepare_mtp_reuse(
         self,
         cache: HiSparseCacheHandle,
-        metadata: AscendSFAMetadata,
+        metadata: AscendHiSparseMetadata,
         logical: torch.Tensor,
         plan: FusedPlan | None,
     ) -> None:
@@ -515,7 +515,7 @@ class AscendHiSparseFusedOps:
         self,
         cache: HiSparseCacheHandle,
         leader: HiSparseCacheHandle,
-        attn_metadata: AscendSFAMetadata | None,
+        attn_metadata: AscendHiSparseMetadata | None,
         *,
         layer_name: str = "<unknown>",
         reuse_topk: bool = False,
@@ -633,7 +633,7 @@ class AscendHiSparseFusedOps:
         self,
         cache: HiSparseCacheHandle,
         leader: HiSparseCacheHandle,
-        attn_metadata: AscendSFAMetadata | None,
+        attn_metadata: AscendHiSparseMetadata | None,
         *,
         layer_name: str = "<unknown>",
         reuse_topk: bool = False,
