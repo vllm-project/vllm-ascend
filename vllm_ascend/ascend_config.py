@@ -1347,9 +1347,13 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
-        if is_breakable_cudagraph_enabled(vc.compilation_config):
-            # Breakable skips model compilation. The worker only compiles static kernels
-            # during graph warmup when enable_npugraph_ex is False.
+        if (
+            is_breakable_cudagraph_enabled(vc.compilation_config)
+            or getattr(vc.compilation_config, "backend", None) == "inductor"
+        ):
+            # Breakable and the upstream Inductor backend bypass AscendCompiler.
+            # The worker only compiles static kernels during graph warmup when
+            # enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
 
         if vc.parallel_config.enable_fault_tolerance and is_950():
