@@ -33,7 +33,7 @@ from vllm_ascend.attention.sfa_v1 import (
 from vllm_ascend.attention.utils import is_dcp_enabled
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.hisparse import cache_ops, urma_sync
+from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
     AscendHiSparseCacheHandle,
     get_host_block_table,
@@ -904,7 +904,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             overlap_inputs = None
-            c8_ticket = None
             resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
             try:
                 if use_fast_residency:
@@ -914,7 +913,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 if overlap is not None and cache.runtime.is_group_leader:
                     if metadata.num_prefills:
                         valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
-                    physical, plan, host = resolve_and_wait(
+                    (physical, plan, host), c8_ticket = resolve_and_wait(
                         cache,
                         overlap.resolve_residency,
                         request_ids,
@@ -935,7 +934,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                             raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
                     host_block_table = get_host_block_table(cache)
                     assert host_block_table is not None
-                    physical = resolve_and_wait(
+                    physical, c8_ticket = resolve_and_wait(
                         cache,
                         get_residency_resolver(cache),
                         request_ids,
@@ -944,7 +943,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
                         block_size=metadata.block_size,
                         num_valid_rows=valid_rows,
                     )
-                    c8_ticket = urma_sync.take_c8_ticket(cache.runtime.cache_ops)
                     if c8_ticket is not None:
                         host = cache.runtime.cache_ops.overlap_host_cache
                         plan = c8_ticket.c8_plan

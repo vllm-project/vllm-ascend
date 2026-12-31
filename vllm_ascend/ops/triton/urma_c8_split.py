@@ -5,45 +5,6 @@
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit(do_not_specialize=["hr", "dr", "limit"])
-def _partition_kernel(
-    src,
-    dst,
-    counts,
-    capped,
-    owner,
-    hr,
-    dr,
-    limit,
-    ROWS: tl.constexpr,
-    R: tl.constexpr,
-    LANES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    row = pid // LANES
-    lane = pid % LANES
-    ids = tl.arange(0, R)
-    counts_v = tl.load(counts + ids, mask=ids < ROWS, other=0)
-    counts_v = tl.maximum(0, tl.minimum(counts_v, 2048))
-    start = tl.sum(tl.where(ids < row, counts_v, 0), 0)
-    count = tl.maximum(0, tl.minimum(tl.load(counts + row), 2048))
-    take = tl.minimum(count, tl.maximum(0, limit - start))
-    if lane == 0:
-        tl.store(capped + row, take)
-    # Each destination has one writer. Mark both sides on every replay,
-    # including the C8 tail that is absent from the capped packet.
-    for base in range(lane * BLOCK, count, LANES * BLOCK):
-        j = base + tl.arange(0, BLOCK)
-        off = row * 2048 + j
-        d = tl.load(dst + off, mask=j < count, other=-1)
-        h = tl.load(src + off, mask=j < count, other=-1)
-        valid = (j < count) & (d >= 0) & (d < dr)
-        safe_d = tl.where(valid, d, 0)
-        tag = tl.where((j < take) & (h >= 0) & (h < hr), h, -1)
-        tl.store(owner + safe_d, tag, mask=valid)
-
-
 @triton.jit(do_not_specialize=["dr"])
 def _residual_kernel(
     original,
@@ -80,31 +41,6 @@ def _residual_kernel(
     if word == 0:
         extra = tl.arange(0, 8)
         tl.store(residual + base + 2048 + extra, 0, mask=extra >= 2)
-
-
-def partition(source, destination, counts, capped, owner, hr, dr, limit):
-    """Return the contiguous per-row counts for the unchanged packet builder."""
-    rows, topk = source.shape
-    if not (0 < rows <= 1024 and topk == 2048 and 0 < dr <= owner.numel() and 0 <= limit < 2**31):
-        raise ValueError("Unsupported hybrid partition")
-    from vllm_ascend.ops.triton.hisparse import _default_urma_descriptor_lanes
-
-    lanes = _default_urma_descriptor_lanes(rows, topk, 128)
-    _partition_kernel[(rows * lanes,)](
-        source,
-        destination,
-        counts,
-        capped,
-        owner,
-        hr,
-        dr,
-        limit,
-        rows,
-        max(8, triton.next_power_of_2(rows)),
-        lanes,
-        128,
-    )
-    return capped[:rows]
 
 
 def build_residual(original, mapped, owner, residual, dr, stride, page):

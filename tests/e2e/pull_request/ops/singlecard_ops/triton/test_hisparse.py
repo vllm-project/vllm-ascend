@@ -45,9 +45,12 @@ def _set_host_bitmap(plan):
 @pytest.mark.parametrize("limit", [0, 1, 2, 3, 3072])
 def test_urma_c8_split_replay(limit):
     """Exercise two queries, a duplicate and a second request with the same Host ID."""
-    from vllm_ascend.ops.triton.urma_c8_split import build_residual, partition
+    from vllm_ascend.ops.triton.urma_c8_split import build_residual
 
-    rows, topk, page, stride = 4, 2048, 128, 544
+    rows, topk, page, stride, width = 4, 2048, 128, 544, 656
+    bindings = _synthetic_urma_bindings()
+    layouts = [(32, 256, width, page, stride * width)] * 3
+    bank = allocate_descriptor_bank("npu", rows * topk)
     src = torch.full((rows, topk), -1, dtype=torch.int32)
     dst = torch.full_like(src, -1)
     mapped = torch.full_like(src, -1)
@@ -60,10 +63,10 @@ def test_urma_c8_split_replay(limit):
     refs, indices = plan.npu(), mapped.npu()
     owner = torch.full((256,), -1, device="npu", dtype=torch.int32)
     counts = torch.zeros(rows, device="npu", dtype=torch.int32)
-    capped, residual = torch.empty_like(counts), torch.empty_like(refs)
+    residual = torch.empty_like(refs)
 
     def forward():
-        partition(source, dest, counts, capped, owner, 32, 256, limit)
+        build_urma_descriptors(source, dest, counts, bank, bindings, layouts, row_split=(owner, limit))
         build_residual(refs, indices, owner, residual, 256, stride, page)
 
     forward()
@@ -83,7 +86,8 @@ def test_urma_c8_split_replay(limit):
         mapped.fill_(-1)
         expected = plan.clone()
         # Layout includes page gaps. The duplicate can be in a different bitmap word.
-        for pos, (host, d) in enumerate((order + [(7, 131)])[:n]):
+        compact = order + [(7, 131)]
+        for pos, (host, d) in enumerate(compact[:n]):
             row, col = [(0, 31), (0, 32), (2, 0)][pos]
             for q, j, ref in ((row, col, host), (row + 1, 2047 - col, -2 - host)):
                 mapped[q, j] = stride + d % page
@@ -95,7 +99,8 @@ def test_urma_c8_split_replay(limit):
         refs.copy_(plan)
         indices.copy_(mapped)
         graph.replay()
-        assert capped.cpu().tolist() == [min(taken, 2), 0, max(taken - 2, 0), 0]
+        hosts, targets = torch.tensor(compact, dtype=torch.int64)[:taken].T
+        _assert_urma_packets(bank, bindings, layouts, src.numel(), hosts, targets)
         assert torch.equal(residual.cpu(), expected)
 
 
@@ -498,7 +503,7 @@ def test_urma_request_split_replay(prefix_rows, diagnostic):
     plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32)
     plan[:, topk:] = 0
     original = plan.npu()
-    residual = torch.empty_like(original)
+    residual = original.clone()
     trace = torch.zeros((1025, 4), dtype=torch.int32, device="npu") if diagnostic else None
 
     def forward():
@@ -526,6 +531,7 @@ def test_urma_request_split_replay(prefix_rows, diagnostic):
             ([0, 0, 1, 1], [2048, 1024, 1, 0], 2),  # A complete request fits exactly.
             ([0, 0, 0, 1], [2048, 1025, 0, 1], 0),  # One request crosses K between queries.
             ([0, 1, 1, 2], [2048, 1025, 0, 1], 1),  # Change only the request IDs.
+            # At exact K, clear the preceding duplicate whose sole bit was bit 31 of the second word.
             ([0, 0, 0], [2048, 1024, 0], 3),
             ([0, 0], [500, 0], 2),
             ([], [], 0),

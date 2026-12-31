@@ -32,9 +32,8 @@ _MAX_SPLIT_HOT_ROWS = 1 << 22
 class _SplitWorkspace:
     limit: int
     residual: torch.Tensor
-    # Only the exact-row control needs a destination table and capped counts.
+    # Only the exact-row control needs a destination table.
     owner: torch.Tensor | None = None
-    counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -72,19 +71,16 @@ def profile_descriptor_bank(group, manager, *, split_eligible=False, group_index
                     # One workspace per bank. Hot capacity is unknown until KV binding.
                     from .cache_ops import HOST_PLAN_BITMAP_WORDS
 
-                    max_rows = capacity // topk
-                    residual = torch.empty(
-                        (max_rows, topk + HOST_PLAN_BITMAP_WORDS), dtype=torch.int32, device=plan.device
+                    residual = torch.full(
+                        (capacity // topk, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32, device=plan.device
                     )
+                    # Each request-split replay can skip rows already in the all-hit state.
+                    owner = None
                     if by_request:
-                        split = _SplitWorkspace(limit, residual)
+                        residual[:, topk:].zero_()
                     else:
-                        split = _SplitWorkspace(
-                            limit,
-                            residual,
-                            torch.empty(_MAX_SPLIT_HOT_ROWS, dtype=torch.int32, device=plan.device),
-                            torch.empty(max_rows, dtype=torch.int32, device=plan.device),
-                        )
+                        owner = torch.empty(_MAX_SPLIT_HOT_ROWS, dtype=torch.int32, device=plan.device)
+                    split = _SplitWorkspace(limit, residual, owner)
         except (RuntimeError, MemoryError, OSError) as exc:
             logger.warning_once("HiSparse URMA descriptor allocation failed (%s).", str(exc))
             return None
@@ -206,9 +202,8 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
     split = ws.split if c8_inputs is not None else None
     if split is not None and getattr(runtime.index_group, "_ascend_gather_plan", False):
         split = None
+    request_split = row_split = trace = None
     if split is not None:
-        from .cache_ops import HOST_PLAN_BITMAP_WORDS
-
         hr, dr, width, page, stride_bytes = layouts[0]
         stride = runtime.cache_ops.attention_block_stride
         leader_layout = _cache_layout(runtime.host_cache, runtime.hot.cache)
@@ -228,50 +223,46 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
             split = None
         else:
             original, mapped, request_ids, num_valid_rows = c8_inputs
-            _check_tensor(original, "C8 plan", pool.device, (torch.int32,), shape=(rows, topk + HOST_PLAN_BITMAP_WORDS))
-            _check_tensor(mapped, "C8 indices", pool.device, (torch.int32,), shape=(rows, topk))
+            residual = split.residual[:rows]
+            if split.owner is None:
+                request_split = request_ids, num_valid_rows, original, residual, split.limit
+                trace = runtime.index_group._ascend_urma_trace
+            else:
+                _check_tensor(original, "C8 plan", pool.device, (torch.int32,), shape=residual.shape)
+                _check_tensor(mapped, "C8 indices", pool.device, (torch.int32,), shape=(rows, topk))
+                row_split = split.owner, split.limit
 
     def build(bank, slots):
-        selected = counts
-        if split is not None:
-            if split.owner is None:
-                return build_urma_descriptors(
-                    source,
-                    destination,
-                    counts,
-                    bank,
-                    bindings,
-                    layouts,
-                    request_split=(request_ids, num_valid_rows, original, split.residual[:rows], split.limit),
-                    request_trace=runtime.index_group._ascend_urma_trace,
-                )
-            from vllm_ascend.ops.triton import urma_c8_split
+        build_urma_descriptors(
+            source,
+            destination,
+            counts,
+            bank,
+            bindings,
+            layouts,
+            request_split=request_split,
+            row_split=row_split,
+            request_trace=trace,
+        )
 
-            assert split.counts is not None
-            selected = urma_c8_split.partition(
-                source, destination, counts, split.counts, split.owner, hr, dr, split.limit
-            )
-        build_urma_descriptors(source, destination, selected, bank, bindings, layouts)
+    # Apply the budget only after every layout fallback has been resolved.
+    limit = split.limit if split is not None else None
+    ticket = capture_device(ws, rows, topk, bindings, producer, build, limit=limit)
+    if split is None:
+        return ticket
 
-    ticket = capture_device(ws, rows, topk, bindings, producer, build)
-    if split is not None:
-        if split.owner is None:
-            # The builder writes both outputs before descriptor_ready. The
-            # existing payload waits and bank release also protect this view.
-            ticket.c8_plan = split.residual[:rows]
-            logger.info_once(
-                "HiSparse request split captured (budget=%d, rows=%d).", split.limit, rows, scope="process"
-            )
-            return ticket
-        from vllm_ascend.ops.triton import urma_c8_split
+    ticket.c8_plan = residual
+    if split.owner is None:
+        logger.info_once("HiSparse request split captured (budget=%d, rows=%d).", limit, rows, scope="process")
+    else:
+        from vllm_ascend.ops.triton.urma_c8_split import build_residual
 
-        # The URMA stream can already start F1. The producer finishes the
-        # residual plan concurrently. Each follower also waits for this event.
-        ticket.c8_plan = urma_c8_split.build_residual(original, mapped, split.owner, split.residual, dr, stride, page)
+        # Exact-row mode finishes the shared plan concurrently with F1.
+        build_residual(original, mapped, split.owner, residual, dr, stride, page)
         ready = torch.npu.Event()
         ready.record(producer)
         assert ticket.payload_events is not None
         for events in ticket.payload_events:
             events.append(ready)
-        logger.info_once("HiSparse C8 split captured (budget=%d, rows=%d).", split.limit, rows, scope="process")
+        logger.info_once("HiSparse C8 split captured (budget=%d, rows=%d).", limit, rows, scope="process")
     return ticket

@@ -426,7 +426,7 @@ def test_a5_packed_c8_request_split_matches_full_refill() -> None:
     plan[2, 35], plan[2, topk - 1] = 1, 2
     plan[3, 35], plan[3, topk - 1] = -3, -4
     plan[2:, topk], plan[2:, topk + 1] = 1 << 1, -(1 << 31)
-    residual = torch.empty_like(hits)
+    residual = hits.clone()
     valid = torch.tensor([rows], dtype=torch.int32, device="npu")
     ids = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device="npu")
     counts = torch.tensor([1, 0, 2, 0], dtype=torch.int32, device="npu")

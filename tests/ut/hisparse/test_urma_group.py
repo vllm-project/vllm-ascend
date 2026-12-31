@@ -81,7 +81,7 @@ def test_ineligible_keeps_original(condition):
     with patch.object(urma_group, "get_forward_context", return_value=case.mode), scope:
         entry = urma_group.select_batch_resolver(case.cache, case.metadata)
         assert entry is urma_group.resolve_direct
-        assert entry(case.cache, lambda value: value, "physical") == "physical"
+        assert entry(case.cache, lambda value: value, "physical") == ("physical", None)
 
 
 @pytest.mark.parametrize("legacy", [True, False], ids=["v0.36.0", "main"])
@@ -126,10 +126,13 @@ def test_batch_selection_with_core_cache_handles():
             assert urma_group.select_batch_resolver(cache, batch) == expected
 
 
-def test_group_resolves_then_waits_at_each_consumer():
+@pytest.mark.parametrize("split", [False, True])
+def test_group_resolves_then_waits_at_each_consumer(split):
     case, resolver = _make_case()
     calls: list[tuple[str, object] | tuple[str, int, object]] = []
     ticket = urma_sync.LayerWaits(case.group.copy_stream)
+    if split:
+        ticket.c8_plan = torch.empty((4, 2056), dtype=torch.int32)
     ticket.payload_events = [[SimpleNamespace()], [SimpleNamespace()], [SimpleNamespace()]]
     compute = SimpleNamespace(stream_id=9, device=torch.device("cpu"), wait_event=lambda e: calls.append(("wait", e)))
 
@@ -146,7 +149,7 @@ def test_group_resolves_then_waits_at_each_consumer():
         urma_sync.capture_scope(graph),
     ):
         entry = urma_group.select_batch_resolver(case.cache, case.metadata)
-        assert entry(case.cache, resolver) == "physical"
+        assert entry(case.cache, resolver) == ("physical", None)
         assert calls == [("prefetch", 3, (4, 8))]
 
         def resolve_follower(index, *, result):
@@ -154,8 +157,12 @@ def test_group_resolves_then_waits_at_each_consumer():
             return result
 
         for i, member in enumerate(case.cache.index_group_caches[1:]):
-            assert entry(member, resolve_follower, i, result=i) == i
+            physical, consumer = entry(member, resolve_follower, i, result=i)
+            assert physical == i
+            assert consumer is (ticket if split else None)
             assert calls[-2:] == [("resolve", i), ("wait", ticket.payload_events[i][0])]
+            if consumer is not None:
+                consumer.finish_c8(compute)
         assert len(calls) == 7
 
 

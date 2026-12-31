@@ -4,16 +4,17 @@
 
 The experimental Ascend 950 decode path splits a group of three followers
 between URMA prefetch and fused C8 attention. It is disabled by default.
-The exact-row control uses the two kernels documented here. The
+The exact-row control adds one residual kernel after the descriptor builder. The
 [whole-request alternative](hisparse.md#optional-whole-request-split)
 builds the descriptor packets and follower plan in a single launch.
 Both require the Decode worker to enable `enable_hisparse_urma_prefetch`
 on the HiSparseConnector with a MooncakeConnectorV2 MemFabric consumer.
 The experiments use the standard C8 plan and exclude gather plans.
 
-For compact row i with count c and prefix p, `partition` selects
-`min(c, max(0, limit - p))` entries. The kernel records the source ID for
-each selected destination and -1 for each remaining destination.
+For compact row i with count c and prefix p, the builder selects
+`min(c, max(0, limit - p))` entries. It records each selected source ID
+while writing descriptors. For the suffix it loads only destinations
+and clears their owner entries to -1.
 `build_residual` converts mapped attention indices back to dense Hot rows.
 It switches all references to a prefetched row to device hits, preserves
 the other signed references and rebuilds the bitmap. A single residual
@@ -43,15 +44,12 @@ For a separate R diagnostic run, `_C8_REQUEST_TRACE = True` records total
 and selected rows on device. The worker logs the last 1,024 samples per
 group on normal shutdown. Leave it off when timing the experiment.
 
-## Parameters
+## Residual kernel parameters
 
 | Parameter | Direction | Description | Type | Shape |
 | --- | --- | --- | --- | --- |
-| source, destination | In | Compact Host and dense Hot row IDs | int32 | R x 2048 |
-| counts | In | Number of compact entries per row | int32 | R |
-| capped | Out | Per-row URMA counts | int32 | At least R |
-| owner | Scratch | Indexed by dense Hot row | int32 | At least dr |
-| hr, dr, limit | Attribute | Host and Hot row bounds and URMA budget per follower | int | Scalar |
+| owner | In | Builder output indexed by dense Hot row | int32 | At least dr |
+| dr | Attribute | Hot row bound | int | Scalar |
 | original | In | Signed refill plan and eight bitmap words | int32 | R x 2056 |
 | mapped | In | Compacted attention indices with page gaps | int32 | R x 2048 |
 | residual | Out | Signed plan and bitmap for each follower | int32 | At least R x 2056 |
@@ -64,14 +62,16 @@ provides preallocated scratch and outputs. The C8 overlap resolver must
 emit one valid compact entry per missing destination. Every signed Host
 reference must map to such a destination. Only these entries in the
 ownership table are read, and each is overwritten on every replay.
-The two kernels run in order on the same producer stream. The plan remains
-live through the last follower attention. Host and Hot bounds and the limit
-are runtime scalars. Row geometry, lane count, page size and stride may
-specialize the JIT kernels.
+The builder and residual kernel run in order on the same producer stream.
+The latter overlaps the first URMA copy. All three followers wait for
+the plan, which remains live through the last attention. Both modes
+preserve the packet layout and skip batches beyond the budget at capture.
+The zero-budget control retains one empty batch per follower. A layout
+fallback restores the full packet and all batch submissions.
 
 ## Origin and Differences
 
-These kernels extend the Ascend-specific HiSparse C8 resolver and reuse the
+This kernel consumes the Ascend-specific HiSparse C8 resolver output and the
 [URMA descriptor builder](hisparse.md). The leader keeps its original plan.
 The experiment changes neither request routing nor the KV transport protocol.
 
@@ -88,8 +88,9 @@ pytest -sv tests/e2e/pull_request/ops/singlecard_ops/test_fused_sparse_attention
 ## Example
 
 ```python
-from vllm_ascend.ops.triton.urma_c8_split import build_residual, partition
+from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+from vllm_ascend.ops.triton.urma_c8_split import build_residual
 
-selected = partition(src, dst, counts, capped, owner, hr, dr, limit)
+build_urma_descriptors(src, dst, counts, bank, bindings, layouts, row_split=(owner, limit))
 tail = build_residual(original, mapped, owner, residual, dr, stride, page)
 ```

@@ -69,7 +69,7 @@ class DevicePrefetchTest(unittest.TestCase):
         self.assertEqual(frame.batches[1][3].shape, (1,))
 
     def test_device_packets_order_and_bank_reuse(self):
-        trace: list[tuple[str] | tuple[str, object]] = []
+        trace: list[tuple[str, object]] = []
         device = torch.device("cpu")
 
         class Event:
@@ -101,11 +101,13 @@ class DevicePrefetchTest(unittest.TestCase):
             device=device,
             wait_event=lambda event: trace.append(("ready", event.stream)),
         )
-        bank = torch.empty((3, 128), dtype=torch.uint8)
+        # A 33-row graph spans two batches per follower, even when K fits in one.
+        rows, topk = 33, 2048
+        bank = fc.allocate_descriptor_bank(device, rows * topk)
         ws = NS(urma_resources=NS(stream=lane), descriptor_bank=bank, descriptor_producer_ptr=99)
 
-        def sparse_copy(*_args):
-            trace.append(("copy",))
+        def sparse_copy(src, *_args):
+            trace.append(("copy", src.numel()))
             return 0
 
         arena = NS(sparse_copy=sparse_copy)
@@ -114,18 +116,21 @@ class DevicePrefetchTest(unittest.TestCase):
         npu = NS(Event=Event, stream=lambda _: contextlib.nullcontext())
 
         with patch.object(torch, "npu", npu, create=True), fs.capture_scope(graph):
-            t1 = fc.capture_device(ws, 2, 2, bindings, producer, lambda b, s: trace.append(("build", s)))
-            for layer in range(3):
-                t1.wait_layer(layer, compute)
-            # Second group reusing the same bank must wait on bank_release from compute.
-            t2 = fc.capture_device(ws, 2, 2, bindings, producer, lambda b, s: trace.append(("build", s)))
-            for layer in range(3):
-                t2.wait_layer(layer, compute)
+            cases = [(None, 2), (0, 1), (3072, 1), (65_536, 1), (65_537, 2)]
+            for limit, batches in cases:
+                with self.subTest(limit=limit):
+                    start = len(trace)
+                    ticket = fc.capture_device(
+                        ws, rows, topk, bindings, producer, lambda b, s: trace.append(("build", s)), limit=limit
+                    )
+                    for layer in range(3):
+                        ticket.wait_layer(layer, compute)
+                    sizes = [size for op, size in trace[start:] if op == "copy"]
+                    self.assertEqual(sizes, [65_536, 2048][:batches] * 3)
 
-        self.assertEqual(trace.count(("build", 4)), 2)
-        self.assertEqual(trace.count(("copy",)), 6)
-        self.assertIn(("reuse", 100), trace)
-        self.assertEqual(len(getattr(graph, fs._DEVICE_WAITS_ATTR)), 2)
+        self.assertEqual(trace.count(("build", rows * topk)), len(cases))
+        self.assertEqual(trace.count(("reuse", 100)), len(cases) - 1)
+        self.assertEqual(len(getattr(graph, fs._DEVICE_WAITS_ATTR)), len(cases))
 
     def test_c8_plan_lives_through_last_attention(self):
         trace: list[int | str] = []
@@ -140,9 +145,8 @@ class DevicePrefetchTest(unittest.TestCase):
             ticket.c8_plan = torch.empty((1, 2056), dtype=torch.int32)
             for i, op in enumerate(ops):
                 fs.defer_follower_wait(op, ticket, i)
-                fs.wait_for_follower(op)
-                self.assertIs(fs.take_c8_ticket(op), ticket)
-                self.assertIsNone(fs.take_c8_ticket(op))
+                self.assertIs(fs.wait_for_follower(op), ticket)
+                self.assertIsNone(fs.wait_for_follower(op))
                 self.assertNotIn("release", trace)
                 if i == 2:
                     with self.assertRaisesRegex(RuntimeError, "Cannot reuse"):

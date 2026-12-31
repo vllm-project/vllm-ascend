@@ -79,7 +79,8 @@ the registered buffers and submits the copies on the URMA stream.
 | `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
 | `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
 | `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
-| `request_split` | Optional | Request IDs, valid length, original plan, separate output plan, row budget | Contiguous INT32 [rows], [1], [rows, 2056], [rows, 2056] and a nonnegative signed 32-bit integer |
+| `request_split` | Optional | Request IDs, valid length, original plan, persistent follower plan, row budget | Contiguous INT32 [rows], [1], [rows, 2056], [rows, 2056] and a nonnegative signed 32-bit integer |
+| `row_split` | Optional | [Exact-row control](urma_c8_split.md), mutually exclusive with `request_split` | Contiguous INT32 owner table covering all Hot rows and a nonnegative signed 32-bit budget |
 | `request_trace` | Optional, in place | Zero-initialized diagnostic ring, private to a serialized producer and group | Contiguous INT32 [1025, 4] |
 
 The caller provides same-device tensors, 1 to 1024 rows and a positive topk
@@ -117,23 +118,23 @@ batches. Rounding to nearest avoids halving parallelism on lower-core SKUs
 
 #### Optional whole-request split
 
-The experimental PD decode path requires topk 2048, one contiguous run per
-request ID in the valid prefix and a compact miss list deduplicated within
-each request. The budget is shared by the three followers and applied to each
-packet independently. Include complete requests in order until the next one
-would exceed the budget. Even a query with zero compact entries can have
-duplicate reads. The entire request stays on one side of the boundary.
+Both A5 overlap resolvers pack unique misses densely within each contiguous
+request. For query j in that request the count is
+`clamp(request_misses - j * 2048, 0, 2048)`. Only a full query row that
+still fits may need a look ahead using request IDs. A zero-count query may
+still have duplicate reads. Keep every query in a request on the same side.
+The first query of the crossing request publishes the retained prefix length
+for all three packets. If all requests fit, the last valid query publishes
+the total. Program zero publishes zero for an empty batch.
 
-Only lane zero of a row writes its follower plan. It clears the signed
-references to -1 and all eight bitmap words to zero for prefetched or padded
-rows. Otherwise it copies the entire original row. The two plans must occupy
-disjoint storage. The first query of the crossing request publishes the
-retained prefix length for every packet, or program zero publishes the total
-when all requests fit. There is no cross-program read of these outputs.
-The producer records descriptor readiness after this kernel. The bank and
-plan remain live through the last follower attention.
+Initialize the separate follower plan once to all hits (-1 references and
+eight zero bitmap words per row). Lane zero copies each C8 row in full.
+For prefetched or padded rows it resets the entire row only if either of
+the two active bitmap words indicates a previous Host read. The plan stays
+valid between replays. The producer signals descriptor readiness after
+the kernel and waits for the last follower before reusing the bank and plan.
 
-The split and diagnostic flags select compile-time variants. Request IDs,
+Optional pointers select compile-time variants. Request IDs,
 valid length and counts can change at replay. The runtime budget is captured
 by value and requires graph recapture to change. Optional diagnostics save
 the invocation count in element [0, 0] and the latest 1024 records of

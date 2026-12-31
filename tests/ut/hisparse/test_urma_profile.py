@@ -203,11 +203,9 @@ class TestUrmaProfile(TestCase):
             with patch.object(urma_prefetch, "_C8_SPLIT_BY_REQUEST", False):
                 self.profile(leader)
                 self.assertIsNotNone(group._ascend_urma_bank.split.owner)
-                self.assertEqual(group._ascend_urma_bank.split.counts.shape, (4,))
             with patch.object(urma_prefetch, "_C8_SPLIT_BY_REQUEST", True):
                 self.profile(leader)
                 self.assertIsNone(group._ascend_urma_bank.split.owner)
-                self.assertIsNone(group._ascend_urma_bank.split.counts)
 
     def test_request_split_uses_profiled_plan_only_for_matching_layouts(self):
         self._pd()
@@ -222,8 +220,9 @@ class TestUrmaProfile(TestCase):
             self.profile(leader)
         bank = group._ascend_urma_bank
         self.assertIsNone(bank.split.owner)
-        self.assertIsNone(bank.split.counts)
         self.assertEqual(bank.split.residual.shape, (4, 2056))
+        self.assertTrue(torch.all(bank.split.residual[:, :2048] == -1))
+        self.assertTrue(torch.all(bank.split.residual[:, 2048:] == 0))
 
         pool = NS(device=bank.tensor.device, arena=object(), zero_address=1)
         registration = NS(_urma_pool=pool, address_of=lambda host: host.data_ptr())
@@ -241,11 +240,13 @@ class TestUrmaProfile(TestCase):
         ids = torch.tensor([0, 0], dtype=torch.int32)
         valid = torch.tensor([2], dtype=torch.int32)
 
-        def capture(ws, rows, topk, bindings, stream, build):
+        def capture(ws, rows, topk, bindings, stream, build, *, limit):
+            self.assertEqual(limit, 3072 if stride == 8 else None)
             build(bank.tensor, rows * topk)
             return NS(c8_plan=None, payload_events=[[i] for i in range(3)])
 
-        def build(source, destination, selected, *args, request_split=None, request_trace=None):
+        def build(source, destination, selected, *args, request_split=None, row_split=None, request_trace=None):
+            self.assertIsNone(row_split)
             self.assertIsNone(request_trace)
             self.assertIs(selected, counts)
             if request_split is not None:

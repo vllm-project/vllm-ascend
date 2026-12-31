@@ -53,7 +53,7 @@ class UrmaPrefetchResources:
             self._closed = True
 
 
-def capture_device(ws, rows, topk, bindings, stream, build):
+def capture_device(ws, rows, topk, bindings, stream, build, *, limit: int | None = None):
     """Build all follower packets on the producer, then submit on one URMA stream."""
     lane = ws.urma_resources.stream
     producer = sync._pointer(stream)
@@ -70,10 +70,12 @@ def capture_device(ws, rows, topk, bindings, stream, build):
     ticket.descriptor_ready = descriptor_ready
     lane.wait_event(descriptor_ready)
     events = []
+    # Keep full packet offsets and one empty submission for the zero-budget control.
+    batches = None if limit is None else max(1, (limit + MAX_BATCH - 1) // MAX_BATCH)
     with torch.npu.stream(lane):
         for layer, (arena, *_addresses) in enumerate(bindings):
             frame = UrmaDescriptorFrame(bank[layer], slots)
-            for args in frame.batches:
+            for args in frame.batches[:batches]:
                 rc = arena.sparse_copy(*args, frame.npu.device)
                 if rc != 0:
                     raise RuntimeError(f"A5 AICPU follower {layer + 2} sparse_copy returned {rc}")

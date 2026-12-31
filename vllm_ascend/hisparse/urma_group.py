@@ -156,7 +156,7 @@ class _GroupCapture:
 
 
 def resolve_direct(cache, resolver, *args, **kwargs):
-    return resolver(*args, **kwargs)
+    return resolver(*args, **kwargs), None
 
 
 def select_batch_resolver(cache, metadata):
@@ -204,14 +204,13 @@ class UrmaGroup:
         )
 
     def resolve_and_wait(self, cache, resolver, *args, **kwargs):
-        """Stage all followers on the leader. Join each copy only at its consumer."""
+        """Return the resolver output and any C8 plan ticket needed by this follower."""
         from .urma_sync import wait_for_follower
 
         runtime = cache.runtime
         if not runtime.is_group_leader:
             physical = resolver(*args, **kwargs)
-            wait_for_follower(runtime.cache_ops)
-            return physical
+            return physical, wait_for_follower(runtime.cache_ops)
 
         followers = tuple(runtime.index_group.followers)
         capture = _GroupCapture(runtime, followers)
@@ -224,7 +223,7 @@ class UrmaGroup:
             raise RuntimeError(
                 f"HiSparse URMA expected {len(followers)} follower gathers in order, got {capture.next_follower}"
             )
-        return physical
+        return physical, None
 
     def stage_c8_plan(self, plan, physical, request_ids, num_valid_rows) -> None:
         """Only the active leader capture can opt into the C8 split."""

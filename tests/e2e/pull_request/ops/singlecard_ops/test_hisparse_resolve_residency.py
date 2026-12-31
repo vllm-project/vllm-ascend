@@ -2487,7 +2487,7 @@ def test_hisparse_a5_unified_urma_c8_split(by_request):
     """Consume native MTP3 swap outputs and distinguish exact and request-aligned budgets."""
     from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
     from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
-    from vllm_ascend.ops.triton.urma_c8_split import build_residual, partition
+    from vllm_ascend.ops.triton.urma_c8_split import build_residual
 
     topk, limit, width = 2048, 3072, 656
     # Each request has four queries sharing all selected tokens. Compact
@@ -2497,9 +2497,9 @@ def test_hisparse_a5_unified_urma_c8_split(by_request):
     bindings = [(None, (i + 1) << 36, (i + 4) << 36, 7 << 36) for i in range(3)]
     layouts = [(s.host_rows, s.hot_rows, width, s.block, s.attn_stride * width)] * 3
     bank = allocate_descriptor_bank("npu", s.sh.numel())
-    residual = torch.empty_like(s.resolved)
+    residual = torch.full_like(s.resolved, -1)
+    residual[:, topk:] = 0
     owner = torch.empty(s.hot_rows, device="npu", dtype=torch.int32)
-    capped = torch.empty_like(s.sc)
     for cold in (True, False):
         _call_unified(s)
         assert not s.errors.cpu().any()
@@ -2517,8 +2517,7 @@ def test_hisparse_a5_unified_urma_c8_split(by_request):
                 request_split=(s.requests, s.starts[-1:], s.resolved, residual, limit),
             )
         else:
-            selected = partition(s.sh, s.sd, s.sc, capped, owner, s.host_rows, s.hot_rows, limit)
-            build_urma_descriptors(s.sh, s.sd, selected, bank, bindings, layouts)
+            build_urma_descriptors(s.sh, s.sd, s.sc, bank, bindings, layouts, row_split=(owner, limit))
             build_residual(s.resolved, s.attention, owner, residual, s.hot_rows, s.attn_stride, s.block)
 
         used = (topk if by_request else limit) if cold else 0

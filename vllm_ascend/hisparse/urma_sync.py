@@ -72,7 +72,6 @@ class _Captured:
         self.graph = graph
         self.tickets: list[LayerWaits] = []
         self.follower_waits: dict[object, tuple[LayerWaits, int]] = {}
-        self.c8_consumers: dict[object, LayerWaits] = {}
         self.device_banks: dict[int, LayerWaits] = {}
 
 
@@ -87,18 +86,14 @@ def defer_follower_wait(ops, ticket: LayerWaits, layer: int) -> None:
     waits[ops] = (ticket, layer)
 
 
-def wait_for_follower(ops) -> None:
-    if capturing():
-        wait = _SCOPE.active.follower_waits.pop(ops, None)
-        if wait is not None:
-            ticket, layer = wait
-            ticket.wait_layer(layer, torch.npu.current_stream())
-            if ticket.c8_plan is not None:
-                _SCOPE.active.c8_consumers[ops] = ticket
-
-
-def take_c8_ticket(ops) -> LayerWaits | None:
-    return _SCOPE.active.c8_consumers.pop(ops, None) if capturing() else None
+def wait_for_follower(ops) -> LayerWaits | None:
+    """Wait for Hot KV and return a ticket only when attention must consume its plan."""
+    wait = _SCOPE.active.follower_waits.pop(ops, None) if capturing() else None
+    if wait is None:
+        return None
+    ticket, layer = wait
+    ticket.wait_layer(layer, torch.npu.current_stream())
+    return ticket if ticket.c8_plan is not None else None
 
 
 @contextlib.contextmanager
@@ -117,7 +112,7 @@ def capture_scope(graph) -> Iterator[None]:
         yield
         if group.follower_waits or any(t._recorded != t.layers for t in group.tickets):
             raise RuntimeError("Missing follower completion wait during graph capture")
-        if group.c8_consumers or any(t.c8_plan is not None and t._consumed != t.layers for t in group.tickets):
+        if any(t.c8_plan is not None and t._consumed != t.layers for t in group.tickets):
             raise RuntimeError("Missing HiSparse C8 plan consumer during graph capture")
         if group.tickets:
             setattr(graph, _DEVICE_WAITS_ATTR, tuple(group.tickets))
