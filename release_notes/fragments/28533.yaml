@@ -1,0 +1,4 @@
+pr: 28533
+entries:
+  - category: bugfix
+    text: Models using Gemma RMSNorm no longer fail at normalization when the custom RMSNorm operator is unavailable or disabled.
