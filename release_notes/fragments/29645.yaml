@@ -1,0 +1,7 @@
+pr: 29645
+entries:
+  - category: feature
+    text: >-
+      Qwen3.6-35B-A3B now supports ReplaySSM with Mooncake prefill/decode
+      transfer and Memcache prefix pooling through `MultiConnector` at TP1.
+      Enable speculative decoding and set `--use-replayssm` on both sides.
