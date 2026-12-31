@@ -5,9 +5,9 @@ entries:
       Fixed startup and rebalancing failures with dynamic EPLB on DeepSeek
       V4.1 Flash when the DSpark draft has fewer experts than the target.
       DSpark now loads the configured redundant expert weights at startup.
-      On A3 with W4A8 and draft EPLB enabled, set `enable_fused_mc2` to 0
-      in `--additional-config` to avoid the drop in draft token acceptance
-      observed with `enable_fused_mc2=1`.
+      On A3 with a W4A8 target and dynamic draft EPLB, set `enable_fused_mc2`
+      to 0 in `--additional-config` to avoid lower draft token acceptance after
+      expert migration unless your build includes the fix from #27565.
   - category: breaking
     text: >-
       DeepSeek V4.1 Flash with DSpark previously accepted target-only static

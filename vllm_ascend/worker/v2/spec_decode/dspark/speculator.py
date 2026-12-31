@@ -24,6 +24,7 @@ from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
+from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -33,11 +34,14 @@ from vllm.v1.worker.gpu.spec_decode.dspark.speculator import (
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -104,6 +108,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             self.draft_model_config,
             context_kv_only=self.context_kv_only,
         )
+        self._warn_on_fused_mc2_draft_eplb(target_model, model)
         if hasattr(model, "post_process"):
             model.post_process(self.vllm_config)
         if hasattr(model, "configure_target_aux_hidden_capture"):
@@ -112,6 +117,46 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         self._lmhead_tp_wrap_draft_logits(model)
 
         return model
+
+    def _warn_on_fused_mc2_draft_eplb(self, target: torch.nn.Module, draft: torch.nn.Module) -> None:
+        # TODO: Remove once #27565 fixes stacked NZ writeback during expert migration.
+        draft_hf = getattr(self.draft_model_config, "hf_config", None)
+        if self.context_kv_only or getattr(draft_hf, "architectures", None) != ["DeepseekV41DSparkModel"]:
+            return
+        layers = getattr(draft, "moe_mlp_layers", ())
+        if not layers or not self.vllm_config.speculative_config.draft_enable_eplb:
+            return
+        config = get_ascend_config()
+        if (
+            config.eplb_config.mode != "dynamic"
+            or config.enable_fused_mc2 != 1
+            or get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.FUSED_OR_CAPACITY
+        ):
+            return
+        # CANN MegaMoE can already store each expert separately on A3.
+        for layer in layers:
+            if not layer.enable_eplb:
+                continue
+            routed = getattr(layer.experts, "routed_experts", layer.experts)
+            weight = getattr(routed, "w13_weight", None)
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.ndim == 3
+                and weight.dtype in (torch.bfloat16, torch.float16)
+            ):
+                break
+        else:
+            return
+        from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+
+        if any(isinstance(m, AscendRoutedExperts) and m.quant_type == QuantType.W4A8 for m in target.modules()):
+            logger.warning_once(
+                "DeepSeek V4.1 DSpark on A3 with a W4A8 target and dynamic draft EPLB: "
+                "without the fix in https://github.com/vllm-project/vllm-ascend/pull/27565, "
+                "expert migration with enable_fused_mc2=1 may reduce draft token acceptance. "
+                "Set enable_fused_mc2 to 0 in --additional-config if your build lacks the fix. "
+                "If your build includes the fix, you can keep enable_fused_mc2=1."
+            )
 
     def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
         """Pad/trim the DSpark draft LM head around its collectives.

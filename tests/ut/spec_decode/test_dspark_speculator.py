@@ -86,6 +86,48 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
 
 
+@pytest.mark.parametrize(
+    "case", ["affected", "other-draft", "a5", "w8a8", "mc2-off", "draft-off", "layer-off", "static", "kv-only", "list"]
+)
+def test_dspark_draft_migration_warning(monkeypatch, case):
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+    from vllm_ascend.ops.fused_moe import mega_moe_context
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.quantization.quant_type import QuantType
+
+    arch = "DSparkDraftModel" if case == "other-draft" else "DeepseekV41DSparkModel"
+    spec = _spec(_vllm_config(quarot=False), SimpleNamespace(architectures=[arch]))
+    spec.context_kv_only = case == "kv-only"
+    spec.vllm_config.speculative_config.draft_enable_eplb = case != "draft-off"
+    profile = get_hardware_profile(AscendDeviceType.A5 if case == "a5" else AscendDeviceType.A3)
+    config = SimpleNamespace(
+        enable_fused_mc2=int(case != "mc2-off"),
+        eplb_config=SimpleNamespace(mode="static" if case == "static" else "dynamic"),
+    )
+    routed = MagicMock(spec=AscendRoutedExperts)
+    routed.quant_type = QuantType.W8A8 if case == "w8a8" else QuantType.W4A8
+    target = SimpleNamespace(modules=lambda: [routed])
+    weight = torch.empty(2, 16, 16, dtype=torch.bfloat16)
+    experts = SimpleNamespace(w13_weight_list=list(weight)) if case == "list" else SimpleNamespace(w13_weight=weight)
+    layer = SimpleNamespace(enable_eplb=case != "layer-off", experts=SimpleNamespace(routed_experts=experts))
+    draft = SimpleNamespace(moe_mlp_layers=[layer])
+    warnings: list[str] = []
+    monkeypatch.setattr(DSparkSpeculator, "load_draft_model", lambda *_: draft)
+    monkeypatch.setattr(mega_moe_context, "try_share_dspark_mega_moe_buffer", lambda *a, **kw: False)
+    monkeypatch.setattr(dspark_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(dspark_module, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(dspark_module.logger, "warning_once", warnings.append)
+    assert spec.load_draft_model(target, set()) is draft
+    if case == "affected":
+        assert len(warnings) == 1 and "enable_fused_mc2 to 0" in warnings[0]
+        assert "https://github.com/vllm-project/vllm-ascend/pull/27565" in warnings[0]
+        assert "keep enable_fused_mc2=1" in warnings[0]
+        assert config.enable_fused_mc2 == 1
+    else:
+        assert not warnings
+
+
 def test_process_weight_preserves_the_unrotated_projection():
     generator = torch.Generator().manual_seed(7)
     rotation, _ = torch.linalg.qr(torch.randn(_HIDDEN, _HIDDEN, dtype=torch.float64, generator=generator))
