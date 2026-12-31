@@ -12,7 +12,7 @@ from torch import nn
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
-from vllm_ascend.ops.triton.qwen4_exp import hc_decode
+from vllm_ascend.ops.triton.qwen4_exp import hc_decode, hc_prefill
 from vllm_ascend.ops.triton.qwen4_exp.hc import combine_final
 
 pytest.importorskip("cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual")
@@ -142,6 +142,9 @@ def test_compiled_nd_decode_replay(rows, hidden, rank, inject, with_combine):
         with torch.npu.graph(graph):
             combined_out, mixed, gate = call(x, block, prev_inj)
         assert launch.call_count == 2
+        expect_fused_norm = with_combine and hc_prefill.TUNING is not None
+        for invocation in launch.call_args_list:
+            assert (invocation.kwargs.get("normalized") is not None) == expect_fused_norm
 
     for start in (0, 512 - rows, 0):
         x.copy_(sample[start : start + rows])

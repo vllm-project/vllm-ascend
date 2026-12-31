@@ -681,23 +681,31 @@ def _has_prefill_layout(residual: torch.Tensor, *others: torch.Tensor) -> bool:
     return offset == 0 or (offset % residual.shape[1] == 0 and not is_internal_npu_format(residual))
 
 
-def _can_prepare_hc_prefill_mix(
+def _can_prepare_hc_mix(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: torch.Tensor,
     gamma: torch.Tensor,
     down: torch.Tensor,
     up: torch.Tensor,
+    *,
+    allow_decode: bool = False,
 ) -> bool:
-    """Check metadata only. Dynamo cannot query physical NPU formats on FakeTensors."""
+    """Trace either geometry, but require prefill-compatible columns before a prefill launch."""
     if gamma.ndim != 1 or gamma.dtype != torch.float32 or gamma.device != residual.device:
         return False
     matrices = (residual, block_output, injection, down, up)
     if any(t.ndim != 2 or t.dtype != torch.bfloat16 or t.device != residual.device for t in matrices):
         return False
-    return hc_prefill.supports_mix_columns(
-        residual.shape[1], block_output.shape[1], injection.shape[1], gamma.shape[0], down.shape, up.shape
-    )
+    width, hidden, streams = residual.shape[1], block_output.shape[1], injection.shape[1]
+    if hc_prefill.supports_mix_columns(width, hidden, streams, gamma.shape[0], down.shape, up.shape):
+        return True
+    # Decode tiles support non-power-of-two dimensions and unpadded gate rows.
+    if not allow_decode or width != streams * hidden:
+        return False
+    rank = up.shape[1]
+    cols = rank + streams if down.shape[0] > rank else rank
+    return hc_decode.can_prepare_decode_mix(residual, gamma, down, up, streams, rank, cols)
 
 
 def try_hc_combine_mix(
@@ -717,22 +725,20 @@ def try_hc_combine_mix(
     # A rank-only down weight is valid exclusively for a final mixer.
     if down.ndim != 2 or up.ndim != 2 or (down.shape[0] > up.shape[1]) != use_combine:
         return None
-    compiling = torch.compiler.is_compiling()
-    if not compiling and (
-        residual.ndim != 2 or not hc_prefill.supports_mix_rows(residual.shape[0], residual.shape[1], up.shape[1])
-    ):
-        return None
     inputs = (residual, block_output, injection, gamma, down, up)
-    if not _can_prepare_hc_prefill_mix(*inputs):
-        return None
-    dispatch = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix if compiling else _launch_ready_hc_prefill
+    if torch.compiler.is_compiling():
+        if not _can_prepare_hc_mix(*inputs, allow_decode=True):
+            return None
+        dispatch = torch.ops.vllm.qwen4_exp_ascend_hc_combine_mix
+    else:
+        dispatch = _try_hc_prefill
     result = dispatch(*inputs, float(eps))
     if result is None or use_combine:
         return result
     return result[0], result[1], None
 
 
-def _launch_ready_hc_prefill(
+def _try_hc_prefill(
     residual: torch.Tensor,
     block_output: torch.Tensor,
     injection: torch.Tensor,
@@ -741,10 +747,12 @@ def _launch_ready_hc_prefill(
     up: torch.Tensor,
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-    """Validate runtime row counts and physical NPU formats after static geometry passed."""
+    if residual.ndim != 2 or up.ndim != 2:
+        return None
     rows, width = residual.shape
     if (
         not hc_prefill.supports_mix_rows(rows, width, up.shape[1])
+        or not _can_prepare_hc_mix(residual, block_output, injection, gamma, down, up)
         or block_output.shape[0] != rows
         or injection.shape[0] != rows
         or not _has_prefill_layout(residual, block_output, injection, down, up, gamma)
@@ -870,12 +878,11 @@ def _cann_textgr_mix(
     use_combine: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the vendor TextGatedResidual operator on live detached projection weights."""
-    merged = down.detach()
     outputs = torch.ops.cann_ops_transformer.text_gated_residual(
         hidden_states.unsqueeze(0),
-        merged[:rank] if use_combine else merged,
-        up.detach(),
-        w_gate=merged[rank : rank + streams] if use_combine else None,
+        down[:rank] if use_combine else down,
+        up,
+        w_gate=down[rank : rank + streams] if use_combine else None,
         channels=streams,
         gamma=gamma,
         eps=eps,
@@ -896,38 +903,20 @@ def _textgr_mix(
     use_combine: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Preserve eager CANN; defer eligible compiled ND small-batch dispatch to runtime."""
-    merged_down = down.detach()
-    up_weight = up.detach()
+    down, up = down.detach(), up.detach()
     cols = rank + hc_count if use_combine else rank
     if (
         torch.compiler.is_compiling()
         and hidden_states.device.type == "npu"
         and HAS_TRITON
         and not envs.VLLM_BATCH_INVARIANT
-        and hc_decode.can_prepare_decode_mix(hidden_states, gamma, merged_down, up_weight, hc_count, rank, cols)
+        and hc_decode.can_prepare_decode_mix(hidden_states, gamma, down, up, hc_count, rank, cols)
     ):
-        mixed, injection = torch.ops.vllm.qwen4_exp_ascend_hc_decode_mix(
-            hidden_states,
-            gamma,
-            merged_down,
-            up_weight,
-            hc_count,
-            rank,
-            float(eps),
-            use_combine,
-        )
-        return hidden_states, mixed, injection if use_combine else None
-    mixed, next_injection = _cann_textgr_mix(
-        hidden_states,
-        gamma,
-        merged_down,
-        up_weight,
-        hc_count,
-        rank,
-        eps,
-        use_combine,
-    )
-    return hidden_states, mixed, next_injection
+        dispatch = torch.ops.vllm.qwen4_exp_ascend_hc_decode_mix
+    else:
+        dispatch = _cann_textgr_mix
+    mixed, injection = dispatch(hidden_states, gamma, down, up, hc_count, rank, float(eps), use_combine)
+    return hidden_states, mixed, injection if use_combine else None
 
 
 def _hc_combine_mix(
@@ -941,42 +930,23 @@ def _hc_combine_mix(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Dispatch at runtime so one traced graph serves prefill, decode Split-K, and CANN fallback."""
     if _hc_prefill_supported():
-        result = _launch_ready_hc_prefill(residual, block_output, injection, gamma, down, up, eps)
+        result = _try_hc_prefill(residual, block_output, injection, gamma, down, up, eps)
         if result is not None:
             return result
     rows = residual.shape[0]
     streams = injection.shape[1]
     rank = up.shape[1]
     use_combine = down.shape[0] > rank
-    merged_down = down.detach()
-    up_weight = up.detach()
-    if (
-        0 < rows <= hc_decode.BLOCK_M
-        and block_output.shape[0] == rows
-        and injection.shape[0] == rows
-        and _has_prefill_layout(residual, block_output, injection, gamma, merged_down, up_weight)
-    ):
+    down, up = down.detach(), up.detach()
+    if 0 < rows <= hc_decode.BLOCK_M and block_output.shape[0] == rows:
         decoded = hc_decode.try_decode_mix(
-            _hc_dense_input(residual),
-            gamma,
-            merged_down,
-            up_weight,
-            streams,
-            rank,
-            eps,
-            use_combine,
-            combine_inputs=(_hc_dense_input(block_output), _hc_dense_input(injection)),
+            residual, gamma, down, up, streams, rank, eps, use_combine, combine_inputs=(block_output, injection)
         )
         if decoded is not None:
             return decoded
+    # A partial block needs the masked Combine. Its output can still use standalone Split-K.
     combined = _hc_combine_final(residual, block_output, injection, streams)
-    if 0 < rows <= hc_decode.BLOCK_M:
-        decoded = hc_decode.try_decode_mix(combined, gamma, merged_down, up_weight, streams, rank, eps, use_combine)
-        if decoded is not None:
-            return decoded
-    mixed, next_injection = _cann_textgr_mix(combined, gamma, merged_down, up_weight, streams, rank, eps, use_combine)
-    if next_injection is None:
-        next_injection = injection.new_empty((combined.shape[0], 0))
+    mixed, next_injection = hc_decode._decode_mix(combined, gamma, down, up, streams, rank, eps, use_combine)
     return combined, mixed, next_injection
 
 

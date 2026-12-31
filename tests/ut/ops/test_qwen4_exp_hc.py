@@ -3,7 +3,7 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -259,7 +259,7 @@ def prefill(monkeypatch):
     return launch
 
 
-def _mix_inputs(rows):
+def _mix_inputs(rows, *, hidden=2048, rank=256):
     # Metadata only, including the residual view on a nonzero SP rank.
     def tensor(*shape, dtype=torch.bfloat16):
         return SimpleNamespace(
@@ -272,13 +272,14 @@ def _mix_inputs(rows):
             storage_offset=lambda: 0,
         )
 
+    width = 4 * hidden
     return (
-        tensor(rows, 8192),
-        tensor(rows, 2048),
+        tensor(rows, width),
+        tensor(rows, hidden),
         tensor(rows, 4),
-        tensor(8192, dtype=torch.float32),
-        tensor(272, 8192),
-        tensor(8192, 256),
+        tensor(width, dtype=torch.float32),
+        tensor(rank + 16, width),
+        tensor(width, rank),
     )
 
 
@@ -334,9 +335,13 @@ def test_hc_mix_trace(monkeypatch, prefill):
     monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
     monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
     assert hc.try_hc_combine_mix(*inputs) is op.return_value
+    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=2560, rank=320)) is op.return_value
     inputs[4].shape = (260, 8192)  # Unpadded gate rows.
+    assert hc.try_hc_combine_mix(*inputs) is op.return_value
+    inputs[4].shape = (257, 8192)  # Missing three live gate rows.
     assert hc.try_hc_combine_mix(*inputs) is None
-    op.assert_called_once()
+    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=2049)) is None
+    assert op.call_count == 3
 
 
 def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
@@ -385,6 +390,50 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
             assert fallback.called is not expect_prefill
             expected = (residual.shape, (rows, hidden), (rows, 0 if final else streams))
             assert shapes == tuple(t.shape for t in outputs) == expected
+
+
+def test_hc_prefill_launcher_reuse(monkeypatch):
+    # Model one projection signature, including a runtime row count and a constexpr tile.
+    target = object()
+    kernel = MagicMock(arg_names=["x", "rows", "tile"])
+    native = kernel.__getitem__.return_value
+    compiled = native.return_value
+    compiled.metadata.target = target
+    compiled.metadata.enable_fp_fusion = False
+    compiled.src.signature = {"x": "*bf16", "rows": "i32", "tile": "constexpr"}
+    compiled.src.constants = {(2,): 64}
+    runner = compiled.__getitem__.return_value
+    monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda c: c is compiled)
+    entries: dict[str, tuple[object, object]] = {}
+    launchers = (entries, target, lambda t, align: "D")
+
+    def launch(x, rows):
+        hc_prefill._launch_mix_kernel(launchers, "down", kernel, (1,), (x,), (rows, 64), False)
+
+    x = torch.empty(64, dtype=torch.bfloat16)
+    launch(x, 33)
+    replacement = torch.empty_like(x)
+    launch(replacement, 33)
+    assert runner.call_args.args[0] is replacement
+    # A different tail shares the grid. Reject a bad ABI without launching twice.
+    compiled.src.signature["rows"] = "constexpr"
+    launch(x, 34)
+    launch(x, 34)
+    assert native.call_count == 3 and runner.call_count == 1
+    runner.side_effect = RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        launch(x, 33)
+    assert native.call_count == 3
+
+
+def test_hc_prefill_launcher_context(monkeypatch):
+    target = object()
+    monkeypatch.setattr(hc_prefill, "_mix_state", SimpleNamespace())
+    monkeypatch.setattr(hc_prefill, "_launcher_context", lambda device: (device, target, id))
+    entries = hc_prefill._mix_launchers("first", capturing=False)[0]
+    assert hc_prefill._mix_launchers("first", capturing=True) is None
+    assert hc_prefill._mix_launchers("first", capturing=False)[0] is entries
+    assert hc_prefill._mix_launchers("second", capturing=False)[0] is not entries
 
 
 def test_empty_final_combine_skips_launch(monkeypatch):
@@ -552,11 +601,19 @@ def test_compiled_decode_mix_dispatch(monkeypatch, prefill):
         ):
             x = down.new_zeros((rows, 8192))
             block = down.new_zeros((live, 2048))
+            # Live block rows vary independently of padded residual rows.
+            torch._dynamo.mark_dynamic(block, 0)
             inj = down.new_zeros((rows, 4))
             (combined, mixed, gate), c_shapes = run_combine(x, block, inj, gamma, weight, up)
             assert c_shapes == (combined.shape, mixed.shape, gate.shape)
             assert c_shapes == ((rows, 8192), (rows, 2048), (rows, 4 if inject else 0))
             assert torch.equal(mixed, torch.full_like(mixed, expected_mix))
+            if inject and rows == minimum:
+                # Decode accepts unpadded gates, but prefill needs an aligned gate tile.
+                prefill.reset_mock()
+                _, fallback_mix, _ = hc._hc_combine_mix(x, block, inj, gamma, down[:260], up, 1e-6)
+                prefill.assert_not_called()
+                assert torch.equal(fallback_mix, torch.ones_like(fallback_mix))
         assert len(graphs) == 1
 
     capturing = False

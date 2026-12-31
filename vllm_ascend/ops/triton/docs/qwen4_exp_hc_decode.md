@@ -12,8 +12,9 @@ branch during tracing while leaving the existing NZ branch and large-batch
 For a residual with M rows, C streams of width H, and low rank R, let
 W = C × H. Each row follows these steps.
 
-1. Apply grouped Gemma RMSNorm (or fused `_hc_combine_final_norm` when called
-   from `combine_and_mix` with full block rows), producing BF16 Z.
+1. Apply grouped Gemma RMSNorm to produce BF16 Z. Eligible A3/A5
+   `combine_and_mix` calls with full block rows fuse the residual update
+   and normalization in `_hc_combine_final_norm`.
 2. Split the W dimension of the Down projection across Cubes. Each program
    computes one FP32 partial dot product for up to 32 rows and 64 output
    columns. Read only the first R columns and, for intermediate mixers, the
@@ -61,7 +62,10 @@ validation and performance measurements are pending for all three.
   Compiled standalone `mix` calls emit `vllm::qwen4_exp_ascend_hc_decode_mix`
   only when static column geometry and dtypes are eligible; compiled A3/A5
   `combine_and_mix` calls share `vllm::qwen4_exp_ascend_hc_combine_mix` and
-  dispatch `1..32` rows to `try_decode_mix` at runtime. Batch-invariant mode,
+  dispatch `1..32` rows to `try_decode_mix` at runtime. H = 2560 and R = 320
+  qualify for fused decode even though prefill requires power-of-two dimensions.
+  With fewer live block rows than residual rows, masked Combine runs first
+  and standalone Mix can still use Split-K. Batch-invariant mode,
   unsupported layouts, missing Triton or missing capture detection keep CANN.
 - Runtime row counts do not specialize the three projection kernels.
   Geometry, split count, rank tiling, fused combine-norm and the injection
@@ -89,8 +93,9 @@ pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_fus
 ```
 
 The NPU test starts with a 512-row trace and unprepared NZ copies, warms
-the small bucket for both `mix` and `combine_and_mix`, checks the launch at
-capture, and replays A, B, A inputs. For service measurements, separately
+the small bucket for both `mix` and `combine_and_mix`, checks whether the
+launch received fused normalization during warmup and capture, and replays
+A, B, A inputs. For service measurements, separately
 confirm the chosen path on target and draft layers. Compare equal graph
 buckets, cold weights and repeated calls against the same checkpoint on the
 base revision.
