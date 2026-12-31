@@ -91,6 +91,7 @@ def _native_stream_wait_config() -> Iterator[None]:
         raise ValueError("MC_TENT_CONF transports.ascend_direct must be a JSON object")
     config["native_stream_wait"] = True
     root.pop("transports/ascend_direct/native_stream_wait", None)
+    config.setdefault("completion_event_pool", root.get("transports/ascend_direct/completion_event_pool", True))
     os.environ["MC_TENT_CONF"] = json.dumps(root, separators=(",", ":"))
     try:
         yield

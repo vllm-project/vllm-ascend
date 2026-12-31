@@ -16,3 +16,6 @@ entries:
       reuse disabled. Other configurations keep synchronous GETs. To opt out,
       set memcache_load_stream or mooncake_load_stream to false for your
       backend in kv_connector_extra_config and omit memcache_async_get.
+      With native stream waits, supported Mooncake TENT builds now reuse
+      completed local ACL events by default. To disable event reuse, set
+      transports/ascend_direct/completion_event_pool to false in MC_TENT_CONF.

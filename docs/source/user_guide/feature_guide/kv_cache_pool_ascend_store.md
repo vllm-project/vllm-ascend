@@ -661,11 +661,12 @@ With TENT enabled (`MC_USE_TENT=1`) and stream-aware bindings, Mooncake requests
 `transports/ascend_direct/native_stream_wait=true` at shared engine initialization
 when `use_layerwise=true` unless `mooncake_load_stream=false`. This also affects
 copy selection in graph and buffer reuse modes, where GETs remain synchronous.
-AscendStore merges the setting into `MC_TENT_CONF`
-for initialization only, preserving other settings and leaving the source
-file unchanged. This selects ACL copies on A5 and requests HIXL completion
-events when supported. If another connector initializes the shared engine
-first, set the option in its TENT configuration before startup.
+This selects ACL copies on A5. On supported Mooncake builds, AscendStore also
+reuses completed local ACL events by default. To disable event reuse while keeping stream waits,
+set `transports/ascend_direct/completion_event_pool` to `false` in `MC_TENT_CONF`.
+AscendStore merges these settings only during initialization and leaves the
+source file unchanged. If another connector initializes the shared engine
+first, set both options in its TENT configuration before startup.
 
 #### Mooncake Host Segment Registration with Huge Pages (MC_STORE_USE_HUGEPAGE)
 

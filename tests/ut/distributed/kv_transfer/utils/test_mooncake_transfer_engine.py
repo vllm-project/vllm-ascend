@@ -40,7 +40,10 @@ class TestGlobalTE(unittest.TestCase):
     def test_native_stream_wait_is_scoped_to_shared_engine_init(self):
         def initialize(*args):
             conf = json.loads(os.environ["MC_TENT_CONF"])
-            self.assertEqual(conf["transports"]["ascend_direct"], {"base_port": 1234, "native_stream_wait": True})
+            self.assertEqual(
+                conf["transports"]["ascend_direct"],
+                {"base_port": 1234, "native_stream_wait": True, "completion_event_pool": expected_pool},
+            )
             self.assertEqual(conf["rpc_server_threads"], 3)
             return 0
 
@@ -49,7 +52,15 @@ class TestGlobalTE(unittest.TestCase):
             path = Path(directory) / "tent.json"
             path.write_text(raw)
             factory.return_value.initialize.side_effect = initialize
-            for source in (raw, str(path)):
+            nested = json.loads(raw)
+            nested["transports"]["ascend_direct"]["completion_event_pool"] = False
+            flat = {**json.loads(raw), "transports/ascend_direct/completion_event_pool": False}
+            for source, expected_pool in (
+                (raw, True),
+                (str(path), True),
+                (json.dumps(nested), False),
+                (json.dumps(flat), False),
+            ):
                 with self.subTest(source=source), patch.dict(os.environ, {"MC_TENT_CONF": source}):
                     self.global_te_cls().get_transfer_engine("localhost", None, native_stream_wait=True)
                     self.assertEqual(os.environ["MC_TENT_CONF"], source)
