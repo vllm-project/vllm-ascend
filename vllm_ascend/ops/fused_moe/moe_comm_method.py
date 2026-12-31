@@ -179,7 +179,10 @@ class MoECommMethod(ABC):
         moe_comm_method = _EXTRA_CTX.moe_comm_method
         assert moe_comm_method is not None, "Missing communication context"
 
-        before_dispatch_evt = maybe_record_event()
+        from vllm_ascend.ops.fused_moe.shared_progress import can_advance_shared_independently
+
+        independent_shared = can_advance_shared_independently(self, fused_experts_input, quant_method)
+        before_dispatch_evt = None if independent_shared else maybe_record_event()
 
         token_dispatch_input = build_token_dispatch_input(
             fused_experts_input=fused_experts_input,
@@ -195,10 +198,12 @@ class MoECommMethod(ABC):
             # Legacy path (310P): the comm method overrides ``_apply_mlp`` with
             # its own MLP implementation.
             mlp_output, before_gmm2_evt = self._apply_mlp(mlp_compute_input)
+        elif independent_shared:
+            mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method, record_stage_event=False)
         else:
             mlp_output, before_gmm2_evt = apply_moe_mlp(mlp_compute_input, quant_method)
 
-        before_combine_evt = maybe_record_event()
+        before_combine_evt = None if independent_shared else maybe_record_event()
         routed_out = self.token_dispatcher.token_combine(
             hidden_states=mlp_output,
             combine_metadata=token_dispatch_output.combine_metadata,
