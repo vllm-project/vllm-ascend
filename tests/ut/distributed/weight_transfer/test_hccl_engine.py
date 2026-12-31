@@ -720,12 +720,15 @@ def _two_stage_meta():
 
 
 @pytest.mark.parametrize("rank,group_rank", [(0, 0), (1, None), (2, 1), (3, None)])
-def test_trainer_init_supports_multi_source_ownership(rank, group_rank):
+@pytest.mark.parametrize("use_load_plan", [False, True])
+def test_trainer_init_supports_multi_source_ownership(rank, group_rank, use_load_plan):
     source = MagicMock()
     source.implements_iter_full.return_value = True
     source.metadata = _two_stage_meta()
     client = MagicMock()
-    info = HCCLTrainerInitInfo(rank=rank, master_address="host", master_port=1234, world_size=4)
+    info = HCCLTrainerInitInfo(
+        rank=rank, master_address="host", master_port=1234, world_size=4, use_load_plan=use_load_plan
+    )
     with patch("vllm_ascend.distributed.weight_transfer.hccl_common.trainer_init", return_value=MagicMock()) as init:
         engine = HCCLTrainerWeightTransferEngine.trainer_init(info, client=client, source=source)
     if group_rank is None:
@@ -735,10 +738,122 @@ def test_trainer_init_supports_multi_source_ownership(rank, group_rank):
     elif rank == 0:
         payload = client.init_weight_transfer_engine.call_args.args[0]
         assert payload["rank_offset"] == 2
+        assert payload["use_load_plan"] is use_load_plan
+        expected_meta = (
+            [("stage0.weight", "float32", [2]), ("stage1.weight", "float32", [3])] if use_load_plan else None
+        )
+        assert payload.get("metadata") == expected_meta
         assert init.call_args.kwargs["rank"] == 0
     else:
         client.init_weight_transfer_engine.assert_not_called()
         assert init.call_args.kwargs["rank"] == group_rank
+
+    if use_load_plan:
+        # Every rank must reject manifest drift before any RPC, broadcast, or gather.
+        client.reset_mock()
+        source.metadata = [
+            ParamMeta("stage0.weight", torch.bfloat16, (2,), owners=(0, 1)),
+            ParamMeta("stage1.weight", torch.float32, (3,), owners=(2, 3)),
+        ]
+        with pytest.raises(ValueError, match="declared at init as"):
+            engine.send_weights()
+        assert client.method_calls == []
+        source.iter_full.assert_not_called()
+
+
+class _TwoStagePlanModel(torch.nn.Module):
+    """Map two disjoint checkpoint weights to live parameters and record loader visits."""
+
+    def __init__(self):
+        super().__init__()
+        self.w0 = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+        self.w1 = torch.nn.Parameter(torch.zeros(3), requires_grad=False)
+        self.visits = []
+
+    def load_weights(self, weights):
+        loaded = set()
+        for name, weight in weights:
+            self.visits.append(name)
+            getattr(self, name).copy_(weight)
+            loaded.add(name)
+        return loaded
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_worker_reuses_target_plan_across_multi_source_and_cached_updates(monkeypatch, plan_group, packed):
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
+    monkeypatch.setattr(lifecycle, "_weight_update_active", False)
+    target = _TwoStagePlanModel()
+    track_loaded_params(target)
+    record_checkpoint_layout(target)
+    engine = _plan_engine(target)
+    init = HCCLWeightTransferInitInfo(
+        master_address="host",
+        master_port=1234,
+        rank_offset=2,
+        world_size=4,
+        packed=packed,
+        use_load_plan=True,
+        metadata=[("w0", "float32", [2]), ("w1", "float32", [3])],
+    )
+    engine.init_transfer_engine(init)
+    addr_w0, addr_w1 = target.w0.data_ptr(), target.w1.data_ptr()
+
+    def apply_slice(src, name, values, *, send_meta=True):
+        expected = torch.tensor(values, dtype=torch.float32)
+
+        def receive(**kwargs):
+            assert kwargs["src"] == src
+            assert kwargs["load_plan"] is engine._plan
+            [(key, _)] = kwargs["iterator"]
+            kwargs["post_unpack_func"]([(key, expected)])
+
+        engine.model_update_group.broadcast.side_effect = lambda tensor, **kw: tensor.copy_(expected)
+        info = HCCLWeightTransferUpdateInfo(
+            names=[name] if send_meta else [],
+            dtype_names=["float32"] if send_meta else [],
+            shapes=[list(expected.shape)] if send_meta else [],
+            src=src,
+        )
+        with patch(
+            "vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer", side_effect=receive
+        ) as consume:
+            engine.receive_weights(info)
+        assert consume.called is packed
+        if not packed:
+            assert engine.model_update_group.broadcast.call_args.kwargs["src"] == src
+        torch.testing.assert_close(getattr(target, name), expected)
+
+    engine.start_weight_update()
+    apply_slice(0, "w0", [1.0, -1.0])
+    apply_slice(1, "w1", [2.0, -2.0, 3.0])
+    engine.finish_weight_update()
+    assert target.visits == ["w0", "w1"]
+    assert target._required_params == {"w0", "w1"}
+    plan_id = id(engine._plan)
+
+    # Invalid src and manifest drift must fail before broadcast and must not pollute cache.
+    engine.start_weight_update()
+    engine.model_update_group.broadcast.reset_mock()
+    for bad_src in (-1, 2, True):
+        with pytest.raises(ValueError, match=r"sender rank in \[0, 2\)"):
+            engine.receive_weights(
+                HCCLWeightTransferUpdateInfo(names=["w0"], dtype_names=["float32"], shapes=[[2]], src=bad_src)
+            )
+    with pytest.raises(ValueError, match="declared at init as"):
+        engine.receive_weights(
+            HCCLWeightTransferUpdateInfo(names=["w1"], dtype_names=["bfloat16"], shapes=[[3]], src=1)
+        )
+    engine.model_update_group.broadcast.assert_not_called()
+
+    # Round 2 reuses cached metadata per (model, src) and the same LoadPlan in place.
+    apply_slice(0, "w0", [4.0, -4.0], send_meta=False)
+    apply_slice(1, "w1", [5.0, -5.0, 6.0], send_meta=False)
+    engine.finish_weight_update()
+    assert target.visits == ["w0", "w1"]
+    assert id(engine._plan) == plan_id
+    assert target.w0.data_ptr() == addr_w0
+    assert target.w1.data_ptr() == addr_w1
 
 
 @pytest.mark.parametrize("packed", [False, True])

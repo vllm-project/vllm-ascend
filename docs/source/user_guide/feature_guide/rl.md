@@ -255,12 +255,15 @@ HCCLTrainerInitInfo(
 )
 ```
 
-Rank 0 broadcasts the full checkpoint in both packed and unpacked modes. The
-trainer sends tensor names, dtypes and shapes at initialization. Each worker
-traces the target model's loader during the first update, so allow extra time
-for that request. Reuse the same engine for later updates. The worker copies
-weights directly to the planned destinations and calls the regular loader for
-weights that vLLM cannot plan. Draft updates always use the regular loader.
+Single-source rank 0 and multi-source (`ParamMeta.owners`) broadcasters both
+support `use_load_plan=True` in packed and unpacked modes. The trainer sends
+the full checkpoint tensor names, dtypes and shapes at initialization. Each
+worker traces the target model's loader during the first update, so allow
+extra time for that request. Reuse the same engine for later updates; in
+multi-source setups, all broadcasters share the same worker `LoadPlan`. The
+worker copies weights directly to the planned destinations and calls the
+regular loader for weights that vLLM cannot plan. Draft updates always use the
+regular loader.
 
 Use direct reload without EPLB or online quantization. Reinitialize the engine
 if the checkpoint names, dtypes or shapes change.
