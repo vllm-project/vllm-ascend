@@ -24,13 +24,13 @@ test_cases:
       - --port
       - $SERVER_PORT
       - --data-parallel-size
-      - "4"
+      - "8"
       - --tensor-parallel-size
       - "1"
       - --pipeline-parallel-size
       - "1"
       - --prefill-context-parallel-size
-      - "2"
+      - "1"
       - --decode-context-parallel-size
       - "1"
       - --enable-expert-parallel
