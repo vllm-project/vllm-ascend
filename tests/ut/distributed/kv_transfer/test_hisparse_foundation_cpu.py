@@ -270,7 +270,7 @@ def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared
     follower = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
     assert allocations == [1024**3]
     assert [config.alloc_size for config in configs] == [1024**3, 0]
-    assert all(config.flags == (sdk.OFFLOAD_FLAG_HOST_SHM if dp_size == 1 else 0) for config in configs)
+    assert all(config.flags == sdk.OFFLOAD_FLAG_HOST_SHM for config in configs)
     assert (configs[0].store_url == "tcp://127.0.0.1:12345") == (dp_size == 1)
     assert all(config.scene == "shared" for config in configs)
     assert [config.rank_id for config in configs] == [0, 1]

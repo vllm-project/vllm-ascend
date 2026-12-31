@@ -18,8 +18,8 @@ from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_me
 
 
 def _update_residency(residency, updates, request_ids, request_state_indices):
-    """Scatter page transitions without mixed int64/int32 advanced indexing on NPU."""
-    # TODO: Use Core's indexed update once NPU index_put supports mixed index dtypes.
+    """Use scatter_ to avoid a crash in aclnnIndexPutImplGetWorkspaceSize on multi-page updates."""
+    # TODO: Return to Core's indexed update once multi-page residency writes pass on NPU.
     groups, _, pages_per_row = residency.shape
     batch_rows = {req_id: i for i, req_id in enumerate(request_ids)}
     rows, pages = [], []
