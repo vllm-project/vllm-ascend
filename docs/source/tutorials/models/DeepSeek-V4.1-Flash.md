@@ -1591,7 +1591,9 @@ use the matching vLLM revision recorded in
     - Prefix caching is enabled only on Prefill. Decode disables it and
       enables `recompute_scheduler_enable` so requests can be recomputed when
       the Prefill-side KV cache is unavailable.
-    - Prefill and Decode use the same --additional-config options as A3.
+    - Decode uses the same `--additional-config` options as A3 Decode. A2 Prefill
+      uses the A3 Prefill options except `enable_fused_mc2`, which is not enabled
+      in the A2 template.
     - `HCCL_IF_IP` and the socket interface variables must select the same
       high-speed service network used by the configured node IPs.
       `HCCL_INTRA_ROCE_ENABLE=1` enables RoCE transport for intra-node HCCL
