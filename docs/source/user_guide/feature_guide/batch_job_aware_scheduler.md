@@ -54,7 +54,7 @@ This enables the scheduler to distinguish between "long decode" jobs (which bene
 The batch-job-aware scheduler is enabled via the `additional_config` parameter. It is currently only supported in **offline batch** mode.
 
 ```bash
-python -m vllm.entrypoints.openai.run_batch \
+vllm run-batch \
     --model /path/to/model \
     -i /path/to/input.jsonl \
     -o /path/to/output.jsonl \
@@ -91,7 +91,7 @@ All parameters are nested under `batch_job_sched_config` in the `additional_conf
 ### Basic Offline Batch
 
 ```bash
-python -m vllm.entrypoints.openai.run_batch \
+vllm run-batch \
     --model /path/to/model \
     -i /path/to/input.jsonl \
     -o /path/to/output.jsonl \
@@ -103,7 +103,7 @@ python -m vllm.entrypoints.openai.run_batch \
 ### Offline Batch with Custom Configuration
 
 ```bash
-python -m vllm.entrypoints.openai.run_batch \
+vllm run-batch \
     --model /path/to/model \
     -i /path/to/input.jsonl \
     -o /path/to/output.jsonl \

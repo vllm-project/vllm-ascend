@@ -118,7 +118,7 @@ preemption preservation and restore.
 The following example uses `MooncakeConnectorV1` for P/D KV transfer.
 
 ```bash
-python3 -m vllm.entrypoints.openai.api_server \
+python3 -m vllm.entrypoints.launchers.api_server.entry \
     --model /path/to/model \
     --port 8200 \
     --trust-remote-code \
