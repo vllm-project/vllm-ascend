@@ -147,6 +147,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.HISPARSE_URMA_PREFETCH,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+            HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,
             HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
             HardwareCapability.GRAPH_MULS_ADD_FUSION,
             HardwareCapability.GRAPH_NORM_QUANT_FUSION,
