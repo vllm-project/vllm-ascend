@@ -45,7 +45,7 @@ Version 1.5.1 is recommended. This requirement does not apply to RoCE.
 | --- | --- | --- | --- |
 | A3 | Sparse MLA (SFA) | INT8 C8 | [GLM-5.4](../../tutorials/models/GLM5.4.md#glm54-1m-a3) |
 | A3 | QSA (P/D) | BF16 | [Qwen4-35B-A3B](../../tutorials/models/Qwen4-35B-A3B.md) |
-| 950PR & 950DT | Sparse MLA (SFA) | BF16 or native E4M3FN C8 | [GLM-5.4 (950DT, C8)](../../tutorials/models/GLM5.4.md#glm54-1m-950dt) |
+| 950PR&950DT | Sparse MLA (SFA) | BF16 or native E4M3FN C8 | [GLM-5.4 (950DT, C8)](../../tutorials/models/GLM5.4.md#glm54-1m-950dt) |
 
 SFA requires a TopK divisible by 128. HiSparse does not support C4 or TurboQuant.
 
@@ -518,7 +518,7 @@ The Decode Store contributes capacity without reading or saving request KV.
 
 For SFA with [Prefill DCP](context_parallel.md#dcp-usage) greater than 1,
 adapt the [P/D commands](#prefill-and-decode-disaggregation) as follows.
-Layerwise Push to HiSparse requires DCP=1 on both hosts.
+Because layerwise Push to HiSparse requires DCP=1 on both hosts, use MemFabric Pull instead as described below.
 
 - **Both hosts** — Use MemFabric Pull (`"use_layerwise": false` on both `MooncakeConnectorV2` endpoints) and the [Pull proxy](../../tutorials/features/pd_disaggregation_mooncake_multi_node.md#7-example-proxy-for-deployment). For this example, set `--tensor-parallel-size 2 --block-size 128` on both hosts.
 - **Prefill** — Add `--decode-context-parallel-size 2 --cp-kv-cache-interleave-size 128` and leave HiSparse disabled.
