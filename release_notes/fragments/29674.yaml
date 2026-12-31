@@ -1,0 +1,8 @@
+pr: 29674
+entries:
+  - category: performance
+    text: >-
+      Fused the MoE all-gather local-expert masking and routing-weight scaling
+      into a single Triton operator. Qwen4-35B-A3B per-step latency is reduced
+      by 0.69 ms, with the operator execution time dropping from about 22.5 us
+      to about 5 us.
