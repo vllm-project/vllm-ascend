@@ -1040,6 +1040,16 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         chunk_request_indices: list[int] | None = None,
         chunk_alignment: int | None = None,
     ):
+        # Plain MLA loads each local row directly, but the planner budgets each source row only once.
+        if chunk_request_indices is not None:
+            num_sources = self.num_prefills if chunk_plan_lens_cpu is None else len(chunk_plan_lens_cpu)
+            if (
+                len(chunk_request_indices) != self.num_prefills
+                or len(set(chunk_request_indices)) != len(chunk_request_indices)
+                or any(i < 0 or i >= num_sources for i in chunk_request_indices)
+            ):
+                raise ValueError("chunk_request_indices must contain one unique, in-range index per prefill row.")
+
         plan = self._plan_chunked_context(
             common_attn_metadata.num_reqs,
             chunk_plan_lens_cpu=chunk_plan_lens_cpu,

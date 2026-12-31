@@ -351,20 +351,39 @@ class TestMLAChunkLayout(TestCase):
         self.assertEqual(meta.chunk_seq_lens.tolist(), [[7, 8], [0, 2]])
         self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[7, 15], [0, 2]])
 
+    def test_plain_mla_rejects_invalid_chunk_request_indices(self):
+        # Reusing the only planned row would load 16 rows into an 8-row workspace.
+        for indices in ([0, 0], [0, -1], [0], [0, 1]):
+            with self.subTest(indices=indices), self.assertRaisesRegex(ValueError, "chunk_request_indices"):
+                _build_chunks(
+                    [8, 8], 8, block_size=4, chunk_plan_lens_cpu=torch.tensor([8]), chunk_request_indices=indices
+                )
+
     def test_only_upload_consumed_chunk_load_tensors(self):
-        for dcp_size, expected in ((1, [128, 256]), (2, [128, 128])):
+        for histories, workspace, options, starts, load_lens, kv_ends in (
+            ([128, 256], 512, {}, [[0, 0]], [[128, 256]], [[128, 384]]),
+            ([128, 256], 512, {"dcp_size": 2, "interleave": 128}, [[0, 0]], [[128, 128]], [[128, 384]]),
+            (
+                [3, 11],
+                8,
+                {"block_size": 4, "chunk_plan_lens_cpu": torch.tensor([11, 3]), "chunk_request_indices": [1, 0]},
+                [[0, 0], [0, 8]],
+                [[0, 8], [3, 3]],
+                [[0, 8], [3, 6]],
+            ),
+        ):
             with (
-                self.subTest(dcp_size=dcp_size),
+                self.subTest(histories=histories, **options),
                 patch.object(mla_v1, "async_tensor_h2d", wraps=mla_v1.async_tensor_h2d) as upload,
             ):
-                meta = _build_chunks([128, 256], 512, dcp_size=dcp_size, interleave=128)
+                meta = _build_chunks(histories, workspace, **options)
                 upload.assert_called_once()
                 packed = upload.call_args.args[0]
                 self.assertEqual(packed.dtype, torch.int32)
-                self.assertEqual(packed.tolist(), [[[0, 0]], [expected]])
-                self.assertEqual(meta.starts.tolist(), [[0, 0]])
-                self.assertEqual(meta.chunk_seq_lens_npu.tolist(), [expected])
-                self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, [[128, 384]])
+                self.assertEqual(packed.tolist(), [starts, load_lens])
+                self.assertEqual(meta.starts.tolist(), starts)
+                self.assertEqual(meta.chunk_seq_lens_npu.tolist(), load_lens)
+                self.assertEqual(meta.chunk_actual_seq_lengths_kv_list, kv_ends)
 
     def test_explicit_plan_and_workspace_override_default_budget(self):
         for pcp in (False, True):
