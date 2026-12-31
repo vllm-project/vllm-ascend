@@ -23,8 +23,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, is_internal_npu_format
 
-_HC_COMBINE_FINAL_BLOCK_SIZE = 1024
-
 
 @lru_cache(maxsize=1)
 def _textgr_decomposed_nz_supported() -> bool:
@@ -522,8 +520,7 @@ def _hc_combine_final_kernel(
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     stream = tl.program_id(1)
-    tile = tl.program_id(2)
-    inner_offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inner_offsets = tl.arange(0, BLOCK_SIZE)
     mask = inner_offsets < GROUP_DIM
     offsets = stream * GROUP_DIM + inner_offsets
     residual = tl.load(
@@ -796,7 +793,8 @@ def _hc_combine_final(
         return _hc_combine_final_rowpair(residual, block_output, injection, hc_count, rows, group_dim)
     output = residual.new_empty(residual.shape)
     if rows:
-        _hc_combine_final_kernel[(rows, hc_count, triton.cdiv(group_dim, _HC_COMBINE_FINAL_BLOCK_SIZE))](
+        block_size = triton.next_power_of_2(group_dim)
+        _hc_combine_final_kernel[(rows, hc_count, 1)](
             residual,
             block_output,
             residual if injection is None else injection,
@@ -809,7 +807,7 @@ def _hc_combine_final(
             GROUP_DIM=group_dim,
             HC_COUNT=hc_count,
             HAS_INJECTION=injection is not None,
-            BLOCK_SIZE=_HC_COMBINE_FINAL_BLOCK_SIZE,
+            BLOCK_SIZE=block_size,
         )
     return output
 
