@@ -451,6 +451,14 @@ class TestGlobalTE(unittest.TestCase):
                 [256, 256, 256],
                 ([0x1000], [0x2000], [768]),
             ),
+            # Unordered contiguous descriptors with unequal lengths must permute
+            # lengths together with src/dst before merging.
+            (
+                [0x1100, 0x1000],
+                [0x2100, 0x2000],
+                [128, 256],
+                ([0x1000], [0x2000], [384]),
+            ),
             # Merging requires both src and dst to be contiguous.
             (
                 [0x1000, 0x1100],
