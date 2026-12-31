@@ -72,6 +72,40 @@ def test_tree_budget_only_changes_target_width():
             assert config.scheduler_config.scheduler_cls.endswith("TreeAsyncScheduler")
 
 
+def test_tree_request_metrics_use_draft_depth():
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import Request
+
+    from vllm_ascend.core.tree_scheduler import TreeAsyncScheduler
+    from vllm_ascend.utils import vllm_version_is
+
+    scheduler = TreeAsyncScheduler.__new__(TreeAsyncScheduler)
+    scheduler.draft_depth = 2
+    scheduler.num_spec_tokens = 7
+    scheduler.spec_decode_metrics_level = "detailed"
+    scheduler.requests = {}
+    scheduler.connector = scheduler.ec_connector = None
+    scheduler.collect_stats = False
+    request = Request.__new__(Request)
+    request.request_id = "tree"
+    request.resumable = False
+    with patch.object(scheduler, "_enqueue_waiting_request"):
+        scheduler.add_request(request)
+
+    if vllm_version_is("0.36.0"):
+        assert request.spec_decode_metrics.num_spec_tokens == 2
+    else:
+        first = request.take_spec_decode_stats(7, True)
+        request.pending_spec_decode_steps.append((7, 2, 7))
+        last = request.take_spec_decode_stats(7, True)
+        outputs = [NS(spec_decode_stats=stats) for stats in (None, first, last)]
+        with patch.object(Scheduler, "update_from_output", return_value={0: NS(outputs=outputs)}):
+            scheduler.update_from_output(None, None)
+        assert first.num_spec_tokens == last.num_spec_tokens == 2
+        assert first.steps == [] and last.steps == [(7, 2, 7)]
+    assert scheduler.num_spec_tokens == 7
+
+
 def test_invalid_tree_budget():
     for budget in (0, 129, -1, True, 1.5):
         config = NS(additional_config={"tree_spec_config": {"budget": budget}})

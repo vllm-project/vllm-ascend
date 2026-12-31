@@ -52,6 +52,10 @@ class TestRequest(SimpleNamespace):
     prefill_progress_report_interval: int = 0
     has_failed_kv_load: bool = False
 
+    if not vllm_version_is("0.36.0"):
+        pending_spec_decode_steps = None
+        take_spec_decode_stats = NativeRequest.take_spec_decode_stats
+
     def is_finished(self):
         return self.status.is_finished(self.status)
 
