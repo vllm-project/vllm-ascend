@@ -1,0 +1,11 @@
+pr: 29445
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Ascend EPLB support for stacked internal-format NPU expert weights
+      (such as 3D `FRACTAL_NZ_C0_16` weights on Ascend 950) via an
+      `EplbStackedInternalTensor` view that preserves format on
+      `torch.empty_like`, routes row copies through
+      `torch.ops._C_ascend.swap_blocks_batch` without patching upstream EPLB,
+      and batches Gloo D2H/H2D staging copies, and fixed
+      `is_internal_npu_format()` to treat `NCDHW (30)` as a linear format.
