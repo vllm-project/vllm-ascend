@@ -981,10 +981,10 @@ def test_upstream_vocab_exchange(monkeypatch):
     # CPU tests call the upstream implementation behind the PrivateUse1 op.
     monkeypatch.setattr(torch.ops.vllm, "embed_across_ranks", vocab._embed_across_ranks)
     monkeypatch.setattr(vocab, "peek_tp_group_for_parallel_group", lambda name: group)
-    monkeypatch.setattr(vocab, "get_tp_group", lambda name=None: group if name else SimpleNamespace(world_size=1))
-    monkeypatch.setattr(vocab, "get_token_group", lambda name: group)
-    monkeypatch.setattr(vocab, "get_dp_subgroup", lambda name: group)
-    monkeypatch.setattr(vocab, "get_pcp_tp_group", lambda: None)
+    monkeypatch.setattr(vocab, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(vocab, "get_tp_group_override", lambda name: group)
+    monkeypatch.setattr(vocab, "get_embedding_token_group", lambda: group)
+    monkeypatch.setattr(vocab, "get_lm_head_groups", lambda: (group, None))
     with set_current_vllm_config(config):
         embedding = AscendVocabParallelEmbedding(128, 8, prefix="model.embed_tokens")
         head = AscendParallelLMHead(128, 8, prefix="lm_head")
