@@ -11,9 +11,10 @@ import torch
 
 # Third Party
 from mooncake.store import ReplicateConfig  # type: ignore
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
@@ -28,12 +29,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     require_aligned_batch_results,
     set_scheduler_device,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    with_mtp_layer_order_namespace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
     MemoryLocation,
     buffer_arrays,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import infer_kv_head_put_step
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import get_sharded_mamba_group_ids
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import QOS_KEY
@@ -311,49 +316,38 @@ class MooncakeBackend(Backend):
     def bind_layerwise_keys(
         cls,
         *,
-        vllm_config: Any,
-        kv_cache_config: Any,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
         grouped_block_size: list[int],
     ) -> LayerwiseKeyBuilder:
         parallel = vllm_config.parallel_config
-        cache_config = getattr(vllm_config, "cache_config", None)
-
-        def parallel_size(name: str) -> int:
-            value = getattr(parallel, name, 1)
-            return value if isinstance(value, int) and not isinstance(value, bool) else 1
-
-        pcp_size = parallel_size("prefill_context_parallel_size")
-        dcp_size = parallel_size("decode_context_parallel_size")
+        pcp_size = parallel.prefill_context_parallel_size
+        dcp_size = parallel.decode_context_parallel_size
         stacked_cp = pcp_size > 1 and dcp_size > 1
-        if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
-            raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
         if dcp_size > 1:
+            if (vllm_config.additional_config or {}).get("enable_kvpp", False):
+                raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
-            model_config = getattr(vllm_config, "model_config", None)
+            model_config = vllm_config.model_config
             tp_size = parallel.tensor_parallel_size
             if stacked_cp:
                 if dcp_size not in (pcp_size, pcp_size * tp_size):
                     raise ValueError(
                         f"Stacked DCP must span PCP or PCP x TP; got PCP={pcp_size}, TP={tp_size}, DCP={dcp_size}."
                     )
-                if not getattr(model_config, "use_mla", False):
+                if not model_config.use_mla:
                     raise ValueError("Mooncake layerwise PCP + DCP requires a model with use_mla=True.")
             else:
-                num_kv_heads = (
-                    1
-                    if getattr(model_config, "use_mla", False)
-                    else int(getattr(model_config, "get_total_num_kv_heads", lambda: 1)())
-                )
-                put_step = tp_size // num_kv_heads if num_kv_heads < tp_size else 1
+                num_kv_heads, put_step = infer_kv_head_put_step(model_config, tp_size)
                 if put_step < dcp_size:
                     raise ValueError(
                         "Mooncake layerwise DCP requires put_step >= decode_context_parallel_size; got "
                         f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
                         f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
                     )
-            if getattr(cache_config, "prefix_match_unit", None) is not None:
+            if vllm_config.cache_config.prefix_match_unit is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         pp_size = parallel.pipeline_parallel_size
         owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
@@ -362,6 +356,7 @@ class MooncakeBackend(Backend):
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
         else:
             namespace = mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
+        namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
         if pp_size > 1:
             logger.info(
@@ -370,9 +365,7 @@ class MooncakeBackend(Backend):
                 parallel.rank,
                 pp_size,
                 vllm_config.cache_config.block_size,
-                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups]
-                if kv_cache_config is not None
-                else [],
+                [mooncake_layerwise.group_block_size_signature(g) for g in kv_cache_config.kv_cache_groups],
                 owner_stages,
             )
         if use_hybrid:

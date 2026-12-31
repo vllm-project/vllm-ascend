@@ -145,7 +145,7 @@ def validate_shared_pool(config, cache_config, *, worker=True):
         raise ValueError("Pool PD producers require store_tp_size equal to producer TP")
     if not isinstance(extra.get("cache_prefix"), str) or not extra["cache_prefix"]:
         raise ValueError("Shared pool requires an explicit cache_prefix for model weights/epoch")
-    if cache_config is None or not cache_config.kv_cache_groups:
+    if not cache_config.kv_cache_groups:
         raise ValueError("Shared pool requires the actual cache configuration")
     p = config.parallel_config
     if any(

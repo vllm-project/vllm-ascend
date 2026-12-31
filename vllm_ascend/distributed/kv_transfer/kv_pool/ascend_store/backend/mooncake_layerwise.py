@@ -11,14 +11,14 @@ from collections.abc import Sequence
 from copy import copy
 from typing import Any
 
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import layerwise_cp_layout_digest
-from vllm_ascend.utils import vllm_version_is
 
 
 def make_block_key(
@@ -32,12 +32,12 @@ def make_block_key(
     return f"{model_name}@{block_hash_or_tail}@{head_or_tp_rank}"
 
 
-def stacked_cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+def stacked_cp_layout_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"mooncake-cp-v1:{digest}"
 
 
-def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) -> str:
+def layerwise_topology_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> str:
     """Isolate stage-local objects by the actual partition and model/cache config.
 
     Use vLLM's partition API, including VLLM_PP_LAYER_PARTITION, rather than
@@ -45,7 +45,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     hash: the scheduler and every stage must derive the same namespace.
     """
     parallel = vllm_config.parallel_config
-    kvpp_size = KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
+    kvpp_size = KVPPConfig.from_vllm_config(vllm_config).size if vllm_config.additional_config else 1
     kvpp_namespace = (
         f"kvpp-tp{parallel.tensor_parallel_size}-pcp{parallel.prefill_context_parallel_size}" if kvpp_size > 1 else ""
     )
@@ -74,7 +74,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     # Normalize a copy from the resolved groups shared by both roles; never
     # change the worker's config, which model/cache code still needs.
     cache = copy(vllm_config.cache_config)
-    if kv_cache_config is not None and kv_cache_config.kv_cache_groups:
+    if kv_cache_config.kv_cache_groups:
         cache.block_size = min(
             size for group in kv_cache_config.kv_cache_groups for size in group_block_size_signature(group)
         )
@@ -82,11 +82,7 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     # mamba_block_size to the resolved block size after EngineCore has already
     # hashed max_model_len. Normalize it like block_size, or the PP lookup and
     # PUT namespaces split.
-    if (
-        hasattr(cache, "mamba_block_size")
-        and not getattr(cache, "enable_prefix_caching", True)
-        and getattr(cache, "mamba_cache_mode", None) == "align"
-    ):
+    if not cache.enable_prefix_caching and getattr(cache, "mamba_cache_mode", None) == "align":
         cache.mamba_block_size = cache.block_size
     speculative = vllm_config.speculative_config
     # Normalized config copies must not use the object-identity hash cache.
@@ -108,12 +104,10 @@ def layerwise_topology_namespace(vllm_config: Any, kv_cache_config: Any = None) 
     return f"mooncake_pp_v4:{digest}"
 
 
-def get_pp_group_owner_stages(kv_cache_config: Any, pp_size: int) -> dict[int, tuple[int, ...]]:
+def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> dict[int, tuple[int, ...]]:
     """Resolve the same group owners on the scheduler and every PP worker."""
-    if pp_size == 1 or kv_cache_config is None:
+    if pp_size == 1:
         return {}
-    if vllm_version_is("0.35.0"):
-        return getattr(kv_cache_config, "pp_group_owner_stages", None) or {}
 
     owners: dict[int, list[int]] = {}
     for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
@@ -124,12 +118,12 @@ def get_pp_group_owner_stages(kv_cache_config: Any, pp_size: int) -> dict[int, t
 
 
 def validate_pp_groups(
-    kv_cache_config: Any,
-    parallel_config: Any,
+    kv_cache_config: KVCacheConfig,
+    parallel_config: ParallelConfig,
     owner_stages: dict[int, tuple[int, ...]] | None = None,
 ) -> None:
     """Fail closed when an empty projected group has no known PP owner."""
-    if parallel_config.pipeline_parallel_size == 1 or kv_cache_config is None:
+    if parallel_config.pipeline_parallel_size == 1:
         return
     owned = {group_id for group_id, stages in (owner_stages or {}).items() if stages}
     empty = [
@@ -144,11 +138,9 @@ def validate_pp_groups(
         )
 
 
-def validate_dcp_groups(kv_cache_config: Any) -> None:
+def validate_dcp_groups(kv_cache_config: KVCacheConfig) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks."""
-    if kv_cache_config is None:
-        return None
-    groups: Sequence[KVCacheGroup] = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups
     if not groups:
         return None
     group_block_sizes: list[int] = []
@@ -180,7 +172,7 @@ def group_block_size_signature(group: KVCacheGroup) -> tuple[int, ...]:
     return (int(group.block_size),)
 
 
-def hybrid_layout_id(kv_cache_config, tp_size: int = 1, *, namespace: str = "") -> str:
+def hybrid_layout_id(kv_cache_config: KVCacheConfig, tp_size: int = 1, *, namespace: str = "") -> str:
     """Namespace every pool key, and must agree across processes.
 
     Only representation-independent fields participate so scheduler and worker

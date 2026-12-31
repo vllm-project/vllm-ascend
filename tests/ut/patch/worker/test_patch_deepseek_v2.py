@@ -240,7 +240,7 @@ def test_aux_capture_gathers_and_trims_sequence_parallel_states(monkeypatch, wit
     assert gather.call_args.args[1] == 0
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="vLLM main tracks the intermediate tensor layout explicitly")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="vLLM main tracks the intermediate tensor layout explicitly")
 def test_forward_tracks_sequence_parallel_layout_for_a_single_token(monkeypatch):
     group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
     monkeypatch.setattr(patch_deepseek_v2, "get_pp_group", lambda: group)

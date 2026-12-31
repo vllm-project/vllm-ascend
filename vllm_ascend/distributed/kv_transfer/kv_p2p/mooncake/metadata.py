@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
@@ -51,6 +51,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
+    nhd_layers: tuple[str, ...] = ()
+    kv_transforms: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -135,6 +137,8 @@ class MooncakePPTransferMetadata:
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
+    nhd_layers: tuple[str, ...] = ()
+    kv_transforms: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -187,6 +191,7 @@ class PushReqMeta:
     num_computed_tokens: int
     num_external_tokens: int
     do_virtual: bool = False
+    retained_window_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +217,8 @@ class PushSendReqMeta:
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
+    retained_window_start: int | None = None
+    retained_window_groups: tuple[int, ...] = ()
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -265,6 +272,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            retained_window_start=kv_transfer_params.get("retained_window_start"),
         )
 
     def add_new_push_send_req(
@@ -291,6 +299,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
             remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
             remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
+            retained_window_start=kv_transfer_params.get("retained_window_start"),
+            retained_window_groups=tuple(kv_transfer_params.get("retained_window_groups", ())),
             remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),
         )
 

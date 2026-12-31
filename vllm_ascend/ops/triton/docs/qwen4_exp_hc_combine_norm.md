@@ -154,7 +154,7 @@ reference using the unified BF16 accuracy criteria:
 
 ```bash
 pytest -q \
-  tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_hc.py \
+  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc.py \
   -k combine_norm
 ```
 

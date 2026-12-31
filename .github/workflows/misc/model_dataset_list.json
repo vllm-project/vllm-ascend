@@ -329,6 +329,7 @@
             "Eco-Tech/DeepSeek-V3.1-w8a8-mtp-QuaRot",
             "Eco-Tech/DeepSeek-V3.1-w8a8c8-mtp-QuaRot",
             "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8",
+            "Eco-Tech/DeepSeek-V4.1-Flash-1214-w4a8",
             "Eco-Tech/DeepSeek-V4.1-Flash-w8a8",
             "Eco-Tech/DeepSeek-V4-Flash-w8a8-mtp",
             "Eco-Tech/DeepSeek-V4-Flash-0731-w8a8",
@@ -362,6 +363,7 @@
             "Eco-Tech/Qwen3.5-397B-A17B-w8a8-mtp",
             "Eco-Tech/Qwen3.6-27B-w8a8",
             "Eco-Tech/Qwen3.6-35B-A3B-w8a8",
+            "Eco-Tech/Qwen3.8-27B-w8a8",
             "Eco-Tech/Qwen3.8-Flash-Next-w4a8",
             "IQuestLab/IQuest-Coder-V1-40B-Instruct",
             "Inferact/MiniMax-M3-EAGLE3",
@@ -592,7 +594,10 @@
             "Eco-Tech/Kimi-K3.1-Pro-w4a8",
             "Eco-Tech/Qwen3.6-27B-W8A8-310P",
             "vllm-ascend/MiniMax-M3.1-Flash-W4A8",
-            "vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16"
+            "vllm-ascend/DeepSeek-V4-Flash-DSpark-BF16",
+            "Eco-Tech/MiniMax-M3.1-Flash-w4a8c8",
+            "vllm-ascend/DeepSeek-V4.1-flash-bf16-top32",
+            "vllm-ascend/DeepSeek-V4.1-flash-bf16"
         ],
         "a5": [
             "Eco-Tech/DeepSeek-V3.1-w4a4c8-mxfp4",

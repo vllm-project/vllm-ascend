@@ -63,14 +63,13 @@ mapped group dequantization retain separate eligibility gates.
 
 Mooncake transfers complete packed pages through its unchanged pull path.
 Sliding-window specs retain the token needed for the consumer's final
-prompt replay. The backend declares `supports_unified_kv_cache` when its
-runtime views preserve Core's descriptor offsets and group overlays. The
-common `can_use_unified_kv_cache()` checks this declaration for every cache
-owner and requires a layer-compact, block-compact resolved layout. Allocation
-and worker budget admission use the same check, without HY4 model-name gates.
-The allocator still checks descriptor bounds and dense component strides;
-the worker still requires runner support and excludes sparse/compressed
-execution. Backends without the declaration keep their existing paths.
+prompt replay. Unified single-backing routing is enabled for `hy_v4_flash` /
+`hy_v4_flash_vl` via `_UNIFIED_KV_CACHE_MODEL_TYPES` together with
+`FlashAttentionBackend.get_runtime_shapes_and_dtypes`, and requires a
+layer-compact, block-compact resolved layout (`_can_use_unified_kv_cache()`).
+Pool bytes-per-block accounting lives in
+`AscendKVCacheConfigBuilder._get_pool_bytes_per_block()`, while the allocator
+enforces descriptor bounds and dense component strides.
 
 ## Origin and differences
 
@@ -241,7 +240,7 @@ ModelState owns their preallocated buffers and fixed metadata layouts; the
 wrapper does not recheck those setup invariants on every decode step.
 
 CPU regression lives in the existing `test_hy_v4_flash.py` file. Single-card tests live in
-`tests/e2e/nightly/single_node/ops/singlecard_ops/triton/`, with one file per
+`tests/e2e/pull_request/ops/singlecard_ops/triton/`, with one file per
 operation. The existing A5 `singlecard-ops-a5` nightly entry collects this
 directory recursively. Device marks use `get_ascend_device_type()` and
 `AscendDeviceType.A5`, matching other operator tests.
@@ -272,7 +271,7 @@ and CPU fallback behavior remain covered by the CPU suite.
 Run on real A5 hardware:
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_*.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_*.py
 ```
 
 The reorganized selection at `0815cd598599bca954e4cf0ef695e633ac360fd2`

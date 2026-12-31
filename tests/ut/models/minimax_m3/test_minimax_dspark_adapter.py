@@ -37,7 +37,10 @@ def _load_model_module(monkeypatch, *, draft_loader=None):
         "vllm_ascend.models.qwen3_dspark": SimpleNamespace(
             AscendQwen3DSparkForCausalLM=draft_loader if draft_loader is not None else DSparkLoader
         ),
-        "vllm_ascend.utils": SimpleNamespace(vllm_version_is=lambda version: False),
+        "vllm_ascend.utils": SimpleNamespace(
+            vllm_version_is=lambda version: False,
+            maybe_trans_nz=lambda weight: weight,
+        ),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)

@@ -25,7 +25,6 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend._310p.ops.rotary_embedding import prepare_mrope_cos_sin_slices_from_runner
 from vllm_ascend._310p.worker.v2.input_batch import Ascend310PInputBatch
 from vllm_ascend._310p.worker.v2.rope import Ascend310PRopeState, get_310p_rope_state
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.model_states.encoder_only import AscendEncoderOnlyModelState
@@ -144,7 +143,7 @@ class _Ascend310PModelStateMixin:
         vllm_config = getattr(self, "vllm_config", None)
         spec_config = None if vllm_config is None else vllm_config.speculative_config
         draft_temperature_scale = None
-        if spec_config is not None and not vllm_version_is("0.35.0"):
+        if spec_config is not None:
             draft_temperature_scale = spec_config.draft_temperature_scale
         base_sampler = Ascend310PSampler(
             max_num_reqs,
@@ -384,8 +383,7 @@ class Ascend310PMambaHybridModelState(_Ascend310PModelStateMixin, AscendMambaHyb
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
         )
-        if not vllm_version_is("0.35.0"):
-            model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
+        model_specific_metadata.mamba_prefill_checkpoints = input_batch.mamba_prefill_checkpoints
         self.attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,

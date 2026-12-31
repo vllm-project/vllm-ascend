@@ -487,9 +487,8 @@ def _balance_run_engine_core(*args, dp_rank=0, local_dp_rank=0, **kwargs):
     return _OriginalRunEngineCore(*args, dp_rank=dp_rank, local_dp_rank=local_dp_rank, **kwargs)
 
 
-# Scheduler is constructed by module-global name when scheduler_cls is unset
-# (the PD-mixed balance path); recompute / dynamic-batch / profiling schedulers
-# set scheduler_cls and bypass this name, which is correct.
+# The PD-mixed balance path uses the module-level Scheduler when scheduler_cls
+# is unset. Explicit scheduler_cls selections bypass this replacement.
 _sched_mod.Scheduler = BalanceScheduler
 EngineCoreProc.run_engine_core = staticmethod(_balance_run_engine_core)
 ```

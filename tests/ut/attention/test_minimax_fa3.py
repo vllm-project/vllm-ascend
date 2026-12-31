@@ -153,6 +153,8 @@ def selection(monkeypatch, profiles):
             "_validate_flash_attn_npu_3",
             "_validate_fa3_common_constraints",
             "_validate_fa3_global_constraints",
+            "_uses_gemma4_fa3",
+            "_require_gemma4_fa3",
             "_uses_minimax_fa3",
             "_uses_step5_fa3",
             "_uses_qwen_fa3",
@@ -351,6 +353,7 @@ def test_fa3_pcp_reorder_threshold(fa3, pcp_size, expected):
     )
     builder = fa3.AscendFlashAttentionMetadataBuilder(NS(block_size=128), [], config, torch.device("cpu"))
     assert builder.reorder_batch_threshold == expected
+    assert builder.supports_draft_decode_metadata_update is True
 
 
 @pytest.mark.parametrize("sharded, replicated", [(False, 1), (True, 0)])
@@ -795,6 +798,40 @@ def test_minimax_fa3_scheduler_api(fa3, causal, padded, softcap):
     assert metadata.block_tables.shape[0] == (1 if padded else 2)
 
 
+def test_fa3_draft_decode_updates_captured_tiling_in_place(fa3):
+    builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
+    builder.block_size = 128
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 30.0, 4096)
+    captured = torch.zeros(1, dtype=torch.int32)
+    metadata = NS(
+        scheduler_metadata={spec: captured},
+        seq_lens=torch.tensor([127], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        block_tables=torch.zeros((1, 2), dtype=torch.int32),
+        max_query_len=1,
+        causal=True,
+    )
+
+    def scheduler(**kwargs):
+        assert kwargs["cache_seqlens"] is metadata.seq_lens
+        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
+        assert kwargs["batch_size"] == 1
+        assert kwargs["max_seqlen_q"] == 1
+        assert kwargs["max_seqlen_k"] == 256
+        assert kwargs["page_size"] == 128
+        assert kwargs["causal"] is True
+        assert kwargs["has_softcap"] is True
+        assert kwargs["window_size"] == (4095, 0)
+        return kwargs["cache_seqlens"].clone()
+
+    fa3.get_scheduler_metadata.side_effect = scheduler
+    for length in (128, 129):
+        metadata.seq_lens.fill_(length)
+        builder.update_draft_decode_metadata(metadata)
+        assert metadata.scheduler_metadata[spec] is captured
+        assert captured.item() == length
+
+
 def test_fa3_draft_capture_registers_actual_token_bucket(fa3):
     builder = object.__new__(fa3.AscendFlashAttentionMetadataBuilder)
     builder.device = torch.device("cpu")
@@ -937,6 +974,45 @@ def test_scheduler_warmup_precedes_metadata_builder(
         warmup.assert_not_called()
         assert builder.scheduler_specs == expected_specs
         assert not builder.scheduler_buffers
+
+
+@pytest.mark.parametrize(
+    "device,arch,installed,expected",
+    [
+        ("A3", "DFlashDraftModel", True, True),
+        ("A2", "DFlashDraftModel", True, False),
+        ("A3", "DFlash2DraftModel", True, False),
+        ("A3", "DFlashDraftModel", False, False),
+    ],
+)
+def test_dflash_fa3_selection(selection, device, arch, installed, expected):
+    r = selection
+    r.device = r.profiles.AscendDeviceType[device]
+    r.installed = installed
+    r.config.cache_config.cache_dtype = "int8"
+    r.config.speculative_config.method = "dflash"
+    r.config.speculative_config.draft_model_config.architectures = [arch]
+    sys.modules["vllm.compilation"].backends.model_tag = "dflash_head"
+    assert ("flash_attention_v3" in r.select()) is expected
+
+
+@pytest.mark.parametrize("tag", ["backbone", "dflash_head"])
+@pytest.mark.parametrize("layer_dtype", ["auto", "bfloat16", "int8"])
+def test_dflash_fa3_uses_layer_cache_dtype(selection, tag, layer_dtype):
+    r = selection
+    r.device = r.profiles.AscendDeviceType.A3
+    target = NS(hf_config=NS(architectures=["Qwen3_5MoeForConditionalGeneration"]))
+    r.config.model_config = r.config.speculative_config.target_model_config = target
+    r.config.speculative_config.method = "dflash"
+    r.config.speculative_config.draft_model_config.architectures = ["DFlashDraftModel"]
+    # The draft can own an unquantized cache even when the target uses INT8.
+    r.config.cache_config.cache_dtype = layer_dtype if tag == "backbone" else "int8"
+    sys.modules["vllm.compilation"].backends.model_tag = tag
+    r.selector.kv_cache_dtype = layer_dtype
+    if layer_dtype == "int8":
+        assert r.select() == "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
+    else:
+        assert "flash_attention_v3" in r.select()
 
 
 def test_glm_dflash_missing_loader_tag_falls_back(selection):

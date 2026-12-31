@@ -40,7 +40,7 @@ from vllm.logger import logger
 from vllm.sequence import IntermediateTensors
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.attention.context_parallel.generic_dcp import get_producer_dcp_validator
 from vllm_ascend.device.device_config import (  # noqa: F401
     AscendDeviceType,
@@ -98,13 +98,6 @@ _CUSTOM_OP_BASE_DIR = (
 _IS_ROT_WEIGHT_USED = None
 
 
-def get_max_replicated_pcp_prefill(pcp_size: int) -> int:
-    """Largest prefill that cannot give each rank a full head and a nonempty tail."""
-    # At 3P - 1 tokens the P heads take 2P tokens, leaving only P - 1 tails.
-    # From 3P on, the P tails all fit even when the head width rounds up.
-    return 3 * pcp_size - 1
-
-
 def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max_num_reqs: int) -> int:
     """Keep replicated draft requests when profiling PCP-local prefill.
 
@@ -120,9 +113,6 @@ def get_pcp_profile_num_tokens(vllm_config: VllmConfig, max_num_tokens: int, max
     # PCP: bound replicated decodes, including uneven whole-request sharding.
     # Shared config keeps this bound identical across pipeline stages.
     max_replicated_query = 1 + spec.num_speculative_tokens if spec is not None else 1
-    # PCP + DCP also replicates prefills too short for a tail on every rank.
-    if vllm_config.parallel_config.decode_context_parallel_size > 1:
-        max_replicated_query = max(max_replicated_query, get_max_replicated_pcp_prefill(pcp_size))
     replicated_tokens = min(max_num_tokens, max_num_reqs * max_replicated_query)
     remaining_tokens = max_num_tokens - replicated_tokens
     # DualChunkSwap rounds two chunks per request on each PCP rank.
@@ -1144,7 +1134,21 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     from vllm_ascend.ops.conv import AscendConv3dLayer
     from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
     from vllm_ascend.ops.fused_moe.gate_linear import AscendGateLinear
+    from vllm_ascend.ops.fused_moe.pluggable import (
+        AscendGptOssRoutedExperts,
+        AscendSubstitutedRoutedExperts,
+        AscendTransformersMoERunner,
+        AscendTransformersRoutedExperts,
+    )
     from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+    from vllm_ascend.ops.fused_moe.router.pluggable import (
+        AscendBiasRouter,
+        AscendCustomRouter,
+        AscendGroupedRouter,
+        AscendSimulatorRouter,
+        AscendTopKRouter,
+        AscendZeroExpertRouter,
+    )
     from vllm_ascend.ops.layernorm import AscendGemmaRMSNorm, AscendRMSNorm, AscendRMSNormGated
     from vllm_ascend.ops.linear import (
         AscendColumnParallelLinear,
@@ -1204,6 +1208,16 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
         "BailingMoELinearAttention": AscendBailingMoELinearAttention,
         "MoERunner": AscendMoERunner,
         "RoutedExperts": AscendRoutedExperts,
+        "GptOssRoutedExperts": AscendGptOssRoutedExperts,
+        "SubstitutedRoutedExperts": AscendSubstitutedRoutedExperts,
+        "TransformersRoutedExperts": AscendTransformersRoutedExperts,
+        "TransformersMoERunner": AscendTransformersMoERunner,
+        "FusedTopKRouter": AscendTopKRouter,
+        "GroupedTopKRouter": AscendGroupedRouter,
+        "FusedTopKBiasRouter": AscendBiasRouter,
+        "CustomRoutingRouter": AscendCustomRouter,
+        "RoutingSimulatorRouter": AscendSimulatorRouter,
+        "ZeroExpertRouter": AscendZeroExpertRouter,
         "GateLinear": AscendGateLinear,
     }
     from vllm_ascend.ops.kimi_mla import AscendKimiK3MultiHeadLatentAttention
@@ -1222,6 +1236,11 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
     if get_current_hardware_profile().supports(HardwareCapability.COMPATIBILITY_OP_IMPLEMENTATIONS):
         from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
         from vllm_ascend._310p.fused_moe.fused_moe import AscendMoERunner310, AscendRoutedExperts310
+        from vllm_ascend._310p.fused_moe.pluggable_router import (
+            AscendBiasRouter310,
+            AscendGroupedRouter310,
+            AscendTopKRouter310,
+        )
         from vllm_ascend._310p.ops.activation import AscendSiluAndMul310
         from vllm_ascend._310p.ops.conv import AscendConv3dLayer310
         from vllm_ascend._310p.ops.layernorm import (
@@ -1253,12 +1272,22 @@ def register_ascend_customop(vllm_config: VllmConfig | None = None):
                 "MRotaryEmbedding": AscendMRotaryEmbedding310,
                 "MoERunner": AscendMoERunner310,
                 "RoutedExperts": AscendRoutedExperts310,
+                "FusedTopKRouter": AscendTopKRouter310,
+                "GroupedTopKRouter": AscendGroupedRouter310,
+                "FusedTopKBiasRouter": AscendBiasRouter310,
             }
         )
     else:
         from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
 
         REGISTERED_ASCEND_OPS["GatedDeltaNetAttention"] = AscendGatedDeltaNetAttention
+
+        # Bailing KDA imports fla_npu, which is optional on 310P.
+        # vLLM 0.36.0 predates the Bailing KDA interface introduced in vllm#75175.
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.ops.bailing_moe_v3_kda import AscendBailingMoeV3KimiDeltaAttention
+
+            REGISTERED_ASCEND_OPS["BailingMoeV3KimiDeltaAttention"] = AscendBailingMoeV3KimiDeltaAttention
 
     for name, op_cls in REGISTERED_ASCEND_OPS.items():
         registered_cls = CustomOp.register_oot(_decorated_op_cls=op_cls, name=name)
@@ -1404,6 +1433,25 @@ def is_score_encoder_cache_manager(vllm_config: VllmConfig) -> bool:
     from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
 
     return vllm_config.ec_manager_config.get_encoder_cache_manager_obj() is ScoreEncoderCacheManager
+
+
+def requires_per_route_post_gemm2(vllm_config: VllmConfig, is_draft_model: bool) -> bool:
+    model_config = getattr(vllm_config, "model_config", None)
+    if is_draft_model:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        model_config = getattr(speculative_config, "draft_model_config", None) or model_config
+    if model_config is None or getattr(model_config, "hf_config", None) is None:
+        return False
+
+    required = getattr(model_config, "_ascend_requires_per_route_post_gemm2", None)
+    if required is None:
+        from vllm.model_executor.model_loader.utils import get_model_cls
+
+        # Resolve the declaration for each model once, including when weight
+        # preparation needs it before the first forward.
+        required = getattr(get_model_cls(model_config), "requires_per_route_post_gemm2", False)
+        model_config._ascend_requires_per_route_post_gemm2 = required
+    return required
 
 
 def is_moe_model(vllm_config: VllmConfig):
@@ -1644,8 +1692,9 @@ def _compute_potential_max_tokens(vllm_config) -> int:
     """
     compilation_config = vllm_config.compilation_config
     scheduler_config = vllm_config.scheduler_config
-    speculative_config = vllm_config.speculative_config
-    uniform_decode_query_len = 1 if not speculative_config else 1 + speculative_config.num_speculative_tokens
+    from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
+
+    uniform_decode_query_len = max_decode_width(vllm_config)
 
     # Use max cudagraph capture size if available, otherwise the maximal uniform
     # decode token count.
@@ -1735,6 +1784,8 @@ def should_skip_allreduce_across_dp_group(
 
     Returns False when hierarchy comm is enabled because hierarchy requires
     global_bs=0 (uniform tokens), which is incompatible with skipping allreduce.
+    MegaMoE profiles that require uniform batches also keep DP synchronization
+    for the target and drafter, with or without shared-expert fusion.
     FT-enabled MoE consumers also retain coordination across recovery batches.
 
     Recomputed per call (no memoization): potential_max_tokens is a set/get global
@@ -1743,6 +1794,16 @@ def should_skip_allreduce_across_dp_group(
     """
     ascend_config = get_ascend_config()
     if ascend_config.get_mc2_comm_alg() == "hierarchy":
+        return False
+
+    # Check the worker's active MegaMoE setting before the dense drafter fast path.
+    # Requiring enable_fused_mc2 prevents downgraded or non-MegaMoE configs from
+    # inheriting a stale package-presence probe.
+    if (
+        get_current_hardware_profile().megamoe_requires_dp_sync
+        and getattr(ascend_config, "enable_fused_mc2", False)
+        and is_mega_moe_supported()
+    ):
         return False
 
     # For dense models, since we don't actually need dp communication, we simply skip it.

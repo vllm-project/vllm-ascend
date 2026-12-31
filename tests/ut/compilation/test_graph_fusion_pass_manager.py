@@ -118,7 +118,7 @@ class TestGraphFusionPassManagerConfig(TestBase):
             ):
                 clear_ascend_config()
                 vllm_config = VllmConfig()
-                vllm_config.model_config = MagicMock(dtype=torch.bfloat16)
+                vllm_config.model_config = MagicMock(dtype=torch.bfloat16, hf_config=None)
                 vllm_config.model_config.hf_text_config = SimpleNamespace()
                 vllm_config.parallel_config.enable_expert_parallel = True
                 vllm_config.additional_config = {

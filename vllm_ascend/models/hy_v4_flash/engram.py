@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
-import numpy as np
 import torch
 import torch.distributed as dist
 import torch_npu
@@ -241,6 +240,11 @@ def _write_ngram_hashes(
     output.copy_(torch.cat(hashes, dim=-1).masked_fill(invalid[None, :, None], -1).int())
 
 
+def _supports_decode_hash_layout(starts):
+    lengths = (int(end) - int(start) for start, end in zip(starts, starts[1:]))
+    return all(0 <= length <= MAX_FUSED_QUERY_LEN for length in lengths)
+
+
 def batched_hashes(
     input_ids, lookback, starts, token_map, multipliers, primes, offsets, pad_id, pad_token_id, visual_ids, output
 ):
@@ -410,7 +414,7 @@ class FlashNgramHashState(UpstreamFlashNgramHashState):
             not isinstance(query_start_loc, torch.Tensor)
             and self.lookback_depth > 0
             and len(query_start_loc) > 1
-            and max(np.diff(query_start_loc), default=0) <= 6
+            and _supports_decode_hash_layout(query_start_loc)
         ):
             if use_graph and input_ids.device.type == "npu" and output.device.type == "npu":
                 graphs = getattr(self, "_decode_hash_graphs", None)
@@ -1199,7 +1203,7 @@ try_gather_decode_engram_rows = engram_lookup_ops.try_gather_decode_engram_rows
 
 def _supports_fused_query_lengths(input_batch):
     starts = input_batch.query_start_loc_np[: input_batch.num_reqs + 1]
-    return all(0 <= int(end) - int(start) <= MAX_FUSED_QUERY_LEN for start, end in zip(starts, starts[1:]))
+    return _supports_decode_hash_layout(starts)
 
 
 def has_decode_engram_mapping(embedding):
@@ -1285,11 +1289,11 @@ class FlashModelState(AscendModelState):
                     torch.ones(shape, dtype=scales_dtype, device=cache.device) if scales_dtype is not None else None,
                 )
             layer.decode_index_pages, layer.decode_index_scales = shared[key]
-            if scales_dtype is None:
-                if self._pool_refresh is None:
-                    capacity = self.vllm_config.scheduler_config.max_num_seqs
-                    self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
-                layer.pool_refresh = self._pool_refresh
+            # Both derived FP8 and BF16 scoring pages need admission refresh.
+            if self._pool_refresh is None:
+                capacity = self.vllm_config.scheduler_config.max_num_seqs
+                self._pool_refresh = torch.zeros(capacity, dtype=torch.int32, device=cache.device)
+            layer.pool_refresh = self._pool_refresh
 
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Skip the runner snapshot only when eager batches recover exact lengths below."""
