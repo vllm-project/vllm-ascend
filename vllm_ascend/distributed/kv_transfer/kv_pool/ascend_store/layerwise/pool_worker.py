@@ -164,7 +164,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
-        if self.use_layerwise_transfer and self.dcp_size > 1:
+        if (self.use_layerwise_transfer or self.use_block_key_layerwise) and self.dcp_size > 1:
             # Replicas share one payload even when other groups are DCP-sharded.
             self.dcp_replicated_group_ids = frozenset(
                 i for i, group in enumerate(kv_cache_config.kv_cache_groups) if not group.dcp_sharded
@@ -920,7 +920,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
 
     def _group_tp_replication_factor(self, group_id: int) -> int:
-        if self.use_block_key_layerwise and self.dcp_size > 1 and self._uses_pcp_save_mask(group_id):
+        if self.use_block_key_layerwise and group_id in self.dcp_replicated_group_ids:
             return self._pcp_writer_count(group_id)
         return super()._group_tp_replication_factor(group_id)
 

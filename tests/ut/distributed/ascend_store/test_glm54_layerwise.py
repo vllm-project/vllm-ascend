@@ -65,24 +65,18 @@ def test_mixed_dcp_uses_group_properties_without_layer_bindings():
     window = public_group(SlidingWindowManager, 128, False)
     private = NS(manager_cls=object, block_size=72, dcp_sharded=False, prefix_cacheable=False)
     plan = NS(kv_cache_groups=[main, private, window])
-    transfer = NS(kv_role="kv_producer", kv_connector_extra_config={})
-
-    def validate(sizes):
-        validate_dcp_groups(plan, sizes, allow_replicated_windows=supports_resident_window_prefix(plan, transfer))
-
-    assert supports_resident_window_prefix(plan, transfer)
-    validate([512, 72, 128])
+    validate_dcp_groups(plan, [512, 72, 128])
     window.dcp_sharded = True
     with pytest.raises(ValueError, match="replicated windows"):
-        validate([512, 72, 1024])
+        validate_dcp_groups(plan, [512, 72, 1024])
     window.dcp_sharded = False
     main.dcp_sharded = False
     with pytest.raises(ValueError, match="DCP-sharded"):
-        validate([64, 72, 128])
+        validate_dcp_groups(plan, [64, 72, 128])
     main.dcp_sharded = True
     main.block_size = 72
     with pytest.raises(ValueError, match="multiple"):
-        validate([576, 72, 128])
+        validate_dcp_groups(plan, [576, 72, 128])
 
 
 def test_resident_lookup_skips_local_blocks_per_public_group():
@@ -112,21 +106,33 @@ def test_resident_window_layout_ignores_shared_buffer_config(extra):
     assert supports_resident_window_prefix(NS(kv_cache_groups=groups), transfer)
 
 
-def test_glm54_mixed_cp_rejects_decode():
-    config = make_config()
-    config.parallel_config.prefill_context_parallel_size = 8
-    config.parallel_config.decode_context_parallel_size = 8
-    config.kv_transfer_config = NS(kv_role="kv_consumer", kv_connector_extra_config={})
+def test_glm54_decode_accepts_replicated_windows_without_resident_prefix_reuse():
     plan = _glm54_indexer_plan(8)
-    assert not supports_resident_window_prefix(plan, config.kv_transfer_config)
-    with pytest.raises(ValueError, match="replicated windows"):
-        MooncakeBackend.bind_layerwise_keys(
-            vllm_config=config,
-            kv_cache_config=plan,
-            model_name="glm54",
-            use_hybrid=True,
-            grouped_block_size=[1024, 128],
-        )
+    assert not supports_resident_window_prefix(plan, NS(kv_role="kv_consumer"))
+    validate_dcp_groups(plan, [1024, 128])
+
+
+def test_dcp_only_window_uses_a_shared_key():
+    config = NS(
+        parallel_config=NS(tensor_parallel_size=8, pipeline_parallel_size=1, decode_context_parallel_size=8),
+        model_config=NS(use_mla=True),
+        kv_transfer_config=NS(kv_role="kv_consumer"),
+    )
+    window = NS(
+        manager_cls=SlidingWindowManager,
+        manager_config=NS(params=None),
+        prefix_cacheable=True,
+        dcp_sharded=False,
+        kv_cache_specs={},
+    )
+    keys = MooncakeBackend.bind_layerwise_keys(
+        vllm_config=config,
+        kv_cache_config=NS(kv_cache_groups=[window]),
+        model_name="window",
+        use_hybrid=False,
+        grouped_block_size=[128],
+    )
+    assert not keys.uses_dcp_keys(0)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size", [(1, 1), (8, 1), (8, 8)])

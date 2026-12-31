@@ -141,9 +141,7 @@ def validate_pp_groups(
         )
 
 
-def validate_dcp_groups(
-    kv_cache_config: KVCacheConfig, grouped_block_size: list[int], *, allow_replicated_windows: bool
-) -> None:
+def validate_dcp_groups(kv_cache_config: KVCacheConfig, grouped_block_size: list[int]) -> None:
     """Reject cache groups that cannot be sharded across DCP ranks, except supported replicated windows."""
     groups: Sequence[KVCacheGroup] = kv_cache_config.kv_cache_groups
     if not groups:
@@ -155,8 +153,8 @@ def validate_dcp_groups(
         if is_mamba_prefix_caching_group(group):
             raise ValueError("Mooncake layerwise DCP does not support recurrent/align-state cache groups.")
         if issubclass(group.manager_cls, SlidingWindowManager):
-            if group.dcp_sharded or not allow_replicated_windows:
-                raise ValueError("Mooncake layerwise DCP only supports replicated windows in native hybrid prefill.")
+            if group.dcp_sharded:
+                raise ValueError("Mooncake layerwise DCP only supports replicated windows.")
         elif not group.dcp_sharded:
             raise ValueError(
                 "Mooncake layerwise DCP requires every non-window cache group to be DCP-sharded; "
