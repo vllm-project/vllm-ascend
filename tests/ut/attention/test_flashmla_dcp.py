@@ -228,7 +228,7 @@ def runtime(monkeypatch):
             dtype=dtype,
             use_mla_rope=use_rope,
             rope_metadata_source=rope_source,
-            use_quant_flashmla=quantized,
+            fa_quant_layer=quantized,
             sliding_window=window if window is not None else sliding_window,
             dcp_size=size,
             dcp_rank=rank,
@@ -850,7 +850,7 @@ def test_forward_matches_dense_with_strided_history_and_empty_ranks(
                 qk_rope_head_dim=64,
                 num_kv_heads=1,
                 num_heads=local_heads,
-                use_quant_flashmla=False,
+                fa_quant_layer=False,
                 dcp_size=size,
                 dcp_rank=rank,
                 dcp_group=SimpleNamespace(unique_name="cpu-dcp"),
@@ -983,7 +983,7 @@ def test_a3_dcp_defers_normalization_to_matching_consumers(runtime, monkeypatch,
             dcp_rank=0,
             dcp_group=SimpleNamespace(unique_name="cpu-dcp"),
             use_a3_mla_sink=True,
-            use_quant_flashmla=False,
+            fa_quant_layer=False,
             _v_up_proj_batch_major=lambda value: value,
         )
     )
@@ -1065,7 +1065,7 @@ def test_quant_dcp_split_uses_matching_query_heads_and_descales_on_rank_one(runt
             kv_lora_rank=latent,
             qk_rope_head_dim=rope,
             dcp_rank=rank,
-            use_quant_flashmla=True,
+            fa_quant_layer=True,
             fak_descale_float=kv_scale,
             _v_up_proj_batch_major=lambda value: value,
         )
@@ -1265,6 +1265,24 @@ def test_quant_metadata_respects_batch_limit_when_reserving_padding_rows(runtime
     torch.testing.assert_close(captured.cu, replay_cu)
 
 
+@pytest.mark.parametrize("quantized", [False, True])
+def test_flashmla_uses_device_decode_lengths_after_compaction(runtime, quantized):
+    builder = runtime.builder(size=1, quantized=quantized, query_capacity=4)
+    inputs = common([34, 61, 100], [4, 1, 9])
+    inputs.num_reqs = 3
+    inputs.is_prefilling = torch.tensor([False, False, True])
+    # The host splits three drafts evenly. The device assigns all three to the first request.
+    inputs.query_start_loc_cpu = torch.tensor([0, 3, 5, 14], dtype=torch.int32)
+    inputs.seq_lens_cpu = torch.tensor([34, 64, 100], dtype=torch.int32)
+
+    decodes, prefills, decode_tokens, prefill_tokens = runtime.api.split_flashmla_requests(inputs)
+    assert (decodes, prefills, decode_tokens, prefill_tokens) == (2, 1, 5, 9)
+    flash = builder.build(inputs, decodes, decode_tokens, has_prefill=bool(prefills))
+    assert flash.cu[:3].tolist() == [0, 4, 5]
+    assert flash.used_q[:2].tolist() == [4, 1]
+    assert flash.cache_lens[:2].tolist() == [34, 61]
+
+
 def test_quant_metadata_excludes_mixed_prefill_and_padding(runtime):
     builder = runtime.builder(quantized=True, query_capacity=4, max_requests=64)
     inputs = common([4, 128], [4, 128], causal=False)
@@ -1344,7 +1362,7 @@ def test_dcp_query_layout_is_independent_of_output_mask(runtime, kind, split, ma
     batch.output_mask = mask
     batch.adapter = Mock()
     batch.adapter.attention.return_value = (q_nope.transpose(0, 1), q_nope[..., 0].T)
-    impl = runtime.bind(SimpleNamespace(use_quant_flashmla=False, kv_lora_rank=512, qk_rope_head_dim=64))
+    impl = runtime.bind(SimpleNamespace(fa_quant_layer=False, kv_lora_rank=512, qk_rope_head_dim=64))
     k_nope, k_pe = q_nope[:, :1], q_pe[:, :1]
     if kind == "CURRENT":
         impl._prepare_dcp_flashmla_current(flash, q_nope, q_pe, k_nope, k_pe)

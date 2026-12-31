@@ -416,7 +416,6 @@ def test_k3_dspark_context_writer_routes_strided_caches_to_prolog_v3(monkeypatch
 @pytest.mark.parametrize("cache_factory", [_make_component_major_strided_cache, _make_token_fused_cache])
 def test_k3_dspark_prolog_v3_context_writer_uses_pa_bsnd_and_strided_caches(monkeypatch, cache_factory):
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
-    impl.use_flashmla = False
     impl.use_mla_rope = True
     impl.fa_quant_layer = False
     impl.num_kv_heads = 1

@@ -18,7 +18,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.models.kimi_k3 import kimi_k3_dspark
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiLinearModel
@@ -132,6 +132,7 @@ class DerivedMLABackend(AscendMLABackend):
     [
         (AscendMLABackend, "MLA"),
         (DerivedMLABackend, "MLA"),
+        (AscendFlashMLABackend, "MLA"),
         (AscendAttentionBackend, "GQA"),
         (AscendDSABackend, None),
         (AscendSFABackend, None),
@@ -141,6 +142,7 @@ def test_shared_speculator_selects_draft_backend(monkeypatch, target_backend, dr
     spec = initialize_attention(monkeypatch, draft_backend, target_backend)
     assert spec.attn_architecture == expected
     assert spec.attn_backends == {"draft": draft_backend}
+    assert spec.use_flashmla is (draft_backend is AscendFlashMLABackend)
 
 
 @pytest.mark.parametrize(
@@ -189,11 +191,11 @@ def initialize_attention(monkeypatch, draft_backend, target_backend=AscendMLABac
         [],
         [
             AttentionGroup(
-                draft_backend,
+                AscendFlashMLABackend if enabled else draft_backend,
                 ["draft"],
                 MagicMock(),
                 1,
-                metadata_builders=[SimpleNamespace(flashmla_state=object() if enabled else None)],
+                metadata_builders=[SimpleNamespace()],
             )
             for enabled in flashmla_choices
         ],

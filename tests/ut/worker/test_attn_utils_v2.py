@@ -57,7 +57,12 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSASWABackend,
 )
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
-from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import (
+    AscendFlashMLABackend,
+    AscendFlashMLAImpl,
+    AscendMLAAttention,
+    AscendMLABackend,
+)
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -592,16 +597,8 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
         fa_quant_layer=False,
         supports_prolog_v3_writer=lambda: False,
         supports_strided_mla_writer=lambda: True,
-        use_flashmla=True,
     )
-    backend = MagicMock()
-    backend.get_kv_cache_shape.side_effect = lambda num_block_ids, block_size, num_kv_heads, head_size, *_args: (
-        num_block_ids,
-        block_size,
-        num_kv_heads,
-        head_size,
-    )
-    attn_module.get_attn_backend = lambda: backend
+    attn_module.attn_backend = AscendFlashMLABackend
 
     vllm_config = SimpleNamespace(
         additional_config={},
@@ -628,20 +625,10 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     assert raw_cache.numel() == num_blocks * 488448
 
     def reshape():
-        # Build both consumers from the current spec each time. The reshape
-        # path reads the group directly and resolves layer specs through
-        # KVCacheConfig, so mutating either object is not a reliable test
-        # primitive.
-        current_config = replace(
-            kv_cache_config,
-            kv_cache_groups=[
-                KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec),
-            ],
-        )
         return attn_utils._reshape_kv_cache_v2(
             attn_groups=[
                 AttentionGroup(
-                    backend=backend,
+                    backend=attn_module.attn_backend,
                     layer_names=[layer_name],
                     kv_cache_spec=spec,
                     kv_cache_group_id=0,
@@ -651,34 +638,15 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
             cache_dtype="auto",
             kernel_block_sizes=[128],
             shared_kv_cache_layers={},
-            kv_cache_config=current_config,
+            kv_cache_config=kv_cache_config,
         )[layer_name]
 
-    for q_heads in (8, 12, 64, 96):
-        spec = replace(spec, num_query_heads=q_heads)
-        fused = reshape()
-        assert isinstance(fused, torch.Tensor)
-        assert fused.shape == (6, 128, 1, 576)
-        assert fused.stride() == (81408, 576, 576, 1)
+    fused = reshape()
+    assert isinstance(fused, torch.Tensor)
+    assert fused.shape == (6, 128, 1, 576)
+    assert fused.stride() == (81408, 576, 576, 1)
 
-    # The resolved backend rejects unsupported query-head counts before cache
-    # allocation, so FIA receives the component-major view even on A5.
-    spec = replace(spec, num_query_heads=48)
-    attn_module.impl.use_flashmla = False
-    a5_fallback = reshape()
-    assert isinstance(a5_fallback, tuple)
-
-    # Missing FlashMLA APIs in the active CANN package also select the
-    # FIA-compatible component-major layout.
-    # Backend selection has already resolved missing operator APIs to FIA.
-    attn_module.impl.use_flashmla = False
-    spec = replace(spec, num_query_heads=64)
-    missing_flashmla_ops = reshape()
-    assert isinstance(missing_flashmla_ops, tuple)
-
-    # Preserve the external reader's token-fused PD contract. Native FIA
-    # still receives component-major pages when FlashMLA is not selected.
-    attn_module.impl.use_flashmla = True
+    # Preserve the external reader's token-fused PD contract.
     vllm_config.kv_transfer_config = SimpleNamespace(
         kv_connector=connector,
         kv_connector_module_path=None,
@@ -696,9 +664,11 @@ def test_v2_mla_single_raw_backing_selects_layout_by_resolved_backend(monkeypatc
     equal_pd_cache = reshape()
     assert isinstance(equal_pd_cache, torch.Tensor)
     vllm_config.kv_transfer_config = None
-    attn_module.impl.use_flashmla = False
+    attn_module.attn_backend = AscendMLABackend
 
+    # The same spec and backing expose component-major views for FIA.
     cache = reshape()
+    assert isinstance(cache, tuple)
     nope, rope = cache
     assert nope.shape == (6, 128, 1, 512)
     assert nope.stride() == (81408, 512, 512, 1)
@@ -712,6 +682,7 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
     layer_name = "model.layers.0.self_attn.attn"
     attn_module = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(attn_module)
+    attn_module.attn_backend = AscendMLABackend
     attn_module.impl = SimpleNamespace(
         fa_quant_layer=False,
         supports_strided_mla_writer=lambda: True,
@@ -746,9 +717,9 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
 
     attn_module.impl.fa_quant_layer = True
     assert not attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-    attn_module.impl.use_flashmla = True
+    attn_module.attn_backend = AscendFlashMLABackend
     assert attn_utils._uses_single_raw_mla_cache(vllm_config, layer_name, spec)
-    attn_module.impl.use_flashmla = False
+    attn_module.attn_backend = AscendMLABackend
     attn_module.impl.fa_quant_layer = False
 
     attn_module.impl.use_pcp = True
@@ -812,6 +783,7 @@ def test_kimi_a3_multi_connector_allocation_checks_physical_pcp(monkeypatch, pcp
     )
     layer = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(layer)
+    layer.attn_backend = AscendMLABackend
     with set_model_tag("dspark_head"):
         layer.impl = SimpleNamespace(use_pcp=utils.is_pcp_enabled(config), supports_strided_mla_writer=lambda: True)
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
@@ -832,12 +804,13 @@ def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeyp
     target_config = SimpleNamespace(kv_transfer_config=None, sparse=True)
     layer = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(layer)
-    layer.impl = SimpleNamespace(use_flashmla=True)
+    layer.attn_backend = AscendFlashMLABackend
+    layer.impl = SimpleNamespace()
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: config.sparse)
     assert attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
-    layer.impl.use_flashmla = False
+    layer.attn_backend = AscendMLABackend
     assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
 
 
@@ -1417,7 +1390,6 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
         dtype=torch.bfloat16,
         kv_lora_rank=512,
         qk_rope_head_dim=64,
-        mla_cache_layout="component_major",
         contiguous_cache_components=False,
     )
     group = KVCacheGroupSpec(layer_names=["layer"], kv_cache_spec=spec)
@@ -1431,8 +1403,8 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
     # Multi-component planes cannot overlay a different layout, whereas
     # single-component contiguous caches stay block-local at i * block_stride.
     other = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
-    for mla_layout, expected in (("component_major", False), ("token_interleaved", True)):
-        contig_spec = replace(spec, mla_cache_layout=mla_layout, contiguous_cache_components=True)
+    contig_spec = replace(spec, contiguous_cache_components=True)
+    for backend, expected in ((AscendMLABackend, False), (AscendFlashMLABackend, True)):
         overlaid = KVCacheConfig(
             num_blocks=2,
             kv_cache_tensors=[
@@ -1451,7 +1423,7 @@ def test_kimi_uses_unified_cache_only_for_supported_placements():
             ],
         )
         overlaid_groups = [
-            AttentionGroup(AscendMLABackend, ["layer"], contig_spec, 0),
+            AttentionGroup(backend, ["layer"], contig_spec, 0),
             AttentionGroup(AscendAttentionBackend, ["other"], other, 1),
         ]
         assert attn_utils._can_use_unified_kv_cache(config, overlaid, KVCacheLayout.LBNHC, overlaid_groups) is expected
@@ -1523,14 +1495,13 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     )
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
-    layer.impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    layer.impl = AscendFlashMLAImpl.__new__(AscendFlashMLAImpl)
     layer.impl.fa_quant_layer = False
     layer.impl.store_kv_cache_on_host = True
     layer.num_heads = 12
     layer.kv_lora_rank = 512
     layer.qk_rope_head_dim = 64
-    layer.attn_backend = AscendMLABackend
-    layer.impl.use_flashmla = True
+    layer.attn_backend = AscendFlashMLABackend
     layer.model_version = None
     layer.indexes_kv_by_block_stride = False
     layer.is_draft_layer = is_draft_layer
@@ -1570,7 +1541,6 @@ def test_mla_cache_spec_uses_physical_heads_for_kimi_k3(
     assert spec.num_heads == source_spec.num_heads == 1
     assert spec.num_query_heads == expected_num_query_heads
     assert (spec.kv_lora_rank, spec.qk_rope_head_dim) == (512, 64)
-    assert spec.mla_cache_layout == "token_interleaved"
     assert not spec.contiguous_cache_components
     assert spec.dcp_sharded is dcp_sharded
     assert spec.page_size_bytes == source_spec.page_size_bytes
@@ -1723,7 +1693,6 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     torch.nn.Module.__init__(layer)
     layer.impl = SimpleNamespace(
         fa_quant_layer=quantized,
-        use_flashmla=quantized,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
         dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
@@ -1732,7 +1701,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     )
     layer.num_heads = 96
     layer.kv_lora_rank = 512
-    layer.attn_backend = AscendMLABackend
+    layer.attn_backend = AscendFlashMLABackend if quantized else AscendMLABackend
     layer.qk_rope_head_dim = 64
     layer.model_version = None
     layer.indexes_kv_by_block_stride = False
@@ -1776,11 +1745,9 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.is_draft is is_draft
     assert spec.num_heads == 1
-    assert spec.head_size == (640 if quantized else 576)
+    assert spec.head_size == 576
     assert spec.dtype == expected_dtype
     assert not spec.contiguous_cache_components
-    if quantized:
-        assert spec.mla_cache_layout == "token_interleaved"
     if quantized or expected_dtype == torch.bfloat16:
         assert spec.cache_dtype_str is None
         assert spec.kv_quant_mode == KVQuantMode.NONE
@@ -1789,7 +1756,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         assert spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
     assert not spec.cache_sparse_sfa_c8
     assert not spec.store_on_host
-    row_bytes = 640 if quantized else 576 * get_dtype_size(spec.dtype)
+    row_bytes = 576 * get_dtype_size(spec.dtype)
     assert spec.page_size_bytes == 1536 * row_bytes
     assert spec.non_causal_multi_token_decode
 

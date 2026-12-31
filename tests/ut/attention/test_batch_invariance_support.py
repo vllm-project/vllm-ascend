@@ -26,7 +26,7 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolBackend,
     AscendIndexerKPoolTailBackend,
 )
-from vllm_ascend.attention.mla_v1 import AscendMLABackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3IndexerBackend,
@@ -36,6 +36,7 @@ from vllm_ascend.models.minimax_m3.msa_m3 import (
 _BACKENDS = [
     AscendAttentionBackend,
     AscendMLABackend,
+    AscendFlashMLABackend,
     AscendSFABackend,
     AscendDSABackend,
     DeepseekV41CacheBackend,

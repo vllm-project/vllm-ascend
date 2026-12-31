@@ -44,7 +44,6 @@ def _make_mla_impl(monkeypatch, is_draft, pcp, dcp, *, tp=None, impl_cls=AscendM
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(mla_v1, "enable_fa_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mla_v1, "enabling_mlapo", lambda *_: False)
-    monkeypatch.setattr(AscendMLAImpl, "_can_use_flashmla", Mock(return_value=False))
     return impl_cls(
         num_heads=1,
         head_size=16,
@@ -276,7 +275,7 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
     # One padded prefill slot, with or without a replicated decode prefix.
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
     impl.use_pcp = impl.use_dcp = True
-    impl.is_pcp_decode_sharded = impl.use_quant_flashmla = impl.fa_quant_layer = False
+    impl.is_pcp_decode_sharded = impl.fa_quant_layer = False
     impl.enable_mlapo = impl.use_mla_rope = True
     impl.fused_qkv_a_proj = impl.layerwise_kv_cache_hook = None
     impl.num_heads = impl.v_head_dim = impl.qk_rope_head_dim = impl.kv_lora_rank = 1
@@ -360,6 +359,26 @@ class TestMLAChunkLayout(TestCase):
                 self.assertEqual(meta.seq_tot, [4, 4, 2])
                 self.assertEqual(meta.starts.tolist(), [[0], [4], [8]])
                 self.assertEqual(meta.reorg_indices[-1].numel(), max(0, sum(histories) - 16))
+
+    def test_flash_attn_uses_reconstructed_rows_even_when_a_rank_only_sends_padding(self):
+        builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
+        schedule = Mock()
+        builder.prefill_flash_attn = mla_v1.MLAPrefillFlashAttn(Mock(), schedule, 12, 192, 128)
+        for histories, budget, dcp, block, global_lens, mapping, send_sizes, expected in (
+            ([3, 9, 20], 56, 4, 4, [12, 24], (0, 0, 1), [7, 2], [[0, 3, 12, 28], [0, 0, 0, 4]]),
+            ([0, 3], 16, 2, 2, [12], (0, 0), [4, 2], [[0, 0, 3], None]),
+        ):
+            with self.subTest(histories=histories):
+                context = _build_chunks(
+                    histories, budget, dcp_size=dcp, block_size=block, global_lens=global_lens, mapping=mapping
+                )
+                self.assertEqual(context.seq_tot, send_sizes)
+                cu_q = torch.arange(len(histories) + 1, dtype=torch.int32)
+                schedule.reset_mock()
+                plans = builder._build_prefill_plans(cu_q, 1, context)
+                boundaries = [p[1]["cu_seqlens_kv"].tolist() if p else None for p in plans.history]
+                self.assertEqual(boundaries, expected)
+                self.assertEqual(schedule.call_count, 1 + sum(row is not None for row in expected))
 
     def test_empty_history_and_minimum_aligned_workspace(self):
         self.assertIsNone(_build_chunks([0, 0], 128, dcp_size=2))

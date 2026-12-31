@@ -29,7 +29,7 @@ def test_quant_dcp_rejects_unquantized_current_before_scatter():
         "_prepare_dcp_flashmla_current",
         dict(torch=torch, torch_npu=SimpleNamespace(npu_scatter_pa_kv_cache=scatter)),
     )
-    impl = SimpleNamespace(use_quant_flashmla=True)
+    impl = SimpleNamespace(fa_quant_layer=True)
     flash = SimpleNamespace(current=SimpleNamespace(cache=torch.empty(1, dtype=torch.float8_e4m3fn)))
     with pytest.raises(RuntimeError, match="quantized FP8"):
         prepare(impl, flash, None, None, torch.ones(1, dtype=torch.bfloat16), torch.ones(1, dtype=torch.bfloat16))

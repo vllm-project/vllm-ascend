@@ -113,8 +113,8 @@ def test_dspark_maps_its_recipe_before_building_layers(monkeypatch, layer_offset
             quant_utils.enable_fa_quant(config, f"{attn.prefix}.attn", draft_quant_config=draft.quant_config)
 
 
-@pytest.mark.parametrize("quant_backend", [False, True])
-def test_joint_query_quantization_only_changes_quant_flashmla(monkeypatch, quant_backend):
+@pytest.mark.parametrize("quantized", [False, True])
+def test_quant_flashmla_joint_query_quantization(monkeypatch, quantized):
     tokens, heads = 2, 1
     latent_dim = mla_v1.FLASHMLA_V_DIM
     rope_dim = mla_v1.FLASHMLA_QK_DIM - latent_dim
@@ -133,9 +133,7 @@ def test_joint_query_quantization_only_changes_quant_flashmla(monkeypatch, quant
         _q_proj_and_k_up_proj=lambda _: (latent, rope),
         reorg_decode_q=lambda a, b: (a, b),
         rope_single=lambda x, *_: x,
-        fa_quant_layer=True,
-        support_fp8_attention=True,
-        use_quant_flashmla=quant_backend,
+        fa_quant_layer=quantized,
         fak_descale_float=kv_descale,
         kv_lora_rank=latent_dim,
         qk_rope_head_dim=rope_dim,
@@ -146,19 +144,20 @@ def test_joint_query_quantization_only_changes_quant_flashmla(monkeypatch, quant
         num_decode_tokens=tokens,
         decode=SimpleNamespace(cos=None, sin=None),
         slot_mapping=torch.arange(tokens),
-        external_flashmla=None,
+        external_flashmla=SimpleNamespace(slots=torch.arange(tokens)),
     )
     result = AscendMLAImpl.mla_preprocess_decode(impl, torch.empty(tokens, 1), torch.empty(tokens, 1), None, metadata)
+    if not quantized:
+        assert not captured
+        assert result.dequant_scale_q_nope is None
+        assert result.ql_nope is latent and result.q_pe is rope
+        return
     assert len(captured) == 1
     assert result.dequant_scale_q_nope is q_descale
-    if quant_backend:
-        assert captured[0].shape[-1] == mla_v1.FLASHMLA_QK_DIM
-        torch.testing.assert_close(captured[0][..., :latent_dim], latent)
-        torch.testing.assert_close(captured[0][..., latent_dim:], (rope.float() / kv_descale).bfloat16())
-        assert result.ql_nope.dtype == result.q_pe.dtype == torch.float8_e4m3fn
-    else:
-        torch.testing.assert_close(captured[0], latent)
-        assert result.q_pe.dtype == torch.bfloat16
+    assert captured[0].shape[-1] == mla_v1.FLASHMLA_QK_DIM
+    torch.testing.assert_close(captured[0][..., :latent_dim], latent)
+    torch.testing.assert_close(captured[0][..., latent_dim:], (rope.float() / kv_descale).bfloat16())
+    assert result.ql_nope.dtype == result.q_pe.dtype == torch.float8_e4m3fn
     torch.testing.assert_close(result.q_pe.float(), rope.float() / q_descale.unsqueeze(-1) / kv_descale)
 
 

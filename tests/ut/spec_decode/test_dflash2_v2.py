@@ -39,6 +39,7 @@ from vllm.v1.worker.utils import AttentionGroup
 import vllm_ascend.worker.v2.pcp_manager as pcp_module
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_module
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.mla_v1 import AscendFlashMLABackend, AscendMLABackend
 from vllm_ascend.ops.vocab_parallel_embedding import VocabParallelMode
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode import init_speculator, pcp_utils
@@ -61,12 +62,11 @@ def _loader_config(**fields):
     [([True], (False, True)), ([False], (True, False)), ([True, False], (False, False))],
 )
 def test_mla_provider_requires_uniform_draft_groups(monkeypatch, a3_sinks, expected):
-    from vllm_ascend.attention.mla_v1 import AscendMLABackend
-
     monkeypatch.setattr(AscendMLABackend, "get_impl_cls", staticmethod(lambda: object))
+    monkeypatch.setattr(AscendFlashMLABackend, "get_impl_cls", staticmethod(lambda: object))
     groups = [
         AttentionGroup(
-            AscendMLABackend,
+            AscendMLABackend if sink else AscendFlashMLABackend,
             ["draft"],
             MagicMock(),
             0,
@@ -921,7 +921,7 @@ def test_dflash_attention_uses_only_draft_layers_and_int32_slots(monkeypatch, ac
 @pytest.mark.parametrize("windowed", [False, True], ids=["mla", "windowed_flashmla"])
 def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, windowed):
     layer_name = "draft.0"
-    backend = dflash_module.AscendMLABackend
+    backend = AscendFlashMLABackend if windowed else AscendMLABackend
     group = AttentionGroup(
         backend=backend,
         layer_names=[layer_name],
@@ -944,7 +944,6 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     impl = MagicMock(
         spec=dflash_module.AscendMLAImpl,
         sliding_window=128 if windowed else None,
-        use_flashmla=windowed,
     )
     layer = SimpleNamespace(get_attn_backend=lambda: backend, impl=impl)
     cache = SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[layer_name])])
@@ -960,4 +959,5 @@ def test_dflash_context_only_prefill_does_not_read_mla_builders(monkeypatch, win
     assert speculator.attn_architecture == "MLA"
     assert not speculator.use_flashmla
     assert not speculator.use_a3_mla_sink
+    assert speculator._windowed_fia_layers == ()
     assert speculator._windowed_flashmla_builders == ()

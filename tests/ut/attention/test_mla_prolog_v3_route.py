@@ -121,8 +121,6 @@ def test_pcp_decode_and_prompt_rows_share_one_history_publication(
 def _make_impl(layer_index=0) -> AscendMLAImpl:
     impl = AscendMLAImpl.__new__(AscendMLAImpl)
     impl.layer_name = f"model.layers.{layer_index}.self_attn.attn"
-    impl.use_flashmla = False
-    impl.use_quant_flashmla = False
     impl._is_k3_dspark_draft = False
     impl.dcp_q_replicate_enabled = False
     impl.use_mla_rope = True
@@ -231,6 +229,7 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     impl._pcp_decode_workspace = None
     impl.speculative_config = None
     impl._prolog_v3_weights = None
+    impl._flashmla_writer_buffers = None
     impl._dcp_current_kv_buffers = None
     impl._dcp_prefill_current_kv_buffers = None
     impl.q_a_layernorm = SimpleNamespace(weight=torch.ones(4), variance_epsilon=1e-6)
@@ -265,7 +264,9 @@ def _make_post_load_impl(monkeypatch, impl_type=AscendMLAImpl, *, layer_index=0)
     )
     owner = MLAAttention.__new__(MLAAttention)
     nn.Module.__init__(owner)
-    owner.attn_backend = mla_v1.AscendMLABackend
+    owner.attn_backend = (
+        mla_v1.AscendFlashMLABackend if isinstance(impl, mla_v1.AscendFlashMLAImpl) else mla_v1.AscendMLABackend
+    )
     owner.impl = impl
     owner.indexer = None
     owner.kv_cache_dtype = "auto"
@@ -476,7 +477,6 @@ def test_post_load_skips_unused_prolog_weights(monkeypatch, excluded_path):
     elif excluded_path == "fa_quant":
         impl.fa_quant_layer = True
         impl._mlapo_uses_native_weights = False
-        owner.quant_kscale = torch.ones(1)
         owner.fak_descale_float = torch.ones(1)
         owner.fak_descale_reciprocal = torch.ones(1)
     elif excluded_path == "unsupported_quant":
@@ -1014,6 +1014,12 @@ def test_mla_preprocess_prolog_v3_replaces_rmsnorm_rope_cache_writer(num_decode,
             1 + bool(num_decode)
         )
     assert mock_prolog.call_count == 1 + bool(num_decode)
+    for call in mock_prolog.call_args_list:
+        assert call.kwargs["query_quant_mode"] == call.kwargs["kv_cache_quant_mode"] == 0
+        assert call.kwargs["quant_scale_ckv"] is None
+        assert call.kwargs["cache_mode"] == "PA_BSND"
+        assert call.kwargs["tile_size"] == BLOCK_SIZE
+    assert impl.kv_b_proj.call_args.args[0].dtype == nope.dtype
     mock_legacy.assert_not_called()
     assert (decode is not None) == bool(num_decode)
     assert prefill is not None
@@ -1435,74 +1441,6 @@ def test_mla_preprocess_prolog_v3_supports_dcp_current_kv_split(monkeypatch):
     assert torch.equal(mock_scatter.call_args.kwargs["slot_mapping"], torch.tensor([10]))
 
 
-def test_mla_preprocess_prolog_v3_keeps_prefill_query_unquantized_for_fa_quant():
-    impl = _make_impl()
-    total_tokens = 3
-    qkv_lora = torch.zeros(total_tokens, impl.q_lora_rank + FUSED_DIM)
-    impl.fused_qkv_a_proj = MagicMock(return_value=(qkv_lora,))
-    impl.q_a_layernorm = MagicMock(side_effect=lambda tensor: tensor)
-    impl.q_proj = MagicMock(
-        side_effect=lambda tensor: (torch.zeros(tensor.shape[0], impl.num_heads * (impl.qk_nope_head_dim + ROPE_DIM)),)
-    )
-    impl.rope_single = MagicMock(side_effect=lambda tensor, _cos, _sin: tensor)
-    impl.fa_quant_layer = True
-    impl.support_fp8_attention = True
-    impl.quant_kscale = torch.tensor([[2.0]])
-    impl.fak_descale_reciprocal = torch.tensor(4.0)
-    impl.fak_descale_float = torch.tensor(0.25)
-    nope, rope = _token_fused_cache()
-
-    num_decode = 1
-    num_prefill = 2
-    hidden = torch.randn(num_decode + num_prefill, 128)
-    metadata = SimpleNamespace(
-        external_flashmla=None,
-        num_decode_tokens=num_decode,
-        num_actual_tokens=num_decode + num_prefill,
-        slot_mapping=torch.tensor([0, 128, 129]),
-        decode=SimpleNamespace(
-            cos=torch.randn(num_decode, ROPE_DIM),
-            sin=torch.randn(num_decode, ROPE_DIM),
-        ),
-        prefill=SimpleNamespace(
-            cos=torch.randn(num_prefill, ROPE_DIM),
-            sin=torch.randn(num_prefill, ROPE_DIM),
-        ),
-    )
-    impl.kv_b_proj.return_value = (
-        torch.zeros(num_prefill, impl.num_heads * (impl.qk_nope_head_dim + impl.v_head_dim)),
-    )
-    impl._prepare_prolog_v3_weights = lambda: impl._prolog_v3_weights
-
-    def fake_prolog(**kwargs):
-        tokens = kwargs["token_x"].shape[0]
-        return (
-            torch.zeros(tokens, impl.num_heads * NOPE_DIM),
-            torch.zeros(tokens, impl.num_heads * ROPE_DIM),
-            torch.ones(tokens, impl.num_heads),
-            None,
-            None,
-        )
-
-    with (
-        patch("torch_npu.npu_mla_prolog_v3", side_effect=fake_prolog) as mock_prolog,
-        patch.object(mla_v1, "load_mla_cache_rows_by_slots", side_effect=_load_cache_rows_on_cpu),
-    ):
-        impl.mla_preprocess_prolog_v3(hidden, (nope, rope), metadata)
-
-    assert mock_prolog.call_count == 2
-    decode_kwargs = mock_prolog.call_args_list[0].kwargs
-    prefill_kwargs = mock_prolog.call_args_list[1].kwargs
-    assert decode_kwargs["query_quant_mode"] == 1
-    assert prefill_kwargs["query_quant_mode"] == 0
-    assert decode_kwargs["kv_cache_quant_mode"] == prefill_kwargs["kv_cache_quant_mode"] == 1
-    assert decode_kwargs["cache_mode"] == prefill_kwargs["cache_mode"] == "PA_BSND"
-    assert decode_kwargs["tile_size"] == prefill_kwargs["tile_size"] == BLOCK_SIZE
-    kv_b_proj_input = impl.kv_b_proj.call_args.args[0]
-    assert kv_b_proj_input.dtype == nope.dtype
-    assert torch.equal(decode_kwargs["quant_scale_ckv"], impl.fak_descale_reciprocal)
-
-
 def _make_writer_impl(*, is_hybrid=False):
     impl = _make_impl()
     impl.is_draft_model = False
@@ -1736,16 +1674,15 @@ def test_wide_draft_forward_uses_regular_projection_for_fused_cache():
 
 
 def test_dense_writer_prepares_weights_with_sparse_target(monkeypatch):
-    impl = _make_post_load_impl(monkeypatch)
+    impl = _make_post_load_impl(monkeypatch, mla_v1.AscendFlashMLAImpl)
     impl.vllm_config.parallel_config.decode_context_parallel_size = 1
     impl.vllm_config.model_config.hf_text_config.index_topk = 2048
-    impl.use_flashmla = True
-    impl._flashmla_writer_buffers = None
     assert enable_sfa(impl.vllm_config)
 
     impl.process_weights_after_loading(torch.bfloat16)
 
     assert impl._prolog_v3_weights is not None
+    assert impl._flashmla_writer_buffers is not None
 
 
 def test_fia_draft_skips_unused_prolog_weights_with_sparse_target(monkeypatch):
@@ -1754,10 +1691,11 @@ def test_fia_draft_skips_unused_prolog_weights_with_sparse_target(monkeypatch):
     config.model_config.hf_text_config.index_topk = 2048
     config.parallel_config.decode_context_parallel_size = 1
     assert enable_sfa(config)
-    assert not impl.use_flashmla and not impl.enable_mlapo
+    assert not impl.enable_mlapo
     cache = (torch.empty(2, BLOCK_SIZE, 1, 4), torch.empty(2, BLOCK_SIZE, 1, 2))
     assert not impl._cache_requires_prolog_v3_writer(cache)
 
     impl.process_weights_after_loading(torch.bfloat16)
 
     assert impl._prolog_v3_weights is None
+    assert impl._flashmla_writer_buffers is None

@@ -784,8 +784,6 @@ def _uses_single_raw_mla_cache(
 
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase, [layer_name])
     attn_module = attn_layers.get(layer_name)
-    if attn_module is None:
-        return False
     if not isinstance(attn_module, MLAAttention):
         return False
     if getattr(attn_module, "indexer", None) is not None:
@@ -795,7 +793,7 @@ def _uses_single_raw_mla_cache(
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.
         return False
-    if getattr(impl, "use_flashmla", False):
+    if getattr(attn_module.get_attn_backend(), "uses_fused_mla_cache", False):
         # The external reader retains its fused-cache contract, including
         # DCP. Native FIA continues to follow the dependency's exclusions.
         return True
@@ -1747,15 +1745,13 @@ def _reshape_kv_cache_v2(
                     kv_cache_spec.num_kv_heads,
                 )
                 nope_dim, rope_dim = _get_attention_kv_cache_dims(layer_name, kv_cache_spec)
-                fused_dim = nope_dim + rope_dim
 
-                attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
-                if attn_impl.use_flashmla:
+                if getattr(group.backend, "uses_fused_mla_cache", False):
                     # FlashMLA consumes one token-fused tensor with
                     # [nope | rope] in the trailing 576 lanes of every token.
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
-                        (*component_shape, fused_dim),
+                        (*component_shape, nope_dim + rope_dim),
                         kv_cache_spec.dtype,
                         slot_bytes,
                     )

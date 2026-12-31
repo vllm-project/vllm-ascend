@@ -631,7 +631,7 @@ class FlashMLAMetadataBuilder:
         self.use_rope = impl.use_mla_rope
         self.rope_metadata_source = getattr(impl, "rope_metadata_source", None)
         self.max_num_reqs = max_num_reqs
-        self.quant_max_cache_len = impl.vllm_config.model_config.max_model_len if impl.use_quant_flashmla else None
+        self.quant_max_cache_len = impl.vllm_config.model_config.max_model_len if impl.fa_quant_layer else None
         # Use the parent's stable decode/speculative capacity for every graph
         # shape and replay. Batch/padding storage capacity is not a query length.
         self.quant_max_query_len = max_query_len if self.quant_max_cache_len is not None else None

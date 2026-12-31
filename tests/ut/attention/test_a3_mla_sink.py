@@ -474,7 +474,7 @@ def test_a3_builder_normalizes_once_and_reuses_schedule_storage(monkeypatch, cau
     if dcp_size > 1 and not hasattr(scope["FlashMLACurrent"], "allocate_split"):
         pytest.skip("requires split-query DCP support")
     impl = SimpleNamespace(
-        use_quant_flashmla=False,
+        fa_quant_layer=False,
         a3_mla_adapter=sink.A3MLAAdapter(sink.A3MLAConfig(8, 0.125), None, metadata_op),
         num_heads=8,
         scale=0.125,
@@ -590,7 +590,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
             {"torch": torch},
         )
         impl = SimpleNamespace(
-            kv_lora_rank=512, use_a3_mla_sink=True, use_quant_flashmla=False, _v_up_proj=lambda output: output
+            kv_lora_rank=512, use_a3_mla_sink=True, fa_quant_layer=False, _v_up_proj=lambda output: output
         )
         out = forward(impl, SimpleNamespace(ql_nope=q_nope, q_pe=q_pe), cache, SimpleNamespace(external_flashmla=flash))
         assert torch.all(out == 0)
@@ -615,7 +615,7 @@ def test_a3_callers_forward_the_matching_output_mask(monkeypatch, path):
         )
         kind = kinds.CURRENT if path == "current" else kinds.HISTORY
         out, lse = forward(
-            SimpleNamespace(kv_lora_rank=512, use_quant_flashmla=False),
+            SimpleNamespace(kv_lora_rank=512, fa_quant_layer=False),
             flash,
             q_nope,
             q_pe,

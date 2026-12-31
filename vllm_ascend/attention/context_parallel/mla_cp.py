@@ -16,7 +16,9 @@ from vllm_ascend.attention.mla_v1 import (
     ChunkedContextMetadata,
     DecodeMLAPreprocessResult,
     AscendMLADecodeMetadata,
-    AscendMLABackend,
+    AscendFlashMLAImpl,
+    AscendFlashMLAMetadataBuilder,
+    AscendMLABackendBase,
     AscendMLAImpl,
     AscendMLAMetadata,
     AscendMLAMetadataBuilder,
@@ -331,6 +333,10 @@ class AscendMlaDCPMetadataBuilder(
         return decode_metadata
 
 
+class AscendFlashMlaDCPMetadataBuilder(AscendMlaDCPMetadataBuilder, AscendFlashMLAMetadataBuilder):
+    """Use the DCP metadata pipeline with the FlashMLA decode state."""
+
+
 class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     """
     NOTE: Please read the comment at the top of the file before trying to
@@ -382,7 +388,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Current-KV workspaces are consumed by MLA kernels, independently of
         # the scheduler's logical block size and DCP interleave size.
-        block_size = AscendMLABackend.get_supported_kernel_block_sizes()[0]
+        block_size = AscendMLABackendBase.get_supported_kernel_block_sizes()[0]
         cache_shape = (cdiv(max_tokens, block_size), block_size, self.num_kv_heads)
         return (
             torch.empty((*cache_shape, self.kv_lora_rank), dtype=self.dtype, device=device),
@@ -498,7 +504,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         current = flash.current
         assert current is not None
         assert k_nope is not None and k_pe is not None
-        if self.use_quant_flashmla and (k_nope.dtype != current.cache.dtype or k_pe.dtype != current.cache.dtype):
+        if self.fa_quant_layer and (k_nope.dtype != current.cache.dtype or k_pe.dtype != current.cache.dtype):
             raise RuntimeError("QuantFlashMLA DCP current KV must use the writer's quantized FP8 rows")
         if isinstance(current.cache, tuple):
             content_cache, rope_cache = current.cache
@@ -537,7 +543,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if query is None:
             query = (q_nope, q_pe)
         scale_kwargs = {}
-        if self.use_quant_flashmla:
+        if self.fa_quant_layer:
             if q_descale is None:
                 raise RuntimeError("QuantFlashMLA DCP requires the query descale for the selected heads")
             scale_kwargs = {
@@ -646,7 +652,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         num_heads = q_nope.size(1)
         q_nope = q_nope.view(num_tokens, num_heads, -1).contiguous()
         q_pe = q_pe.view(num_tokens, num_heads, -1)
-        if self.use_quant_flashmla:
+        if self.fa_quant_layer:
             if q_descale is None or q_descale.shape != q_nope.shape[:2]:
                 raise ValueError("QuantFlashMLA DCP query descale must match the gathered token/head axes")
         if flash is None:
@@ -662,7 +668,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             assert current_k_nope is not None and current_k_pe is not None
             current_q_nope, current_q_pe = self._local_decode_query(q_nope, q_pe, num_heads=self.num_heads)
             current_q_descale = (
-                self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.use_quant_flashmla else None
+                self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.fa_quant_layer else None
             )
             current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank).contiguous()
             current_k_pe = current_k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim).contiguous()
@@ -956,3 +962,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         packed = gathered.index_select(0, indices)
         latent, rope = packed.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return latent.contiguous(), rope.contiguous()
+
+
+class AscendFlashMlaDCPImpl(AscendMlaDCPImpl, AscendFlashMLAImpl):
+    """Use the DCP execution path with the FlashMLA implementation."""

@@ -100,7 +100,13 @@ def _decode_builder(size, rank, interleave):
     layer.kv_cache_dtype = config.cache_config.cache_dtype
     layer.q_lora_rank = None
     layer.qk_nope_head_dim = layer.v_head_dim = 8
-    layer.impl = SimpleNamespace(num_heads=1, use_mla_rope=False, use_flashmla=False, use_quant_flashmla=False)
+    layer.impl = SimpleNamespace(
+        num_heads=1,
+        qk_head_dim=layer.qk_nope_head_dim + config.model_config.hf_text_config.qk_rope_head_dim,
+        v_head_dim=layer.v_head_dim,
+        use_mla_rope=False,
+        fa_quant_layer=False,
+    )
     layer.prefill_backend = CPUSDPAMLAPrefillBackend(1, 1.0, 8, 8, 4, 8, config)
     group = SimpleNamespace(world_size=size, rank_in_group=rank)
     with (
@@ -676,7 +682,7 @@ def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_
     import vllm_ascend.attention.context_parallel.mla_cp as mla_cp
 
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
-    impl.use_quant_flashmla = False
+    impl.fa_quant_layer = False
     impl.scale = 0.5
     impl.speculative_config = None
     impl.num_heads = 2

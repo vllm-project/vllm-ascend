@@ -107,7 +107,7 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return False
 
         from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-        from vllm_ascend.attention.mla_v1 import AscendMLABackend
+        from vllm_ascend.attention.mla_v1 import AscendMLABackendBase
         from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
 
         drafter = runner.speculator
@@ -115,7 +115,11 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             return False
         draft_layers = getattr(drafter, "attn_backends", {})
         # MLA prepares exact draft lengths itself; CANN FlashAttn consumes device lengths.
-        if set(draft_layers.values()) not in ({AscendMLABackend}, {AscendFlashAttentionBackend}):
+        backends = set(draft_layers.values())
+        if not backends or not (
+            backends == {AscendFlashAttentionBackend}
+            or all(issubclass(backend, AscendMLABackendBase) for backend in backends)
+        ):
             return False
         return cls._target_uses_device_lengths(runner, set(draft_layers), require_matching_sfa=True)
 
