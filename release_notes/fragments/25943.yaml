@@ -6,4 +6,7 @@ entries:
       Ascend 910C with INT8 indexer caches and Ascend 950 with FP8 indexer
       caches, planning and eviction overlap with decode. GLM-5.2 MTP3 reuses
       the first draft selection on subsequent passes. Deployments the fused
-      path does not support keep the default decode.
+      path does not support keep the default decode. With GLM-5.2 at batch
+      sizes 1 to 15 and contexts of up to 120K tokens on both devices,
+      steady-state inter-token latency is 3.39% to 11.34% lower with MTP3 and
+      4.15% to 12.50% lower with MTP5.
