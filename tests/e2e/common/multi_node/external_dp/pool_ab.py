@@ -204,6 +204,12 @@ class PoolABCase:
     # master must have completed an offload before R2 and served or promoted
     # SSD objects during R2/R3 (a mooncake pool with SSD offload).
     require_storage_tier_io: bool = False
+    # Collect the per-wave external-hit counters on the pool leg without
+    # requiring a local prefix-cache reset.
+    perf_wave_hits: bool = False
+    pool_first: bool = True
+    # Optional post-perf hook, e.g. a case's tier-3 storage readback check.
+    after_perf: Callable[[Any], None] | None = None
 
 
 def _role_for(config: ExternalDPConfig, node_index: int) -> str:
@@ -1097,7 +1103,7 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
 
         run_pool_ab(
             case_name=case.case_name,
-            pool_first=True,
+            pool_first=case.pool_first,
             build_leg=build_leg,
             accuracy=accuracy,
             hit=hit,
@@ -1110,10 +1116,12 @@ def run_pool_ab_case(config: ExternalDPConfig, case: PoolABCase) -> None:
             perf_seed_block_tokens=case.perf_seed_block_tokens,
             perf_reset_local=case.reset_pool_leg_local_cache,
             reset_control_local=case.reset_pool_leg_local_cache,
+            wave_hits=case.perf_wave_hits,
             perf_assert_equal_hits=case.perf_shared_tokens is not None,
             trim_perf_waves=case.trim_perf_waves,
             # Tier-3 legs loosen the throughput gate: spilled pages reload
             # through the storage tier, which costs throughput without being a
             # pool defect (TIER3_THROUGHPUT_LIMIT in kv_pool_watch).
             throughput_ratio=AB_THROUGHPUT_LIMIT if case.throughput_limit is None else case.throughput_limit,
+            after_perf=case.after_perf,
         )

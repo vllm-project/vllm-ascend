@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
+    with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
@@ -46,7 +47,7 @@ _ZERO_SIZE = re.compile(r"(?:0+(?:\.0*)?|\.0+)\s*(?:b|[kmgt]b?)?", re.IGNORECASE
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v3"
 
 
-def _cp_layout_namespace(vllm_config: Any, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
+def _cp_layout_namespace(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, block_sizes: list[int]) -> str:
     digest = layerwise_cp_layout_digest(vllm_config, kv_cache_config, block_sizes)
     return f"{_PCP_DCP_KEY_NAMESPACE}:{digest}"
 
@@ -355,7 +356,7 @@ class MemcacheBackend(Backend):
     def bind_layerwise_keys(
         cls,
         *,
-        vllm_config: Any,
+        vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         model_name: str,
         use_hybrid: bool,
@@ -365,8 +366,8 @@ class MemcacheBackend(Backend):
         parallel = vllm_config.parallel_config
         pp_size = parallel.pipeline_parallel_size
         tp_size = parallel.tensor_parallel_size
-        pcp_size = getattr(parallel, "prefill_context_parallel_size", 1)
-        dcp_size = getattr(parallel, "decode_context_parallel_size", 1)
+        pcp_size = parallel.prefill_context_parallel_size
+        dcp_size = parallel.decode_context_parallel_size
         pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
 
         # With PCP + DCP, each context shard commits independently. Give each
@@ -392,6 +393,7 @@ class MemcacheBackend(Backend):
             if is_stacked_pcp_dcp or corrected_state_spans
             else ""
         )
+        namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)

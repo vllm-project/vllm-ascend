@@ -5,7 +5,6 @@
 import mmap
 import weakref
 from dataclasses import dataclass
-from functools import lru_cache
 
 import torch
 from vllm.logger import logger
@@ -14,18 +13,6 @@ from vllm_ascend.hisparse import urma_sync
 from vllm_ascend.hisparse.urma_copy import UrmaPrefetchResources, allocate_descriptor_bank, capture_device
 
 _urma_resources: weakref.WeakSet[UrmaPrefetchResources] = weakref.WeakSet()
-
-
-@lru_cache(maxsize=1)
-def _device_builder():
-    from vllm.triton_utils import HAS_TRITON
-
-    if not HAS_TRITON:
-        raise RuntimeError("HiSparse URMA requires Triton on Ascend 950")
-    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
-
-    return build_urma_descriptors
-
 
 MAX_URMA_ROWS = 1024
 
@@ -46,7 +33,7 @@ def profile_descriptor_bank(group, manager) -> None:
     try:
         producer_ptr = urma_sync._pointer(stream)
     except (RuntimeError, OSError) as exc:
-        logger.warning_once("HiSparse URMA producer unavailable (%s), using AIV gather.", str(exc))
+        logger.warning_once("HiSparse URMA producer unavailable (%s).", str(exc))
         group._ascend_urma_bank = None
         return
 
@@ -55,7 +42,7 @@ def profile_descriptor_bank(group, manager) -> None:
             with stream:
                 bank = allocate_descriptor_bank(plan.device, capacity)
         except (RuntimeError, MemoryError, OSError) as exc:
-            logger.warning_once("HiSparse URMA descriptor allocation failed (%s), using AIV gather.", str(exc))
+            logger.warning_once("HiSparse URMA descriptor allocation failed (%s).", str(exc))
             return None
         return _ProfiledBank(producer_ptr, capacity, bank)
 
@@ -78,28 +65,25 @@ class UrmaPrefetchWorkspace:
         self.capacity = bank.capacity
         self.descriptor_bank = bank.tensor
         self.descriptor_producer_ptr = bank.producer_ptr
-        _device_builder()
         if pool.urma_resources is None:
             pool.urma_resources = UrmaPrefetchResources(pool.device)
             _urma_resources.add(pool.urma_resources)
         self.urma_resources = pool.urma_resources
 
 
-def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace | None:
+def prepare_prefetch(runtime) -> UrmaPrefetchWorkspace:
     """Only consume profiled storage. Never grow the KV budget at bind or rebind."""
     group = runtime.index_group
-    bank = getattr(group, "_ascend_urma_bank", None)
-    if bank is None:
-        return None
+    bank = group._ascend_urma_bank
     rows, topk = group.shared_topk.swap_host_physical_rows.shape
     pool = runtime.registered_host_pool._hisparse_registration._urma_pool
-    if (
-        pool is None
-        or pool.device != bank.tensor.device
-        or bank.producer_ptr != urma_sync._pointer(group.copy_stream)
-        or bank.capacity != min(rows, MAX_URMA_ROWS) * topk
-    ):
-        return None
+    if pool is None or pool.device != bank.tensor.device:
+        raise RuntimeError("HiSparse URMA requires an AICPU host pool on the descriptor bank's device")
+    if bank.producer_ptr != urma_sync._pointer(group.copy_stream):
+        raise RuntimeError("HiSparse URMA copy stream changed since profiling")
+    capacity = min(rows, MAX_URMA_ROWS) * topk
+    if bank.capacity != capacity:
+        raise RuntimeError(f"HiSparse URMA descriptor bank capacity changed from {bank.capacity} to {capacity}")
     return UrmaPrefetchWorkspace(pool, topk, bank)
 
 
@@ -118,6 +102,7 @@ def shutdown():
 def prefetch_followers(runtime, followers, source, destination, counts, copy_stream):
     """Capture Triton descriptor build and single-stream URMA sparse_copy for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
+    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
     ws = runtime.cache_ops.urma_prefetch_workspace
     pool = ws.pool
@@ -148,6 +133,6 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
         raise RuntimeError("Record device descriptors on the group's producer stream")
 
     def build(bank, slots):
-        _device_builder()(source, destination, counts, bank, bindings, layouts)
+        build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 
     return capture_device(ws, rows, topk, bindings, producer, build)

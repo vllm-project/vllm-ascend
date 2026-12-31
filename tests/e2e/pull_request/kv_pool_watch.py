@@ -357,6 +357,9 @@ def run_pool_hit_sequence(
     check_output: bool = False,
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
+    # Batch pressure prompts for DP cases whose replicas need distinct
+    # content: each batch is sent in one call, one prompt per replica.
+    pressure_batches: list[list[list[int]]] | None = None,
     pressure_settle_seconds: float = 0.0,
     storage_probe: Callable[[str], None] | None = None,
     tolerance: float = 0.9,
@@ -380,6 +383,8 @@ def run_pool_hit_sequence(
     grows the working set. ``pressure_settle_seconds`` lets an asynchronously
     offloading backend finish its write-back before the hit rounds read the
     prefix back (0 keeps the sequence tight for synchronous tiers).
+    ``pressure_batches`` is an alternative for DP cases that need a distinct
+    pressure prompt per replica; every batch is sent as one request group.
     ``storage_probe`` is called with ``"after_r1"`` once the first round has
     written the shared prefix, with ``"before_r2"`` once the pressure prompts
     have settled and with ``"after_r3"`` right after the third round, so a
@@ -430,9 +435,15 @@ def run_pool_hit_sequence(
             tag=round_full_tag,
         )
 
+    if pressure_prompts and pressure_batches:
+        raise ValueError("pass pressure_prompts or pressure_batches, not both")
+    pressure_samples = list(pressure_prompts or [])
+    for batch in pressure_batches or []:
+        pressure_samples.extend(batch)
+
     # R1: cold start writes the pool; writes are visible when generate() returns.
-    if pressure_prompts:
-        assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
+    if pressure_samples:
+        assert_distinct_prompts(prompt_a, pressure_samples, tag=tag)
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
     if storage_probe is not None:
@@ -442,6 +453,15 @@ def run_pool_hit_sequence(
     # the DRAM tier past its eviction watermark, spilling the oldest pages -
     # the shared prefix - down to the storage tier. The pressure prompts are
     # disjoint content, so they add no external hits to the R1->R2 delta.
+    for index, batch in enumerate(pressure_batches or []):
+        _reset_local()
+        runner.generate_greedy(batch, 1)
+        print(
+            f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_batches or [])} "
+            f"prompts={len(batch)} tokens={len(batch[0])}",
+            flush=True,
+        )
+
     prompts: list[list[int]] = pressure_prompts or []
     for index, pressure_ids in enumerate(prompts):
         _generate(pressure_ids)
@@ -449,7 +469,7 @@ def run_pool_hit_sequence(
             f"[kv_pool_pressure] {tag} {index + 1}/{len(prompts)} tokens={len(pressure_ids)}",
             flush=True,
         )
-    if prompts and pressure_settle_seconds > 0:
+    if (prompts or pressure_batches) and pressure_settle_seconds > 0:
         time.sleep(pressure_settle_seconds)
     if storage_probe is not None:
         storage_probe("before_r2")
@@ -630,8 +650,8 @@ def _collect_perf(
     claims cannot lift the mean.
     ``trim_waves=False`` discards the first three waves and aggregates the rest,
     which is the strict sample a case may still want.
-    ``wave_hits`` records and gates the external pool hits of every wave on
-    the pool leg without requiring a local prefix-cache reset.
+    ``wave_hits`` records the external pool hits of every wave on the pool leg
+    and gates on them, independent of whether a local cache reset is needed.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -702,7 +722,7 @@ def _collect_perf(
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
         # A local-cache reset on the pool leg already implies per-wave hit
-        # checks; wave_hits adds the same checks to legs that need no reset.
+        # checks; `wave_hits` adds the same checks to legs that need no reset.
         before_wave = snapshot_metrics(runner) if pool_leg and (wave_hits or reset_local_cache) else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
@@ -846,7 +866,7 @@ def _ssd_directory_files(root: str) -> tuple[int, int]:
     return file_count, total_bytes
 
 
-def _build_ssd_pressure_prompt(token_count: int, index: int, tag: str) -> list[int]:
+def build_ssd_pressure_prompt(token_count: int, index: int, tag: str) -> list[int]:
     rng = random.Random(f"{tag}-ssd-pressure-{index}")
     return [POOL_PROMPT_TOKEN_BASE + rng.randrange(POOL_PROMPT_TOKEN_SPAN) for _ in range(token_count)]
 
@@ -906,7 +926,7 @@ def assert_memcache_ssd_tier3(
             if sent >= max_pressure_prompts:
                 break
             count = min(replicas, max_pressure_prompts - sent)
-            prompts = [_build_ssd_pressure_prompt(prompt_tokens, sent + index, tag) for index in range(count)]
+            prompts = [build_ssd_pressure_prompt(prompt_tokens, sent + index, tag) for index in range(count)]
             pressure_prompts.extend(prompts)
             runner.generate_greedy(prompts, 1)
             sent += count
@@ -1001,6 +1021,113 @@ def assert_memcache_ssd_tier3(
             f"[{tag}] tier-3 readback hit {hits:.0f} tokens but rewarm_bytes_total and SSD hits did not grow; "
             "the readback was not served from the SSD tier"
         )
+
+
+def make_memcache_ssd_hit_probe(
+    runner: Any,
+    metrics_url: str,
+    underfs_root: str,
+    *,
+    tag: str = "",
+    timeout_seconds: float = 120.0,
+    poll_seconds: float = 5.0,
+    drain_poll_seconds: float = 1.0,
+) -> Callable[[str], None]:
+    """Return a ``storage_probe`` that gates memcache SSD write and read in R1-R3.
+
+    ``after_r1`` records the eviction/flush baseline. ``before_r2`` requires
+    DRAM eviction, SSD flush and UnderFS data after the pressure prompts, then
+    waits for eviction to drain. ``after_r3`` requires SSD->DRAM read evidence
+    for the R2/R3 hits. Missing storage activity is a watch setup failure, not
+    a pool assertion.
+    """
+    window: dict[str, Any] = {}
+
+    def _metric(metrics: dict[str, float], name: str) -> float:
+        return metrics.get(name, 0.0)
+
+    def _delta(before: dict[str, float], after: dict[str, float], name: str) -> float:
+        return _metric(after, name) - _metric(before, name)
+
+    def probe(stage: str) -> None:
+        if stage == "after_r1":
+            window["after_r1"] = _read_memcache_metrics(metrics_url)
+            return
+        if stage == "before_r2":
+            baseline = window.get("after_r1")
+            if baseline is None:
+                raise WatchSetupError(f"[{tag}] tier-3 probe saw R2 without an R1 baseline")
+            deadline = time.monotonic() + timeout_seconds
+            metrics = baseline
+            evict_delta = 0.0
+            flush_delta = 0.0
+            file_count = 0
+            bytes_on_disk = 0
+            while True:
+                metrics = _read_memcache_metrics(metrics_url)
+                evict_delta = _delta(baseline, metrics, "memcache_evict_operations_total")
+                flush_delta = _delta(baseline, metrics, "memcache_flush_bytes_total")
+                file_count, bytes_on_disk = _ssd_directory_files(underfs_root)
+                if evict_delta > 0 and flush_delta > 0 and file_count > 0 and bytes_on_disk > 0:
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(poll_seconds)
+            if evict_delta <= 0:
+                raise WatchSetupError(
+                    f"[{tag}] tier-3 hit pressure did not evict DRAM blocks: "
+                    f"evict_delta={evict_delta:.0f}; increase the pressure prompts or adjust the DRAM tier"
+                )
+            if flush_delta <= 0 or file_count <= 0 or bytes_on_disk <= 0:
+                raise WatchSetupError(
+                    f"[{tag}] tier-3 hit pressure did not flush to UnderFS: "
+                    f"flush_delta={flush_delta:.0f}, files={file_count}, bytes={bytes_on_disk}"
+                )
+            while time.monotonic() < deadline:
+                metrics = _read_memcache_metrics(metrics_url)
+                if _metric(metrics, "memcache_evict_running") == 0:
+                    break
+                time.sleep(drain_poll_seconds)
+            if _metric(metrics, "memcache_evict_running") != 0:
+                raise WatchSetupError(
+                    f"[{tag}] tier-3 eviction still running before R2; "
+                    "the hit rounds could observe a partially spilled prefix"
+                )
+            window["before_r2"] = metrics
+            window["before_pool"] = snapshot_metrics(runner)
+            print(
+                f"[kv_pool_tier3] {tag} hit write confirmed evict+{evict_delta:.0f} "
+                f"flush+{flush_delta:.0f} files={file_count} bytes={bytes_on_disk}",
+                flush=True,
+            )
+            return
+        if stage == "after_r3":
+            baseline = window.get("before_r2")
+            baseline_pool = window.get("before_pool")
+            if baseline is None or baseline_pool is None:
+                raise WatchSetupError(f"[{tag}] tier-3 probe saw R3 without an R2 window")
+            metrics = _read_memcache_metrics(metrics_url)
+            rewarm_ops = _delta(baseline, metrics, "memcache_rewarm_total")
+            rewarm_bytes = _delta(baseline, metrics, "memcache_rewarm_bytes_total")
+            rewarm_failed = _delta(baseline, metrics, "memcache_rewarm_failed_total")
+            ssd_hits = _delta(baseline, metrics, "memcache_get_hits_ssd_total")
+            hits = baseline_pool.delta_hits(snapshot_metrics(runner))
+            stored_keys = _metric(metrics, "memcache_stored_keys")
+            stored_keys_empty = "memcache_stored_keys" in metrics and stored_keys == 0 and hits > 0
+            print(
+                f"[kv_pool_tier3] {tag} hit readback hits={hits:.0f} rewarm+{rewarm_ops:.0f} "
+                f"rewarm_bytes+{rewarm_bytes:.0f} rewarm_fail+{rewarm_failed:.0f} "
+                f"ssd_hits+{ssd_hits:.0f} stored_keys={stored_keys:.0f}",
+                flush=True,
+            )
+            if rewarm_bytes <= 0 and ssd_hits <= 0 and not stored_keys_empty:
+                raise WatchSetupError(
+                    f"[{tag}] hit rounds hit {hits:.0f} tokens but rewarm_bytes_total and SSD hits did not grow; "
+                    "the hits were not served from the SSD tier"
+                )
+            return
+
+    return probe
 
 
 @dataclass

@@ -23,9 +23,11 @@ from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     assert_memcache_ssd_tier3,
     build_pool_accuracy_prompt,
+    build_ssd_pressure_prompt,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
+    make_memcache_ssd_hit_probe,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
@@ -48,8 +50,11 @@ QWEN_POOL_MAX_MODEL_LEN = max(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_PERF_PROMPT_TOK
 QWEN_TP_SIZE = 2
 QWEN_REPLICAS = 1
 SECRET_ACC_MAX_TOKENS = 32
+# Pressure before R2 spills DRAM so R2/R3 exercise the SSD read path.
+QWEN_POOL_SSD_PRESSURE_PROMPTS = 32
+QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS = 10.0
 
-MEMCACHE_ENV = {
+MEMCACHE_ENV: dict[str, dict[str, Any]] = {
     "meta": {"ock.mmc.log_level": "error"},
     "local": {
         "ock.mmc.log_level": "error",
@@ -154,6 +159,11 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
     metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(QWEN38_MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
+    case_tag = "nightly-qwen38-27B-w8a8-align"
+    pressure_prompts = [
+        build_ssd_pressure_prompt(QWEN_POOL_PROMPT_TOKENS, index, f"{case_tag}-hit")
+        for index in range(QWEN_POOL_SSD_PRESSURE_PROMPTS)
+    ]
     state: dict[str, int] = {}
 
     def accuracy(runner: Any) -> None:
@@ -202,6 +212,7 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
         print(f"[kv_pool_acc] planted answer_len={len(planted_answer)}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
+        ssd_probe = make_memcache_ssd_hit_probe(runner, metrics_url, underfs_root, tag=case_tag)
         summary = run_pool_hit_sequence(
             runner,
             block_size=state["block_size"],
@@ -213,7 +224,10 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
             max_tokens=SECRET_ACC_MAX_TOKENS,
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
-            tag="nightly-qwen38-27B-w8a8-align",
+            pressure_prompts=pressure_prompts,
+            pressure_settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
+            storage_probe=ssd_probe,
+            tag=case_tag,
         )
         pool_hit = int(summary["r3"])
         local_hit = expected_hit_token_count(
@@ -240,7 +254,9 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
             max_tokens=SECRET_ACC_MAX_TOKENS,
-            tag="nightly-qwen38-27B-w8a8-align",
+            max_pressure_prompts=QWEN_POOL_SSD_PRESSURE_PROMPTS,
+            settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
+            tag=case_tag,
         )
 
     try:

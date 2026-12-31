@@ -48,10 +48,10 @@ There is no new standalone warmup registration in this file. Use the same public
 
 The public wrapper rejects mismatched shapes/devices, noncontiguous inputs, non-BF16 inputs and widths not divisible by 64 before allocation or launch. The A5 test compares payload and scale bytes against CANN MAX_EXPONENT dynamic MX quantization for [1,64] and [6,4096], and rejects width 96.
 
-[NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gate_dynamic_mx_quant.py):
+[NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_gate_dynamic_mx_quant.py):
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_gate_dynamic_mx_quant.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_gate_dynamic_mx_quant.py
 ```
 
 Host/model regression entry:
