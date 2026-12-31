@@ -12,6 +12,7 @@ from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.worker.v2.attn_utils as attn_utils_v2
+from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend as FA1Backend
@@ -27,7 +28,8 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5SparseSummaryCacheLayer,
     AscendStep5SWABackend,
 )
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+from vllm_ascend.patch.worker import patch_attn_utils
+from vllm_ascend.utils import vllm_version_is
 
 with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
     from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
@@ -158,17 +160,17 @@ def _plan_and_allocate(
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(_specs() if specs is None else specs))
     config = builder.get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=num_blocks)
-
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: _attn_layers(swa_backend=swa_backend))
-    caches = attn_utils_v2.allocate_kv_cache_main(
+    layers = _attn_layers(swa_backend=swa_backend)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: vllm_config)
+    raw_caches, caches = allocate_and_bind_kv_caches(
         config,
         torch.device("cpu"),
         layout,
         [BLOCK] * len(groups),
+        layers,
+        vllm_config,
     )
-    return config, caches
+    return config, raw_caches, caches, layers
 
 
 @pytest.mark.parametrize(
@@ -188,7 +190,7 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
     backends = {layer.get_attn_backend() for layer in _attn_layers(swa_backend=swa_backend).values()}
     assert swa_backend.supported_kv_cache_layouts() is None
     assert get_supported_kv_cache_layouts(backends) == [KVCacheLayout.BLNHC]
-    config, caches = _plan_and_allocate(monkeypatch, kv_transfer=kv_transfer, swa_backend=swa_backend)
+    config, raw_caches, caches, _ = _plan_and_allocate(monkeypatch, kv_transfer=kv_transfer, swa_backend=swa_backend)
     block_stride = config.kv_cache_tensors[0].block_stride
     assert block_stride % GBSA_ALIGNMENT == 0
     assert block_stride % RING_ALIGNMENT == 0
@@ -201,13 +203,13 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
             storage_ptrs.add(tensor.untyped_storage().data_ptr())
     assert len(storage_ptrs) == 1
     assert set(caches) == set(_specs())
-    if not attn_utils_v2.vllm_version_is("0.36.0"):
-        (pool,) = caches.memory.base_tensors
+    if not vllm_version_is("0.36.0"):
+        (pool,) = raw_caches.memory.base_tensors
         assert pool.nbytes == config.num_blocks * block_stride
         if kv_transfer is not None:
             assert pool.data_ptr() % attn_utils_v2.KV_CACHE_BUFFER_ALIGNMENT == 0
-        assert len(caches.memory.segments) == 1
-        assert set(caches.memory.layer_spans) == set(caches)
+        assert len(raw_caches.memory.segments) == 1
+        assert set(raw_caches.memory.layer_spans) == set(caches)
 
     # Main attention layers get page-internal [K_block | V_block] views in NHD order.
     half_page_elems = BLOCK * NUM_KV_HEADS * HEAD_DIM
@@ -226,14 +228,14 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
     k0, v0 = caches[L0]
     k2, _ = caches[L2]
     assert (k2.storage_offset() - k0.storage_offset()) * 2 == MAIN_PAGE
-    (summary0,) = caches[SUMMARY0]
-    (summary2,) = caches[SUMMARY2]
+    summary0 = caches[SUMMARY0]
+    summary2 = caches[SUMMARY2]
     assert summary0.storage_offset() - k0.storage_offset() * 2 == 2 * MAIN_PAGE
     assert summary2.storage_offset() - summary0.storage_offset() == SUMMARY_PAGE
 
     # Summary views follow upstream [B, 1, block_size // 8, 256] uint8 with BLNHC block stride.
     for summary_name in (SUMMARY0, SUMMARY2):
-        (view,) = caches[summary_name]
+        view = caches[summary_name]
         assert isinstance(view, torch.Tensor)
         assert view.dtype is torch.uint8
         assert view.shape == (3, 1, BLOCK // 8, 256)
@@ -242,7 +244,7 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
 
     # Ring views follow upstream [B, 1, block_size, 384] bf16 with BLNHC block stride.
     for ring_name in (RING0, RING2):
-        (view,) = caches[ring_name]
+        view = caches[ring_name]
         assert isinstance(view, torch.Tensor)
         assert view.dtype is torch.bfloat16
         assert view.shape == (3, 1, BLOCK, RING_PAGE // (BLOCK * 2))
@@ -251,57 +253,48 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
 
 
 def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch) -> None:
-    config, caches = _plan_and_allocate(monkeypatch, num_blocks=3, layout=KVCacheLayout.BLNHC)
+    config, _, caches, forward_context = _plan_and_allocate(monkeypatch, num_blocks=3, layout=KVCacheLayout.BLNHC)
     block_stride = config.kv_cache_tensors[0].block_stride
 
-    forward_context = _attn_layers()
     ring_layer, ring_layer_2 = forward_context[RING0], forward_context[RING2]
     summary_layer, summary_layer_2 = forward_context[SUMMARY0], forward_context[SUMMARY2]
     target_impl = forward_context[L0].impl
-    bind_kv_cache_to_layers(caches, forward_context)
 
     assert forward_context[L0].kv_cache == caches[L0]
     assert forward_context[L1].kv_cache == caches[L1]
     assert target_impl.summary_cache is not None
     assert target_impl.summary_cache.mean.shape == (3, BLOCK // 8, 256)
     assert target_impl.summary_cache.mean.stride(0) == block_stride
-    assert summary_layer.kv_cache is caches[SUMMARY0][0]
-    assert summary_layer_2.kv_cache is caches[SUMMARY2][0]
+    assert summary_layer.kv_cache is caches[SUMMARY0]
+    assert summary_layer_2.kv_cache is caches[SUMMARY2]
     assert ring_layer.rows_per_block == (block_stride // 2) // 512
     assert ring_layer.capacity == RING_PAGE // 1024
     assert ring_layer_2.rows.storage_offset() - ring_layer.rows.storage_offset() == RING_PAGE // 2
 
 
-def test_step5_blnhc_keeps_host_cache_out_of_unified_allocation():
-    host = SimpleNamespace(layer_names=[L0], kv_cache_spec=SimpleNamespace(store_on_host=True))
-    plan = SimpleNamespace(kv_cache_groups=[host])
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
-
-
-def test_blnhc_rejects_host_groups_and_kvpp(monkeypatch):
-    plan = SimpleNamespace(kv_cache_groups=[SimpleNamespace(host_resident=True)])
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
-    plan.kv_cache_groups = []
-    monkeypatch.setattr(attn_utils_v2, "get_kvpp_allocation_plan", lambda _: object())
-    assert not attn_utils_v2._can_use_unified_kv_cache(_vllm_config(), plan, KVCacheLayout.BLNHC, [])
+def test_blnhc_rejects_kvpp(monkeypatch):
+    config, _, _, layers = _plan_and_allocate(monkeypatch)
+    vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
+    monkeypatch.setattr(patch_attn_utils, "get_kvpp_allocation_plan", lambda _: object())
+    with pytest.raises(ValueError, match="KVPP"):
+        allocate_and_bind_kv_caches(
+            config, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK] * len(config.kv_cache_groups), layers, vllm_config
+        )
 
 
 def test_blnhc_rejects_zero_layer_stride(monkeypatch):
-    config, _ = _plan_and_allocate(monkeypatch)
+    config, _, _, layers = _plan_and_allocate(monkeypatch)
+    vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
     descriptor = next(t for t in config.kv_cache_tensors if t.offset > 0)
     descriptor.layer_stride = 0
     with pytest.raises(ValueError, match="layer_stride"):
-        attn_utils_v2.allocate_kv_cache_main(
-            config, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK] * len(config.kv_cache_groups)
+        allocate_and_bind_kv_caches(
+            config, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK] * len(config.kv_cache_groups), layers, vllm_config
         )
 
 
 def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
-    def reject_legacy(*args, **kwargs):
-        pytest.fail("BLNHC must use the unified allocator")
-
-    monkeypatch.setattr(attn_utils_v2, "_allocate_kv_cache", reject_legacy)
-    _, caches = _plan_and_allocate(monkeypatch)
+    _, _, caches, _ = _plan_and_allocate(monkeypatch)
     # A physical ID belongs to just one group at a time. Exercise DSA with
     # summaries on block 0, SWA on block 1, and the circular buffers on 2.
     pages = [
@@ -309,12 +302,12 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
         caches[L0][1][0],
         caches[L2][0][0],
         caches[L2][1][0],
-        caches[SUMMARY0][0][0],
-        caches[SUMMARY2][0][0],
+        caches[SUMMARY0][0],
+        caches[SUMMARY2][0],
         caches[L1][0][1],
         caches[L3][1][1],
-        caches[RING0][0][2],
-        caches[RING2][0][2],
+        caches[RING0][2],
+        caches[RING2][2],
     ]
     for value, page in enumerate(pages, 1):
         page.fill_(value)
@@ -323,16 +316,16 @@ def test_blnhc_writes_preserve_sibling_layers_and_other_block_ids(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", [AscendAttentionBackend, FA1Backend])
-def test_blnhc_keeps_dense_backend_layout_guards(backend):
-    with pytest.raises(ValueError, match="BLNHC"):
-        backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.BLNHC)
+def test_blnhc_dense_backends_support_block_compact_layouts(backend):
+    shapes, dtypes = backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.BLNHC)
+    assert shapes == ((3, BLOCK, NUM_KV_HEADS, HEAD_DIM), (3, BLOCK, NUM_KV_HEADS, HEAD_DIM))
+    assert dtypes == (torch.bfloat16, torch.bfloat16)
+    with pytest.raises(ValueError, match="LHBNC"):
+        backend.get_runtime_shapes_and_dtypes(_specs()[L1], 3, layout=KVCacheLayout.LHBNC)
 
 
-@pytest.mark.parametrize(
-    "model_type, shared",
-    [("step5", True), ("step5_vl", True), ("step5_mtp", True), ("gemma4_text", False), ("other", False)],
-)
-def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_type, shared):
+@pytest.mark.parametrize("model_type", ["step5", "step5_vl", "step5_mtp", "gemma4_text", "other"])
+def test_blnhc_dense_only_stage_shares_unified_backing(monkeypatch, model_type):
     # A PP stage may have only dense layers and still use the layout resolved by the other stages.
     config = _vllm_config()
     config.model_config.hf_config = config.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
@@ -341,9 +334,7 @@ def test_blnhc_dense_only_stage_respects_unified_model_list(monkeypatch, model_t
     groups = builder.get_kv_cache_groups(config, make_layer_cache_configs({L0: spec, L1: spec}))
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=3)
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendFlashAttentionBackend) for name in (L0, L1)}
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: config)
     assert get_supported_kv_cache_layouts([AscendFlashAttentionBackend])[0] is KVCacheLayout.LBNHC
-    caches = attn_utils_v2.allocate_kv_cache_main(plan, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK])
-    assert (caches[L0][0].untyped_storage().data_ptr() == caches[L1][0].untyped_storage().data_ptr()) is shared
+    _, caches = allocate_and_bind_kv_caches(plan, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK], layers, config)
+    assert caches[L0][0].untyped_storage().data_ptr() == caches[L1][0].untyped_storage().data_ptr()

@@ -68,6 +68,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 # isort: off
 if TYPE_CHECKING:
@@ -2230,6 +2231,7 @@ class MooncakeConnectorWorker(BaseMooncakeConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
         self.use_sparse = hasattr(self.vllm_config.model_config.hf_text_config, "index_topk")
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)

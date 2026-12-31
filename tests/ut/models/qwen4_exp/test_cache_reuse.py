@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import (
     HiddenStateCacheSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
@@ -26,7 +27,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     plan_layerwise_cache_reuse,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_views,
     get_layerwise_kv_cache_specs,
@@ -36,7 +36,7 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
     get_qwen4_exp_pool_bytes_per_block,
 )
 from vllm_ascend.models.qwen4_exp.cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
 
 def _groups(*, padded: bool = False):
@@ -87,7 +87,11 @@ def _groups(*, padded: bool = False):
 def _runtime(buffers=2, independent=None, model_type="qwen4_exp_text"):
     return SimpleNamespace(
         additional_config=None,
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type=model_type),
@@ -147,28 +151,23 @@ def test_common_planner_allocates_native_qwen_views_and_accounts_once(buffers):
 
     assert len({tensor.size for tensor in worker_config.kv_cache_tensors}) == 1
     assert worker_config.kv_cache_tensors[0].size == 3 * probe_layout.kv_cache_tensors[0].size < 3 * cost
-    assert all(tensor.layer_stride == 0 for tensor in worker_config.kv_cache_tensors)
-    allocations = []
-
-    def allocate(size):
-        allocations.append(size)
-        return torch.zeros(size, dtype=torch.int8)
-
-    raw = allocate_cache_backing(worker_config, specs, allocate, layout.cache_view_sizes)
-    assert allocations == [worker_config.kv_cache_tensors[0].size]
-    views = get_cache_views(worker_config, specs, layout.cache_view_sizes)
+    assert all(
+        len(tensor.layers) == 1 and tensor.layer_stride == native.num_blocks * tensor.block_stride > 0
+        for tensor in worker_config.kv_cache_tensors
+    )
+    views = get_cache_views(worker_config, specs)
     for name, (_, start, end) in views.items():
         _, old_start, old_end = original_windows[name]
         assert end - start == old_end - old_start
-        assert raw[name].numel() == end - start
-        assert raw[name].data_ptr() - start == raw[next(iter(raw))].data_ptr() - views[next(iter(raw))][1]
 
     # The same owner-relative component offsets used by MRV2 must remain valid.
     name = "model.layers.4.linear_attn"
     spec = specs[name]
     descriptor = next(tensor for tensor in worker_config.kv_cache_tensors if name in tensor.layers)
+    _, start, end = views[name]
+    backing = torch.zeros(worker_config.kv_cache_tensors[0].size, dtype=torch.int8)
     conv, ssm = create_cache_component_views(
-        raw[name],
+        backing[start:end],
         tuple((native.num_blocks, *shape) for shape in spec.shapes),
         spec.dtypes,
         descriptor.block_stride,
@@ -255,7 +254,6 @@ def test_unregistered_model_keeps_native_placement():
 
 def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionBackend
-    from vllm.v1.kv_cache_layout import KVCacheLayout
 
     from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
     from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend, AscendQSAIndexerBackend
@@ -279,19 +277,21 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
             backend = AscendQSABackend
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
 
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime)
 
     block_sizes = [
         128 if isinstance(g.kv_cache_spec, (FullAttentionSpec, UniformTypeKVCacheSpecs)) else g.kv_cache_spec.block_size
         for g in worker_config.kv_cache_groups
     ]
-    caches = attn_utils_v2.allocate_kv_cache_main(
+    _, caches = allocate_and_bind_kv_caches(
         worker_config,
         torch.device("cpu"),
         KVCacheLayout.LBNHC,
         block_sizes,
+        layers,
+        runtime,
     )
     assert set(caches) == set(specs)
 
@@ -301,12 +301,17 @@ def test_qwen4_layerwise_reuse_allocates_through_unified_path(monkeypatch):
     # Every layer view must live inside the single unified backing allocation.
     assert len({_first_tensor(cache).untyped_storage().data_ptr() for cache in caches.values()}) == 1
 
-    # Rotated layers sharing a zero-stride slot must alias the exact same byte window.
-    shared_slot = next(
-        tensor for tensor in worker_config.kv_cache_tensors if len(tensor.layers) >= 2 and tensor.layer_stride == 0
+    # Rotated layers sharing a slot must alias the exact same byte window.
+    assert all(
+        len(tensor.layers) == 1 and tensor.layer_stride == worker_config.num_blocks * tensor.block_stride > 0
+        for tensor in worker_config.kv_cache_tensors
     )
-    first_t = _first_tensor(caches[shared_slot.layers[0]])
-    second_t = _first_tensor(caches[shared_slot.layers[1]])
+    slots_by_offset: dict[tuple[int, int], list[str]] = {}
+    for tensor in worker_config.kv_cache_tensors:
+        slots_by_offset.setdefault((tensor.offset, tensor.block_stride), []).extend(tensor.layers)
+    shared_layers = next(layers for layers in slots_by_offset.values() if len(layers) >= 2)
+    first_t = _first_tensor(caches[shared_layers[0]])
+    second_t = _first_tensor(caches[shared_layers[1]])
     assert first_t.data_ptr() == second_t.data_ptr()
     first_t[0].fill_(7)
     assert torch.all(second_t[0] == 7)

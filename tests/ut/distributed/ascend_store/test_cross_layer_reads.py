@@ -84,11 +84,15 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     # Window slots overlay the full group's prefix. Their logical source
     # is still the named Loop1 entry, independent of this placement.
     for i in range(28):
-        assert slot[entry(i)] is slot[entry(i + 54)]
-    assert set(slot[entry(54)].layers) == {entry(0), entry(54)}
+        assert (slot[entry(i)].offset, slot[entry(i)].block_stride, slot[entry(i)].layer_stride) == (
+            slot[entry(i + 54)].offset,
+            slot[entry(i + 54)].block_stride,
+            slot[entry(i + 54)].layer_stride,
+        )
+    assert {name for name, t in slot.items() if t.offset == slot[entry(54)].offset} == {entry(0), entry(54)}
     if 26 in fixed:
         assert 54 not in plan.restore_entries
-        assert set(slot[entry(26)].layers) == {entry(26), entry(80)}
+        assert {name for name, t in slot.items() if t.offset == slot[entry(26)].offset} == {entry(26), entry(80)}
     else:
         assert {26, 52} <= set(plan.prefetch_layer_map[54])
         assert plan.prefetch_layer_map[56] == (28, 54)
@@ -100,8 +104,9 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     for name, spec in specs.items():
         backend = indexer if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     allocated = []
 
     def allocate(size, alignment, device):
@@ -109,8 +114,8 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
         return torch.empty(size, dtype=torch.int8, device=device)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils.allocate_kv_cache_main(
-        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups)
+    _, raw = allocate_and_bind_kv_caches(
+        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups), layers, config
     )
     assert len(raw[entry(0)]) == (1 if packed else 2)
     assert [v.data_ptr() for v in raw[entry(0)]] == [v.data_ptr() for v in raw[entry(54)]]

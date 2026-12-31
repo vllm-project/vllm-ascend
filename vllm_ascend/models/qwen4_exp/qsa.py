@@ -1941,11 +1941,11 @@ class AscendQSABackend(UpstreamQSABackend):  # type: ignore[valid-type, misc]
             raise ValueError("QSA page-major K/V slots require symmetric head sizes")
         pages = spec.block_size // block_size
         runtime_blocks = num_blocks * pages
-        if layout is KVCacheLayout.LBHNC:
+        if layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC):
 
             def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
                 return (runtime_blocks, spec.num_kv_heads, tokens, width)
-        elif layout is KVCacheLayout.LBNHC:
+        elif layout in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
 
             def _view_shape(tokens: int, width: int) -> tuple[int, ...]:
                 return (runtime_blocks, tokens, spec.num_kv_heads, width)

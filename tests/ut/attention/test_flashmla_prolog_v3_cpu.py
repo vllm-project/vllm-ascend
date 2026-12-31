@@ -485,7 +485,6 @@ def test_quant_flashmla_decode_prolog_writes_c8_cache_and_passes_packed_q(fallba
         _decode_requires_current_kv=lambda m: fallback == "current_kv",
         _prefill_requires_current_kv=lambda m: False,
         _cache_requires_prolog_v3_writer=lambda cache: False,
-        _uses_strided_kv_adapter=lambda: False,
         _mla_preprocess=Mock(return_value=(None, None, None)),
         _v_up_proj=lambda latent: torch.ones(tokens, heads * 128),
         o_proj=lambda x, **_: (x,),

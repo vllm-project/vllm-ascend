@@ -30,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -614,6 +615,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._transfer_threads_started = True
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         if self.use_recoverssm:
             kv_caches = self._recoverssm_store_caches(kv_caches)
         draft_names = set(getattr(self, "_dspark_draft_layer_names", ()))

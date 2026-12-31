@@ -5,13 +5,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, Glm5NextKPoolIndexerBackend
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm5next.attention import Indexer
 from vllm_ascend.ops.keypool import symmetric_int8
-from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 
 @pytest.mark.parametrize("dtype", ["mxfp4", "nvfp4"])
@@ -34,15 +36,19 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[layer_name], kv_cache_spec=spec)],
     )
-    return create_kv_cache_runtime_views(
+    layers = {layer_name: SimpleNamespace(get_attn_backend=lambda: AscendIndexerKPoolBackend)}
+    _, bound = allocate_and_bind_kv_caches(
         config,
-        raw.view(torch.int8),
-        [AttentionGroup(AscendIndexerKPoolBackend, [layer_name], spec, 0)],
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
         [kernel_block_size],
-        {},
-    )[layer_name]
+        layers,
+        attn_groups=[AttentionGroup(AscendIndexerKPoolBackend, [layer_name], spec, 0)],
+        allocate=lambda _: raw.view(torch.int8),
+    )
+    return bound[layer_name]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])

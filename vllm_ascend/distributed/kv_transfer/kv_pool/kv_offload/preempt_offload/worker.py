@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.meta
     PreemptOffloadMetadata,
     PreemptOffloadWorkerMetadata,
 )
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -81,6 +82,7 @@ class PreemptOffloadWorker:
             logger.warning("No KV caches to offload.")
             return
 
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         any_tensor = next(iter(kv_caches.values()))
         if isinstance(any_tensor, (tuple, list)):
             any_tensor = any_tensor[0]

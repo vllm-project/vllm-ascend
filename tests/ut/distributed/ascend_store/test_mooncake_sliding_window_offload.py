@@ -90,7 +90,11 @@ def configuration():
             get_total_num_hidden_layers=lambda: 43,
         ),
         parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1),
-        cache_config=NS(prefix_cache_retention_interval=None, num_gpu_blocks_override=None),
+        cache_config=NS(
+            prefix_cache_retention_interval=None,
+            num_gpu_blocks_override=None,
+            get_resolved_kv_cache_layout=lambda: NS(is_layer_compact=True, is_block_compact=True, name="LBNHC"),
+        ),
         scheduler_config=NS(async_scheduling=False),
         speculative_config=None,
     )

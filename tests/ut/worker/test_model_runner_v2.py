@@ -1054,6 +1054,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
         impl.enable_mlapo = False
         impl.fa_quant_layer = False
         impl.use_flashmla = False
+        impl.use_mla_rope = False
         impl.use_pcp = False
         impl.is_pcp_decode_sharded = False
         impl.use_dcp = False

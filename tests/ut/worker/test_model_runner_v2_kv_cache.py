@@ -438,6 +438,7 @@ def grouped_copy_runner():
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
     runner = object.__new__(NPUModelRunner)
+    runner.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     runner.kv_cache_config = SimpleNamespace(
         num_blocks=4,
         kv_cache_groups=[SimpleNamespace(layer_names=["gdn"]), SimpleNamespace(layer_names=["attention"])],

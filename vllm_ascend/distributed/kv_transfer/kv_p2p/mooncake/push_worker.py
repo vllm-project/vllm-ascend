@@ -329,8 +329,13 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
     def supports_layerwise_buffer_reuse(self) -> bool:
         return bool(self._shared_layer_indices)
 
-    def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"]) -> None:
-        super().register_kv_caches(kv_caches)
+    def register_kv_caches(
+        self,
+        kv_caches: dict[str, "torch.Tensor | list[torch.Tensor]"],
+        *,
+        resolve_bound: bool = True,
+    ) -> None:
+        super().register_kv_caches(kv_caches, resolve_bound=resolve_bound)
         self._transfer_partition_cache.clear()
         self.__dict__.pop("_supports_write_arrays", None)
         if self.kv_transfer_config.is_kv_producer:

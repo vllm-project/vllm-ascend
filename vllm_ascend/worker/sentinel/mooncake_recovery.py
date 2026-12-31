@@ -20,13 +20,19 @@ from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
 def _restore_receiver_transfers(worker, tracker_factory: Callable) -> None:
     """Restore shared Hybrid/V1 receive state using the connector's tracker type."""
     recv = worker.kv_recv_thread
+    first_cache = next(iter(recv.kv_caches.values())) if recv is not None and recv.kv_caches else None
+    device = (
+        first_cache.device
+        if hasattr(first_cache, "device")
+        else (first_cache[0].device if first_cache is not None else None)
+    )
     restore_mooncake_transfer_resources(
         worker,
         recv,
         lambda: ThreadPoolExecutor(
             max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
             initializer=torch.npu.set_device,
-            initargs=(next(iter(recv.kv_caches.values()))[0].device,),
+            initargs=(device,),
         ),
     )
     worker.xfer_handshake_metadata.te_rpc_port = worker.te_rpc_port

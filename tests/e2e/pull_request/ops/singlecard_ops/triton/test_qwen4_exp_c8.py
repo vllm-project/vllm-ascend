@@ -38,7 +38,7 @@ from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_que
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views  # noqa: E402
 
 _PROFILE = get_current_hardware_profile()
 _SUPPORTS_INT8_C8 = _PROFILE.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)

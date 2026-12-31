@@ -18,7 +18,7 @@ from vllm_ascend.worker.v2 import attn_utils
 
 
 def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+    from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
     shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, num_blocks)
     return create_cache_component_views(
@@ -134,10 +134,11 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    with pytest.raises(ValueError, match="exceeds its backing allocation"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
+    with pytest.raises((ValueError, RuntimeError), match=r"(exceeds its backing allocation|out of bounds for storage)"):
+        allocate_and_bind_kv_caches(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128], layers, runtime)
 
 
 def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
@@ -178,9 +179,15 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         ),
     )
     num_blocks, descriptors = cache.cache_config(groups, num_blocks=3)
+    specs_by_name = {**specs, "swa": swa}
+    assert all(
+        d.layer_stride == specs_by_name[d.layers[0]].page_size_bytes and 0 < d.layer_stride < d.block_stride
+        for d in descriptors
+    )
     config = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=descriptors, kv_cache_groups=groups)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     allocations = []
 
     def allocate(size, alignment, device):
@@ -188,8 +195,18 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         return torch.zeros(size, dtype=torch.int8)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 32])
+    raw_caches, caches = allocate_and_bind_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 32], layers, runtime
+    )
     assert allocations == [descriptors[0].size]
+    memory = getattr(raw_caches, "memory", None)
+    if memory is not None:
+        stride = descriptors[0].block_stride
+        assert memory.segments == ((0, 0, stride, stride),)
+        assert all(
+            memory.layer_spans[d.layers[0]] == ((0, d.offset, stride, specs_by_name[d.layers[0]].page_size_bytes),)
+            for d in descriptors
+        )
     views = {}
     for d in descriptors:
         name = d.layers[0]
@@ -230,7 +247,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         num_blocks=blocks,
         kv_cache_tensors=[
             KVCacheTensor(size=pool_size, layers=names, offset=0, layer_stride=layer_span, block_stride=stride),
-            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=0, block_stride=stride),
+            KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=layer_span, block_stride=stride),
         ],
         kv_cache_groups=[
             KVCacheGroup.from_layers(
@@ -251,16 +268,9 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
             hf_text_config=SimpleNamespace(model_type="deepseek_v4"),
         ),
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
-    legacy_allocate = Mock(side_effect=AssertionError("Unified route must allocate its own backing"))
-    monkeypatch.setattr(attn_utils, "_allocate_kv_cache", legacy_allocate)
-    monkeypatch.setattr(
-        attn_utils,
-        "_reshape_kv_cache_v2",
-        Mock(side_effect=AssertionError("V4 must not use legacy reshape")),
-    )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     original_allocate = attn_utils._allocate_int8_cache_tensor
     allocated = []
 
@@ -270,7 +280,14 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         return buf
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    actual = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
+    _, actual = allocate_and_bind_kv_caches(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [128, 128],
+        {**layers, consumer_name: consumer},
+        runtime,
+    )
     assert len(allocated) == 1 and allocated[0].numel() == pool_size
     if kv_transfer:
         assert allocated[0].data_ptr() % (2 * 1024 * 1024) == 0

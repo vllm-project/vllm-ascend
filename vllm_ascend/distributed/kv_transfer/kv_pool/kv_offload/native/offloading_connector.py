@@ -38,6 +38,7 @@ from vllm.v1.kv_offload.base import (
 
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 
 def _make_int8_block_view(
@@ -329,6 +330,7 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         ],
     ) -> None:
         kv_cache_config = self.kv_cache_config
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, kv_cache_config)
         # Only the groups the scheduler actually offloads, i.e. the same
         # selection as vLLM's native offloading worker. Hybrid models expose
         # extra non-prefix-cacheable groups (e.g. DeepSeek-V4.1 Engram and

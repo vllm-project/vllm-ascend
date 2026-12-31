@@ -284,7 +284,6 @@ def test_idle_prefill_rank_joins_cache_write_then_history_gathers(monkeypatch, d
     impl.kv_a_proj_with_mqa = lambda x: (x,)
     impl._decode_requires_current_kv = lambda _: False
     impl._cache_requires_prolog_v3_writer = lambda _: False
-    impl._uses_strided_kv_adapter = lambda: False
     impl.mla_preprocess_decode = lambda *_, projected_q=None: object()
     impl._forward_decode = lambda *_: torch.ones(1, 1)
     impl.o_proj = lambda x, **kwargs: (x,)

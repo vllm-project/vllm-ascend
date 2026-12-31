@@ -60,6 +60,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.hisparse.utils import is_pooled_hisparse_indexer
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 
 
 class _BlockRegion(NamedTuple):
@@ -951,6 +952,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         config = self.kv_cache_config
+        if not self.kv_transfer_config.is_kv_consumer:
+            kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, config)
         transfer_group_ids = set(config.transfer_group_ids)
         if config.hisparse_shared_host_pool and self.tp_rank != 0:
             # TP rank 0 imports the shared Host allocation for all local ranks.
@@ -984,7 +987,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
 
         self.kv_cache_config = replace(config, kv_cache_tensors=tensors)
         try:
-            super().register_kv_caches(caches)
+            super().register_kv_caches(caches, resolve_bound=False)
         finally:
             self.kv_cache_config = config
 

@@ -119,7 +119,8 @@ class RequestStateLayout:
         schema = []
         for owner, spec in specs.items():
             descriptors = []
-            for cache in caches[owner]:
+            owner_caches = (caches[owner],) if isinstance(caches[owner], torch.Tensor) else tuple(caches[owner])
+            for cache in owner_caches:
                 if cache.ndim < 2 or cache.shape[0] != num_blocks or not cache[0].is_contiguous():
                     raise ValueError("Circular cache requires contiguous content inside each physical page")
                 size = cache[0].numel() * cache.element_size()
@@ -426,7 +427,7 @@ class SharedPoolLayout:
         views = []
         layer_layouts = {}
         for name, spec in self.specs.items():
-            tensors = tuple(caches[name])
+            tensors = (caches[name],) if isinstance(caches[name], torch.Tensor) else tuple(caches[name])
             parts = (
                 [(spec, _packed_state(spec, tensors, num_blocks))]
                 if self.state

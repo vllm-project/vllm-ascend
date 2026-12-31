@@ -60,6 +60,7 @@ from vllm_ascend.core.kv_cache_compat import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
+from vllm_ascend.worker.utils import resolve_bound_kv_caches
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     RegisterRegions,
     align_memory,
@@ -1391,6 +1392,7 @@ class MooncakeLayerwiseConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        kv_caches = resolve_bound_kv_caches(kv_caches, self.vllm_config, self.kv_cache_config)
         layer2group_ids: dict[str, int] = {}
         kv_cache_groups = self.kv_cache_config.kv_cache_groups
         for i, kv_cache_group_spec in enumerate(kv_cache_groups):
@@ -1457,6 +1459,11 @@ class MooncakeLayerwiseConnectorWorker:
                     kv_buffer = kv_cache_tuple
             single_layer_meta = LayerMetadata([], [], [], [])
             for single_kv_cache in kv_cache_tuple:
+                if not self.use_attn_mamba_hybrid and not single_kv_cache.is_contiguous():
+                    raise NotImplementedError(
+                        "MooncakeLayerwiseConnector requires contiguous KV cache views; "
+                        "use MooncakeConnectorV2 for non-contiguous MLA/paged caches."
+                    )
                 block_start_rank = 1
                 num_blocks = self.kv_cache_config.num_blocks
                 tensor_num_blocks = single_kv_cache.shape[0]

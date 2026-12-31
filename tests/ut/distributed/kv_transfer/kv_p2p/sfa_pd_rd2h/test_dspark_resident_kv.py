@@ -504,44 +504,94 @@ def test_hot_cache_rows_follow_request_slots_not_query_width(monkeypatch, width,
 
 
 def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypatch):
-    specs = {"target.attn": _mla_spec(), "draft.layers.0.attn": _mla_spec(host=False, non_causal=True)}
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.mla_v1 import AscendMLABackend
+    from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+    specs = {
+        "target.attn": replace(_mla_spec(), kv_lora_rank=512, qk_rope_head_dim=64),
+        "draft.layers.0.attn": replace(
+            _mla_spec(host=False, non_causal=True),
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            mla_cache_layout="component_major",
+            contiguous_cache_components=False,
+        ),
+    }
     config = _cache_config(specs)
     config.kv_cache_tensors = [
         KVCacheTensor(
             size=3 * spec.page_size_bytes,
-            layers=[name],
+            layers=[name, "target.shared"] if name == "target.attn" else [name],
             layer_stride=3 * spec.page_size_bytes,
             block_stride=spec.page_size_bytes,
             offset=0,
         )
         for name, spec in specs.items()
     ]
-    runtime = SimpleNamespace(kv_transfer_config=None, compilation_config=SimpleNamespace(static_forward_context={}))
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
-    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
-    monkeypatch.setattr(attn_utils, "get_tensor_model_parallel_rank", lambda: 0)
+    layers = {
+        "target.attn": SimpleNamespace(get_attn_backend=lambda: AscendSFABackend, num_heads=1),
+        "target.shared": SimpleNamespace(
+            get_attn_backend=lambda: AscendSFABackend, num_heads=1, kv_sharing_target_layer_name="target.attn"
+        ),
+        "draft.layers.0.attn": SimpleNamespace(get_attn_backend=lambda: AscendMLABackend, num_heads=1),
+    }
+    runtime = SimpleNamespace(
+        kv_transfer_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
+    )
+    sparse_cfg = SimpleNamespace(keep_device_kv_cache=False)
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager
+    from vllm_ascend.patch.worker import patch_attn_utils
+
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
+    monkeypatch.setattr(sparse_kv_offload_manager, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
-        attn_utils,
+        sparse_kv_offload_manager,
         "get_ascend_config",
-        lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(keep_device_kv_cache=False)),
+        lambda: SimpleNamespace(sparse_kv_offload_config=sparse_cfg),
     )
     host_calls = []
-    host_marker = object()
+    host_raw = object()
+    host_reshaped = object()
 
     def allocate_host(k_bytes, v_bytes, alignment, rank, keep_device, allocate_device):
         host_calls.append((k_bytes, v_bytes, rank, keep_device))
-        return host_marker
+        return host_raw
 
-    monkeypatch.setattr(attn_utils, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
-    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
-    assert raw["target.attn"] is host_marker
-    draft_k, draft_v = raw["draft.layers.0.attn"]
+    def reshape_host(raw, spec, backend, tp_rank, vllm_cfg, offload_cfg):
+        assert raw is host_raw
+        assert backend is AscendSFABackend
+        return host_reshaped
+
+    monkeypatch.setattr(sparse_kv_offload_manager, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
+    monkeypatch.setattr(sparse_kv_offload_manager, "reshape_kv_cache_tensors_for_sparse_kv_offload", reshape_host)
+    caches = patch_attn_utils.init_kv_cache_ascend(
+        forward_context=layers,
+        kv_cache_config=config,
+        device=torch.device("cpu"),
+        kernel_block_sizes=[128, 128],
+        vllm_config=runtime,
+    )
+    assert caches["target.attn"] is host_reshaped
+    assert caches["target.shared"] is host_reshaped
+    assert layers["target.attn"].kv_cache is host_reshaped
+    assert layers["target.shared"].kv_cache is host_reshaped
+    draft_nope, draft_rope = layers["draft.layers.0.attn"].kv_cache
     assert host_calls == [(3 * 128 * 512 * 2, 3 * 128 * 64 * 2, 0, False)]
-    assert draft_k.numel() + draft_v.numel() == 3 * specs["draft.layers.0.attn"].page_size_bytes
-    assert draft_k.data_ptr() != draft_v.data_ptr()
-    assert draft_k.device.type == draft_v.device.type == "cpu"  # Requested device in this allocator UT.
+    assert draft_nope.shape == (3, 128, 1, 512)
+    assert draft_rope.shape == (3, 128, 1, 64)
+    assert draft_nope[0].is_contiguous() and draft_rope[0].is_contiguous()
+    assert draft_rope.data_ptr() == draft_nope.data_ptr() + draft_nope[0].nbytes
+    assert draft_nope.stride(0) * draft_nope.element_size() == draft_nope[0].nbytes + draft_rope[0].nbytes
+    assert draft_nope.device.type == draft_rope.device.type == "cpu"  # Requested device in this allocator UT.
+    draft_nope[1].fill_(3)
+    assert torch.count_nonzero(draft_rope) == 0
+    assert torch.count_nonzero(draft_nope[0]) == 0 and torch.count_nonzero(draft_nope[2]) == 0
 
 
 def test_layerwise_reuse_retains_independent_draft_descriptors():
@@ -579,12 +629,21 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
     assert layout.draft_entry_names == frozenset(draft_names)
     assert layout.reused_cache_names == frozenset(target_names[1:])
     assert sorted(name for tensor in worker_config.kv_cache_tensors for name in tensor.layers) == sorted(names)
-    assert len(worker_config.kv_cache_tensors) == 3  # Disjoint group IDs can share one fixed slot.
+    assert all(
+        len(tensor.layers) == 1 and tensor.layer_stride == config.num_blocks * tensor.block_stride > 0
+        for tensor in worker_config.kv_cache_tensors
+    )
+    assert len({tensor.offset for tensor in worker_config.kv_cache_tensors}) == 3  # Disjoint groups share one slot.
     draft_descriptors = [
         next(tensor for tensor in worker_config.kv_cache_tensors if name in tensor.layers) for name in draft_names
     ]
+    reused_offsets = {
+        tensor.offset
+        for tensor in worker_config.kv_cache_tensors
+        if not set(tensor.layers).isdisjoint(layout.reused_cache_names)
+    }
     assert len({tensor.offset for tensor in draft_descriptors}) == len(draft_names)
-    assert all(set(tensor.layers).isdisjoint(layout.reused_cache_names) for tensor in draft_descriptors)
+    assert {tensor.offset for tensor in draft_descriptors}.isdisjoint(reused_offsets)
     assert all(
         tensor.block_stride == spec.page_size_bytes and tensor.size == 3 * layer_bytes for tensor in draft_descriptors
     )

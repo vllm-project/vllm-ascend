@@ -1281,7 +1281,7 @@ def test_planner_sets_zeroing_when_one_pipeline_stage_needs_it(monkeypatch):
     assert [worker.needs_kv_cache_zeroing for worker in workers] == [True, True]
 
 
-def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
+def test_multi_group_pool_bytes_follow_hardware_and_pa_config(monkeypatch):
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_ascend.device.hardware import AscendDeviceType
@@ -1300,7 +1300,7 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
 
     uniform_groups = _groups("attn", attn_spec, "linear_attn", uniform_mamba)
     mismatched_groups = _groups("attn", attn_spec, "linear_attn", mismatched_mamba)
-    legacy_groups = _groups("encoder_attn", attn_spec, "decoder_attn", attn_spec)
+    attn_groups = _groups("encoder_attn", attn_spec, "decoder_attn", attn_spec)
 
     runtime = make_runtime()
     runtime.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC)
@@ -1309,7 +1309,7 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
 
     for device_type, model_type, groups, expected in (
         (AscendDeviceType.A3, "qwen3_5_text", mismatched_groups, None),
-        (AscendDeviceType.A3, "cohere_asr", legacy_groups, 2 * attn_spec.page_size_bytes),
+        (AscendDeviceType.A3, "cohere_asr", attn_groups, None),
         (AscendDeviceType._310P, "qwen3_5_text", uniform_groups, None),
         (
             AscendDeviceType._310P,
@@ -1319,6 +1319,8 @@ def test_multi_group_pool_bytes_follow_hardware_and_model_type(monkeypatch):
         ),
     ):
         runtime.model_config.hf_text_config = SimpleNamespace(model_type=model_type)
+        runtime.additional_config = {}
+        runtime.speculative_config = None
         monkeypatch.setattr(
             builder_module,
             "get_current_hardware_profile",

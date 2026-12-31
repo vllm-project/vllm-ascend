@@ -637,7 +637,7 @@ def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(bloc
     from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
     from vllm_ascend.attention.utils import combine_cache_components
     from vllm_ascend.models.layer.attention import layer as layer_module
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+    from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
     a5_profile = SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES)
     cache_config = SimpleNamespace(block_size=block_size, cache_dtype="auto")

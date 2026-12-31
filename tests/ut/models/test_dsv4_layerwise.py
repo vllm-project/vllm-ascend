@@ -59,6 +59,7 @@ def make_layout(model="flash", *, block_size=32, cache_format="a3", buffers=2, i
             prefix_cache_retention_interval=None,
             enable_extensible_kv_cache=False,
             gpu_memory_utilization=0.9,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
         ),
         kv_transfer_config=KVTransferConfig(
             kv_connector="AscendStoreConnector", kv_role="kv_producer", kv_connector_extra_config=extra
@@ -149,6 +150,7 @@ def make_worker_config(runtime, groups, num_blocks):
 
 
 def allocate_test_views(monkeypatch, runtime, config, layer_configs):
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
     from vllm_ascend.attention.dsa_v1 import AscendDSABackend
     from vllm_ascend.worker.v2 import attn_utils
 
@@ -158,15 +160,20 @@ def allocate_test_views(monkeypatch, runtime, config, layer_configs):
         allocations.append(size)
         return torch.zeros(size, dtype=torch.int8, device=device)
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
     # DSV4 attention, SWA, state and indexer backends inherit the same runtime
     # view method. Supply the layer registry and use the normal MRv2 entry.
-    layer = SimpleNamespace(get_attn_backend=lambda: AscendDSABackend)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: dict.fromkeys(layer_configs, layer))
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
+    layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSABackend) for name in layer_configs}
     kernel_block_sizes = [group.block_size for group in config.kv_cache_groups]
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_block_sizes)
+    _, caches = allocate_and_bind_kv_caches(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        kernel_block_sizes,
+        layers,
+        runtime,
+    )
     return caches, allocations
 
 

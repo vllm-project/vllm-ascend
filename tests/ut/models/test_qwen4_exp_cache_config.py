@@ -385,7 +385,9 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
         descriptor = descriptors[name]
         spec = specs[name]
         assert isinstance(spec, MambaSpec)
-        _, ssm = attn_utils_v2.create_cache_component_views(
+        from vllm_ascend.core.kv_cache_interface import create_cache_component_views
+
+        _, ssm = create_cache_component_views(
             backing[descriptor.offset : descriptor.offset + 3 * descriptor.block_stride],
             tuple((3, *shape) for shape in spec.shapes),
             spec.dtypes,
@@ -790,13 +792,15 @@ def test_qwen4_exp_worker_without_qsa_uses_unified_allocation(monkeypatch) -> No
     assert min(first_group_starts) == min(second_group_starts) == 0
     assert first_group_starts == second_group_starts
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     all_names = [name for group in groups for name in group.layer_names]
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendGDNAttentionBackend) for name in all_names}
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime)
 
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
+    _, caches = allocate_and_bind_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128], layers, runtime
+    )
 
     assert set(caches) == set(all_names)
     first, second = (caches[name][0] for name in gdn_group.layer_names)
@@ -807,6 +811,24 @@ def test_qwen4_exp_worker_without_qsa_uses_unified_allocation(monkeypatch) -> No
     assert other_first.data_ptr() != other_second.data_ptr()
     assert first.data_ptr() == other_first.data_ptr()
     assert second.data_ptr() == other_second.data_ptr()
+
+
+def _make_test_attn_groups(config, layers):
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+
+    grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
+    for group_id, group in enumerate(config.kv_cache_groups):
+        by_backend: dict[Any, list[str]] = {}
+        layer_specs = get_group_layer_layouts(group)
+        for name in group.layer_names:
+            if name not in layers:
+                continue
+            by_backend.setdefault(layers[name].get_attn_backend(), []).append(name)
+        for backend, names in by_backend.items():
+            grouped[group_id].append(AttentionGroup(backend, names, layer_specs[names[0]], group_id))
+    return grouped
 
 
 def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, manager_block_size, indexer_dtype):
@@ -879,14 +901,10 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
     for (offset, stride), (following, _) in zip(slots, slots[1:], strict=False):
         assert offset + num_blocks * stride <= following
 
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    attn_groups: list[list[Any]] = [[] for _ in groups]
-    for group in attn_utils_v2._get_cache_attention_groups(config, layers, {}):
-        attn_groups[group.kv_cache_group_id].append(group)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime)
+    attn_groups = _make_test_attn_groups(config, layers)
     kernel_sizes = prepare_ascend_kernel_block_sizes(config, attn_groups)
-    return runtime, config, kernel_sizes
+    return runtime, config, kernel_sizes, layers
 
 
 @pytest.mark.parametrize(
@@ -900,19 +918,25 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
 def test_qsa_unified_allocation_preserves_runtime_views(
     monkeypatch, text_model_type, outer_model_type, manager_block_size, indexer_dtype
 ) -> None:
-    _, config, kernel_sizes = _plan_qsa_runtime_cache(
+    from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
+
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    runtime, config, kernel_sizes, layers = _plan_qsa_runtime_cache(
         monkeypatch, text_model_type, outer_model_type, manager_block_size, indexer_dtype
     )
     num_blocks = config.num_blocks
     allocator_calls = []
-    allocate = attn_utils_v2.unified_allocate_kv_cache
+    allocate = upstream_attn_utils.allocate_kv_cache
 
     def record_unified_allocation(config, device, layout, block_sizes, **kwargs):
         allocator_calls.append(config)
         return allocate(config, device, layout, block_sizes, **kwargs)
 
-    monkeypatch.setattr(attn_utils_v2, "unified_allocate_kv_cache", record_unified_allocation)
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+    monkeypatch.setattr(upstream_attn_utils, "allocate_kv_cache", record_unified_allocation)
+    _, caches = allocate_and_bind_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes, layers, runtime
+    )
     assert allocator_calls == [config]
     source = "model.layers.11.self_attn"
     keys, values = caches[f"{source}.attn"]
@@ -1086,16 +1110,19 @@ def _assert_qsa_compressed_page_boundary(cache, metadata, manager_table, manager
 
 
 def test_qsa_raw_cache_binds_keys_and_rope_positions(monkeypatch):
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
     from vllm_ascend.models.qwen4_exp import qsa
     from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
-    runtime_config, config, kernel_sizes = _plan_qsa_runtime_cache(
+    runtime_config, config, kernel_sizes, layers = _plan_qsa_runtime_cache(
         monkeypatch, "qwen4_exp_text", "qwen4_exp", 256, torch.bfloat16
     )
     runtime_config.cache_config.cache_dtype = "auto"
     runtime_config.cache_config.block_size = 256
     runtime_config.__dict__.update(compilation_config=SimpleNamespace(static_forward_context={}))
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+    _, caches = allocate_and_bind_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes, layers, runtime_config
+    )
     raw_name = next(
         name for group in config.kv_cache_groups for name in group.layer_names if name.endswith(".raw_key_cache")
     )
@@ -1161,12 +1188,11 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     assert config is not None
     specs = {name: group.kv_cache_spec for group in groups for name in group.layer_names}
     layers = _qsa_page_test_layers(specs, runtime_config)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     compressed_group = groups[2]
     spec = compressed_group.kv_cache_spec
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime_config)
     name = compressed_group.layer_names[0]
     layer = layers[name]
     pcp_layer = qsa.AscendPCPQSACompressedKeyCache(
@@ -1177,10 +1203,7 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
         compress_ratio=4,
         vllm_config=runtime_config,
     )
-    attn_groups = attn_utils_v2._get_cache_attention_groups(config, layers, {})
-    grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
-    for attn_group in attn_groups:
-        grouped[attn_group.kv_cache_group_id].append(attn_group)
+    grouped = _make_test_attn_groups(config, layers)
     group = grouped[2][0]
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
     if kernel_block_size == 512:
@@ -1193,11 +1216,16 @@ def test_compressed_qsa_builder_and_cache_use_matching_pages(monkeypatch, manage
     # The MRV2 metadata factory refines the manager size using this backend.
     _create_qsa_metadata_builders(group, config.kv_cache_groups[2], runtime_config, torch.device("cpu"), block_sizes[2])
     builder = group.get_metadata_builder(0)
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, block_sizes)
-    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
-
-    (compressed_tensor,) = caches[name]
-    bind_kv_cache_to_layers({name: caches[name]}, {name: layer})
+    _, caches = allocate_and_bind_kv_caches(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        block_sizes,
+        layers,
+        runtime_config,
+        [g for gs in grouped for g in gs],
+    )
+    compressed_tensor = caches[name]
     assert layer.kv_cache is compressed_tensor
     keys_per_page = kernel_block_size // 4
     factor = manager_block_size // kernel_block_size
@@ -1340,20 +1368,26 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
     assert config is not None
     assert set(config.kv_cache_groups[0].layer_names) == main_names | compressed_names
 
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = _qsa_page_test_layers(specs, runtime_config, compressed_cache_cls=compressed_cache_cls)
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime_config)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    monkeypatch.setattr(attn_utils_v2, "enable_sfa", lambda _: False)
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime_config)
     monkeypatch.setattr(qsa.qsa_indexer, "build_qsa_metadata", qsa.qsa_indexer._build_qsa_metadata_torch)
     device = torch.device("cpu")
 
-    attn_groups = attn_utils_v2._get_cache_attention_groups(config, layers, {})
-    grouped: list[list[AttentionGroup]] = [[] for _ in config.kv_cache_groups]
-    for group in attn_groups:
-        grouped[group.kv_cache_group_id].append(group)
+    grouped = _make_test_attn_groups(config, layers)
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
-    caches = attn_utils_v2.allocate_kv_cache_main(config, device, KVCacheLayout.LBNHC, block_sizes)
+    for group in grouped[0]:
+        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])
+    _, caches = allocate_and_bind_kv_caches(
+        config,
+        device,
+        KVCacheLayout.LBNHC,
+        block_sizes,
+        layers,
+        runtime_config,
+        attn_groups=grouped[0],
+    )
     return config, grouped[0], block_sizes[0], caches
 
 
@@ -1383,9 +1417,6 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     assert compressed_group.backend is expected_compressed_backend
     assert group_block_size == expected_group_block_size
 
-    device = torch.device("cpu")
-    for group in (main_group, compressed_group):
-        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, group_block_size)
     manager_table = torch.tensor([[1, 2]], dtype=torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager_table)
     main_metadata = main_group.build_metadata(common)
@@ -1401,7 +1432,7 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
 
     key, value = caches[main_group.layer_names[0]]
     assert key.shape == value.shape == (config.num_blocks * expected_main_factor, 128, 1, 64)
-    (compressed_cache,) = caches[compressed_group.layer_names[0]]
+    compressed_cache = caches[compressed_group.layer_names[0]]
     expected_keys_per_page = (manager_block_size // expected_compressed_factor) // 4
     assert compressed_cache.shape == (config.num_blocks * expected_compressed_factor, expected_keys_per_page, 1, 32)
     _assert_qsa_compressed_page_boundary(compressed_cache, compressed_metadata, manager_table, manager_block_size)
@@ -1428,7 +1459,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     )
     name = compressed_group.layer_names[0]
     compressed = config.compilation_config.static_forward_context[name]
-    (cache,) = caches[name]
+    cache = caches[name]
     assert cache.size(1) == keys_per_page
     config.parallel_config.cp_kv_cache_interleave_size = manager_block_size
     layer = qsa.AscendQwen4ExpQSAAttention.__new__(qsa.AscendQwen4ExpQSAAttention)
@@ -1496,10 +1527,12 @@ def test_whole_page_sharing_uses_one_tp4_page_for_qsa_or_complete_gdn():
     assert main_desc.block_stride == gdn_desc.block_stride == 896 * 1024
     backing = torch.zeros(main_desc.size, dtype=torch.int8)
     slot = backing[: 3 * main_desc.block_stride]
-    (qsa,) = attn_utils_v2.create_cache_component_views(
+    from vllm_ascend.core.kv_cache_interface import create_cache_component_views
+
+    (qsa,) = create_cache_component_views(
         slot, ((3, 896, 2, 256),), (torch.bfloat16,), main_desc.block_stride
     )
-    gdn_conv, gdn_ssm = attn_utils_v2.create_cache_component_views(
+    gdn_conv, gdn_ssm = create_cache_component_views(
         slot, ((3, 6, 2560), (3, 12, 128, 128)), (torch.bfloat16, torch.float32), gdn_desc.block_stride
     )
     # Different groups have disjoint live pool IDs; after recycling a QSA
@@ -1655,7 +1688,7 @@ def test_pp_overflow_gdn_layers_allocate_extra_private_slots(monkeypatch) -> Non
     assert all(args[0] == 1 for args in warnings)
 
 
-def test_hidden_state_cache_views_support_zero_layer_stride() -> None:
+def test_hidden_state_cache_views_support_shared_offset_slots() -> None:
     from vllm.model_executor.models.extract_hidden_states import CacheOnlyAttentionBackend
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
@@ -1664,30 +1697,36 @@ def test_hidden_state_cache_views_support_zero_layer_stride() -> None:
     spec = HiddenStateCacheSpec(block_size=16, num_kv_heads=2, head_size=8, dtype=torch.bfloat16)
     offset = 64
     block_stride = spec.page_size_bytes
-    backing_size = offset + num_blocks * block_stride
-    # Layerwise cache reuse aliases layers in one slot using layer_stride == 0.
-    descriptor = KVCacheTensor(
-        size=backing_size,
-        layers=names,
-        layer_stride=0,
-        block_stride=block_stride,
-        offset=offset,
-    )
+    layer_stride = num_blocks * block_stride
+    backing_size = offset + layer_stride
+    # Layerwise cache reuse aliases layers in one slot via shared offset and positive layer_stride.
+    descriptors = [
+        KVCacheTensor(
+            size=backing_size,
+            layers=[name],
+            layer_stride=layer_stride,
+            block_stride=block_stride,
+            offset=offset,
+        )
+        for name in names
+    ]
     config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[descriptor],
+        kv_cache_tensors=descriptors,
         kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
     )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = {name: SimpleNamespace(get_attn_backend=lambda: CacheOnlyAttentionBackend) for name in names}
     backing = torch.zeros(backing_size, dtype=torch.int8)
-    attn_groups = attn_utils_v2._get_cache_attention_groups(config, layers, {}, [spec.block_size])
 
-    caches = attn_utils_v2.create_kv_cache_runtime_views(
+    _, caches = allocate_and_bind_kv_caches(
         config,
-        backing,
-        attn_groups,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
         [spec.block_size],
-        {},
+        layers,
+        allocate=lambda _size: backing,
     )
 
     first, second = caches[names[0]], caches[names[1]]
@@ -1867,19 +1906,22 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
     # _has_contiguous_cache_in_cross_group_slot.
     num_blocks = 2
     slot_stride = max(raw_spec.page_size_bytes, bf16_compressed.page_size_bytes)
-    shared_tensor = KVCacheTensor(
-        size=num_blocks * slot_stride,
-        layers=[
+    shared_tensors = [
+        KVCacheTensor(
+            size=num_blocks * slot_stride,
+            layers=[name],
+            layer_stride=num_blocks * slot_stride,
+            block_stride=slot_stride,
+            offset=0,
+        )
+        for name in (
             "model.layers.11.self_attn.indexer.raw_key_cache",
             "model.layers.11.self_attn.indexer.compressed_key_cache",
-        ],
-        layer_stride=0,
-        block_stride=slot_stride,
-        offset=0,
-    )
+        )
+    ]
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
-        kv_cache_tensors=[shared_tensor],
+        kv_cache_tensors=shared_tensors,
         kv_cache_groups=[
             KVCacheGroupSpec(["model.layers.11.self_attn.indexer.raw_key_cache"], raw_spec),
             KVCacheGroupSpec(["model.layers.11.self_attn.indexer.compressed_key_cache"], bf16_compressed),
@@ -1893,9 +1935,22 @@ def test_qsa_indexer_uses_contiguous_components_only_for_quantized_compressed() 
             get_attn_backend=lambda: AscendQSACompressedKeyBackend
         ),
     }
-    attn_groups = attn_utils_v2._get_cache_attention_groups(kv_cache_config, layers, {})
-    assert not attn_utils_v2._has_contiguous_cache_in_cross_group_slot(
-        kv_cache_config, attn_groups, KVCacheLayout.LBNHC
+    layer_specs = {
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    layer_backends = {name: layer.get_attn_backend() for name, layer in layers.items()}
+    layer_kbs = {name: spec.block_size for name, spec in layer_specs.items()}
+    from vllm_ascend.core.kv_cache_interface import has_contiguous_cache_in_cross_group_slot
+
+    assert not has_contiguous_cache_in_cross_group_slot(
+        kv_cache_config,
+        KVCacheLayout.LBNHC,
+        layer_specs=layer_specs,
+        layer_backends=layer_backends,
+        layer_kernel_block_sizes=layer_kbs,
+        forward_context=layers,
     )
 
 
@@ -1953,15 +2008,15 @@ def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(
         for name in group.layer_names:
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
 
-    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils_v2, "get_layers_from_vllm_config", lambda *_: layers)
-    monkeypatch.setattr(attn_utils_v2, "get_shared_kv_cache_layers", lambda _: {})
-    attn_groups: list[list[Any]] = [[] for _ in config.kv_cache_groups]
-    for group in attn_utils_v2._get_cache_attention_groups(config, layers, {}):
-        attn_groups[group.kv_cache_group_id].append(group)
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
+    monkeypatch.setattr(attn_utils_v2, "get_current_vllm_config_or_none", lambda: runtime)
+    attn_groups = _make_test_attn_groups(config, layers)
     kernel_sizes = prepare_ascend_kernel_block_sizes(config, attn_groups)
 
-    caches = attn_utils_v2.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes)
+    _, caches = allocate_and_bind_kv_caches(
+        config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes, layers, runtime
+    )
     layer_name = groups[3].layer_names[0]
     views = caches[layer_name]
     assert len(views) == 3

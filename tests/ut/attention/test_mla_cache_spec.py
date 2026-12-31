@@ -83,12 +83,11 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     assert actual.qk_rope_head_dim == 64
     assert actual.real_page_size_bytes == 64 * source.num_kv_heads * 1152
     assert actual.mla_cache_layout == "component_major"
-    assert actual.contiguous_cache_components is (model_type != "kimi_linear")
-    assert AscendMLABackend.uses_contiguous_cache_components(actual) is (model_type != "kimi_linear")
-    if model_type == "kimi_linear":
-        shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
-        # Each 128-token page splits into two kernel blocks of 32 stored states.
-        assert shapes == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
+    assert actual.contiguous_cache_components is False
+    assert AscendMLABackend.uses_contiguous_cache_components(actual) is False
+    shapes, _ = AscendMLABackend.get_runtime_shapes_and_dtypes(actual, 3, kernel_block_size=64)
+    # Each 128-token page splits into two kernel blocks of 32 stored states.
+    assert shapes == ((6, 32, source.num_heads, 512), (6, 32, source.num_heads, 64))
     assert layer.num_heads == 12
     for field in (
         "kv_quant_mode",
@@ -230,15 +229,20 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     runtime = SimpleNamespace(
         additional_config={},
         model_config=SimpleNamespace(use_mla=True, hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        compilation_config=SimpleNamespace(static_forward_context={name: layer}),
+        kv_transfer_config=None,
     )
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", lambda *_: raw)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
-    views = caches[name]
+    allocate_and_bind_kv_caches(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128], {name: layer}, runtime)
+    views = (layer.kv_cache,) if fused else layer.kv_cache
     assert isinstance(views, tuple)
     assert tuple(view.shape for view in views) == tuple((2 * kernel_blocks_per_manager, 128, 1, w) for w in widths)
     assert all(view.dtype == cache_dtype for view in views)
@@ -246,7 +250,6 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     assert all(view.stride(0) * view.element_size() == stride for view in views)
     if not fused:
         assert views[1].data_ptr() == views[0].data_ptr() + views[0][0].nbytes
-    bind_kv_cache_to_layers(caches, {name: layer})
     assert layer.kv_cache is (views[0] if fused else views)
 
     # Write the last and first tokens on either side of a manager-page boundary.

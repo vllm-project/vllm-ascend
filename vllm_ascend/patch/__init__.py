@@ -687,13 +687,16 @@
 #
 # ** 10. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
-#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly. Known unpackers and opted-in layers use their own hooks.
-#   Other layers use a registered `kv_cache_adapter` or receive the views
-#   by direct assignment.
+#   Ascend KV cache view creation and layer binding (`bind_kv_caches` and
+#   `bind_kv_cache_to_layers`). `worker/patch_attn_utils.py` installs them onto
+#   `vllm.v1.worker.gpu.attn_utils` (see entry 4 under `worker/patch_attn_utils.py`),
+#   and the 310P V2 Model Runner imports `bind_kv_cache_to_layers` directly.
+#   Backends with `get_runtime_shapes_and_dtypes` reuse upstream
+#   `map_kv_caches_to_kernel_blocks` when eligible (including packed
+#   block-outermost caches with `kernel_block_stride`) and materialize Ascend
+#   component views via `vllm_ascend.core.kv_cache_interface.create_kv_cache_runtime_view`;
+#   layers without it (e.g. Mamba/GDN/KDA, CircularBuffer, HiddenState) run
+#   upstream `bind_kv_cache` directly.
 #
 # ** 11. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -770,29 +773,36 @@
 #
 #   3. `vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes`
 #    Why:
-#       vLLM #57169 stops splitting a cache group whose KV tensors are
-#       block-outermost packed (`block_stride > layer_stride`). Ascend layerwise
-#       reuse aliases layers inside one physical slot (`layer_stride == 0`), so
-#       the group silently keeps the manager block size while NoPE SFA
-#       addresses 256-token blocks although its backend, metadata builder and
-#       block table all expect 128-token kernel blocks, so KV is read wrong.
+#       QSA cache groups can contain attention backends with different exact
+#       page sizes and select kernel block sizes per AttentionGroup rather than
+#       once per cache group.
 #    How：
-#       Re-run the selection with an alias-aware packing check
-#       (`0 < layer_stride < block_stride`) so alias layouts still split.
+#       Pass the manager block size through for groups whose backend declares
+#       `selects_kernel_blocks_per_attention_group`, delegating all other groups
+#       to upstream `prepare_kernel_block_sizes`.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/57169
 #    Future Plan:
-#       Remove this patch once upstream stops treating alias layouts as packed.
+#       Remove this patch once upstream supports per-AttentionGroup kernel
+#       block size selection natively.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
+#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`,
+#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`,
+#      `vllm.v1.worker.gpu.attn_utils.init_kv_cache`,
+#      `vllm.v1.worker.gpu.model_runner.init_kv_cache`
 #    Why:
-#       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
-#       lists/tuples rather than upstream's standardized single-tensor layout
-#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
+#       Ascend requires 2 MiB base alignment on the KV slab when KV transfer is
+#       enabled (passed via upstream `init_kv_cache(..., allocate=...)`),
+#       materializes backend-specific runtime component views (e.g. (k, v),
+#       PA_NZ, MLA NoPE/RoPE, indexer K/scale) during binding while preserving
+#       upstream KVCacheViews and upstream Mamba/CircularBuffer binding, and
+#       keeps opt-in sparse KV offload isolated as a special case on
+#       `init_kv_cache`.
 #    How:
-#       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
+#       Rebind `init_kv_cache` to
+#       `vllm_ascend.patch.worker.patch_attn_utils.init_kv_cache_ascend`,
+#       `bind_kv_caches` to
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_caches`, and
 #       `bind_kv_cache_to_layers` to
 #       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
 #    Related PR (if no, explain why):

@@ -136,7 +136,7 @@ from vllm_ascend.utils import (
     vllm_version_is,
 )
 from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
-from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation
+from vllm_ascend.worker.utils import defer_grouped_kv_cache_copies, disable_compilation, resolve_bound_kv_caches
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_state,
@@ -1030,10 +1030,16 @@ class NPUModelRunner(GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)
+        kv_caches_by_layer = getattr(self, "kv_caches_by_layer", None)
+        bound_caches = (
+            resolve_bound_kv_caches(kv_caches_by_layer, self.vllm_config, getattr(self, "kv_cache_config", None))
+            if kv_caches_by_layer is not None
+            else None
+        )
         with defer_grouped_kv_cache_copies(
             scheduler_output,
             getattr(self, "kv_cache_config", None),
-            getattr(self, "kv_caches_by_layer", None),
+            bound_caches,
             getattr(self, "replayssm_block_copy_tensors", None),
             getattr(self, "_cow_page_views", None),
         ):

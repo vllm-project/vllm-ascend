@@ -11,7 +11,7 @@ from vllm.third_party.flash_linear_attention.ops.fused_recurrent import fused_re
 from vllm_ascend.attention.gdn_attn_builder import _build_actual_seq_lengths
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+from vllm_ascend.core.kv_cache_interface import create_cache_component_views
 
 
 @pytest.fixture

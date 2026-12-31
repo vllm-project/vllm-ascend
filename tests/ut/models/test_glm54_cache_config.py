@@ -404,6 +404,8 @@ def allocate_worker_cache(monkeypatch, specs, num_blocks, layout=KVCacheLayout.L
 
 
 def allocate_plan(monkeypatch, config, plan, layout):
+    from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
+
     layers = {}
     sfa_backend, indexer_backend = config.model_config.hf_text_config.get_ascend_mla_backends()
     for group in plan.kv_cache_groups:
@@ -411,10 +413,16 @@ def allocate_plan(monkeypatch, config, plan, layout):
             backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
     layers.update(config.compilation_config.static_forward_context)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(plan.kv_cache_groups))
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
+    _, caches = allocate_and_bind_kv_caches(
+        plan,
+        torch.device("cpu"),
+        layout,
+        [128] * len(plan.kv_cache_groups),
+        layers,
+        config,
+    )
+    return caches
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])

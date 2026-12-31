@@ -322,8 +322,13 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe typed SFA indexer components in physical [B, N, H, ...] order."""
         del layout
-        tokens = kernel_block_size or spec.block_size
-        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (spec.block_size // tokens)
+        local_block_size = spec.block_size // spec.indexer_cp_size
+        tokens = kernel_block_size or local_block_size
+        if tokens <= 0 or local_block_size % tokens:
+            raise ValueError(
+                f"SFA indexer kernel block size {tokens} must divide local CP block size {local_block_size}."
+            )
+        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (local_block_size // tokens)
         prefix = (blocks, tokens, spec.num_kv_heads)
         key_shape: RuntimeComponentShape = (*prefix, spec.head_size)
         if not spec.scale_dim:

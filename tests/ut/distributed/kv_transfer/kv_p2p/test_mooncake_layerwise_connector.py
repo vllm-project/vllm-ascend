@@ -1674,6 +1674,11 @@ class TestMooncakeLayerwiseConnectorWorker(unittest.TestCase):
         worker.register_kv_caches(mla_caches)
         self.assertTrue(worker.use_mla)
         self.assertEqual(len(worker.layer_metadata["encoder.layer.0"].block_len), 2)
+        mla_cache1.is_contiguous.return_value = False
+        with self.assertRaisesRegex(NotImplementedError, "requires contiguous KV cache views"):
+            MooncakeLayerwiseConnectorWorker(self.vllm_config, self.kv_cache_config, self.engine_id).register_kv_caches(
+                mla_caches
+            )
 
     def _make_packed_sfa_worker(self, *, c8=True):
         layer_name = "model.layers.0.self_attn.attn"

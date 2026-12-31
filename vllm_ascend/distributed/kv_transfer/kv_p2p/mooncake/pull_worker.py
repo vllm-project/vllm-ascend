@@ -1772,9 +1772,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+        *,
+        resolve_bound: bool = True,
     ) -> None:
         """Register caches and start the D-side pull execution thread."""
-        super().register_kv_caches(kv_caches)
+        super().register_kv_caches(kv_caches, resolve_bound=resolve_bound)
         if self.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
             self._recving_thread = self._create_recving_thread(ready_event)

@@ -329,6 +329,8 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
 
 
 def allocate_cache_views(config, device="cpu"):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
     from vllm_ascend.attention.dsa_v41 import (
         DeepseekV41AttentionBackend,
         DeepseekV41CacheLayer,
@@ -336,14 +338,13 @@ def allocate_cache_views(config, device="cpu"):
         DeepseekV41StateBackend,
         DeepseekV41SWABackend,
     )
-    from vllm_ascend.worker.v2.attn_utils import (
-        _get_cache_attention_groups,
-        create_kv_cache_runtime_views,
-    )
+    from vllm_ascend.patch.worker.patch_attn_utils import init_kv_cache_ascend
 
     context = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
     layers = {}
     for group in config.kv_cache_groups:
@@ -358,15 +359,14 @@ def allocate_cache_views(config, device="cpu"):
                 backend = DeepseekV41AttentionBackend
             layers[name] = DeepseekV41CacheLayer(context, name, KVCacheLayerConfig(group.manager_config, spec), backend)
     raw = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8, device=device)
-    caches = create_kv_cache_runtime_views(
+    init_kv_cache_ascend(
+        layers,
         config,
-        raw,
-        _get_cache_attention_groups(config, layers, {}),
+        torch.device(device),
         [group.block_size for group in config.kv_cache_groups],
-        {},
+        context,
+        allocate=lambda _: raw,
     )
-    for name, cache in caches.items():
-        layers[name].bind_kv_cache(cache)
     return [raw], {name: layer.kv_cache for name, layer in layers.items()}
 
 

@@ -1,11 +1,15 @@
 import torch
 from flash_attn_npu_v3 import flash_attn_with_kvcache as _fa3_fn  # type: ignore[import-not-found]
 from vllm.v1.attention.backend import AttentionBackend  # type: ignore
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendAttentionMetadataBuilder,
 )
+from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 
 
 class AscendFABackend(AttentionBackend):
@@ -29,6 +33,24 @@ class AscendFABackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type["AscendAttentionMetadataBuilder"]:
         return AscendAttentionMetadataBuilder
+
+    @classmethod
+    def get_runtime_shapes_and_dtypes(
+        cls,
+        spec: AttentionSpec,
+        num_blocks: int,
+        layout: KVCacheLayout = KVCacheLayout.LBNHC,
+        kernel_block_size: int | None = None,
+    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+        """Describe FA3 training-consistency K/V views in NHD order."""
+        if layout not in (KVCacheLayout.LBNHC, KVCacheLayout.BLNHC):
+            raise ValueError(f"{cls.get_name()} only supports NHD KV cache layouts, got {layout.name}.")
+        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
+            spec,
+            num_blocks,
+            layout=layout,
+            kernel_block_size=kernel_block_size,
+        )
 
     @staticmethod
     def get_kv_cache_shape(
