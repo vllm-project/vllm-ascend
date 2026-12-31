@@ -502,6 +502,59 @@ void unregister_pinned_host_mmap(const torch::Tensor& host_tensor)
 #endif
 }
 
+bool register_pinned_host_ptr(int64_t ptr_val, int64_t size_val)
+{
+    if (ptr_val == 0 || size_val <= 0) {
+        return false;
+    }
+    const auto addr = static_cast<std::uintptr_t>(ptr_val);
+    if (addr % 4096 != 0) {
+        return false;
+    }
+#if defined(CANN_HOST_REGISTER_V2_PINNED)
+    void* ptr = reinterpret_cast<void*>(addr);
+    const auto size = static_cast<uint64_t>(size_val);
+    std::lock_guard<std::mutex> lock(get_pinned_host_mmap_mutex());
+    auto& regions = get_pinned_host_mmaps();
+    if (regions.find(ptr) != regions.end()) {
+        return false;
+    }
+    const aclError ret = aclrtHostRegisterV2(ptr, size, ACL_HOST_REG_PINNED);
+    if (ret != ACL_SUCCESS) {
+        return false;
+    }
+    regions.emplace(ptr, size);
+    return true;
+#else
+    (void)addr;
+    return false;
+#endif
+}
+
+bool unregister_pinned_host_ptr(int64_t ptr_val)
+{
+    if (ptr_val == 0) {
+        return false;
+    }
+#if defined(CANN_HOST_REGISTER_V2_PINNED)
+    void* ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(ptr_val));
+    std::lock_guard<std::mutex> lock(get_pinned_host_mmap_mutex());
+    auto& regions = get_pinned_host_mmaps();
+    const auto it = regions.find(ptr);
+    if (it == regions.end()) {
+        return false;
+    }
+    const aclError ret = aclrtHostUnregister(ptr);
+    if (ret != ACL_SUCCESS) {
+        return false;
+    }
+    regions.erase(it);
+    return true;
+#else
+    return false;
+#endif
+}
+
 #ifdef VLLM_ENABLE_ATB_AND_DIRECT_KERNELS
 // Direct kernel wrappers depend on vllm_ascend_kernels, which is skipped on
 // 310P and A5 builds. The LoRA wrappers below are guarded separately because
@@ -3199,6 +3252,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     ops.def("unregister_pinned_host_mmap(Tensor x) -> ()");
     ops.impl("unregister_pinned_host_mmap", torch::kCPU,
              &vllm_ascend::unregister_pinned_host_mmap);
+    ops.def("register_pinned_host_ptr(int ptr, int size) -> bool");
+    ops.impl("register_pinned_host_ptr", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::register_pinned_host_ptr);
+    ops.def("unregister_pinned_host_ptr(int ptr) -> bool");
+    ops.impl("unregister_pinned_host_ptr", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::unregister_pinned_host_ptr);
     ops.def("device_print(str msg) -> ()");
     ops.impl("device_print", c10::DispatchKey::CompositeExplicitAutograd,
              static_cast<void (*)(c10::string_view)>(&vllm_ascend::device_print));
