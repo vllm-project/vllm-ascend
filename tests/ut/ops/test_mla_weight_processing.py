@@ -103,7 +103,9 @@ def test_mlapo_post_load_does_not_reprocess_released_weights(is_kv_consumer):
     )
     impl.q_proj = SimpleNamespace(weight=torch.ones(4, 8), weight_scale=torch.ones(8), quant_method=quant_method)
     impl.vllm_config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(is_kv_consumer=is_kv_consumer, is_kv_producer=False),
+        kv_transfer_config=SimpleNamespace(
+            is_kv_consumer=is_kv_consumer, is_kv_producer=False, kv_load_failure_policy="fail"
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
     )
     # Execute the real fused transformation and decoder weight-release branch.
@@ -113,12 +115,11 @@ def test_mlapo_post_load_does_not_reprocess_released_weights(is_kv_consumer):
     profile.supports.return_value = False
     config = SimpleNamespace(
         mlapo_keep_prefill_weights=False,
-        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True),
+        scheduler_config=SimpleNamespace(recompute_scheduler_enable=True, decoder_append_prefill_enable=False),
     )
     with (
         patch("vllm_ascend.attention.mla_v1.get_current_hardware_profile", return_value=profile),
         patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=config),
-        patch("vllm_ascend.utils.get_ascend_config", return_value=config),
         patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt: weight),
         patch.object(torch.npu, "empty_cache") as empty_cache,
     ):

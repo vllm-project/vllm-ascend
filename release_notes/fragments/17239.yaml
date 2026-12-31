@@ -2,6 +2,6 @@ pr: 17239
 entries:
   - category: bugfix
     text: >-
-      Fixed a crash during local prefill after preemption on MLA decode nodes
-      with `enable_mlapo` enabled and `recompute_scheduler_enable` disabled.
+      Fixed a local prefill crash on MLAPO decode nodes after preemption,
+      during decoder append-prefill, or when recovering from a KV load failure.
       These nodes may use more device memory to retain prefill weights.

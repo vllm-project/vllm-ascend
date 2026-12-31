@@ -1208,7 +1208,11 @@ class TestAscendConfig(TestBase):
             init_ascend_config(config)
 
         config.model_config = self._make_model_config(is_deepseek_mla=True)
-        self.assertTrue(init_ascend_config(config).mlapo_keep_prefill_weights)
+        with patch("vllm_ascend.ascend_config.logger.warning_once") as warn:
+            self.assertTrue(init_ascend_config(config).mlapo_keep_prefill_weights)
+        self.assertTrue(
+            any("mlapo_keep_prefill_weights=True has no effect" in str(call) for call in warn.call_args_list)
+        )
 
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
