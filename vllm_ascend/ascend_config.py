@@ -731,6 +731,9 @@ class ExpertOffloadConfig:
     suffix_experts: int | None = None
     prefill_host_allocator: Literal["torch", "memfabric"] = "torch"
 
+    def use_fixed_placement(self, vllm_config: VllmConfig) -> bool:
+        return self.enabled and getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
+
     @model_validator(mode="after")
     def _validate_capacity(self):
         if self.enabled and self.num_device_experts is None:
@@ -1009,7 +1012,6 @@ class AscendConfig:
     num_head_replica: int = 1
 
     # ---- private derived state (init=False) ----
-    _prefill_expert_offload: bool = dataclasses.field(default=False, init=False, repr=False)
     _megamoe_supported: bool = dataclasses.field(default=False, init=False, repr=False)
     _sparse_li_c8_layer_ids: set[int] = dataclasses.field(default_factory=set, init=False, repr=False)
     _sparse_li_c8_layer_names: set[str] = dataclasses.field(default_factory=set, init=False, repr=False)
@@ -1340,7 +1342,7 @@ class AscendConfig:
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
         if (
-            self._prefill_expert_offload
+            self.expert_offload_config.use_fixed_placement(vc)
             and self.enable_fused_mc2
             and (self.megamoe_shared_expert_fusion or (not self._megamoe_supported and not is_950()))
         ):

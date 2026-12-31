@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+from vllm.config import get_current_vllm_config
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
@@ -92,10 +93,11 @@ def expert_offload_weights(layer, ascend_config):
         yield
         return
 
-    if ascend_config._prefill_expert_offload:
+    vllm_config = get_current_vllm_config()
+    if expert_offload_config.use_fixed_placement(vllm_config):
         from .static_policy import StaticExpertPolicy
 
-        with StaticExpertPolicy.for_current_load(ascend_config).resident_rows(layer):
+        with StaticExpertPolicy.for_current_load(expert_offload_config, vllm_config).resident_rows(layer):
             yield
         return
 

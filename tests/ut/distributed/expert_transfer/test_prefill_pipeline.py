@@ -313,11 +313,10 @@ def test_wrap_prefetch(monkeypatch, layers, mode):
     manager, pool, bindings, state, load, calls = make_pool(monkeypatch, layers)
     if mode is not None:
         monkeypatch.setattr("vllm_ascend.ascend_forward_context._EXTRA_CTX", SimpleNamespace(moe_comm_method=None))
-        monkeypatch.setattr(static_policy, "get_current_vllm_config", lambda: mode)
         monkeypatch.setattr(static_policy, "use_cann_megamoe", lambda m: m == 2)
         opts = ExpertOffloadConfig(enabled=True, num_device_experts=2)
         with track_host_offload_owners():
-            policy = static_policy.StaticExpertPolicy.for_current_load(SimpleNamespace(expert_offload_config=opts))
+            policy = static_policy.StaticExpertPolicy.for_current_load(opts, mode)
         policy.bindings = bindings
         for i, b in enumerate(bindings):
             b.static_policy, b.moe_instance_id = policy, i

@@ -217,8 +217,9 @@ def test_offload_layout_from_worker_role(role, prefill):
     vc.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
     cfg = ExpertOffloadConfig(enabled=True, num_device_experts=1)
     assert cfg.prefill_host_allocator == "torch"
+    assert not ExpertOffloadConfig().use_fixed_placement(vc)
+    assert cfg.use_fixed_placement(vc) is prefill
     validate_expert_offload_config(cfg, vc, ac)
-    assert ac._prefill_expert_offload is prefill
     memfabric = ExpertOffloadConfig(enabled=True, num_device_experts=1, prefill_host_allocator="memfabric")
     if prefill:
         vc.parallel_config.prefill_context_parallel_size = 4

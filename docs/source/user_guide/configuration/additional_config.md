@@ -121,8 +121,8 @@ For a complete example and interaction with other output paths, see
 
 <span id="expert_offload_config"></span>**expert_offload_config**
 
-Dedicated prefill workers (`kv_role="kv_producer"`) use fixed expert placement across EP ranks.
-This requires Model Runner V2 and `--enforce-eager`.
+When expert offload is enabled, the worker automatically selects placement from `kv_role` in `--kv-transfer-config`.
+Only `kv_role="kv_producer"` selects fixed placement across EP ranks. This requires Model Runner V2 and `--enforce-eager`.
 
 Workers with no KV role or `kv_role="kv_both"` use a dynamic cache for mixed prefill and decode on one Ascend 950.
 This requires compatible quantized experts and excludes tensor, data, pipeline, expert and context parallelism.

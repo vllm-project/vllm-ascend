@@ -5,7 +5,6 @@ from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import torch
-from vllm.config import get_current_vllm_config
 
 from vllm_ascend.ascend_forward_context import use_cann_megamoe
 from vllm_ascend.models.host_offload import _ACTIVE_HOST_OFFLOAD_OWNERS, register_host_offload_owner
@@ -165,7 +164,7 @@ class StaticExpertPolicy:
         self.slot_states = []
 
     @classmethod
-    def for_current_load(cls, ascend_config):
+    def for_current_load(cls, options, vllm_config):
         """Share one policy across layers in the V2 runner's host-offload scope."""
         owners = _ACTIVE_HOST_OFFLOAD_OWNERS.get()
         if owners is None:
@@ -173,7 +172,7 @@ class StaticExpertPolicy:
         for owner in owners:
             if isinstance(owner, cls):
                 return owner
-        policy = cls(ascend_config.expert_offload_config, use_cann_megamoe(get_current_vllm_config()))
+        policy = cls(options, use_cann_megamoe(vllm_config))
         register_host_offload_owner(policy)
         return policy
 
