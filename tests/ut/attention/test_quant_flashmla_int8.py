@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
@@ -371,10 +372,13 @@ def _int8_reference_case(
     seq_lens: tuple[int, ...] = (200,),
     pages_per_seq: int = 2,
     seed: int = 0,
+    heads: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run arch22 over synthetic PA_NZ planes and build the float reference."""
     torch.manual_seed(seed)
-    heads, block_size = 8, 128
+    block_size = 128
+    # arch22 only accepts power-of-two head counts, so the forward zero-pads.
+    padded_heads = 1 << (heads - 1).bit_length()
     nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
     rope_dim = QuantFlashMLAConfig.ROPE_DIM
     k_descale, q_descale, scale = 0.37, 0.05, 0.125
@@ -397,9 +401,17 @@ def _int8_reference_case(
     descale = torch.full((batch, heads), q_descale, device=device)
     q = torch.clamp(torch.round(query / descale.unsqueeze(-1)), -128, 127).to(torch.int8)
     q_rope = (query_rope / descale.unsqueeze(-1)).to(torch.bfloat16)
+    # Reference over the same quantized values the kernel reads: the query and
+    # cache are descaled by the kernel, so both sides must use the grid values.
+    q_eff = q.float() * descale.unsqueeze(-1)
+    q_rope_eff = q_rope.float() * descale.unsqueeze(-1)
+    if padded_heads != heads:
+        q = F.pad(q, (0, 0, 0, padded_heads - heads))
+        q_rope = F.pad(q_rope, (0, 0, 0, padded_heads - heads))
+        descale = F.pad(descale, (0, padded_heads - heads))
 
     config = QuantFlashMLAConfig(
-        heads,
+        padded_heads,
         scale,
         mask_mode=mask_mode,
         layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
@@ -431,10 +443,6 @@ def _int8_reference_case(
     )
     torch.npu.synchronize()
 
-    # Reference over the same quantized values the kernel reads: the query and
-    # cache are descaled by the kernel, so both sides must use the grid values.
-    q_eff = q.float() * descale.unsqueeze(-1)
-    q_rope_eff = q_rope.float() * descale.unsqueeze(-1)
     expected = []
     for request, start in enumerate(starts):
         length = seq_lens[request]
@@ -482,6 +490,17 @@ def test_int8_kernel_matches_the_float_reference(mask_mode):
     output, expected = _int8_reference_case(mask_mode)
     assert torch.isfinite(output).all()
     torch.testing.assert_close(output.squeeze(0).float(), expected.squeeze(0), atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+@pytest.mark.parametrize(
+    "mask_mode", [QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE, QuantFlashMLAConfig.CAUSAL_MASK_MODE]
+)
+def test_int8_padded_query_heads_match_the_float_reference(mask_mode):
+    """Kimi-K3's 96 heads run zero-padded to 128; only the real heads carry signal."""
+    output, expected = _int8_reference_case(mask_mode, heads=96, seed=5)
+    assert output.shape == (1, 128, 512)
+    torch.testing.assert_close(output[:, :96].float(), expected, atol=3e-2, rtol=3e-2)
 
 
 def _read_pa_nz_token(plane: torch.Tensor, token: int, block_size: int) -> torch.Tensor:
@@ -533,6 +552,73 @@ def test_int8_writer_scatters_a_latent_into_the_planes():
         assert written_rope.dtype == torch.bfloat16
         torch.testing.assert_close(
             written_rope.float() * k_descale, rope[token].float(), atol=5e-2, rtol=5e-2
+        )
+    # Slot 300 lands on page 2, so page 1 must stay untouched.
+    assert int(nope_plane[1].abs().sum()) == 0
+    assert int(rope_plane[1].view(torch.int8).abs().sum()) == 0
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_rope_writer_quantizes_and_scatters_real_planes(monkeypatch):
+    """The RoPE writer stages dense pages, then both planes read back from real PA_NZ.
+
+    conftest replaces ``npu_kv_rmsnorm_rope_cache`` with a mock, so the fused
+    normalize/rotate stage is a torch reference here. ``npu_quantize`` and both
+    PA_NZ scatters are the real device kernels.
+    """
+    torch.manual_seed(2)
+    tokens, block_size, pages = 3, 128, 3
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale = 0.37
+    device = "npu"
+    kv = torch.randn(tokens, 1, 1, nope_dim + rope_dim, device=device, dtype=torch.bfloat16)
+    nope_plane = torch.zeros(pages, 1, nope_dim // 32, block_size, 32, dtype=torch.int8, device=device)
+    rope_plane = torch.zeros(pages, 1, rope_dim // 16, block_size, 16, dtype=torch.bfloat16, device=device)
+    slots = torch.tensor([5, 300, 1], dtype=torch.int64, device=device)
+    weight = torch.ones(nope_dim, device=device, dtype=torch.bfloat16)
+
+    def reference_stage(kv_rows, stage_weight, cos, sin, indices, rope_pages, nope_pages, **kwargs):
+        rows = kv_rows.flatten(0, 2)[: indices.numel()]
+        latent, positional = rows[:, :nope_dim].float(), rows[:, nope_dim:].float()
+        normed = latent * torch.rsqrt(latent.pow(2).mean(-1, keepdim=True) + 1e-5)
+        nope_pages.flatten(0, 1)[indices] = (normed * stage_weight.float()).to(torch.bfloat16)
+        half = rope_dim // 2
+        rotated = torch.cat((-positional[:, half:], positional[:, :half]), dim=-1)
+        rope_pages.flatten(0, 1)[indices] = (positional * 0.6 + rotated * 0.8).to(torch.bfloat16)
+
+    monkeypatch.setattr(mla_v1.torch_npu, "npu_kv_rmsnorm_rope_cache", reference_stage)
+
+    impl = SimpleNamespace(
+        use_quant_flashmla_int8=True,
+        use_mla_rope=True,
+        fak_descale_float=torch.tensor([k_descale], device=device),
+        fak_descale_reciprocal=torch.tensor([1.0 / k_descale], device=device),
+        kv_lora_rank=nope_dim,
+        qk_rope_head_dim=rope_dim,
+        num_kv_heads=1,
+        kv_a_layernorm=SimpleNamespace(weight=weight, variance_epsilon=1e-5),
+        _validate_mla_cache_layout=lambda cache: None,
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=8), speculative_config=None),
+        W_UV=torch.empty(1, device=device),
+    )
+    AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
+
+    current_rope, current_nope = AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(
+        impl, kv, None, None, (nope_plane, rope_plane), slots
+    )
+    torch.npu.synchronize()
+
+    # The stage rotated the positional slice, so the written RoPE is not the raw input.
+    assert not torch.allclose(current_rope.float(), kv[:, 0, 0, nope_dim:].float())
+    for token in range(tokens):
+        written = _read_pa_nz_token(nope_plane, slots[token], block_size)
+        torch.testing.assert_close(
+            written.float() * k_descale, current_nope[token, 0].float(), atol=1.5 * k_descale, rtol=0
+        )
+        written_rope = _read_pa_nz_token(rope_plane, slots[token], block_size)
+        torch.testing.assert_close(
+            written_rope.float() * k_descale, current_rope[token, 0].float(), atol=5e-2, rtol=5e-2
         )
     # Slot 300 lands on page 2, so page 1 must stay untouched.
     assert int(nope_plane[1].abs().sum()) == 0
