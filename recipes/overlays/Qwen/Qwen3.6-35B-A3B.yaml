@@ -8,7 +8,7 @@ meta:
     ascend_910b: [default, ascend_w8a8_a2]
     ascend_910c: [default, ascend_w8a8_a3, ascend_w4a8c8_a3]
     ascend_950dt: [default, ascend_w8a8_mxfp8_a5, ascend_w8a8c8_mxfp8_a5]
-  date_updated: 2026-12-29
+  date_updated: 2026-12-31
   hardware:
     ascend_910b: verified
     ascend_910c: verified
@@ -17,6 +17,7 @@ meta:
 # The A2 and A3 examples use only two devices with EP. TEP takes the full host.
 strategy_hardware:
   pd_cluster:
+    ascend_910b: supported
     ascend_910c: supported
     ascend_950dt: supported
   single_node_tp:
@@ -679,6 +680,159 @@ presets:
 
       Prefill: 4 instances, topo TP1; Decode on the same host, TP1 x DP2 per group. KV cache uses `--kv-cache-dtype int8`. `--max-model-len` is 262144. `--speculative-config` runs `qwen3_5_mtp` with 3 draft tokens.
 
+  ascend_a2_w8a8_pd:
+    label: 1 node PD 256K
+    description: >-
+      Prefill: 1 host (4 instances), topo TP1 × DP1; Decode: 1 host, topo TP1 × DP2.
+      910B host (64GB × 8 NPUs, 6 used); W8A8; mtp speculative decoding with 3 draft tokens.
+    hardware: ascend_910b
+    strategy: pd_cluster
+    variants: [ascend_w8a8_a2]
+    default: true
+    shared_node: false
+    router_port: 8000
+    source:
+      label: Qwen3.6-35B-A3B A2 Series PD tutorial
+      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0/tutorials/models/Qwen3.6-35B-A3B.html#52-a2-series
+    select:
+      pd_router: ascend
+      pd_connector: mooncake_ascend
+      frontend: python
+      features: { spec_decoding: true }
+      kv_offload: 'off'
+    remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
+    args:
+      - '--seed'
+      - '1024'
+      - '--max-model-len'
+      - '262144'
+      - '--served-model-name'
+      - qwen3.6
+      - '--enable-prefix-caching'
+      - '--enable-auto-tool-choice'
+      - '--tool-call-parser'
+      - qwen3_xml
+      - '--no-disable-hybrid-kv-cache-manager'
+    json_args:
+      --additional-config:
+        enable_cpu_binding: true
+        enable_fused_mc2: 0
+        enable_flashcomm1: true
+        multistream_overlap_shared_expert: true
+        ascend_compilation_config:
+          enable_npugraph_ex: true
+          enable_static_kernel: false
+          enable_super_kernel: false
+    env:
+      NETWORK_CARD_NAME: $IFACE_NAME
+      GLOO_SOCKET_IFNAME: $IFACE_NAME
+      TP_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_SOCKET_IFNAME: $IFACE_NAME
+      HCCL_BUFFSIZE: '1024'
+      HCCL_EXEC_TIMEOUT: '204'
+      HCCL_CONNECT_TIMEOUT: '120'
+      VLLM_KV_CACHE_LAYOUT: HND
+      VLLM_USE_V2_MODEL_RUNNER: '1'
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5'
+      VLLM_SERVER_DEV_MODE: '1'
+      VLLM_USE_FASTOKENS: '1'
+      VLLM_ENGINE_READY_TIMEOUT_S: '3600'
+      OMP_PROC_BIND: 'false'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      TASK_QUEUE_ENABLE: '1'
+    roles:
+      prefill:
+        nodes: 1
+        parallelism: tp
+        tp: 1
+        dp: 1
+        args: ['--host', $PREFILL_NODE_1, '--max-num-batched-tokens', '16384']
+        env:
+          IP_ADDRESS: $PREFILL_NODE_1
+          HCCL_IF_IP: $PREFILL_NODE_1
+          VLLM_HOST_IP: $PREFILL_NODE_1
+        json_args:
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_buffer_device: npu
+            kv_connector_extra_config:
+              prefill: { dp_size: 1, tp_size: 1 }
+              decode: { dp_size: 2, tp_size: 1 }
+        instances:
+          - engine_id: p0
+            args: ['--port', '30080', '--device-ids', '0']
+            json_args: { --kv-transfer-config: { kv_port: 55450 } }
+          - engine_id: p1
+            args: ['--port', '30180', '--device-ids', '1']
+            json_args: { --kv-transfer-config: { kv_port: 55550 } }
+          - engine_id: p2
+            args: ['--port', '30280', '--device-ids', '2']
+            json_args: { --kv-transfer-config: { kv_port: 55650 } }
+          - engine_id: p3
+            args: ['--port', '30380', '--device-ids', '3']
+            json_args: { --kv-transfer-config: { kv_port: 55750 } }
+      decode:
+        nodes: 1
+        parallelism: dep
+        tp: 1
+        dp: 2
+        data_parallel_lb: internal
+        args: ['--host', $DECODE_NODE_1, '--max-num-batched-tokens', '16384']
+        env:
+          IP_ADDRESS: $DECODE_NODE_1
+          HCCL_IF_IP: $DECODE_NODE_1
+          VLLM_HOST_IP: $DECODE_NODE_1
+        json_args:
+          --compilation-config: { cudagraph_mode: FULL_AND_PIECEWISE }
+          --kv-transfer-config:
+            kv_connector: MooncakeConnectorV2
+            kv_buffer_device: npu
+            kv_connector_extra_config:
+              prefill: { dp_size: 1, tp_size: 1 }
+              decode: { dp_size: 2, tp_size: 1 }
+        instances:
+          - engine_id: d0
+            args: ['--port', '30570', '--device-ids', '4,5', '--data-parallel-rpc-port', '13345']
+            json_args: { --kv-transfer-config: { kv_port: 56870 } }
+    runbook: |
+      ## Deployment
+
+      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
+
+      Run Prefill and Decode on the same Atlas 800I A2 host. Prefill HTTP ports: 30080, 30180, 30280, 30380. Decode HTTP port: 30570. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the Ascend proxy on port 8000.
+
+      Set `PREFILL_NODE_1` through `PREFILL_NODE_4` and `DECODE_NODE_1` to
+      the same Atlas 800I A2 service IP. Set `IFACE_NAME` to the interface
+      that owns that IP inside the container and check that the ports are free.
+
+      Keep the generated `ASCEND_RT_VISIBLE_DEVICES` order in every worker.
+      Each `--device-ids` value indexes that list. Select each Prefill and
+      Decode instance in turn and run its command in a separate shell. The
+      W8A8 checkpoint is published on ModelScope, so the generated commands set
+      `VLLM_USE_MODELSCOPE=True`. To use a mounted local checkpoint instead,
+      pass its container path to `vllm serve` and set `VLLM_USE_MODELSCOPE=False`.
+      Add `--allowed-local-media-path` if local media files are served.
+
+      The container must provide the Mooncake library for direct P-to-D
+      transfer.
+
+      | Instance | Die | HTTP port | Mooncake KV base port | DP RPC port |
+      | --- | --- | --- | --- | --- |
+      | p0 | 0 | 30080 | 55450 | |
+      | p1 | 1 | 30180 | 55550 | |
+      | p2 | 2 | 30280 | 55650 | |
+      | p3 | 3 | 30380 | 55750 | |
+      | d0 | 4,5 | 30570 | 56870 | 13345 |
+
+      The two ranks in the Decode group share its HTTP endpoint and report
+      engine counters per rank. Once all five endpoints serve `qwen3.6`,
+      start the Ascend proxy with `ROUTER_PORT=8000`.
+
+      ## Config rationale
+
+      Prefill: 1 host (4 instances), topo TP1 × DP1; Decode: 1 host, topo TP1 × DP2. `--max-model-len` is 262144. `--max-num-batched-tokens` is 16384 on both roles. `--speculative-config` runs `mtp` with 3 draft tokens.
+
   ascend_950dt_pd:
     label: 1 node PD 256K
     description: >-
@@ -1207,6 +1361,15 @@ presets:
       usage, acceptance rate and latency at the intended concurrency.
 
 notes:
+  - title: Choose the A2 W8A8 layout for one host
+    when:
+      hardware: [ascend_910b]
+      variants: [ascend_w8a8_a2]
+      strategies: [pd_cluster]
+    body: >-
+      The [4P + DP2 preset](?hardware=ascend_910b&variant=ascend_w8a8_a2&strategy=pd_cluster&preset=ascend_a2_w8a8_pd)
+      runs four independent TP1/DP1 Prefill instances and one internally
+      balanced TP1/DP2 Decode group on one eight-die Atlas 800I A2 host.
   - title: Choose the A3 W4A8C8 layout for one host
     when:
       hardware: [ascend_910c]
@@ -1290,6 +1453,11 @@ guide_sections:
       --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}' \
       --additional-config '{"enable_cpu_binding": true, "multistream_overlap_shared_expert": true}'
     ```
+
+    On one eight-die A2 host, the [A2 W8A8 PD preset](?hardware=ascend_910b&variant=ascend_w8a8_a2&strategy=pd_cluster&preset=ascend_a2_w8a8_pd)
+    instead runs four TP1/DP1 Prefill instances on dies 0-3 and one TP1/DP2
+    Decode group on dies 4-5 over direct Mooncake transfer, with the Ascend
+    Router on port 8000.
 
     ### Ascend A3 W4A8C8
 
