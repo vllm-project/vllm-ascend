@@ -96,6 +96,8 @@ def fill_index_plan(
     table: torch.Tensor,
     first_page: int,
     plan: TreeIndexPlan | None = None,
+    *,
+    scratch_rows: int | None = None,
 ) -> TreeIndexPlan:
     if rows.ndim != 2 or table.ndim != 2 or seq_lens.ndim != 1 or visibility.ndim != 3:
         raise ValueError("Invalid GLM tree plan input dimensions")
@@ -114,7 +116,9 @@ def fill_index_plan(
         or not rows.is_contiguous()
     ):
         raise ValueError("Expected contiguous GLM tree rows, square visibility masks and unit-stride page columns")
-    if not 0 < first_page <= MAX_PAGE_COUNT - 2 * n:
+    if scratch_rows is None:
+        scratch_rows = n
+    if not 0 < scratch_rows <= n or not 0 < first_page <= MAX_PAGE_COUNT - 2 * scratch_rows:
         raise ValueError("GLM private index page addresses must fit in int32 slots")
     # Check the shared plan once per group, before any layer consumes it.
     shapes = ((n,), (n,), (n, columns), (n, PAGE + width), (n,), (n, width))
@@ -198,12 +202,16 @@ def _stage_keys_kernel(
             tl.store(keys + (dst + tail + j) * WORDS + word, value)
 
 
-def stage_index_keys_(cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, first_page: int) -> None:
+def stage_index_keys_(
+    cache: tuple[torch.Tensor, ...], plan: TreeIndexPlan, first_page: int, scratch_rows: int | None = None
+) -> None:
     keys, scales = cache
     rows, width = plan.path.shape
-    if keys.shape[0] < first_page + 2 * rows:
+    if scratch_rows is None:
+        scratch_rows = rows
+    if not 0 < scratch_rows <= rows or keys.shape[0] < first_page + 2 * scratch_rows:
         raise ValueError("Insufficient private GLM indexer pages for this step")
-    _stage_keys_kernel[(rows,)](
+    _stage_keys_kernel[(scratch_rows,)](
         keys.view(torch.int32),
         scales,
         plan.sources,

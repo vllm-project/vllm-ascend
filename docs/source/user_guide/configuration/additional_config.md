@@ -631,3 +631,27 @@ Omit the entire `tree_spec_config` key to disable MegaTree.
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
+
+### GLM-5.3 with DFlash2 on Ascend 950
+
+For GLM-5.3 W4A8C8 with BF16 activations, use Model Runner V2 and a matching
+DFlash2 draft. For example, verify up to 16 non-root nodes at draft depth 15
+by adding these flags to the GLM-5.3 server command.
+
+```bash
+--speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
+--additional-config '{"tree_spec_config":{"budget":16,"candidate_size":64}}' \
+--attention-config.indexer_kv_dtype fp8 --block-size 128 \
+--no-enable-prefix-caching --no-async-scheduling
+```
+
+GLM uses the sparse indexer to isolate branches. The draft decoder requires
+CANN FlashAttn or FA3. Use a single pipeline stage without context parallelism
+or KV transfer. Keep the budget at least as large as the draft depth.
+Larger budgets and higher `--max-num-seqs` reserve more KV memory for private
+indexer pages.
+
+For GLM, `tree_spec_config.candidate_size` accepts 16 or 64 (default).
+If a ModelSlim QuaRot target requires the original draft projection, set
+`tree_spec_config.draft_lm_head` to a local safetensors file containing
+the original BF16 `lm_head.weight`. Omit it to use the default projection.

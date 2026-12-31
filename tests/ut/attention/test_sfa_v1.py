@@ -851,17 +851,16 @@ class TestAscendSFAMetadataBuilder(TestBase):
         vllm_config.model_config.get_head_size.return_value = 64
         vllm_config.model_config.dtype = torch.float16
         vllm_config.model_config.hf_text_config.qk_rope_head_dim = 64
-        speculative_config = MagicMock()
-        speculative_config.num_speculative_tokens = 4
-        vllm_config.speculative_config = speculative_config
         device = torch.device("cpu")
 
-        builder = AscendSFAMetadataBuilder(
-            kv_cache_spec=kv_cache_spec, layer_names=layer_names, vllm_config=vllm_config, device=device
-        )
-
-        assert builder.device == device
-        assert builder.vllm_config == vllm_config
+        for depth, budget, width in ((4, None, 5), (16, None, 17), (15, 16, 17)):
+            with self.subTest(depth=depth, budget=budget):
+                vllm_config.speculative_config.num_speculative_tokens = depth
+                vllm_config.additional_config = {"tree_spec_config": {"budget": budget}} if budget else {}
+                builder = AscendSFAMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
+                assert builder.device == device
+                assert builder.vllm_config == vllm_config
+                assert builder.decode_threshold == builder.reorder_batch_threshold == width
 
     @patch("vllm_ascend.attention.sfa_v1.get_current_vllm_config")
     @patch("vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla")

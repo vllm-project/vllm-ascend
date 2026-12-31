@@ -83,6 +83,7 @@ import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
+from vllm_ascend.attention.tree_attention.dsa_layout import indexer_scratch_bytes
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
@@ -215,6 +216,7 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
+    _tree_scratch_bytes = 0
 
     def __init__(
         self,
@@ -820,7 +822,7 @@ class NPUWorker(GPUWorker):
                 GiB(self.init_snapshot.free_memory),
                 GiB(kv_cache_memory_bytes),
             )
-            kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(kv_cache_memory_bytes)
+            kv_cache_memory_bytes = self._reserve_kv_cache_overhead(kv_cache_memory_bytes)
             return self._apply_kvpp_memory_budget(
                 self._apply_kv_offload_decode_memory_constraints(kv_cache_memory_bytes)
             )
@@ -890,7 +892,7 @@ class NPUWorker(GPUWorker):
             # have been freed, so leave room for them on the next forward.
             physical_limit = free_gpu_memory - profile_result.transient_peak_headroom
             self.available_kv_cache_memory_bytes = min(self.available_kv_cache_memory_bytes, physical_limit)
-        self.available_kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(
+        self.available_kv_cache_memory_bytes = self._reserve_kv_cache_overhead(
             self.available_kv_cache_memory_bytes,
         )
 
@@ -903,8 +905,15 @@ class NPUWorker(GPUWorker):
         )
         return self._apply_kvpp_memory_budget(self.available_kv_cache_memory_bytes)
 
-    def _reserve_hisparse_alignment_budget(self, available_memory: int) -> int:
-        """Reserve slab alignment headroom when HiSparse uses AscendStore."""
+    def _reserve_kv_cache_overhead(self, available_memory: int) -> int:
+        """Exclude allocations outside the scheduler's logical KV blocks."""
+        if self._tree_scratch_bytes:
+            if available_memory <= self._tree_scratch_bytes:
+                raise ValueError(
+                    f"MegaTree indexer scratch requires {self._tree_scratch_bytes} bytes of the "
+                    f"{available_memory}-byte KV budget. Reduce max_num_seqs or tree_spec_config.budget."
+                )
+            available_memory -= self._tree_scratch_bytes
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
@@ -1393,6 +1402,8 @@ class NPUWorker(GPUWorker):
 
         configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}
+        # Core resolves the layer layouts before profiling or applying an explicit KV budget.
+        self._tree_scratch_bytes = indexer_scratch_bytes(self.vllm_config, layouts)
         if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
             register_kvpp_draft_layers(
                 self.vllm_config, self.model_runner, layouts, is_last_pp_rank=get_pp_group().is_last_rank

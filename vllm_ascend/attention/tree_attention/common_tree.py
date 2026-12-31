@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -10,6 +11,7 @@ from pydantic import ConfigDict, Field, TypeAdapter
 from vllm.exceptions import VLLMValidationError
 
 from vllm_ascend.config_utils import config
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -94,10 +96,16 @@ class TreeSpecConfig:
             raise ValueError("GLM MegaTree requires at least two draft levels when budget exceeds candidate_size")
         if target.dtype != torch.bfloat16 or getattr(target.hf_text_config, "index_topk", None) != 2048:
             raise ValueError("GLM MegaTree requires BF16 activations and Top-2048 DSA")
+        if getattr(target.hf_text_config, "index_head_dim", None) != 128:
+            raise ValueError("GLM MegaTree requires index_head_dim=128")
         if config.cache_config.block_size != PAGE:
             raise ValueError(f"GLM MegaTree requires {PAGE}-token cache blocks")
         if config.attention_config.indexer_kv_dtype != "fp8":
             raise ValueError("GLM MegaTree requires --attention-config.indexer_kv_dtype fp8")
+        if not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE):
+            raise ValueError("GLM MegaTree requires an A5 FP8 indexer")
+        if self.draft_lm_head is not None and not Path(self.draft_lm_head).is_file():
+            raise ValueError(f"GLM MegaTree draft_lm_head must point to a file: {self.draft_lm_head}")
         # The indexer can shard its KV cache even when attention uses a single DCP rank.
         if getattr(config.parallel_config, "max_dcp_size", 1) != 1:
             raise ValueError("GLM MegaTree requires an unsharded DSA indexer cache")

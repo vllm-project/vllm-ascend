@@ -211,6 +211,17 @@ def spec():
     return object.__new__(AscendDFlash2TreeSpeculator)
 
 
+def test_add_request_resets_only_the_reused_tree_slot(spec):
+    spec.spec_tree_parents = torch.tensor([[-1, 0, 0, 2], [-1, 0, 0, 1]], dtype=torch.int32)
+    spec.target_input_buffers = NS()
+    inputs = AscendSpecTreeInputs(spec.spec_tree_parents, spec.target_input_buffers)
+
+    spec.add_request(1, NS())
+
+    # The runner keeps a reference to this buffer across request admissions.
+    assert inputs.parents_by_req.tolist() == [[-1, 0, 0, 2], [-1, 0, 1, 2]]
+
+
 def test_propose_compacts_before_dflash_and_publishes_new_parents(spec):
     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 

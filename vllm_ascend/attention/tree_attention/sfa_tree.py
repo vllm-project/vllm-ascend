@@ -31,6 +31,7 @@ from vllm_ascend.ops.triton.spec_decode.tree.dsa_tree import (
 class TreeTopKSelector:
     plan: TreeIndexPlan
     first_page: int
+    scratch_rows: int
     view: AscendSFAIndexerMetadata
     indexer_caches: dict[str, IndexerCacheTensors]
 
@@ -38,7 +39,7 @@ class TreeTopKSelector:
         if q_li_scale is None or not indexer.enable_sparse_li_c8 or indexer.enable_sparse_li_c4:
             raise ValueError("GLM DSA MegaTree requires the A5 FP8 lightning indexer")
         cache = self.indexer_caches[indexer.k_cache.prefix]
-        stage_index_keys_(cache, self.plan, self.first_page)
+        stage_index_keys_(cache, self.plan, self.first_page, self.scratch_rows)
         shape = (-1, indexer.n_head, indexer.head_dim)
         indices = indexer.select_local_topk(q_li, q_li_scale, shape, weights, cache, self.view)
         return restore_topk_(indices, self.plan)
@@ -49,9 +50,9 @@ class SFATreeMetadataBuilder:
         self.device = device
         self._tree_width = max_decode_width(vllm_config)
         self._nodes = torch.arange(self._tree_width, device=device)
-        self.max_index_rows = vllm_config.scheduler_config.max_num_seqs * self._tree_width
+        self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.plans: dict[tuple[str, int | None], TreeIndexPlan] = {}
-        self.qli_buffers: dict[str, QLIMetadataBuffers] = {}
+        self.qli_buffers: dict[tuple[str, int | None], QLIMetadataBuffers] = {}
         self.mla_tables: dict[tuple[str, int | None], torch.Tensor] = {}
         self._uniform_rows: dict[tuple[int, int], torch.Tensor] = {}
 
@@ -67,6 +68,8 @@ class SFATreeMetadataBuilder:
             # Capture needs nonempty QLI queries, all owned by dummy request zero.
             return torch.tensor([(0, -1, i + 1, 1) for i in range(padded)], dtype=torch.int32, device=self.device)
         count = batch.num_reqs
+        if count > self.max_num_reqs:
+            raise ValueError("GLM tree verification exceeds its private index page reservation")
         widths = batch.num_scheduled_tokens[:count]
         uniform = not batch.has_prefill and (widths == self._tree_width).all()
         # Unpadded eager and graph steps have the same immutable row coordinates.
@@ -97,8 +100,6 @@ class SFATreeMetadataBuilder:
         rows = self._rows(batch, padded, dummy)
         if rows is None:
             return None
-        if rows.shape[0] > self.max_index_rows:
-            raise ValueError("GLM tree verification exceeds its private index page reservation")
         if dummy:
             visibility = batch.seq_lens.new_zeros((1, self._tree_width, self._tree_width), dtype=torch.bool)
         else:
@@ -131,13 +132,19 @@ class SFATreeStep:
         shape = (rows.shape[0], meta.block_table.shape[1])
         if self.bucket is None and plan is not None and plan.block_table.shape != shape:
             plan = None
-        plan = fill_index_plan(rows, self.visibility, meta.seq_lens, meta.block_table, self.first_page, plan)
+        # Capture must stage every row that can become live on replay. Rows beyond
+        # the request limit times tree width are always padding and need no pages.
+        scratch_rows = min(rows.shape[0], builder.max_num_reqs * self.visibility.shape[1])
+        plan = fill_index_plan(
+            rows, self.visibility, meta.seq_lens, meta.block_table, self.first_page, plan, scratch_rows=scratch_rows
+        )
         builder.plans[key] = plan
         op = DeviceOperator.get_indexer_metadata_op()
         if self.bucket is not None:
-            if name not in builder.qli_buffers:
-                builder.qli_buffers[name] = QLIMetadataBuffers(config, builder.max_index_rows)
-            inputs = builder.qli_buffers[name].build(key, F.pad(plan.ends, (1, 0)), plan.lengths, op)
+            # QLI includes the entire padded capture bucket, even for a single request.
+            if key not in builder.qli_buffers:
+                builder.qli_buffers[key] = QLIMetadataBuffers(config, self.bucket)
+            inputs = builder.qli_buffers[key].build(key, F.pad(plan.ends, (1, 0)), plan.lengths, op)
         else:
             # There are no replay addresses to preserve for eager attention.
             inputs = get_qli_metadata(None, config, plan.ends, plan.lengths, op)
@@ -150,7 +157,7 @@ class SFATreeStep:
             actual_seq_lengths_key=plan.lengths,
             qli_inputs=inputs,
         )
-        meta.topk_selector = TreeTopKSelector(plan, self.first_page, view, self.indexer_caches)
+        meta.topk_selector = TreeTopKSelector(plan, self.first_page, scratch_rows, view, self.indexer_caches)
         # All groups share the logical row order. Their physical pages and QLI outputs stay separate.
         if self.inputs is None:
             self.inputs = inputs

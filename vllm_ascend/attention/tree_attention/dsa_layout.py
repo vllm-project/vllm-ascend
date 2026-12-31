@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import NamedTuple
 
 import torch
 
-from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config, max_decode_width
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
 PAGE = 128
 # Two private pages hold a partial prefix (at most PAGE - 1 keys) and the entire path.
@@ -17,6 +18,14 @@ IndexerCacheTensors = tuple[torch.Tensor, torch.Tensor]
 
 def indexer_scratch_blocks(vllm_config) -> int:
     return 2 * max_decode_width(vllm_config) * vllm_config.scheduler_config.max_num_seqs
+
+
+def indexer_scratch_bytes(vllm_config, layouts: Mapping[str, object]) -> int:
+    """Reserve the private K and scale pages once per physical indexer layer."""
+    if get_glm_tree_spec_config(vllm_config) is None:
+        return 0
+    page_bytes = sum(spec.page_size_bytes for spec in layouts.values() if isinstance(spec, AscendSFAIndexerCacheSpec))
+    return indexer_scratch_blocks(vllm_config) * page_bytes
 
 
 def index_rows(

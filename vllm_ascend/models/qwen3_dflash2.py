@@ -1,5 +1,4 @@
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -452,8 +451,6 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             if draft_head:
                 raise ValueError("An original DFlash2 draft LM head requires a ModelSlim global_rotation")
             return
-        if draft_head and not Path(draft_head).is_file():
-            raise ValueError("draft_lm_head must point to the original BF16 lm_head.weight safetensors file")
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
         align_draft_weights(self, self.model.fc, vllm_config, draft_lm_head=draft_head)

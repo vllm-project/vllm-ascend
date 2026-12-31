@@ -1,0 +1,7 @@
+pr: 28517
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3 on Ascend 950 now supports MegaTree decoding with DFlash2.
+      Set `tree_spec_config` in `--additional-config` and use an FP8 indexer
+      with 128-token cache blocks and prefix caching disabled.

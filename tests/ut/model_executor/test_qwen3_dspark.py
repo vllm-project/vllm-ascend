@@ -146,15 +146,18 @@ def test_quarot_loads_missing_target_vocab_shards(tmp_path, model_cls, embed_nam
 
 
 @pytest.mark.parametrize(
-    "model_cls,projection_name",
+    "model_cls,projection_name,standalone",
     [
-        (qwen3_dspark.AscendQwen3DSparkForCausalLM, "fc"),
-        (kimi_k3_dspark.AscendK3DSparkForCausalLM, "context_proj"),
-        (DFlash2Qwen3ForCausalLM, "fc"),
+        (qwen3_dspark.AscendQwen3DSparkForCausalLM, "fc", False),
+        (kimi_k3_dspark.AscendK3DSparkForCausalLM, "context_proj", False),
+        (DFlash2Qwen3ForCausalLM, "fc", False),
+        (DFlash2Qwen3ForCausalLM, "fc", True),
     ],
 )
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_quarot_draft_rebuild_preserves_vocab_layout(tmp_path, monkeypatch, model_cls, projection_name, lmhead_tp):
+def test_quarot_draft_rebuild_preserves_vocab_layout(
+    tmp_path, monkeypatch, model_cls, projection_name, standalone, lmhead_tp
+):
     """Rebuild fine-grained heads and keep PCP-only heads on standard TP."""
     target_weight = torch.arange(128, dtype=torch.float32).reshape(64, 2)
     save_file({"lm_head.weight": target_weight}, tmp_path / "model.safetensors")
@@ -165,6 +168,16 @@ def test_quarot_draft_rebuild_preserves_vocab_layout(tmp_path, monkeypatch, mode
     config.model_config = SimpleNamespace(
         model=str(tmp_path), hf_text_config=SimpleNamespace(vocab_size=64, hidden_size=2)
     )
+    if standalone:
+        # The original BF16 head is already in the draft basis, even for a tied target.
+        draft_path = tmp_path / "standalone.safetensors"
+        expected_weight = -target_weight
+        save_file({"lm_head.weight": expected_weight.bfloat16()}, draft_path)
+        config.model_config.architectures = ["GlmMoeDsaForCausalLM"]
+        config.model_config.hf_text_config.tie_word_embeddings = True
+        config.additional_config = {"tree_spec_config": {"draft_lm_head": str(draft_path)}}
+    else:
+        expected_weight = target_weight @ rotation.T
     group = SimpleNamespace(world_size=8, rank_in_group=0)
     monkeypatch.setattr(quarot_utils, "get_rotation_path", lambda config: "rotation")
     monkeypatch.setattr(qwen3_dflash2, "get_rotation_path", lambda config: "rotation")
@@ -196,12 +209,31 @@ def test_quarot_draft_rebuild_preserves_vocab_layout(tmp_path, monkeypatch, mode
             assert head.weight.shape == (64 // expected_size, 2)
             assert head.tp_size == expected_size
             assert head.tp_rank == (rank if sharded else 0)
-            expected_weight = target_weight[rank * 8 : (rank + 1) * 8] if sharded else target_weight
-            torch.testing.assert_close(head.weight, expected_weight @ rotation.T)
+            expected_shard = expected_weight[rank * 8 : (rank + 1) * 8] if sharded else expected_weight
+            torch.testing.assert_close(head.weight, expected_shard)
             logits.append(head.quant_method.apply(head, hidden))
-    reference = hidden @ (target_weight @ rotation.T).T
+    reference = hidden @ expected_weight.T
     if sharded:
         torch.testing.assert_close(torch.cat(logits, dim=-1), reference)
     else:
         for replica in logits:
             torch.testing.assert_close(replica, reference)
+
+
+@pytest.mark.parametrize(
+    "weight,error",
+    [
+        (torch.ones(4, 2), "BF16"),
+        (torch.ones(3, 2, dtype=torch.bfloat16), "shape"),
+        (torch.full((4, 2), torch.nan, dtype=torch.bfloat16), "Non-finite"),
+    ],
+)
+def test_invalid_standalone_draft_head_preserves_weights(tmp_path, weight, error):
+    path = tmp_path / "standalone.safetensors"
+    save_file({"lm_head.weight": weight}, path)
+    layer = SimpleNamespace(org_vocab_size=4, weight=torch.zeros(4, 2))
+    with pytest.raises(ValueError, match=error):
+        quarot_utils.load_target_vocab_shard(
+            layer, path, quarot_utils.TARGET_LM_HEAD_WEIGHT_NAMES, rotation=None, standalone=True
+        )
+    assert torch.count_nonzero(layer.weight) == 0
