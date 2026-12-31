@@ -7,6 +7,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.hy_v4_flash.attention import pack_c8_li_rows
+from vllm_ascend.models.hy_v4_flash.hy4_keypool import _has_dynamic_pki_schedule
 
 pytestmark = pytest.mark.skipif(not is_950(), reason="HY4 FlashInfer pooling kernels require A5")
 
@@ -14,9 +15,14 @@ pytestmark = pytest.mark.skipif(not is_950(), reason="HY4 FlashInfer pooling ker
 @pytest.fixture(scope="module", autouse=True)
 def require_flashinfer_hy4():
     pytest.importorskip("flashinfer.hy_v4", reason="Install FlashInfer-Ascend A5 with HY4 operators")
+    if torch.npu.get_device_properties(0).cube_core_num < 32 and not _has_dynamic_pki_schedule():
+        pytest.skip("Native PKI on fewer than 32 Cube cores requires FlashInfer dynamic scheduling")
 
 
-@pytest.mark.parametrize("batch,queries,history", [(9, 1, 8192), (16, 6, 131072), (17, 6, 133120), (32, 6, 131072)])
+@pytest.mark.parametrize(
+    "batch,queries,history",
+    [(9, q, 8192) for q in (1, 7, 8)] + [(16, 6, 131072), (17, 6, 133120), (32, 6, 131072)],
+)
 @torch.inference_mode()
 def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
     from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import select_pages
@@ -61,7 +67,7 @@ def test_full_decode_pool_matches_eight_request_tiles(batch, queries, history):
 
 
 @pytest.mark.parametrize("block", [64, 512])
-@pytest.mark.parametrize("queries,history", [(1, 4099), (6, 4097)])
+@pytest.mark.parametrize("queries,history", [(1, 4099), (6, 4097), (8, 4097)])
 @torch.inference_mode()
 def test_pki_replay_refreshes_reassigned_fp8_history(block, queries, history):
     """Replay admission refresh, tail writes and PKI together after physical page reuse."""

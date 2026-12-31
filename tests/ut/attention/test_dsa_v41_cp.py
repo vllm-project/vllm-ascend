@@ -32,7 +32,11 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGrou
 from vllm_ascend.attention import dsa_v41
 from vllm_ascend.attention.context_parallel import dsa_cp, dsa_v41_cp
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftMetadataBuilder, FlashMLASWAMetadataBuilder
-from vllm_ascend.attention.utils import AscendCommonAttentionMetadata, apply_prefill_as_decode_mask
+from vllm_ascend.attention.utils import (
+    AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
+    iter_pcp_segment_ranges,
+)
 from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
@@ -103,17 +107,36 @@ PREFIXES = {
 }
 
 
+def test_pcp_segment_ranges_match_across_layouts():
+    starts = np.array([0, 8, 20])
+    relative = [(0, 2, 3), (1, 1, 2), (1, 9, 3)]
+    expected = [(0, 2, 0, 3), (1, 9, 3, 2), (1, 17, 5, 3)]
+    absolute = [
+        SimpleNamespace(
+            global_batch_req_idx=req,
+            global_batch_slice=slice(start, start + length),
+            rank_local_batch_slice=slice(local, local + length),
+            num_tokens=length,
+        )
+        for req, start, local, length in expected
+    ]
+    assert list(iter_pcp_segment_ranges(relative, starts)) == expected
+    assert list(iter_pcp_segment_ranges(absolute, starts)) == expected
+    assert list(iter_pcp_segment_ranges([], starts)) == []
+
+
 def _rank_segments(batch, world, *, decode_sharded=False, dcp=1):
     if batch.is_dummy:
         return None
     manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=decode_sharded, dcp_world_size=dcp)
     prefilling = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
-    _, counts = manager._build_batch_layout(
+    segments, counts = manager._build_batch_layout(
         batch.num_scheduled_tokens, batch.num_computed_tokens_np, prefilling, batch.query_start_loc_np
     )
-    segments = manager._segments_by_rank
-    assert segments is not None
-    assert [sum(s.num_tokens for s in rank) for rank in segments] == counts
+    assert manager._segments_by_rank is segments
+    assert [
+        sum(length for _, _, _, length in iter_pcp_segment_ranges(rank, batch.query_start_loc_np)) for rank in segments
+    ] == counts
     return segments
 
 

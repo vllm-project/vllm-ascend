@@ -318,6 +318,10 @@ mooncake_client --host=192.0.2.11 --port=50052 \
 
 === "PD Disaggregation Scenario"
 
+    !!! note
+
+        On A3 with HDK earlier than 26.1.0, disable pooling on Decode only. In `run_decode.sh`, set `KV_CONFIG` to the `MooncakeConnectorV1` object alone, without `AscendStoreConnector`. Keep `run_prefill.sh` unchanged and skip the `save_decode_cache` step below.
+
     Use `MultiConnector` to combine `MooncakeConnectorV1` for P-to-D KV transfer with `AscendStoreConnector` for external prefix caching.
 
     1. For A3 and 950PR&950DT Products Store/PD traffic separation, set `ASCEND_GLOBAL_RESOURCE_CONFIG` on both the prefill and decode nodes. The top-level resource configuration controls `MooncakeConnectorV1` PD traffic, and the `store` section controls `AscendStoreConnector` Mooncake Store traffic, so the two traffic classes do not compete on the same physical link.
@@ -1010,6 +1014,10 @@ Point `MMC_LOCAL_CONFIG_PATH` at the worker's `mmc-local.conf` in the launcher f
 In standalone mode, [start the providers](#Memcache-and-vLLM-Separated-Deployment) and wait for them to register capacity before launching vLLM.
 
 === "PD Disaggregation Scenario"
+
+    !!! note
+
+        On A3 with HDK earlier than 26.1.0, disable pooling on Decode only. In `run_decode.sh`, set `KV_CONFIG` to the `MooncakeConnectorV1` object alone, without `AscendStoreConnector`. Keep `run_prefill.sh` unchanged and leave standalone providers running. Count only Memcache participants in `world_size`.
 
     ##### run_prefill.sh / run_decode.sh
 

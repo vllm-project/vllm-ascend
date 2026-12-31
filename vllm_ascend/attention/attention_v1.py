@@ -938,6 +938,22 @@ class AscendAttentionBackendImpl(AttentionImpl):
             num_block = key.shape[0]
             key = key.view(num_block, block_size, -1)
             value = value.view(num_block, block_size, -1)
+        elif (
+            self.sliding_window is not None
+            and self.sinks is None
+            and key.ndim == value.ndim == 4
+            and key.shape[1] == value.shape[1] == 1
+            and key.dtype == value.dtype
+            and key.dtype in (torch.float16, torch.bfloat16)
+            and not key.is_contiguous()
+            and not value.is_contiguous()
+        ):
+            # MiniMax DSpark falls back from FA3 to FIA when use_batch_invariant=True.
+            # On A2/A3, CANN FIA rejects strided 4D HND views even when H == 1.
+            # Squeezing that singleton head preserves the data pointer and page stride.
+            # TODO: Remove when FIA accepts these views or is retired.
+            key = key.squeeze(1)
+            value = value.squeeze(1)
         return key, value, block_size
 
     def _get_fia_params(self, key: torch.Tensor, value: torch.Tensor, attn_metadata: AscendMetadata, kv_cache=None):
@@ -1006,7 +1022,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 attn_output, num_tokens = self.full_graph_fia(query, key, value, attn_metadata, output)
                 output[:num_tokens] = attn_output[:num_tokens]
                 return output
-        passed_value = value
         prefill_no_cache = attn_metadata.attn_state == AscendAttentionState.PrefillNoCache
         # `key is None` also holds for every layer in decode; a layer without its
         # own K/V only reads the shared cache when it runs prefill.
@@ -1123,7 +1138,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     and attn_metadata.num_prefills > 0
                 ):
                     return self._forward_fia_chunked_prefill_split(
-                        query, key, value, key, passed_value, block_size, block_table, attn_metadata, output
+                        query, key, value, block_size, block_table, attn_metadata, output
                     )
                 # Decode-only eager batches: every query token attends to all
                 # its cached keys, so causal masking is implicit. Skip the
@@ -1135,7 +1150,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 is_decode = (
                     attn_metadata.attn_state == AscendAttentionState.DecodeOnly and attn_metadata.max_query_len == 1
                 )
-                attn_output, _ = DeviceOperator.npu_fused_infer_attention_score(
+                attn_output, _ = torch_npu.npu_fused_infer_attention_score(
                     query=query,
                     key=key,
                     value=value,
@@ -1147,14 +1162,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                     actual_seq_lengths_kv=actual_seq_lengths_kv,
                     num_key_value_heads=self.num_kv_heads,
                     num_heads=self.num_heads,
-                    head_size=self.head_size,
                     scale=self.scale,
-                    key_cache=self.key_cache,
-                    value_cache=self.value_cache,
-                    current_key=key,
-                    current_value=passed_value,
-                    attn_metadata=attn_metadata,
-                    is_prefill_no_cache=prefill_no_cache and not reads_shared_kv,
                     sparse_mode=0 if is_decode else 3,
                 )
 
@@ -1167,8 +1175,6 @@ class AscendAttentionBackendImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        current_key: torch.Tensor,
-        current_value: torch.Tensor,
         block_size: int,
         block_table: torch.Tensor,
         attn_metadata: AscendMetadata,
@@ -1192,7 +1198,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # verification blocks as decodes too, and those multi-token
             # queries still need the causal mask (issue #16889, cf. #17948).
             decode_skips_mask = num_decode_tokens == num_decodes
-            decode_out, _ = DeviceOperator.npu_fused_infer_attention_score(
+            decode_out, _ = torch_npu.npu_fused_infer_attention_score(
                 query=query[:num_decode_tokens],
                 key=key,
                 value=value,
@@ -1205,14 +1211,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_lengths_kv=seq_lens_list[:num_decodes],
                 num_key_value_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
-                head_size=self.head_size,
                 scale=self.scale,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                current_key=key,
-                current_value=value,
-                attn_metadata=attn_metadata,
-                is_prefill_no_cache=False,
                 sparse_mode=0 if decode_skips_mask else 3,
             )
             output[:num_decode_tokens] = decode_out.view(num_decode_tokens, self.num_heads, self.head_size)
@@ -1223,7 +1222,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             prefill_seq_qlen = [
                 actual_seq_qlen[i] - num_decode_tokens for i in range(num_decodes, len(actual_seq_qlen))
             ]
-            prefill_out, _ = DeviceOperator.npu_fused_infer_attention_score(
+            prefill_out, _ = torch_npu.npu_fused_infer_attention_score(
                 query=query[num_decode_tokens:num_tokens],
                 key=key,
                 value=value,
@@ -1235,14 +1234,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 actual_seq_lengths_kv=seq_lens_list[num_decodes:],
                 num_key_value_heads=self.num_kv_heads,
                 num_heads=self.num_heads,
-                head_size=self.head_size,
                 scale=self.scale,
-                key_cache=self.key_cache,
-                value_cache=self.value_cache,
-                current_key=key,
-                current_value=value,
-                attn_metadata=attn_metadata,
-                is_prefill_no_cache=False,
                 sparse_mode=3,
             )
             n_prefill = num_tokens - num_decode_tokens
@@ -1428,7 +1420,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             if (
                 attn_metadata.attn_state == AscendAttentionState.DecodeOnly
                 and self.sliding_window is None
-                and using_paged_attention(num_tokens, self.vllm_config, self.head_size)
+                and using_paged_attention(num_tokens, self.vllm_config)
             ):
                 output = self.forward_paged_attention(query, attn_metadata, output)
             else:

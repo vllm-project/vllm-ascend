@@ -113,6 +113,59 @@ to HiSparse over HCCS.
 AccOffload extension. If it is missing, source the CANN environment and run
 `mfcli kernel install --soc-version A3`.
 
+#### A5 local URMA prefetch
+
+- `MF_HYBM_URMA_CHANNEL_NUM` sets the number of URMA transfer channels per peer.
+  Set it to `6` in the launch script. This setting alone does not enable prefetch.
+  For P/D deployments using `device_urma`, set the same channel count on both Prefill and Decode.
+- `enable_hisparse_urma_prefetch` controls whether HiSparse prefetches missing KV
+  rows from host memory to the local NPU for follower layers. It defaults to
+  `false`. To enable it, set it to `true` in `HiSparseConnector.kv_connector_extra_config`
+  under `--kv-transfer-config`.
+
+This example shows how to enable URMA prefetch for colocated serving.
+Set the parallelism and adjust `host_pool_gib` for your model and concurrency.
+
+```bash
+export MF_HYBM_URMA_CHANNEL_NUM=6
+
+vllm serve "$MODEL_PATH" \
+  --block-size 128 \
+  --kv-cache-dtype fp8 \
+  --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}' \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --kv-transfer-config '{
+    "kv_connector": "HiSparseConnector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "host_pool_gib": 56,
+      "enable_hisparse_urma_prefetch": true
+    }
+  }'
+```
+
+**Requirements**
+
+Enable HiSparse on Ascend 950 with an SFA model such as GLM-5.2, FP8 C8 KV rows
+(656 bytes) and at least one target index group with one leader and three followers.
+[Reserve static huge pages](#reserve-static-huge-pages-on-a5-950pr-and-950dt) for all local HiSparse host pools.
+
+| Component | Version and requirements |
+| --- | --- |
+| Host kernel | [openEuler 24.03 LTS SP3 aarch64 packages](https://repo.openeuler.org/openEuler-24.03-LTS-SP3/update/aarch64/Packages/), kernel `6.6.0-145.3.43.174.oe2403sp3.aarch64` or later. |
+
+**Limitations**
+
+- Use `FULL_DECODE_ONLY` or `FULL_AND_PIECEWISE` with `--enforce-eager` off.
+- URMA prefetch requires a private host pool per worker. For colocated serving
+  with TP > 1, omit `transfer_backend` from the standalone `HiSparseConnector`.
+- In **P/D** deployments, enable URMA prefetch only on Decode with `TP=PP=PCP=DCP=1`.
+  Set `transfer_backend=memfabric` on both `MooncakeConnectorV2` endpoints.
+- Prefill, mixed batches, decode batches over 1,024 tokens (including speculative
+  tokens) and ineligible index groups use the standard path.
+- Unsupported configurations or prefetch initialization failures prevent startup.
+  Failed URMA copies during graph replay cannot fall back to AIV gather.
+
 ### Colocated Prefill and Decode
 
 Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The C8
@@ -201,8 +254,8 @@ MemCache protocol and other requirements.
 }
 ```
 
-Omit `transfer_backend` from the HiSparse child to use native ACL registration
-for a private pool.
+For native ACL registration with a private pool, keep URMA prefetch off and
+omit `transfer_backend` from the HiSparse child.
 See [Monitoring AscendStore prefix reuse](#monitoring-ascendstore-prefix-reuse)
 for the metrics to check after startup.
 
@@ -229,7 +282,8 @@ checks its local CPU offload cache before requesting a remote prefill transfer.
 
 On Ascend 950, enable prefix caching and use the colocated configuration
 above with `backend=mooncake` and `load_async=true` on the AscendStore child.
-Omit `transfer_backend` on the HiSparse child for native ACL registration.
+For native ACL registration, keep URMA prefetch off and omit
+`transfer_backend` on the HiSparse child.
 Follow the [Mooncake setup](kv_cache_pool_ascend_store.md#scenario-1-mooncake-backend)
 to set `MOONCAKE_CONFIG_PATH` and `protocol=ascend`. Disable SSD offload,
 SSD prefetch and sleep mode. Leave `ASCEND_ENABLE_USE_FABRIC_MEM` unset.
@@ -518,6 +572,7 @@ export MC_TENT_CONF='{"transports":{"memfabric":{"enable":true}},"policy":[{"nam
 | `hisparse_config.auto_total_host_mem_gib` | Total host memory budget in GiB for automatic HiSparse configuration (`HiSparseConnector` + `OffloadingConnector` for Indexer under prefix caching). For MLA with private host pools, this budget covers HiSparse and the Indexer **per rank** (with TP=8 on one node, setting `64` GiB can consume close to `512` GiB of host memory). Users of A3 HDK 25.5.1 (which needs `"transfer_backend":"memfabric"`) or `AscendStoreConnector` must use explicit `--kv-transfer-config`. |
 | `eager_host_mirror` | Keep `true` for this foundation; Core maintains the Host KV mirror. |
 | `host_pool_gib` | Host pool size in GiB. With PCP > 1, budget this amount per worker for the planned context lengths and concurrency. |
+| `enable_hisparse_urma_prefetch` (`HiSparseConnector`) | Enables [A5 local URMA prefetch](#a5-local-urma-prefetch). Defaults to `false`. |
 | `device_buffer_size` | Per-request Hot capacity in KV rows. It must hold the deduplicated union of rows selected during speculative verification and fit the resolver's on-chip UB budget. |
 | `kv_cache_dtype` / `indexer_kv_dtype` | Select Main and Indexer KV formats independently from model-weight quantization. |
 | `use_layerwise` (`MooncakeConnectorV2`) | Set in `kv_connector_extra_config` on both Prefill and Decode. With `false` (default), Decode pulls KV from Prefill. With `true`, Prefill pushes each layer's KV to Decode as it becomes ready. |

@@ -720,23 +720,30 @@ def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg,
 
 
 @pytest.mark.parametrize(
-    ("no_lora", "expected_quant_mode", "expect_dynamic_scale"),
-    [(False, -1, False), (True, 1, True)],
+    ("quant_type", "has_ctx", "no_lora", "expected_quant_mode", "expect_dynamic_scale"),
+    [
+        (QuantType.W8A8, True, False, -1, False),
+        (QuantType.W8A8, True, True, -1, False),
+        (QuantType.W4A8, True, True, -1, False),
+        (QuantType.W8A8, False, True, 1, True),
+    ],
 )
 def test_allgather_w8a8_lora_controls_dispatch_quantization(
+    quant_type,
+    has_ctx,
     no_lora,
     expected_quant_mode,
     expect_dynamic_scale,
 ):
     dispatcher = TokenDispatcherWithAllGather(top_k=1, num_experts=2)
-    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)))
+    dispatcher.set_lora_context(MagicMock(punica_wrapper=MagicMock(no_lora=no_lora)) if has_ctx else None)
     hidden_states = torch.randn(2, 4, dtype=torch.bfloat16)
     returned_scale = torch.randn(2)
     token_dispatch_input = build_token_dispatch_input_fixture(
         hidden_states=hidden_states,
         topk_weights=torch.ones(2, 1),
         topk_ids=torch.tensor([[0], [1]], dtype=torch.int32),
-        quant_type=QuantType.W8A8,
+        quant_type=quant_type,
     )
     init_routing_output = (
         hidden_states,

@@ -18,6 +18,14 @@ from importlib import import_module
 
 import torch
 
+_CANN_MQSMLA_PACKED_QUANT_MODE = 4
+_DSV41_ROPE_HEAD_DIM = 64
+_CANN_MQSMLA_REQUIREMENT = (
+    "DeepSeek V4.1 packed mixed FP8/FP4 sparse MLA on Ascend A5 requires a CANN weekly "
+    "with the cann_ops_transformer mixed_quant_sparse_flash_mla quant_mode=4 route and "
+    "its metadata operator; please upgrade CANN."
+)
+
 
 @cache
 def _get_dsl_ops(name: str):
@@ -26,6 +34,26 @@ def _get_dsl_ops(name: str):
     compute = import_module(f"ops.{name}{suffix}")
     metadata = import_module(f"ops.{name}_metadata{suffix}")
     return getattr(compute, name), getattr(metadata, f"{name}_metadata")
+
+
+@cache
+def _get_cann_mqsmla_op():
+    """Load the CANN mixed FP8/FP4 dispatcher (its quant_mode=4 route)."""
+    try:
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla.default
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
+
+
+@cache
+def _get_cann_mqsmla_metadata_op():
+    """Load the CANN metadata operator for the packaged task table."""
+    try:
+        import_module("cann_ops_transformer")
+        return torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla_metadata.default
+    except (ImportError, AttributeError, RuntimeError) as exc:
+        raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
 
 
 @cache
@@ -436,7 +464,8 @@ torch.library.define(
     "vllm_ascend::mixed_quant_sparse_flash_mla_metadata",
     "(Tensor ori_topk_length, Tensor cmp_topk_length, *, Tensor? cu_seqlens_q=None, Tensor? seqused_q=None, "
     "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, int? batch_size=None, int? max_seqlen_q=None, "
-    "int? max_seqlen_ori_kv=None, int? max_seqlen_cmp_kv=None, int num_heads_q, int num_heads_kv, int "
+    "int? max_seqlen_ori_kv=None, int? max_seqlen_cmp_kv=None, int? ori_topk=None, int? cmp_topk=None, "
+    "int num_heads_q, int num_heads_kv, int "
     'head_dim, int quant_mode, str layout_q="TND", str layout_kv="PA_BBND", bool has_ori_kv=True, bool '
     "has_cmp_kv=True) -> Tensor",
 )
@@ -466,6 +495,8 @@ def _mixed_quant_sparse_flash_mla_metadata_fake(
     max_seqlen_q: int | None = None,
     max_seqlen_ori_kv: int | None = None,
     max_seqlen_cmp_kv: int | None = None,
+    ori_topk: int | None = None,
+    cmp_topk: int | None = None,
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
@@ -516,7 +547,6 @@ def _mixed_quant_sparse_flash_mla_fake(
     return (attn_out, softmax_lse)
 
 
-@torch.library.impl("vllm_ascend::mixed_quant_sparse_flash_mla_metadata", "CompositeExplicitAutograd")
 def _mixed_quant_sparse_flash_mla_metadata_impl(
     ori_topk_length: torch.Tensor,
     cmp_topk_length: torch.Tensor,
@@ -529,6 +559,8 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     max_seqlen_q: int | None = None,
     max_seqlen_ori_kv: int | None = None,
     max_seqlen_cmp_kv: int | None = None,
+    ori_topk: int | None = None,
+    cmp_topk: int | None = None,
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
@@ -538,12 +570,15 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     has_ori_kv: bool = True,
     has_cmp_kv: bool = True,
 ):
-    """Generate the core task table through the external operator package."""
-    _, dsl_metadata = _get_dsl_ops("mixed_quant_sparse_flash_mla")
-
-    return dsl_metadata(
-        ori_topk_length,
-        cmp_topk_length,
+    """Generate the core task table through the CANN metadata operator."""
+    metadata_op = _get_cann_mqsmla_metadata_op()
+    return metadata_op(
+        num_heads_q,
+        num_heads_kv,
+        head_dim,
+        quant_mode,
+        ori_topk_length=ori_topk_length,
+        cmp_topk_length=cmp_topk_length,
         cu_seqlens_q=cu_seqlens_q,
         seqused_q=seqused_q,
         seqused_ori_kv=seqused_ori_kv,
@@ -552,15 +587,20 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
         max_seqlen_q=max_seqlen_q,
         max_seqlen_ori_kv=max_seqlen_ori_kv,
         max_seqlen_cmp_kv=max_seqlen_cmp_kv,
-        num_heads_q=num_heads_q,
-        num_heads_kv=num_heads_kv,
-        head_dim=head_dim,
-        quant_mode=quant_mode,
+        ori_topk=ori_topk,
+        cmp_topk=cmp_topk,
         layout_q=layout_q,
         layout_kv=layout_kv,
         has_ori_kv=has_ori_kv,
         has_cmp_kv=has_cmp_kv,
     )
+
+
+torch.library.impl(
+    "vllm_ascend::mixed_quant_sparse_flash_mla_metadata",
+    "CompositeExplicitAutograd",
+    _mixed_quant_sparse_flash_mla_metadata_impl,
+)
 
 
 def _mixed_quant_sparse_flash_mla_impl(
@@ -586,59 +626,38 @@ def _mixed_quant_sparse_flash_mla_impl(
     layout_kv="PA_BBND",
     return_softmax_lse=False,
 ):
-    """Allocate outputs and pass the original inputs to the external DSL."""
-    dsl_attention, _ = _get_dsl_ops("mixed_quant_sparse_flash_mla")
-
-    attn_out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-    lse_shape: tuple[int, ...]
-    if return_softmax_lse:
-        n2 = ori_kv.shape[2]
-        if layout_q == "TND":
-            lse_shape = (n2, q.shape[0], q.shape[1] // n2)
-        else:
-            lse_shape = (q.shape[0], n2, q.shape[1], q.shape[2] // n2)
-    else:
-        lse_shape = (0,)
-    softmax_lse = torch.empty(lse_shape, dtype=torch.float32, device=q.device)
-    dsl_attention(
-        q,
-        ori_kv=ori_kv,
-        cmp_kv=cmp_kv,
-        ori_sparse_indices=ori_sparse_indices,
-        cmp_sparse_indices=cmp_sparse_indices,
-        ori_block_table=ori_block_table,
-        cmp_block_table=cmp_block_table,
-        cu_seqlens_q=cu_seqlens_q,
-        seqused_q=seqused_q,
-        seqused_ori_kv=seqused_ori_kv,
-        seqused_cmp_kv=seqused_cmp_kv,
-        ori_topk_length=ori_topk_length,
-        cmp_topk_length=cmp_topk_length,
-        sinks=sinks,
-        metadata=metadata,
-        quant_mode=quant_mode,
-        softmax_scale=softmax_scale,
-        layout_q=layout_q,
-        layout_kv=layout_kv,
-        return_softmax_lse=return_softmax_lse,
-        out=attn_out,
-        lse=softmax_lse,
-    )
-    # Temporary workaround for eager execution. CannBotDSL records these
-    # temporaries on the submission stream. Retire those uses after a device
-    # event so the allocator can reuse the buffers without synchronizing the
-    # host. Graph capture retains the buffer lifetimes.
-    # TODO(lihefei): Remove this workaround once CannBotDSL manages eager
-    # buffer lifetimes without caller-side cleanup.
-    if not torch.npu.is_current_stream_capturing():
-        from torch_npu.npu.utils import _erase_stream
-
-        stream = torch.npu.current_stream(q.device)
-        submitted = stream.record_event()
-        stream.wait_event(submitted)
-        _erase_stream(q, stream)
-        _erase_stream(attn_out, stream)
-    return (attn_out, softmax_lse)
+    """Run the mixed FP8/FP4 kernel through the CANN quant_mode=4 DSL route."""
+    cann_attention = _get_cann_mqsmla_op()
+    dispatcher_quant_mode = _CANN_MQSMLA_PACKED_QUANT_MODE if quant_mode == 1 else quant_mode
+    try:
+        return cann_attention(
+            q,
+            dispatcher_quant_mode,
+            ori_kv=ori_kv,
+            cmp_kv=cmp_kv,
+            ori_sparse_indices=ori_sparse_indices,
+            cmp_sparse_indices=cmp_sparse_indices,
+            ori_block_table=ori_block_table,
+            cmp_block_table=cmp_block_table,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_q=seqused_q,
+            seqused_ori_kv=seqused_ori_kv,
+            seqused_cmp_kv=seqused_cmp_kv,
+            ori_topk_length=ori_topk_length,
+            cmp_topk_length=cmp_topk_length,
+            sinks=sinks,
+            metadata=metadata,
+            rope_head_dim=_DSV41_ROPE_HEAD_DIM,
+            softmax_scale=softmax_scale,
+            layout_q=layout_q,
+            layout_kv=layout_kv,
+            return_softmax_lse=return_softmax_lse,
+        )
+    except RuntimeError as exc:
+        message = str(exc)
+        if "quant_mode" in message or "544" in message or "608" in message:
+            raise RuntimeError(_CANN_MQSMLA_REQUIREMENT) from exc
+        raise
 
 
 torch.library.impl("vllm_ascend::mixed_quant_sparse_flash_mla", "PrivateUse1", _mixed_quant_sparse_flash_mla_impl)
