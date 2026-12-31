@@ -973,7 +973,7 @@ def test_sample_num_sampled_independent_across_steps(pool_size: int) -> None:
     )
     # Fill the pool, then reuse every slot twice. Only the oldest copy has
     # completed when the pool is full; keep both views of all pending copies.
-    pending = []
+    pending: list[tuple[torch.Tensor, torch.Tensor, int]] = []
     for step in range(3 * pool_size):
         if len(pending) == pool_size:
             pending.pop(0)
