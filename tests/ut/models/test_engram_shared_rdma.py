@@ -64,7 +64,7 @@ def test_gathered_layer_slice_preserves_row_stride(rdma, remote):
     cls = next(
         node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "AscendParallelEngramEmbedding"
     )
-    methods = [
+    methods: list[ast.stmt] = [
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name in {"embed_gathered", "gather_rows"}

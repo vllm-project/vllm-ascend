@@ -23,7 +23,6 @@ import numpy as np
 import numpy.typing as npt
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.model_executor.models.utils import resolve_language_model
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -77,7 +76,7 @@ class EngramModelState(AscendModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
-        self.engram_model = resolve_language_model(model).model
+        self.engram_model = getattr(model, "language_model", model).model
         self._replay_start_np: npt.NDArray[np.int32] = np.zeros(self.max_num_reqs, dtype=np.int32)
         # PCP represents each prefill's front/back chunks as separate local
         # requests. Both replay and lookback use that local layout.

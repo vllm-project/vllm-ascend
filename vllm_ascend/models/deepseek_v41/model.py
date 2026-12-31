@@ -1922,6 +1922,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def _prepare_engram(self, input_ids, positions, lookback_token_ids, pcp_query_start_loc=None):
         """Hash the local token stream once, before sequence parallel sharding."""
+        assert self.engram_hash is not None
         context = get_forward_context()
         metadata = context.attn_metadata
         if isinstance(metadata, list):
