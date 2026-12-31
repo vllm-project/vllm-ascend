@@ -1,31 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Startup-load reference and live-update equivalence checks."""
+"""Compare each live weight update with an independent startup load."""
 
 import base64
 import hashlib
 import json
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ExitStack
+from copy import copy
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
 from PIL import Image
-from vllm.distributed.weight_transfer.base import WeightSource
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.rlhf.common import post_control, rlhf_server, wait_for_free_device_memory
 from tests.e2e.common.rlhf.weight_transfer.case import WeightUpdateModelCase
 from tests.e2e.common.rlhf.weight_transfer.weight_source import (
-    FIXED_WEIGHT_SEED,
+    SyntheticWeightSource,
     dummy_startup_config,
     fixed_startup_checkpoint,
 )
 
-UPDATE_ROUNDS = 2
+if TYPE_CHECKING:
+    from tests.e2e.conftest import RemoteOpenAIServer
+
+GenerationSignature: TypeAlias = list[tuple[str, tuple[float, ...]]]
+TargetTransferContext: TypeAlias = Callable[
+    ["RemoteOpenAIServer", tuple[int, ...]], AbstractContextManager[Callable[[], None]]
+]
+
 WORKER_EXTENSION_ARGS = (
     "--worker-extension-cls",
     "tests.e2e.common.rlhf.weight_transfer.reference_check.WeightUpdateTestWorkerExtension",
@@ -133,15 +140,15 @@ def reference_serve_args(
     ]
 
 
-# Reuse a startup reference only for the same model, memory, TP, logical device
+# Reuse a startup reference only for the same case, quantization, seed, memory, TP, logical device
 # and effective child-server environment. Transport and packing do not affect it.
 _REFERENCE_SIGNATURES: dict[
-    tuple[str, tuple[str, ...], int, float, int, int, tuple[tuple[str, str], ...]], list[tuple[str, tuple[float, ...]]]
+    tuple[str, tuple[str, ...], int, float, int, int, tuple[tuple[str, str], ...]], GenerationSignature
 ] = {}
 
 
 def reference_signature(
-    source: WeightSource,
+    source: SyntheticWeightSource,
     case: WeightUpdateModelCase,
     *,
     port: int,
@@ -149,9 +156,8 @@ def reference_signature(
     tensor_parallel_size: int,
     device_index: int,
     env_dict: dict[str, str] | None = None,
-    payload_seed: int = FIXED_WEIGHT_SEED,
     server_host: str = "127.0.0.1",
-) -> list[tuple[str, tuple[float, ...]]]:
+) -> GenerationSignature:
     """Signature of a server that loaded the payload at normal startup.
 
     This is the correctness oracle and it never runs the live-update path, so a
@@ -163,7 +169,7 @@ def reference_signature(
     cache_key = (
         case.id,
         case.quantized_modules,
-        payload_seed,
+        source.seed,
         gpu_memory_utilization,
         tensor_parallel_size,
         device_index,
@@ -222,7 +228,7 @@ IMAGE_DATA_URL = _quadrant_png_data_url()
 
 def generation_signature(
     client, model: str, *, prompts: tuple[str | tuple[int, ...], ...], image_prompt: bool = False
-) -> list[tuple[str, tuple[float, ...]]]:
+) -> GenerationSignature:
     """Capture deterministic text and logprobs for exact reload comparison.
 
     ``image_prompt`` appends one chat request carrying an image for multimodal
@@ -268,32 +274,46 @@ def generation_signature(
     return signature
 
 
-@contextmanager
-def weight_transfer_servers(
-    source: WeightSource,
+def run_target_weight_transfer(
+    source: SyntheticWeightSource,
     case: WeightUpdateModelCase,
     *,
     backend: str,
+    packed: bool,
+    reload_mode: str,
+    update_sequence: tuple[int, ...],
     tensor_parallel_size: int,
     device_index: int,
     gpu_memory_utilization: float,
     env_dict: dict[str, str],
-):
-    """Load W independently, then start the dummy lane under identical settings.
+    transfer_context: TargetTransferContext,
+    check_graph_reuse: bool = False,
+    snapshot_method: str | None = None,
+) -> None:
+    """Use seed offsets to select each update and its independent cold-load reference."""
+    if not update_sequence:
+        raise ValueError("A target transaction requires at least one update")
+    seeds = tuple(source.seed + offset for offset in update_sequence)
+    lane = f"{case.id}: {backend} packed={packed} reload={reload_mode}"
 
-    The reference server must release every TP device before the live-update
-    server starts. Both use the case's environment and the same generated W.
-    """
-    reference = reference_signature(
-        source,
-        case,
-        payload_seed=getattr(source, "seed", FIXED_WEIGHT_SEED),
-        port=get_open_port(),
-        gpu_memory_utilization=gpu_memory_utilization,
-        tensor_parallel_size=tensor_parallel_size,
-        device_index=device_index,
-        env_dict=env_dict,
-    )
+    # Load B before A as in the original two-payload lanes. A/B/A reuses the first A reference.
+    references: dict[int, GenerationSignature] = {}
+    cold_source = copy(source)
+    for seed in reversed(dict.fromkeys(seeds)):
+        cold_source.seed = seed
+        expected = reference_signature(
+            cold_source,
+            case,
+            port=get_open_port(),
+            gpu_memory_utilization=gpu_memory_utilization,
+            tensor_parallel_size=tensor_parallel_size,
+            device_index=device_index,
+            env_dict=env_dict,
+        )
+        assert expected not in references.values(), f"{lane}: cold seed {seed} matches another payload"
+        references[seed] = expected
+
+    # All cold servers must release their TP devices before the live server starts.
     for rank in range(tensor_parallel_size):
         wait_for_free_device_memory(device_index + rank, gpu_memory_utilization)
     port = get_open_port()
@@ -313,42 +333,40 @@ def weight_transfer_servers(
             env_dict=env_dict,
         ) as server,
     ):
-        # Dummy quantized scales are uninitialized; compare outputs after weights arrive.
-        dummy = None
+        client = server.get_client()
+
+        def observe() -> GenerationSignature:
+            return generation_signature(client, case.model, prompts=case.prompts, image_prompt=case.image_prompt)
+
+        # Quantized scales are uninitialized until the first transfer.
         if config_dir is None:
-            dummy = generation_signature(
-                server.get_client(), case.model, prompts=case.prompts, image_prompt=case.image_prompt
-            )
-        yield server, reference, dummy
+            dummy = observe()
+            assert dummy != references[seeds[0]], f"{lane}: dummy matches cold seed {seeds[0]}"
+        with transfer_context(server, seeds) as send_update, ExitStack() as cleanup:
+            if check_graph_reuse:
+                previous = _worker_results(server, "start_graph_execution_capture", tensor_parallel_size)
+                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", tensor_parallel_size)
+            if snapshot_method is not None:
+                initial_snapshot = _worker_results(server, snapshot_method, tensor_parallel_size)
 
-
-def assert_weight_update_matches_reference(
-    dummy_signature, reference_signature, updated_signatures, case: WeightUpdateModelCase, *, second_reference=None
-) -> None:
-    """Compare every live update against independent startup loading.
-
-    When available, dummy output must differ from the reference. The first
-    update proves that transfer takes effect; repeated reload checks that
-    layerwise reload and graph-captured storage preserve the same behavior.
-    Comparing updates only to each other could hide consistently wrong loads.
-    """
-    # Quantized dummy weights have no valid scales until the first transfer.
-    if dummy_signature is not None:
-        assert dummy_signature != reference_signature, (
-            f"{case.id}: a dummy-loaded model already matches a normally loaded one; "
-            "the reference cannot observe the payload"
-        )
-    assert len(updated_signatures) == UPDATE_ROUNDS, (
-        f"{case.id}: expected {UPDATE_ROUNDS} updates, got {len(updated_signatures)}"
-    )
-    if second_reference is None:
-        second_reference = reference_signature
-    else:
-        assert second_reference != reference_signature, f"{case.id}: the two payloads must produce distinct outputs"
-
-    first, second = updated_signatures
-    assert first == reference_signature, f"{case.id}: first update differs from its cold start"
-    assert second == second_reference, f"{case.id}: second update differs from its cold start"
+            for update_round, seed in enumerate(seeds, start=1):
+                source.seed = seed
+                context = f"{lane} round={update_round} seed={seed}"
+                print(f"[trainer] {context}", flush=True)
+                post_control(server, "pause")
+                send_update()
+                actual = observe()
+                assert actual == references[seed], f"{context}: live inference differs from cold loading"
+                if check_graph_reuse:
+                    current = _worker_results(server, "snapshot_graph_execution", tensor_parallel_size)
+                    assert_graph_execution_reused(
+                        previous, current, tensor_parallel_size=tensor_parallel_size, roles=("target",)
+                    )
+                    previous = current
+                if snapshot_method is not None:
+                    assert _worker_results(server, snapshot_method, tensor_parallel_size) == initial_snapshot, (
+                        f"{case.id}: {snapshot_method} changed at round {update_round}"
+                    )
 
 
 def _worker_results(server, method: str, tensor_parallel_size: int) -> list[Any]:
