@@ -179,7 +179,7 @@ Installation Verification:
 After starting the container, run the following command to verify the installation:
 
 ```bash
-docker ps | grep vllm-ascend-env
+docker ps | grep vllm-ascend
 ```
 
 Expected result: The container is listed with status Up. You can also verify the vllm-ascend version inside the container:
