@@ -60,6 +60,7 @@ from .parallel import (
     get_engram_dp_size,
 )
 from .shared_pool import rollback_shared_engram
+from .ssd import EngramSsdPool
 
 if TYPE_CHECKING:
     from .shared_host import HostTableSlice
@@ -133,7 +134,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         shared_pool_key: str | None = None,
         checkpoint_layer_id: int | None = None,
         dummy: bool = False,
-        offload_pool: "EngramOffloadPool | None" = None,
+        offload_pool: "EngramOffloadPool | EngramSsdPool | None" = None,
         shared_pool_timeout: int | None = None,
         deep_ep_offload: bool = False,
     ) -> None:
@@ -269,7 +270,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
         self.storage_start_idx, self.storage_end_idx = (
             offload_pool.owner_range(layer_hash_index)
-            if offload_pool is not None
+            if offload_pool is not None and not isinstance(offload_pool, EngramSsdPool)
             else (self.vocab_start_idx, self.vocab_end_idx)
         )
         weight, scales = self._allocate_weights()
@@ -289,7 +290,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 for param, value in ((self.weight, 0), (self.weight_scale_inv, scale_one)):
                     if param is not None:
                         set_weight_attrs(param, {"dummy_weight_value": value, SKIP_DUMMY_INIT_ATTR: skip_dummy_init})
-            if cpu_offload and remote_reader is None:
+            if cpu_offload and remote_reader is None and not isinstance(offload_pool, EngramSsdPool):
                 logger.info(
                     "Engram table offloaded to %s host memory: %d rows x %d, %.2f GiB per rank",
                     "DeepEP staging" if deep_ep_offload else ("VMM-mapped" if self.local_vmm else "registered"),
@@ -334,6 +335,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self._offload_pool is not None:
+            if isinstance(self._offload_pool, EngramSsdPool):
+                # Keep loader callbacks without allocating a host copy of the table.
+                return (
+                    torch.empty((0, self.dim), dtype=self.storage_dtype, device="cpu"),
+                    torch.empty((0, self.dim // self.block_size), dtype=self.scale_dtype, device="cpu"),
+                )
             return self._offload_pool.weights(self.layer_hash_index)
         codes_shape = (self.part_num_embeddings, self.dim)
         scales_shape = (self.part_num_embeddings, self.dim // self.block_size)
@@ -641,6 +648,18 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 raise ValueError("Shared Engram checkpoint key mismatch")
             return  # The external owner has already loaded and published these rows.
         if self._offload_pool is not None:
+            if isinstance(self._offload_pool, EngramSsdPool):
+                root = Path(model_path)
+                self._offload_pool.load_scales(
+                    self.layer_hash_index,
+                    root,
+                    key,
+                    self._checkpoint_index(root, key),
+                    self.vocab_start_idx,
+                    self.vocab_end_idx,
+                    chunk_rows,
+                )
+                return
             error = None
             try:
                 self._load_into_storage(model_path, key, chunk_rows)

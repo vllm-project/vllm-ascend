@@ -1,0 +1,7 @@
+pr: 26164
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users on Ascend 950 can keep Engram codes on a local SSD
+      through MemFabric and MFlashKV. Set `engram_config.ssd` in
+      `--additional-config` to use preloaded tables and one endpoint per TP rank.
