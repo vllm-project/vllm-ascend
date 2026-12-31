@@ -641,10 +641,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         raw_model = getattr(self, "model", None)
         raw_model = getattr(raw_model, "original_model", raw_model)
         predictor = getattr(raw_model, "model", None)
-        if (
-            type(predictor).__name__ != "Glm5NextMultiTokenPredictor"
-            or getattr(predictor, "num_mtp_layers", 0) != 1
-        ):
+        if type(predictor).__name__ != "Glm5NextMultiTokenPredictor" or getattr(predictor, "num_mtp_layers", 0) != 1:
             return None
         layers = getattr(predictor, "_mtp_layers", None)
         if not layers or not hasattr(layers[0], "post_attn_prune_context"):
