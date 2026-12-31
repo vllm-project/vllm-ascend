@@ -1,20 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kimi TileLang Verify accuracy, records and ACLGraph execution contracts."""
+"""TileLang KDA Verify and Commit accuracy, records and ACL Graph replay."""
 
+from importlib import import_module
 from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
+import torch.nn.functional as F
 import torch_npu  # noqa: F401
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager, reset_workspace_manager
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.models.glm5next import kda
+from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
 from vllm_ascend.ops.tilelang import HAS_TILELANG
+from vllm_ascend.ops.tilelang.kda import verify as glm_verify
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as kda_verify
+from vllm_ascend.ops.triton.kda import recoverssm
 
 pytestmark = [
     pytest.mark.skipif(not (HAS_TILELANG and is_950()), reason="requires TileLang on Ascend 950"),
@@ -264,3 +271,185 @@ def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeyp
     fallback.assert_called_once()
     assert fallback.call_args.args[4] is case.call["raw_beta"]
     graph.reset()
+
+
+@pytest.mark.parametrize("align", [False, True])
+@torch.inference_mode()
+def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
+    # The upstream record allocator imports FLA, which can initialize a device.
+    from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+
+    device = torch.device("npu", 0)
+    generator = torch.Generator().manual_seed(42)
+    heads, dim, window = 16, 128, 6
+    # On 32 Cube cores, 12 rows give each core three head pairs, crossing request boundaries.
+    lengths = (6, 1, 4, 3, 2, 5, 6, 1, 3, 6, 2, 0)
+    accepted = (2, 1, 3, 1, 2, 4, 6, 1, 2, 5, 1, 1)
+    capacity = len(lengths)
+    channels = 3 * heads * dim
+
+    def sample(*shape):
+        return (torch.randint(-4, 5, shape, generator=generator) / 8).bfloat16()
+
+    history = sample(capacity + 1, window + 2, channels)
+    state = sample(capacity + 1, heads, dim, dim).float() / 8
+    conv, checkpoint = history.to(device), state.to(device)
+    weight = sample(4, channels)
+    norm_weight = sample(dim)
+    norm = SimpleNamespace(weight=norm_weight.to(device), eps=1e-5, activation="sigmoid", bias=None)
+    layer = SimpleNamespace(
+        _conv_state_dim_first=is_conv_state_dim_first(),
+        kv_cache=(conv.transpose(1, 2) if is_conv_state_dim_first() else conv, checkpoint),
+        recoverssm_records=AscendKDARecords.allocate(
+            capacity, heads, window, dim, torch.bfloat16, device, verify_dtype=torch.float32
+        ),
+        kda_lower_bound=-5.0,
+        A_log=torch.zeros(heads, dtype=torch.float32, device=device),
+        dt_bias=torch.zeros(heads * dim, dtype=torch.float32, device=device),
+        _merged_conv_weight=weight.to(device),
+        o_norm=norm,
+    )
+    layer.local_num_heads = heads
+    layer.get_state_dtype = lambda: (conv.dtype, checkpoint.dtype)
+    layer.kda_verify = glm_verify.GlmVerify.prepare(layer.recoverssm_records, checkpoint.dtype)
+    builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
+    builder.layer_names = ["kda"]
+    builder.kv_cache_spec = SimpleNamespace(block_size=8)
+    builder.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=capacity),
+        num_speculative_tokens=window - 1,
+        compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        cache_config=SimpleNamespace(enable_prefix_caching=align),
+    )
+    builder._commit_layers = builder.recoverssm_context = None
+    registry = JitWarmupRegistry(None)
+    with registry.activate():
+        kda.bind_kda_verify(layer)
+        builder._commit_kernels = builder._prepare_commit(builder.vllm_config, device)
+    jit_module = import_module("tilelang.jit")
+    compile_kernel = Mock(wraps=jit_module.compile)
+    monkeypatch.setattr(jit_module, "compile", compile_kernel)
+    registry.warmup()
+    assert compile_kernel.call_count == 6
+    context = builder._get_recoverssm_context()
+    assert context.tilelang is not None
+    monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock(side_effect=AssertionError("unexpected fallback")))
+    records = layer.recoverssm_records
+
+    def reference(page, span, count, destination):
+        raw = torch.cat((history[page, :3], x[span]))
+        filtered = (raw.unfold(0, 4, 1).float() * weight.T.float()).sum(-1)
+        qkv = F.silu(filtered).bfloat16().view(-1, 3, heads, dim)
+        q, k, v = qkv.float().unbind(1)
+        q, k = F.normalize(q, dim=-1) / dim**0.5, F.normalize(k, dim=-1)
+        expected = []
+        current = state[page]
+        for t, token in enumerate(range(span.start, span.stop)):
+            current = current * (layer.kda_lower_bound * forget[token].float().sigmoid()).exp()[:, None, :]
+            correction = beta[token].float().sigmoid()[:, None] * (v[t] - (current @ k[t, :, :, None]).squeeze(-1))
+            current = current + correction[:, :, None] * k[t, :, None, :]
+            expected.append((current @ q[t, :, :, None]).squeeze(-1))
+            if destination != page and t == 0:
+                state[page].copy_(current)
+                history[page, :3].copy_(raw[1:4])
+            if t + 1 == count:
+                state[destination].copy_(current)
+        history[destination, :3].copy_(raw[count : count + 3])
+        core = torch.stack(expected).bfloat16().float()
+        normalized = F.rms_norm(core, (dim,), norm_weight.float(), norm.eps)
+        expected_out = (normalized * gate[span].float().sigmoid()).bfloat16()
+        torch.testing.assert_close(out[0, span].cpu(), expected_out, rtol=2**-6, atol=2**-6)
+        return qkv
+
+    def run_step():
+        assert layer.kda_verify.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
+        context.commit(counts, indices, starts, **options)
+
+    for widths, prefix in ((lengths, accepted), ((1,), (1,))):
+        replay = len(widths) > 1
+        offsets = list(accumulate(widths, initial=0))
+        pages = [*range(capacity - 1, 0, -1), 0] if replay else [1]
+        tokens = capacity * window if replay else 1
+        packed = sample(tokens, channels + heads)
+        x, beta = packed.split((channels, heads), dim=1)
+        forget, gate = sample(tokens, heads, dim) - 2, sample(tokens, heads, dim)
+        packed_npu = packed.to(device)
+        x_npu, beta_npu = packed_npu.split((channels, heads), dim=1)
+        g, z = forget[None].to(device), gate.to(device)
+        out = torch.empty_like(g)
+        indices = torch.tensor(pages, dtype=torch.int32, device=device)
+        starts = torch.tensor(offsets, dtype=torch.int32, device=device)
+        counts = torch.tensor(prefix, dtype=torch.int32, device=device)
+        options = {}
+        if align:
+            # First row crosses after one token, second ends exactly on the boundary.
+            mapping = torch.arange(len(pages) - 1, -1, -1, dtype=torch.int32, device=device)
+            table = torch.stack((indices, indices), dim=1)
+            computed = torch.zeros_like(indices)
+            if replay:
+                table[0, 1] = capacity
+                computed[:2] = 7
+            options = dict(
+                request_indices=mapping,
+                block_table=table.flip(0),
+                num_computed_tokens=computed.flip(0),
+                mamba_block_size=builder.kv_cache_spec.block_size,
+            )
+        if replay:
+            if not align:
+                indices.copy_(torch.arange(1, capacity + 1, dtype=torch.int32, device=device))
+            starts.copy_(torch.arange(capacity + 1, dtype=torch.int32, device=device) * window)
+            counts.fill_(1)
+            packed_npu.zero_()
+            run_step()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                run_step()
+            conv.copy_(history)
+            checkpoint.copy_(state)
+            packed_npu.copy_(packed)
+            indices.copy_(torch.tensor(pages, dtype=torch.int32))
+            starts.copy_(torch.tensor(offsets, dtype=torch.int32))
+            counts.copy_(torch.tensor(prefix[::-1] if align else prefix, dtype=torch.int32))
+            out.fill_(float("nan"))
+            graph.replay()
+            assert out[0, offsets[-1] :].isnan().all()
+        else:
+            before = checkpoint.clone()
+            assert layer.kda_verify.try_fused(
+                x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out
+            )
+            assert torch.equal(checkpoint, before)
+            context.commit(counts, indices, starts, **options)
+
+        for row, page in enumerate(pages):
+            if page:
+                destination = capacity if align and replay and row == 0 else page
+                qkv = reference(page, slice(offsets[row], offsets[row + 1]), prefix[row], destination)
+        torch.testing.assert_close(checkpoint.cpu(), state, rtol=2**-10, atol=2**-16)
+        assert torch.equal(conv[:, :3].cpu(), history[:, :3])
+        assert torch.equal(conv.cpu()[0], history[0])
+        assert torch.equal(conv.cpu()[capacity, 3:], history[capacity, 3:])
+        assert torch.equal(checkpoint.cpu()[[0, capacity]], state[[0, capacity]])
+
+    split_inputs = qkv.to(device).view(1, 1, 3 * heads, dim).chunk(3, dim=2)
+    actual = layer.kda_verify.try_verify(*split_inputs, g, beta_npu[None], checkpoint, records, starts, indices, None)
+    native = recoverssm.kda_recoverssm_verify(
+        *split_inputs,
+        g,
+        beta_npu[None],
+        layer.A_log,
+        layer.dt_bias,
+        layer.kda_lower_bound,
+        checkpoint,
+        records.correction,
+        records.key_gate,
+        starts,
+        indices,
+        window,
+        decay_cache=records.decay_cache,
+        normalized_key_cache=records.normalized_key_cache,
+    )
+    torch.testing.assert_close(actual, native, rtol=2**-6, atol=2**-6)
+    assert compile_kernel.call_count == 6

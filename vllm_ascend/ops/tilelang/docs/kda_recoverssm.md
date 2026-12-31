@@ -1,10 +1,10 @@
-# KDA RecoverSSM Verify
+# KDA RecoverSSM Verify and Commit
 
 ## Description
 
-- **Function**: Verify Kimi speculative tokens, returning attention output and writing Commit records without modifying checkpoints.
+- **Function**: Verify speculative tokens for Kimi and GLM-5.3-Flash. Verify returns attention output and records updates without modifying the recurrent checkpoint. GLM can also commit the accepted prefix with TileLang.
 - **Formula**: With normalized keys `k`, normalized queries `q / sqrt(D)`, sigmoid beta `b` and transformed gate `g`: `S' = S_prev * exp(g)`, `c = b * (v - S' @ k)`, `S = S' + c @ k.T`, `o = S @ q` (gate broadcasts over state columns).
-- **Algorithm flow**: `T.Kernel` distributes request/head pairs across AICs. Cube projects checkpoints; paired Vector cores normalize inputs and solve window corrections using `T.SimtVF` and inline Ascend C helpers. Projections stage through global workspace, not `T.dual_copy`.
+- **Algorithm flow**: For Kimi, `T.Kernel` distributes request/head pairs across AICs. Cube projects checkpoints; paired Vector cores normalize inputs and solve window corrections using `T.SimtVF` and inline Ascend C helpers. Projections stage through global workspace, not `T.dual_copy`.
 - **Supported products**: 950PR&950DT Products; other paths retain the existing verifier.
 
 ## Parameters
@@ -25,24 +25,55 @@
 | `out` | Output | Optional output buffer; otherwise borrowed until the next Verify in this execution slot | BF16 | `[1,T,H,D]`, contiguous |
 | `decay_cache`, `normalized_key_cache` | Output | Per-token decay and normalized keys. Both buffers must use the same dtype. | BF16 or FP32 | `[C,H,W,D]`, contiguous |
 
+### GLM Verify and Commit
+
+The [GLM layer](../../../models/glm5next/kda.py) supplies the cache views, weights and gate parameters to [Verify](../kda/verify.py). GLM uses the bounded sigmoid gate, FP32 decay and FP32 normalized keys. Standalone Verify consumes the post-convolution views above. For a pure speculative batch, [fused Verify](../kda/verify_kernel.py) also runs four-tap convolution, SiLU and gated RMSNorm. Cube sends projections directly from L0C to UB. Vector solves the corrections, rounds attention to BF16 and applies the sigmoid gate and norm.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| Packed QKV, convolution weights | Input | Pre-convolution values and four contiguous taps | BF16 | `[T,3HD]`, `[4,3HD]` |
+| Convolution history | Input/Output | Per-page history and speculative rows | BF16 | `[P,W+2,3HD]` |
+| Output gate, norm weight, epsilon | Input | Bias-free sigmoid-gated RMSNorm | BF16 tensors, float epsilon | `[T,H,D]`, `[D]`, scalar |
+| Accepted lengths | Input | Count including the target token | INT32 | `[B]` |
+| Checkpoint | Input/Output | Commit advances each layer's state in place | FP32 | `[P,H,D,D]` |
+
+For a live window of length `L`, Verify stores the last `L+2` unactivated rows. After sampling, [Commit](../kda/commit.py) compacts three rows from offset `A-1` and applies the first `A` records. A retained request must accept at least its target token (`1 <= A <= L`). Zero skips Commit and cannot restore overwritten history. Use zero only for empty rows, null pages or discarded state.
+
+The [GLM metadata builder](../../../models/glm5next/recoverssm_metadata.py) supplies the group size, local heads, cache dtypes, request capacity, speculative window and optional block size. The [KDA operators](../../kda_recoverssm.py) select Verify and Commit independently. Commit checks device support and geometry before registering the group kernels for warmup. It binds the checkpoint and record addresses after allocation and refreshes them when the tensors change.
+
+TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [history compaction](../gdn_recoverssm/compact.py). The plan maps Verify rows to sampler requests and selects the page containing the last accepted token. One KDA state kernel reads each initial checkpoint once. When a prefix crosses into a different page, it recovers both the boundary and final states from that checkpoint. An exact page end needs only the final write. Unsupported layouts or missing specializations select the entire existing Commit path before any writes.
+
 ## Constraints
 
-- `1 <= B <= C`, `1 <= H <= 128`, `0 < T <= B*W`. Token offsets start at zero, end at `T`, and describe windows of at most `W`; active page indices are valid checkpoint pages. Null pages produce zero output and leave records untouched.
-- Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint inner dimensions are contiguous; page stride is a multiple of `D`, with signed int32 row addressing.
+- `1 <= B <= C`, `0 < T <= B*W`. Token offsets start at zero and describe windows of at most `W`. For GLM, the last offset can be less than `T` during padded replay. The output tail stays untouched. Active page indices must be valid checkpoint pages. Null pages produce zero output and leave records untouched.
+- Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Verify requires contiguous checkpoint inner dimensions and a page stride divisible by `D` for signed INT32 row addressing. GLM Commit can still use a page stride that fails this divisibility check.
 - A window holds one target token and one to seven draft tokens. Each token uses one Q row and one K row in the 16-row projection tile. Other window sizes use the existing verifier.
+
+### Kimi Verify
+
+- Kimi supports `1 <= H <= 128`.
 - Two persistent FP32 workspaces of shape `[2*cube_cores,2,16,D]` and the output buffer are reserved before profiling and reused across layers through the worker workspace manager.
 - ACL Graph uses warmed executors; capture misses and unsupported layouts use the existing verifier. Standalone `torch.compile`/FakeTensor registration: N/A (internal Kimi helper).
 - Verify computes decay and normalized keys in FP32. It writes FP32 records directly and rounds only for BF16 buffers. Partial windows write only valid tokens.
 - JIT keys cover packed layout, index/gate strides, gate mode and record dtype. Batch size, checkpoint capacity, token count and beta token stride are dynamic. With `enable_jit_warmup`, each layer registers two packed QKV variants (index strides `1` and `W`) for its allocated record dtype. Layers with matching layouts and keys share executors across batches from `1` to `C`.
 
+### GLM execution
+
+- History rows must have contiguous channels. The page stride in BF16 elements must fit in INT32 and cover at least `(W+2)*3HD` elements. Verify widens the page index to INT64 before multiplication. Transposed channels, mixed batches and regular TP piecewise graph breaks use separate convolution and normalization.
+- KV binding checks static layouts and registers standalone Verify plus fused Verify when history and weights permit. Refits refresh the weight views. The two FP32 scale vectors and three beta tiles require `round_up(H,16) * (8 + 10*W)` bytes within a 12 KiB staging budget.
+- The KDA state kernel specializes on head count, Vector core count, record capacity and window. Page count and per-layer strides stay dynamic. Boundary recovery borrows a spare DMA slot, keeping UB use at `192 + 3W` KiB.
+- Disabled warmup and missing compiled keys use the native path. Batch size and accepted lengths stay dynamic during graph replay. Decode rows classified as non-speculative retain the recurrent path.
+
 ## Origin and Differences
 
-- **Origin**: Existing Kimi RecoverSSM recurrence and the parallel Verify design in [PR #24470](https://github.com/vllm-project/vllm-ascend/pull/24470).
-- **Differences**: TileLang Cube/Vector execution with shared persistent scratch and startup compilation; the public Verify ABI is unchanged.
+- **Origin**: Kimi RecoverSSM, the parallel Verify design in [PR #24470](https://github.com/vllm-project/vllm-ascend/pull/24470) and the [native KDA recurrence](../../triton/kda/recoverssm.py).
+- **Differences**: Kimi uses shared projection scratch. GLM fuses convolution and gated RMSNorm when eligible, then recovers accepted prefixes and optional page snapshots across layers after sampling.
 
 ## Test Cases
 
-The tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). They cover multilayer graph replay for representative window sizes 2, 4 and 8, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
+The Kimi tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). They cover multilayer graph replay for representative window sizes 2, 4 and 8, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
+
+The GLM CPU cases cover large page offsets, fusion eligibility, fallback before writes and Commit rebinding. The Ascend 950 test replays an MTP5 batch with varying lengths, compares fused output, boundary snapshots and final states with a CPU recurrence, checks untouched pages and reads the committed page on the next eager step.
 
 ```bash
 pytest -q tests/e2e/pull_request/ops/tilelang/test_kda_recoverssm.py
@@ -51,4 +82,6 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/tilelang/test_kda_recover
 
 ## Example
 
-The [production Verify call](../../kimi_kda.py) passes prepared records, checkpoint state and speculative metadata to `kda_recoverssm_verify`.
+The [Kimi Verify call](../../kimi_kda.py) passes prepared records, checkpoint state and speculative metadata to `kda_recoverssm_verify`.
+
+For GLM with two draft tokens, `W=3`. If sampling accepts the target and one draft, Commit applies two records and keeps history rows 1 through 3 for the next step.

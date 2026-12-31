@@ -54,6 +54,8 @@ and resolves per-device kernels without storing them in the context.
 
 | Module | Production callers | Documentation |
 | --- | --- | --- |
+| [kda/verify.py](kda/verify.py) and [kda/verify_kernel.py](kda/verify_kernel.py) | [GLM-5.3-Flash KDA](../../models/glm5next/kda.py) speculative decode | [KDA RecoverSSM](docs/kda_recoverssm.md#glm-verify-and-commit) |
+| [kda/commit.py](kda/commit.py) | [GLM-5.3-Flash accepted prefixes](../../models/glm5next/recoverssm_metadata.py) after sampling | [KDA RecoverSSM](docs/kda_recoverssm.md#glm-verify-and-commit) |
 | [gdn_recoverssm_adapter.py](gdn_recoverssm_adapter.py) | GDN attention, group commit and Qwen model warmup | [GDN RecoverSSM adapter](#gdn-recoverssm-adapter) |
 | [candidate_block_max.py](candidate_block_max.py) | DeepSeek V4.1 C1 indexer | [Candidate block scores](docs/candidate_block_max.md) |
 | [mla_preprocess/nope_decode_preprocess.py](mla_preprocess/nope_decode_preprocess.py) | GLM MLA decode via SFA | [Fused MLA NoPE decode preprocessing](docs/mla_nope_decode_preprocess.md) |
