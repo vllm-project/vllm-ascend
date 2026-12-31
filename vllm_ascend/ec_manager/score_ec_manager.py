@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.request import Request
 
+from vllm_ascend.utils import vllm_version_is
+
 # This is Ascend's local policy payload; inheriting object does not add
 # native MRv2 transport.
 _ScoreMetadataBase = object
@@ -249,7 +251,9 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
 
         return True
 
-    def get_cached_num_encoder_embeds(self, request: Request, input_id: int) -> int | None:
+    def get_cached_num_encoder_embeds(
+        self, request: Request, input_id: int, *, include_pending: bool = False
+    ) -> int | None:
         """Return the stored count for a cache hit in either tier.
 
         CPU-only entries are also reusable, via promotion or temporary device
@@ -257,6 +261,9 @@ class ScoreEncoderCacheManager(EncoderCacheManager):
         embedding-count bookkeeping.
         """
         mm_hash = request.mm_features[input_id].identifier
+        # Main reserves async loads before a completed entry exists in either tier.
+        if not vllm_version_is("0.36.0") and mm_hash in self._pending:
+            return super().get_cached_num_encoder_embeds(request, input_id, include_pending=include_pending)
         entry = self.cpu_cache.get(mm_hash)
         if entry is None:
             entry = self.npu_cache.get(mm_hash)

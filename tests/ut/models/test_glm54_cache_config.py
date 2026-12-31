@@ -82,7 +82,7 @@ def make_config(layout=KVCacheLayout.LBNHC):
         model_config=SimpleNamespace(hf_config=text, hf_text_config=text, max_model_len=1024),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
             num_gpu_blocks_override=None,
@@ -786,7 +786,9 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     }
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
     config.model_config.max_model_len = 1048576 if push else 33792
-    config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
+    config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, prefill_context_parallel_size=1, max_dcp_size=1
+    )
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
     config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)

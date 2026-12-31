@@ -2,7 +2,7 @@
 
 ## 1 Introduction
 
-!!! note
+!!! note "PD deployment guidance"
 
     The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
 
@@ -46,7 +46,7 @@ On each host, use `ip addr` or `ifconfig` to identify the host communication IP 
 
 ## 4 Installation {: #4-installation }
 
-### 4.1 Docker Image Installation
+### 4.1 Docker Image Installation {: #41-docker-image-installation }
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
@@ -104,7 +104,14 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
 === "950DT products"
 
-    Run the following on each 950DT products host. Set the model path to the W4A4 checkpoint.
+    With `--ipc host`, the container uses the host's `/dev/shm`. The `--shm-size` option has no effect in this mode.
+    Before starting the container, run the following command on each 950DT host. Check the `Avail` column to ensure there is enough shared memory for the workload.
+
+    ```bash
+    df -h /dev/shm
+    ```
+
+    Set the model path to the W4A4 checkpoint and start the container.
 
     ```bash
     export IMAGE="quay.io/ascend/vllm-ascend:minimax-m3.1-flash-a5-openeuler"
@@ -115,7 +122,7 @@ Use the same image digest on all hosts of a distributed deployment. If your vLLM
 
     docker run -it --name "$CONTAINER_NAME" \
         -e ASCEND_VISIBLE_DEVICES=0-7 \
-        --network host --ipc host --shm-size=100g \
+        --network host --ipc host \
         -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
         -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware:ro \
         -v /usr/local/sbin:/usr/local/sbin:ro \
@@ -135,7 +142,7 @@ docker exec minimax_m31_flash bash -lc 'npu-smi info'
 
 Expected result: the container status is `Up`; `npu-smi info` lists 8 NPUs on A2 and 950DT products, and 16 NPUs on A3.
 
-### 4.2 Source Code Installation
+### 4.2 Source Code Installation {: #42-source-code-installation }
 
 If you prefer not to use the Docker image, build both packages from source. MiniMax-M3.1-Flash support is available on the vLLM Ascend `main` branch, so install that branch rather than an older release.
 
@@ -182,12 +189,12 @@ For descriptions of the standard `vllm serve` arguments used in the deployment e
 
 | Deployment | MAX_MODEL_LEN |
 | --- | --- |
-| Single-node, A3 or 950DT products | 133000 |
-| PD colocation, A2 | 133000 |
-| PD disaggregation, A2 | 133000 |
-| Three-host PD with or without KV cache pooling, A3 | 133000 |
-| Three-host PD with or without KV cache pooling, 950DT products | 1048576 |
-| 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | 1048576 |
+| Single-node, A3 or 950DT products | `133000` |
+| PD colocation, A2 | `133000` |
+| PD disaggregation, A2 | `133000` |
+| Three-host PD with or without KV cache pooling, A3 | `133000` |
+| Three-host PD with or without KV cache pooling, 950DT products | `1048576` |
+| 1M PD disaggregation, A3 or 950DT products ([Section 5.5](#55-1m-token-context-deployment)) | `1048576` |
 
 These values belong to different deployment profiles. Weights, communication buffers, parallelism, and KV caches share device memory, so a context budget that fits one profile may not fit another. Select a value that covers the prompt and generated tokens together, and check available KV cache capacity at the intended concurrency. The `1M` model limit in the support matrix does not mean every example configuration reserves enough memory for 1M-token requests. To use the `263000` setting reported in [Text Evaluation](#72-text-evaluation), update `MAX_MODEL_LEN` in the serving scripts, including both roles for PD deployment, and recheck memory capacity before evaluation.
 
@@ -334,7 +341,7 @@ The examples enable graph execution for the target model on both platforms. A3 a
 
     Expected result: `200`. Send requests to port `11223` with model name `minimax-m3.1-flash`. If startup is still in progress or fails, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails).
 
-### 5.2 Multi-Node Deployment
+### 5.2 Multi-Node Deployment {: #52-multi-node-deployment }
 
 Multi-node deployment spreads one data-parallel group across multiple hosts. Every host runs Prefill and Decode in the same engine instance (PD colocation), and the hosts join one distributed group. Both nodes use DSpark speculative decoding with seven draft tokens. Configure the host-specific values at the beginning of each node script before starting the service.
 
@@ -346,8 +353,8 @@ There are two A2 nodes, DP4 × TP4 / EP16 in total. The following values match t
 | --- | --- | --- |
 | Role | API server | Headless worker |
 | DP × TP | 2 × 4 | 2 × 4 |
-| Data-parallel rank | 0, 1 | 2, 3 |
-| Tool-call parsing | Enabled | — |
+| Data-parallel rank | `0, 1` | `2, 3` |
+| Tool-call parsing | Enabled | Not applicable |
 | max-num-seqs | 32 | 32 |
 
 === "A2 series (W4A8)"
@@ -533,7 +540,7 @@ On A3 and 950DT, both configurations use `MooncakeConnectorV2` for live KV trans
 
 All three configurations use DSpark with seven draft tokens. Prefill runs the target and draft models in eager mode. Decode uses `FULL_DECODE_ONLY` for the target model. A2 and A3 enable draft graphs, and 950DT uses the default draft execution mode. See [DSpark and KV Cache Configuration](#921-dspark-and-kv-cache-configuration).
 
-A2 and A3 set this limit explicitly to 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
+For the capture limit, A2 and A3 explicitly set it to 512 tokens per DP engine. With seven draft tokens, that covers up to 64 uniform requests per engine per step (`64 × (1 + 7) = 512`). Each A2 Decode host runs two local DP engines. Size the graph for the batch on one engine. If a full batch of 128 requests needs graph coverage, set `max_cudagraph_capture_size` to `1024` on all four A2 Decode hosts. For 950DT, follow the [input-specific Decode settings](#950dt-decode-settings).
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
@@ -553,15 +560,15 @@ The following values match the scripts below and summarize the host-specific set
 | --- | --- | --- |
 | Hosts | P1, P2 | D1–D4 |
 | DP × TP × PP | 1 × 4 × 4 across two hosts | 8 × 4 × 1 across four hosts |
-| Global DP ranks | 0 | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
+| Global DP ranks | `0` | D1: 0–1; D2: 2–3; D3: 4–5; D4: 6–7 |
 | API port | 8000 on P1 only (`--headless` on P2) | 8000 and 8001 on every host |
-| DP RPC port | — | 12321, D1 is the DP master |
-| KV port | 24000 | 36200 |
-| PP layer partition | 17,15,15,13 | — |
+| DP RPC port | Not set | `12321` (D1 is the DP master) |
+| KV port | `24000` | `36200` |
+| PP layer partition | `17,15,15,13` | No partition (PP1) |
 | max-num-seqs | 16 | 64 |
 | max-num-batched-tokens | 16384 | 1024 |
-| max-num-scheduled-tokens | 16384 | vLLM default |
-| long-prefill-token-threshold | 16384 | vLLM default |
+| max-num-scheduled-tokens | `16384` | vLLM default |
+| long-prefill-token-threshold | `16384` | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.94 |
 | Execution mode | Eager (target and draft) | FULL_DECODE_ONLY with a 512-token capture cap; draft graphs |
 | HCCL_BUFFSIZE (MB) | 2048 | 1024 |
@@ -581,8 +588,8 @@ Set `finegrained_tp_config` only on Decode, where PP is 1. Prefill uses PP4, whi
 
 | Host | `PREFILL_NODE_RANK` | `PREFILL_HEAD_IP` | API port |
 | --- | --- | --- | --- |
-| P1 | 0 | P1 business IP | 8000 |
-| P2 | 1 | P1 business IP | — (`--headless`) |
+| P1 | `0` | P1 business IP | `8000` |
+| P2 | `1` | P1 business IP | — (`--headless`) |
 
 **Decode host values**
 
@@ -604,24 +611,24 @@ Use these defaults for direct PD and three-tier caching. For isolated stage meas
 | Parameter | Prefill | Decode |
 | --- | --- | --- |
 | DP × TP × PP | 1 × 4 × 4 | 8 × 4 × 1 across two nodes |
-| Global DP ranks | 0 | D1: 0–3; D2: 4–7 |
-| API port | 19100 | D1: 19200–19203; D2: 19300–19303 |
-| DP RPC port | Not set (DP size 1) | 16920, D1 is the DP master |
-| KV port | 24000 | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
-| PP layer partition | 17,15,15,13 | — |
+| Global DP ranks | `0` | D1: 0–3; D2: 4–7 |
+| API port | `19100` | D1: 19200–19203; D2: 19300–19303 |
+| DP RPC port | Not set (DP size 1) | `16920` (D1 is the DP master) |
+| KV port | `24000` | 25000 + rank × 32 (D1); 26000 + local rank × 32 (D2) |
+| PP layer partition | `17,15,15,13` | No partition (PP1) |
 | max-model-len | 133000 | 133000 |
 | LM head and embedding TP | Standard TP4 | Fine-grained TP4 for both |
-| max-num-seqs | 16 | 64 per replica |
+| max-num-seqs | `16` | 64 per replica |
 | max-num-batched-tokens | 16384 | 1024 |
-| max-num-scheduled-tokens | 16384 | vLLM default |
-| long-prefill-token-threshold | 16384 | vLLM default |
+| max-num-scheduled-tokens | `16384` | vLLM default |
+| long-prefill-token-threshold | `16384` | vLLM default |
 | gpu-memory-utilization | 0.86 | 0.94 |
 | Execution mode | Eager | FULL_DECODE_ONLY with a 512-token capture cap |
 | HCCL_BUFFSIZE (MB) | 512 | 256 |
 | Target `--kv-cache-dtype` | `int8` | `int8` |
 | DSpark draft `kv_cache_dtype` | `bfloat16` | `bfloat16` |
 | Indexer DCP | Disabled | Enabled, interleave size `128` |
-| Dynamic EPLB redundant experts | 4 | 32 |
+| Dynamic EPLB redundant experts | `4` | `32` |
 | `enable_fused_mc2` | `3` | `3` |
 
 Use the W4A8 checkpoint with `fa_v.scale` tensors for INT8 KV caching (C8). Keep layers `0 1 2 57 58 59` in BF16 on all three hosts. For Indexer DCP, the `cann_ops_transformer` package on each Decode host must support `return_choice=2` in both `msa_index_score` and `msa_index_score_v2`.
@@ -632,31 +639,33 @@ The A3 scripts use `M31_DRAFT_KV` and `M31_INDEXER_CP` as shell variables for `-
 
 **950DT products deployment configuration**
 
-Use one Prefill host and two Decode hosts, each with eight NPUs and the W4A4 weights. Prefill runs one DP1 × TP4 × PP2 service. D1 and D2 form a single DP4 × TP4 × PP1 / EP16 Decode group. Start two `vllm serve` processes on each Decode host. Each process serves one global DP rank with `--data-parallel-size-local 1` and `--data-parallel-rank`. All four ranks use D1's IP as `DECODE_HEAD_IP` and share DP RPC port `6885`.
+Use one Prefill host and two Decode hosts, each with eight NPUs and the W4A4 weights. Prefill runs one DP1 × TP4 × PP2 service. D1 and D2 form a single DP4 × TP4 × PP1 / EP16 Decode group. All four ranks use D1's IP as `DECODE_HEAD_IP` and share DP RPC port `6885`.
 
-Pass the local index (`0` or `1`) to each Decode script. The script selects the global rank, four NPUs and the ports for that process. The proxy or Motor Coordinator routes requests directly to the four HTTP endpoints.
+Run the Decode script once on each host. With `--data-parallel-multi-port-external-lb`, the vLLM DP supervisor starts two API servers per host (`--data-parallel-size-local 2`). It assigns consecutive global ranks from `--data-parallel-start-rank` (`0` on D1 and `2` on D2) and consecutive HTTP ports from `--port 31060`. Each server uses four NPUs.
 
-| Host | Local index | Global DP rank | NPU IDs | HTTP port | KV base port |
-| --- | --- | --- | --- | --- | --- |
-| D1 | 0 | 0 | 0–3 | 31060 | 25000 |
-| D1 | 1 | 1 | 4–7 | 31061 | 25032 |
-| D2 | 0 | 2 | 0–3 | 31060 | 25000 |
-| D2 | 1 | 3 | 4–7 | 31061 | 25032 |
+| Host | Local index | Global DP rank | NPU IDs | HTTP port |
+| --- | --- | --- | --- | --- |
+| D1 | 0 | 0 | 0–3 | 31060 |
+| D1 | 1 | 1 | 4–7 | 31061 |
+| D2 | 0 | 2 | 0–3 | 31060 |
+| D2 | 1 | 3 | 4–7 | 31061 |
+
+Keep the supervisor's health port (default `9256`) free on each Decode host. Route requests to the four API endpoints in the table. MooncakeConnectorV2 derives separate transfer ports for each rank from the same `kv_port` base of `25000`.
 
 The 950DT scripts target low latency with 128K input tokens and 1K output tokens. For 16K input, see the [Decode settings after the scripts](#950dt-decode-settings). Both workloads use the same Prefill script.
 
 | Parameter | Prefill | Decode (128K input) |
 | --- | --- | --- |
 | DP × TP × PP | 1 × 4 × 2 | 4 × 4 × 1 across two nodes |
-| Global DP ranks | 0 | 0–1 on D1 and 2–3 on D2 |
-| API port | 31050 | 31060 and 31061 on each host |
-| DP RPC port | 6884 | 6885, D1 is the DP master |
-| KV base port | 30000 | 25000 and 25032 on each host |
-| PP layer partition | `31,29` | — |
+| Global DP ranks | `0` | 0–1 on D1 and 2–3 on D2 |
+| API port | `31050` | `31060` and `31061` on each host |
+| DP RPC port | `6884` | `6885` (D1 is the DP master) |
+| KV base port | `30000` | `25000` on each host |
+| PP layer partition | `31,29` | No partition (PP1) |
 | MAX_MODEL_LEN | 1048576 | 1048576 |
-| max-num-seqs | 128 | 128 per DP engine |
+| max-num-seqs | `128` | 128 per DP engine |
 | max-num-batched-tokens | 16384 | 8192 |
-| long-prefill-token-threshold | 2048 | vLLM default |
+| long-prefill-token-threshold | `2048` | vLLM default |
 | gpu-memory-utilization | 0.92 | 0.92 |
 | HCCL_BUFFSIZE (MB) | 1024 | 1024 |
 | Main-model execution | Eager | `FULL_DECODE_ONLY` with the default capture limit |
@@ -923,7 +932,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL1_IP="<P1_IP>"
@@ -1359,7 +1368,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     bash proxy_server.sh
     ```
 
-    Alternatively, run MindIE-Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
+    Alternatively, run MindIE Motor Coordinator on the proxy host in place of `bash proxy_server.sh`.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -1482,7 +1491,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
 
     **Decode Head Node (D1, DP ranks 0–1)**
 
-    Save the following as `run_decode_head.sh` on D1. Set `LOCAL_IP` and `NIC_NAME` for this host. Both processes use D1's IP as `DECODE_HEAD_IP`.
+    Save the following as `run_decode_head.sh` on D1. Set `LOCAL_IP` and `NIC_NAME` for this host. Use D1's IP as `DECODE_HEAD_IP` on both hosts.
 
     ```bash
     #!/usr/bin/env bash
@@ -1496,16 +1505,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     DECODE_HEAD_IP="$LOCAL_IP"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$LOCAL_INDEX
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -1519,8 +1520,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
@@ -1528,8 +1528,9 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 0 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -1591,17 +1592,15 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         }'
     ```
 
-    Start ranks 0 and 1 on D1. Start D2 from a separate shell while D1 initializes.
+    Run the script once on D1 to start ranks 0 and 1. Start D2 from a separate shell while D1 initializes.
 
     ```bash
-    for i in 0 1; do
-        nohup bash run_decode_head.sh "$i" > "decode-$i.log" 2>&1 &
-    done
+    nohup bash run_decode_head.sh > decode.log 2>&1 &
     ```
 
     **Decode Worker Node (D2, DP ranks 2–3)**
 
-    Save the following as `run_decode_worker.sh` on D2. Set `LOCAL_IP` and `NIC_NAME` for D2 and `DECODE_HEAD_IP` to D1's IP. Local indices `0` and `1` map to global ranks `2` and `3`.
+    Save the following as `run_decode_worker.sh` on D2. Set `LOCAL_IP` and `NIC_NAME` for D2 and `DECODE_HEAD_IP` to D1's IP.
 
     ```bash
     #!/usr/bin/env bash
@@ -1615,16 +1614,8 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$((LOCAL_INDEX + 2))
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -1638,8 +1629,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
@@ -1647,8 +1637,9 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 2 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -1710,12 +1701,10 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
         }'
     ```
 
-    Start ranks 2 and 3 on D2.
+    Run the script once on D2 to start ranks 2 and 3.
 
     ```bash
-    for i in 0 1; do
-        nohup bash run_decode_worker.sh "$i" > "decode-$((i + 2)).log" 2>&1 &
-    done
+    nohup bash run_decode_worker.sh > decode.log 2>&1 &
     ```
 
     All four ranks must join before the distributed Decode group can become ready.
@@ -1741,7 +1730,7 @@ The `1048576`-token limit on Prefill and Decode includes the formatted prompt an
     **Request routing**
     {: #950dt-request-routing }
 
-    Wait for `Application startup complete` in `prefill.log` on P, `decode-0.log` and `decode-1.log` on D1, and `decode-2.log` and `decode-3.log` on D2. From the router host, check that all five endpoints return HTTP 200 from `/health`. Replace the IP placeholders with the addresses of the three hosts.
+    Follow `prefill.log` on P and `decode.log` on each Decode host. Both local ranks write to the same log. From the router host, check that all five endpoints return HTTP 200 from `/health` before starting the router. Replace the IP placeholders with the addresses of the three hosts.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -1838,7 +1827,7 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
     **Prepare one storage process on Prefill**
 
-    Install the [MemCache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
+    Install the [Memcache dependencies](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) on P. Keep the Mooncake transfer dependencies on all three hosts. Mount the host HCCN configuration in the Prefill container. Pass one dedicated cache device through to that container. D1 and D2 need no storage device.
 
     !!! warning "Use an empty, dedicated device"
 
@@ -1974,14 +1963,13 @@ On both platforms, `MultiConnector` combines two connectors. `MooncakeConnectorV
 
 === "950DT products"
 
-    Save `memcache_env.sh` beside `mmc-local.conf` on each host. On P, also place `mmc-meta.conf` in this directory. The MetaService and role scripts source `memcache_env.sh` to use the same Python hash seed and Device UB settings.
+    Save `memcache_env.sh` next to `mmc-local.conf` on each host. On P, also put `mmc-meta.conf` in that directory. MetaService, Prefill and Decode source `memcache_env.sh` to share the Python hash seed and Device UB settings. If `PY_LIB` is unset or empty, the script finds the package directory for the active `python3`. Only the Prefill and Decode scripts set `MMC_LOCAL_CONFIG_PATH`. To use a different local configuration file, export this variable before launching the worker on that host.
 
     ```bash
     #!/usr/bin/env bash
     MMC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    PY_LIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-    export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib:${LD_LIBRARY_PATH:-}"
-    export MMC_LOCAL_CONFIG_PATH="$MMC_DIR/mmc-local.conf"
+    PY_LIB="${PY_LIB:-$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')}"
+    export LD_LIBRARY_PATH="$PY_LIB/memfabric_hybrid/lib:$PY_LIB/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export PYTHONHASHSEED=0
     export ASCEND_LOCAL_COMM_RES_PATH=/etc/hixlep/
     export ASCEND_LOCAL_COMM_RES='{"version":"1.3"}'
@@ -1994,10 +1982,10 @@ On A3, change only the Prefill script from [Section 5.3.1](#531-direct-pd-disagg
 
 | Child connector | Configuration |
 | --- | --- |
-| `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, `kv_port` is `30000` on P. Local indices `0` and `1` use `25000` and `25032` on each Decode host. |
-| `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100 + DP_RANK` on Decode. |
+| `MooncakeConnectorV2` | Keep the P→D transfer settings from Section 5.3.1. On 950DT, set `kv_port` to `30000` on P and `25000` on each Decode host. |
+| `AscendStoreConnector` | Set `backend` to `memcache`. On A3, use `lookup_rpc_port=39700` on P only. On 950DT, use `37000` on P and `37100` on both Decode hosts. AscendStoreConnector includes the DP rank in each local IPC path. |
 
-On A3, Prefill reads and writes the local MemCache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
+On A3, Prefill reads and writes the local Memcache pool in batches with `use_layerwise=false`. Both Decode hosts receive KV directly through `MooncakeConnectorV2`.
 
 On 950DT, Prefill queries the pool for matching prefixes and transfers KV layer by layer. Decode workers contribute storage. Use these settings on 950DT.
 
@@ -2055,7 +2043,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
 === "950DT products"
 
-    Keep the [four Decode endpoints from Section 5.3.1](#531-direct-pd-disaggregation) for both 128K and 16K inputs. Start one Prefill process on P and two Decode processes on each of D1 and D2. Each Decode process uses four NPUs, so the SSD budget in Section 5.4.1 still covers eight workers per host.
+    Keep the [four Decode endpoints from Section 5.3.1](#531-direct-pd-disaggregation) for both 128K and 16K inputs. Run one script per host. Each Decode supervisor starts two ranks with four NPUs each, so the SSD budget in Section 5.4.1 still covers eight workers per host.
 
     **1. Prefill node**
 
@@ -2092,6 +2080,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_producer
     LOOKUP_RPC_PORT=37000
 
@@ -2174,7 +2163,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **2. First Decode node (D1)**
 
-    Save the following as `run_decode_d1.sh` beside `mmc-local.conf` and `memcache_env.sh` on D1. Both processes use D1 as the DP master and serve ranks 0 and 1.
+    Save the following as `run_decode_d1.sh` beside `mmc-local.conf` and `memcache_env.sh` on D1. D1 hosts the DP coordinator and serves ranks 0 and 1.
 
     ```bash
     #!/usr/bin/env bash
@@ -2188,16 +2177,8 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DECODE_HEAD_IP="$LOCAL_IP"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$LOCAL_INDEX
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -2211,21 +2192,22 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
+    LOOKUP_RPC_PORT=37100
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 0 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -2302,7 +2284,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **3. Second Decode node (D2)**
 
-    Save the following as `run_decode_d2.sh` beside `mmc-local.conf` and `memcache_env.sh` on D2. Set `DECODE_HEAD_IP` to D1's IP. The two processes serve ranks 2 and 3.
+    Save the following as `run_decode_d2.sh` beside `mmc-local.conf` and `memcache_env.sh` on D2. Set `DECODE_HEAD_IP` to D1's IP. D2 serves ranks 2 and 3.
 
     ```bash
     #!/usr/bin/env bash
@@ -2316,16 +2298,8 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     DECODE_HEAD_IP="<DECODE1_NODE_IP>"
     DP_RPC_PORT=6885
 
-    LOCAL_INDEX="${1:-}"
-    if [[ "$LOCAL_INDEX" != 0 && "$LOCAL_INDEX" != 1 ]]; then
-        echo "Usage: bash $0 <0|1>" >&2
-        exit 2
-    fi
-    DP_RANK=$((LOCAL_INDEX + 2))
-    SERVICE_PORT=$((31060 + LOCAL_INDEX))
-    KV_PORT=$((25000 + 32 * LOCAL_INDEX))
-    NPU_BASE=$((4 * LOCAL_INDEX))
-    HCCL_BASE=$((60000 + 200 * LOCAL_INDEX))
+    SERVICE_PORT=31060
+    KV_PORT=25000
 
     MAX_NUM_SEQS=128
     MAX_MODEL_LEN=1048576
@@ -2339,21 +2313,22 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
     export HCCL_IF_IP="$LOCAL_IP"
     export HCCL_OP_EXPANSION_MODE="CCU_SCHED"
     export HCCL_SOCKET_IFNAME="$NIC_NAME"
-    export ASCEND_RT_VISIBLE_DEVICES="$NPU_BASE,$((NPU_BASE + 1)),$((NPU_BASE + 2)),$((NPU_BASE + 3))"
-    export HCCL_NPU_SOCKET_PORT_RANGE="$HCCL_BASE-$((HCCL_BASE + 100))"
+    export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
     export GLOO_SOCKET_IFNAME="$NIC_NAME"
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
+    export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:-$MMC_DIR/mmc-local.conf}"
     KV_ROLE=kv_consumer
-    LOOKUP_RPC_PORT=$((37100 + DP_RANK))
+    LOOKUP_RPC_PORT=37100
 
     vllm serve "$MODEL_PATH" \
         --host 0.0.0.0 \
         --port "$SERVICE_PORT" \
         --data-parallel-size 4 \
-        --data-parallel-size-local 1 \
-        --data-parallel-rank "$DP_RANK" \
+        --data-parallel-size-local 2 \
+        --data-parallel-start-rank 2 \
+        --data-parallel-multi-port-external-lb \
         --data-parallel-address "$DECODE_HEAD_IP" \
         --data-parallel-rpc-port "$DP_RPC_PORT" \
         --tensor-parallel-size 4 \
@@ -2468,13 +2443,14 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **1. Start one Memcache MetaService on P.**
 
-    Save `start_meta.sh` beside `mmc-meta.conf` and `memcache_env.sh` on P.
+    Save `start_meta.sh` next to `mmc-meta.conf` and `memcache_env.sh` on P. To use a different metadata configuration file, export `MMC_META_CONFIG_PATH` on P before starting MetaService.
 
     ```bash
     #!/usr/bin/env bash
-    set -e
+    set -eu
     source "$(dirname "${BASH_SOURCE[0]}")/memcache_env.sh"
-    export MMC_META_CONFIG_PATH="$MMC_DIR/mmc-meta.conf"
+    export MMC_META_CONFIG_PATH="${MMC_META_CONFIG_PATH:-$MMC_DIR/mmc-meta.conf}"
+    printf 'Starting MetaService with %s\n' "$MMC_META_CONFIG_PATH"
     python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
     ```
 
@@ -2486,7 +2462,7 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     **2. Start the pooled services on P, D1 and D2.**
 
-    Run the corresponding commands on each host within a few seconds of the others. Start both ranks on each Decode host.
+    Run the corresponding command **once per host**. Start P, D1 and D2 within a few seconds of each other. On each Decode host, `--data-parallel-multi-port-external-lb` and `--data-parallel-size-local 2` let the vLLM DP supervisor start two TP4 API servers on ports `31060` and `31061`. D1 serves ranks 0 and 1, and D2 serves ranks 2 and 3.
 
     ```bash
     # P
@@ -2495,16 +2471,12 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 
     ```bash
     # D1
-    for i in 0 1; do
-        nohup bash run_decode_d1.sh "$i" > "decode-$i.log" 2>&1 &
-    done
+    nohup bash run_decode_d1.sh > decode.log 2>&1 &
     ```
 
     ```bash
     # D2
-    for i in 0 1; do
-        nohup bash run_decode_d2.sh "$i" > "decode-$((i + 2)).log" 2>&1 &
-    done
+    nohup bash run_decode_d2.sh > decode.log 2>&1 &
     ```
 
     Wait for all five APIs to become ready. Check P on `31050` and both D1 and D2 on `31060` and `31061` using the `/health` checks in [Request routing](#950dt-request-routing).
@@ -2516,12 +2488,12 @@ Keep these settings for all input lengths. Use a fresh pool when changing the Pr
 #### 5.4.5 Verification
 
 1. Check the pool on each host that provides storage.
-    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial MemCache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
+    - **A3** — Check for `LocalService READY` in `storage.log` on P. Record the initial Memcache counters with `curl -fsS http://127.0.0.1:50283/metrics`.
 
     - **950DT** — Check `meta.log` and the worker logs for LocalService registration and UBS IO initialization. Confirm that each host uses the dedicated device in its `mmc-local.conf`. Verify that the router lists four Decode endpoints, two per host.
 2. Send a request to the selected router on port `19080` with model name `minimax-m3.1-flash` as shown in [Section 6](#6-functional-verification). Check that Decode receives KV from Prefill through `MooncakeConnectorV2`.
 3. Repeat a long prefix after it leaves the local Prefill cache. Check the Prefill logs for a successful pool lookup and load. On 950DT, `--enable-prompt-tokens-details` lets the example proxy report `usage.prompt_tokens_details.cached_tokens`. This count alone cannot identify the cache tier.
-4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the MemCache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
+4. To test SSD reuse, warm up enough distinct prefixes to evict the first prefix from DRAM. Request it again while the pool is still running. Check the Memcache counters and UBS IO logs for the corresponding SSD write and read. A DRAM hit alone does not verify SSD reuse.
 
 For a replay test on A3, prepare 32 distinct prefixes of 117,760 tokens each. For warmup, repeat the last token once so that each request has 117,761 input tokens. For replay, replace that extra token with a fresh 13,312-token suffix to reach 131,072 input tokens. Send the prefixes in the same order and keep their token IDs and cache salt unchanged. Increase the number of prefixes if they all fit in the local cache.
 
@@ -2548,9 +2520,9 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
     | Host | Global DP / TP / PP | Local DP ranks | API ports | Batched-token budget |
     | --- | --- | --- | --- | --- |
-    | Prefill host | 1 / 8 / 2 | 0 | 31050 | 8192 |
-    | Decode host 1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
-    | Decode host 2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
+    | P | 1 / 8 / 2 | 0 | 31050 | 8192 |
+    | D1 | 4 / 8 / 1 | 0–1 | 31260, 31261 | 1 |
+    | D2 | 4 / 8 / 1 | 2–3 | 31260, 31261 | 1 |
 
     The scripts configure one sequence per Decode replica. Both roles use eager execution, Model Runner V2, BF16 KV caches, and chunked prefill. Speculative decoding, prefix caching, asynchronous scheduling, and static kernels are disabled. The batched-token budget limits each iteration; it does not limit the total input length.
 
@@ -2571,9 +2543,9 @@ On both A3 and 950DT, set `--max-model-len 1048576` on Prefill and Decode. This 
 
     | Host | Global DP / TP / PP | Local DP ranks | API port | Batched-token budget |
     | --- | --- | --- | --- | --- |
-    | Prefill host | 1 / 4 / 2 | 0 | 31050 | 8192 |
-    | Decode host 1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
-    | Decode host 2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
+    | P | 1 / 4 / 2 | 0 | 31050 | 8192 |
+    | D1 | 4 / 4 / 1 | 0–1 | 31060 | 8192 |
+    | D2 | 4 / 4 / 1 | 2–3 | 31060 | 8192 |
 
     All roles use Model Runner V2, `--kv-cache-dtype fp8`, `MAX_MODEL_LEN=1048576`, `MAX_NUM_SEQS=1`, and disabled local prefix caching. DSpark uses seven draft tokens with BF16 draft KV cache and `enforce_eager=true` on all three hosts. Prefill is eager; Decode keeps target graph mode `FULL_DECODE_ONLY` and `fuse_qknorm_rope=true`, with graph capture size left to the runtime default. For DSpark graph settings on shorter contexts, see [Section 5.3](#53-pd-disaggregation-1p1d).
 
@@ -3229,11 +3201,11 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
 
     | Host / DP rank | Local logical NPUs | API port |
     | --- | --- | --- |
-    | Prefill / 0 | 0–15 | 31050 |
-    | First D / 0 | 0–7 | 31260 |
-    | First D / 1 | 8–15 | 31261 |
-    | Second D / 2 | 0–7 | 31260 |
-    | Second D / 3 | 8–15 | 31261 |
+    | P / 0 | 0–15 | 31050 |
+    | D1 / 0 | 0–7 | 31260 |
+    | D1 / 1 | 8–15 | 31261 |
+    | D2 / 2 | 0–7 | 31260 |
+    | D2 / 3 | 8–15 | 31261 |
 
     Wait for all five APIs to report `Application startup complete` and return HTTP 200 from `/health`. Run the two D launch commands concurrently until their shared initialization completes.
 
@@ -3255,7 +3227,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -3309,7 +3281,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
         --max-retries 0 --workers 1
     ```
 
-    Alternatively, start MindIE-Motor Coordinator on the same host and port.
+    Alternatively, start MindIE Motor Coordinator on the same host and port.
 
     ```bash
     PREFILL_IP="<PREFILL_NODE_IP>"
@@ -3396,7 +3368,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert response["choices"][0]["finish_reason"] == "stop"
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
-    print("PASS — 1,047,552 input tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens and all three records retrieved")
     PYCODE
     ```
 
@@ -3480,7 +3452,7 @@ Complete the communication checks in [Section 3.2](#32-verify-multi-node-communi
     assert all(value in text for value in expected.values())
     assert "\ufffd" not in text
     Path("response-1m.txt").write_text(text)
-    print("PASS — 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
+    print("PASS - 1,047,552 input tokens, 1,024 output tokens and all three records retrieved")
     PYCODE
     ```
 
@@ -3617,11 +3589,15 @@ For detailed instructions, refer to [Using AISBench for accuracy evaluation](../
 
 | Dataset | Hardware | Score | max-model-len | max-num-seqs | max_out_len | batch_size | generation_kwargs |
 |---------|----------|-------|---------------|--------------|-------------|------------|-------------------|
-| AIME2026 | Ascend 950DT products | 93.33@repeat4 | 263000 | 32 | 81920 | 32 | temperature=1.0, top_p=0.95, reasoning_effort="max", chat_template_kwargs={"thinking_mode":"enabled"} |
-| AIME2026 | A3 | 93.33@repeat1 | 263000 | 32 | 81920 | 32 | temperature=1.0, top_p=0.95, reasoning_effort="max", chat_template_kwargs={"thinking_mode":"enabled"} |
-| AIME2026 | A2 | 93.33@repeat1 | 133000 | 32 | 81920 | 32 | temperature=1.0, top_p=0.95, reasoning_effort="max", chat_template_kwargs={"thinking_mode":"enabled"} |
-| MMMU PRO | Ascend 950DT products | 80.35 | 133000 | 128 | 81920 | 32 | temperature=1, top_p=0.95, reasoning_effort="max" |
-| MMMU PRO | A3 | 79.6 | 133000 | 128 | 81920 | 32 | temperature=1, top_p=0.95, reasoning_effort="max" |
+| GPQA | Ascend 950DT products | 87.04 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| GPQA | A3 | 87.12 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| GPQA | A2 | 87.88 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| MMMU-PRO | Ascend 950DT products | 79.71 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| MMMU-PRO | A3 | 79.71 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| MMMU-PRO | A2 | 80.52 | 133000 | 128 | 81920 | 32 | temperature=1.0, top_p=0.95, chat_template_kwargs={"thinking": True, "reasoning_effort": "max"} |
+| DeepSWE 1.1 | Ascend 950DT products | 71.68 | 700000 | 128 | 500000 | 32 | temperature=1.0, top_p=0.95, seed=1002, chat_template_kwargs={"thinking": true, "reasoning_effort": "max"}, max_tokens=131072, max_output_tokens=8192 |
+| DeepSWE 1.1 | A3 | 78.76 | 700000 | 128 | 500000 | 32 | temperature=1.0, top_p=0.95, seed=1002, chat_template_kwargs={"thinking": true, "reasoning_effort": "max"}, max_tokens=131072, max_output_tokens=8192 |
+| DeepSWE 1.1 | A2 | 77.27 | 700000 | 128 | 500000 | 32 | temperature=1.0, top_p=0.95, seed=1002, chat_template_kwargs={"thinking": true, "reasoning_effort": "max"}, max_tokens=131072, max_output_tokens=8192 |
 
 ## 8 Performance Evaluation
 
@@ -3749,7 +3725,7 @@ The scripts in Section 5.3 already include this setting. It changes only the dra
 
 - On A2, run `tail -f decode-0.log decode-1.log` on each of D1–D4.
 - On A3, run `tail -f decode-0.log decode-1.log decode-2.log decode-3.log` on D1 and `tail -f decode-4.log decode-5.log decode-6.log decode-7.log` on D2.
-- On 950DT, run `tail -f decode-0.log decode-1.log` on D1 and `tail -f decode-2.log decode-3.log` on D2.
+- On 950DT, run `tail -f decode.log` on each of D1 and D2 to follow both local ranks.
 
 Allow initialization to continue while the logs show progress. Start the selected router once all HTTP-serving instances print `Application startup complete`.
 

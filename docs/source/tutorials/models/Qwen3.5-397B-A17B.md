@@ -63,7 +63,7 @@ For two-host A3 W4A8C8 PD deployment, export `ASCEND_GLOBAL_RESOURCE_CONFIG` and
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for details.
 
 For PD deployment, use the same vLLM Ascend release image and dependency versions on P and D.
 
@@ -141,7 +141,7 @@ sysctl kernel.sched_migration_cost_ns=50000
 
 !!! note
 
-    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1GB shared memory or the default 64 MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
+    `--shm-size=64g` is recommended for the documented 397B long-context deployment recipes. Use both sufficient shared memory and an unlimited memlock setting: a 1GB shared memory or the default 64MB locked-memory limit is too small, and worker startup and memory profiling can fail with `torch.OutOfMemoryError` / `aclrtMallocHostWithCfg error 207001` (host memory allocation failure) and HCCL link setup can time out. If the container runtime does not permit `--ulimit memlock=-1`, configure the host/runtime policy or grant the minimum required capability. Increasing `--shm-size` alone does not remove the memlock limit.
 
     The CPU governor and `sysctl` tuning commands must run on the host before starting the container; see the host preparation block at the top of this section. Do not run them inside the serving container, where `/sys` and `/proc/sys` are read-only.
 
@@ -175,7 +175,7 @@ If you want to deploy a multi-node service, set up the same environment on each 
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-software-environment).
 
 If you want to deploy a multi-node service, install the same version of vLLM and vLLM Ascend on each node.
 
@@ -750,7 +750,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
@@ -1327,7 +1327,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
@@ -1611,7 +1611,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
@@ -1658,7 +1658,7 @@ This example deploys Qwen3.5-397B-A17B W4A8C8 on two 8-NPU 950DT hosts connected
 | Prefill | 1 / 8 | 30060 | 55220 | `memcache / true` | Look up, load, and save prefixes layer by layer |
 | Decode | 4 / 2 | 30050 | 56010 | `memcache / false` | Pool lookup disabled; receive KV from Prefill |
 
-#### 5.8.1 Prepare MemCache
+#### 5.8.1 Prepare Memcache
 
 Use the same W4A8C8 checkpoint revision and tokenizer on both nodes. Use a Model Runner V2 build that supports Qwen3.5 hybrid attention and Memcache layerwise loading with MultiConnector. Verify MXFP8 KV-scale preservation with this connector configuration as described in [Section 5.5.4](#554-c8-accuracy-and-compatibility-requirements). Keep the hybrid KV cache manager enabled.
 

@@ -40,7 +40,8 @@ name: PR CI
 #     │     ├─> unit-test
 #     │     └─> prepare-csrc-cache ─> end-to-end-test (+ end-to-end-test-upstream)
 #     └─> publish-suite-status   (bare CPU, no container: suite verdict, status
-#                                 publish and ci-gate-evaluate dispatch to bot_ci_gate_status.yaml)
+#                                 publish, optional main2main auto-merge and
+#                                 ci-gate-evaluate dispatch to bot_ci_gate_status.yaml)
 #
 # ============ end reader's guide ============
 
@@ -965,6 +966,35 @@ jobs:
               publish("ci-basic", os.environ["BASIC_STATE"], os.environ["BASIC_DESCRIPTION"])
           publish(os.environ["STATUS_CONTEXT"], os.environ["STATE"], os.environ["DESCRIPTION"])
           PY
+
+      - name: Enable auto-merge for main2main
+        # Request auto-merge while ci-gate is still pending. GitHub can reject
+        # the request once the PR is already mergeable.
+        if: >-
+          ${{
+            !cancelled() && github.event_name == 'repository_dispatch' &&
+            needs.prepare.outputs.mode == 'main2main' && needs.prepare.outputs.base_ref == 'main' &&
+            steps.verdict.outputs.state == 'success' && steps.publish.outcome == 'success'
+          }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          if [[ -z "$PAT_TOKEN" ]]; then
+            echo "::notice::Skipping main2main auto-merge because PAT_TOKEN is unset."
+            exit 0
+          fi
+          # Only run code from the trusted workflow revision with the merge token.
+          curl -fsS --retry 2 --connect-timeout 5 --max-time 15 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.github/workflows/scripts/main2main_automerge.py?ref=$GITHUB_WORKFLOW_SHA" \
+            -o "$RUNNER_TEMP/main2main_automerge.py"
+          python3 -I -u "$RUNNER_TEMP/main2main_automerge.py"
 
       - name: Request serialized ci-gate evaluation
         # Serialize with other gate signals after all statuses for this run are posted.

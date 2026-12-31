@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -330,8 +330,19 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        target_scale = reshaped_scale.transpose(0, 1)
 
+        # Plain attributes survive layerwise reload when it removes the non-persistent V3 buffers.
+        has_v3_cache = hasattr(layer, "_mxfp8_agmm_v3_weight")
+        if has_v3_cache or hasattr(layer, "agmm_v3_weight"):
+            # Refill before QMM repacking overwrites the checkpoint bytes on direct reload.
+            # Keep strides stable even when the loader restores a transposed weight view.
+            v3_weight = refill_derived(layer, "_mxfp8_agmm_v3_weight", padded_weight.contiguous())
+            v3_scale = refill_derived(layer, "_mxfp8_agmm_v3_scale", reshaped_scale.contiguous())
+            if not has_v3_cache:
+                layer.agmm_v3_weight = v3_weight.t()
+                layer.agmm_v3_scale = v3_scale
+
+        target_scale = reshaped_scale.transpose(0, 1)
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
@@ -367,11 +378,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
             weight_buffer.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
-
-        # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
-        if hasattr(layer, "agmm_v3_weight"):
-            layer.agmm_v3_weight = padded_weight.t()
-            layer.agmm_v3_scale = reshaped_scale
 
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
