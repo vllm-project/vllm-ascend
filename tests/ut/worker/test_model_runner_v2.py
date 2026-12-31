@@ -3484,12 +3484,20 @@ def _glm_mla_device_length_runner():
     runner.speculator.use_flashmla = True
     runner.speculator.attn_backends = {"draft.0": AscendMLABackend}
     runner.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
+    runner.speculative_config.draft_model_config.use_mla = True
     return runner, output, batch
 
 
 @pytest.mark.parametrize(
     "case,skip",
-    [("sfa", True), ("kv_consumer", True), ("dense_mla", False), ("mla_disabled", False), ("draft_fia", False)],
+    [
+        ("sfa", True),
+        ("draft_fa3", True),
+        ("kv_consumer", True),
+        ("dense_mla", False),
+        ("mla_disabled", False),
+        ("draft_fia", False),
+    ],
 )
 def test_glm_dcp_length_snapshot(case, skip):
     runner, output, batch = _glm_mla_device_length_runner()
@@ -3500,8 +3508,10 @@ def test_glm_dcp_length_snapshot(case, skip):
         del runner.model_config.hf_text_config.index_topk
     elif case == "mla_disabled":
         runner.model_config.use_mla = False
-    elif case == "draft_fia":
+    elif case in ("draft_fia", "draft_fa3"):
         runner.speculator.use_flashmla = False
+        runner.speculator.use_a3_mla_sink = case == "draft_fa3"
+        runner.speculative_config.draft_model_config.architectures = ["OtherMLADraft"]
 
     # Rejection crosses a KV block boundary. Only host consumers need the corrected count.
     runner.req_states.num_computed_tokens_np[0] = 129
@@ -3535,7 +3545,7 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "no_speculator",
         "method",
         "target_arch",
-        "draft_arch",
+        "non_mla_draft",
         "no_draft_config",
         "no_backends",
         "draft_fia",
@@ -3558,8 +3568,8 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculative_config.method = "eagle3"
     elif unsupported == "target_arch":
         runner.model_config.architecture = "KimiK3ForCausalLM"
-    elif unsupported == "draft_arch":
-        runner.speculative_config.draft_model_config.architectures = ["OtherDraftModel"]
+    elif unsupported == "non_mla_draft":
+        runner.speculative_config.draft_model_config.use_mla = False
     elif unsupported == "no_draft_config":
         runner.speculative_config.draft_model_config = None
     elif unsupported == "no_backends":

@@ -8,6 +8,7 @@ import torch
 from vllm.compilation import backends
 from vllm.compilation.backends import set_model_tag
 from vllm.config import CacheConfig, CUDAGraphMode, ParallelConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -3496,6 +3497,63 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
     model_tag: str, expected_use_pcp: bool, kimi_a3: bool
 ) -> None:
     """Keep physical PCP for the target and select the local A3 sink only for a compatible Kimi draft."""
+    impl = _make_a3_mla_impl(model_tag, kimi_a3=kimi_a3)
+    assert impl.use_pcp is expected_use_pcp
+    assert impl.use_dcp is (not kimi_a3)
+    assert impl.use_a3_mla_sink is kimi_a3
+    assert impl.is_pcp_decode_sharded is False
+
+
+@pytest.mark.parametrize(
+    "connector,children",
+    [
+        (None, ()),
+        ("SfaRemoteD2HConnector", ()),
+        ("MultiConnector", ("MooncakeConnectorV2",)),
+        ("MultiConnector", ("AscendStoreConnector", "SfaRemoteD2HConnector")),
+    ],
+)
+def test_glm_mla_dspark_fa3(connector, children):
+    transfer = None
+    if connector:
+        transfer = SimpleNamespace(
+            kv_connector=connector,
+            is_kv_producer=False,
+            is_kv_consumer=True,
+            kv_connector_extra_config={"connectors": [{"kv_connector": child} for child in children]},
+        )
+    impl = _make_a3_mla_impl("dspark_head", glm=True, transfer=transfer)
+    assert impl.use_a3_mla_sink and not impl.use_pcp
+    assert impl.use_dcp is (connector is None)
+
+
+def test_glm_mla_fa3_only_for_supported_draft_decode():
+    assert not _make_a3_mla_impl("backbone", glm=True).use_a3_mla_sink
+    assert not _make_a3_mla_impl("dflash_head", glm=True).use_a3_mla_sink
+    producer = KVTransferConfig(kv_connector="SfaRemoteD2HConnector", kv_role="kv_producer")
+    impl = _make_a3_mla_impl("dspark_head", glm=True, transfer=producer, context_kv_only=True)
+    assert not impl.use_a3_mla_sink
+    impl = _make_a3_mla_impl("dspark_head", glm=True, transfer=producer, missing_ops=True)
+    assert not impl.use_a3_mla_sink and not impl.use_flashmla
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_glm_mla_falls_back_to_fia_for_custom_sfa_layout(wrapped):
+    custom = dict(kv_connector="SfaRemoteD2HConnector", kv_role="kv_consumer", kv_connector_module_path="custom")
+    if wrapped:
+        transfer = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role="kv_consumer", kv_connector_extra_config={"connectors": [custom]}
+        )
+    else:
+        transfer = KVTransferConfig(**custom)
+    impl = _make_a3_mla_impl("dspark_head", glm=True, transfer=transfer)
+    assert not impl.use_a3_mla_sink and not impl.use_flashmla
+
+
+def _make_a3_mla_impl(model_tag, *, kimi_a3=False, glm=False, transfer=None, missing_ops=False, context_kv_only=False):
+    """Construct real MLA implementations with replicated drafts and CPU stand-ins for the process groups."""
+    from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
+
     mock_tp = MagicMock(spec=GroupCoordinator)
     mock_tp.world_size = 1
     mock_tp.rank_in_group = 0
@@ -3520,9 +3578,19 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
     vllm_config.model_config.hf_config = SimpleNamespace(model_type="deepseek_v3")
     vllm_config.model_config.hf_text_config = SimpleNamespace()
     vllm_config.cache_config = MagicMock(cache_dtype="auto", block_size=128)
-    vllm_config.speculative_config = MagicMock(method="dspark", num_speculative_tokens=4)
+    vllm_config.speculative_config = MagicMock(
+        method="dspark", num_speculative_tokens=4, prefill_context_kv_only=context_kv_only
+    )
     vllm_config.speculative_config.draft_model_config.quantization = None
-    vllm_config.kv_transfer_config = None
+    vllm_config.speculative_config.draft_model_config.use_mla = glm or kimi_a3
+    vllm_config.kv_transfer_config = transfer
+    if glm:
+        vllm_config.model_config.architecture = "GlmMoeDsaForCausalLM"
+        vllm_config.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
+        parallel = vllm_config.parallel_config
+        parallel.tensor_parallel_size = mock_tp.world_size = 4
+        parallel.prefill_context_parallel_size = 1 if transfer else 2
+        parallel.decode_context_parallel_size = 1 if transfer else 8
     if kimi_a3:
         vllm_config.parallel_config.pipeline_parallel_size = 1
         vllm_config.parallel_config.decode_context_parallel_size = 1
@@ -3551,11 +3619,24 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
         patch("vllm_ascend.attention.mla_v1.get_ascend_config", return_value=ascend_config),
         patch("vllm_ascend.attention.mla_v1.get_ascend_device_type", return_value=AscendDeviceType.A3),
         patch("vllm_ascend.attention.utils.get_ascend_device_type", return_value=AscendDeviceType.A3),
-        patch("vllm_ascend.attention.mla_v1.get_a3_mla_ops", return_value=(MagicMock(), MagicMock())),
+        patch(
+            "vllm.distributed.parallel_state._DCP",
+            MagicMock(world_size=vllm_config.parallel_config.decode_context_parallel_size, rank_in_group=0),
+        ),
+        patch(
+            "vllm.distributed.parallel_state._PCP",
+            MagicMock(world_size=vllm_config.parallel_config.prefill_context_parallel_size),
+        ),
+        patch("vllm_ascend.attention.a3_mla_sink.supports_a3_mla_window", return_value=True),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_a3_mla_ops",
+            return_value=None if missing_ops else (MagicMock(), MagicMock()),
+        ),
         patch("vllm_ascend.attention.mla_v1.enabling_mlapo", return_value=False),
     ):
-        impl = AscendMLAImpl(
-            num_heads=8,
+        impl_cls = AscendMlaDCPImpl if glm and not transfer else AscendMLAImpl
+        return impl_cls(
+            num_heads=16 if glm else 8,
             head_size=576,
             scale=1.0,
             num_kv_heads=1,
@@ -3584,10 +3665,6 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
             g_proj=None,
             use_mla_rope=True,
         )
-    assert impl.use_pcp is expected_use_pcp
-    assert impl.use_dcp is (not kimi_a3)
-    assert impl.use_a3_mla_sink is kimi_a3
-    assert impl.is_pcp_decode_sharded is False
 
 
 def test_mla_runtime_pcp_paths_follow_metadata_layout() -> None:

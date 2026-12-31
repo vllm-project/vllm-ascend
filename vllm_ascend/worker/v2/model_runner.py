@@ -1670,7 +1670,9 @@ class NPUModelRunner(GPUModelRunner):
         target = self.model_config.architecture
         draft_architectures = spec.draft_model_config.architectures or ()
         use_flashmla = getattr(self.speculator, "use_flashmla", False)
-        glm_mla_draft = "Glm5DSparkForCausalLM" in draft_architectures and use_flashmla
+        mla_device_lengths = (
+            use_flashmla or getattr(self.speculator, "use_a3_mla_sink", False)
+        ) and spec.draft_model_config.use_mla
         local_pair = (
             parallel_config.decode_context_parallel_size == 1
             and target
@@ -1679,11 +1681,11 @@ class NPUModelRunner(GPUModelRunner):
                 "MiniMaxM3SparseForConditionalGeneration",
                 "GlmMoeDsaForCausalLM",
             )
-            and ("Qwen3DSparkModel" in draft_architectures or glm_mla_draft)
+            and ("Qwen3DSparkModel" in draft_architectures or mla_device_lengths)
         )
         supported_pair = (
             local_pair
-            or (target == "GlmMoeDsaForCausalLM" and glm_mla_draft and _glm_dcp_uses_device_lengths(self))
+            or (target == "GlmMoeDsaForCausalLM" and mla_device_lengths and _glm_dcp_uses_device_lengths(self))
             or (
                 target == "KimiK31ForConditionalGeneration"
                 and "K3DSparkModel" in draft_architectures
@@ -1700,7 +1702,9 @@ class NPUModelRunner(GPUModelRunner):
         # Keep unverified parallel, offload and adaptive paths on host counts.
         return (
             bool(draft_backends)
-            and (all(backend is AscendFlashAttentionBackend for backend in draft_backends.values()) or use_flashmla)
+            and (
+                all(backend is AscendFlashAttentionBackend for backend in draft_backends.values()) or mla_device_lengths
+            )
             and parallel_config.pipeline_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and not self.ascend_config.sparse_kv_offload_config.enabled

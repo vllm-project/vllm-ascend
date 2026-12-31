@@ -46,7 +46,7 @@ def get_a3_mla_ops():
 
         init_logger_ascend(__name__).warning_once(
             "flash-attn-npu is installed but its native module failed to "
-            "import (%s); falling back to the default MLA attention path. "
+            "import (%s). "
             "Rebuild flash-attn-npu against the installed torch-npu to "
             "restore the A3 split-Q MLA fast path.",
             exc,
@@ -115,23 +115,25 @@ def supports_a3_mla(
     # normalize empty local rows before merging their LSE contributions.
     if impl.use_dcp and not getattr(impl, "supports_split_query_dcp", False):
         return False
-    # The caller shares A5's component-major cache transfer gate. Keep this
-    # provider boundary independent of vLLM's cache/connector imports.
     if impl.use_pcp or not supports_pd_layout(cfg):
         return False
-    if spec.method == "dspark" and is_k3_target(cfg):
-        # K3 drafts use split Q/Qv and full history regardless of target PP.
-        if impl.sliding_window is not None or dflash_draft_window or not supports_a3_mla_window():
-            return False
-        # Auto sizing still has a placeholder until MLA resolves 128-token pages.
-        if getattr(cfg.cache_config, "user_specified_block_size", True) is False:
-            return True
-    elif cfg.model_config.hf_config.model_type != "kimi_k31" or cfg.parallel_config.pipeline_parallel_size != 1:
+    kimi_k31 = cfg.model_config.hf_config.model_type == "kimi_k31"
+    if kimi_k31 and cfg.parallel_config.pipeline_parallel_size != 1:
         return False
-    elif spec.method == "dflash":
+    if spec.method == "dspark":
+        draft = spec.draft_model_config
+        if draft is None or not draft.use_mla or spec.prefill_context_kv_only:
+            return False
+        if not kimi_k31:
+            if impl.sliding_window is not None or dflash_draft_window or not supports_a3_mla_window():
+                return False
+            # Auto sizing still has a placeholder until MLA resolves 128-token pages.
+            if getattr(cfg.cache_config, "user_specified_block_size", True) is False:
+                return True
+    elif spec.method == "dflash" and kimi_k31:
         if not dflash_draft_window or impl.use_dcp or not supports_a3_mla_window():
             return False
-    elif spec.method != "dspark":
+    else:
         return False
     return cfg.cache_config.block_size > 0 and cfg.cache_config.block_size % PAGE_SIZE == 0
 
