@@ -87,6 +87,17 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Enable INT8 quantized KV storage for the AscendStore KV pool. Quantization
+    # happens at the pool boundary only: engine KV caches and the P->D transfer
+    # remain bf16. Toggling requires a pool flush (stale bf16 objects would
+    # collide with q8 objects). Default: 0 (disabled). Valid values: 0 or 1.
+    # This configuration is not sensitive.
+    "VLLM_ASCEND_KV_POOL_QUANT": lambda: _strict_binary_env("VLLM_ASCEND_KV_POOL_QUANT"),
+    # Scope pool-quant bridge syncs to the current NPU stream instead of a
+    # device-wide synchronize. Only effective when VLLM_ASCEND_KV_POOL_QUANT
+    # is enabled. Default: 0 (device-wide). Valid values: 0 or 1.
+    # This configuration is not sensitive.
+    "VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC": lambda: _strict_binary_env("VLLM_ASCEND_KV_POOL_QUANT_STREAM_SYNC"),
 }
 
 # end-env-vars-definition
