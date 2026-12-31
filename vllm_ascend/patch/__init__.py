@@ -244,54 +244,23 @@
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
 #
-# Main2main November 12: vLLM #66859 replaces routed-scale booleans with
-# RoutedScaleMode. Translate Ascend model callers before router construction
-# and forward native modes to both runners. Remove the boolean bridge when
-# the matched release also uses the enum.
 # ** 8. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
+#   1. `vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.__post_init__`
 #    Why:
-#       vllm's MoE factory function (formerly FusedMoE, now FusedMoEFactory on main).
-#       deepseek_v2 and other models do
-#       `from vllm.model_executor.layers.fused_moe import FusedMoEFactory`
-#       and call it directly, so on Ascend we must redirect it to AscendMoERunner
-#       before any model is imported.
-#    How：
-#       Patch the FusedMoEFactory binding in both the package `__init__` and the layer
-#       module so model imports pick up the Ascend runner. `worker/patch_fused_moe.py`
-#       reuses this platform patch to avoid double-wrapping the factory during
-#       worker initialization.
-#       The existing Ascend EPLB mapping hook reads the router's fixed fusion
-#       choice to avoid remapping physical IDs, preserving upstream
-#       BaseRouter._select_experts. Remove this check when upstream exposes
-#       a routing-result contract for IDs already mapped by the backend.
-#       Only v0.36.0 needs the Ascend config for non-gated ReLU-squared experts.
-#       Remove that override when the release supports the platform hook in vLLM #78471.
-#    Related PR (if no, explain why):
-#       No, vllm-ascend-specific MoE runner integration.
-#    Future Plan:
-#       Remove this patch once upstream exposes a backend dispatch / plugin hook
-#       for selecting the MoE runner implementation. Register warmup from the
-#       selected Ascend router initialization when that hook is available.
-#       Until then the factory registers EPLB map variants during model construction.
-#
-#   2. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       DeepSeek-V4 vision routing supplies `bias_vl` and
-#       `image_sentinel_lo` through the upstream MoE factory. The Ascend
-#       replacement factory must preserve those arguments so image tokens use
-#       the checkpoint's vision-specific expert-routing bias.
+#       v0.36.0 rejects non-gated activations (`is_act_and_mul=False`) on OOT
+#       platforms before Ascend can select its supported ReLU-squared
+#       (`relu2_no_mul`) experts. MoE routers, experts, and runners themselves
+#       use PluggableLayer OOT registration without patching FusedMoEFactory.
 #    How:
-#       Accept the two DeepSeek-V4 vision arguments in `_ascend_FusedMoE` and
-#       pass them to the Ascend router while leaving every other model's
-#       defaults unchanged.
+#       Gate the patch on `vllm_version_is("0.36.0")`: vLLM main uses
+#       `NPUPlatform.supports_non_gated_moe()` (vllm-project/vllm#78471) without
+#       patching, while v0.36.0 wraps `FusedMoEConfig.__post_init__` to allow
+#       `MoEActivation.RELU2_NO_MUL` on NPU and preserve all other errors.
 #    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/54566
+#       https://github.com/vllm-project/vllm/pull/78471
 #    Future Plan:
-#       Remove this DeepSeek-V4-specific argument bridge once upstream exposes
-#       a backend-neutral router configuration object or MoE factory extension
-#       hook that carries vision routing metadata into the Ascend runner.
+#       Remove this patch once v0.36.0 support ends.
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -527,23 +496,6 @@
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
 #
-# ** 6. File: worker/patch_fused_moe.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       The worker process re-imports the MoE factory after the platform
-#       patch has already redirected it to AscendMoERunner. Re-applying the
-#       monkey-patch directly would wrap an already-patched factory.
-#    How：
-#       Reuse the platform patch (`platform/patch_fused_moe.py`) so the monkey
-#       patch lives in a single module and is applied idempotently during worker
-#       initialization.
-#    Related PR (if no, explain why):
-#       No, see platform/patch_fused_moe.py.
-#    Future Plan:
-#       Remove this module together with platform/patch_fused_moe.py once upstream
-#       exposes a backend dispatch / plugin hook for selecting the MoE runner.
-#
 # ** 7. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Model and attention-backend level patches are listed below.
@@ -710,6 +662,7 @@
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
 #   2. `vllm.model_executor.models.lilicorr.DFlash2Qwen3DecoderLayer`
 #   3. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3ForCausalLM._read_mask_embedding`
+#   4. `vllm.model_executor.models.lilicorr.LiLiCorrHead`
 #    Why:
 #       The function directly calls the ops.rms_norm and ops.rotary_imbedding operators,
 #       but NPU does not have a corresponding implementation.
@@ -719,6 +672,7 @@
 #       import, so a subclass factory alone cannot select the Ascend layer.
 #       ModelScope raises NotExistError when optional mask_embedding.pt is absent,
 #       instead of returning None as the upstream helper expects.
+#       Ascend SDPA can specialize a batch dimension marked dynamic by LiLiCorrHead.
 #    How：
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
@@ -729,12 +683,14 @@
 #       it adds no tensor operations or synchronization to inference.
 #       Treat only ModelScope's missing mask_embedding.pt error as an absent
 #       override; preserve errors for malformed data and other missing files.
+#       Skip Dynamo compilation for LiLiCorrHead so ACL Graph captures its original ops.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57934
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for ops.*.
 #       Remove the LiLiCorr binding when upstream exposes a platform decoder factory.
 #       Remove the mask file wrapper when vLLM handles ModelScope's absence error.
+#       Remove the compile bypass when Ascend SDPA supports the head's dynamic batch.
 #
 # ** 16. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -776,19 +732,7 @@
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`
-#   2. `vllm.model_executor.models.qwen3_vl_moe.Qwen3MoeLLMForCausalLM.start_layer`,
-#      `vllm.model_executor.models.qwen3_vl_moe.Qwen3MoeLLMForCausalLM.end_layer`
-#    Why:
-#       Qwen3-VL-MoE checks the language-model pipeline boundary on non-first
-#       PP ranks, but Qwen3MoeLLMForCausalLM keeps start_layer/end_layer only
-#       on the inner model object.
-#    How:
-#       Expose start_layer/end_layer properties on Qwen3MoeLLMForCausalLM and
-#       forward them to the inner model.
-#    Future Plan:
-#       Remove this patch when upstream vLLM exposes these PP layer boundaries
-#       on the Qwen3-VL-MoE language-model wrapper.
-#   3. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
+#   2. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
 #      `vllm.model_executor.models.qwen3_moe.Qwen3MoeAttention.forward`
 #    Why:
 #       support triton_split_qkv_rmsnorm_mrope fused kernel for Qwen3Attention and Qwen3MoeAttention.
@@ -1133,6 +1077,55 @@
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
 #
+#   3. Target: `ParallelConfig.apply_deprecated_dcp_q_replicate`
+#    Why: Legacy Q replication and explicit -tp.q_proj can produce the same
+#       group size. Only the former should fall back on SFA and LoRA.
+#    How: Record only a smaller group added by the upstream conversion. Consume
+#       this marker during platform configuration, before process groups exist.
+#    Related PR: https://github.com/vllm-project/vllm/pull/71466
+#    Future plan: Remove the wrapper and cleanup when upstream retires the
+#       legacy options or checks platform support before converting them.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29479
+#
+
+# ** File: platform/patch_preload.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   Applied only when the installed vLLM provides `vllm.preload` (the vLLM
+#   main commit pinned by vllm-ascend main or newer). On vLLM v0.34.0 and
+#   v0.35.0 this patch does nothing and `load_format="ipc_cache"` is
+#   rejected at startup.
+#   1. `vllm.preload.daemon._run_daemon`
+#      `vllm.preload.daemon.WeightCacheDaemon`
+#      `vllm.preload.ipc_backends.IPC_BACKENDS["npu_ipc"]`
+#    Why:
+#       Upstream preload backends export CUDA IPC or VMM handles only, its
+#       daemon does not load plugins in spawned processes, and its warmup
+#       targets FlashInfer.
+#    How:
+#       Register an `npu_ipc` backend that exports ND NPU storages through
+#       torch_npu IPC, and map the default `torch_ipc` choice to it on NPU.
+#       Replace the spawn target and daemon class with Ascend adapters that
+#       install device patches, skip FlashInfer warmup, and reject vmm_ipc,
+#       daemon-to-daemon seeding and shared warmup stores. Retain the upstream
+#       protocol, manifest, watch and service loop.
+#    Related PR (if no, explain why):
+#       No; upstream has no device backend registration hook yet.
+#    Future Plan:
+#       Register the backend through a Platform hook once upstream provides one.
+#
+#   2. `vllm.preload.protocol.check_ipc_platform_support`
+#      `vllm.entrypoints.cli.preload.check_ipc_platform_support`
+#    Why:
+#       Upstream restricts IPC weight caching to CUDA/ROCm, preventing Ascend
+#       from reaching its NPU backend and daemon adapters.
+#    How:
+#       Allow the NPU platform and delegate other platforms to the original
+#       check. Rebind any already-imported CLI alias as well.
+#    Related PR (if no, explain why):
+#       No; upstream has no platform capability hook for IPC weight caching.
+#    Future Plan:
+#       Remove these overrides once upstream checks device IPC support through
+#       a Platform capability hook.
 
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
 # Why: Ascend replaces the upstream GDN forward/backend.
