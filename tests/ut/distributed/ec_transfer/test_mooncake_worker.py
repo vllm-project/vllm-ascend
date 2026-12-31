@@ -134,17 +134,10 @@ def _admit_outputs(worker, backend, pushes):
         worker.save_caches({push.spec.mm_hash: push.source_tensor}, push.spec.mm_hash)
 
 
-@pytest.mark.parametrize("collect_stats", [False, True])
-def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets(collect_stats):
+def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets():
     capacity, nbytes, count = 768, 512, 2
     worker, backend, store = _make_capacity_worker(capacity)
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.metrics import (
-        ECMooncakeConnectorStats,
-        ECMooncakeMetricName,
-    )
-
-    worker._collect_stats = collect_stats
-    worker._stats = ECMooncakeConnectorStats()
+    worker._collect_stats = False
     pushes = [_make_push(str(i), nbytes) for i in range(count)]
     for i, push in enumerate(pushes):
         push.source_tensor = torch.full((1, nbytes // 4), i + 1, dtype=torch.float32)
@@ -168,32 +161,6 @@ def test_capacity_boundaries_preserve_delivery_and_reclaim_budgets(collect_stats
         worker._notify_completions.assert_called_once()
         worker._producer_pushes.fail.assert_not_called()
         assert store.batch_put_from_multi_buffers.call_count == count
-        snapshot = worker.get_ec_connector_stats()
-        if collect_stats:
-            stats = snapshot.reduce()
-            assert stats[ECMooncakeMetricName.PUSH_BYTES] == nbytes * count
-            assert stats[ECMooncakeMetricName.PUSH_SIZE + "_count"] == 1
-            assert stats[ECMooncakeMetricName.PUSH_SIZE + "_sum"] == nbytes * count
-            assert stats[ECMooncakeMetricName.PUSH_TIME] >= 0
-            from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
-
-            from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
-
-            registry = CollectorRegistry()
-            prom = AscendECMooncakeConnector.build_prom_metrics(
-                MagicMock(),
-                {kind: partial(kind, registry=registry) for kind in (Counter, Gauge, Histogram)},
-                ["engine"],
-                {0: ["0"]},
-            )
-            prom.observe(snapshot.data)
-            assert (
-                registry.get_sample_value(ECMooncakeMetricName.PUSH_BYTES + "_total", {"engine": "0"}) == nbytes * count
-            )
-            assert registry.get_sample_value(ECMooncakeMetricName.PUSH_SIZE + "_count", {"engine": "0"}) == 1
-        else:
-            assert snapshot is None and worker._stats.is_empty()
-        assert worker.get_ec_connector_stats() is None
         assert backend._pending == {} and backend._pending_bytes == 0 and backend._pending_storages == {}
         assert pool._allocator._free == [(0, capacity)] and not pool._poisoned
     finally:

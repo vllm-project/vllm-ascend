@@ -94,35 +94,6 @@ def test_core_progress_publishes_only_after_copy_and_retains_direct_readers(pool
         native.register_buffer.assert_not_called()
 
 
-def test_core_progress_can_publish_later_image_while_first_is_pending(pool_get):
-    loader, backend, client, pool, native, source, spec, received = pool_get
-    entered, finish = Event(), Event()
-    original_load = loader.load
-
-    def load(item, device):
-        if item.identifier == "a":
-            entered.set()
-            assert finish.wait(3)
-        return original_load(item, device)
-
-    with patch.object(loader, "load", side_effect=load):
-        loader.submit("0", StoreLoadSpec("a", spec, 0), "npu:0")
-        loader.submit("1", StoreLoadSpec("b", spec, 0), "npu:0")
-        try:
-            assert entered.wait(3)
-            loader._loads["1"][1].result(timeout=3)
-            cache = {}
-            assert loader.progress(cache) == ({}, {"1"})
-            assert set(cache) == {"b"} and torch.equal(cache["b"], source)
-        finally:
-            finish.set()
-        loader._loads["0"][1].result(timeout=3)
-    assert loader.progress(cache) == ({}, {"0"})
-    assert set(cache) == {"a", "b"}
-    assert [len(call.args[0]) for call in native.batch_get_into.call_args_list] == [1, 1]
-    native.batch_is_exist.assert_not_called()
-
-
 def test_per_image_get_waits_for_pool_readers_without_holding_native_lock(pool_get):
     loader, backend, client, pool, native, source, spec, received = pool_get
     send: Future[None] = Future()

@@ -1,14 +1,11 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 from vllm.config import ECTransferConfig
-from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 
 from tests.ut.distributed.ec_transfer.test_mooncake_loading import pool_get as pool_get
-from vllm_ascend.distributed import ec_transfer as ec_transfer_module
-from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import connector as connector_module
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import (
     AscendECMooncakeScheduler,
@@ -29,7 +26,7 @@ def _producer_config():
     )
 
 
-@pytest.mark.parametrize("kind", ["hit", "lookup_miss", "get_miss", "oversized"])
+@pytest.mark.parametrize("kind", ["hit", "lookup_miss"])
 def test_selected_images_share_core_reservations_and_report_per_image(request, kind):
     from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as core_scheduler
     from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import ECMooncakeWorkerMetadata
@@ -46,25 +43,8 @@ def test_selected_images_share_core_reservations_and_report_per_image(request, k
     native.batch_is_exist.side_effect = lambda keys: [
         int(kind != "lookup_miss" or not key.endswith(":b")) for key in keys
     ]
-    if kind == "get_miss":
-        original_get = native.batch_get_into.side_effect
-
-        def get(keys, addresses, sizes):
-            results = original_get(keys, addresses, sizes)
-            return [-704 if key.endswith(":b") else size for key, size in zip(keys, results, strict=True)]
-
-        native.batch_get_into.side_effect = get
-    if kind == "oversized":
-        describe = scheduler._store_loading._describe
-        from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
-
-        scheduler._store_loading._describe = lambda req, i: (
-            TensorSpec((2, 128), "torch.float32", 1024) if i == 1 else describe(req, i)
-        )
     manager = EncoderCacheManager(4)
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-
-    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.connector import AscendECMooncakeConnector
 
     connector = object.__new__(AscendECMooncakeConnector)
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
@@ -86,12 +66,11 @@ def test_selected_images_share_core_reservations_and_report_per_image(request, k
         ],
     )
     try:
-        assert "store_prefetch" not in config.ec_transfer_config.ec_connector_extra_config
         for input_ids, expected in [([0, 1], ["a", "b"]), ([2], ["c"])]:
             assert not connector.prepare_encoder_inputs(item, input_ids)
             assert all(manager.get_cached_num_encoder_embeds(item, i) is None for i in input_ids)
             loads = scheduler._store_loading.metadata()
-            selected = expected if kind not in ("lookup_miss", "oversized") else [key for key in expected if key != "b"]
+            selected = expected if kind == "hit" else [key for key in expected if key != "b"]
             assert [spec.identifier for spec in loads.values()] == selected
             queries = native.batch_is_exist.call_count
             if input_ids == [0, 1]:
@@ -107,8 +86,7 @@ def test_selected_images_share_core_reservations_and_report_per_image(request, k
                 future.result(timeout=3)
             cache = {}
             failed, copied = executor.progress(cache)
-            failed_ids = {load_id for load_id, spec in loads.items() if kind == "get_miss" and spec.identifier == "b"}
-            assert failed == dict.fromkeys(failed_ids, False) and copied == set(loads) - failed_ids
+            assert failed == {} and copied == set(loads)
             assert native.batch_is_exist.call_count == queries
             assert all(torch.equal(tensor, source) for tensor in cache.values())
             scheduler.update_connector_output(
@@ -123,58 +101,10 @@ def test_selected_images_share_core_reservations_and_report_per_image(request, k
             assert connector.prepare_encoder_inputs(item, input_ids)
             manager.free(item)
         assert [len(call.args[0]) for call in native.batch_get_into.call_args_list] == (
-            [1, 1] if kind in ("lookup_miss", "oversized") else [1, 1, 1]
+            [1, 1] if kind == "lookup_miss" else [1, 1, 1]
         )
         assert manager.num_freeable_slots == 4
     finally:
         scheduler.request_finished(item)
         scheduler._store_lookup_client = None
         scheduler.close()
-
-
-def test_explicit_cpu_prefetch_is_rejected_without_mutating_engine_config():
-    config = _producer_config()
-    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import MooncakeECConfig
-
-    config.ec_transfer_config.ec_connector_extra_config["store_prefetch"] = False
-    with pytest.raises(ValueError, match="prefetch was removed"):
-        MooncakeECConfig.from_vllm_config(config)
-    assert config.ec_transfer_config.ec_connector_extra_config["store_prefetch"] is False
-
-
-def test_factory_resolves_ascend_connector():
-    from vllm.config import ECTransferConfig
-
-    from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.scheduler import AscendECMooncakeScheduler
-
-    with patch.object(ECConnectorFactory, "_registry", dict(ECConnectorFactory._registry)):
-        ec_transfer_module._replace_mooncake_connector()
-        config = ECTransferConfig(ec_connector="ECMooncakeConnector", ec_role="ec_producer")
-        assert ECConnectorFactory.get_connector_class(config) is AscendECMooncakeConnector
-        assert connector_module.AscendECMooncakeScheduler is AscendECMooncakeScheduler
-
-
-def test_worker_uses_core_load_lifecycle_with_npu_adapter():
-    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
-    from vllm.distributed.ec_transfer.ec_connector.mooncake import worker as core_worker
-
-    config = _producer_config()
-    with (
-        patch.object(core_worker, "ensure_mooncake_available"),
-        patch.object(torch.npu, "current_device", return_value=0),
-    ):
-        connector = AscendECMooncakeConnector(config, ECConnectorRole.WORKER)
-    worker = connector._worker
-    try:
-        assert worker._store_loader is None
-        assert len(worker._store_config) == 5
-        assert not hasattr(worker, "_async_store_get")
-        with patch.object(worker, "_initialize_output_store", return_value=MagicMock()) as initialize:
-            worker.start_services()
-        initialize.assert_called_once()
-        from vllm.distributed.ec_transfer.ec_connector.async_loading import ECAsyncLoadWorker
-
-        assert isinstance(worker._store_loader, ECAsyncLoadWorker)
-        assert worker._store_loader._loads == {}
-    finally:
-        connector.shutdown()

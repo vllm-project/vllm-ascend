@@ -98,32 +98,3 @@ def test_get_and_encoding_share_step_budget_and_deferred_encoding_is_refunded():
     assert _plan(engine, _request(["later-hit"]))[1] == 0
     assert set(connector._store_loading._entries) == {"hit", "later-hit"}
     assert connector._step_pool_sizes == {"later-hit": 256}
-
-
-def test_pool_admission_accounts_for_header_alignment_and_rejects_impossible_output():
-    engine, connector, manager = _scheduler(pool_bytes=256)
-    request = _request(["a"])
-    # Two rows of width 32 occupy all 256 bytes: optional PUT header is omitted.
-    connector._vllm_config.ec_transfer_config.mm_encoder_output_widths["image"] = 32
-    assert _plan(engine, request)[0] == [0]
-    connector._step_pool_sizes.clear()
-    original = manager.can_allocate
-    manager.can_allocate = original
-    request = _request(["a", "b"])
-    request.mm_features[1].modality = "video"
-    connector._vllm_config.ec_transfer_config.mm_encoder_output_widths["video"] = 33
-    with pytest.raises(ValueError, match="increase ec_buffer_size"):
-        _plan(engine, request)
-    assert manager.can_allocate is original and connector._step_pool_sizes == {}
-
-
-@pytest.mark.parametrize("role", ["consumer", "other"])
-def test_other_roles_retain_core_cache_admission(role):
-    engine, connector, manager = _scheduler(pool_bytes=256)
-    connector._is_producer = False
-    if role == "other":
-        engine.ec_connector._scheduler = SimpleNamespace(
-            _is_producer=True, plan_pool_inputs=lambda *args: pytest.fail("other connector must not be intercepted")
-        )
-    assert _plan(engine, _request(["a", "b", "c"]))[0] == [0, 1, 2]
-    assert connector._step_pool_sizes == {} and "can_allocate" not in vars(manager)

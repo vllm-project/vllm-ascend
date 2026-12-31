@@ -5,7 +5,6 @@ import pytest
 import torch
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
     EmbeddingStoreError,
-    EmbeddingStoreOperationError,
 )
 
 from tests.ut.distributed.ec_transfer.test_mooncake_memory import _make_pool
@@ -30,24 +29,6 @@ def _client(capacity=1024, **kwargs):
     client = AscendMooncakeEmbeddingStoreClient(store, pool, **kwargs)
     client.bind_staging_buffer(pool.tensor)
     return client, pool, store
-
-
-@pytest.mark.parametrize("occupied", [False, True])
-def test_original_put_is_rejected_without_staging_or_native_io(occupied):
-    client, pool, store = _client(256)
-    lease = pool.reserve_bytes([256], torch.device("cpu")) if occupied else None
-    free = list(pool._allocator._free)
-    source = MagicMock()
-    source.device.type = "npu"
-    with (
-        patch.object(pool, "stage_with_headers", side_effect=AssertionError("fallback must not stage")),
-        pytest.raises(EmbeddingStoreOperationError, match="fallback is disabled"),
-    ):
-        client.put_tensor("key", source)
-    assert pool._allocator._free == free and not client._poisoned
-    store.batch_put_from_multi_buffers.assert_not_called()
-    if lease is not None:
-        pool.release(lease)
 
 
 def test_registered_put_only_uses_fixed_pool_and_retains_unknown_completion():

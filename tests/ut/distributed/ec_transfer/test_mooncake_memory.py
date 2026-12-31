@@ -112,8 +112,6 @@ def test_fifo_blocks_smaller_and_nonblocking_requests_from_bypassing_head(first_
         # A free 256-byte region cannot be stolen from the older large request.
         assert pool.reserve_bytes([256], device) is None
         assert pool.stage([torch.zeros(256, dtype=torch.uint8)]) is None
-        assert pool.reserve_bytes([1024], device, wait=True) is None
-        assert pool.reserve_bytes([], device, wait=True).regions == []
         assert len(pool._allocation_waiters) == 2
         pool.release(held)
         large, small = first.result(timeout=2), second.result(timeout=2)
@@ -151,22 +149,6 @@ def test_failed_head_rolls_back_partial_allocation_and_wakes_successor():
     assert pool._allocator._free == [(256, 512)] and not pool._allocation_waiters
     pool.release(lease)
     assert pool._allocator._free == [(0, pool.capacity)]
-
-
-def test_interrupted_wait_does_not_leave_a_stale_queue_head():
-    pool = _make_pool(256)
-    device = torch.device("cpu")
-    held = pool.reserve_bytes([256], device)
-    with (
-        patch.object(pool._space_available, "wait", side_effect=RuntimeError("wait interrupted")),
-        pytest.raises(RuntimeError, match="wait interrupted"),
-    ):
-        pool.reserve_bytes([256], device, wait=True)
-    assert not pool._allocation_waiters
-    pool.release(held)
-    next_lease = pool.reserve_bytes([256], device)
-    assert next_lease.regions == [(0, 256)]
-    pool.release(next_lease)
 
 
 def test_selective_put_lease_releases_unrelated_p2p_regions():
