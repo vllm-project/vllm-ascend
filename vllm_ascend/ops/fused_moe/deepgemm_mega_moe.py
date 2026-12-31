@@ -73,9 +73,9 @@ def deepgemm_device_supported(group):
     cores = get_npu_cube_core_num()
     # All peers must select the same collective, including peers whose driver
     # does not expose the Cube count. Query only the device bound to this worker.
-    counts = [None] * group.world_size
+    counts: list[int | None] = [None] * group.world_size
     torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
-    known = [n for n in counts if n and n > 0]
+    known = [n for n in counts if n is not None and n > 0]
     unsupported = [n for n in known if n not in _DEEPGEMM_CUBE_GRID_FAMILY]
     grid_families = {_DEEPGEMM_CUBE_GRID_FAMILY[n] for n in known if n in _DEEPGEMM_CUBE_GRID_FAMILY}
     supported = not unsupported and len(grid_families) <= 1
