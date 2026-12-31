@@ -74,7 +74,6 @@ set `PP=1`, `PCP=1` and `DCP=1` there. Choose the **Prefill** settings below.
   does not access the Host mirror. Keep the same HiSparse setting as for
   P/D without the Store.
 - With `PCP > 1`, each worker has a private Host pool.
-- Do not enable `additional_config.sparse_kv_offload_config.enabled` with HiSparse.
 - **Auto host memory (`auto_total_host_mem_gib`)**: `hisparse_config.auto_total_host_mem_gib` automatically configures `HiSparseConnector` and, when prefix caching is enabled, `OffloadingConnector` for the Indexer cache so both pools cover the same token count. For MLA with private host pools, this budget applies **per rank** (for example, TP=8 at `64` GiB can use close to `512` GiB of host memory). It cannot be combined with `AscendStoreConnector`, `MooncakeConnectorStoreV1`, `UCMConnector`, `UCMConnectorV1`, `AscendOffloadingConnector`, `PCP > 1` with prefix caching, A3 HDK 25.5.1 MemFabric host mapping, or GLM5-Next FP8 LI (`indexer_kv_dtype="fp8"`).
 
 Concurrent MemFabric Host pool initialization can exhaust contiguous physical
@@ -450,7 +449,7 @@ before starting Decode.
     ```
 
 After both services are ready, route requests through the
-[D-first proxy](layerwise_and_sparse_kv_cache_offloading.md#4-start-the-pd-proxy).
+[D-first proxy](layerwise_kv_cache_offloading.md#3-start-the-pd-proxy).
 
 #### Reserve static huge pages on A5 (950PR and 950DT)
 

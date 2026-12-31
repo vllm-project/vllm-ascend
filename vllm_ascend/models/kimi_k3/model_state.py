@@ -23,7 +23,6 @@ class AscendKimiModelState(AscendMambaHybridModelState):
             or runner.model_config.architecture != "KimiK31ForConditionalGeneration"
             or runner.parallel_config.pipeline_parallel_size != 1
             or runner.parallel_config.prefill_context_parallel_size != 1
-            or runner.ascend_config.sparse_kv_offload_config.enabled
             or spec.enable_adaptive_verification
         ):
             return

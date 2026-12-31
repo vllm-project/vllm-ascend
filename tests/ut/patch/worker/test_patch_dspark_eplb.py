@@ -29,7 +29,6 @@ def test_invalid_target_is_still_rejected(phase):
     config.additional_config = {"eplb_config": {"load_collection_phase": phase}}
     config.parallel_config.enable_eplb = False
     ascend_cfg = ascend_config.AscendConfig(
-        sparse_kv_offload_config=ascend_config.SparseKVOffloadConfig(),
         eplb_config=ascend_config.EplbConfig(load_collection_phase=phase),
     )
     with pytest.raises(ValueError, match="requires --enable-eplb"):

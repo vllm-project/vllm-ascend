@@ -16,7 +16,7 @@ import torch
 from safetensors.torch import save_file
 from vllm.config import ParallelConfig
 
-from vllm_ascend.ascend_config import AscendConfig, EngramOffloadConfig, SparseKVOffloadConfig
+from vllm_ascend.ascend_config import AscendConfig, EngramOffloadConfig
 from vllm_ascend.models.deepseek_v41.engram.embedding import AscendParallelEngramEmbedding
 from vllm_ascend.models.deepseek_v41.engram.offload import EngramOffloadPool, make_offload_tables
 
@@ -131,16 +131,14 @@ def test_shared_engram_selects_worker_pool_without_backend(contribute):
     from vllm_ascend.ascend_config import SharedEngramConfig
 
     values = dict(store_url="tcp://127.0.0.1:8500", world_size=16, contribute=contribute)
-    config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), shared_engram=values)
+    config = AscendConfig(shared_engram=values)
     assert isinstance(config.shared_engram, EngramOffloadConfig)
     assert config.shared_engram.contribute == contribute
     adapter = TypeAdapter(EngramOffloadConfig)
     assert adapter.validate_json(adapter.dump_json(config.shared_engram)) == config.shared_engram
     with pytest.raises(ValueError):
-        AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig(), shared_engram=values | {"backend": "a3"})
-    legacy = AscendConfig(
-        sparse_kv_offload_config=SparseKVOffloadConfig(), shared_engram={"backend": "a3", "endpoint": "owner:29500"}
-    )
+        AscendConfig(shared_engram=values | {"backend": "a3"})
+    legacy = AscendConfig(shared_engram={"backend": "a3", "endpoint": "owner:29500"})
     assert isinstance(legacy.shared_engram, SharedEngramConfig)
 
 

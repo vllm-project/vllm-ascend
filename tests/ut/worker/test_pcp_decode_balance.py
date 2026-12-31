@@ -321,14 +321,12 @@ class TestBalanceRunner(TestCase):
 
 class TestBalanceConfig(TestCase):
     def test_policy_and_tau_defaults(self):
-        cfg = AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False))
+        cfg = AscendConfig()
         self.assertEqual(cfg.pcp_decode_balance_policy, "round_robin")
         self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.10)
 
     def test_tau_accepts_integer_zero(self):
-        cfg = AscendConfig(
-            sparse_kv_offload_config=SimpleNamespace(enabled=False), pcp_decode_balance_flatten_guard_tau=0
-        )
+        cfg = AscendConfig(pcp_decode_balance_flatten_guard_tau=0)
         self.assertIs(type(cfg.pcp_decode_balance_flatten_guard_tau), float)
         self.assertEqual(cfg.pcp_decode_balance_flatten_guard_tau, 0.0)
 
@@ -341,4 +339,4 @@ class TestBalanceConfig(TestCase):
             ("pcp_decode_balance_flatten_guard_tau", "0.0"),
         ):
             with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
-                AscendConfig(sparse_kv_offload_config=SimpleNamespace(enabled=False), **{key: value})
+                AscendConfig(**{key: value})

@@ -31,7 +31,6 @@ def make_spec(fmt):
     spec.cache_sparse_sfa_c8 = fmt == "c8"
     spec.cache_sparse_sfa_turboquant = fmt == "tq4"
     spec.kv_lora_rank, spec.qk_rope_head_dim = 512, 64
-    spec.store_on_host = False
     spec.block_size = 2
     return spec
 

@@ -5,7 +5,6 @@
 from copy import copy
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 
 from .fp8_wire_cache import create_cache, wire_capacity
 
@@ -22,8 +21,6 @@ class MooncakeConnectorV2(MooncakePullConnector):
         self.capacity = wire_capacity(transfer)
         if not self.capacity or transfer.kv_role != "kv_producer":
             raise ValueError("MiniMax transfer views require a pull producer with compact slots")
-        if MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config):
-            raise ValueError("MiniMax transfer views do not support sparse KV offload")
         super().__init__(vllm_config, role, kv_cache_config)
         if self.connector_scheduler is not None:
             self.cache = create_cache(self.connector_scheduler)

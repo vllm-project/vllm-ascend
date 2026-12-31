@@ -18,7 +18,7 @@ see [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_opti
 The pooling configuration on this page keeps per-layer KV buffers resident in
 NPU memory. For shared-buffer Prefill offload, see the supported models and PD
 configuration in the
-[Layerwise and Sparse KV Cache Offloading Guide](layerwise_and_sparse_kv_cache_offloading.md).
+[Layerwise KV Cache Offloading Guide](layerwise_kv_cache_offloading.md).
 
 ### Usage Scenarios
 

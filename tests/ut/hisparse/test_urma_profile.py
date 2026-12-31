@@ -227,7 +227,7 @@ class TestUrmaProfile(TestCase):
 
     def test_startup_validates_urma_only_with_hisparse(self):
         hi, mooncake = self._pd()
-        ascend_config = NS(sparse_kv_offload_config=NS(enabled=False))
+        ascend_config = NS()
         mooncake["kv_connector_extra_config"]["enable_hisparse_urma_prefetch"] = False
         _validate_hisparse_config(self.config, ascend_config)
         self.assertTrue(is_urma_prefetch_enabled(self.config))

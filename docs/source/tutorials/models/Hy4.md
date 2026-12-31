@@ -226,9 +226,6 @@ Run the following commands inside the prepared containers. Replace paths beginni
         }' \
         --additional-config '{
           "weight_nz_mode": 1,
-          "sparse_kv_offload_config": {
-            "enabled": false
-          },
           "enable_mlapo": true,
           "enable_fused_mc2": 1,
           "ascend_compilation_config": {
@@ -304,9 +301,6 @@ Run the following commands inside the prepared containers. Replace paths beginni
         }'
         --additional-config '{
           "weight_nz_mode": 1,
-          "sparse_kv_offload_config": {
-            "enabled": false
-          },
           "enable_mlapo": true,
           "enable_fused_mc2": 1,
           "ascend_compilation_config": {

@@ -34,9 +34,6 @@
 - symbol: vllm_ascend.distributed.kv_transfer.kv_pool.ucm_connector.connector:UCMConnectorV1.get_block_ids_with_load_errors
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_invalid_blocks_handler
 
-- symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker:SFAPDRD2HConsumerWorker.get_block_ids_with_load_errors
-  handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_invalid_blocks_handler
-
 # Requests still waiting for remote KV, sampled before build_connector_meta
 # drains the pending collection.
 - symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_scheduler:MooncakePullConnectorScheduler.build_connector_meta
@@ -49,9 +46,6 @@
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
 
 - symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector:MooncakeConnectorScheduler.build_connector_meta
-  handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
-
-- symbol: vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.scheduler:SFAPDRD2HScheduler.build_connector_meta
   handler: vllm_ascend.observability.ms_metrics.handlers:kv_transfer_remote_waiting_handler
 
 - symbol: vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler:BaseKVPoolScheduler.build_connector_meta

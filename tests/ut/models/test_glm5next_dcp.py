@@ -52,9 +52,6 @@ def test_glm_kpool_selects_main_attention_independently_of_indexer_layout(monkey
     config.parallel_config.prefill_context_parallel_size = pcp
     config.attention_config = SimpleNamespace(hisparse_config=None)
     monkeypatch.setattr(sfa, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(
-        sfa, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-    )
 
     assert sfa.AscendSFABackend.get_impl_cls() is impl
     assert sfa.AscendSFABackend.get_builder_cls() is builder

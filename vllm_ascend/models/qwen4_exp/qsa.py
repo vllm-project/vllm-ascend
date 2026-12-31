@@ -2335,7 +2335,6 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
                 query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np[: batch.num_reqs + 1]),
                 slot_mapping=context.global_slot_mappings[group, :num_write_tokens],
                 max_query_len=int(batch.num_scheduled_tokens.max(initial=0)),
-                token_to_req=None,
                 _num_computed_tokens_cache=None,
                 _token_to_req_indices_cache=None,
             )

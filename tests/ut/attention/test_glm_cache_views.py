@@ -552,7 +552,6 @@ def test_glm_with_flash_attention_draft_uses_unified_pool(
 @pytest.mark.parametrize(
     "scenario",
     [
-        "store_on_host",
         "blhnc_non_dense_main",
         "blnhc_full_attn_draft",
         "multi_group_layerwise",
@@ -575,7 +574,6 @@ def test_specialized_or_incompatible_layouts_route_to_legacy_allocator(monkeypat
         dtype=torch.float16,
         kv_lora_rank=8,
         qk_rope_head_dim=4,
-        store_on_host=(scenario == "store_on_host"),
     )
     specs: dict[str, AscendMLAAttentionSpec | AscendSFAIndexerCacheSpec | FullAttentionSpec] = {
         "main.0": main,
