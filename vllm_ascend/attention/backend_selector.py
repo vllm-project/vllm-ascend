@@ -153,8 +153,8 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(selector, *, allow_mm_prefix: bool = False) -> bool:
-    """Validate the selected layer's attention properties and FA3 availability."""
+def _validate_fa3_common_constraints(config: VllmConfig | None, selector, *, allow_mm_prefix: bool = False) -> bool:
+    """Validate the layer and, when provided, its target configuration."""
     from vllm.v1.attention.backend import AttentionType
 
     disallowed_flags = (
@@ -171,6 +171,7 @@ def _validate_fa3_common_constraints(selector, *, allow_mm_prefix: bool = False)
         and selector.dtype in (torch.float16, torch.bfloat16)
         and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
         and not any(getattr(selector, flag, False) for flag in disallowed_flags)
+        and (config is None or not getattr(config.speculative_config, "enable_adaptive_verification", False))
         and util.find_spec("flash_attn_npu_3") is not None
     )
 
@@ -208,8 +209,7 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         backend not in dense_backends
         or not get_current_hardware_profile().supports(HardwareCapability.FLASH_ATTN_NPU_3)
         or selector.use_pcp
-        or getattr(config.speculative_config, "enable_adaptive_verification", False)
-        or not _validate_fa3_common_constraints(selector)
+        or not _validate_fa3_common_constraints(config, selector)
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
@@ -238,12 +238,12 @@ def supports_fa3_device_lengths(
     if spec is None or spec.draft_model_config is None:
         return False
 
-    # Only causal Gemma 4 full layers previously allowed a vision prefix.
-    # Newly eligible draft layers must not enable the CPU length shortcut.
+    # Preserve the original CPU length policy after binding the draft. Only causal
+    # Gemma 4 full layers previously allowed the target's vision prefix.
     all_gemma4_full = bool(draft_layer_names)
     for name in draft_layer_names or ():
         layer = config.compilation_config.static_forward_context.get(name)
-        if _uses_gemma4_fa3(config, layer):
+        if getattr(layer, "sliding_window", None) is None and _uses_gemma4_fa3(config, layer):
             if config.attention_config.use_non_causal:
                 return False
             continue
@@ -310,30 +310,29 @@ def _select_flash_attn_backend(backend_key, selector) -> str | None:
     if not fa3 or (draft and cann):
         return None
     if draft:
-        # Draft queries attend to projected context KV without the target's image spans.
-        if not _validate_fa3_common_constraints(selector, allow_mm_prefix=True):
-            # Gemma 4 full attention has no 512-dim FIA fallback on A2/A3.
-            if _uses_gemma4_fa3(config, selector):
-                raise ValueError("A2/A3 Gemma 4 512-dim full-attention draft layers require a compatible FA3 backend.")
+        # The loader retains the target config. Draft queries use their own selector
+        # and projected context KV without the target's image spans.
+        if not _validate_fa3_common_constraints(None, selector, allow_mm_prefix=True):
+            # TND FIA requires separate Q/K RoPE tensors at D=512. Dense drafts provide neither.
+            if getattr(selector, "head_size", None) == 512:
+                raise ValueError("A2/A3 512-dim dense draft layers require a compatible FA3 backend.")
             return None
     elif _uses_gemma4_fa3(config, selector):
         _require_gemma4_fa3(config, selector)
-    elif not (supports_fa3_device_lengths(config, model_tag) and _validate_fa3_common_constraints(selector)):
+    elif not (supports_fa3_device_lengths(config, model_tag) and _validate_fa3_common_constraints(config, selector)):
         return None
     return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
-    """Match A2/A3 Gemma 4 full attention at selection time or on a bound layer."""
+    """Select FA3 for A2/A3 Gemma 4 512-dim full-attention decoder layers."""
     from vllm.v1.attention.backend import AttentionType
 
     if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
         return False
-    # The selector exposes a flag, while a bound layer stores the window size.
     if (
         getattr(selector, "head_size", None) != 512
         or getattr(selector, "has_sliding_window", False)
-        or getattr(selector, "sliding_window", None) is not None
         or getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
     ):
         return False
@@ -366,8 +365,7 @@ def _require_gemma4_fa3(config, selector) -> None:
     if not (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
-        and not getattr(config.speculative_config, "enable_adaptive_verification", False)
-        and _validate_fa3_common_constraints(selector, allow_mm_prefix=True)
+        and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
         and _validate_fa3_global_constraints(
             config,
             allow_local_draft=False,
