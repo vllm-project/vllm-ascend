@@ -1,0 +1,8 @@
+pr: 29626
+entries:
+  - category: performance
+    text: >-
+      In batch-invariant mode without the AscendC batch-invariant package,
+      linear layers now reuse compiled Triton kernels across more input
+      lengths. On one A2, a BF16 workload with 32 row counts and 4,096
+      input and output features needed one compilation instead of 25.
