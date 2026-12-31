@@ -22,6 +22,23 @@ def _copy_load_config(load_config: LoadConfig, load_format: str) -> LoadConfig:
     return copied
 
 
+def _copy_load_config_without_extra_config(load_config: LoadConfig) -> LoadConfig:
+    """Return a shallow copy of ``load_config`` with the extra config cleared.
+
+    Upstream ``DefaultModelLoader.__init__`` validates
+    ``model_loader_extra_config`` against a hardcoded whitelist and rejects the
+    plugin-specific keys (``fast_restore``, ``checkpoint_path``, ``verify``,
+    ``bulk_h2d``, ``bulk_chunk_mb``) before ``BigTensorConfig.from_extra_config``
+    gets to parse them. Clearing the extra config on a copy keeps the shared
+    config object untouched (see ``_copy_load_config``) while the superclass
+    sees no keys it cannot validate; ``BigTensorLoader`` reads the plugin config
+    from the original object.
+    """
+    copied = copy.copy(load_config)
+    copied.model_loader_extra_config = {}
+    return copied
+
+
 class BigTensorDefaultLoader(DefaultModelLoader):
     """DefaultModelLoader that treats 'bigtensorloader' like 'safetensors'.
 
@@ -29,6 +46,16 @@ class BigTensorDefaultLoader(DefaultModelLoader):
     snapshot round-trip is validated with); ``_prepare_weights`` masquerades
     as safetensors so upstream keeps setting its allow_patterns.
     """
+
+    def __init__(self, load_config: LoadConfig):
+        # BigTensorLoader parses the plugin-specific model_loader_extra_config
+        # itself (BigTensorConfig.from_extra_config) after this call; upstream
+        # DefaultModelLoader.__init__ would reject fast_restore / checkpoint_path
+        # against its hardcoded whitelist before that parsing runs. Hand the
+        # superclass a shallow copy with the extra config cleared -- never mutate
+        # the shared config object, which concurrently loading draft/target
+        # models can read (see _copy_load_config).
+        super().__init__(_copy_load_config_without_extra_config(load_config))
 
     def _prepare_weights(self, *args, **kwargs):
         # Masquerade on a copied config handed to an independent loader --
