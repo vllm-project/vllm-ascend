@@ -1,0 +1,7 @@
+pr: 29625
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect random token selection on A2 and A3 when fused
+      categorical sampling uses a small vocabulary. With 8,305 tokens
+      and equal logits, the sampler could repeatedly select token 8191.
