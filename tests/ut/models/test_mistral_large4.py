@@ -1102,6 +1102,7 @@ def test_the_compiled_graph_hands_the_impl_the_current_step_positions():
 
 @pytest.mark.parametrize("tp,pcp,rank", [(8, 1, 0), (8, 1, 7), (2, 1, 1), (4, 2, 1), (4, 2, 2), (2, 4, 0), (1, 8, 0)])
 def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkeypatch, tp, pcp, rank):
+    """Check causal KV lengths and TopK row order across TP ranks, and fallback for unsupported layouts."""
     from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadata
     from vllm_ascend.models.mistral_large4 import qli
 
@@ -1181,6 +1182,7 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
         use_torch_npu_lightning_indexer=False,
         topk_tokens=2048,
     )
+    # Use global row IDs as scores so the mock TopK result reveals any reordering during gather.
     query = torch.empty((8192, 32, 128), dtype=torch.float8_e4m3fn)
     weights = torch.arange(8192, dtype=torch.float32).view(-1, 1).expand(-1, 32)
     result = metadata.topk_selector(query, weights, indexer, metadata, torch.empty(8192 * 32))
@@ -1204,6 +1206,7 @@ def test_mistral_qli_prefill_partition_preserves_absolute_causal_position(monkey
         q, scales, shape, scores = metadata.project_local_query(indexer, weights, weights, weights, weights)
         assert shape == (rows, 32, 128)
         torch.testing.assert_close(scores, local)
+        # The middle request spans rank boundaries. Each rank must retain its cached prefix.
         common.num_reqs = 3
         common.query_start_loc_cpu = torch.tensor([0, 512, 7680, 8192])
         metadata.block_table = torch.arange(3).view(3, 1)
