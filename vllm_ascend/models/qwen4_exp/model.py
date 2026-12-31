@@ -14,6 +14,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -292,6 +293,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
     _aux_hidden_state_source: str = "hc_mean"
+    _relay_hc_mix: bool = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
@@ -318,11 +320,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             super().__init__(vllm_config=with_qwen_moe_quantization(vllm_config), prefix=prefix)
         self._head_parallel_group = head_parallel_group
         if vllm_version_is("0.36.0"):
-            # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
-            # the local forward can capture the requested HC state.
-            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(
-                getattr(vllm_config, "speculative_config", None)
-            )
+            # v0.36.0 has no aux tap API. Resolve the DFlash2/DSpark source.
+            spec = getattr(vllm_config, "speculative_config", None)
+            self._aux_hidden_state_source = _resolve_aux_hidden_state_source(spec)
+            if getattr(parallel, "pipeline_parallel_size", 1) > 1 and spec is not None and spec.method == "dflash":
+                draft = spec.draft_model_config
+                if "DFlash2DraftModel" in (draft.architectures or ()):
+                    self.supports_aux_hidden_states_over_pp = True  # type: ignore[misc]
+                    self._relay_hc_mix = self._aux_hidden_state_source == "hc_mix"
         model_layers = self.layers[self.start_layer : self.end_layer]
         # The host metadata builder can prepare the first block-table column
         # once per step.  Opt every Qwen4Exp GDN layer into that shared vector
@@ -345,6 +350,22 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             self._dynamic_arg_dims = {
                 name: dims for name, dims in dynamic_arg_dims.items() if name != "query_start_loc"
             }
+
+    if vllm_version_is("0.36.0"):
+
+        def _cache_aux_pp_layout(self) -> None:
+            if not self._relay_hc_mix:
+                super()._cache_aux_pp_layout()
+                return
+            self._aux_slot_base_cached = bisect_left(self.aux_hidden_state_layers, self.start_layer)
+
+        def aux_hidden_state_slot_keys(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+            if not self._relay_hc_mix:
+                return super().aux_hidden_state_slot_keys()
+            base = self._aux_slot_base_cached
+            end = base if get_pp_group().is_last_rank else bisect_left(self.aux_hidden_state_layers, self.end_layer)
+            key = self.AUX_HIDDEN_STATE_KEY
+            return tuple(f"{key}{i}" for i in range(base)), tuple(f"{key}{i}" for i in range(base, end))
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
@@ -459,7 +480,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         full_num_tokens = positions.shape[-1]
         use_hc_mix = self._aux_hidden_state_source == "hc_mix"
         aux_hidden_states: list[torch.Tensor] = []
-        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+        if not use_hc_mix and get_pp_group().is_first_rank and 0 in self.aux_hidden_state_layers:
             # The pre-layer state is the layer-0 tap.
             aux_hidden_states.append(_reduce_hc_aux_hidden(self, hidden_states))
         block_output = None
@@ -512,7 +533,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
-            return IntermediateTensors({"hidden_states": hidden_states})
+            if self.use_hc_sequence_parallel and aux_hidden_states:
+                gathered = sp_all_gather(torch.cat(aux_hidden_states, dim=-1))[:full_num_tokens]
+                aux_hidden_states = [t.contiguous() for t in gathered.split(self.config.hidden_size, dim=-1)]
+            return IntermediateTensors(
+                {"hidden_states": hidden_states, **self.pack_local_aux_hidden_states(aux_hidden_states)}
+            )
 
         final_mixer = self.hyper_connection_mixer
         assert final_mixer is not None

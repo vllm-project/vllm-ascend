@@ -191,6 +191,130 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
+def test_qwen4_dflash2_pp_capability(monkeypatch):
+    from vllm_ascend.models.qwen4_exp import model
+
+    base = model.AscendQwen4ExpModel.__mro__[1]
+
+    def init_layers(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.start_layer = self.end_layer = 0
+        self.layers = torch.nn.ModuleList()
+
+    monkeypatch.setattr(base, "__init__", init_layers)
+    draft = SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        hf_config=SimpleNamespace(aux_hidden_state="hc_mix"),
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=2, prefill_context_parallel_size=1, use_ubatching=False),
+        speculative_config=SimpleNamespace(method="dflash", draft_model_config=draft),
+        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+    )
+    net = model.AscendQwen4ExpModel(vllm_config=config)
+    if vllm_version_is("0.36.0"):
+        assert net.supports_aux_hidden_states_over_pp and net._relay_hc_mix
+    else:
+        assert not net._relay_hc_mix
+        assert net.supports_aux_hidden_states_over_pp == base.supports_aux_hidden_states_over_pp
+
+
+if vllm_version_is("0.36.0"):
+
+    @pytest.mark.parametrize(
+        "source,bounds,taps,expected_keys",
+        [
+            ("hc_mix", (0, 2, 4, 6), (1, 4, 6), [(0, 1), (1, 0), (1, 0)]),
+            ("hc_mix", (0, 20, 40), (20, 24, 28, 32, 36), [(0, 0), (0, 0)]),
+            ("hc_mean", (0, 2, 4), (0, 2, 4), [(0, 2), (2, 0)]),
+        ],
+    )
+    def test_qwen4_dflash2_pp_slot_layout(monkeypatch, source, bounds, taps, expected_keys):
+        import vllm.distributed.parallel_state as parallel_state
+
+        from vllm_ascend.models.qwen4_exp import model
+
+        monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+        net = object.__new__(model.AscendQwen4ExpModel)
+        net._relay_hc_mix = source == "hc_mix"
+        for rank, ((start, end), (n_up, n_local)) in enumerate(zip(zip(bounds[:-1], bounds[1:]), expected_keys)):
+            group = SimpleNamespace(
+                world_size=len(expected_keys), is_first_rank=rank == 0, is_last_rank=end == bounds[-1]
+            )
+            for mod in (model, parallel_state):
+                monkeypatch.setattr(mod, "get_pp_group", lambda group=group: group)
+            net.start_layer, net.end_layer = start, end
+            net._set_aux_hidden_state_layers(taps)
+            upstream, local = net.aux_hidden_state_slot_keys()
+            assert upstream == tuple(f"aux_hidden_states_{i}" for i in range(n_up))
+            assert local == tuple(f"aux_hidden_states_{i}" for i in range(n_up, n_up + n_local))
+
+    @pytest.mark.parametrize(
+        "source,is_first,sp,taps,expected",
+        [
+            (
+                "hc_mix",
+                True,
+                True,
+                (0, 2),
+                {"aux_hidden_states_0": torch.tensor([[11.0], [12.0], [11.0]])},
+            ),
+            (
+                "hc_mean",
+                False,
+                False,
+                (0, 1, 2),
+                {"aux_hidden_states_2": torch.tensor([[5.0], [6.0], [5.0]])},
+            ),
+        ],
+    )
+    def test_qwen4_dflash2_pp_non_last_pack(monkeypatch, source, is_first, sp, taps, expected):
+        import vllm.distributed.parallel_state as parallel_state
+        from vllm.sequence import IntermediateTensors
+
+        from vllm_ascend.models.qwen4_exp import model
+
+        group = SimpleNamespace(world_size=2, is_first_rank=is_first, is_last_rank=False)
+        for mod in (model, model.upstream_model, parallel_state):
+            monkeypatch.setattr(mod, "get_pp_group", lambda: group)
+        monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+        if sp:
+            for mod in (model, model.upstream_model):
+                monkeypatch.setattr(mod, "sp_shard", lambda v: v[:2])
+                monkeypatch.setattr(mod, "sp_all_gather", lambda v: torch.cat((v, v), dim=0))
+
+        net = object.__new__(model.AscendQwen4ExpModel)
+        torch.nn.Module.__init__(net)
+        net.config = SimpleNamespace(hc_count=2, hidden_size=1, num_hidden_layers=4)
+        net.start_layer, net.end_layer = (0, 1) if is_first else (1, 2)
+        net.use_hc_sequence_parallel = sp
+        net._mtp_hidden_buffer = None
+        net._aux_hidden_state_source = source
+        net._relay_hc_mix = source == "hc_mix"
+        net._set_aux_hidden_state_layers(taps)
+        layer = MagicMock(
+            side_effect=lambda *, hidden_states, return_aux_hidden_state=False, **kw: (
+                (hidden_states + 1, hidden_states[:, :1], None, hidden_states[:, :1] + 10)
+                if return_aux_hidden_state
+                else (hidden_states + 1, hidden_states[:, :1], None)
+            )
+        )
+        layer.mlp_hyper_connection.combine.side_effect = lambda x, *_: x
+        net.layers = [layer, layer]
+
+        x = torch.tensor([[1.0], [2.0], [1.0]])
+        inter = None if is_first else IntermediateTensors({"hidden_states": (x + 3).repeat(1, 2)})
+        out = net.forward(
+            None,
+            torch.arange(3),
+            intermediate_tensors=inter,
+            inputs_embeds=x if is_first else None,
+        )
+        assert set(out.tensors) == {"hidden_states", *expected}
+        for key, value in expected.items():
+            torch.testing.assert_close(out[key], value)
+
+
 @pytest.mark.parametrize(
     "source,layers,expected",
     [
