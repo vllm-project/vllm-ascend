@@ -449,13 +449,10 @@ def rejection_sample(
         draft_logits = target_logits.new_empty(1, 1, 1)
     else:
         draft_vocab_size = draft_logits.size(-1)
-        if vllm_version_is("0.35.0"):
-            vocab_size = min(vocab_size, draft_vocab_size)
-        else:
-            assert draft_vocab_size <= vocab_size
+        assert draft_vocab_size <= vocab_size
     # vLLM #61152 adds the draft width to each upstream kernel launch.
-    draft_vocab_args = () if vllm_version_is("0.35.0") else (draft_vocab_size,)
-    draft_temp_kwargs = {} if vllm_version_is("0.35.0") else {"draft_temp_ptr": draft_temperature}
+    draft_vocab_args = (draft_vocab_size,)
+    draft_temp_kwargs = {"draft_temp_ptr": draft_temperature}
 
     # Compute the block-level logits stats, such as target argmax
     # (for greedy requests), and target max + softmax exponential
@@ -636,7 +633,7 @@ def rejection_sample(
         USE_ENTROPY_VERIFY=use_entropy_verify,
         POSTERIOR_THRESHOLD=posterior_threshold if use_entropy_verify else 1.0,
         POSTERIOR_ALPHA=posterior_alpha if use_entropy_verify else 0.0,
-        NAN_SAFE=not vllm_version_is("0.35.0"),
+        NAN_SAFE=not vllm_version_is("0.36.0"),
         num_warps=1,
     )
 

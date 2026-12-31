@@ -169,13 +169,12 @@ def test_full_draft_residual_accepts_logits_dtypes(dtype):
     reason="Requires Ascend A2/A3/A5",
 )
 @torch.inference_mode()
-def test_full_draft_residual_preserves_target_only_vocabulary_on_main():
+def test_full_draft_residual_preserves_target_only_vocabulary():
     target_row = torch.full((1025,), float("-inf"), device=DEVICE)
     target_row[0] = 0.0
     target_row[-1] = 1000.0
     draft_logits = torch.tensor([[[float("-inf"), 0.0]]], device=DEVICE)
-    normalized_target = target_row[: draft_logits.shape[-1]] if vllm_version_is("0.35.0") else target_row
-    target_lse = torch.logsumexp(normalized_target, dim=0).reshape(1)
+    target_lse = torch.logsumexp(target_row, dim=0).reshape(1)
     sampled = torch.full((1, 2), -1, dtype=torch.int64, device=DEVICE)
     num_sampled = torch.zeros(1, dtype=torch.int32, device=DEVICE)
     temperature, seed = _request_state_tensors([0], [1.0])
@@ -195,7 +194,7 @@ def test_full_draft_residual_preserves_target_only_vocabulary_on_main():
         _position_tensor(2),
     )
 
-    assert sampled[0, 0].item() == (0 if vllm_version_is("0.35.0") else target_row.numel() - 1)
+    assert sampled[0, 0].item() == target_row.numel() - 1
     assert num_sampled[0].item() == 1
 
 
@@ -530,6 +529,46 @@ def test_full_draft_residual_distribution_matches_positive_p_minus_q():
     )
     torch.npu.synchronize()
     _assert_distribution(sampled[:, 0], expected)
+
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Empty-residual sampling is main-only")
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@torch.inference_mode()
+def test_empty_residual_samples_from_target_distribution():
+    """When p == q empties the residual, fall back to a random draw from p, not the target argmax."""
+    probs = torch.tensor([0.35, 0.30, 0.20, 0.10, 0.05], dtype=torch.float32)
+    lengths = [2] * STAT_TRIALS
+    total_logits = sum(lengths)
+    rows = probs.log()
+    target_logits = _repeat_rows(rows, total_logits).to(DEVICE)
+    draft_logits = rows.view(1, 1, -1).expand(STAT_TRIALS, 1, -1).contiguous().to(DEVICE)
+    sampled = torch.full((STAT_TRIALS, 2), -1, dtype=torch.int64, device=DEVICE)
+    num_sampled = torch.zeros(STAT_TRIALS, dtype=torch.int32, device=DEVICE)
+    zeros = torch.zeros(STAT_TRIALS, dtype=torch.float32, device=DEVICE)
+
+    resample(
+        sampled,
+        num_sampled,
+        target_logits,
+        zeros,
+        draft_logits,
+        zeros,
+        _cu_num_logits(lengths),
+        _expanded_mapping(lengths),
+        torch.zeros(total_logits, dtype=torch.int32, device=DEVICE),
+        torch.ones(STAT_TRIALS, dtype=torch.float32, device=DEVICE),
+        torch.arange(STAT_TRIALS, dtype=torch.int64, device=DEVICE) + 5051,
+        _position_tensor(total_logits),
+        has_draft_logits=True,
+    )
+    torch.npu.synchronize()
+
+    tokens = sampled[:, 0]
+    assert not bool((tokens == 0).all())
+    _assert_distribution(tokens, probs)
 
 
 @pytest.mark.skipif(

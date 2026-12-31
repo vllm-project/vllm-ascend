@@ -67,6 +67,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    coalesce_adjacent_page_components,
     get_global_kv_cache_groups,
     get_group_distinct_specs,
 )
@@ -1018,36 +1019,64 @@ class KVCacheRecvingThread(threading.Thread):
                             )
                 continue
 
+            is_sfa_indexer_group = group_spec["kv_cache_spec_type"] == "AscendSFAIndexerCacheSpec"
+            # A nonzero block ID on each peer rules out adjacent single-page allocations.
+            can_merge_pages = (
+                tp_num_need_pulls == 1
+                and inner_offset == 0
+                and not is_sfa_indexer_group
+                and any(local_group_block_ids)
+                and any(remote_group_block_ids)
+            )
+            # Block IDs are fixed for this group pull; only the byte layout varies by plane.
+            splits_by_layout: dict[tuple[int, int, int], tuple[list[list[int]], list[list[int]]]] = {}
+
             for layer_idx in layer_indices:
                 remote_layer_idx = get_remote_layer_idx(
                     layer_idx,
                     group_spec,
                     raw_layer_indices,
                 )
-                for cache_idx in range(len(local_kv_caches_base_addrs[layer_idx])):
-                    src_layer_base_addr = local_kv_caches_base_addrs[layer_idx][cache_idx]
-                    dst_layer_base_addr = remote_kv_caches_base_addrs[remote_layer_idx][cache_idx]
-                    block_len = self.block_len_per_addr[layer_idx][cache_idx]
-                    block_stride = self.block_stride_per_addr[layer_idx][cache_idx]
-                    remote_block_stride = remote_block_stride_per_addr[remote_layer_idx][cache_idx]
+                remote_bases = remote_kv_caches_base_addrs[remote_layer_idx]
+                components = [
+                    (
+                        local_base,
+                        remote_bases[i],
+                        self.block_stride_per_addr[layer_idx][i],
+                        remote_block_stride_per_addr[remote_layer_idx][i],
+                        self.block_len_per_addr[layer_idx][i],
+                    )
+                    for i, local_base in enumerate(local_kv_caches_base_addrs[layer_idx])
+                ]
+                if can_merge_pages and len(components) == len(remote_bases) > 1:
+                    # MiniMax M3's PD recipe uses V1, which builds read ranges independently of V2.
+                    # Separate K/V reads take two ranges for [KKK][VVV] but six for [KV][KV][KV].
+                    # Reuse V2's helper to merge each KV pair so V1 can read all three pages
+                    # in one range when they are adjacent on both peers.
+                    components = coalesce_adjacent_page_components(components)
+                for local_base, remote_base, block_stride, remote_block_stride, block_len in components:
                     inner_block_len = block_len // tp_num_need_pulls
-                    is_sfa_indexer_group = group_spec["kv_cache_spec_type"] == "AscendSFAIndexerCacheSpec"
                     if is_sfa_indexer_group and has_replicate_k_blocks:
                         transfer_remote_block_ids = grouped_remote_k_block_ids
                         transfer_local_block_ids = grouped_local_k_block_ids
                     else:
                         if not has_group_blocks:
                             continue
-                        transfer_remote_block_ids, transfer_local_block_ids = split_if_not_byte_contiguous(
-                            grouped_remote_block_ids,
-                            grouped_local_block_ids,
-                            src_block_stride=remote_block_stride,
-                            dst_block_stride=block_stride,
-                            block_len=inner_block_len,
-                        )
+                        layout = (remote_block_stride, block_stride, inner_block_len)
+                        split = splits_by_layout.get(layout)
+                        if split is None:
+                            split = split_if_not_byte_contiguous(
+                                grouped_remote_block_ids,
+                                grouped_local_block_ids,
+                                src_block_stride=remote_block_stride,
+                                dst_block_stride=block_stride,
+                                block_len=inner_block_len,
+                            )
+                            splits_by_layout[layout] = split
+                        transfer_remote_block_ids, transfer_local_block_ids = split
                     for remote_block_id, local_block_id in zip(transfer_remote_block_ids, transfer_local_block_ids):
-                        src = src_layer_base_addr + local_block_id[0] * block_stride + inner_offset * inner_block_len
-                        dst = dst_layer_base_addr + remote_block_id[0] * remote_block_stride
+                        src = local_base + local_block_id[0] * block_stride + inner_offset * inner_block_len
+                        dst = remote_base + remote_block_id[0] * remote_block_stride
                         length = inner_block_len * len(local_block_id)
                         src_list.append(src)
                         dst_list.append(dst)
@@ -1179,9 +1208,7 @@ class KVCacheRecvingThread(threading.Thread):
             )
 
         num_group_pulls = next(iter(uniform_num_pulls))
-        need_cat_cache = num_group_pulls > 1
-        need_nz_cache = get_ascend_config().enable_kv_nz
-        if not (need_cat_cache or need_nz_cache):
+        if num_group_pulls <= 1:
             return
 
         use_fused_op = get_ascend_config().enable_transpose_kv_cache_by_block
@@ -1193,18 +1220,9 @@ class KVCacheRecvingThread(threading.Thread):
             if not group_kv_caches:
                 continue
             if use_fused_op and enable_custom_op():
-                if need_cat_cache:
-                    self.reformat_kv_cache_with_fused_op(reformat_block_ids, num_group_pulls, group_kv_caches)
-                if need_nz_cache:
-                    self.reformat_kv_cache(reformat_block_ids, num_group_pulls, False, need_nz_cache, group_kv_caches)
+                self.reformat_kv_cache_with_fused_op(reformat_block_ids, num_group_pulls, group_kv_caches)
             else:
-                self.reformat_kv_cache(
-                    reformat_block_ids,
-                    num_group_pulls,
-                    need_cat_cache,
-                    need_nz_cache,
-                    group_kv_caches,
-                )
+                self.reformat_kv_cache(reformat_block_ids, num_group_pulls, group_kv_caches)
 
     @torch.no_grad()
     def reformat_kv_cache_hybrid_linear_torch(
@@ -1379,8 +1397,6 @@ class KVCacheRecvingThread(threading.Thread):
         self,
         block_ids: list[list[int]],
         tp_num_need_pulls: int,
-        need_cat_cache: bool = False,
-        need_nz_cache: bool = False,
         kv_caches: dict[str, Any] | None = None,
     ):
         if kv_caches is None:
@@ -1426,29 +1442,17 @@ class KVCacheRecvingThread(threading.Thread):
                 key=k_buffer,
                 value=v_buffer,
             )
-            if need_cat_cache:
-                self._cat_kv_cache(
-                    k_cache_layer,
-                    v_cache_layer,
-                    k_buffer,
-                    v_buffer,
-                    tp_num_need_pulls,
-                    num_blocks,
-                    num_tokens,
-                    slot_mapping,
-                    num_kv_heads,
-                )
-            if need_nz_cache:
-                self._nz_kv_cache(
-                    k_cache_layer,
-                    v_cache_layer,
-                    k_buffer,
-                    v_buffer,
-                    slot_mapping,
-                    num_kv_heads,
-                    k_head_dim,
-                    v_head_dim,
-                )
+            self._cat_kv_cache(
+                k_cache_layer,
+                v_cache_layer,
+                k_buffer,
+                v_buffer,
+                tp_num_need_pulls,
+                num_blocks,
+                num_tokens,
+                slot_mapping,
+                num_kv_heads,
+            )
         # Clean up buffers
         del k_buffer, v_buffer
 
@@ -1482,26 +1486,6 @@ class KVCacheRecvingThread(threading.Thread):
             slot_mapping=slot_mapping,
             cache_mode="Norm",
         )
-
-    def _nz_kv_cache(
-        self,
-        k_cache_layer,
-        v_cache_layer,
-        k_buffer,
-        v_buffer,
-        slot_mapping,
-        num_kv_heads: int,
-        k_head_dim: int,
-        v_head_dim: int,
-    ):
-        nz_fmt_last_dim = 16
-        k_cache_layer = k_cache_layer.view(
-            -1, k_head_dim * num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        v_cache_layer = v_cache_layer.view(
-            -1, v_head_dim * num_kv_heads // nz_fmt_last_dim, self.block_size, nz_fmt_last_dim
-        )
-        torch_npu.npu_scatter_pa_kv_cache(k_buffer, v_buffer, k_cache_layer, v_cache_layer, slot_mapping)
 
     def _get_remote_metadata(self, remote_host: str, remote_handshake_port: int) -> None:
         """Get the metadata from the remote host."""

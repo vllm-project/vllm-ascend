@@ -14,22 +14,23 @@
 # 核实镜像、版本、显存和拓扑。
 # 示例仅演示写法，未提供硬件实测结论。
 
-# A01–A11  硬件、镜像与安装
-# B01–B18  权重、量化、特性与前端
+# A01–A14  硬件、镜像与安装
+# B01–B20  权重、量化、特性与前端
 # C01–C19  单机与多机并行
-# D01–D31  PD 分离与 KV 缓存
-# E01–E09  仅用于完整配方的片段
+# D01–D32  PD 分离与 KV 缓存
+# E01–E10  仅用于完整配方的片段
 # F  主线渲染限制与相关开放 PR
 
 # 对照 vLLM-Ascend releases/v0.34.0 的 27 篇部署教程，按可复用的配置场景组织。
 # 另有 30 篇仅保留历史链接。
 # 保留的其他示例不代表该版本的支持范围。
 
+# 渲染基线为 2026-12-29 的 vllm-project/recipes main（214af18）。
 # https://github.com/vllm-project/recipes/blob/main/SCHEMA.md
 # https://github.com/vllm-project/recipes/blob/main/src/lib/overlay-merge.js
 
 # ---------------------------------------------------------------------------
-# A01–A11  硬件、镜像与安装
+# A01–A14  硬件、镜像与安装
 
 # 在 meta.hardware 中按精确 ID 声明受限硬件。
 # supported 表示声明支持，verified 需要端到端验证，unsupported 表示存在已确认的阻塞。
@@ -56,6 +57,7 @@
 # 删去基础配方没有的特性。
 # 提示仅在三个条件同时满足时显示。
 # guide_sections 插入对应的占位标记处，找不到标记时追加到原指南末尾。
+# 要组合其他权重时，先按 B20 调整变体列表。
 # BEGIN A01
 meta:
   hardware:
@@ -161,9 +163,11 @@ guide_sections:
 # END A03
 
 # A04  按硬件配置独立共享内存或宿主机 IPC
-# 将下方字段合入 B04 的 W4A8 变体。
-# docker_shm_size 和 docker_ipc 仅放在精确硬件 ID 下，每种硬件二选一。
-# host 模式共享宿主机 IPC 命名空间，使用前确认环境允许。
+# 合入 B04 的 W4A8 变体。
+# 按精确硬件 ID 选用 docker_shm_size 或 docker_ipc。
+# 仅在允许共享宿主机 IPC 命名空间时使用 host。
+# 额外设备、挂载和锁定内存见 A12。
+# 仅特定存储池预设需要的挂载用 D15 的 pd_launch.container.volumes。
 # BEGIN A04
 # variants:
 #   ascend_w4a8:
@@ -198,10 +202,10 @@ guide_sections:
 # END A05
 
 # A06  NPU 通用设置与多机策略的网络配置
-# 配方与变体的硬件族设置会叠加。
-# 策略命中族键时替换前两层族设置，精确硬件设置另行叠加。
-# 特性和模式按最具体的键替换 args 或 env。
-# 每台主机都要设置实际的 IFACE_NAME。
+# 硬件系列按 arch:<isa>、代际、小写品牌、default 的顺序选取首个匹配项。
+# 昇腾上 npu 优先于 huawei。
+# 精确硬件 ID 再叠加自己的设置。
+# 特性与模式覆盖后再次核对 args 和 env。各主机分别设置 IFACE_NAME。
 # BEGIN A06
 # hardware_overrides:
 #   npu:
@@ -236,10 +240,12 @@ guide_sections:
 # END A07
 
 # A08  950DT 容器的统一总线挂载
-# 同 A01，基础变体没有白名单时删去 supported_hardware。
-# 仅在确需统一总线（UB）时，为 ascend_950dt 或 ascend_950dt_8x 设置 docker_ub。
-# 检查生成的 Docker 命令中是否包含 UMMU、UB 设备以及只读的拓扑文件与工具挂载。
-# D14 的池化容器也会继承这个变体的挂载。
+# 与 A01 相同，基础变体没有白名单时删去 supported_hardware。
+# 两种 950DT 和 ascend_950pr_8x 默认提供 /dev/ummu、/dev/uburma 和 urma_admin，PD 还会解除 memlock 上限。
+# 仅 ascend_950dt 和 ascend_950dt_8x 可设置 docker_ub。
+# 服务和 D14 的存储池需要整套只读拓扑文件时才开启。
+# 逐台核实 /etc/hccl_rootinfo.json、/etc/hixlep 和 /lib/route.conf。
+# 自动发现拓扑时省略 docker_ub。仅为 PD 加挂单个路径见 A12。
 # BEGIN A08
 # meta:
 #   hardware: {ascend_950dt: supported}
@@ -317,10 +323,84 @@ guide_sections:
 #       Start and stop profiling around a short workload in an isolated environment.
 # END A11
 
-# ---------------------------------------------------------------------------
-# B01–B18  权重、量化、特性与前端
+# A12  按硬件和部署类型补充 Docker 设备与挂载
+# 只在变体的精确硬件条目中配置。
+# A3 仅在有专用设备时申请 /dev/loop0，否则删去该项。
+# 逐一核对宿主机路径。
+# 列表使用绝对路径，不填变量或挂载映射。
+# 固件目录只读。
+# 950DT 示例仅为 PD 工作进程和对应存储池加挂 /etc/hixlep。
+# 自动发现拓扑时省略 docker_ub。
+# 请确认宿主机允许锁定不限量内存。
+# 910B 和 910C 的 PD 部署已默认只读挂载 /etc/hccn.conf。避免重复挂载同一目标路径。
+# BEGIN A12
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_devices: [/dev/loop0]
+#         docker_volumes: [/usr/local/Ascend/firmware]
+#         docker_memlock: unlimited
+#       ascend_950dt:
+#         docker_pd_volumes: [/etc/hixlep]
+# END A12
 
-# 新增变体必须显式限定到适用的 Ascend 硬件。
+# A13  按硬件或权重去掉继承的环境变量
+# 假设基础配方设置了这两个变量。
+# 第一处删除适用于 910B 上的所有变体，第二处仅适用于 910C 的 default 变体。
+# hardware_overrides 中的 remove_env 只接受精确的 Huawei 硬件 ID。
+# 特性和模式不支持此字段。
+# 变量名区分大小写。
+# 同层删除优先，后续设置可重新引入该变量。
+# 核对最终导出命令、Docker 参数和 JSON 中的 env。
+# BEGIN A13
+# hardware_overrides:
+#   ascend_910b:
+#     remove_env: [VLLM_USE_DEEP_GEMM]
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         remove_env: [VLLM_SSM_CONV_STATE_LAYOUT]
+# END A13
+
+# A14  按 PD 角色删除变量并在配置点恢复
+# 预设在两端去掉继承的 GPU 设置，并为 Prefill 指定 OMP_NUM_THREADS。
+# 第一个配置点对 Decode 省略线程数，第二个配置点在 Decode 将其设为 2。
+# 省略生成的赋值后，已有的终端或镜像默认值仍可能生效。
+# 池化启动时显式执行 unset 的写法见 D15。
+# BEGIN A14
+# presets:
+#   pd_role_env:
+#     label: Per-role thread settings
+#     hardware: ascend_910b
+#     strategy: pd_cluster
+#     variants: [default]
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     remove_env: [VLLM_DEEP_GEMM_WARMUP]
+#     env: {OMP_NUM_THREADS: "1"}
+#     roles:
+#       prefill: {nodes: 1, parallelism: tp, tp: 8}
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         tp: 8
+#         remove_env: [OMP_NUM_THREADS]
+#     points:
+#       omit: {label: Omit Decode thread count, default: true}
+#       restore:
+#         label: Two Decode threads
+#         roles:
+#           decode:
+#             env: {OMP_NUM_THREADS: "2"}
+# END A14
+
+# ---------------------------------------------------------------------------
+# B01–B20  权重、量化、特性与前端
+
+# 新增变体必须显式限定到适用的 Ascend 硬件。新变体不会继承 default 变体的镜像。
+# 在每个变体的 hardware_overrides 下按完整硬件 ID 设置镜像、启动命令和安装方式。
+# 使用 A04、A05 或 A07 时，按硬件替换 B04 中对应的设置。
 # vram_minimum_gb 按 ceil(常驻权重字节数 / 1e9 × 1.2) 估算，包含 MoE 的全部常驻专家。
 # 再按实际上下文、KV 缓存和并发核对显存。
 # 需要 ModelScope 时在变体上设置 hub。
@@ -340,6 +420,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     tp: 2
 #     extra_args: ["--enable-expert-parallel"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B01
 
 # B02  复用已有 FP8 变体
@@ -369,6 +454,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910c]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mxfp8:
 #     model_id: example-org/example-w8a8-mxfp8
 #     hub: modelscope
@@ -377,6 +467,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_950dt]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B03
 
 # B04  W4A8 默认权重与 Python 前端限制
@@ -399,6 +494,15 @@ guide_sections:
 #     tp: {ascend_910b: 2, ascend_910c: 2}
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mxfp:
 #     model_id: example-org/example-w4a8-mxfp
 #     hub: modelscope
@@ -408,6 +512,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     supported_frontends: [python]
 #     extra_args: ["--quantization", "ascend", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B04
 
 # B05  W8A8C8 与 INT8 KV 缓存
@@ -423,6 +532,11 @@ guide_sections:
 #     vram_minimum_gb: 40
 #     supported_hardware: [ascend_910b]
 #     extra_args: ["--quantization", "ascend", "--kv-cache-dtype", "int8"]
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B05
 
 # B06  可切换与固定的 MTP 配置
@@ -439,6 +553,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w8a8_mtp:
 #     model_id: example-org/example-w8a8-mtp
 #     hub: modelscope
@@ -448,6 +567,11 @@ guide_sections:
 #     supported_hardware: [ascend_910c]
 #     default_modes: {spec_decoding: mtp}
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_image: "registry.example.org/ascend/serve:<a3-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_w4a8_mtp:
 #     model_id: example-org/example-w4a8-mtp
 #     hub: modelscope
@@ -461,6 +585,11 @@ guide_sections:
 #       - "ascend"
 #       - "--speculative-config"
 #       - '{"method":"mtp","num_speculative_tokens":2}'
+#     hardware_overrides:
+#       ascend_910b:
+#         docker_image: "registry.example.org/ascend/serve:<a2-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B06
 
 # B07  原生 MXFP8 与固定的 1M 上下文布局
@@ -468,7 +597,16 @@ guide_sections:
 # 同步核对 TP、PP、KV 缓存配置和批处理预算。
 # 此处显式指定的 PP 值适用于八卡 single_node_tp，切换策略后仍会保留。
 # 示例中前三层保留原缓存精度，请根据模型确认跳过的层号。
+# 两个变体共用权重及独立的权重 JSON 入口。
+# 在父页面选 variant=ascend_mxfp8_1m 进入 1M 配置。
+# 在权重链接中省略 variant 可自动选择，显式 variant=default 指向该权重页自己的默认变体。
+# /example-org/example-mxfp8.json?hardware=ascend_950dt_8x
 # BEGIN B07
+# meta:
+#   hardware: {ascend_950dt_8x: supported}
+#   supported_variants:
+#     ascend_950dt_8x: [ascend_mxfp8, ascend_mxfp8_1m]
+#   default_variant: {ascend_950dt_8x: ascend_mxfp8}
 # variants:
 #   ascend_mxfp8:
 #     model_id: example-org/example-mxfp8
@@ -478,6 +616,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt_8x]
 #     tp: 4
 #     extra_args: ["--quantization", "mxfp8", "--dtype", "bfloat16"]
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 #   ascend_mxfp8_1m:
 #     model_id: example-org/example-mxfp8
 #     hub: modelscope
@@ -506,6 +649,11 @@ guide_sections:
 #       - "0"
 #       - "1"
 #       - "2"
+#     hardware_overrides:
+#       ascend_950dt_8x:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B07
 
 # B08  工具调用与单一 MTP 方法
@@ -634,6 +782,11 @@ guide_sections:
 #       - "--enable-prefix-caching"
 #       - "--prefix-match-unit"
 #       - "16"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B13
 
 # B14  压缩 FP8 权重与分组 CPU 卸载
@@ -665,6 +818,11 @@ guide_sections:
 #       - "--offload-prefetch-step"
 #       - "1"
 #       - "--no-async-scheduling"
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B14
 
 # B15  310P3 单卡 TP1 预分片 W8A8SC 权重
@@ -694,6 +852,11 @@ guide_sections:
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #       - "--compilation-config"
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B15
 
 # B16  W4A4 MXFP4 权重与两个 TP4 稠密模型副本
@@ -711,6 +874,11 @@ guide_sections:
 #     supported_hardware: [ascend_950dt]
 #     tp: 4
 #     extra_args: ["--quantization", "ascend"]
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_image: "registry.example.org/ascend/serve:<950dt-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # presets:
 #   dense_replicas:
 #     label: TP4 x DP2
@@ -748,6 +916,11 @@ guide_sections:
 #       - '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2,16]}'
 #       - "--additional-config"
 #       - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
+#     hardware_overrides:
+#       ascend_310p3:
+#         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
+#         docker_serve_command: vllm serve
+#         install: {pip: false}
 # END B17
 
 # B18  W4A4C8 权重配合 FP8 KV 与索引器缓存
@@ -783,6 +956,56 @@ guide_sections:
 #         docker_serve_command: vllm serve
 #         install: {pip: false}
 # END B18
+
+# B19  单机 HiSparse，A3 使用 INT8，950DT 使用 FP8
+# 与 E10 配套，使用 Model Runner V2 和 SFA 模型。主 KV 和索引 KV 的格式都要与权重匹配。
+# 在 950DT 上提前为主机内存池预留静态大页。在 KV Offload 中启用 HiSparse 或指定 features=hisparse。
+# 保持 DCP=1，关闭 sparse_kv_offload_config，避免重复设置注意力或 KV 参数。
+# 按硬件、每个副本的上下文长度和并发量配置 host_pool_gib。PCP 大于 1 时为各工作进程分别预留内存。
+# 共享模型先按 E10 核对基础配方的硬件、策略和变体限制。即使 selection.adjusted 为空，
+# 也要确认启动命令的 --kv-transfer-config 包含 HiSparseConnector，
+# 且 --attention-config 包含 hisparse_config。
+# BEGIN B19
+# features:
+#   hisparse:
+#     hardware_overrides:
+#       ascend_910c:
+#         args:
+#           - "--block-size"
+#           - "128"
+#           - "--kv-cache-dtype"
+#           - "int8"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
+#         kv_connector:
+#           kv_connector_extra_config: {host_pool_gib: 56, transfer_backend: memfabric}
+#       ascend_950dt:
+#         args:
+#           - "--block-size"
+#           - "128"
+#           - "--kv-cache-dtype"
+#           - "fp8"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
+#         kv_connector:
+#           kv_connector_extra_config: {host_pool_gib: 56, transfer_backend: memfabric}
+# END B19
+
+# B20  A3 提供两套权重，950DT 只提供一套
+# 与 B03 配套，基础配方的 default 须能在 A3 上运行。
+# 发布前替换 A01 中自己编写的列表，overlay 不能改写基础配方已有的列表。
+# 预设只能选择该硬件列表内的变体。A3 默认选 W8A8，950DT 自动选唯一的变体。
+# 使用精确硬件 ID，另行核对 supported_hardware、精度和容量。
+# 禁用硬件时标为 unsupported 并省略其列表。
+# BEGIN B20
+# meta:
+#   hardware: {ascend_910c: supported, ascend_950dt: supported}
+#   supported_variants:
+#     ascend_910c: [default, ascend_w8a8]
+#     ascend_950dt: [ascend_w8a8_mxfp8]
+#   default_variant:
+#     ascend_910c: ascend_w8a8
+# END B20
 
 # ---------------------------------------------------------------------------
 # C01–C19  单机与多机并行
@@ -838,6 +1061,9 @@ guide_sections:
 # 这些布局需要兼容的 MoE 运行环境。
 # DPA+TP 复制注意力并将专家权重按张量切分。
 # 伴随进程的 ID 应与渲染后 JSON 中的 companions[].feature 一致。
+# attention_dp 的 local 配置点只在回环地址上提供路由服务，并仅为路由进程设置 NO_PROXY。
+# 默认的 inherited 配置点移除这条导出语句。按需保留其他免代理地址。
+# 调整 DP 数量或引擎端口后，同步修改自定义命令。
 # BEGIN C03
 # presets:
 #   full_tep:
@@ -858,6 +1084,22 @@ guide_sections:
 #     companion_overrides:
 #       "strategy:single_node_dpa_tp":
 #         description: Start the router once all local ranks are ready.
+#         env: {NO_PROXY: "localhost,127.0.0.1"}
+#     points:
+#       inherited:
+#         label: Inherit proxy settings
+#         default: true
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             env: {NO_PROXY: null}
+#       local:
+#         label: Loopback router with proxy bypass
+#         companion_overrides:
+#           "strategy:single_node_dpa_tp":
+#             command: |
+#               vllm-router --host 127.0.0.1 --port 8000 --policy consistent_hash \
+#                 --intra-node-data-parallel-size 8 --worker-urls http://127.0.0.1:8100 \
+#                 --worker-startup-timeout-secs 1800
 # END C03
 
 # C04  单机和双机 TP 与预填充上下文并行
@@ -865,6 +1107,8 @@ guide_sections:
 # 这里每个副本占用 TP × PCP 张卡。
 # 仅在基础配方定义了 long_context 时开启。
 # 显式 DP 和 PP 见 C12。
+# 双机配置点链接携带 nodes=2。切回 local_context 时去掉 nodes。
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=multi_node_tp&nodes=2&preset=distributed_context&point=context
 # BEGIN C04
 # presets:
 #   local_context:
@@ -1269,7 +1513,7 @@ guide_sections:
 # END C19
 
 # ---------------------------------------------------------------------------
-# D01–D31  PD 分离与 KV 缓存
+# D01–D32  PD 分离与 KV 缓存
 
 # 使用 Ascend 的 pd_cluster 时，在生效的预设中将 pd_router 设为 ascend，将 pd_connector 设为 mooncake_ascend。
 # 这个连接器负责 Prefill 向 Decode 实时传输 KV。
@@ -1289,6 +1533,9 @@ guide_sections:
 # 外部均衡时 Prefill 有两个端点，Decode 有四个。
 # 内部均衡让每个单节点 DEP 池只暴露一个端点。
 # 各配置点独立继承预设，两侧需选择一致的连接器。
+# vLLM-Ascend v0.35.0 已弃用 MooncakeHybridConnector。hybrid 仅用于复现旧配置。
+# 迁移时参照 external，两端都用 MooncakeConnectorV2，将 kv_connector_extra_config
+# 中的 use_layerwise 设为 false（默认值），保留各自的 kv_port。
 # BEGIN D01
 # presets:
 #   pd_dedicated:
@@ -1312,7 +1559,13 @@ guide_sections:
 #         tp: 2
 #         data_parallel_lb: external
 #     points:
-#       external: {label: One port per rank, default: true}
+#       external:
+#         label: One port per rank
+#         default: true
+#         json_args:
+#           --kv-transfer-config:
+#             MooncakeConnectorV2:
+#               kv_connector_extra_config: {use_layerwise: false}
 #       internal:
 #         label: One port per role
 #         roles:
@@ -1324,7 +1577,7 @@ guide_sections:
 #           prefill: {nodes: 2, tp: 8}
 #           decode: {nodes: 2, tp: 4}
 #       hybrid:
-#         label: Hybrid connector
+#         label: Legacy hybrid connector (deprecated in v0.35.0)
 #         roles:
 #           prefill:
 #             json_args:
@@ -1388,10 +1641,9 @@ guide_sections:
 #         shared_node: false
 # END D02
 
-# D03  独立节点选卡与 Prefill 侧 CPU 缓存
-# 独立节点按所需顺序列出不重复的本地设备 ID。
-# 缓存配置点只在 Prefill 侧叠加 Simple，Decode 仍用 V2。
-# 按连接器名称修改配置以保留外层 MultiConnector。
+# D03  独立节点选卡与路由端口切换
+# 独立节点按所需顺序列出不重复的本地设备 ID。两个配置点均使用 MooncakeConnectorV2 实时传输。
+# 第二个配置点仅切换路由端口。仅 Prefill 接入 Ascend Store 见 D20，其他存储池布局见 D14–D18。
 # BEGIN D03
 # presets:
 #   pd_devices:
@@ -1405,16 +1657,7 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, devices: [6, 2, 5, 7], tp: 2}
 #     points:
 #       direct: {label: Direct transfer, default: true}
-#       cache:
-#         label: CPU cache for Prefill
-#         router_port: 9001
-#         select: {kv_offload: simple}
-#         roles:
-#           prefill:
-#             json_args:
-#               --kv-transfer-config:
-#                 SimpleCPUOffloadConnector:
-#                   kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#       alternate_port: {label: Router on port 9001, router_port: 9001}
 # END D03
 
 # D04  外部 DEP 与 Prefill 上下文并行
@@ -1504,40 +1747,47 @@ guide_sections:
 #       decode: {nodes: 2, parallelism: dep, tp: 4, pp: 1, data_parallel_lb: external}
 # END D07
 
-# D08  单机 CPU KV 卸载
-# 使用 Simple 时本例每个 rank 预留 8 GiB 主机内存。
-# Ascend 共享 Mooncake 存储池见 D14 或 D16。
-# 通用 Mooncake 存储策略未对 Huawei 硬件开放。
+# D08  单机使用 OffloadingConnector 将 KV 卸载到 CPU
+# D08 和 D09 直接通过 --kv-transfer-config 配置连接器。保持 KV Offload 为 Off，避免其他选项覆盖预设。
+# 切回 Baseline 可移除预设参数。请使用单张 910B 能容纳的模型。
+# cpu_bytes_to_use 是所有工作进程的总预算，本例共 8 GiB。共享 Ascend Store 存储池见 D14–D18。
 # BEGIN D08
 # presets:
 #   cpu_kv:
-#     label: 8 GiB of CPU memory per rank
+#     label: CPU KV offload with 8 GiB total
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: simple, frontend: python}
-#     json_args:
-#       --kv-transfer-config:
-#         SimpleCPUOffloadConnector:
-#           kv_connector_extra_config: {cpu_bytes_to_use_per_rank: 8589934592}
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"CPUOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8}}
 # END D08
 
-# D09  单机 LMCache 伴随进程
-# 在单机 TP、TEP 或 DEP 上使用前先确认目标 NPU 环境支持 LMCache。
-# command 会整体替换已启用的伴随进程命令，服务端口要与 LMCacheMPConnector 一致。
+# D09  单机 CPU 与文件系统分层 KV 卸载
+# 运行时需支持 TieringOffloadingSpec 和 fs 后端。CPU 层的总预算为 8 GiB。
+# 将 root_dir 替换为有足够空间、仅供本服务写入的目录。使用容器时，先将目录以读写方式挂入容器。
+# 共享 Mooncake 或 MemCache 存储池见 D14–D18，LMCache 安装要求见 F2。
 # BEGIN D09
 # presets:
-#   lmcache_local:
-#     label: Local LMCache server
+#   tiered_kv:
+#     label: CPU KV offload with a filesystem tier
 #     hardware: ascend_910b
 #     strategy: single_node_tp
 #     variants: [default]
-#     select: {kv_offload: lmcache, frontend: python}
-#     companion_overrides:
-#       kv_offload:lmcache:
-#         description: Start this server on the engine host before serving.
-#         command: |
-#           lmcache server --port 5555 --http-port 8080 --l1-size-gb 64 --l1-init-size-gb 8 --chunk-size 1024
+#     tp: 1
+#     select: {kv_offload: 'off', frontend: python}
+#     args:
+#       - "--kv-transfer-config"
+#       - >-
+#         {"kv_connector":"OffloadingConnector","kv_role":"kv_both",
+#         "kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec",
+#         "cpu_bytes_to_use":8589934592,"blocks_per_chunk":8,
+#         "secondary_tiers":[{"type":"fs","root_dir":"/srv/example-kv"}]}}
 # END D09
 
 # D10  历史配方中分别生成两侧命令的成对配置点
@@ -1669,7 +1919,7 @@ guide_sections:
 
 # D14  Mooncake 存储池与独立节点上的多端口 Decode
 # 将 HOST_P、HOST_D 分别绑定到两台主机。
-# 需要 UB 时配合 A08。
+# 需要整套拓扑文件时配合 A08。
 # 每台主机启动一个容器。
 # 为 JSON 指定新的可写路径，避免覆盖现有配置。
 # 只启动一个 master，再按 stages 启动工作进程和代理。
@@ -1700,7 +1950,6 @@ guide_sections:
 #       proxy: {host: p, bind: "$HOST_P"}
 #       container:
 #         shm_size: 64g
-#         volumes: ["/etc/hccn.conf:/etc/hccn.conf:ro"]
 #       pool_config:
 #         - id: mooncake
 #           path: "$MOONCAKE_CONFIG_PATH"
@@ -1755,10 +2004,9 @@ guide_sections:
 # 此 A2 示例使用 RoCE。
 # 在宿主机上设置 HOST_PD 和绝对路径 MEMCACHE_CONFIG_DIR。
 # 默认的 pool_mode=existing 会检查已有配置文件与服务端点。
-# 使用 pool_mode=new 时选择新目录，核实镜像内的模板和各角色传输参数。
-# 每份文件都指定了 memcache_template，Pool Config 可展示对应的 INI 覆盖项（MemCache 1.5 已统一为 mmc.conf 模板）。
-# 提供完整 INI 时将 memcache_template 设为 false。
-# 本例使用 DRAM，保持 SSD 存储关闭。
+# 使用 pool_mode=new 时选择新目录。
+# memcache_template 设为 false，各 text 块直接提供完整 INI。
+# 逐份核对传输参数与 ConfigStore 地址。保持 SSD 存储关闭。MemCache 1.5 的限制见 F2。
 # 本地权重场景中，将 WEIGHTS_DIR 设为 example-checkpoint 目录的父目录。
 # 变体中保留规范 ID。
 # 从模型仓下载时删掉 model_path 和权重挂载。
@@ -1797,7 +2045,7 @@ guide_sections:
 #         - id: meta
 #           host: pd
 #           path: "$MEMCACHE_CONFIG_DIR/mmc-meta.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1805,7 +2053,7 @@ guide_sections:
 #         - id: local-p
 #           roles: [prefill]
 #           path: "$MEMCACHE_CONFIG_DIR/p.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -1817,7 +2065,7 @@ guide_sections:
 #         - id: local-d
 #           roles: [decode]
 #           path: "$MEMCACHE_CONFIG_DIR/d.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2167,6 +2415,7 @@ guide_sections:
 # 新建 DRAM 池时只启动一次独立服务，确认容量注册成功后再启动两个引擎。
 # 两个引擎共用零容量客户端文件。
 # 复用已有池时核对已注册容量并沿用原文件。
+# 与 D15 相同，直接提供完整的 INI 文件，各处使用相同的 ConfigStore 地址。
 # BEGIN D22
 # presets:
 #   pd_standalone:
@@ -2191,7 +2440,7 @@ guide_sections:
 #       pool_config:
 #         - id: client
 #           path: "$MEMCACHE_CONFIG_DIR/client.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2202,7 +2451,7 @@ guide_sections:
 #             ock.mmc.local_service.storage.enabled = false
 #         - id: provider
 #           path: "$MEMCACHE_CONFIG_DIR/provider.conf"
-#           memcache_template: mmc.conf
+#           memcache_template: false
 #           text: |
 #             ock.mmc.meta_service_url = tcp://$HOST_PD:5000
 #             ock.mmc.meta_service.config_store_url = tcp://$HOST_PD:6000
@@ -2354,11 +2603,17 @@ guide_sections:
 
 # D25  同机部署，两端分别设置 Engram、图模式和草稿解码
 # 选择内置 DFly 权重的 FP8 MoE 模型。
-# 按 A08 挂载 UB 设备，两端都需提供端点配置目录。
+# 按 A08 配置拓扑文件。在宿主机 /srv/example-ub 下为每张物理卡准备 ub_endpoint_npu_<id>.json。
+# docker_pd_volumes 将该目录只读挂载到两端，路径须与 ascend_local_comm_res_path 一致。
 # Prefill 采用 Eager 模式。
 # Decode 的四个本地 rank 共享卸载到主机的表，每次预测五个 token。
 # 请核对运行时支持情况。
 # BEGIN D25
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_950dt:
+#         docker_pd_volumes: [/srv/example-ub]
 # presets:
 #   pd_draft:
 #     label: Shared TP4 Prefill and DP4 Decode with DFly
@@ -2409,6 +2664,7 @@ guide_sections:
 # D26–D28 中渲染器按独立节点处理各个后端。
 # 请在代理和服务端统一替换节点地址占位符。
 # 容器内运行时需确保各容器都能访问同一服务 IP。
+# 950DT 的两个角色都使用 /etc/hixlep，仅需此路径时合入 A12 的 docker_pd_volumes。
 # BEGIN D26
 # presets:
 #   pd_pair_a3:
@@ -2566,7 +2822,7 @@ guide_sections:
 # 请按 D27 手动分卡并检查端口。
 # 五个逻辑节点共用一台主机。
 # 仅 Decode 固定设备列表。
-# 使用匹配硬件的镜像和通信挂载，UB 挂载见 A08。
+# 使用匹配硬件的镜像和通信挂载，可选拓扑文件见 A08。
 # BEGIN D28
 # presets:
 #   pd_manual_4p1d:
@@ -2813,13 +3069,81 @@ guide_sections:
 #                     "kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}]}}
 # END D31
 
-# ---------------------------------------------------------------------------
-# E01–E09  仅用于完整配方的片段
+# D32  A3 使用 MemFabric Pull，仅在 Decode 端启用 HiSparse
+# 两台主机各使用 TP2、相同的 INT8 C8 SFA 权重和 Model Runner V2。
+# 保持 PP、PCP、DCP 均为 1。
+# PD 场景关闭通用 HiSparse 开关。
+# 即使设置 pd_roles: [decode]，Recipes 也会把特性连接器放在
+# 实时传输连接器之后。
+# 昇腾要求这里将 HiSparse 放在首位。
+# 删除外层继承的拓扑，改在 Mooncake 子连接器上配置。
+# BEGIN D32
+# presets:
+#   pd_hisparse:
+#     label: MemFabric Pull with HiSparse on Decode
+#     hardware: ascend_910c
+#     strategy: pd_cluster
+#     variants: [default]
+#     router_port: 9000
+#     select: {pd_router: ascend, pd_connector: mooncake_ascend, frontend: python, kv_offload: 'off'}
+#     args: ["--block-size", "128", "--kv-cache-dtype", "int8"]
+#     roles:
+#       prefill:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [0, 1]
+#         args: ["--port", "8001", "--attention-config", '{"indexer_kv_dtype":"int8"}']
+#         json_args:
+#           --kv-transfer-config:
+#             kv_port: 36000
+#             kv_connector_extra_config:
+#               transfer_backend: memfabric
+#               memfabric_transfer_protocol: sdma
+#               use_layerwise: false
+#       decode:
+#         nodes: 1
+#         parallelism: tp
+#         devices: [0, 1]
+#         args:
+#           - "--port"
+#           - "8002"
+#           - "--attention-config"
+#           - '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
+#         json_args:
+#           --kv-transfer-config:
+#             kv_connector: MultiConnector
+#             kv_role: kv_consumer
+#             kv_port: null
+#             kv_connector_extra_config:
+#               prefill: null
+#               decode: null
+#               connectors:
+#                 - kv_connector: HiSparseConnector
+#                   kv_role: kv_consumer
+#                   kv_connector_extra_config: {host_pool_gib: 56}
+#                 - kv_connector: MooncakeConnectorV2
+#                   kv_role: kv_consumer
+#                   kv_port: 36100
+#                   kv_connector_extra_config:
+#                     transfer_backend: memfabric
+#                     memfabric_transfer_protocol: sdma
+#                     use_layerwise: false
+#                     prefill: {dp_size: 1, tp_size: 2, pp_size: 1}
+#                     decode: {dp_size: 1, tp_size: 2, pp_size: 1}
+# END D32
 
-# 这些片段需补齐完整配方的其他字段，包括元数据与 guide。
-# 除 E03 外，请在模型所属仓库的完整配方中使用这些片段，client 也由该仓库维护。
-# 仅在没有其他来源维护该 ID 且硬件全部为 Huawei 时，使用 vllm-ascend 的 recipes/models/<org>/<repo>.yaml。
-# E03 用于 vllm-omni。
+# ---------------------------------------------------------------------------
+# E01–E10  仅用于完整配方的片段
+
+# 在模型所属仓库补齐元数据和 guide。
+# date_added 固定为模型公开发布日期，date_updated 记录最近一次实质性更新。
+# client 放在完整配方里。
+# E03 归 vllm-omni。
+# 只有尚无其他仓库维护的模型 ID 才放入 vllm-ascend 的 recipes/models/。
+# vllm 收录同一 ID 后，其配方优先，需将 Huawei 设置转为 overlay。
+# 昇腾仓维护的完整配方可能为同一权重自动派生未经验证的 NVIDIA 和 AMD 变体。
+# 硬件参数放在 hardware_overrides。
+# 像 E04 那样指向其他权重或在参数中使用绝对路径的变体不会自动派生。
 
 # E01  池化模型的文本和多模态嵌入请求
 # 视觉嵌入模型同样使用 pooling。
@@ -2936,8 +3260,12 @@ guide_sections:
 # 在服务端准备好池化模型的对话模板，用实际 JPEG 的 Base64 内容替换占位符。
 # 整体替换 E01 的 client。
 # 在压测工作目录创建 images.jsonl，每行填写一张压测客户端可读的图片绝对路径，例如 {"prompt":"","image_files":["/srv/example-media/sample.jpg"]}。
+# 此例假设编码器依赖昇腾独有的算子。
+# 仅在确认存在这类依赖时设置 generic_variants 为 false。
+# 通用模型省略该键。
 # BEGIN E05
 # meta:
+#   generic_variants: false
 #   tasks: [embedding, multimodal]
 #   default_hardware: ascend_310p3
 #   hardware: {ascend_310p3: supported}
@@ -2954,8 +3282,6 @@ guide_sections:
 #     - '{"image":1}'
 #     - "--compilation-config"
 #     - '{"cudagraph_capture_sizes":[64,32]}'
-#     - "--additional-config"
-#     - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #     - "--dtype"
 #     - "float16"
 #     - "--max-model-len"
@@ -2968,6 +3294,9 @@ guide_sections:
 #     tp: 1
 #     hardware_overrides:
 #       ascend_310p3:
+#         extra_args:
+#           - "--additional-config"
+#           - '{"ascend_compilation_config":{"enable_npugraph_ex":false}}'
 #         docker_image: "registry.example.org/ascend/serve:<310p-tag>"
 #         docker_serve_command: vllm serve
 #         install: {pip: false}
@@ -3033,10 +3362,14 @@ guide_sections:
 # END E06
 
 # E07  文本补全请求与固定长度的合成压测
-# 用于文本生成模型。
-# 每份完整配方只保留一个 client，其他端点写入指南。
-# 设置 --served-model-name 或 --port 时，核对渲染出的客户端模型名和端口是否与服务一致。
+# 每份配方只保留一个 client。将别名追加到原有的 model.base_args。
+# Verify 使用第一个服务名。
+# Bench 用 --model 指定权重，用 --served-model-name 指定 API 别名。
+# 省略 request_body.model，benchmark.args 不要重复填写渲染器管理的参数。
+# 另行核对端口，见 F3。
 # BEGIN E07
+# model:
+#   base_args: ["--served-model-name", "example-service"]
 # client:
 #   endpoint: /v1/completions
 #   request_body:
@@ -3050,11 +3383,17 @@ guide_sections:
 # END E07
 
 # E08  对话同时输入图片和本地视频
-# 替换 E04 的媒体数量限制。
-# 在需要访问视频的各台服务端按相同路径只读挂载专用媒体目录。
+# 替换 E04 的媒体数量限制，将 docker_volumes 合入同一硬件配置，保留镜像设置。
+# 在各服务端的 /srv/example-media 下放置 sample.mp4，容器按相同路径只读挂载该目录。
+# 更换目录时同步修改挂载路径、--allowed-local-media-path 和 file:// 地址。
 # 请求体按字面值发送，渲染前填入实际的 JPEG 数据。
 # 此处的随机压测只覆盖文本。
 # BEGIN E08
+# variants:
+#   default:
+#     hardware_overrides:
+#       ascend_910c:
+#         docker_volumes: [/srv/example-media]
 # model:
 #   base_args:
 #     - "--limit-mm-per-prompt"
@@ -3118,51 +3457,76 @@ guide_sections:
 #     args: ["--num-prompts", "32"]
 # END E09
 
+# E10  在完整配方中声明 HiSparse 开关
+# 昇腾仓维护的完整配方可将 B19 合入此特性，并将 hisparse 追加到默认关闭的特性列表。
+# 仅向兼容变体开放。只有完整配方可声明连接器并限定策略与硬件。PD 分离场景另见 D32。
+# 共享模型的 Huawei 字段放在 overlay。若基础配方的 features.hisparse.hardware 默认值为
+# unsupported，目标硬件必须已获支持。B19 的 hardware_overrides 无法放开该限制，
+# 需先由基础配方维护者调整特性的适用范围。
+# BEGIN E10
+# features:
+#   hisparse:
+#     label: HiSparse
+#     description: Cache sparse attention KV rows in host memory.
+#     hardware: {default: unsupported, ascend_910c: supported, ascend_950dt: supported}
+#     strategies: [single_node_tp]
+#     kv_connector: {kv_connector: HiSparseConnector, kv_role: kv_both}
+# opt_in_features: [hisparse]
+# END E10
+
 # ---------------------------------------------------------------------------
 # F  主线渲染限制与相关开放 PR
 
-# 以下 PR 在 2026-12-14 核对时仍开放。
-# 使用前请复查合入状态，未合入的字段不能直接写入配方。
+# 下列链接指向 2026-12-29 仍开放的 Recipes PR。使用提议中的功能前请复查合入状态。
 
 # F1  硬件规格与容器挂载
 
 # B15 使用单卡 48 GB 的 ascend_310p3。
-# 更小显存的芯片和双卡、四卡部署都需要匹配的规格。
+# 更小显存的芯片和多卡部署都需要匹配的规格。
 # #1207 只提议补充单卡和双卡。
 # https://github.com/vllm-project/recipes/pull/1207
 
-# 核对 A10 生成的 Docker 设备列表。
-# #1215 按单机 TP 和 DP 计算挂载数量。
-# 普通部署的额外挂载和本地权重子目录需在 runbook 或 guide_sections.ascend 中说明。
-# 对于存储池，D15 用 pd_launch.model_path 和 container.volumes 指定本地路径和挂载。
+# 单独核对 A10 的 Docker 设备列表。#1215 提议按单机 TP 和 DP 计算挂载数量。
+# A12 可以增加固定路径。普通部署中，需另外说明自定义挂载目标和本地权重子目录，写入 runbook 或指南。
+# 存储池见 D15 的 pd_launch.model_path 和 container.volumes。
 # https://github.com/vllm-project/recipes/pull/1215
 
-# F2  环境变量与命令导出
+# F2  环境变量、命令导出与 KV 卸载
 
-# A11 需要核对 Bash 执行后 JSON 内的双引号是否保留。
-# 受影响的命令需在 shell 中用单引号包住整个值，YAML 中仍填 JSON 字符串。
-# #1309 处理引号问题。
-# https://github.com/vllm-project/recipes/pull/1309
-
-# 要去掉继承的环境变量，需调整定义它的配置层。
-# 填空字符串仍会设置该变量。
-# #1298 提议增加 remove_env。
-# 池化启动步骤另有 unset_env。
-# https://github.com/vllm-project/recipes/pull/1298
+# A11 中 JSON 保持字符串形式，渲染器会处理 shell 引号。
+# 用 A13、A14 的 remove_env 省略继承的赋值，空字符串仍会设置变量。
+# 删除伴随进程的导出变量用 C03 的 null 写法。
 
 # C12 等普通多机部署请从 JSON 的 worker_docker_commands 读取工作节点 Docker 命令。
-# #1294 将这些命令补到 Markdown。
+# #1294 提议将这些命令补到 Markdown。
 # https://github.com/vllm-project/recipes/pull/1294
+
+# Recipes #1364 提议在昇腾上关闭 Simple 和 LMCache 选项。即使页面仍显示这两项，也不要选用。
+# 共享 Ascend Store 存储池见 D14–D18。
+# vLLM-Ascend 自 v0.34.0rc1 起移除了 SimpleCPUOffloadConnector。
+# 如曾启用 VLLM_USE_SIMPLE_KV_OFFLOAD，请在启动环境中取消设置，改用 D08、D09 的 OffloadingConnector。
+# 昇腾支持 LMCacheMPConnector，需从源码安装 LMCache 和 LMCache-Ascend。
+# Recipes 默认的 lmcache==0.5.1 安装方式无法满足该要求。
+# https://github.com/vllm-project/recipes/pull/1364
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/kv_cache_cpu_offload.md
+# https://github.com/vllm-project/vllm-ascend/blob/main/docs/source/user_guide/feature_guide/lmcache_deployment.md
+
+# MemCache 1.5 随包提供 mmc.conf。
+# Recipes 的 memcache_template 仅支持 mmc-meta.conf、mmc-local.conf 和 false。
+# D15 和 D22 用 false 直接写入独立文件，无需读取镜像模板。
+# 两处 ConfigStore 地址要一致，1.5 优先使用 MetaService 的配置。
 
 # F3  预设选择与客户端请求
 
-# 首选预设绑定的变体与硬件默认变体不同时，链接中同时传入 variant 和 preset，并检查 selection.adjusted。
-# #1299 处理只指定硬件的链接。
-# https://github.com/vllm-project/recipes/pull/1299
+# 显式指定 preset 时可省略 variant，由渲染器选择兼容变体。仅指定硬件可能无法选中绑定其他变体的预设。
+# 按 C04 同时给出预设、策略和配置点。
 
-# C13 或 E07 中请将请求模型名与 --served-model-name、地址与 --port 逐项核对，必要时手动修改客户端。
-# #1295 处理 curl 和压测中的模型别名，端口仍需单独核实。
-# https://github.com/vllm-project/recipes/pull/1295
+# 采用 B20 时，显式选择被排除的变体或与硬件、变体不兼容的预设，动态 JSON 和 Markdown 会返回 HTTP 422 且不输出命令。
+# 请求成功时检查 selection.adjusted 中的策略和节点数回退。
+
+# 使用 C13 和 E07 时核实 curl 和 Bench 的服务别名。
+# curl 会自动为 IPv6 地址添加方括号。
+# 普通服务自定义 --port 后客户端仍可能使用 8000。请将请求 URL 和压测端口与实际服务对齐。
 
 # F4  需要单独提供启动指南的 PD 布局
 
@@ -3178,6 +3542,10 @@ guide_sections:
 # 普通 Ascend PD 的一个 DP 组可共用一个入口或每个 rank 一个入口。
 # 额外的代理参数、每台主机多个本地 rank 共用一个入口，以及同一实例按主机指定不同起始端口，都需手动处理。
 # 池化写法见 D21、D24。
+
+# 使用 mooncake_ascend 时选择 pd_router: ascend。Recipes #1377 提议增加 MindIE Motor Coordinator。
+# 待渲染器支持后再填写对应的路由字段。
+# https://github.com/vllm-project/recipes/pull/1377
 
 # F5  生成命令以外的步骤
 
@@ -3202,7 +3570,15 @@ guide_sections:
 # node "$SRC/tools/validate-ascend.mjs" --renderer . --recipes "$SRC" --report ascend.json
 #
 # /<org>/<repo>.json?hardware=ascend_910c
+# /<org>/<repo>.json?hardware=ascend_950dt_8x&variant=ascend_mxfp8_1m
+# /<org>/<repo>.md?hardware=ascend_910c&strategy=single_node_tp&features=hisparse
+# /<org>/<repo>.md?hardware=ascend_950dt&strategy=single_node_tp&features=hisparse
+# /<org>/<repo>.json?hardware=ascend_910c&strategy=pd_cluster&preset=pd_hisparse
 # /<org>/<repo>.md?hardware=ascend_910c&variant=default&strategy=single_node_tp&preset=baseline&features=none
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_dpa_tp&preset=attention_dp&point=local
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=single_node_tp&preset=cpu_kv
+# /<org>/<repo>.md?hardware=ascend_910b&strategy=single_node_tp&preset=tiered_kv
+# /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_devices&point=alternate_port
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_dedicated&point=internal
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_shared&point=dedicated
 # /<org>/<repo>.json?hardware=ascend_910b&strategy=pd_cluster&preset=pd_instances&point=two_p_two_d&prefill_instance=1&prefill_rank=1

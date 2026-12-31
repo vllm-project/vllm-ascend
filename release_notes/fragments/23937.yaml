@@ -1,0 +1,7 @@
+pr: 23937
+entries:
+  - category: breaking
+    text: >-
+      Remove `scheduler_config.enable_balance_scheduling` from `additional_config`.
+      For MoE deployments with DP > 1 and PP = 1, use vLLM's `enable_prefill_hold`
+      (`--enable-prefill-hold`) instead.

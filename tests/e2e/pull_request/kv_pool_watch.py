@@ -161,7 +161,7 @@ def assert_hit_tokens_at_least(
 
 
 def assert_no_hit(before: PoolSnapshot, after: PoolSnapshot, *, tag: str = "") -> None:
-    """R4: a disjoint prompt must not hit (key isolation)."""
+    """A disjoint prompt must not hit (key isolation)."""
     dh = before.delta_hits(after)
     assert dh == 0, (
         f"[{tag}] isolation failed: expected 0 external hits for a disjoint prompt, "
@@ -276,6 +276,16 @@ def build_pool_accuracy_prompt(
     return ids
 
 
+def build_pool_watch_prompts(
+    tokenizer: Any, target_tokens: int, max_model_len: int, secret: str = POOL_SECRET
+) -> tuple[list[int], list[int]]:
+    """Keep the measured hit prompt unchanged and give accuracy a distinct first block."""
+    prefix = tokenizer.encode("Accuracy check.\n", add_special_tokens=False)
+    hit_ids = build_pool_accuracy_prompt(tokenizer, target_tokens, max_model_len - len(prefix), secret)
+    assert prefix and prefix[0] != hit_ids[0], "Accuracy must not warm the first cache block of R1"
+    return prefix + hit_ids, hit_ids
+
+
 def extract_pool_answer(text: str) -> str:
     match = POOL_ANSWER_RE.search(text)
     if match is not None:
@@ -312,6 +322,35 @@ def reset_local_prefix_cache(runner: Any) -> bool:
     return _reset_local_prefix_cache(runner)
 
 
+def assert_distinct_prompts(
+    reference: Sequence[int],
+    samples: Sequence[Sequence[int]],
+    *,
+    tag: str = "",
+) -> None:
+    """Each pressure prompt must be an independent payload, not a repeat of the cold write.
+
+    A pressure prompt that repeats the cold-write token sequence reuses the same
+    external keys after the local cache reset, so it adds no KV payload and never
+    grows the working set the eviction watermark relies on.
+    """
+    reference_ids = list(reference)
+    for index, sample in enumerate(samples):
+        assert list(sample) != reference_ids, (
+            f"[{tag}] pressure prompt {index} repeats the cold-write token sequence; "
+            "it reuses the same external keys and cannot grow the working set"
+        )
+    for left in range(len(samples)):
+        for right in range(left + 1, len(samples)):
+            assert list(samples[left]) != list(samples[right]), (
+                f"[{tag}] pressure prompts {left} and {right} are identical"
+            )
+    print(
+        f"[kv_pool_ssd] {tag} {len(samples)} pressure prompts are distinct from the cold write",
+        flush=True,
+    )
+
+
 def run_pool_hit_sequence(
     runner: Any,
     *,
@@ -324,12 +363,18 @@ def run_pool_hit_sequence(
     expected_hit_tokens: int | None = None,
     min_hit_tokens: int | None = None,
     reset_local_cache: bool = False,
+    check_cold_miss: bool = False,
     check_output: bool = False,
     answer_secret: str | None = None,
+    pressure_prompts: list[list[int]] | None = None,
+    pressure_settle_seconds: float = 0.0,
+    storage_probe: Callable[[str], None] | None = None,
     tolerance: float = 0.9,
     tag: str = "",
 ) -> dict[str, Any]:
     """Run R1 cold write -> R2/R3 hit -> R4 disjoint miss.
+
+    Set ``check_cold_miss`` to verify that R1 reused no external cache blocks.
 
     ``prompt_ids`` supplies a measured long natural-language prompt;
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
@@ -337,6 +382,20 @@ def run_pool_hit_sequence(
     checks. ``reset_local_cache`` is for hybrid cases. ``check_output`` gates H3
     (cold and hit tokens match) and is off by default, because a speculative hit
     path replays only the tail; a case that can compare tokens passes True.
+    ``pressure_prompts`` are distinct
+    cold prompts decoded between R1 and R2: tier-3 (DRAM+SSD) cases use them to
+    push the oldest pages - the shared prefix - past the pool's eviction
+    watermark and down to the storage tier, so R2/R3 keep the full expected
+    hit count only when the storage tier serves the spilled pages back. They
+    must be independent payloads, which ``assert_distinct_prompts`` enforces:
+    a prompt that repeats the cold write reuses its external keys and never
+    grows the working set. ``pressure_settle_seconds`` lets an asynchronously
+    offloading backend finish its write-back before the hit rounds read the
+    prefix back (0 keeps the sequence tight for synchronous tiers).
+    ``storage_probe`` is called with ``"after_r1"`` once the first round has
+    written the shared prefix, with ``"before_r2"`` once the pressure prompts
+    have settled and with ``"after_r3"`` right after the third round, so a
+    tier-3 case can difference its storage-tier counters across those windows.
     """
     prompt_a = prompt_ids if prompt_ids is not None else build_pool_prompts(prompt_tokens)[0]
     prompt_b = build_pool_prompts(prompt_tokens)[1]
@@ -384,8 +443,31 @@ def run_pool_hit_sequence(
         )
 
     # R1: cold start writes the pool; writes are visible when generate() returns.
+    if pressure_prompts:
+        assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
+    before_cold = snapshot_metrics(runner) if check_cold_miss else None
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+    if before_cold is not None:
+        assert_no_hit(before_cold, snap1, tag=f"{tag} R1")
+    if storage_probe is not None:
+        storage_probe("after_r1")
+
+    # Tier-3 pressure (optional): distinct cold prompts between R1 and R2 push
+    # the DRAM tier past its eviction watermark, spilling the oldest pages -
+    # the shared prefix - down to the storage tier. The pressure prompts are
+    # disjoint content, so they add no external hits to the R1->R2 delta.
+    prompts: list[list[int]] = pressure_prompts or []
+    for index, pressure_ids in enumerate(prompts):
+        _generate(pressure_ids)
+        print(
+            f"[kv_pool_pressure] {tag} {index + 1}/{len(prompts)} tokens={len(pressure_ids)}",
+            flush=True,
+        )
+    if prompts and pressure_settle_seconds > 0:
+        time.sleep(pressure_settle_seconds)
+    if storage_probe is not None:
+        storage_probe("before_r2")
 
     # R2: first hit
     hit_1, hit_1_texts = _generate(prompt_a)
@@ -396,6 +478,8 @@ def run_pool_hit_sequence(
 
     # R3: repeated hit must not decay
     hit_2, hit_2_texts = _generate(prompt_a)
+    if storage_probe is not None:
+        storage_probe("after_r3")
     snap3 = snapshot_metrics(runner)
     ratio_r3 = _assert_hit(snap2, snap3, "R3")
     if check_output:
@@ -441,6 +525,13 @@ def run_pool_hit_sequence(
 # --- A/B runner -------------------------------------------------------------
 
 AB_THROUGHPUT_LIMIT = 0.85
+# The three-tier cases pass this instead: spilled pages reload through the
+# storage tier, which costs throughput without being a pool defect. The nightly
+# runs measured so far put the A/B ratio between 0.880 and 0.976 (deltas -2.4%
+# to -12.0%), so 0.80 still leaves room for the storage tier while failing a
+# pool that gives up more than a fifth of the control leg. The DRAM-only cases
+# keep the tighter 0.85 default.
+TIER3_THROUGHPUT_LIMIT = 0.80
 # 2 warmup rounds of 2 requests, 1 s settle, then 8 waves of 16 requests.
 # Default: drop the first wave, then drop the two lowest and the highest of the
 # remaining 7, so 4 waves decide the throughput. A stall only ever makes a wave
@@ -533,6 +624,7 @@ def _collect_perf(
     prompt_tokens: int,
     *,
     reset_local_cache: bool = False,
+    wave_hits: bool = False,
     seed_concurrency: bool = False,
     shared_tokens: int | None = None,
     seed_block_tokens: int = 0,
@@ -553,6 +645,8 @@ def _collect_perf(
     claims cannot lift the mean.
     ``trim_waves=False`` discards the first three waves and aggregates the rest,
     which is the strict sample a case may still want.
+    ``wave_hits`` records the external pool hits of every wave on the pool leg
+    and gates on them, independent of whether a local cache reset is needed.
     ``shared_tokens`` turns the workload into a prefix-hit one: every request
     keeps the shared prefix and recomputes its own unique tail. ``probe_hits``
     is filled by one probe request issued before timing: the external hit delta
@@ -622,7 +716,9 @@ def _collect_perf(
             # Reset before every wave: the previous wave fills the local cache
             # with the shared prefix, so one pre-loop reset is not enough.
             _reset_local_prefix_cache(runner)
-        before_wave = snapshot_metrics(runner) if pool_leg and reset_local_cache else None
+        # A local-cache reset on the pool leg already implies per-wave hit
+        # checks; `wave_hits` adds the same checks to legs that need no reset.
+        before_wave = snapshot_metrics(runner) if pool_leg and (wave_hits or reset_local_cache) else None
         prompts = [timed_prompt(request_index + offset) for offset in range(AB_CONCURRENCY)]
         request_index += AB_CONCURRENCY
         wave_begin = time.perf_counter()
@@ -715,19 +811,38 @@ def _report_token_diff(a: LegResult, b: LegResult) -> None:
         )
 
 
+class WatchSetupError(AssertionError):
+    """A watch-side precondition failed; the pool itself is not implicated.
+
+    Raise it from a case's hit phase when the case could not test what it
+    meant to, for example a tier-3 sizing that never spilled. The A/B verdict
+    then reports TEST_DEFECT instead of blaming the pool.
+    """
+
+
+class WatchObservationError(AssertionError):
+    """The watch could not observe what it must gate on (a missing metric or endpoint).
+
+    The A/B verdict reports ENV_BLOCKED, like an engine or store that failed to
+    come up.
+    """
+
+
 @dataclass
 class LegOutcome:
     """Result of one leg, including the phase that failed.
 
     ``env`` marks engine/store failures and perf noise; only those map to
-    ENV_BLOCKED. Assertion failures keep the phase so the classifier can tell a
-    broken control group from a pool defect.
+    ENV_BLOCKED. ``test_defect`` marks a failed watch precondition raised as
+    ``WatchSetupError``. Assertion failures keep the phase so the classifier can
+    tell a broken control group from a pool defect.
     """
 
     result: LegResult | None = None
     error: str | None = None
     phase: str = "ok"
     env: bool = False
+    test_defect: bool = False
 
 
 def _classify(
@@ -742,7 +857,11 @@ def _classify(
         return "ENV_BLOCKED"
     if b.phase == "skipped" and a.error is not None:
         # Pool leg ran first and failed, so the control leg was skipped.
-        return "POOL_DEFECT"
+        return "TEST_DEFECT" if a.test_defect else "POOL_DEFECT"
+    if a.test_defect or b.test_defect:
+        # The watch could not exercise the pool as intended; a pool that was
+        # never driven through the path under test has no defect to report.
+        return "TEST_DEFECT"
     if b.error is not None:
         # A is skipped when B fails. A failure in the shared accuracy function
         # is a test defect; a failure in the local-hit control is not.
@@ -771,6 +890,7 @@ def run_pool_ab(
     # returns the right KV. Cases without speculative decoding pass True.
     token_identity: bool = False,
     perf_reset_local: bool = False,
+    wave_hits: bool = False,
     # Only for PD runners that reset decode without evicting the control's prefill prefix.
     reset_control_local: bool = False,
     perf_seed_concurrency: bool = False,
@@ -821,6 +941,7 @@ def run_pool_ab(
                     runner,
                     perf_tokens,
                     reset_local_cache=perf_reset_local if use_pool else reset_control_local,
+                    wave_hits=wave_hits,
                     seed_concurrency=perf_seed_concurrency,
                     shared_tokens=perf_shared_tokens,
                     seed_block_tokens=perf_seed_block_tokens,
@@ -847,7 +968,12 @@ def run_pool_ab(
         except AssertionError as exc:
             # An assertion while starting the leg is an environment problem;
             # later assertions belong to the accuracy/hit phase.
-            return LegOutcome(error=str(exc), phase=phase, env=phase == "build")
+            return LegOutcome(
+                error=str(exc),
+                phase=phase,
+                env=phase == "build" or isinstance(exc, WatchObservationError),
+                test_defect=isinstance(exc, WatchSetupError),
+            )
         except Exception as exc:
             # Engine/store failures are ENV_BLOCKED, not pool assertions.
             return LegOutcome(error=f"{type(exc).__name__}: {exc}", phase=phase, env=True)

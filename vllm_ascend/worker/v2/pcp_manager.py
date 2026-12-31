@@ -17,8 +17,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
+from heapq import merge
+from operator import itemgetter
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -27,20 +29,33 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import pcp_manager
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-from vllm.v1.worker.gpu.pcp_manager import PCPManager, RankSegment
+from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import get_max_replicated_pcp_prefill
+from vllm_ascend.utils import (
+    is_pd_decode_recompute_scheduler_enabled,
+    vllm_version_is,
+)
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
+# Both v0.36.0 and the main pin before vLLM #71466 use RankSegment.
+if TYPE_CHECKING or hasattr(pcp_manager, "QuerySegment"):
+    from vllm.v1.attention.ops.pcp import QuerySegment as PCPSegment
+else:
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment as PCPSegment
+
+
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+    from vllm_ascend.ascend_config import AscendConfig
 
 
 @dataclass(frozen=True)
@@ -64,8 +79,10 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
-    # CPU slices before padding, in the exact order used to partition this step.
-    segments_by_rank: list[list[RankSegment]] | None = None
+    # Upstream PCP partition segments before padding, in the exact order used to partition this step.
+    segments_by_rank: list[list[PCPSegment]] | None = None
+    # True when each scheduled token belongs to exactly one PCP rank.
+    has_unique_rows: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -116,9 +133,22 @@ class AscendPCPAttentionContext:
         )
 
 
+@dataclass(frozen=True)
+class PCPDecodePartitionPlan:
+    """One CPU snapshot shared by graph/DP dispatch and batch partitioning."""
+
+    req_ids: tuple[str, ...]
+    num_scheduled_tokens: np.ndarray
+    is_prefilling_np: np.ndarray
+    owner_ranks: np.ndarray
+    max_num_tokens: int
+    max_num_local_rows: int
+
+
 class AscendPCPManager(PCPManager):
     """PCP manager that refreshes Ascend-only local-batch metadata."""
 
+    decode_balance_enabled: bool = False
     vllm_config: VllmConfig
     kv_cache_config: KVCacheConfig | None = None
     _hidden_restore_idx: torch.Tensor | None
@@ -169,7 +199,8 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
-        self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._segments_by_rank: list[list[PCPSegment]] | None = None
+        self._num_assigned_tokens = 0
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -213,6 +244,7 @@ class AscendPCPManager(PCPManager):
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
         global_input_buffers: AscendInputBuffers,
+        ascend_config: "AscendConfig | None" = None,
     ) -> None:
         """Set runner state that upstream's constructor does not receive."""
         self.vllm_config = vllm_config
@@ -228,25 +260,27 @@ class AscendPCPManager(PCPManager):
         # size is shared by all drafts and says nothing about their aux rows.
         self._is_draft_prefill_sharded = isinstance(speculator, TargetDependentARSpeculator)
 
-    # TODO(vllm-project/vllm#69512): Remove the local short-prefill
-    # classification, dispatch sizing, and PCP partitioning overrides
-    # once all supported vLLM versions provide equivalent behavior.
+    # TODO(vllm-project/vllm#69512): Remove the local classification and mask
+    # handoff once all supported versions use the same one-token rule for
+    # dispatch and partitioning with both sharded and replicated PCP decode.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Classify cached one-token prompt tails as PCP decode work.
+        """Run one-token prompt extensions with a computed prefix as PCP decode.
 
-        Request lifecycle state remains in ``is_prefilling_np``. The separate
-        mask controls graph dispatch and PCP partitioning for every attention
-        backend, without making a fresh one-token prompt use decode.
-        This classification only applies to PCP-only decode request sharding.
+        Keep the prefill lifecycle intact. PCP-only assigns each decode to one
+        rank, while PCP+DCP replicates it so every rank sees the full query.
+        A PD consumer can also recompute a single token without a cached prefix.
         """
-        if batch_state is None or not self.shard_decode_requests or not batch_state.has_prefill:
+        if batch_state is None or not batch_state.has_prefill:
             return batch_state
+        pd_recompute = self.dcp_world_size > 1 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
 
         num_new_tokens = batch_state.num_scheduled_tokens
         num_draft_tokens = getattr(batch_state, "num_draft_tokens_np", None)
         if num_draft_tokens is not None:
             num_new_tokens = num_new_tokens - num_draft_tokens
-        one_token_ext = (num_new_tokens == 1) & (batch_state.num_computed_prefill_tokens_np > 0)
+        one_token_ext = num_new_tokens == 1
+        if not pd_recompute:
+            one_token_ext &= batch_state.num_computed_prefill_tokens_np > 0
         prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
         if not prefill_runs_as_decode.any():
             return batch_state
@@ -256,7 +290,7 @@ class AscendPCPManager(PCPManager):
             decode_graph_eligible=decode_graph_eligible,
         )
 
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state, cost_context_lens: np.ndarray | None = None) -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
@@ -264,52 +298,15 @@ class AscendPCPManager(PCPManager):
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
 
-    # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
-    # vLLM's PCPManager. Remove both overrides once all supported versions include it.
+    # TODO: Remove this override once all supported vLLM versions handle
+    # empty PCP chunks without replicating prefills under DCP.
     def replicated_requests(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> np.ndarray:
-        if self.dcp_world_size <= 1:
-            return super().replicated_requests(num_scheduled_tokens, is_prefilling)
-
-        pcp_size = self.pcp_world_size
-        query_lens = np.asarray(num_scheduled_tokens, dtype=np.int64)
-        # Below 3P tokens, only a length of 2P gives every rank a full head
-        # chunk and at least one tail token.
-        lacks_tail = (query_lens <= get_max_replicated_pcp_prefill(pcp_size)) & (query_lens != 2 * pcp_size)
-        return ~np.asarray(is_prefilling, dtype=np.bool_) | lacks_tail
-
-    def _iter_rank_chunks(
-        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
-    ) -> Iterator[tuple[int, int, int]]:
-        if self.dcp_world_size <= 1:
-            yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
-            return
-
-        pcp_size = self.pcp_world_size
-        num_chunks = 2 * pcp_size
-        tail_index = pcp_size - 1 - rank
-        replicated = self.replicated_requests(num_scheduled_tokens, is_prefilling)
-        for req_idx, num_tokens in enumerate(num_scheduled_tokens):
-            query_len = int(num_tokens)
-            if query_len == 0:
-                continue
-            if replicated[req_idx]:
-                yield req_idx, 0, query_len
-                continue
-
-            head_len = (query_len + num_chunks - 1) // num_chunks
-            yield req_idx, rank * head_len, head_len
-            if (num_chunks - 1) * head_len < query_len:
-                # All fixed-width chunks exist. Keep the original DualChunkSwap layout.
-                tail_offset = (pcp_size + tail_index) * head_len
-                tail_len = min(head_len, query_len - tail_offset)
-            else:
-                # Balance only the tails. Each rank keeps a full head so sparse
-                # attention charges the same two head-width chunks on every rank.
-                heads_end = pcp_size * head_len
-                tail_width, extra = divmod(query_len - heads_end, pcp_size)
-                tail_offset = heads_end + tail_index * tail_width + min(tail_index, extra)
-                tail_len = tail_width + int(tail_index < extra)
-            yield req_idx, tail_offset, tail_len
+        # Upstream replicates short prefills because empty chunks can give
+        # the sparse MLA indexer different local row counts and DCP gather
+        # plans across ranks. Ascend plans KV gathers from the global batch,
+        # so even ranks with no local queries participate. Only decode needs
+        # replicated queries.
+        return ~np.asarray(is_prefilling, dtype=np.bool_)
 
     def get_num_tokens_for_dispatch(
         self,
@@ -380,10 +377,40 @@ class AscendPCPManager(PCPManager):
             and global_batch.num_draft_tokens == 0
         )
 
-    def _build_batch_layout(self, *args, **kwargs):
-        segments, counts = super()._build_batch_layout(*args, **kwargs)
+    def _build_batch_layout(
+        self,
+        num_scheduled_tokens: np.ndarray,
+        num_computed_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        padded_num_tokens: int | None = None,
+    ):
+        if hasattr(pcp_manager, "QuerySegment"):
+            # Main sizes hidden_restore_idx from the last offset. Ascend graph
+            # padding extends the offsets beyond the requests being partitioned.
+            query_start_loc_np = query_start_loc_np[: len(num_scheduled_tokens) + 1]
+        segments, counts = super()._build_batch_layout(
+            num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
+        )
         self._segments_by_rank = segments
+        # Upstream counts include replicated rows but exclude rank padding.
+        self._num_assigned_tokens = sum(counts)
         return segments, counts
+
+    def _prepare_partition_input(self, input_batch: AscendInputBatch) -> AscendInputBatch:
+        prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
+        effective_is_prefilling = apply_prefill_as_decode_mask(input_batch.is_prefilling_np, prefill_runs_as_decode)
+        if np.array_equal(effective_is_prefilling, input_batch.is_prefilling_np):
+            return input_batch
+        # Upstream PCP accepts only one phase mask. Give it the compute-path
+        # view while retaining the original InputBatch as the global view
+        # used by prompt preparation, sampling, and request lifecycle code.
+        # mypy skips the vLLM dataclass fields inherited by AscendInputBatch.
+        return replace(  # type: ignore[call-arg]
+            input_batch,
+            is_prefilling_np=effective_is_prefilling,
+            has_prefill=bool(effective_is_prefilling.any()),
+        )
 
     def partition_batch(
         self,
@@ -391,23 +418,28 @@ class AscendPCPManager(PCPManager):
         batch_desc: BatchExecutionDescriptor,
     ) -> AscendInputBatch:
         """Partition the batch and update Ascend-specific local metadata."""
-        prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
-        effective_is_prefilling = apply_prefill_as_decode_mask(input_batch.is_prefilling_np, prefill_runs_as_decode)
-        partition_input = input_batch
-        if not np.array_equal(effective_is_prefilling, input_batch.is_prefilling_np):
-            # Upstream PCP accepts only one phase mask. Give it the compute-path
-            # view while retaining the original InputBatch as the global view
-            # used by prompt preparation, sampling, and request lifecycle code.
-            # mypy skips the vLLM dataclass fields inherited by AscendInputBatch.
-            partition_input = replace(  # type: ignore[call-arg]
-                input_batch,
-                is_prefilling_np=effective_is_prefilling,
-                has_prefill=bool(effective_is_prefilling.any()),
-            )
+        partition_input = self._prepare_partition_input(input_batch)
+        return self._partition_prepared_batch(input_batch, partition_input, batch_desc)
+
+    def _partition_prepared_batch(
+        self,
+        input_batch: AscendInputBatch,
+        partition_input: AscendInputBatch,
+        batch_desc: BatchExecutionDescriptor,
+    ) -> AscendInputBatch:
         local_batch = super().partition_batch(partition_input, batch_desc)
         assert isinstance(local_batch, AscendInputBatch)
+        if vllm_version_is("0.36.0"):
+            # v0.36.0's upstream partition_batch resets the local draft metadata;
+            # main keeps the target verification width on every PCP rank.
+            local_batch = replace(  # type: ignore[call-arg]
+                local_batch,
+                num_draft_tokens=input_batch.num_draft_tokens,
+                num_draft_tokens_per_req=input_batch.num_draft_tokens_per_req,
+            )
         self._global_batch = input_batch
 
+        prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)
         if prefill_runs_as_decode is not None:
             global_flags = {
                 int(req_state): bool(flag)
@@ -755,6 +787,8 @@ class AscendPCPManager(PCPManager):
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
         return AscendPCPAttentionContext(
             global_batch=global_batch,
+            # Match the shared local indices when graph capacity caps the batch at one rank's width.
+            has_unique_rows=global_batch.num_tokens > input_batch.num_tokens_after_padding,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
@@ -818,6 +852,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
+            has_unique_rows=self._num_assigned_tokens == global_batch.num_tokens,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,
@@ -832,3 +867,408 @@ class AscendPCPManager(PCPManager):
             gathered_kv_write_mask=self._gathered_kv_write_mask,
             global_block_table_num_blocks=global_block_table_num_blocks,
         )
+
+
+class AscendPCPDecodeBalanceManager(AscendPCPManager):
+    """Balance sharded PCP decode requests while preserving prefill partitioning.
+
+    Before graph dispatch, each PCP rank independently builds the same plan
+    from CPU metadata without an extra collective. The estimated attention work
+    for each decode request is its scheduled token count times its context length.
+    It assigns the heaviest decode requests first, preferring ranks with fewer
+    decode rows and breaking ties by the least estimated work.
+
+    Prefill chunks reserve rows and tokens on their original ranks. The planner
+    keeps round-robin placement unless the candidate fits the local buffers,
+    stays within the round-robin peak token count, and lowers peak decode work
+    to at most (1 + decode_balance_flatten_guard_tau) times the per-rank mean.
+
+    Graph dispatch uses the peak token count to size the batch. The manager
+    also checks that the planned rows fit the buffers and any full graph.
+    Batch partitioning reuses the same request owners and then clears the plan.
+    """
+
+    # Maximum fractional excess over the mean attention work per rank.
+    decode_balance_enabled = True
+    decode_balance_flatten_guard_tau: float = 0.10
+    _decode_partition_plan: PCPDecodePartitionPlan | None = None
+    # Temporary owners for the chunk iterator during sizing and partitioning.
+    _decode_owner_ranks: np.ndarray | None = None
+
+    def clear_decode_partition_plan(self) -> None:
+        self._decode_partition_plan = None
+        self._decode_owner_ranks = None
+
+    def set_runner_state(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        global_input_buffers: AscendInputBuffers,
+        ascend_config: "AscendConfig | None" = None,
+    ) -> None:
+        super().set_runner_state(vllm_config, kv_cache_config, global_input_buffers, ascend_config)
+        if ascend_config is not None:
+            self.decode_balance_flatten_guard_tau = ascend_config.pcp_decode_balance_flatten_guard_tau
+
+    def set_dispatch_batch_req_state(self, batch_state, cost_context_lens: np.ndarray | None = None) -> None:
+        # A failed step can leave a plan behind. Clear it before collecting the
+        # next step's state, then create a new plan from final CPU metadata.
+        self.clear_decode_partition_plan()
+        super().set_dispatch_batch_req_state(batch_state, cost_context_lens)
+        if batch_state is None or cost_context_lens is None:
+            return
+        self.prepare_decode_partition(
+            batch_state.req_ids,
+            batch_state.num_scheduled_tokens,
+            batch_state.is_prefilling_np,
+            cost_context_lens,
+        )
+
+    def prepare_decode_partition(
+        self,
+        req_ids: list[str],
+        num_scheduled_tokens: np.ndarray,
+        is_prefilling: np.ndarray,
+        cost_context_lens: np.ndarray,
+    ) -> None:
+        """Plan once from scheduler CPU counts, without waiting for device lengths."""
+        self.clear_decode_partition_plan()
+        if not self.shard_decode_requests:
+            return
+        counts = num_scheduled_tokens.copy()
+        # Snapshot the effective phase mask, including prompt tails that run as
+        # decode. The helper can return the original array without an override.
+        prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np).copy()
+        if (
+            counts.ndim != 1
+            or counts.shape != prefilling.shape
+            or counts.shape != cost_context_lens.shape
+            or len(req_ids) != len(counts)
+            or np.any(counts < 0)
+            or np.any(cost_context_lens < 0)
+        ):
+            raise ValueError("Invalid PCP decode planning metadata.")
+        decode_indices = np.flatnonzero((counts > 0) & ~prefilling)
+        if decode_indices.size == 0:
+            return
+        owners = self._balance_decode_owners(counts, prefilling, cost_context_lens, decode_indices)
+        max_num_tokens, max_num_local_rows = self._get_partition_maxima(counts, prefilling, owners)
+        # Keep the dispatch snapshot independent of mutable runner metadata.
+        for values in (counts, prefilling, owners):
+            values.setflags(write=False)
+        self._decode_partition_plan = PCPDecodePartitionPlan(
+            req_ids=tuple(req_ids),
+            num_scheduled_tokens=counts,
+            is_prefilling_np=prefilling,
+            owner_ranks=owners,
+            max_num_tokens=max_num_tokens,
+            max_num_local_rows=max_num_local_rows,
+        )
+        self._validate_decode_plan_capacity()
+
+    def _get_partition_maxima(self, counts: np.ndarray, prefilling: np.ndarray, owners: np.ndarray) -> tuple[int, int]:
+        """Return the peak token and row counts for the planned placement."""
+        if self.shard_decode_requests and not prefilling.any():
+            # Each scheduled decode contributes one row to its owner rank.
+            # Ranks without tokens still need a placeholder row.
+            active = owners >= 0
+            ranks = owners[active]
+            tokens_by_rank: npt.NDArray[np.int64] = np.zeros(self.pcp_world_size, dtype=np.int64)
+            np.add.at(tokens_by_rank, ranks, counts[active])
+            rows_by_rank = np.bincount(ranks, minlength=self.pcp_world_size)
+            return int(tokens_by_rank.max()), max(1, int(rows_by_rank.max()))
+
+        # Use the partition iterator for prefill segments and replicated
+        # queries so capacity follows the actual layout.
+        self._decode_owner_ranks = owners
+        try:
+            max_tokens = 0
+            max_rows = 1
+            for chunks in self._get_rank_chunks(counts, prefilling):
+                tokens = rows = 0
+                for _, _, chunk_len in chunks:
+                    tokens += chunk_len
+                    rows += 1
+                max_tokens = max(max_tokens, tokens)
+                max_rows = max(max_rows, rows)
+        finally:
+            self._decode_owner_ranks = None
+        return max_tokens, max_rows
+
+    def get_num_tokens_for_dispatch(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> int:
+        """Size dispatch from the decode-balance plan when one is available."""
+        plan = self._decode_partition_plan
+        if plan is None:
+            return super().get_num_tokens_for_dispatch(num_scheduled_tokens, is_prefilling)
+        effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        if not (
+            np.array_equal(plan.num_scheduled_tokens, num_scheduled_tokens)
+            and np.array_equal(plan.is_prefilling_np, effective_is_prefilling)
+        ):
+            self.clear_decode_partition_plan()
+            raise RuntimeError("PCP dispatch metadata changed after decode planning.")
+        return plan.max_num_tokens
+
+    def get_global_graph_num_reqs(self, batch_desc: BatchExecutionDescriptor) -> int | None:
+        self.validate_decode_dispatch(batch_desc)
+        return super().get_global_graph_num_reqs(batch_desc)
+
+    def _get_local_request_capacity(self, num_global_reqs: int) -> int:
+        # At most two prefill segments or one decode row per global request.
+        # The logical bound also supports metadata-only managers without buffers.
+        capacity = max(1, 2 * num_global_reqs)
+        buffers = getattr(self, "_input_buffers", None)
+        if buffers is not None:
+            capacity = min(capacity, buffers.max_num_reqs)
+        block_tables = getattr(self, "_local_block_tables", None)
+        if block_tables is not None:
+            for table in block_tables:
+                capacity = min(capacity, table.shape[0])
+        return capacity
+
+    def _validate_decode_plan_capacity(
+        self, padded_num_tokens: int | None = None, padded_num_reqs: int | None = None
+    ) -> None:
+        plan = self._decode_partition_plan
+        if plan is None:
+            return
+        try:
+            if padded_num_tokens is not None and padded_num_tokens < plan.max_num_tokens:
+                raise RuntimeError("PCP graph token capacity is smaller than the decode plan.")
+            if padded_num_reqs is not None and padded_num_reqs < plan.max_num_local_rows:
+                raise RuntimeError("PCP graph request capacity is smaller than the decode plan.")
+            rows = plan.max_num_local_rows if padded_num_reqs is None else padded_num_reqs
+            tokens = plan.max_num_tokens if padded_num_tokens is None else padded_num_tokens
+            # Padded graph rows can exceed twice the active request count, so
+            # check their physical capacity separately from placement's bound.
+            buffers = getattr(self, "_input_buffers", None)
+            if buffers is not None and (rows > buffers.max_num_reqs or tokens > buffers.max_num_tokens):
+                raise RuntimeError("PCP decode plan exceeds local input buffer capacity.")
+            block_tables = getattr(self, "_local_block_tables", None)
+            if block_tables is not None and any(rows > table.shape[0] for table in block_tables):
+                raise RuntimeError("PCP decode plan exceeds local block table row capacity.")
+        except RuntimeError:
+            self.clear_decode_partition_plan()
+            raise
+
+    def validate_decode_dispatch(self, batch_desc: BatchExecutionDescriptor) -> None:
+        """Check the final graph/DP descriptor before preparing global tensors."""
+        plan = self._decode_partition_plan
+        if plan is None:
+            return
+        self._validate_decode_plan_capacity(
+            batch_desc.num_tokens,
+            batch_desc.num_reqs if batch_desc.cg_mode == CUDAGraphMode.FULL else None,
+        )
+        if batch_desc.cg_mode == CUDAGraphMode.FULL:
+            q = batch_desc.uniform_token_count
+            if (
+                q is None
+                or q <= 0
+                or batch_desc.num_reqs is None
+                or bool(plan.is_prefilling_np.any())
+                or not np.all(plan.num_scheduled_tokens == q)
+                or batch_desc.num_reqs * q != batch_desc.num_tokens
+            ):
+                self.clear_decode_partition_plan()
+                raise RuntimeError("PCP FULL graph requires a matching uniform decode plan.")
+            if self.global_input_buffers is not None:
+                global_rows = self._get_global_graph_num_reqs(batch_desc.num_reqs, q)
+                if global_rows < len(plan.req_ids):
+                    self.clear_decode_partition_plan()
+                    raise RuntimeError("PCP FULL graph global request capacity is smaller than the decode plan.")
+
+    def _balance_decode_owners(
+        self, counts: np.ndarray, prefilling: np.ndarray, computed: np.ndarray, decode_indices: np.ndarray
+    ) -> np.ndarray:
+        """Place decode requests by estimated attention work within rank capacity.
+
+        Prefill chunks reserve rows and tokens. Greedy placement prefers ranks
+        with fewer decode rows, breaking ties by their estimated work. Keep
+        round-robin if placement fails or the new peak is too high.
+        """
+        round_robin: npt.NDArray[np.int32] = np.full(len(counts), -1, dtype=np.int32)
+        round_robin[decode_indices] = np.arange(len(decode_indices)) % self.pcp_world_size
+        if len(decode_indices) <= 1 or self.pcp_world_size == 1:
+            return round_robin
+
+        # Prefill only reserves dispatch space. Tail chunks may have different
+        # token counts even though PCP balances the overall prefill work.
+        prefill_tokens = [0] * self.pcp_world_size
+        prefill_rows = [0] * self.pcp_world_size
+        if bool(prefilling.any()):
+            for rank, chunks in enumerate(self._get_rank_chunks(counts, prefilling)):
+                for req_idx, _, query_len in chunks:
+                    if prefilling[req_idx]:
+                        prefill_tokens[rank] += query_len
+                        prefill_rows[rank] += 1
+
+        round_robin_tokens = prefill_tokens.copy()
+        attention_work: dict[int, int] = {}
+        baseline_attention_work = [0] * self.pcp_world_size
+        # Each of q scheduled queries scans c context positions in the indexer.
+        # Use Python integers to avoid overflow when multiplying q and c.
+        for req_idx in decode_indices.tolist():
+            query_len = int(counts[req_idx])
+            owner = int(round_robin[req_idx])
+            round_robin_tokens[owner] += query_len
+            attention_work[req_idx] = query_len * int(computed[req_idx])
+            baseline_attention_work[owner] += attention_work[req_idx]
+
+        baseline_peak = max(baseline_attention_work)
+        total_work = sum(baseline_attention_work)
+        guard_limit = (1.0 + self.decode_balance_flatten_guard_tau) * total_work / self.pcp_world_size
+        # The peak is at least the largest whole request and the rounded-up
+        # mean. If that lower bound fails either guard, no placement can pass.
+        mean_ceiling = (total_work + self.pcp_world_size - 1) // self.pcp_world_size
+        peak_lower_bound = max(max(attention_work.values()), mean_ceiling)
+        if peak_lower_bound >= baseline_peak or peak_lower_bound > guard_limit:
+            return round_robin
+
+        # Keep the dispatch token count at or below the round-robin peak.
+        request_capacity = self._get_local_request_capacity(len(counts))
+        token_capacity = max(round_robin_tokens)
+        buffers = getattr(self, "_input_buffers", None)
+        if buffers is not None:
+            token_capacity = min(token_capacity, buffers.max_num_tokens)
+            # A fixed prefill chunk can exceed the buffer before adding decodes.
+            if any(tokens > token_capacity for tokens in prefill_tokens):
+                return round_robin
+
+        rank_query_tokens = [0] * self.pcp_world_size
+        rank_decode_reqs = [0] * self.pcp_world_size
+        rank_attention_work = [0] * self.pcp_world_size
+
+        owners = round_robin.copy()
+        # Stable request order and rank-order ties make every PCP rank derive
+        # the same owners without another collective. Rows lead the rank key:
+        # uniform row counts keep graph buckets and dispatch shapes aligned
+        # across ranks; the scan sum breaks row ties.
+        for req_idx in sorted(attention_work, key=lambda idx: -attention_work[idx]):
+            query_len = int(counts[req_idx])
+            owner = min(
+                (
+                    rank
+                    for rank in range(self.pcp_world_size)
+                    if prefill_rows[rank] + rank_decode_reqs[rank] < request_capacity
+                    and prefill_tokens[rank] + rank_query_tokens[rank] + query_len <= token_capacity
+                ),
+                key=lambda rank: (rank_decode_reqs[rank], rank_attention_work[rank]),
+                default=-1,
+            )
+            if owner == -1:
+                # Whole requests may not fit this budget, even if each one
+                # fits individually. Dispatch will size the fallback layout;
+                # only physical capacities remain hard limits in that case.
+                return round_robin
+            owners[req_idx] = owner
+            rank_decode_reqs[owner] += 1
+            rank_query_tokens[owner] += query_len
+            rank_attention_work[owner] += attention_work[req_idx]
+
+        peak = max(rank_attention_work)
+        if peak >= baseline_peak or peak > guard_limit:
+            return round_robin
+        return owners
+
+    def _get_rank_chunks(
+        self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> Sequence[Sequence[tuple[int, int, int]]]:
+        """Return per-rank (req_idx, offset, length) segments across vLLM versions."""
+        if hasattr(pcp_manager, "QuerySegment"):
+            return self._partition_queries(num_scheduled_tokens, is_prefilling)
+        return [
+            list(self._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling))
+            for rank in range(self.pcp_world_size)
+        ]
+
+    def _partition_queries(self, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray) -> list[list[PCPSegment]]:
+        """Preserve prefill segments and apply planned PCP decode owners on vLLM main."""
+        owners = self._decode_owner_ranks
+        if self.dcp_world_size > 1 or owners is None:
+            return super()._partition_queries(num_scheduled_tokens, is_prefilling)
+
+        prefills_by_rank: list[list[PCPSegment]] = [[] for _ in range(self.pcp_world_size)]
+        if is_prefilling.any():
+            for rank, segments in enumerate(super()._partition_queries(num_scheduled_tokens, is_prefilling)):
+                prefills_by_rank[rank] = [segment for segment in segments if is_prefilling[segment.request_index]]
+        return [
+            [
+                PCPSegment(int(req_idx), 0, int(num_scheduled_tokens[req_idx]))
+                for req_idx in np.flatnonzero(owners == rank)
+            ]
+            + prefills_by_rank[rank]
+            for rank in range(self.pcp_world_size)
+        ]
+
+    def _iter_planned_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray, owners: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        """Merge upstream prefill chunks with the rank's planned decodes in request order."""
+        decode_chunks = (
+            (int(req_idx), 0, int(num_scheduled_tokens[req_idx])) for req_idx in np.flatnonzero(owners == rank)
+        )
+        if not is_prefilling.any():
+            yield from decode_chunks
+            return
+
+        # Keep upstream offsets even for short prefills with fewer chunks than ranks.
+        prefill_chunks = (
+            chunk
+            for chunk in super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+            if is_prefilling[chunk[0]]
+        )
+        yield from merge(prefill_chunks, decode_chunks, key=itemgetter(0))
+
+    def _iter_rank_chunks(
+        self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+    ) -> Iterator[tuple[int, int, int]]:
+        """Preserve prefill segments and apply planned PCP decode owners."""
+        owners = self._decode_owner_ranks
+        if self.dcp_world_size <= 1 and owners is not None:
+            yield from self._iter_planned_rank_chunks(rank, num_scheduled_tokens, is_prefilling, owners)
+            return
+        yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+
+    def _apply_decode_partition_plan(
+        self, partition_input: AscendInputBatch, batch_desc: BatchExecutionDescriptor
+    ) -> None:
+        """Validate the plan against the effective batch before installing its decode owners."""
+        plan = self._decode_partition_plan
+        if plan is None:
+            if (
+                self.shard_decode_requests
+                and self.vllm_config.parallel_config.pipeline_parallel_size > 1
+                and self.vllm_config.speculative_config is not None
+                and bool(np.any((partition_input.num_scheduled_tokens > 0) & ~partition_input.is_prefilling_np))
+            ):
+                # PP stages derive the same layout independently. A single stage
+                # falling back to round-robin would restore rows in the wrong order.
+                raise RuntimeError("PCP decode plan lost under PP+speculation; refusing silent round-robin fallback.")
+            return
+
+        # Rejection correction may change context lengths after planning, but
+        # ownership depends on the original request order, counts and phases.
+        if not (
+            plan.req_ids == tuple(partition_input.req_ids)
+            and np.array_equal(plan.num_scheduled_tokens, partition_input.num_scheduled_tokens)
+            and np.array_equal(plan.is_prefilling_np, partition_input.is_prefilling_np)
+        ):
+            raise RuntimeError("PCP partition metadata changed after decode planning.")
+        self.validate_decode_dispatch(batch_desc)
+        self._decode_owner_ranks = plan.owner_ranks
+
+    def partition_batch(
+        self,
+        input_batch: AscendInputBatch,
+        batch_desc: BatchExecutionDescriptor,
+    ) -> AscendInputBatch:
+        """Partition with the planned decode owners and clear the per-step plan."""
+        partition_input = self._prepare_partition_input(input_batch)
+        try:
+            self._apply_decode_partition_plan(partition_input, batch_desc)
+            return self._partition_prepared_batch(input_batch, partition_input, batch_desc)
+        finally:
+            # The plan and owner map belong to this step. Clear them on
+            # success and on validation or partitioning failure.
+            self.clear_decode_partition_plan()

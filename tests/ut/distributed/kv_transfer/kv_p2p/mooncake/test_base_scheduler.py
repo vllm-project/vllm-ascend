@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
@@ -343,3 +344,46 @@ def test_shared_remote_prefill_tokens(need_truncate, computed, expected):
 def test_shared_local_request_has_no_remote_tokens(params):
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
     assert scheduler.get_num_new_matched_tokens(make_request(kv_transfer_params=params), 0) == (0, False)
+
+
+@pytest.mark.parametrize(
+    ("mamba_block_ids", "expected_ids"),
+    [
+        ([NULL_BLOCK_ID, 5, NULL_BLOCK_ID, 9], [5, 9]),
+        ([NULL_BLOCK_ID, NULL_BLOCK_ID], []),
+    ],
+)
+def test_log_mamba_request_allocation_uses_public_block_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    mamba_block_ids: list[int],
+    expected_ids: list[int],
+) -> None:
+    mamba_spec = make_mamba_spec()
+    scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.engine_id = "engine-p"
+    scheduler._logged_mamba_allocation = False
+    scheduler.kv_cache_groups = [
+        make_group(make_full_spec()),
+        make_group(mamba_spec, MambaManager.config(num_speculative_blocks=3)),
+    ]
+    get_block_ids = MagicMock(return_value=([1, 2], mamba_block_ids))
+    blocks = SimpleNamespace(get_block_ids=get_block_ids)
+    info = MagicMock()
+    monkeypatch.setattr(base_scheduler.logger, "info", info)
+
+    scheduler._log_mamba_request_allocation("req-1", blocks)  # type: ignore[arg-type]
+    scheduler._log_mamba_request_allocation("req-2", blocks)  # type: ignore[arg-type]
+
+    get_block_ids.assert_called_once_with()
+    info.assert_called_once()
+    assert info.call_args.args[1:] == (
+        "engine-p",
+        "req-1",
+        1,
+        3,
+        len(expected_ids),
+        expected_ids,
+        mamba_spec.page_size_bytes,
+        mamba_spec.state_content_size_bytes,
+        len(expected_ids) * mamba_spec.page_size_bytes,
+    )
