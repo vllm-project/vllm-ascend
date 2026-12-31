@@ -1,0 +1,7 @@
+pr: 29679
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash now uses fewer tensor views between mHC layers. In a
+      paired W4A8 cold start on four A3 chips with TP4 and EP, the slowest
+      worker's first torch.compile took 19.95 seconds, down from 21.03 seconds.
