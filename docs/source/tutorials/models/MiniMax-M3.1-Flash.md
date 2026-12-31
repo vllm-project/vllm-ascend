@@ -537,6 +537,17 @@ For the capture limit, A2 and A3 explicitly set it to 512 tokens per DP engine. 
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
+**Decode batch size with fine-grained Embedding TP**
+
+The following guidance applies to decode-only instances with fine-grained Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`).
+
+1. Set `MAX_NUM_SEQS` close to the expected number of concurrent requests per DP rank. Allow for traffic spikes and uneven load across ranks. At low concurrency, an excessively high `MAX_NUM_SEQS` may increase decode latency.
+2. If you use speculative decoding, set `NUM_SPECULATIVE_TOKENS` to the value of `num_speculative_tokens` in `--speculative-config`. Use the following formula as a starting point for `MAX_BATCHED_TOKENS`.
+
+    ```bash
+    MAX_BATCHED_TOKENS=$((MAX_NUM_SEQS * (1 + NUM_SPECULATIVE_TOKENS)))
+    ```
+
 Start all Prefill and Decode hosts within a few seconds of each other. Waiting for one role to become ready before starting the next can cause the distributed rendezvous to time out. Start the proxy or, on 950DT, the Coordinator after every HTTP-serving instance prints `Application startup complete`.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy or Coordinator.
@@ -3710,17 +3721,6 @@ On 950DT, keep `--kv-cache-dtype fp8` for the target model and `"kv_cache_dtype"
 #### 9.2.2 Workload-Specific Tuning
 
 Change one parameter at a time and retain the command and benchmark result for each run. For general methods, refer to [Optimization and Tuning](../../developer_guide/performance_and_debug/optimization_and_tuning.md). For feature descriptions and configuration constraints, refer to the [Feature Matrix](../../user_guide/support_matrix/feature_matrix.md) and [Speculative Decoding Guide](../../user_guide/feature_guide/speculative_decoding.md#dspark).
-
-**Decode batch size with fine-grained Embedding TP**
-
-The following guidance applies to decode-only instances with fine-grained Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`).
-
-1. Set `MAX_NUM_SEQS` close to the expected number of concurrent requests per DP rank. Allow for traffic spikes and uneven load across ranks. At low concurrency, an excessively high `MAX_NUM_SEQS` may increase decode latency.
-2. If you use speculative decoding, set `NUM_SPECULATIVE_TOKENS` to the value of `num_speculative_tokens` in `--speculative-config`. Use the following formula as a starting point for `MAX_BATCHED_TOKENS`.
-
-    ```bash
-    MAX_BATCHED_TOKENS=$((MAX_NUM_SEQS * (1 + NUM_SPECULATIVE_TOKENS)))
-    ```
 
 #### 9.2.3 Tool-Assisted Tuning with msModeling
 
