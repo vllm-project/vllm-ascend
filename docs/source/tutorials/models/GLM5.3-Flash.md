@@ -106,7 +106,7 @@ If you want to deploy multi-node environment, you need to verify multi-node comm
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
 Select an image for your hardware and start a container on each node.
-Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+Refer to [Using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for details.
 
 `-v /root/.cache:/root/.cache` mounts the host's model cache. For weights elsewhere,
 add `-v <HOST_MODEL_PATH>:/models` to `docker run`, replacing `<HOST_MODEL_PATH>`
@@ -1052,7 +1052,7 @@ For DP>1, the launcher executes the role script without filtering.
       --decoder-ports "${decoder_ports[@]}"
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     #!/usr/bin/env bash
@@ -1407,7 +1407,7 @@ For DP>1, the launcher executes the role script without filtering.
       --decoder-ports 9900 9901 9902 9903 9900 9901 9902 9903
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```shell
     P0_IP="${P0_IP:-<PREFILL_NODE0_IP>}"

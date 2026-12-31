@@ -49,6 +49,9 @@ class _NPUWorkerMixin:
 class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
     """Single CPU-tier offloading with pinned host tensors and NPU DMA."""
 
+    # The NPU worker transfers whole local pages and does not use per-group CPU slots.
+    supports_per_group_layout = False
+
     @override
     def create_worker(
         self,

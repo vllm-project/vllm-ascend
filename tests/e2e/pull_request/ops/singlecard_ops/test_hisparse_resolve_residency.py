@@ -2485,7 +2485,7 @@ def test_hisparse_resolve_residency_a5_unified_cached_tokens(block, topk, hot_si
 @pytest.mark.parametrize("by_request", [True, False])
 def test_hisparse_a5_unified_urma_c8_split(by_request):
     """Consume native MTP3 swap outputs and distinguish exact and request-aligned budgets."""
-    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
     from vllm_ascend.ops.triton.hisparse import build_urma_c8_residual, build_urma_descriptors
 
     topk, limit, width = 2048, 3072, 656

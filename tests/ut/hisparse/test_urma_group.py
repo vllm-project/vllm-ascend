@@ -11,7 +11,8 @@ import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
-from vllm_ascend.hisparse import urma_group, urma_sync
+from vllm_ascend.hisparse.urma import group as urma_group
+from vllm_ascend.hisparse.urma import sync as urma_sync
 
 
 def _make_case():
@@ -144,7 +145,7 @@ def test_group_resolves_then_waits_at_each_consumer(split):
     graph = SimpleNamespace()
     with (
         patch.object(urma_group, "get_forward_context", return_value=case.mode),
-        patch("vllm_ascend.hisparse.urma_prefetch.prefetch_followers", side_effect=fake_prefetch),
+        patch("vllm_ascend.hisparse.urma.prefetch.prefetch_followers", side_effect=fake_prefetch),
         patch.object(torch, "npu", SimpleNamespace(current_stream=lambda *_: compute), create=True),
         urma_sync.capture_scope(graph),
     ):
@@ -207,7 +208,7 @@ def test_batch_resolver_rejects_invalid_follower_order(order, match):
 
     with (
         patch.object(urma_group, "get_forward_context", return_value=case.mode),
-        patch("vllm_ascend.hisparse.urma_prefetch.prefetch_followers"),
+        patch("vllm_ascend.hisparse.urma.prefetch.prefetch_followers"),
         pytest.raises(RuntimeError, match=match),
         urma_sync.capture_scope(SimpleNamespace()),
     ):

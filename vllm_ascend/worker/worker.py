@@ -17,10 +17,13 @@
 # Adapted from vllm-project/vllm/vllm/worker/gpu_worker.py
 #
 
+import atexit
 import copy
 import gc
 import logging
+import os
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
@@ -58,6 +61,7 @@ from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.watch_dog import get_watch_dog
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
@@ -193,6 +197,14 @@ def _warmup_token_budget(free_bytes: int, headroom: int, max_num_tokens: int) ->
 class NPUWorker(GPUWorker):
     # A weights-only wake can leave bound KV views pointing at unmapped memory.
     _kv_cache_suspended = False
+    # Exit-reporting state. ``__init__`` sets both on every real worker; the
+    # class-level defaults also cover workers created without ``__init__`` so
+    # ``shutdown()`` never trips over a missing attribute.
+    # TODO(RonnieWang0223): this will be proposed upstream to vLLM; once that
+    # PR is merged, remove these two class-level defaults (and their
+    # ``__init__`` copies).
+    _clean_shutdown = True
+    _unclean_exit_reporter_armed = False
 
     def __init__(
         self,
@@ -205,6 +217,12 @@ class NPUWorker(GPUWorker):
         **kwargs,
     ):
         """Initialize the worker for Ascend."""
+        # Lifecycle state for the ``atexit`` abnormal-exit reporter. Initialize
+        # it here so it is set even if construction fails later, and so readers
+        # can find where it is defined without chasing ``getattr`` fallbacks.
+        self._clean_shutdown = True
+        self._unclean_exit_reporter_armed = False
+
         # Ray workers keep the environment they were started with, so the
         # driver-side reset does not reach them.
         _force_fx_aot_cache()
@@ -480,10 +498,10 @@ class NPUWorker(GPUWorker):
         super().update_weights(update_info)
 
     def shutdown(self) -> None:
-        from vllm_ascend.hisparse.urma_prefetch import has_active_resources
+        from vllm_ascend.hisparse.urma.prefetch import has_active_resources
 
         if has_active_resources():
-            from vllm_ascend.hisparse.urma_prefetch import shutdown
+            from vllm_ascend.hisparse.urma.prefetch import shutdown
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
@@ -502,6 +520,8 @@ class NPUWorker(GPUWorker):
         # All runners must release their graphs before the static kernel barrier.
         if self._static_kernel_runtime_initialized:
             self._release_static_kernel_runtime()
+        self._clean_shutdown = True
+        self._disarm_unclean_exit_reporter()
         if engram_error is not None:
             raise engram_error
 
@@ -673,6 +693,16 @@ class NPUWorker(GPUWorker):
         # in ray scenario. see https://github.com/vllm-project/vllm/pull/26845
         # for more details
         self.device = self._init_device()
+        # Log the worker -> rank -> NPU binding and arm a best-effort
+        # abnormal-exit reporter. When a worker process dies the executor only
+        # logs the global rank (``Worker proc VllmWorker-<rank> died ...``);
+        # pairing that with this binding lets an operator map the dead rank to
+        # the physical NPU card that faulted.
+        self._clean_shutdown = False
+        logger.info("[vllm-ascend][worker-device] %s", self._describe_worker_device())
+        if not self._unclean_exit_reporter_armed:
+            self._unclean_exit_reporter_armed = True
+            atexit.register(self._report_unclean_exit)
         compilation = get_ascend_config().ascend_compilation_config
         static_kernel_compilation = "disabled"
         if compilation.enable_static_kernel:
@@ -692,6 +722,74 @@ class NPUWorker(GPUWorker):
         register_ascend_fla_customop()
 
         self._init_workspace_and_model_runner()
+
+    def _describe_worker_device(self) -> str:
+        """Return the worker -> rank -> NPU binding as a single line.
+
+        The executor reports a dead worker as ``Worker proc
+        VllmWorker-<global_rank> died``. Emitting the full binding here lets an
+        operator map that rank back to the physical NPU card, which is otherwise
+        impossible to recover from the process-death message alone.
+        """
+        parts = [
+            f"global_rank={self.rank}",
+            f"local_rank={self.local_rank}",
+            f"device={self.device}",
+        ]
+        try:
+            physical_npu = current_platform.device_id_to_physical_device_id(self.local_rank)
+        except Exception:
+            physical_npu = None
+        if physical_npu is not None:
+            parts.append(f"physical_npu={physical_npu}")
+        visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        if visible is not None:
+            parts.append(f"ASCEND_RT_VISIBLE_DEVICES={visible}")
+        return " ".join(parts)
+
+    def _report_unclean_exit(self) -> None:
+        """Emit the worker -> NPU binding when the process exits without shutdown().
+
+        Best effort: fires for Python-level abnormal exits such as an unhandled
+        exception during load or execution. Hard kills (SIGKILL) and native
+        aborts that skip ``atexit`` are attributed via the startup
+        ``[worker-device]`` line instead.
+
+        When the operator opted into termination stack dumps via
+        ``WatchdogConfig.dump_on_termination``, also ask the process-wide
+        watchdog to dump every thread's stack. ``WatchdogConfig`` lives on the
+        ``VllmConfig`` the base ``Worker`` stores as ``self.vllm_config``;
+        ``handle_failure`` is a no-op when no threaded watchdog is running.
+        """
+        try:
+            if self._clean_shutdown:
+                return
+            logger.warning(
+                "[vllm-ascend][worker-device] abnormal exit without shutdown(): %s",
+                self._describe_worker_device(),
+            )
+            reason = "abnormal exit without shutdown()"
+            watchdog_config = getattr(self.vllm_config, "watchdog_config", None)
+            if getattr(watchdog_config, "dump_on_termination", False):
+                get_watch_dog().handle_failure(reason)
+        except Exception:
+            print(
+                "[vllm-ascend][worker-device] failed to report unclean exit",
+                file=sys.stderr,
+            )
+
+    def _disarm_unclean_exit_reporter(self) -> None:
+        """Unregister the ``atexit`` reporter after a clean shutdown.
+
+        ``atexit`` keeps a strong reference to the registered bound method,
+        which would otherwise keep the whole ``NPUWorker`` (and its model) alive
+        until interpreter exit, and make every worker created/shut down in the
+        same process accumulate a stale reporter.
+        """
+        if not self._unclean_exit_reporter_armed:
+            return
+        atexit.unregister(self._report_unclean_exit)
+        self._unclean_exit_reporter_armed = False
 
     def _make_model_runner(self):
         if self.vllm_config.is_mm_encoder_only:
@@ -956,6 +1054,9 @@ class NPUWorker(GPUWorker):
             output.tensors,
             all_gather_group=all_gather_group,
         )
+
+        if self.model_runner.is_pooling_model:
+            return self.model_runner.pool()  # type: ignore
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.

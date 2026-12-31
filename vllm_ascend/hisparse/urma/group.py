@@ -40,8 +40,9 @@ def prepare_urma_descriptor_banks(leaders, vllm_config, manager) -> None:
     if not is_urma_prefetch_enabled(vllm_config):
         return
 
-    from .host_pool import uses_memfabric_pd
-    from .urma_prefetch import profile_descriptor_bank
+    from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
+    from .prefetch import profile_descriptor_bank
 
     # The private C8 split experiments are scoped to disaggregated Decode.
     pd_decode = uses_memfabric_pd(vllm_config.kv_transfer_config)
@@ -97,7 +98,7 @@ def bind_urma_group(runtime, ops) -> None:
         ops.urma_group = leader_ops.urma_group
         return
 
-    from .urma_prefetch import prepare_prefetch
+    from .prefetch import prepare_prefetch
 
     ops.urma_prefetch_workspace = prepare_prefetch(runtime)
     ops.urma_group = UrmaGroup()
@@ -105,7 +106,7 @@ def bind_urma_group(runtime, ops) -> None:
 
 @cache
 def shared_copy_stream(device: torch.device):
-    from .urma_sync import _pointer
+    from .sync import _pointer
 
     class ProducerStream(torch.npu.Stream):
         _ascend_urma_producer = True
@@ -174,8 +175,8 @@ class UrmaGroup:
         self._capture: ContextVar[_GroupCapture | None] = ContextVar("hisparse_urma_group", default=None)
 
     def eligible_for_batch(self, cache, metadata) -> bool:
-        from .urma_prefetch import MAX_URMA_ROWS
-        from .urma_sync import capturing
+        from .prefetch import MAX_URMA_ROWS
+        from .sync import capturing
 
         leader = cache.runtime
         group = leader.index_group
@@ -205,7 +206,7 @@ class UrmaGroup:
 
     def resolve_and_wait(self, cache, resolver, *args, **kwargs):
         """Return the resolver output and any C8 plan ticket needed by this follower."""
-        from .urma_sync import wait_for_follower
+        from .sync import wait_for_follower
 
         runtime = cache.runtime
         if not runtime.is_group_leader:
@@ -232,8 +233,8 @@ class UrmaGroup:
             capture.c8_inputs = plan, physical, request_ids, num_valid_rows
 
     def gather_follower(self, ops, source, destination, counts) -> bool:
-        from .urma_prefetch import prefetch_followers
-        from .urma_sync import defer_follower_wait
+        from .prefetch import prefetch_followers
+        from .sync import defer_follower_wait
 
         capture = self._capture.get()
         if capture is None or ops is capture.leader.cache_ops:

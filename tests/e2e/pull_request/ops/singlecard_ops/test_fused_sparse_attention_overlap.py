@@ -402,7 +402,7 @@ def test_a5_packed_c8_host_write_duplicate_read_and_padding(
 @torch.inference_mode()
 def test_a5_packed_c8_request_split_matches_full_refill() -> None:
     """Consume a real builder plan in C8, emulating only the URMA payload copy."""
-    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
     from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
 
     bootstrap_custom_op_env()

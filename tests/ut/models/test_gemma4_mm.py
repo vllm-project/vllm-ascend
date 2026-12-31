@@ -2,7 +2,10 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
+from transformers import AutoModel, Gemma4AudioConfig
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_ascend.models.gemma4_mm import (
     AscendGemma4ForConditionalGeneration,
@@ -16,7 +19,8 @@ from vllm_ascend.quantization.methods import (
 )
 
 
-def test_gemma4_mm_lora_flag_follows_lora_config():
+@pytest.fixture
+def make_gemma4_mm():
     language_model = SimpleNamespace(
         make_empty_intermediate_tensors=None,
         moe_layers=None,
@@ -29,22 +33,15 @@ def test_gemma4_mm_lora_flag_follows_lora_config():
         num_shared_experts=0,
         num_redundant_experts=0,
     )
-    vision_tower = SimpleNamespace(
-        patch_embedder=SimpleNamespace(
-            input_proj=SimpleNamespace(quant_method=None),
-        ),
-    )
+    vision_tower = torch.nn.Module()
+    vision_tower.patch_embedder = SimpleNamespace(input_proj=SimpleNamespace(quant_method=None))
 
-    for lora_config, expected in (
-        (None, False),
-        (SimpleNamespace(enable_tower_connector_lora=False), False),
-        (SimpleNamespace(enable_tower_connector_lora=True), True),
-    ):
+    def make_model(*, lora_config=None, audio_config=None, dtype=torch.bfloat16):
         model_config = SimpleNamespace(
-            dtype=torch.bfloat16,
+            dtype=dtype,
             hf_config=SimpleNamespace(
                 vision_config=SimpleNamespace(),
-                audio_config=None,
+                audio_config=audio_config,
                 text_config=SimpleNamespace(
                     hidden_size_per_layer_input=None,
                     use_bidirectional_attention=None,
@@ -59,6 +56,11 @@ def test_gemma4_mm_lora_flag_follows_lora_config():
             lora_config=lora_config,
         )
 
+        def build_tower(config, **kwargs):
+            if config is model_config.hf_config.vision_config:
+                return vision_tower
+            return AutoModel.from_config(config=config, **kwargs)
+
         with (
             patch.object(
                 AscendGemma4ForConditionalGeneration,
@@ -70,20 +72,53 @@ def test_gemma4_mm_lora_flag_follows_lora_config():
                 "_mark_language_model",
                 return_value=nullcontext(),
             ),
-            patch(
-                "vllm_ascend.models.gemma4_mm.AutoModel.from_config",
-                return_value=vision_tower,
-            ),
+            patch("vllm_ascend.models.gemma4_mm.AutoModel", from_config=build_tower),
             patch("vllm_ascend.models.gemma4_mm.Gemma4MultimodalEmbedder"),
-            patch("vllm_ascend.models.gemma4_mm.recursive_replace_linear"),
             patch(
                 "vllm_ascend.models.gemma4_mm.init_vllm_registered_model",
                 return_value=language_model,
             ),
         ):
-            model = AscendGemma4ForConditionalGeneration(vllm_config=vllm_config)
+            return AscendGemma4ForConditionalGeneration(vllm_config=vllm_config)
 
+    return make_model
+
+
+def test_gemma4_mm_lora_flag_follows_lora_config(make_gemma4_mm):
+    for lora_config, expected in (
+        (None, False),
+        (SimpleNamespace(enable_tower_connector_lora=False), False),
+        (SimpleNamespace(enable_tower_connector_lora=True), True),
+    ):
+        model = make_gemma4_mm(lora_config=lora_config)
         assert model._enable_mm_lora is expected
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@torch.no_grad()
+def test_gemma4_audio_tower_uses_model_dtype(make_gemma4_mm, dtype):
+    audio_config = Gemma4AudioConfig(
+        dtype=torch.bfloat16,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        output_proj_dims=64,
+    )
+    with (
+        set_default_torch_dtype(dtype),
+        patch("vllm.distributed.parallel_state._TP", SimpleNamespace(rank_in_group=0, world_size=1)),
+    ):
+        model = make_gemma4_mm(audio_config=audio_config, dtype=dtype)
+    frontend = model.audio_tower.subsample_conv_projection
+    projection = frontend.input_proj_linear
+    assert frontend.layer0.conv.weight.dtype == projection.weight.dtype == dtype
+
+    projection.weight.zero_()
+    features = torch.ones(1, 16, 128, dtype=dtype)
+    mask = torch.ones(1, 16, dtype=torch.bool)
+    with patch.object(torch.ops.vllm, "unquantized_gemm", torch.nn.functional.linear, create=True):
+        output, _ = frontend(features, mask)
+    assert output.dtype == dtype
 
 
 def test_mxfp4_vit_linear_registers_and_loads_weight_scale():

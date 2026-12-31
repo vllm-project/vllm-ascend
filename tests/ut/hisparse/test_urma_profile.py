@@ -14,8 +14,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend.feature_validation import _validate_hisparse_config, _validate_hisparse_graph_mode
-from vllm_ascend.hisparse import backend, host_pool, urma_group, urma_prefetch, urma_sync
+from vllm_ascend.hisparse import backend, host_pool
 from vllm_ascend.hisparse.config import validate_urma_prefetch_config
+from vllm_ascend.hisparse.urma import group as urma_group
+from vllm_ascend.hisparse.urma import prefetch as urma_prefetch
+from vllm_ascend.hisparse.urma import sync as urma_sync
 from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
 

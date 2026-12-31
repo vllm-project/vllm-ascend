@@ -760,7 +760,7 @@ def build_urma_descriptors(
     and the per-follower budget. row_split supplies an owner table and budget.
     Optional request_trace is a dedicated, initially zeroed diagnostic ring.
     """
-    from vllm_ascend.hisparse.urma_layout import (
+    from vllm_ascend.hisparse.urma.layout import (
         COUNT_ITEMSIZE,
         MAX_BATCH,
         NUM_FOLLOWERS,

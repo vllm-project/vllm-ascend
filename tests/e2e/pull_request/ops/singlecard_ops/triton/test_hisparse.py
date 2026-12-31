@@ -19,8 +19,8 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
-from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
-from vllm_ascend.hisparse.urma_layout import MAX_BATCH
+from vllm_ascend.hisparse.urma.layout import MAX_BATCH
+from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
 from vllm_ascend.ops.triton.hisparse import (
     _sync_cached_tokens_kernel,
     build_urma_c8_residual,
