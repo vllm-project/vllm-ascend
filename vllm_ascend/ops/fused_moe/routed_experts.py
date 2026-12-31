@@ -157,8 +157,20 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                     )
             return
 
-        # Keep expert-aware loaders attached for later online weight updates.
-        enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+        # Under auto, only a recorded checkpoint layout means vLLM selected direct reload.
+        config = get_ascend_config()
+        enable_fused_mc2 = config.enable_fused_mc2
+        if (
+            enable_fused_mc2
+            and hasattr(layer.w13_weight, "_ckpt")
+            and config.rl_config.enabled
+            and getattr(get_current_vllm_config().weight_transfer_config, "backend", None) in ("hccl", "npu_ipc")
+        ):
+            from vllm_ascend.model_loader.megamoe_reload import process_megamoe_weights
+
+            process_megamoe_weights(layer)
+            return
+
         # TODO: Revisit how this check is structured. For example, decide whether to
         # reuse storage in the same place that chooses the expert weight format.
         for name in ("w13_weight", "w2_weight"):

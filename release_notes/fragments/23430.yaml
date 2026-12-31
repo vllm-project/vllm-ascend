@@ -1,0 +1,8 @@
+pr: 23430
+entries:
+  - category: feature
+    text: >-
+      Qwen MoE rollout workers using BF16-capable CANN MegaMoE can now reload
+      full checkpoints in place over HCCL or NPU IPC and replay captured decode graphs.
+      Enable expert parallelism and set `rl_config.enabled=true` and
+      `enable_fused_mc2=2` with the default `VLLM_RELOAD_MODE=auto` or explicit `direct`.

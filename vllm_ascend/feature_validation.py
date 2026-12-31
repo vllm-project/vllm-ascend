@@ -32,8 +32,14 @@ def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: Ascen
         and vllm_config.model_config is not None
         and vllm_config.model_config.is_moe
     ):
+        # Online RL checks the actual kernel and recorded layout at load time, including in auto mode.
+        if ascend_config.rl_config.enabled and getattr(vllm_config.weight_transfer_config, "backend", None) in (
+            "hccl",
+            "npu_ipc",
+        ):
+            return
         raise ValueError(
-            "Direct weight reload does not support fused MC2 or MegaMoE. "
+            "Direct reload of fused experts requires online RL updates over HCCL or NPU IPC. "
             "Set enable_fused_mc2=0 or use VLLM_RELOAD_MODE=layerwise."
         )
 

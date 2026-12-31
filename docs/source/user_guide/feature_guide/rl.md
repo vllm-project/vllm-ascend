@@ -168,16 +168,20 @@ The repository contains runnable examples for weight transfer:
 - [`rlhf_sparse_hccl.py`](https://github.com/vllm-project/vllm-ascend/blob/182ea0448550a970e4f0ae3624fe35e38b37bc80/examples/rl/rlhf_sparse_hccl.py)
 
 Weight updates require `weight_nz_mode=0`. RL mode applies this setting
-automatically. For direct reload of MoE models, set `enable_fused_mc2=0`.
-Use layerwise reload with fused MC2 or MegaMoE.
+automatically. Use layerwise reload for fused MC2 (`enable_fused_mc2=1`).
 
 #### Direct weight reload
 
-Use the vLLM main revision in `.github/vllm-main-verified.commit` and set
-`VLLM_RELOAD_MODE=direct` before starting the rollout server to reload
-unquantized BF16 Qwen weights in place. The default is `layerwise`. Direct
-reload preserves the weight addresses used by captured decode graphs, so
-the server can replay those graphs after a successful update.
+Use the vLLM main revision in `.github/vllm-main-verified.commit`. The default
+`VLLM_RELOAD_MODE=auto` selects direct reload for compatible models. Set
+`VLLM_RELOAD_MODE=direct` before starting the rollout server to require it.
+Direct reload updates unquantized BF16 Qwen weights in place so the server
+can replay captured decode graphs after a successful update.
+
+On systems with BF16-capable CANN MegaMoE, Qwen MoE rollout workers can
+reload full checkpoints over HCCL or NPU IPC. Enable expert parallelism
+with `--enable-expert-parallel` and set `rl_config.enabled=true` and
+`enable_fused_mc2=2` in `--additional-config`.
 
 ```bash
 VLLM_RELOAD_MODE=direct \
