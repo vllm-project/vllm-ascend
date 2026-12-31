@@ -23,7 +23,6 @@ from tests.ut.ops.test_gdn_attn_builder import _make_vllm_config
 from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend, Glm5NextGDNHostMetadataBuilder
@@ -1055,86 +1054,6 @@ def test_hybrid_cache_exposes_attention_views_and_mamba_states(_mock_config):
     assert mtp_value_cache.data_ptr() - value_cache.data_ptr() == 40
 
 
-@patch(
-    "vllm_ascend.worker.v2.attn_utils._get_attention_kv_cache_dims",
-    return_value=(4, 4),
-)
-@patch(
-    "vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config",
-    return_value={},
-)
-@patch(
-    "vllm_ascend.worker.v2.attn_utils.get_current_vllm_config",
-    return_value=SimpleNamespace(kv_transfer_config=None, additional_config={}),
-)
-def test_attention_cache_reshape_uses_virtual_kernel_block_count(
-    _mock_config,
-    _mock_layers,
-    _mock_cache_dims,
-):
-    spec = AscendMLAAttentionSpec(
-        block_size=64,
-        num_kv_heads=1,
-        head_size=8,
-        dtype=torch.float16,
-    )
-    assert spec.page_size_bytes == 1024
-
-    num_blocks = 3
-    raw_cache = torch.zeros(num_blocks * spec.page_size_bytes, dtype=torch.int8)
-    backend = MagicMock()
-    backend.get_kv_cache_shape.side_effect = (
-        lambda num_kernel_blocks, block_size, _num_heads, _head_size, _cache_dtype: (
-            num_kernel_blocks,
-            block_size,
-            1,
-            8,
-        )
-    )
-    group = SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_group_id=0,
-        kv_cache_spec=spec,
-        layer_names=["mla_attn"],
-        backend=backend,
-    )
-
-    caches = _reshape_kv_cache_v2(
-        attn_groups=[group],
-        kv_cache_raw_tensors={"mla_attn": raw_cache},
-        cache_dtype="auto",
-        kernel_block_sizes=[4],
-        shared_kv_cache_layers={},
-        kv_cache_config=KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=[
-                _make_kv_cache_tensor(
-                    raw_cache.numel(),
-                    ["mla_attn"],
-                    spec.page_size_bytes,
-                ),
-            ],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=["mla_attn"],
-                    kv_cache_spec=spec,
-                )
-            ],
-        ),
-    )
-
-    key_cache, value_cache = caches["mla_attn"]
-    num_kernel_blocks = num_blocks * spec.block_size // 4
-    assert key_cache.shape == (num_kernel_blocks, 4, 1, 4)
-    assert value_cache.shape == key_cache.shape
-    # A bare MLA raw cache represents a hybrid shared pool. Each manager
-    # page holds interleaved kernel slots of [K | V | padding].
-    assert key_cache.stride() == (32, 4, 4, 1)
-    assert value_cache.stride() == (32, 4, 4, 1)
-    assert value_cache.storage_offset() - key_cache.storage_offset() == 16
-    assert backend.get_kv_cache_shape.call_args.args[0] == num_kernel_blocks
-
-
 @patch("vllm_ascend.worker.v2.attn_utils.get_layers_from_vllm_config")
 def test_get_kv_cache_spec_preserves_order_and_owner_pages(mock_get_layers):
     small_attention_spec = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=3, dtype=torch.float16)
@@ -1231,8 +1150,6 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
     specs = {name: cfg.spec for name, cfg in unify_kv_cache_spec_page_size(get_kv_cache_layer_configs(config)).items()}
     num_blocks = 8
     kv_cache_config = KVCacheConfig(
@@ -1726,8 +1643,6 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     layers = {name: SimpleNamespace(get_attn_backend=lambda: _FakeAttentionBackend) for name in specs}
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: False)
-    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
 
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,

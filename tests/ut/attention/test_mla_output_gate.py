@@ -34,7 +34,6 @@ def test_mla_forward_preserves_output_gate(is_prefill, preprocess_path, gate_lay
     impl._decode_requires_current_kv = lambda _: False
     impl._prefill_requires_current_kv = lambda _: False
     impl._cache_requires_prolog_v3_writer = lambda _: preprocess_path == "prolog"
-    impl._uses_strided_kv_adapter = lambda: preprocess_path == "strided"
 
     metadata = SimpleNamespace(
         num_actual_tokens=num_tokens,

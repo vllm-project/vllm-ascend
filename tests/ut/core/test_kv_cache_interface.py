@@ -397,14 +397,6 @@ def test_allowed_replay_configurations_stay_enabled_and_silent(vllm_kwargs, cach
 # plain bf16 latent pages.
 
 
-def test_hif8_flag_disqualifies_single_raw_backing():
-    plain = _mla_spec()
-    assert plain.supports_single_raw_backing
-
-    hif8 = replace(_mla_spec(), cache_sparse_sfa_hif8=True)
-    assert not hif8.supports_single_raw_backing
-
-
 def test_hif8_and_plain_mla_specs_cannot_share_a_group():
     plain = _mla_spec()
     hif8 = replace(_mla_spec(), cache_sparse_sfa_hif8=True)

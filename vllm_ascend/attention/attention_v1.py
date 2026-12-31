@@ -39,7 +39,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, KVQuantMode
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -54,6 +54,7 @@ from vllm_ascend.attention.utils import (
     is_pcp_enabled,
     needs_layer_aware_fia_graph_replay,
     notify_kv_cache_written,
+    requires_contiguous_pa_kv_cache,
     split_decodes_and_prefills,
     using_paged_attention,
 )
@@ -89,6 +90,22 @@ class AscendAttentionBackend(AttentionBackend):
     # heterogeneous DCP/DSpark drafts, Kimi K3.1 BLHNC caches, and Qwen4 QSA /
     # HiSparse block-outermost layouts.
     @classmethod
+    def uses_contiguous_cache_components(
+        cls,
+        spec: KVCacheSpec,
+        *,
+        layer: Any = None,
+        vllm_config: VllmConfig | None = None,
+    ) -> bool:
+        return (
+            cls is AscendAttentionBackend
+            and layer is not None
+            and vllm_config is not None
+            and isinstance(spec, AttentionSpec)
+            and requires_contiguous_pa_kv_cache(layer, vllm_config, spec)
+        )
+
+    @classmethod
     def get_runtime_shapes_and_dtypes(
         cls,
         spec: AttentionSpec,
@@ -97,7 +114,15 @@ class AscendAttentionBackend(AttentionBackend):
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
         """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
-        if cls is not AscendAttentionBackend:
+        # Upstream wrappers created via subclass_attention_backend (e.g.
+        # CrossAttention_ / ChunkedLocalAttention_ / StaticSinkAttention_) keep
+        # the underlying backend's module and cache layout unchanged.
+        is_upstream_wrapper = (
+            cls.__module__ == AscendAttentionBackend.__module__
+            and cls.__bases__ == (AscendAttentionBackend,)
+            and cls.__name__.endswith(f"_{AscendAttentionBackend.__name__}")
+        )
+        if cls is not AscendAttentionBackend and not is_upstream_wrapper:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:

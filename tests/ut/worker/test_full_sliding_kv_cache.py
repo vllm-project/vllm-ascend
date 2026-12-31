@@ -92,8 +92,7 @@ def test_budget_tracks_physical_shared_allocation(monkeypatch, sliding_groups, i
     builder = builder_module.AscendKVCacheConfigBuilder()
     groups = _native_groups(cache)
     per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
-    shares_pool = not is_310p and model_type in ("step3p5", "step3p7", "gemma4_text")
-    expected = None if shares_pool else per_group_bytes * (sliding_groups + 1)
+    expected = None if not is_310p else per_group_bytes * (sliding_groups + 1)
     assert builder._get_pool_bytes_per_block(config, groups) == expected
 
 
@@ -209,11 +208,8 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=False)
     assert memory_profiling.call_count == (budget_source == "profiled")
 
-    per_group_bytes = sum(spec.page_size_bytes for spec in _specs(cache).values()) // (sliding_groups + 1)
     builder = AscendKVCacheConfigBuilder()
-    pool_bytes = builder._get_pool_bytes_per_block(config, _native_groups(cache))
-    shares_pool = sliding_groups == 0 or model_type in ("step3p5", "step3p7", "gemma4_text")
-    assert pool_bytes == (None if shares_pool else per_group_bytes * (sliding_groups + 1))
+    assert builder._get_pool_bytes_per_block(config, _native_groups(cache)) is None
 
 
 @pytest.mark.parametrize("model_type", ["step3p5", "step3p7"])
@@ -425,9 +421,18 @@ def test_shared_dense_multi_group_budget_uses_per_layer_sum_for_block_outer_layo
     )
     assert builder._get_pool_bytes_per_block(config, native_attn_groups) == expected_native_sum
 
-    # Multi-group models already in _PER_LAYER_MULTI_GROUP_MODEL_TYPES also keep per-layer sums.
+    # Compact LBNHC shares the pool by default, but PA forces per-layer sums.
+    from vllm.config.compilation import CUDAGraphMode
+
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     config.model_config.hf_text_config.model_type = "muse_glimmer_text"
+    assert builder._get_pool_bytes_per_block(config, groups) is None
+    config.additional_config = {"pa_shape_list": [32]}
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     assert builder._get_pool_bytes_per_block(config, groups) == expected_sum
+    config.additional_config = {}
+    config.compilation_config = None
+    config.cache_config.get_resolved_kv_cache_layout = lambda: layout
 
     # A PP stage with only one nonempty group does not trigger the multi-group fallback.
     config.model_config.hf_text_config.model_type = model_type
