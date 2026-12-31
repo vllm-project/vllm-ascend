@@ -10,6 +10,8 @@ recipe:
   variant: default
   deploy_type: pd_cluster
   preset: ascend_a5_pd
+  extra_env:
+    VLLM_USE_MODELSCOPE: "true"
 
 routing:
   type: "disaggregated_prefill"
@@ -37,6 +39,7 @@ config:
     dp_address: "${NODE_1_IP}"
 
 env_common: &env_common
+  VLLM_USE_MODELSCOPE: "true"
   VLLM_RPC_TIMEOUT: "3600000"
   VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "30000"
   HCCL_EXEC_TIMEOUT: "2040"
