@@ -4,7 +4,7 @@
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation. This guide provides step-by-step instructions to verify this feature in resource-constrained environments.
 
-Using the Qwen2.5-VL-7B-Instruct model as an example, use vLLM-Ascend {{vllm_ascend_version}} (with vLLM {{vllm_version}}) on 1 Atlas 800T A2 server to deploy the "1P1D" architecture (one Prefiller and one Decoder on the same node). Assume the IP address is 192.0.0.1.
+Using the Qwen2.5-VL-7B-Instruct model as an example, use vLLM-Ascend {{vllm_ascend_version}} (with vLLM {{vllm_version}}) on 1 Atlas 800T A2 server to deploy the "1P1D" architecture (one Prefiller and one Decoder on the same node). Replace `192.0.2.1` in the commands below with the IP address of your node.
 
 For P/D transfer priority settings, see [QoS Configuration](pd_disaggregation_mooncake_multi_node.md#qos-configuration).
 
@@ -154,7 +154,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
 
     ```shell
     export ASCEND_RT_VISIBLE_DEVICES=0
-    export HCCL_IF_IP=192.0.0.1  # node IP
+    export HCCL_IF_IP=192.0.2.1  # node IP
     export GLOO_SOCKET_IFNAME="eth0"  # network card name
     export TP_SOCKET_IFNAME="eth0"
 
@@ -181,7 +181,7 @@ We can run the following scripts to launch a server on the prefiller/decoder NPU
 
     ```shell
     export ASCEND_RT_VISIBLE_DEVICES=1
-    export HCCL_IF_IP=192.0.0.1  # node ip
+    export HCCL_IF_IP=192.0.2.1  # node ip
     export GLOO_SOCKET_IFNAME="eth0"  # network card name
     export TP_SOCKET_IFNAME="eth0"
 
@@ -226,11 +226,11 @@ Run a proxy server on the same node with the prefiller service instance. You can
 
 ```shell
 python load_balance_proxy_server_example.py \
-    --host 192.0.0.1 \
+    --host 192.0.2.1 \
     --port 8080 \
-    --prefiller-hosts 192.0.0.1 \
+    --prefiller-hosts 192.0.2.1 \
     --prefiller-ports 13700 \
-    --decoder-hosts 192.0.0.1 \
+    --decoder-hosts 192.0.2.1 \
     --decoder-ports 13701
 ```
 
@@ -245,7 +245,7 @@ python load_balance_proxy_server_example.py \
 Check service health using the proxy server endpoint.
 
 ```shell
-curl http://192.0.0.1:8080/v1/chat/completions \
+curl http://192.0.2.1:8080/v1/chat/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "qwen25vl",

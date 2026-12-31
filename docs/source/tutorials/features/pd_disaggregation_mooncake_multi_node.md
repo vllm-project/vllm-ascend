@@ -4,7 +4,7 @@
 
 vLLM-Ascend now supports prefill-decode (PD) disaggregation with EP (Expert Parallelism) options. This guide takes one-by-one steps to verify these features with constrained resources.
 
-Take the DeepSeek-r1-w8a8 model as an example, use 4 Atlas 800T A3 servers to deploy the "2P1D" architecture. Assume the IP of the prefiller server is 192.0.0.1 (prefill 1) and 192.0.0.2 (prefill 2), and the decoder servers are 192.0.0.3 (decoder 1) and 192.0.0.4 (decoder 2). On each server, use 8 NPUs and 16 chips to deploy one service instance.
+Take the DeepSeek-r1-w8a8 model as an example, use 4 Atlas 800T A3 servers to deploy the "2P1D" architecture. The examples use `192.0.2.1` and `192.0.2.2` for the two prefiller servers and `192.0.2.3` and `192.0.2.4` for the two decoder servers. Replace these addresses with the corresponding server IPs. On each server, use 8 NPUs and 16 chips to deploy one service instance.
 
 ## 2. Network Preparation and Verification
 
@@ -547,7 +547,7 @@ Modify `run_dp_template.sh` on each node.
 | `--tp-size` | `$7` / `--tensor-parallel-size` | NPUs used by each instance. | P: `8`; D: `1` | Positive integer; `dp-size-local * tp-size` must not exceed available NPUs on the node.|
 | `--dp-size-local` | Number of template invocations | DP instances on this node. | P: `2`; D: `16` | If set to `-1`, it defaults to `dp-size`. Otherwise, `1 <= dp-size-local <= dp-size`.|
 | `--dp-rank-start` | `$4` / `--data-parallel-rank` = `dp-rank-start + i` | First DP rank on this node. | P: `0`; D: `0` or `16` | Non-negative integer; the assigned rank range must be within `dp-size` and not overlap. |
-| `--dp-address` | `$5` / `--data-parallel-address` | DP master address. | P: `192.0.0.1` or `192.0.0.2`; D: `192.0.0.3` | The IP address must be reachable and identical within the same DP group. |
+| `--dp-address` | `$5` / `--data-parallel-address` | DP master address. | P: `192.0.2.1` or `192.0.2.2`; D: `192.0.2.3` | The IP address must be reachable and identical within the same DP group. |
 | `--dp-rpc-port` | `$6` / `--data-parallel-rpc-port` | DP master RPC port. | `12321` | Free, reachable port; identical within a DP group. |
 | `--vllm-start-port` | `$2` / `--port` = `vllm-start-port + i` | First local API port. | `7100`, then `7101`, ... | Consecutive free ports; must match the proxy configuration. |
 | Computed by the launcher | `$1` / `ASCEND_RT_VISIBLE_DEVICES` | NPU IDs assigned to each instance. | P: `0,...,7`, `8,...,15`; D: `0` through `15` | IDs must exist and not overlap; non-contiguous IDs require adapting the launcher. |
@@ -600,7 +600,7 @@ Set `kv_connector_extra_config.use_layerwise=true` on all four nodes to enable V
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.1"
+    local_ip="192.0.2.1"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -645,7 +645,7 @@ Set `kv_connector_extra_config.use_layerwise=true` on all four nodes to enable V
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.2"
+    local_ip="192.0.2.2"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -690,7 +690,7 @@ Set `kv_connector_extra_config.use_layerwise=true` on all four nodes to enable V
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.3"
+    local_ip="192.0.2.3"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -735,7 +735,7 @@ Set `kv_connector_extra_config.use_layerwise=true` on all four nodes to enable V
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.4"
+    local_ip="192.0.2.4"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -784,7 +784,7 @@ Use the default V2 Pull mode on all four nodes.
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.1"
+    local_ip="192.0.2.1"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -826,7 +826,7 @@ Use the default V2 Pull mode on all four nodes.
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.2"
+    local_ip="192.0.2.2"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -868,7 +868,7 @@ Use the default V2 Pull mode on all four nodes.
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.3"
+    local_ip="192.0.2.3"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -910,7 +910,7 @@ Use the default V2 Pull mode on all four nodes.
 
     ```shell
     nic_name="eth0"  # network card name
-    local_ip="192.0.0.4"
+    local_ip="192.0.2.4"
     export HCCL_IF_IP=$local_ip
     export GLOO_SOCKET_IFNAME=$nic_name
     export TP_SOCKET_IFNAME=$nic_name
@@ -951,14 +951,14 @@ Use the default V2 Pull mode on all four nodes.
 #### 6.1.3 Start the service {: #start-the-service}
 
 ```bash
-# on 192.0.0.1
-python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.0.1 --dp-rpc-port 12321 --vllm-start-port 7100
-# on 192.0.0.2
-python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.0.2 --dp-rpc-port 12321 --vllm-start-port 7100
-# on 192.0.0.3
-python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 7100
-# on 192.0.0.4
-python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 16 --dp-address 192.0.0.3 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.2.1
+python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.2.1 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.2.2
+python launch_online_dp.py --dp-size 2 --tp-size 8 --dp-size-local 2 --dp-rank-start 0 --dp-address 192.0.2.2 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.2.3
+python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 0 --dp-address 192.0.2.3 --dp-rpc-port 12321 --vllm-start-port 7100
+# on 192.0.2.4
+python launch_online_dp.py --dp-size 32 --tp-size 1 --dp-size-local 16 --dp-rank-start 16 --dp-address 192.0.2.3 --dp-rpc-port 12321 --vllm-start-port 7100
 ```
 
 ### 6.2 D2RH Deployment on Atlas 850E SuperPoD (Air-Cooled) (UBoE) {: #d2rh-deployment-on-atlas-850e-superpod-air-cooled-uboe}
@@ -1260,47 +1260,47 @@ ports are needed. The proxy supplies the callback URL to D automatically.
     ```shell
     python load_balance_proxy_layerwise_server_example.py \
       --port 1999 \
-      --host 192.0.0.1 \
+      --host 192.0.2.1 \
       --prefiller-hosts \
-        192.0.0.1 \
-        192.0.0.1 \
-        192.0.0.2 \
-        192.0.0.2 \
+        192.0.2.1 \
+        192.0.2.1 \
+        192.0.2.2 \
+        192.0.2.2 \
       --prefiller-ports  \
         7100 7101 7100 7101 \
       --decoder-hosts \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
       --decoder-ports  \
         7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115\
         7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115
@@ -1311,47 +1311,47 @@ ports are needed. The proxy supplies the callback URL to D automatically.
     ```shell
     python load_balance_proxy_server_example.py \
       --port 1999 \
-      --host 192.0.0.1 \
+      --host 192.0.2.1 \
       --prefiller-hosts \
-        192.0.0.1 \
-        192.0.0.1 \
-        192.0.0.2 \
-        192.0.0.2 \
+        192.0.2.1 \
+        192.0.2.1 \
+        192.0.2.2 \
+        192.0.2.2 \
       --prefiller-ports  \
         7100 7101 7100 7101 \
       --decoder-hosts \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.3  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
-        192.0.0.4  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.3  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
+        192.0.2.4  \
       --decoder-ports  \
         7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115\
         7100 7101 7102 7103 7104 7105 7106 7107 7108 7109 7110 7111 7112 7113 7114 7115
@@ -1362,11 +1362,11 @@ Both proxies share the following backend options.
 | Parameter | Applies to | Default | Example value | Meaning and constraints |
 | --- | --- | --- | --- | --- |
 | `--port` | Both | `9000` | `1999` | Proxy listen port. Must be free, reachable, and between `1` and `65535`. Layerwise defaults reserve `9000`–`9004`. |
-| `--host` | Both | `localhost` | `192.0.0.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
+| `--host` | Both | `localhost` | `192.0.2.1` | Proxy listen address. Layerwise mode requires a non-wildcard address reachable by D nodes. |
 | `--workers` | Both | `4` | `4` | Number of request-handling worker processes. Set to `1` for single-worker mode. |
-| `--prefiller-hosts` | Both | `localhost` | `192.0.0.1 192.0.0.1 192.0.0.2 192.0.0.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
+| `--prefiller-hosts` | Both | `localhost` | `192.0.2.1 192.0.2.1 192.0.2.2 192.0.2.2` | P-instance hosts. Count must equal the number of `--prefiller-ports`. |
 | `--prefiller-ports` | Both | `8001` | `7100 7101 7100 7101` | P-instance ports. Each host-port pair must be unique and reachable. |
-| `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.0.3`, then sixteen `192.0.0.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
+| `--decoder-hosts` | Both | `localhost` | Sixteen `192.0.2.3`, then sixteen `192.0.2.4` | D-instance hosts. Count must equal the number of `--decoder-ports`. |
 | `--decoder-ports` | Both | `8002` | `7100`-`7115` for each D host | D-instance ports. Each host-port pair must be unique and reachable. |
 
 !!! note
@@ -1406,7 +1406,7 @@ models = [
         model="ds_r1",
         request_rate = 14,
         retry = 2,
-        host_ip = "192.0.0.1", # Proxy service host IP
+        host_ip = "192.0.2.1", # Proxy service host IP
         host_port = 9000,  # Proxy service Port
         max_out_len = 10,
         batch_size=768,
@@ -1433,7 +1433,7 @@ ais_bench --models vllm_api_stream_chat --datasets gsm8k_gen_0_shot_cot_str_perf
 Check service health using the proxy server endpoint.
 
 ```shell
-curl http://192.0.0.1:1999/v1/completions \
+curl http://192.0.2.1:1999/v1/completions \
     -H "Content-Type: application/json" \
     -d '{
         "model": "ds_r1",
