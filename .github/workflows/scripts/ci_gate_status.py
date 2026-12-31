@@ -14,12 +14,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified ci-gate evaluator publishing a GitHub Actions Check Run.
+"""Unified ci-gate evaluator publishing the required ``ci-gate`` commit status.
 
-The single writer of the required ``ci-gate`` Check Run (via the GitHub
-Checks API with ``GITHUB_TOKEN`` / ``checks: write``, so its source app
+The single writer of the required ``ci-gate`` commit status (via the GitHub
+Statuses API with ``GITHUB_TOKEN`` / ``statuses: write``, so its source app
 remains ``GitHub Actions`` and branch protection rules do not need to be
-weakened to ``Any source``). Aggregates live state on the PR head SHA:
+weakened to ``Any source``). Commit statuses are not attached to a GitHub
+Actions check suite; a Check Run created with ``GITHUB_TOKEN`` can be added to
+an arbitrary existing check suite on the commit, and required checks only
+evaluate the latest check suite per workflow (GitHub docs: "Check runs created
+with GITHUB_TOKEN stay 'Expected'"). Aggregates live state on the PR head SHA:
 
 - the three suite statuses written by the PR CI workflow (one file, three
   modes): ``ci-basic`` (the basic tier), ``ci-e2e`` (precise),
@@ -59,9 +63,9 @@ Runs from:
   ``pr_ignore_owner_command.yml``, and the nightly-result bot).
 
 Needs two tokens:
-- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``checks: write`` and ``issues: write``)
-  to write the required ``ci-gate`` Check Run under the ``GitHub Actions`` App
-  and post/update the gate report comment as ``github-actions[bot]``;
+- ``CHECK_TOKEN`` (``GITHUB_TOKEN`` with ``statuses: write`` and ``issues: write``)
+  to write the required ``ci-gate`` commit status under the ``GitHub Actions``
+  App and post/update the gate report comment as ``github-actions[bot]``;
 - ``GH_TOKEN`` (``PAT_TOKEN``) to read and verify live PR state.
 
 Environment: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``CHECK_TOKEN``,
@@ -184,7 +188,7 @@ def gate_owns_pr(
     Ownership holds when:
     - at least one PR CI suite status exists on the SHA, OR
     - the PR carries ``skip_ci`` (a /ci skip grant), OR
-    - a ``ci-gate`` Check Run (or legacy commit status) already exists on the
+    - a ``ci-gate`` commit status (or legacy Check Run) already exists on the
       SHA (e.g. a previously granted revert waiver being revoked by
       ``/ci skip revoke`` after the ``skip_ci`` label is removed, with no
       suite statuses on the commit).
@@ -634,7 +638,12 @@ GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
 
 
 def find_gate_check_runs(repo: str, sha: str, token: str) -> list[dict]:
-    """Return existing Checks-API ci-gate check runs on ``sha`` (newest first)."""
+    """Return legacy Checks-API ci-gate check runs on ``sha`` (newest first).
+
+    Only used to keep ownership of PRs evaluated before the switch to commit
+    statuses (for example `/ci skip revoke` when the commit has no suite
+    statuses). New evaluations never create check runs.
+    """
     data = (
         gh_request(
             f"{API_ROOT}/repos/{repo}/commits/{sha}/check-runs?check_name={GATE_CONTEXT}&per_page=100",
@@ -659,101 +668,28 @@ def write_status(
     verdict: GateVerdict,
     target_url: str,
     token: str,
-    summary: str = "",
-    comment_url: str = "",
 ) -> None:
-    """Write ``ci-gate`` as a GitHub Actions Check Run via the Checks API."""
-    # Only the one-line title is length-capped; the full reason goes into the
-    # report's Problems list (passed here as the summary) and the summary
-    # fallback.
-    title = status_description(verdict.description)
-    body = summary or verdict.description
-    # The check page has no path to the PR conversation; a permalink to the
-    # report comment (stable: the gate edits that comment in place) takes the
-    # reader from the Checks tab straight to the discussion.
-    if comment_url:
-        body = f"**Report comment:** [open the gate comment in the PR conversation]({comment_url})\n\n{body}"
-    output = {
-        "title": title,
-        "summary": body[:65000],
+    """Write ``ci-gate`` as a commit status via the Statuses API.
+
+    A Check Run created with ``GITHUB_TOKEN`` can be attached to an older
+    GitHub Actions check suite on the commit; once that suite's workflow runs
+    again, required checks no longer evaluate the check run and the merge box
+    stays at ``Expected``. Commit statuses are not part of a check suite, so
+    posting the status with the same token always satisfies the required
+    ``ci-gate`` context (GitHub docs: "Check runs created with GITHUB_TOKEN
+    stay 'Expected'").
+    """
+    state = verdict.state if verdict.state in ("pending", "success", "failure") else "failure"
+    payload = {
+        "state": state,
+        "context": GATE_CONTEXT,
+        "description": status_description(verdict.description),
+        "target_url": target_url,
     }
-    existing = find_gate_check_runs(repo, sha, token)
-    in_progress_runs = [cr for cr in existing if cr.get("status") in ("queued", "in_progress")]
-
-    if verdict.state == "pending":
-        # "queued" reads as a static "Queued" badge: nothing of this gate is
-        # executing while the suites run elsewhere, and it is non-terminal for
-        # branch protection exactly like "in_progress".
-        payload: dict = {
-            "status": "queued",
-            "details_url": target_url,
-            "external_id": GATE_CHECK_EXTERNAL_ID,
-            "output": output,
-        }
-        if in_progress_runs:
-            try:
-                gh_request(
-                    f"{API_ROOT}/repos/{repo}/check-runs/{in_progress_runs[0]['id']}",
-                    token,
-                    payload,
-                    method="PATCH",
-                )
-                return
-            except urllib.error.HTTPError as exc:
-                if exc.code not in (403, 404, 422):
-                    raise
-        gh_request(
-            f"{API_ROOT}/repos/{repo}/check-runs",
-            token,
-            {"name": GATE_CONTEXT, "head_sha": sha, **payload},
-            method="POST",
-        )
-        return
-
-    conclusion = "success" if verdict.state == "success" else "failure"
-    completed_payload: dict = {
-        "status": "completed",
-        "conclusion": conclusion,
-        "details_url": target_url,
-        "external_id": GATE_CHECK_EXTERNAL_ID,
-        "output": output,
-    }
-    # Complete ALL in-progress ci-gate check runs (parallel prepare runs for
-    # e2e/main2main can each create one) so none stays spinning forever.
-    if in_progress_runs:
-        patched_any = False
-        for cr in in_progress_runs:
-            try:
-                gh_request(
-                    f"{API_ROOT}/repos/{repo}/check-runs/{cr['id']}",
-                    token,
-                    completed_payload,
-                    method="PATCH",
-                )
-                patched_any = True
-            except urllib.error.HTTPError as exc:
-                if exc.code not in (403, 404, 422):
-                    raise
-        if patched_any:
-            return
-
-    if existing:
-        try:
-            gh_request(
-                f"{API_ROOT}/repos/{repo}/check-runs/{existing[0]['id']}",
-                token,
-                completed_payload,
-                method="PATCH",
-            )
-            return
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (403, 404, 422):
-                raise
-
     gh_request(
-        f"{API_ROOT}/repos/{repo}/check-runs",
+        f"{API_ROOT}/repos/{repo}/statuses/{sha}",
         token,
-        {"name": GATE_CONTEXT, "head_sha": sha, **completed_payload},
+        payload,
         method="POST",
     )
 
@@ -1032,7 +968,7 @@ def gather_and_evaluate(
     token: str,
     check_token: str = "",
 ) -> int:
-    """Collect live state, compute the verdict, write check run and report."""
+    """Collect live state, compute the verdict, write the status and report."""
     pull = current_pull(repo, token, pr_number)
     if pull is None or pull.get("state") != "open" or pull.get("head", {}).get("sha") != sha:
         print("::notice::The PR is closed or its head moved on; skipping gate evaluation.")
@@ -1041,7 +977,7 @@ def gather_and_evaluate(
     effective_check_token = check_token or token
     suites, has_existing_gate = get_commit_statuses(repo, sha, token)
     if not has_existing_gate:
-        has_existing_gate = bool(find_gate_check_runs(repo, sha, effective_check_token))
+        has_existing_gate = bool(find_gate_check_runs(repo, sha, token))
     labels = {label.get("name", "") for label in pull.get("labels", [])}
     # Ownership guard: leave PRs the new flow does not own untouched,
     # including release-branch PRs on the old check-run flow.
@@ -1077,15 +1013,17 @@ def gather_and_evaluate(
     )
     verdict = build_verdict(gate)
     report = render_report(verdict, gate, target_url, sha)
-    # The comment comes first so the check-run summary can carry the comment's
-    # permalink; a comment failure must not cost the check run (the verdict's
-    # authoritative surface), so it degrades to a warning here.
-    comment_url = ""
+    # The comment carries the full report; a comment failure must not cost the
+    # status write (the verdict's authoritative surface), so it degrades to a
+    # warning here.
     try:
-        comment_url = post_or_update_report(repo, pr_number, report, effective_check_token) or ""
-    except Exception as error:  # noqa: BLE001 - the check run must not depend on comment delivery
-        print(f"::warning::could not post the gate report comment ({error}); the check run still carries the report.")
-    write_status(repo, sha, verdict, target_url, effective_check_token, summary=report, comment_url=comment_url)
+        post_or_update_report(repo, pr_number, report, effective_check_token)
+    except Exception as error:  # noqa: BLE001 - the status must not depend on comment delivery
+        print(
+            "::warning::could not post the gate report comment "
+            f"({error}); the ci-gate status still records the verdict."
+        )
+    write_status(repo, sha, verdict, target_url, effective_check_token)
     try:
         if suites and not waiver_ok and published_suite_result(suites):
             write_triage_outputs(gate, verdict)
@@ -1104,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pr", type=int, help="The PR number, when the caller already resolved it.")
     parser.add_argument("--head-sha", required=True, help="The PR head SHA to evaluate.")
     parser.add_argument("--head-branch", default="", help="PR head branch; resolves the PR when --pr is absent.")
-    parser.add_argument("--target-url", default="", help="URL the check run points at.")
+    parser.add_argument("--target-url", default="", help="URL the commit status points at.")
     args = parser.parse_args(argv)
     repo = os.environ["GITHUB_REPOSITORY"]
     token = os.environ["GH_TOKEN"]

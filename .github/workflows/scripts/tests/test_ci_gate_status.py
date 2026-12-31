@@ -571,7 +571,7 @@ class TestSuiteResultsAttachment:
         monkeypatch.setattr(cgs, "read_nightly_label", lambda r, n, t: (False, False))
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "the skip_ci label is not on the PR."))
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
-        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t, summary="", comment_url="": written.append(v))
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t: written.append(v))
         monkeypatch.setattr(cgs, "post_or_update_report", lambda r, n, b, t: None)
 
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "tok")
@@ -985,142 +985,65 @@ class TestApprovalStatusRender:
         assert "**Owner approval status**" not in report
 
 
-class TestWriteStatusCheckRun:
-    """Pin GitHub Actions Check Run publishing and external_id isolation."""
+class TestWriteStatusCommitStatus:
+    """Pin the required ci-gate commit status published via the Statuses API."""
 
     def _verdict(self, state: str = "success", desc: str = "all green") -> cgs.GateVerdict:
         return cgs.GateVerdict(state=state, description=desc, reasons=[], required=["ci-basic"], suite_states={})
 
-    def test_creates_new_check_run_when_none_exists_and_ignores_legacy_job(self, monkeypatch):
-        calls: list[tuple[str, str, dict | None]] = []
+    @pytest.mark.parametrize(
+        ("state", "expected"),
+        [("success", "success"), ("failure", "failure"), ("pending", "pending")],
+    )
+    def test_posts_commit_status_and_never_touches_check_runs(self, monkeypatch, state, expected):
+        calls: list[tuple[str, str, str, dict | None]] = []
 
         def fake_gh(url, token, body=None, method="GET"):
-            calls.append((method, url, body))
-            if "/check-runs?" in url:
-                return {
-                    "check_runs": [
-                        {
-                            "id": 99,
-                            "name": "ci-gate",
-                            "app": {"slug": "github-actions"},
-                            "external_id": "legacy-job-uuid",
-                            "status": "completed",
-                        }
-                    ]
-                }
+            calls.append((method, url, token, body))
             return {"id": 100}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/1", "chk-tok", summary="ok")
-        assert calls[-1][0] == "POST"
-        assert calls[-1][1].endswith("/repos/o/r/check-runs")
-        body = calls[-1][2]
-        assert body is not None
-        assert body["name"] == "ci-gate"
-        assert body["head_sha"] == "abc"
-        assert body["status"] == "completed"
-        assert body["conclusion"] == "success"
-        assert body["external_id"] == cgs.GATE_CHECK_EXTERNAL_ID
+        cgs.write_status("o/r", "abc", self._verdict(state, "verdict text"), "https://example/run/1", "status-tok")
+        assert calls == [
+            (
+                "POST",
+                "https://api.github.com/repos/o/r/statuses/abc",
+                "status-tok",
+                {
+                    "state": expected,
+                    "context": "ci-gate",
+                    "description": "verdict text",
+                    "target_url": "https://example/run/1",
+                },
+            )
+        ]
 
-    def test_summary_fallback_carries_the_whole_description(self, monkeypatch):
+    def test_description_is_capped_to_the_status_limit(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
 
         def fake_gh(url, token, body=None, method="GET"):
             calls.append((method, url, body))
-            if "/check-runs?" in url:
-                return {"check_runs": []}
             return {"id": 110}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         long_reason = "x" * 200
         cgs.write_status("o/r", "abc", self._verdict("failure", long_reason), "https://example/run/5", "chk-tok")
-        # No summary was passed: the whole description becomes the summary and
-        # only the title is cut to the status length limit.
         body = calls[-1][2]
         assert body is not None
-        output = body["output"]
-        assert output["summary"] == long_reason
-        assert output["title"] == cgs.status_description(long_reason)
-        assert len(output["title"]) <= cgs.STATUS_DESCRIPTION_LIMIT
+        assert body["description"] == cgs.status_description(long_reason)
+        assert len(body["description"]) <= cgs.STATUS_DESCRIPTION_LIMIT
 
-    def test_patches_all_in_progress_check_runs_to_completed(self, monkeypatch):
-        calls: list[tuple[str, str, dict | None]] = []
+    def test_unknown_verdict_state_falls_back_to_failure(self, monkeypatch):
+        bodies: list[dict | None] = []
 
         def fake_gh(url, token, body=None, method="GET"):
-            calls.append((method, url, body))
-            if "/check-runs?" in url:
-                return {
-                    "check_runs": [
-                        {
-                            "id": 501,
-                            "name": "ci-gate",
-                            "app": {"slug": "github-actions"},
-                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
-                            "status": "in_progress",
-                        },
-                        {
-                            "id": 502,
-                            "name": "ci-gate",
-                            "app": {"slug": "github-actions"},
-                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
-                            "status": "queued",
-                        },
-                    ]
-                }
-            return {"id": 501}
+            bodies.append(body)
+            return {"id": 111}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/2", "chk-tok")
-        patch_urls = [u for m, u, _ in calls if m == "PATCH"]
-        assert patch_urls == [
-            "https://api.github.com/repos/o/r/check-runs/502",
-            "https://api.github.com/repos/o/r/check-runs/501",
-        ]
-        assert all(b["conclusion"] == "failure" for m, _, b in calls if m == "PATCH")
-
-    def test_pending_verdict_creates_or_patches_queued_check_run(self, monkeypatch):
-        methods: list[str] = []
-        bodies: list[dict] = []
-
-        def fake_gh(url, token, body=None, method="GET"):
-            methods.append(method)
-            if "/check-runs?" in url:
-                return {"check_runs": []}
-            if method == "POST" and isinstance(body, dict):
-                bodies.append(body)
-            return {"id": 801}
-
-        monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/4", "chk-tok")
-        assert methods == ["GET", "POST"]
-        # Pending waits as "queued" (static badge), not "in_progress" (spinner).
-        assert bodies[-1]["status"] == "queued"
-        assert "conclusion" not in bodies[-1]
-
-    def test_falls_back_to_post_when_patch_returns_422(self, monkeypatch):
-        methods: list[str] = []
-
-        def fake_gh(url, token, body=None, method="GET"):
-            methods.append(method)
-            if "/check-runs?" in url:
-                return {
-                    "check_runs": [
-                        {
-                            "id": 601,
-                            "name": "ci-gate",
-                            "app": {"slug": "github-actions"},
-                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
-                            "status": "completed",
-                        }
-                    ]
-                }
-            if method == "PATCH":
-                raise cgs.urllib.error.HTTPError(url, 422, "Unprocessable", {}, None)  # type: ignore[arg-type]
-            return {"id": 602}
-
-        monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.write_status("o/r", "abc", self._verdict("success"), "https://example/run/3", "chk-tok")
-        assert methods == ["GET", "PATCH", "POST"]
+        cgs.write_status("o/r", "abc", self._verdict("unexpected"), "https://example/run/6", "chk-tok")
+        assert bodies[-1] is not None
+        assert bodies[-1]["state"] == "failure"
 
     def test_skip_revoke_detects_existing_check_run_ownership(self, monkeypatch):
         monkeypatch.setattr(
@@ -1141,14 +1064,8 @@ class TestWriteStatusCheckRun:
         monkeypatch.setattr(cgs, "verify_waiver", lambda p, u, t: (False, "no skip_ci"))
         monkeypatch.setattr(cgs, "run_codeowners_checks", lambda n: (True, [], []))
         monkeypatch.setattr(cgs, "read_codeowner_notices", lambda: ([], []))
-        write_calls: list[dict] = []
-        monkeypatch.setattr(
-            cgs,
-            "write_status",
-            lambda r, s, v, u, t, summary="", comment_url="": write_calls.append(
-                {"summary": summary, "comment_url": comment_url}
-            ),
-        )
+        write_calls: list[cgs.GateVerdict] = []
+        monkeypatch.setattr(cgs, "write_status", lambda r, s, v, u, t: write_calls.append(v))
         posted_tokens: list[str] = []
 
         def fake_post(repo, pr_number, body, token):
@@ -1160,10 +1077,7 @@ class TestWriteStatusCheckRun:
         rc = cgs.gather_and_evaluate("o/r", 42, "abc", "https://example/run/1", "pat-tok", check_token="gh-tok")
         assert rc == 1
         assert len(write_calls) == 1
-        assert write_calls[0]["summary"] != ""
         assert posted_tokens == ["gh-tok"]
-        # The check summary carries the permalink to the report comment.
-        assert write_calls[0]["comment_url"] == "https://github.com/o/r/pull/42#issuecomment-77"
 
     def test_post_or_update_report_falls_back_to_post_on_patch_403(self, monkeypatch):
         methods: list[str] = []
@@ -1202,50 +1116,6 @@ class TestWriteStatusCheckRun:
         assert cgs.post_or_update_report("o/r", 42, "new body", "gh-tok") == (
             "https://github.com/o/r/pull/42#issuecomment-78"
         )
-
-    def test_summary_prepends_the_comment_permalink(self, monkeypatch):
-        calls: list[tuple[str, str, dict | None]] = []
-
-        def fake_gh(url, token, body=None, method="GET"):
-            calls.append((method, url, body))
-            if "/check-runs?" in url:
-                return {"check_runs": []}
-            return {"id": 120}
-
-        monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        comment_url = "https://github.com/o/r/pull/42#issuecomment-77"
-        cgs.write_status(
-            "o/r",
-            "abc",
-            self._verdict("success"),
-            "https://example/run/6",
-            "chk-tok",
-            summary="the report",
-            comment_url=comment_url,
-        )
-        body = calls[-1][2]
-        assert body is not None
-        summary = body["output"]["summary"]
-        assert summary.startswith("**Report comment:** [open the gate comment in the PR conversation](")
-        assert comment_url in summary
-        assert summary.endswith("the report")
-
-    def test_summary_has_no_permalink_line_without_a_comment(self, monkeypatch):
-        calls: list[tuple[str, str, dict | None]] = []
-
-        def fake_gh(url, token, body=None, method="GET"):
-            calls.append((method, url, body))
-            if "/check-runs?" in url:
-                return {"check_runs": []}
-            return {"id": 121}
-
-        monkeypatch.setattr(cgs, "gh_request", fake_gh)
-        cgs.write_status(
-            "o/r", "abc", self._verdict("success"), "https://example/run/7", "chk-tok", summary="the report"
-        )
-        body = calls[-1][2]
-        assert body is not None
-        assert body["output"]["summary"] == "the report"
 
     def test_no_auth_redirect_handler_strips_authorization_on_cross_host_redirect(self):
         handler = cgs._NoAuthRedirectHandler()

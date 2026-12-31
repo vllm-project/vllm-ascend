@@ -86,11 +86,11 @@ jobs:
     runs-on: linux-cpu-2
     timeout-minutes: 10
     # Only prepare (which never executes PR code on repository_dispatch) gets
-    # checks: write to reset the ci-gate Check Run to in_progress; all test
-    # jobs that run untrusted PR code inherit read-only top-level permissions.
+    # statuses: write to post pending suite and ci-gate commit statuses; all
+    # test jobs that run untrusted PR code inherit read-only top-level
+    # permissions.
     permissions:
       actions: read
-      checks: write
       contents: read
       pull-requests: read
       statuses: write

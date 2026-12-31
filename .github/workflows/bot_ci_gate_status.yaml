@@ -17,11 +17,15 @@
 
 name: CI Gate Status
 
-# The single writer of the required `ci-gate` Check Run (RFC #26486
-# phase 4). Uses `GITHUB_TOKEN` (`checks: write`) to publish `ci-gate` via
-# the GitHub Checks API so its source app remains `GitHub Actions` and
+# The single writer of the required `ci-gate` commit status (RFC #26486
+# phase 4). Uses `GITHUB_TOKEN` (`statuses: write`) to publish `ci-gate` via
+# the GitHub Statuses API so its source app remains `GitHub Actions` and
 # branch protection rules stay locked to `GitHub Actions` (never weakened to
-# `Any source`). It runs ci_gate_status.py, which aggregates the live
+# `Any source`). Commit statuses are not attached to GitHub Actions check
+# suites: a Check Run created with `GITHUB_TOKEN` can land in an older check
+# suite and stop counting toward required checks once that workflow runs
+# again (GitHub docs: "Check runs created with GITHUB_TOKEN stay Expected").
+# It runs ci_gate_status.py, which aggregates the live
 # per-suite commit statuses (ci-basic / ci-e2e / ci-e2e-main2main),
 # the packaged suite failure reasons, the CODEOWNERS verdicts, the revert
 # waiver and the nightly-failure label, then updates `ci-gate` and keeps
@@ -53,7 +57,6 @@ on:
 
 permissions:
   actions: read
-  checks: write
   contents: read
   issues: write
   pull-requests: write
