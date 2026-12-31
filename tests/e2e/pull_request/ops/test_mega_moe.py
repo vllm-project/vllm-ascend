@@ -29,6 +29,7 @@ from unittest.mock import patch
 import torch
 import torch.distributed as dist
 import torch_npu
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from vllm_ascend.ops.fused_moe import routed_experts
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
@@ -56,8 +57,9 @@ def prepare_bf16_weights(layer, activation):
         w2_weight_scale=None,
     )
     layer.expert_placement_strategy = "linear"
+    layer.is_draft_layer = False
     method = object.__new__(routed_experts.AscendUnquantizedFusedMoEMethod)
-    method.moe = SimpleNamespace(has_bias=False, activation=activation)
+    method.moe = SimpleNamespace(has_bias=False, activation=MoEActivation.from_str(activation))
     config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
     with (
         patch.object(routed_experts, "get_current_vllm_config", return_value=config),

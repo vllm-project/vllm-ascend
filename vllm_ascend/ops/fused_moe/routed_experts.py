@@ -25,6 +25,7 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoERouter, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -143,13 +144,18 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             raise ValueError("Ascend 950 BF16 MegaMoE requires linear expert placement.")
 
         # CANN applies router weights after the FFN and defaults to SwiGLU.
-        activation = self.moe.activation
+        supported_activations = (
+            MoEActivation.SILU,
+            MoEActivation.SITU,
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        )
         if (
             self.moe.has_bias
             or layer.w13_weight.dtype != torch.bfloat16
             or layer.w2_weight.dtype != torch.bfloat16
             or getattr(layer, "apply_router_weight_on_input", False)
-            or getattr(activation, "value", activation) not in ("silu", "situ", "swigluoai", "swigluoai_uninterleave")
+            or self.moe.activation not in supported_activations
         ):
             raise ValueError(
                 "Ascend 950 A16W16 MegaMoE requires bias-free BF16 experts, output routing weights "
@@ -178,16 +184,11 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
         force_nz = split_experts = False
         if get_ascend_config().enable_fused_mc2:
-            config = get_current_vllm_config()
-            if not use_cann_megamoe(config):
+            if not use_cann_megamoe(get_current_vllm_config()):
                 force_nz = True
             elif not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_STACKED_BF16):
                 split_experts = True
-            elif get_mrv2_draft_routing_config() is not None or config.model_config.runner_type == "draft":
-                # TODO: Same-checkpoint reload can expose the target config here.
-                # Remember the draft role until reload restores the draft routing context.
-                layer._ascend_ordinary_draft = True
-            elif not getattr(layer, "_ascend_ordinary_draft", False):
+            elif not layer.is_draft_layer:
                 self._validate_stacked_bf16_megamoe(layer)
                 return
 
@@ -472,9 +473,12 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.return_with_event = False
 
         runner_type = getattr(vllm_config.model_config, "runner_type", None)
+        # A same-checkpoint reload can run under the target config without the MRV2 draft context.
+        is_mrv2_draft = get_mrv2_draft_routing_config() is not None
+        self.is_draft_layer = runner_type == "draft" or is_mrv2_draft
         if runner_type is None:
             logger.warning_once("The runner_type is not set when initializing the model config in the prefill stage")
-        elif runner_type == "draft" and get_mrv2_draft_routing_config() is None:
+        elif runner_type == "draft" and not is_mrv2_draft:
             draft_model_config = vllm_config.speculative_config.draft_model_config
             draft_model_config.draft_moe_quant_type = self.quant_type
 
