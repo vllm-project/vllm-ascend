@@ -428,3 +428,6 @@ msgstr ""
 "检测器 JSON 段在每个检测器类（`schema`）上声明，并\n"
 "注册在 `runtime_config.detector_catalog` 中——在该处添加/移除检测器\n"
 "即可刷新默认值、校验和控制面字段列表。"
+
+msgid "| Key | Type | Default | Description |"
+msgstr "| 键 | 类型 | 默认值 | 描述 |"
