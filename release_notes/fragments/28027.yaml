@@ -1,0 +1,4 @@
+pr: 28027
+entries:
+  - category: config
+    text: "On A3, MiniMax M3 with Indexer CP now uses NZ for aligned BF16 input projections with replicated index queries with the default `weight_nz_mode=1`. Set `weight_nz_mode=0` to disable NZ conversion."

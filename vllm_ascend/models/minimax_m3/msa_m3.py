@@ -11,6 +11,7 @@ from importlib.util import find_spec
 from typing import Any, ClassVar, cast
 
 import torch
+import torch_npu
 from torch import nn
 from torch.nn.parameter import Parameter
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config, get_current_vllm_config_or_none
@@ -24,7 +25,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.parameter import BasevLLMParameter, BlockQuantScaleParameter
-from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backend import (
@@ -46,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
@@ -78,10 +80,11 @@ from vllm_ascend.models.minimax_m3.ops.msa_m3_union import (
     prepare_union_gbsa_metadata,
     union_counts_match_indices,
 )
-from vllm_ascend.ops.linear import AscendColumnParallelLinear
+from vllm_ascend.ops.linear import AscendColumnParallelLinear, AscendUnquantizedLinearMethod
 from vllm_ascend.ops.linear_op import get_parallel_op
 from vllm_ascend.ops.triton.msa.remap_index_slots import remap_index_slots
 from vllm_ascend.ops.triton.sharded_indexer import build_local_key_lengths
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, AscendDeviceType, get_ascend_device_type
 
 # Minimum used by heterogeneous-KV alignment; the final FP8 cache block is 128.
 _MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE = 64
@@ -1791,6 +1794,24 @@ class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]
         return result if out is None else out
 
 
+class _M3IndexerCPLinearMethod(AscendUnquantizedLinearMethod):
+    """Pack the aligned A3 Indexer CP input projection once at load time."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        if is_weights_pre_processed() or getattr(layer, "skip_weight_nz_conversion", False):
+            return
+        weight = layer.weight.data
+        if (
+            not weight.is_meta
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and all(dim % 16 == 0 for dim in weight.shape)
+            and get_ascend_config().weight_nz_mode == 1
+        ):
+            layer.weight.data = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+
+
 class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
     """Fused [q | k | v | index_q | index_k] column-parallel GEMM for M3 sparse layers."""
 
@@ -1829,11 +1850,6 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
-        # Indexer CP replicates index Q in this projection. Keep the output
-        # projection and ordinary TP layers on their existing layout policy.
-        self.prefer_bf16_nz = replicate_index_query and get_current_hardware_profile().supports(
-            HardwareCapability.NATIVE_INT8_SPARSE
-        )
         self.num_index_heads = self.total_num_index_heads if replicate_index_query else self.num_kv_heads
         self.num_index_head_replicas = tp_size if replicate_index_query else self.num_kv_head_replicas
         # #63752: this class bypasses StackedColumnParallelLinear.__init__.
@@ -1861,6 +1877,12 @@ class AscendMiniMaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             quant_config=quant_config,
             prefix=prefix,
         )
+        if (
+            replicate_index_query
+            and type(self.quant_method) is AscendUnquantizedLinearMethod
+            and get_ascend_device_type() == AscendDeviceType.A3
+        ):
+            self.quant_method = _M3IndexerCPLinearMethod()
 
     def forward(self, input_):
         if self.custom_op is not None:

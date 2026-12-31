@@ -2303,6 +2303,78 @@ def test_indexer_cp_validates_before_text_model_loading(monkeypatch, field, valu
     assert vars(config.parallel_config) == before
 
 
+@pytest.mark.parametrize(
+    "device,replicate,unquantized,expected",
+    [
+        (AscendDeviceType.A3, True, True, True),
+        (AscendDeviceType.A2, True, True, False),
+        (AscendDeviceType.A5, True, True, False),
+        (AscendDeviceType._310P, True, True, False),
+        (AscendDeviceType.A3, False, True, False),
+        (AscendDeviceType.A3, True, False, False),
+    ],
+)
+def test_indexer_cp_nz_method_selection(monkeypatch, device, replicate, unquantized, expected):
+    original = msa_m3_module.AscendUnquantizedLinearMethod() if unquantized else MagicMock()
+
+    def init_linear(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.quant_method = original
+
+    monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
+    monkeypatch.setattr(msa_m3_module, "get_ascend_device_type", lambda: device)
+    monkeypatch.setattr(msa_m3_module.AscendColumnParallelLinear, "__init__", init_linear)
+    layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=replicate)
+    if expected:
+        assert isinstance(layer.quant_method, msa_m3_module._M3IndexerCPLinearMethod)
+    else:
+        assert layer.quant_method is original
+
+
+@pytest.mark.parametrize(
+    "mode,shape,dtype,device,skip,preprocessed,should_cast",
+    [
+        (1, (64, 32), torch.bfloat16, "cpu", False, False, True),
+        (1, (64, 31), torch.bfloat16, "cpu", False, False, False),
+        (1, (63, 32), torch.bfloat16, "cpu", False, False, False),
+        (1, (64, 1), torch.bfloat16, "cpu", False, False, False),
+        (1, (64, 32), torch.float16, "cpu", False, False, False),
+        (1, (64, 32), torch.bfloat16, "meta", False, False, False),
+        (1, (64, 32), torch.bfloat16, "cpu", True, False, False),
+        (1, (64, 32), torch.bfloat16, "cpu", False, True, False),
+        (0, (64, 32), torch.bfloat16, "cpu", False, False, False),
+        (2, (64, 32), torch.bfloat16, "cpu", False, False, True),
+    ],
+)
+def test_indexer_cp_nz_weight(monkeypatch, mode, shape, dtype, device, skip, preprocessed, should_cast):
+    layer = torch.nn.Module()
+    layer.prefix = "qkv_proj"
+    layer.skip_weight_nz_conversion = skip
+    layer.weight = torch.nn.Parameter(torch.empty(shape, dtype=dtype, device=device))
+    original = layer.weight.detach()
+    converted = torch.empty_like(original)
+    format_cast = MagicMock(return_value=converted)
+    config = SimpleNamespace(weight_nz_mode=mode)
+    monkeypatch.setattr(msa_m3_module.torch_npu, "npu_format_cast", format_cast)
+    monkeypatch.setattr(msa_m3_module, "get_ascend_config", lambda: config)
+    monkeypatch.setattr("vllm_ascend.utils.get_ascend_config", lambda: config)
+    profile = get_hardware_profile(AscendDeviceType.A3)
+    monkeypatch.setattr("vllm_ascend.utils.get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr("vllm_ascend.ops.linear.get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr("vllm_ascend.ops.linear.UnquantizedLinearMethod.process_weights_after_loading", lambda *_: None)
+    monkeypatch.setattr(msa_m3_module, "is_weights_pre_processed", lambda: preprocessed)
+    monkeypatch.setattr("vllm_ascend.ops.linear.is_weights_pre_processed", lambda: preprocessed)
+    msa_m3_module._M3IndexerCPLinearMethod().process_weights_after_loading(layer)
+    if should_cast:
+        format_cast.assert_called_once()
+        assert format_cast.call_args.args[1] == msa_m3_module.ACL_FORMAT_FRACTAL_NZ
+        assert layer.weight.data_ptr() == converted.data_ptr() != original.data_ptr()
+    else:
+        format_cast.assert_not_called()
+        assert layer.weight.data_ptr() == original.data_ptr()
+
+
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("checkpoint_dtype", [torch.int64, torch.uint8, torch.float8_e8m0fnu])
@@ -2311,9 +2383,12 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(
 ):
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
-    monkeypatch.setattr(
-        msa_m3_module.AscendColumnParallelLinear, "__init__", lambda self, **kw: torch.nn.Module.__init__(self)
-    )
+
+    def init_linear(self, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.quant_method = None
+
+    monkeypatch.setattr(msa_m3_module.AscendColumnParallelLinear, "__init__", init_linear)
     if packed:
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
         rows: tuple[int, ...] = (32, 16, 16, 16, 4)
