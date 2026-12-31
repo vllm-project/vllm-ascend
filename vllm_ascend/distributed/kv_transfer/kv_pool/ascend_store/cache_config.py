@@ -298,8 +298,6 @@ def supports_resident_window_prefix(config: KVCacheConfig, transfer: Any) -> boo
     """Allow local prefix reuse for resident full attention and sliding windows on prefill."""
     if getattr(transfer, "kv_role", None) != "kv_producer":
         return False
-    if getattr(transfer, "kv_connector_extra_config", {}).get("layerwise_num_shared_buffers") is not None:
-        return False
 
     managers = {group.manager_cls for group in config.kv_cache_groups if group.prefix_cacheable}
     return managers == {FullAttentionManager, SlidingWindowManager}

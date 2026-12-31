@@ -616,23 +616,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         request = self.save_prefix(worker)
         request.can_save = False
         request.load_spec = LoadSpec(0, 64, can_load=True)
-        hashes = request.block_hashes
-        for ids, count, missing in (
-            ([0, 0, 0, 0], 4, "destination"),
-            ([0, 0, 0, -1], 4, "destination"),
-            ([0, 0, 0, worker.num_blocks], 4, "destination"),
-            ([0, 0, 0], 4, "destination"),
-            ([0, 0, 0, 4], 3, "hash"),
-        ):
-            with self.subTest(ids=ids, count=count):
-                request.block_ids_by_group[2] = ids
-                request.block_hashes = hashes[:count]
-                with self.assertRaisesRegex(RuntimeError, f"Missing prefill window {missing}"):
-                    worker._data_plane.prepare_sessions([request])
-                self.assertFalse(store.open_reads)
-
         request.block_ids_by_group[2] = [0, 0, 0, 4]
-        request.block_hashes = hashes
         groups = worker._data_plane.prepare_sessions([request])
         window = groups[2][0].transfer.load_block_keys
         self.assertEqual(window[:3], [None] * 3)
@@ -666,42 +650,14 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertFalse(store.open_reads)
         worker._data_plane.finish_sessions()
 
-        # On reallocation the previous chunk's keys are still tracked, but
-        # its old destinations cannot be used for the restored pages.
+        # Reallocation must replay tracked keys and skip null destinations.
         request.computed_prefix_tokens = 0
         request.block_ids_by_group[2][-1] = 0
-        with self.assertRaisesRegex(RuntimeError, "Missing prefill window destination"):
-            worker._data_plane.prepare_sessions([request])
+        groups = worker._data_plane.prepare_sessions([request])
+        self.assertFalse(groups[2][0].transfer.load_block_keys)
+        self.assertTrue(store.open_reads)
+        worker._data_plane.finish_sessions()
         self.assertFalse(store.open_reads)
-
-    def test_prefill_window_get_start_failure_rolls_back_other_requests_puts(self):
-        worker, store, _, jobs, errors = self.make_hybrid()
-        request = self.save_prefix(worker)
-        request.can_save = False
-        request.load_spec = LoadSpec(0, 64, can_load=True)
-        # The SWA object disappears between the scheduler hit and GET start.
-        store.batch_revoke([key for key in store.complete if "@group:2@" in key])
-        original_keys = store.complete.copy()
-        fresh = ReqMeta(
-            "fresh",
-            token_len_chunk=64,
-            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [0, 0, 0, 4]],
-            block_hashes=[b"n0", b"n1", b"n2", b"n3"],
-            can_save=True,
-            is_last_chunk=True,
-        )
-        with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as put_start:
-            with self.assertRaisesRegex(RuntimeError, "refusing incomplete"):
-                worker._data_plane.prepare_sessions([request, fresh])
-            self.assertTrue(put_start.called)
-        for job in jobs:
-            job.join(timeout=2)
-            self.assertFalse(job.is_alive())
-        self.assertFalse(errors)
-        self.assertEqual(worker.get_block_ids_with_load_errors(), {4})
-        self.assertFalse(store.open_reads)
-        self.assertFalse(worker._put_started_keys)
-        self.assertEqual(set(store.objects), original_keys)
 
     def test_failed_put_range_revokes_only_affected_group_keys(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()

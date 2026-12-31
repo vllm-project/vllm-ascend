@@ -103,12 +103,20 @@ def test_resident_lookup_skips_local_blocks_per_public_group():
     assert scheduler._make_layerwise_hit_check_keys.call_count == 4
 
 
-@pytest.mark.parametrize("role,buffers", [("kv_consumer", None), ("kv_producer", 2)])
-def test_glm54_mixed_cp_is_limited_to_native_prefill(role, buffers):
+@pytest.mark.parametrize("extra", [{}, {"layerwise_num_shared_buffers": 2}])
+def test_resident_window_layout_ignores_shared_buffer_config(extra):
+    groups = [
+        NS(manager_cls=manager, prefix_cacheable=True) for manager in (FullAttentionManager, SlidingWindowManager)
+    ]
+    transfer = NS(kv_role="kv_producer", kv_connector_extra_config=extra)
+    assert supports_resident_window_prefix(NS(kv_cache_groups=groups), transfer)
+
+
+def test_glm54_mixed_cp_rejects_decode():
     config = make_config()
     config.parallel_config.prefill_context_parallel_size = 8
     config.parallel_config.decode_context_parallel_size = 8
-    config.kv_transfer_config = NS(kv_role=role, kv_connector_extra_config={"layerwise_num_shared_buffers": buffers})
+    config.kv_transfer_config = NS(kv_role="kv_consumer", kv_connector_extra_config={})
     plan = _glm54_indexer_plan(8)
     assert not supports_resident_window_prefix(plan, config.kv_transfer_config)
     with pytest.raises(ValueError, match="replicated windows"):
