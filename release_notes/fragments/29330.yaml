@@ -1,0 +1,7 @@
+pr: 29330
+entries:
+  - category: feature
+    model: Kimi-K3.1-Pro
+    text: >-
+      Kimi K3.1 Pro now supports DSpark speculative decoding with HiSparse
+      using the existing serving options.
