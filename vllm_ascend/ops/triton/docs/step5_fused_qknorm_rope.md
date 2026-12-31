@@ -138,5 +138,5 @@ GQA and partial-RoPE cases, token counts from 0 to 4096, both
 `norm_weight_bias` values, and a `rope_theta=1e7` cache.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_fused_qknorm_rope.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_fused_qknorm_rope.py
 ```

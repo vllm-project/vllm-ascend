@@ -58,6 +58,7 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -119,9 +120,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.pp_transport.pp_util import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 from vllm_ascend.models.common.ops.fused_norm_quant import (
     is_fused_add_norm_quant_enabled,
     maybe_fused_add_norm_quant,
@@ -176,6 +174,9 @@ from vllm_ascend.utils import (
     get_ascend_device_type,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+)
+from vllm_ascend.worker.v2.pp_transport import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
 _FP8_E4M3_MAX = 448.0
@@ -1226,7 +1227,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             router_logits_dtype=self.gate.out_dtype,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
         )

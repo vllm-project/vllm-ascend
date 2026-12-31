@@ -79,7 +79,7 @@ Detector thresholds are heuristics: see [Runtime Guard — Missed detections and
 
 Detector JSON sections are declared on each detector class (`schema`) and
 registered in `runtime_config.detector_catalog` — add/remove a detector there
-to refresh defaults, validation, and control-panel field lists.
+to refresh defaults, validation, and control-plane field lists.
 
 Each nested detector section supports:
 

@@ -4,7 +4,7 @@ This guide shows how to use Speculative Decoding with vLLM Ascend, covering the 
 
 ## Feature Introduction
 
-This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
+Speculative decoding is a technique that improves inter-token latency in memory-bound LLM inference.
 
 ### Working Principle
 
@@ -346,7 +346,7 @@ settings and supported draft lengths.
 | Target model | DFlash2 draft checkpoint | `aux_hidden_state` |
 | --- | --- | --- |
 | Qwen3.8-27B | `z-lab/Qwen3.8-27B-DFlash2` | Not required |
-| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-Dflash2` | `hc_mix` |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-DFlash2` | `hc_mix` |
 
 For models that require `aux_hidden_state`, use the source the draft was
 trained on. If the draft configuration omits this field, set it via
