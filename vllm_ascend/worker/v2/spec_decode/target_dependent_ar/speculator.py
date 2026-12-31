@@ -17,7 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from copy import copy
 from typing import TYPE_CHECKING, Any
@@ -29,7 +29,6 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
 from vllm.v1.attention.backend import AttentionBackend
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -699,7 +698,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 batch_desc.num_tokens,
                 seq_lens_cpu=seq_lens_cpu,
                 draft_index=step,
-                parallel_config=self.draft_vllm_config.parallel_config,
                 offload_kwargs=offload_kwargs,
             ),
         ):
@@ -714,17 +712,28 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 slot_mappings,
             )
         if attn_metadata is not None:
+            update_decode = step > 0 and not self.supports_decode_metadata_update
+            reuse_dcp_lengths = self.use_dcp and self.attn_architecture == "MLA"
+            # The DCP builder already partitioned the clamped, padded KV lengths.
+            # Only the dummy query rows need alignment for FIA.
+            query_ends = None
+            if update_decode and reuse_dcp_lengths and batch_desc.num_reqs and batch_desc.num_reqs > num_reqs:
+                query_ends = list(range(1, batch_desc.num_reqs + 1))
             for metadata in attn_metadata.values():
                 if metadata is None:
                     continue
                 metadata.attn_state = AscendAttentionState.DecodeOnly
-            # Only draft decode steps (step > 0) update CPU-side lengths.
-            # Step 0 is draft prefill and skips this decode update.
-            if step > 0 and not self.supports_decode_metadata_update:
+                if query_ends is not None and self._has_dcp_fia_decode(metadata):
+                    metadata.decode.actual_seq_lengths_q = query_ends
+            if update_decode and not reuse_dcp_lengths:
                 self._update_decode_attn_metadata(attn_metadata, step, num_reqs)
         if step > 0 and batch_desc.cg_mode == CUDAGraphMode.FULL:
             self.draft_graph_replay_metadata = attn_metadata
         return attn_metadata
+
+    @staticmethod
+    def _has_dcp_fia_decode(metadata: Any) -> bool:
+        return getattr(metadata, "decode", None) is not None and getattr(metadata, "external_flashmla", None) is None
 
     def _update_decode_attn_metadata(
         self, attn_metadata: dict[str, Any] | None, step: int, num_reqs: int | None = None
@@ -737,38 +746,36 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if self.attn_architecture in ("DSA", "SFA", "QSA", "FA3", "CANN_FLASH_ATTN"):
             return
 
-        attn_meta = next(iter(attn_metadata.values()))
+        # A draft can mix FlashMLA and FIA groups. Only FIA has host lengths.
+        metadata_values: Collection[Any] = attn_metadata.values()
+        if self.attn_architecture == "MLA" and self.use_dcp:
+            metadata_values = [m for m in metadata_values if self._has_dcp_fia_decode(m)]
+        if not metadata_values:
+            return
+        attn_meta = next(iter(metadata_values))
         num_reqs_padded = attn_meta.seq_lens_cpu.shape[0]
         seq_lens_cpu = self._get_seq_lens_cpu(num_reqs_padded)
         if num_reqs is None:
             num_reqs = num_reqs_padded
         next_seq_lens_cpu = self._calc_next_seq_lens_cpu(seq_lens_cpu, num_reqs, num_reqs_padded, step)
 
-        dcp_local_seq_lens_cpu = None
+        local_lens = None
         if self.use_dcp:
             assert self.dcp_manager is not None
-            dcp_local_seq_lens_cpu = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(next_seq_lens_cpu)
+            # Each AR draft decode step attends to the full local KV only.
+            local_lens = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(next_seq_lens_cpu).tolist()
 
         query_lens_list = [i for i in range(1, num_reqs_padded + 1)]
         seq_lens_list = next_seq_lens_cpu.tolist()
-        for metadata in attn_metadata.values():
+        for metadata in metadata_values:
             if hasattr(metadata, "decode"):
                 decode_metadata = metadata.decode
             else:
                 decode_metadata = metadata
             decode_metadata.seq_lens_list = seq_lens_list
             decode_metadata.actual_seq_lengths_q = query_lens_list
-            if dcp_local_seq_lens_cpu is not None:
-                assert self.dcp_manager is not None
-                parallel_config = self.draft_vllm_config.parallel_config
-                decode_metadata.update_dcp_seq_lens_cpu(
-                    next_seq_lens_cpu,
-                    dcp_local_seq_lens_cpu,
-                    torch.ones_like(next_seq_lens_cpu),
-                    dcp_size=parallel_config.decode_context_parallel_size,
-                    dcp_rank=self.dcp_manager.dcp_world_rank,
-                    cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
-                )
+            if local_lens is not None:
+                decode_metadata.update_dcp_seq_lens_cpu(local_lens)
 
             metadata.seq_lens_cpu.copy_(next_seq_lens_cpu)
 
@@ -848,30 +855,27 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         """Build MLA DCP draft decode attention parameters."""
         assert self.dcp_manager is not None
         assert not is_draft_model_prefill
-        parallel_config = self.draft_vllm_config.parallel_config
-        # Keep global lengths until each step has been advanced, then partition.
-        first_step_seq_lens = next(iter(draft_attn_metadata.values())).seq_lens_cpu.tolist()
-        fia_params: list[dict[str, Any]] = []
-        for step in range(1, self.num_speculative_steps):
-            seq_lens = [
-                min(seq_len + step - 1, self.max_model_len) if seq_len > 0 else 0 for seq_len in first_step_seq_lens
-            ]
-            kv_lens_cpu = torch.tensor(seq_lens, dtype=torch.int32)
-            local_kv_lens = get_dcp_local_seq_lens(
-                kv_lens_cpu,
-                dcp_size=parallel_config.decode_context_parallel_size,
-                dcp_rank=self.dcp_manager.dcp_world_rank,
-                cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
-            ).tolist()
-            for layer_name in self.draft_attn_layer_names:
-                metadata = draft_attn_metadata[layer_name]
-                if metadata.decode is None or metadata.external_flashmla is not None:
-                    continue
-                params = {
-                    "layer_name": (layer_name, CPKVScope.FULL),
-                    "actual_seq_kvlen": local_kv_lens,
-                }
-                fia_params.append(params)
+        fia_layers = {
+            name: metadata
+            for name, metadata in draft_attn_metadata.items()
+            if name in self.draft_attn_layer_names and self._has_dcp_fia_decode(metadata)
+        }
+        if not fia_layers:
+            return []
+
+        # Reuse the builder's first step. Later steps advance global lengths
+        # before partitioning, leaving the cached metadata and padding intact.
+        fia_params = [
+            {"layer_name": (name, CPKVScope.FULL), "actual_seq_kvlen": metadata.decode.cp_seq_len}
+            for name, metadata in fia_layers.items()
+        ]
+        first = next(iter(fia_layers.values())).seq_lens_cpu
+        padding = first == 0
+        for offset in range(1, self.num_speculative_steps - 1):
+            lengths = (first + offset).clamp_max_(self.max_model_len).masked_fill_(padding, 0)
+            local = self.dcp_manager.prepare_dcp_local_seq_lens_cpu(lengths).tolist()
+            for name in fia_layers:
+                fia_params.append({"layer_name": (name, CPKVScope.FULL), "actual_seq_kvlen": local})
         return fia_params
 
     def _calc_next_seq_lens_cpu(self, seq_lens_cpu, num_reqs, num_reqs_padded, step):

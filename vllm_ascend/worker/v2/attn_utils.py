@@ -30,19 +30,16 @@ import torch
 import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
 from vllm.config import (
-    ParallelConfig,
     VllmConfig,
     get_current_vllm_config,
-    get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
 )
-from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -65,6 +62,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.mla_v1 import AscendMLAMetadataBuilder, MLADCPLensCache
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import (
@@ -176,20 +174,6 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     return kv_cache_spec, configs
 
 
-def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
-    """Use the attention builder's KV layout when no config was passed."""
-    # Draft graph capture has no current vLLM config, but its attention
-    # builders retain the draft config used to create their KV layout.
-    for groups in attn_groups:
-        for group in groups:
-            builder_config = getattr(group.get_metadata_builder(0), "vllm_config", None)
-            if builder_config is not None:
-                return builder_config.parallel_config
-
-    vllm_config = get_current_vllm_config_or_none()
-    return vllm_config.parallel_config if vllm_config is not None else None
-
-
 def initialize_kernel_block_table_buffers(
     attn_groups: Iterable[AttentionGroup], max_num_reqs: int, manager_table_widths: Sequence[int]
 ) -> None:
@@ -233,7 +217,6 @@ def build_attn_metadata(
     kv_cache_config: KVCacheConfig,
     dcp_local_seq_lens: torch.Tensor | None = None,
     # extra attributes for ascend npus.
-    parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
@@ -285,21 +268,6 @@ def build_attn_metadata(
         # when no separate CPU upper bound was supplied.
         seq_lens_cpu_upper_bound = seq_lens_cpu
 
-    # Upstream prepares device-local lengths before building attention metadata.
-    # Ascend FIA also needs a CPU list. Partition the existing CPU view here,
-    # once per batch, without introducing a device-to-host synchronization.
-    dcp_local_seq_lens_cpu = None
-    if dcp_local_seq_lens is not None:
-        if parallel_config is None:
-            parallel_config = _get_parallel_config_for_attn_metadata(attn_groups)
-        assert parallel_config is not None, "DCP metadata requires an attention builder or vLLM parallel config."
-        dcp_local_seq_lens_cpu = get_dcp_local_seq_lens(
-            seq_lens_cpu,
-            dcp_size=parallel_config.decode_context_parallel_size,
-            dcp_rank=get_dcp_group().rank_in_group,
-            cp_kv_cache_interleave_size=parallel_config.cp_kv_cache_interleave_size,
-        )
-
     # Upstream speculative-decoding callers do not provide Ascend's separate
     # scheduled-token and padded-input-token counts. Without these fields,
     # ``num_tokens`` is the only available count and correctly serves as both
@@ -319,6 +287,8 @@ def build_attn_metadata(
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
+    # The input buffers can be reused on the next step. Share only within this build.
+    mla_dcp_lens_cache: MLADCPLensCache | None = None
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
     packed_slot_groups: list[PackedSlotGroup] | None = (
@@ -414,7 +384,6 @@ def build_attn_metadata(
             copy_sfa_draft_index=copy_sfa_draft_index,
             copy_sfa_restore_tails=copy_sfa_restore_tails,
             dcp_local_seq_lens=dcp_local_seq_lens,
-            dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
             # TODO(vllm-project/vllm#71940): [PATCH] Retain parent forwarding until vLLM builds Ascend metadata.
             spec_tree_parents=spec_tree_parents,
@@ -432,6 +401,7 @@ def build_attn_metadata(
             is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
             is_v41_builder = isinstance(attn_metadata_builder, AscendDSAV41MetadataBuilder)
             is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
+            is_mla_builder = isinstance(attn_metadata_builder, AscendMLAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata
             if is_qsa_indexer and num_reqs > num_actual_reqs:
@@ -482,6 +452,10 @@ def build_attn_metadata(
                 )
                 if formatted_slot_mappings is not None:
                     attn_metadata_extra_kwargs["formatted_slot_mapping"] = formatted_slot_mappings[i]
+            elif is_mla_builder and attn_metadata_builder.needs_dcp_lens_cache:
+                if mla_dcp_lens_cache is None:
+                    mla_dcp_lens_cache = {}
+                attn_metadata_extra_kwargs["dcp_lens_cache"] = mla_dcp_lens_cache
             elif is_v41_builder:
                 if attn_metadata_builder.batch_swa_slot_mapping:
                     attn_metadata_extra_kwargs["v41_group_slots"] = (slot_mappings, i)
@@ -1917,7 +1891,6 @@ def build_attn_metadata_factory(
     *,
     attn_state=None,
     draft_index: int = 0,
-    parallel_config=None,
     offload_kwargs=None,
     transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
     | None = None,
@@ -1938,7 +1911,6 @@ def build_attn_metadata_factory(
             kwargs["is_prefilling"] = is_prefilling
         kwargs["attn_state"] = attn_state
         kwargs["draft_index"] = draft_index
-        kwargs["parallel_config"] = parallel_config
         if seq_lens_cpu is not None:
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:

@@ -124,21 +124,22 @@ class TestMLADecodeLengths(unittest.TestCase):
                     seq_lens_list=lengths,
                     actual_seq_lengths_q=[4, 8],
                 )
-                local = torch.tensor([11, 0][: len(lengths)], dtype=torch.int32)
-                decode.update_dcp_seq_lens_cpu(
-                    seq, local, torch.full_like(seq, 4), dcp_size=2, dcp_rank=0, cp_kv_cache_interleave_size=4
-                )
-                self.assertEqual(decode.cp_seq_len, [11, 0][: len(lengths)])
+                full = [12, 0][: len(lengths)]
+                history = [8, 0][: len(lengths)]
+                decode.update_dcp_seq_lens_cpu(full, history)
+                self.assertEqual(decode.cp_seq_len, full)
+                self.assertEqual(history, [8, 0][: len(lengths)])
                 self.assertEqual(decode.cp_history_seq_len, [8, 0])
                 self.assertEqual(decode.actual_seq_lengths_q, [4, 8])
                 self.assertIsNone(decode.dcp_mtp_attn_mask)
 
-    def test_decode_uses_producer_lengths_or_partitions_global_history(self):
-        # A producer can supply a length different from the naive partition.
+    def test_decode_partitions_only_required_lengths(self):
+        # FIA partitions only decode rows on the host, even with device lengths.
         for size, rank, interleave, seq, queries, supplied, expected, history in (
+            (2, 0, 4, [9, 20], [1, 1], [5, 12], [5, 12], None),
             (2, 0, 4, [20, 28], [4, 8], [12, 16], [12], [8]),
             (2, 1, 4, [20, 28], [4, 8], [8, 12], [8], [8]),
-            (2, 0, 4, [20, 28], [4, 8], [11, 16], [11], [8]),
+            (2, 0, 4, [20, 28], [4, 8], [11, 16], [12], [8]),
             (2, 0, 4, [20, 0], [4, 4], None, [12, 0], [8, 0]),
             (2, 1, 4, [20, 0], [4, 4], None, [8, 0], [8, 0]),
             (2, 0, 1, [11, 18], [1, 5], [6, 9], [6], [5]),
@@ -148,7 +149,7 @@ class TestMLADecodeLengths(unittest.TestCase):
                 builder = _decode_builder(size, rank, interleave)
                 common = create_common_attn_metadata(BatchSpec(seq, queries), 2, torch.device("cpu"))
                 if supplied is not None:
-                    common.dcp_local_seq_lens_cpu = torch.tensor(supplied, dtype=torch.int32)
+                    common.dcp_local_seq_lens = torch.tensor(supplied, dtype=torch.int32)
                 builder.num_decodes = len(expected)
                 builder.num_decode_tokens = sum(queries[: len(expected)])
                 builder.num_actual_tokens = sum(queries)
@@ -159,7 +160,15 @@ class TestMLADecodeLengths(unittest.TestCase):
                 # A reused MTP mask must be detached without overwriting its storage.
                 mask = torch.zeros((size, 8, 32), dtype=torch.bool)
                 builder.decode_metadata_cls = partial(AscendMLADCPDecodeMetadata, dcp_mtp_attn_mask=mask)
-                result = builder.build_decode_metadata(0, common)
+                with patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition:
+                    result = builder.build_decode_metadata(0, common)
+                partition.assert_called_once()
+                full = seq[: len(expected)]
+                partition_input = partition.call_args.args[0].tolist()
+                if history is None:
+                    self.assertEqual(partition_input, full)
+                else:
+                    self.assertEqual(partition_input, [full, [max(0, n - q) for n, q in zip(full, queries)]])
                 self.assertFalse(mask.any())
                 self.assertEqual(result.cp_seq_len, expected)
                 self.assertEqual(result.cp_history_seq_len, history)
@@ -170,7 +179,7 @@ class TestMLADecodeLengths(unittest.TestCase):
                 self.assertEqual(result.seq_lens.tolist(), seq[: len(expected)])
                 self.assertEqual(builder.query_lens.tolist(), queries)
                 if supplied is not None:
-                    self.assertEqual(common.dcp_local_seq_lens_cpu.tolist(), supplied)
+                    self.assertEqual(common.dcp_local_seq_lens.tolist(), supplied)
 
 
 def test_mla_dcp_reorg_decode_query_gathers_fused_query() -> None:
@@ -572,7 +581,11 @@ def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boun
         assert call.workspace is next(iter(mla_fia_graph.resources.values()))
         assert call.out is not None
         assert len(mla_fia_graph.tasks) == 1
-        assert mla_fia_graph.tasks[0][1].layer_name == (impl.layer_name, CPKVScope.FULL)
+        provider = mla_fia_graph.tasks[0][1]
+        assert provider.layer_name == (impl.layer_name, CPKVScope.FULL)
+        # Replay a different batch. BSND has two tokens but only one KV length.
+        decode.cp_seq_len = [7] * num_decodes
+        assert provider.resolve({impl.layer_name: metadata}) == {"actual_seq_kvlen": [7] * num_decodes}
     else:
         assert call.out is None
         assert not mla_fia_graph.tasks
@@ -640,6 +653,43 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
     else:
         assert call.out is None
         assert not mla_fia_graph.tasks
+
+
+@pytest.mark.parametrize(
+    "draft_index,is_draft,is_prefill,split",
+    [
+        (0, False, False, True),
+        (0, True, True, True),
+        # Eager warmup runs an AR draft before the graph wrapper sets is_draft_model.
+        (1, False, False, False),
+        (1, True, False, False),
+        (2, False, False, False),
+    ],
+)
+def test_mla_dcp_mtp_builder_and_split_policy_agree(draft_index, is_draft, is_prefill, split):
+    from vllm_ascend.attention.context_parallel import mla_cp
+
+    builder = _decode_builder(2, 0, 4)
+    builder.speculative_config = SimpleNamespace(num_speculative_tokens=3)
+    common = create_common_attn_metadata(BatchSpec([9, 20], [1, 1]), 2, torch.device("cpu"))
+    common.draft_index = draft_index
+    builder.num_decodes = builder.num_decode_tokens = builder.num_actual_tokens = 2
+    builder.seq_lens = common.seq_lens
+    builder.query_lens = common.query_start_loc_cpu.diff()
+    builder.block_table = common.block_table_tensor
+    builder.graph_pad_size = -1
+    decode = builder.build_decode_metadata(0, common)
+    impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.speculative_config = builder.speculative_config
+    attn = SimpleNamespace(decode=decode, causal=True, external_flashmla=None)
+    flags = SimpleNamespace(is_draft_model=is_draft, is_draft_model_prefill=is_prefill)
+    with patch.object(mla_cp, "_EXTRA_CTX", flags):
+        needs_history = impl._decode_requires_current_kv(attn)
+    assert needs_history == (decode.cp_history_seq_len is not None)
+    assert needs_history == split
+    assert decode.cp_seq_len == [5, 12]
+    if split:
+        assert decode.cp_history_seq_len == [4, 11]
 
 
 @pytest.mark.parametrize(

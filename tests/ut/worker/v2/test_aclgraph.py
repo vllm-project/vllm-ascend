@@ -559,18 +559,71 @@ def test_target_dependent_param_source_selects_metadata_or_fia(use_dcp, architec
         speculator.build_fia_params.assert_called_once_with(2, metadata, is_prefill, num_tokens=4)
 
 
-def test_multi_module_param_source_keeps_fia_parameters():
-    from vllm_ascend.compilation.updatable_graph import SharedSource
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_multi_module_replay_binds_captured_fia_parameters(monkeypatch, dcp_size):
+    from vllm_ascend.attention.attention_v1 import FIAParamProvider
+    from vllm_ascend.attention.context_parallel.mla_cp import CPKVScope, MLADCPParamProvider
+    from vllm_ascend.compilation.updatable_graph import GraphUpdateTask, UpdatableGraph
     from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import AscendMultiModuleMTPSpeculator
+    from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import aclgraph
 
-    metadata = {"layer": object()}
-    params = [{"layer_name": "layer", "actual_seq_kvlen": [3]}]
-    speculator = SimpleNamespace(build_fia_params=MagicMock(return_value=params))
-    source = AscendMultiModuleMTPSpeculator.build_param_source(speculator, 2, metadata, False, num_tokens=4)
+    spec = object.__new__(AscendMultiModuleMTPSpeculator)
+    spec.dcp_size = dcp_size
+    table = torch.tensor([[2], [3]], dtype=torch.int32)
+    if dcp_size == 1:
+        spec.draft_graph_replay_metadata = {
+            "gqa": SimpleNamespace(actual_seq_lengths_q=[1, 2], seq_lens_list=[10, 20], block_tables=table)
+        }
+        providers = [FIAParamProvider("gqa", None, is_draft_model=True)]
+        expected = [{"actual_seq_lengths": [1, 2], "actual_seq_lengths_kv": [10, 20], "block_table": table}]
+    else:
+        decode = SimpleNamespace(
+            actual_seq_lengths_q=[1, 3],
+            seq_lens_list=[10, 20],
+            cp_seq_len=[5, 10],
+            cp_history_seq_len=[4, 9],
+            block_table=table,
+        )
+        spec.draft_graph_replay_metadata = {
+            "full": SimpleNamespace(decode=decode),
+            "split": SimpleNamespace(decode=decode),
+        }
+        providers = [
+            MLADCPParamProvider("full", CPKVScope.FULL, 2),
+            MLADCPParamProvider("split", CPKVScope.HISTORY, 2),
+            MLADCPParamProvider("split", CPKVScope.CURRENT, 2),
+        ]
+        expected = [
+            {"actual_seq_kvlen": [5, 10]},
+            {"actual_seq_qlen": [1, 3], "actual_seq_kvlen": [4, 9], "block_table": table},
+            {"actual_seq_qlen": [1, 3], "actual_seq_kvlen": [1, 3], "block_table": None},
+        ]
 
-    assert isinstance(source, SharedSource)
-    assert source.params is params
-    speculator.build_fia_params.assert_called_once_with(2, metadata, False, num_tokens=4)
+    class ReplayGraph:
+        resolve_tasks = UpdatableGraph.resolve_tasks
+
+        def __init__(self) -> None:
+            self.provider_sizes = dict.fromkeys(providers, 1)
+            self.tasks = [
+                GraphUpdateTask(None, dict.fromkeys(params, -1), provider, 0, None, None)
+                for provider, params in zip(providers, expected)
+            ]
+
+        def update(self, stream, tasks):
+            self.bound = [task.kwargs for task in tasks]
+
+    # Only device boundaries are stubbed. Bind parameters through real providers.
+    graph = ReplayGraph()
+    manager = object.__new__(AutoRegressiveAclGraphManager)
+    manager.speculator = spec
+    manager.is_draft_model_prefill = True
+    manager.update_stream = SimpleNamespace(wait_stream=lambda stream: None)
+    desc = cudagraph_utils.BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_reqs=2, num_tokens=3)
+    manager.graphs = {desc: graph}
+    monkeypatch.setattr(aclgraph, "UpdatableGraph", ReplayGraph)
+    with patch.object(SpeculatorCudaGraphManager, "run_fullgraph"), patch.object(torch.npu, "current_stream"):
+        manager.run_fullgraph(desc)
+    assert graph.bound == expected
 
 
 @pytest.mark.parametrize("has_tasks,has_metadata", [(True, True), (True, False), (False, False)])
