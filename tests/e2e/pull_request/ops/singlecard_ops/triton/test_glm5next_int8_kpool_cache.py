@@ -13,8 +13,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.glm5_next_cann_keypool import write_keypool_caches
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_caches
-from vllm_ascend.worker.v2.attn_utils import allocate_kv_cache_ascend
+from vllm_ascend.patch.worker.patch_attn_utils import init_kv_cache_ascend
 
 
 def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw: torch.Tensor, kernel_block_size: int):
@@ -42,14 +41,14 @@ def _view_kpool_indexer_cache(layer_name: str, spec: AscendMLAAttentionSpec, raw
         attention_config=SimpleNamespace(hisparse_config=None),
         compilation_config=SimpleNamespace(static_forward_context=forward_context),
     )
-    raw_caches = allocate_kv_cache_ascend(
+    init_kv_cache_ascend(
+        forward_context,
         config,
         raw.device,
-        KVCacheLayout.LBNHC,
         [kernel_block_size],
+        vllm_config,
         allocate=lambda _size: raw.view(torch.int8),
     )
-    bind_kv_caches(raw_caches, forward_context, config, vllm_config)
     return layer.kv_cache
 
 

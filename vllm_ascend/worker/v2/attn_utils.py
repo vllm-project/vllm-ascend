@@ -28,7 +28,6 @@ import numpy as np
 import torch
 import vllm.models.qwen4_exp.common.qsa_indexer as qsa_indexer  # type: ignore[import-not-found]
 import vllm.v1.worker.gpu.spec_decode.speculator as _speculator
-import vllm.v1.worker.utils as v1_worker_utils
 from vllm.config import (
     ParallelConfig,
     VllmConfig,
@@ -44,7 +43,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpec,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -572,27 +570,9 @@ def _allocate_int8_cache_tensor(
     return align_memory(raw_tensor, alignment)[:numel]
 
 
-def allocate_kv_cache_ascend(
-    kv_cache_config: KVCacheConfig,
-    device: torch.device,
-    layout: KVCacheLayout,
-    kernel_block_sizes: list[int] | None = None,
-    *,
-    allocate: Callable[[int], torch.Tensor] | None = None,
-) -> Any:
-    """Delegate KV cache allocation to upstream vLLM with 2 MiB transfer alignment."""
-    if allocate is None:
-
-        def allocate(size: int) -> torch.Tensor:
-            return _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device)
-
-    return v1_worker_utils.allocate_kv_cache(
-        kv_cache_config,
-        device,
-        layout,
-        kernel_block_sizes,
-        allocate=allocate,
-    )
+def make_aligned_kv_cache_allocator(device: torch.device) -> Callable[[int], torch.Tensor]:
+    """Return an upstream ``init_kv_cache(..., allocate=...)`` callback for Ascend."""
+    return lambda size: _allocate_int8_cache_tensor(size, KV_CACHE_BUFFER_ALIGNMENT, device)
 
 
 _BUILD_ATTN_METADATA_MODULE = _speculator

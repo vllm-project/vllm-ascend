@@ -28,7 +28,7 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5SparseSummaryCacheLayer,
     AscendStep5SWABackend,
 )
-from vllm_ascend.patch.worker import patch_bind_kv_cache
+from vllm_ascend.patch.worker import patch_attn_utils
 
 with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
     from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
@@ -274,7 +274,7 @@ def test_step5_blnhc_views_bind_to_upstream_ring_and_summary_layers(monkeypatch)
 def test_blnhc_rejects_kvpp(monkeypatch):
     config, _, _, layers = _plan_and_allocate(monkeypatch)
     vllm_config = _vllm_config(layout=KVCacheLayout.BLNHC)
-    monkeypatch.setattr(patch_bind_kv_cache, "get_kvpp_allocation_plan", lambda _: object())
+    monkeypatch.setattr(patch_attn_utils, "get_kvpp_allocation_plan", lambda _: object())
     with pytest.raises(ValueError, match="KVPP"):
         allocate_and_bind_kv_caches(
             config, torch.device("cpu"), KVCacheLayout.BLNHC, [BLOCK] * len(config.kv_cache_groups), layers, vllm_config

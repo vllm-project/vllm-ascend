@@ -81,8 +81,8 @@ from vllm_ascend.models.deepseek_v4 import compressor as deepseek_v4_compressor
 from vllm_ascend.models.deepseek_v4 import indexer as deepseek_v4_indexer
 from vllm_ascend.models.deepseek_v4 import model as deepseek_v4_model
 from vllm_ascend.models.deepseek_v4.cache_config import place_deepseek_v4_cache
-from vllm_ascend.patch.worker import patch_bind_kv_cache
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers, bind_kv_caches
+from vllm_ascend.patch.worker import patch_attn_utils
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes, resolve_bound_kv_caches
 from vllm_ascend.worker.v2 import attn_utils
@@ -315,7 +315,6 @@ def test_main_allocator_attention_layout(
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
     from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager
-    from vllm_ascend.patch.worker import patch_attn_utils
 
     name = "model.layers.0.self_attn.attn"
     indexer_name = "model.layers.0.self_attn.indexer.k_cache"
@@ -1587,10 +1586,8 @@ def test_mrv2_initializes_dsv4_cache_only_layer(
         ],
     )
     # Exercise the unified allocator and backend runtime views through
-    # upstream init_kv_cache, including bind_kv_caches and connector resolution.
-    monkeypatch.setattr(upstream_attn_utils, "allocate_kv_cache", attn_utils.allocate_kv_cache_ascend)
-    monkeypatch.setattr(upstream_attn_utils, "bind_kv_caches", bind_kv_caches)
-    kv_caches = upstream_attn_utils.init_kv_cache(
+    # Ascend's init_kv_cache_ascend entry point and connector resolution.
+    kv_caches = patch_attn_utils.init_kv_cache_ascend(
         forward_context={layer_name: cache_layer},
         kv_cache_config=kv_cache_config,
         device=torch.device("cpu"),
@@ -2427,6 +2424,7 @@ def test_build_attn_metadata_propagates_prefill_and_pcp_context(for_cudagraph_ca
     ids=["sfa-bf16", "sfa-c8", "dense-mla-component-major", "dense-mla-token-interleaved"],
 )
 def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_cache_layout):
+    from vllm.v1.worker import utils as upstream_worker_utils
     from vllm.v1.worker.gpu import model_runner as upstream_model_runner
 
     from tests.ut.kvpp_utils import (
@@ -2437,12 +2435,9 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
         make_layer_cache_configs,
     )
     from vllm_ascend.core import kv_cache_placement
-    from vllm_ascend.patch.worker import patch_attn_utils
 
     dense_mla = mla_cache_layout is not None
     config, specs, layers = make_attention_cache_case(packed, mla_cache_layout=mla_cache_layout)
-    # The KVPP fixture uses two-token pages to check byte placement only.
-    monkeypatch.setattr(patch_bind_kv_cache, "select_common_block_size", lambda size, backends, specs, **kwargs: size)
     monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: config)
     plan = kv_cache_placement.create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), kvpp_rank=1)
     worker_config = kv_cache_placement.apply_kvpp_kv_cache_plan(make_cache_config(specs), plan)
@@ -2452,7 +2447,7 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
     assert upstream_model_runner.init_kv_cache is patch_attn_utils.init_kv_cache_ascend
     assert upstream_attn_utils.init_kv_cache is patch_attn_utils.init_kv_cache_ascend
-    assert upstream_attn_utils.allocate_kv_cache is patch_attn_utils.allocate_kv_cache_ascend
+    assert upstream_attn_utils.allocate_kv_cache is upstream_worker_utils.allocate_kv_cache
     assert upstream_attn_utils.bind_kv_caches is patch_attn_utils.bind_kv_caches
     assert upstream_attn_utils.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
     raw_caches = upstream_model_runner.init_kv_cache(
@@ -3568,27 +3563,13 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: vllm_config)
     monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
 
-    # Without pre-resolved attn_groups, bind_kv_caches negotiates each layer's kernel size.
-    select = MagicMock(wraps=patch_bind_kv_cache.select_common_block_size)
-    monkeypatch.setattr(patch_bind_kv_cache, "select_common_block_size", select)
     common_sizes = [manager_block_size]
-    _, caches = allocate_and_bind_kv_caches(
-        config, torch.device("cpu"), KVCacheLayout.LBNHC, common_sizes, layers, vllm_config
-    )
-    assert common_sizes == [manager_block_size]
-    assert select.call_count == len(names)
-
-    # With pre-resolved attn_groups carrying per-backend kernel_block_size, bind_kv_caches
-    # honors them directly without re-running select_common_block_size.
+    # Pre-resolved attn_groups carry each backend's exact kernel_block_size,
+    # and bind_kv_caches honors them directly.
     resolved_groups = [
         AttentionGroup(AscendAttentionBackend, names[:2], spec, 0, kernel_block_size=128),
         AttentionGroup(LargerPageBackend, names[2:], spec, 0, kernel_block_size=512),
     ]
-    monkeypatch.setattr(
-        patch_bind_kv_cache,
-        "select_common_block_size",
-        MagicMock(side_effect=AssertionError("bind_kv_caches reselected")),
-    )
     _, resolved_caches = allocate_and_bind_kv_caches(
         config,
         torch.device("cpu"),
@@ -3598,25 +3579,25 @@ def test_main_allocator_preserves_each_backend_kernel_size(monkeypatch):
         vllm_config,
         attn_groups=resolved_groups,
     )
+    assert common_sizes == [manager_block_size]
 
-    for candidate in (caches, resolved_caches):
-        for group in resolved_groups:
-            kernel_size = group.kernel_block_size
-            assert kernel_size is not None
-            factor = manager_block_size // kernel_size
-            group.kernel_block_offsets = torch.arange(factor, dtype=torch.int32)
-            group.kernel_block_table = torch.empty((1, 1, factor), dtype=torch.int32)
-            table = group.map_to_kernel_block_table(torch.tensor([[2]], dtype=torch.int32))
-            for name in group.layer_names:
-                for cache in candidate[name]:
-                    assert cache.shape == (num_blocks * factor, kernel_size, 1, spec.head_size)
-                    for position in (0, 127, 512, manager_block_size - 1):
-                        slot = 2 * manager_block_size + position
-                        written = cache[slot // kernel_size, slot % kernel_size, 0]
-                        written.fill_(position + 1)
-                        read = cache[table[0, position // kernel_size], position % kernel_size, 0]
-                        assert written.data_ptr() == read.data_ptr()
-                        assert torch.all(read == position + 1)
+    for group in resolved_groups:
+        kernel_size = group.kernel_block_size
+        assert kernel_size is not None
+        factor = manager_block_size // kernel_size
+        group.kernel_block_offsets = torch.arange(factor, dtype=torch.int32)
+        group.kernel_block_table = torch.empty((1, 1, factor), dtype=torch.int32)
+        table = group.map_to_kernel_block_table(torch.tensor([[2]], dtype=torch.int32))
+        for name in group.layer_names:
+            for cache in resolved_caches[name]:
+                assert cache.shape == (num_blocks * factor, kernel_size, 1, spec.head_size)
+                for position in (0, 127, 512, manager_block_size - 1):
+                    slot = 2 * manager_block_size + position
+                    written = cache[slot // kernel_size, slot % kernel_size, 0]
+                    written.fill_(position + 1)
+                    read = cache[table[0, position // kernel_size], position % kernel_size, 0]
+                    assert written.data_ptr() == read.data_ptr()
+                    assert torch.all(read == position + 1)
 
 
 @pytest.mark.parametrize("pcp_size", [1, 2])
@@ -4288,14 +4269,15 @@ def test_bind_kv_caches_mamba_base_upstream_and_resolve_bound_kv_caches():
         compilation_config=SimpleNamespace(static_forward_context=forward_context),
     )
 
-    raw_caches = attn_utils.allocate_kv_cache_ascend(
+    raw_caches = patch_attn_utils.init_kv_cache_ascend(
+        forward_context,
         config,
         torch.device("cpu"),
-        KVCacheLayout.LBNHC,
         [128, 128],
+        vllm_config,
+        attn_groups=groups,
         allocate=lambda _size: backing,
     )
-    bind_kv_caches(raw_caches, forward_context, config, vllm_config, attn_groups=groups)
 
     # MambaBase.bind_kv_cache natively calls MambaSpec.split_states on the upstream tensor.
     conv, ssm = mamba_layer.kv_cache

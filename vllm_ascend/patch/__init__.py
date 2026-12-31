@@ -786,27 +786,25 @@
 #       Remove this patch once upstream supports per-AttentionGroup kernel
 #       block size selection natively.
 #
-#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`,
+#   4. `vllm.v1.worker.gpu.attn_utils.bind_kv_caches`,
 #      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`,
 #      `vllm.v1.worker.gpu.attn_utils.init_kv_cache`,
 #      `vllm.v1.worker.gpu.model_runner.init_kv_cache`
 #    Why:
 #       Ascend requires 2 MiB base alignment on the KV slab when KV transfer is
-#       enabled, materializes backend-specific runtime component views (e.g.
-#       (k, v), PA_NZ, MLA NoPE/RoPE, indexer K/scale) during binding while
-#       preserving upstream KVCacheViews and upstream Mamba/CircularBuffer binding,
-#       and keeps opt-in sparse KV offload (host-resident main KV + device
-#       indexers/drafts) isolated as a special case on `init_kv_cache`.
+#       enabled (passed via upstream `init_kv_cache(..., allocate=...)`),
+#       materializes backend-specific runtime component views (e.g. (k, v),
+#       PA_NZ, MLA NoPE/RoPE, indexer K/scale) during binding while preserving
+#       upstream KVCacheViews and upstream Mamba/CircularBuffer binding, and
+#       keeps opt-in sparse KV offload isolated as a special case on
+#       `init_kv_cache`.
 #    How:
-#       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_ascend`,
+#       Rebind `init_kv_cache` to
+#       `vllm_ascend.patch.worker.patch_attn_utils.init_kv_cache_ascend`,
 #       `bind_kv_caches` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_caches`,
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_caches`, and
 #       `bind_kv_cache_to_layers` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`,
-#       and `init_kv_cache` to
-#       `vllm_ascend.patch.worker.patch_attn_utils.init_kv_cache_ascend`.
+#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/51718
 #       https://github.com/vllm-project/vllm/pull/53781

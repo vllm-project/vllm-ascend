@@ -11,9 +11,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
-from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_caches
+from vllm_ascend.patch.worker.patch_attn_utils import init_kv_cache_ascend
 from vllm_ascend.worker.utils import resolve_bound_kv_caches
-from vllm_ascend.worker.v2.attn_utils import allocate_kv_cache_ascend
 
 
 def ensure_test_layer_bind(layer: Any, spec: Any) -> Any:
@@ -37,7 +36,7 @@ def allocate_and_bind_kv_caches(
     *,
     allocate: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Run Ascend's production allocate_kv_cache_ascend + bind_kv_caches path.
+    """Run Ascend's production init_kv_cache_ascend path (allocate + bind).
 
     Returns ``(raw_kv_caches, bound_kv_caches)`` where ``raw_kv_caches`` is the
     upstream ``KVCacheViews`` (or dict on v0.36.0) and ``bound_kv_caches`` maps
@@ -62,6 +61,7 @@ def allocate_and_bind_kv_caches(
         )
         layout_ctx: Any = nullcontext()
         ctx_patch: Any = nullcontext()
+        attn_ctx: Any = nullcontext()
     else:
         cache_config = getattr(vllm_config, "cache_config", None)
         if cache_config is None:
@@ -78,15 +78,25 @@ def allocate_and_bind_kv_caches(
             ctx_patch = nullcontext()
         else:
             ctx_patch = patch.object(comp_config, "static_forward_context", forward_context, create=True)
+        attn_config = getattr(vllm_config, "attention_config", None)
+        if attn_config is None:
+            attn_ctx = patch.object(
+                vllm_config, "attention_config", SimpleNamespace(hisparse_config=None), create=True
+            )
+        elif not hasattr(attn_config, "hisparse_config"):
+            attn_ctx = patch.object(attn_config, "hisparse_config", None, create=True)
+        else:
+            attn_ctx = nullcontext()
 
-    with layout_ctx, ctx_patch:
-        raw_caches = allocate_kv_cache_ascend(
+    with layout_ctx, ctx_patch, attn_ctx:
+        raw_caches = init_kv_cache_ascend(
+            forward_context,
             kv_cache_config,
             device,
-            layout,
             kernel_block_sizes,
+            vllm_config,
+            attn_groups=attn_groups,
             allocate=allocate,
         )
-        bind_kv_caches(raw_caches, forward_context, kv_cache_config, vllm_config, attn_groups)
         bound_caches = resolve_bound_kv_caches(raw_caches, vllm_config, kv_cache_config)
     return raw_caches, bound_caches

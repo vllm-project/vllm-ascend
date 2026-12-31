@@ -2322,6 +2322,7 @@ class DeepseekV41FoldedIndexBackend(_DeepseekV41RoleBackend):
 
 class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
     supports_dcp = False
+    binds_materialized_kv_cache = True
 
     def __init__(
         self,

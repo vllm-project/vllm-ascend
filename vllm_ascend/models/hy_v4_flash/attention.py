@@ -1043,6 +1043,8 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             else None
         )
 
+    binds_materialized_kv_cache = True
+
     def get_attn_backend(self):
         return FlashAttentionBackend
 

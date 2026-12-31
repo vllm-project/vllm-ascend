@@ -10,12 +10,14 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
+from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    get_layerwise_reuse_layout,
+)
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers, bind_kv_caches
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
-from vllm_ascend.worker.v2.attn_utils import (
-    allocate_kv_cache_ascend,
-    get_kv_cache_layer_configs,
-)
+from vllm_ascend.worker.v2 import attn_utils as ascend_attn_utils
+from vllm_ascend.worker.v2.attn_utils import get_kv_cache_layer_configs
 
 
 def _get_ascend_sfa_indexer_backend(self):
@@ -86,8 +88,6 @@ if _VLLM_ATTENTION_IMPL in ALL_ATTENTION_FUNCTIONS:
     ALL_ATTENTION_FUNCTIONS.register(_VLLM_ATTENTION_IMPL, ALL_ATTENTION_FUNCTIONS[_VLLM_ATTENTION_IMPL])
 
 DeepseekV32IndexerCache.get_attn_backend = _get_ascend_sfa_indexer_backend
-# Delegate allocation to upstream vLLM with 2 MiB transfer alignment.
-vllm.v1.worker.gpu.attn_utils.allocate_kv_cache = allocate_kv_cache_ascend
 
 # QSA cache groups can contain backends with different exact page sizes; pass
 # their manager block size through so each AttentionGroup selects its own.
@@ -107,6 +107,30 @@ def _has_sparse_kv_offload_layers(kv_cache_config) -> bool:
     )
 
 
+def _validate_ascend_kv_cache_config(kv_cache_config, layout) -> None:
+    """Fail fast on unsupported Ascend layout/plan combinations before HBM allocation."""
+    if not kv_cache_config.kv_cache_tensors:
+        return
+    if not layout.is_block_compact:
+        raise ValueError(
+            "Unified KV cache requires a block-compact layout (LBNHC, LBHNC, BLNHC, or BLHNC), "
+            f"got {layout.name}."
+        )
+    if layout.is_block_outermost and any(t.layer_stride == 0 for t in kv_cache_config.kv_cache_tensors):
+        raise ValueError("Block-outermost KV cache descriptors require a positive layer_stride.")
+    if layout.is_block_outermost and get_kvpp_allocation_plan(kv_cache_config) is not None:
+        raise ValueError("KVPP does not support block-outermost KV cache layouts.")
+    if get_layerwise_reuse_layout(kv_cache_config) is not None and (
+        not layout.is_layer_compact
+        or any(
+            not getattr(spec, "supports_layerwise_reuse", True)
+            for group in kv_cache_config.kv_cache_groups
+            for spec in get_group_layer_layouts(group).values()
+        )
+    ):
+        raise ValueError("The requested cache layout does not support layerwise cache reuse.")
+
+
 _original_init_kv_cache = vllm.v1.worker.gpu.attn_utils.init_kv_cache
 
 
@@ -122,6 +146,10 @@ def init_kv_cache_ascend(
     attn_groups=(),
     allocate=None,
 ):
+    hisparse_config = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+    if hisparse_config is None and allocate is None:
+        allocate = ascend_attn_utils.make_aligned_kv_cache_allocator(device)
+
     if _has_sparse_kv_offload_layers(kv_cache_config):
         from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
             init_sparse_kv_offload_kv_cache,
@@ -139,6 +167,9 @@ def init_kv_cache_ascend(
             allocate=allocate,
             init_device_kv_cache=_original_init_kv_cache,
         )
+    if hisparse_config is None:
+        _validate_ascend_kv_cache_config(kv_cache_config, vllm_config.cache_config.get_resolved_kv_cache_layout())
+
     return _original_init_kv_cache(
         forward_context,
         kv_cache_config,
@@ -152,8 +183,8 @@ def init_kv_cache_ascend(
     )
 
 
-# Keep sparse KV offload isolated as an opt-in special case on init_kv_cache
-# without complicating allocate_kv_cache_ascend or bind_kv_caches.
+# Pass Ascend's 2 MiB-aligned allocator callback and opt-in sparse KV offload
+# directly through init_kv_cache without patching allocate_kv_cache.
 vllm.v1.worker.gpu.attn_utils.init_kv_cache = init_kv_cache_ascend
 vllm.v1.worker.gpu.model_runner.init_kv_cache = init_kv_cache_ascend
 

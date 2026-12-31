@@ -64,7 +64,7 @@ mapped group dequantization retain separate eligibility gates.
 Mooncake transfers complete packed pages through its unchanged pull path.
 Sliding-window specs retain the token needed for the consumer's final
 prompt replay. Unified single-backing allocation routes `hy_v4_flash` /
-`hy_v4_flash_vl` through `allocate_kv_cache_ascend` and `bind_kv_caches`
+`hy_v4_flash_vl` through `init_kv_cache_ascend` and `bind_kv_caches`
 together with `FlashAttentionBackend.get_runtime_shapes_and_dtypes`,
 requiring a layer-compact, block-compact resolved layout.
 Pool bytes-per-block accounting lives in
