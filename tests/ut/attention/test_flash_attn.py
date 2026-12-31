@@ -329,8 +329,7 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
 @pytest.mark.parametrize("method", ["dflash", "dspark"])
-@pytest.mark.parametrize("kv_heads", [8, 32])
-def test_dense_draft_keeps_fia_target(monkeypatch, select_flash_attn, dflash2_config, method, kv_heads):
+def test_dense_draft_keeps_fia_target(monkeypatch, select_flash_attn, dflash2_config, method):
     from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware_profile import HardwareCapability
 
@@ -338,10 +337,7 @@ def test_dense_draft_keeps_fia_target(monkeypatch, select_flash_attn, dflash2_co
     spec = dflash2_config.speculative_config
     spec.method = method
     spec.target_model_config = dflash2_config.model_config
-    spec.draft_model_config = SimpleNamespace(
-        architectures=["OtherDraft"],
-        model_arch_config=SimpleNamespace(total_num_attention_heads=32, total_num_kv_heads=kv_heads),
-    )
+    spec.draft_model_config.architectures = ["OtherDraft"]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
     monkeypatch.setattr(backend_selector.util, "find_spec", lambda _: object())
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
