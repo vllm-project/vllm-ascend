@@ -15,6 +15,7 @@
 # limitations under the License.
 
 import vllm.v1.engine.core as _engine_core_mod
+from vllm.plugins import load_general_plugins
 from vllm.v1.engine.core import EngineCoreProc
 
 from vllm_ascend.ascend_config import init_ascend_config
@@ -38,6 +39,10 @@ def _patch_dp_engine_core_proc(vllm_config, dp_rank: int):
 
 
 def _run_engine_core_patch_func(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+    # Native EngineCore loads these plugins in __init__, after this wrapper.
+    # Ascend config validation may already resolve model capabilities here;
+    # populate the same registry first. The native loader is process-idempotent.
+    load_general_plugins()
     vllm_config = kwargs.get("vllm_config")
     init_ascend_config(vllm_config)
 

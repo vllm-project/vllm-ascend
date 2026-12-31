@@ -25,6 +25,7 @@ import vllm.v1.worker.gpu.spec_decode.dflash.speculator as speculator_module
 import vllm.v1.worker.gpu.spec_decode.dflash2.speculator as speculator2_module
 from vllm.config import ParallelConfig
 
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import is_replicated_draft_model_tag
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
@@ -81,6 +82,14 @@ _original_cached_get_attn_backend = selector_module._cached_get_attn_backend
 def _cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs):
     if attn_selector_config.use_pcp and is_replicated_draft_model_tag():
         attn_selector_config = attn_selector_config._replace(use_pcp=False)
+    # TODO(vllm-project/vllm#71940): Remove this tree-only cache bypass once
+    # upstream keys role-dependent backend selection by the model loader tag.
+    # Selection runs during model initialization, not the decode hot path.
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    if config is not None and tree_spec_enabled(config):
+        return _original_cached_get_attn_backend.__wrapped__(backend, attn_selector_config, *args, **kwargs)
     return _original_cached_get_attn_backend(backend, attn_selector_config, *args, **kwargs)
 
 

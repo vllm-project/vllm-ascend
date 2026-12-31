@@ -56,6 +56,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
     MooncakeKVConnectorStats,
     MooncakePromMetrics,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import is_kv_transfer_group
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import MooncakeKVCacheMixin
 
 if TYPE_CHECKING:
@@ -140,7 +141,11 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
         if params is not None and params.get("do_virtual", False):
             return ()
         # Real P/D transfers restore every transfer group.
-        return self._kv_cache_config.transfer_group_ids
+        groups = getattr(self._kv_cache_config, "kv_cache_groups", None)
+        if groups is None:
+            # Older connector adapters expose only the resolved transfer IDs.
+            return self._kv_cache_config.transfer_group_ids
+        return tuple(index for index, group in enumerate(groups) if is_kv_transfer_group(group))
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
@@ -169,7 +174,9 @@ class MooncakeBaseConnector(MooncakeKVCacheMixin, KVConnectorBase_V1, SupportsHM
                 "do_virtual": True,
                 # Pull metadata requires a block table and peer fields even for
                 # virtual receives. The worker completes them before any lookup.
-                "remote_block_ids": tuple([0] for _ in self.kv_cache_config.kv_cache_groups),
+                "remote_block_ids": tuple(
+                    [0] if is_kv_transfer_group(group) else [] for group in self.kv_cache_config.kv_cache_groups
+                ),
                 "remote_engine_id": self.engine_id,
                 "remote_request_id": request.request_id,
                 "remote_num_prompt_tokens": request.num_prompt_tokens,

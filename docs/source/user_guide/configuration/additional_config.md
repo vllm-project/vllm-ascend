@@ -36,6 +36,7 @@ The following table lists additional configuration options available in vLLM Asc
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
+| `dflash_aux_config` | dict | `{"enabled": false}` | Explicit Qwen4 PD auxiliary-tail capture/import using a same-host shared directory; independent of P's MTP outputs. See below. |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
@@ -613,6 +614,223 @@ requires more target KV and recurrent state storage. Use
 `"tree_spec_config": {}` to match the node count to the draft depth (15).
 Omit the entire `tree_spec_config` key to disable MegaTree.
 
+| Tree option | Type and default | Behavior |
+| --- | --- | --- |
+| `qsa_chain_segments` | `"off"`, `"validate"`, or `"enabled"`; default `"off"` | Experimental eager DFlash QSA chain transactions on explicitly supported target states. |
+| `qsa_canonical_no_journal` | `"off"`, `"validate"`, or `"enabled"`; default `"off"` | Experimental native-linear QSA cache policy only when every actual local request is a canonical chain. |
+
+The chain candidate reuses the existing sparse indexer, compression and GBSA
+for ancestor-chain segments. It copies the small runtime parent matrix to the
+host once per target forward and shares the resulting plan across QSA layers.
+It requires unique physical cache writes within each segment; unsupported
+layouts or mixed ordinary/tree batches retain the general-tree reference.
+The default leaves the existing execution path unchanged.
+
+Use `"qsa_chain_segments":"validate"` only in a bounded correctness window.
+It runs the general-tree reference and candidate on the same layer inputs,
+compares every node's cache snapshot bitwise, and compares attention/gate
+outputs with `atol=0.01, rtol=0.01`. Validation records and the first mismatch
+are emitted as `QSA_CHAIN_VALIDATION` log records; a mismatch fails the request.
+Unsupported batches are recorded as fallbacks, not successful validation.
+This mode performs extra computation, snapshots and synchronization and must
+not be used for performance measurements. `"enabled"` selects the candidate
+without the double computation; it still contains conservative safety guards
+and requires independent device correctness and performance evidence.
+
+The separate canonical candidate keeps the same sparse indexer/compression/GBSA
+and explicit tree-metadata connector behavior, but leaves rejected future rows
+physically present, as ordinary linear speculation does. Accepted lengths,
+causal visibility and the native sufficiently sized raw ring prevent those
+rows from becoming visible before they are overwritten. It does not bypass
+GDN/PLE transactions, change the tree, or change sampling. Mixed or branched
+batches retain the configured chain/general transaction.
+
+Canonical `validate` uses a separate contract: per-query outputs are compared
+first, then accepted main rows, legally completed compressed groups, and all
+raw/RoPE rows needed by the next open compression group are compared bitwise
+at commit. It deliberately does not require invisible future rows to match a
+physically rolled-back cache. `QSA_CANONICAL_VALIDATION` status
+`outputs_passed_pending_commit` is not a complete pass; only `passed` at the
+`accepted_visible_state` phase completes that validation step. This does not
+relax the per-node snapshot checks of `qsa_chain_segments="validate"`.
+
+For experimental target-tree GDN preprocessing, set
+`tree_spec_config.gdn_fused_preprocessing` (boolean, default `false`) to `true`.
+It retains Q/K normalization, sigmoid beta and decay-gate intermediates in FP32
+inside the tree recurrence. It requires BF16 QKV, FP32 recurrent state/constants,
+128-wide heads and explicit target-state fused-GDN capability. Both MTP and
+DFlash2 use the same target-only option; ordinary native fusion is unchanged.
+`tree_spec_config.gdn_norm_epsilon` is a positive finite float (default `1e-6`)
+passed explicitly to the candidate normalization. This value is an experimental
+assumption; the native fused Python ABI does not expose its epsilon. Numerical
+agreement on a bounded operator matrix does not establish exact native parity or
+whole-model correctness. Leave the option disabled to retain prior tree behavior.
+
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
+
+### Qwen4 MTP terminal trees
+
+Experimental BF16 Qwen4 targets can reuse their own MTP weights to propose a
+terminal-fork tree on Model Runner V2. No separate DFlash checkpoint is required.
+The MTP depth is the number of sequential draft steps; the tree budget is the
+number of non-root candidates verified by the target. They are independent.
+
+For one MTP step and two terminal candidates, add:
+
+```bash
+--enforce-eager \
+--speculative-config '{"method":"mtp","num_speculative_tokens":1,"enforce_eager":true,"use_local_argmax_reduction":false,"draft_sample_method":"greedy"}' \
+--additional-config '{"tree_spec_config":{"budget":2}}'
+```
+
+The target verifies the root and two distinct children in this example. The
+retained greedy child and additional terminal candidates share the same MTP
+forward. Accepted GDN, PLE and QSA state follows the selected ancestry rather
+than the flattened candidate order. Omitting `tree_spec_config` retains
+ordinary chain MTP.
+
+| Setting | Type and default | Constraint |
+| --- | --- | --- |
+| `tree_spec_config.budget` | Integer or `null`; default `null` uses the MTP depth | From 1 to 128 and at least the MTP depth |
+| `tree_spec_config.gdn_fused_preprocessing` | Boolean; default `false` | Experimental FP32 GDN preprocessing described above |
+| `tree_spec_config.gdn_norm_epsilon` | Float; default `1e-6` | Positive and finite; relevant when GDN preprocessing is enabled |
+| `tree_spec_config.ple_fused_convolution` | Boolean; default `false` | Experimental fused PLE path described below |
+| `tree_spec_config.qsa_strided_row_copy` | Strict boolean; default `false` | Experimental strided gather/scatter for target-owned QSA tree journals; requires explicit target state support and eager execution |
+
+The target must explicitly support MTP tree state, BF16 and eager execution.
+The draft must use fixed-depth greedy proposals and full vocabulary logits.
+Target PP, PCP and DCP must be one; graph capture and early-exit or adaptive
+draft depths are rejected. Prefix caching requires the target's explicit tree
+APC capability. Asymmetric Mooncake PD additionally needs matching raw-ring
+capacities and the
+[canonical convolution-history contract](../feature_guide/qwen4_canonical_conv_history.md).
+Keep the producer's ordinary MTP configuration independent of the decoder tree.
+
+This feature remains experimental. Short fixed-output smoke tests do not
+establish complete-answer quality, and acceptance statistics alone do not
+establish a throughput or TPOT improvement. Validate quality and the complete
+workload on the intended hardware before deployment.
+
+## Qwen4 raw indexer rings in asymmetric PD
+
+Qwen4's raw QSA indexer is a request-local circular cache. Its native capacity
+is a power of two large enough for the compression group plus all target
+verification rows. A target-only prefill producer and a speculative decode
+consumer can therefore require different capacities even with the same
+`--block-size`. Whole-page PD transfer requires both peers to use the same
+physical capacity and layout; removing the connector's size guard is unsafe.
+
+On verified native QSA versions, set an explicit typed capacity contract on
+**both** peers without enabling speculation on the producer:
+
+```json
+{
+  "qsa_raw_cache_config": {
+    "capacities_by_ratio": {"4": 16, "128": 256}
+  }
+}
+```
+
+The mapping keys are compression ratios. Values are strict positive integer
+powers of two and must be at least the native capacity required by the current
+verification budget. Boolean, floating-point, and string capacity values are
+rejected. The example covers compression ratios 4 and 128 with verification
+budgets up to 7; a larger tree budget may require larger values.
+
+For a conservative common floor, use
+`"qsa_raw_cache_config": {"minimum_capacity": 256}`. The actual capacity is
+`max(native_required, minimum_capacity)` for ratios without an explicit entry.
+A floor does not shrink larger native requirements; operators must still choose
+a sufficient common contract on both peers. Explicit entries below the floor
+or below the native requirement fail validation. Missing configuration preserves
+the native behavior.
+
+The setting changes real ring allocation, block alignment, metadata and modulo
+slot mapping together. It does not change draft depth, enable a proposer on P,
+or reinterpret a smaller remote page as a larger local page. The existing PD
+size guard remains active for all transfers. Native QSA block-alignment support
+is required; older QSA implementations reject an explicit override.
+
+Changing capacity changes cache layout. Restart both peers with the matching
+contract and rebuild caches; do not reuse cached pages or persisted APC objects
+created with a different ring capacity. The reservation increases raw-ring memory
+and can affect attention block-size alignment; measure these effects separately
+from speculative decoding benefits.
+
+## DFlash PD auxiliary tails
+
+`dflash_aux_config` is an explicit opt-in for independent target auxiliary
+features, including a producer whose speculator remains MTP. Existing MTP aux
+outputs cannot describe a separately trained DFlash feature schema. The default
+does not capture, write or import these objects.
+
+Both roles must use the same `source` (`hc_mean` or `hc_mix`), resolved positive
+`layer_ids`, `hidden_size`, `window` (1–2048), `namespace`, and absolute
+`shared_directory` visible inside both containers. `timeout_s` is the positive
+finite native object-store read/write deadline (default 60). For example:
+
+```json
+{"dflash_aux_config":{"enabled":true,"source":"hc_mix","layer_ids":[20,24,28,32,36],"hidden_size":2048,"window":2048,"namespace":"qwen4-dflash","shared_directory":"/shared/dflash-aux","timeout_s":60}}
+```
+
+Indices are already resolved model capture indices, not unchecked checkpoint
+layer numbers. Select the source required by the draft checkpoint; `hc_mix` and
+`hc_mean` are different features. This path currently requires Mooncake pull,
+an eager producer capture implementation and the matching consumer importer.
+It is a development integration until end-to-end hardware validation is complete.
+
+P bounds local APC reuse at a legal checkpoint before the required tail so the
+tail is recomputed; upstream also disables external KV reads for this bounded
+request. This retains reuse of the earlier prefix. P's returned descriptor is
+only a locator bound to its request incarnation. D validates the manifest and
+every native BF16 object before projection, then waits for the device event
+before using the private draft bank. Serialization callbacks are not ACKs.
+Only aux-enabled Qwen4 DFlash draft groups use native
+`rebuilt_by_replay=True` to disable local draft-prefix sharing and retain at
+least one extra token so the complete `[E-window,E)` history has writable
+private slots. Target APC and ordinary MTP policies are preserved. Partial-tail
+copy-on-write alone does not make the entire imported history exclusive.
+
+The shared directory holds immutable request-incarnation objects; deployment
+owners must retain objects until all readers finish and clean up expired data.
+
+## Experimental fused target-tree PLE convolution
+
+`tree_spec_config.ple_fused_convolution` is a strict boolean, default `false`.
+For supported eager BF16 MTP or DFlash2 target trees, opting in replaces only the PLE tree output
+calculation with the separate single-launch candidate. Existing history gathering
+and APC/accepted-path commit remain unchanged. With an outer residual, the
+operator includes both residual additions; callers do not add them a second time.
+Without an outer residual it returns activated convolution, preserving prior
+transaction semantics. Other rows continue through the existing dispatcher.
+
+The candidate supports positive BNC, BF16 inputs/history/weights, integer parents,
+kernel sizes2..4 and dilation1..3. Unsupported static kernel/dilation settings
+are rejected at tree initialization, and the operator rejects unsupported runtime
+shape/dtype/device combinations. No silent Torch fallback is used when enabled.
+This caller option is preparation for validation: the kernel's complete planned
+validation and whole-model lifecycle/performance checks must finish before use.
+Default-off requests keep the existing Torch tree path.
+
+The target model state must explicitly advertise the corresponding
+`supports_fused_tree_ple` or `supports_fused_tree_gdn` capability. These options
+are independent of whether the proposer is MTP or DFlash2; general DFlash tree,
+APC and eager-execution requirements still apply. Qwen4 provides the capability,
+but standalone MTP-operator evidence does not establish DFlash model accuracy or
+PD auxiliary-tail coverage. Missing auxiliary objects, incomplete spans, private
+slot violations and incomplete device events remain errors.
+
+`tree_spec_config.qsa_strided_row_copy=true` selects the existing strided row-copy
+wrappers for QSA main KV, raw key, raw RoPE-position and compressed-indexer
+journals, for both general DFlash2 trees and terminal MTP trees. It is independent
+of `gdn_batched_apc_linearization` and does not require MTP. The current supporting
+target state is Ascend Qwen4Exp. Unsupported device, dtype, layout or overlapping
+storage declines dispatch and retains the original journal copy; kernel launch
+errors propagate. In particular, integer RoPE-position caches use the reference
+path because the kernel supports BF16/FP32 cache bits only. Tree transactions
+remain eager-only. This option changes no acceptance or target verification
+semantics. Default `false` preserves reference copies; enable it only for
+controlled device correctness and performance comparisons, since fewer copy
+calls alone do not prove a speedup.

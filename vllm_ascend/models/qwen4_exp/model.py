@@ -260,7 +260,9 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
     # the layer in the static forward context.
     if vllm_config.parallel_config.prefill_context_parallel_size > 1:
         return AscendPCPPLELayer(config, vllm_config=vllm_config, **kwargs)
-    if getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
+    from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+
+    if tree_spec_enabled(vllm_config) or getattr(getattr(vllm_config, "cache_config", None), "use_replayssm", False):
         return AscendPLELayer(config, vllm_config=vllm_config, **kwargs)
     return Qwen4ExpPLELayer(config, vllm_config=vllm_config, **kwargs)
 
@@ -295,6 +297,12 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        self._dflash_aux_capture_supported = (
+            vllm_config.model_config.enforce_eager
+            and parallel.tensor_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+        )
         use_pcp = parallel.prefill_context_parallel_size > 1
         head_parallel_group = None
         if use_pcp:
@@ -317,6 +325,20 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         with share_target_topk_buffers(self._share_qsa_topk_buffers):
             super().__init__(vllm_config=with_qwen_moe_quantization(vllm_config), prefix=prefix)
         self._head_parallel_group = head_parallel_group
+        self._dflash_aux_schema = None
+        self._dflash_aux_row_slices = ()
+        self._dflash_aux_completed = None
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        aux_config = getattr(get_ascend_config(), "dflash_aux_config", None)
+        transfer = vllm_config.kv_transfer_config
+        if aux_config is not None and aux_config.enabled and transfer is not None and transfer.is_kv_producer:
+            from .dflash_aux import configure_aux_relay
+
+            if not self._dflash_aux_capture_supported:
+                raise ValueError("DFlash producer auxiliary capture requires eager TP1/PCP1/DCP1")
+            self._dflash_aux_schema = aux_config.schema()
+            configure_aux_relay(self, self._dflash_aux_schema)
         if vllm_version_is("0.36.0"):
             # v0.36.0 has no aux tap API; resolve the DFlash2/DSpark source so
             # the local forward can capture the requested HC state.
@@ -348,6 +370,19 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(filter_skipped_qsa_scales(self.layers, weights))
+
+    def capture_dflash_aux(self, schema, row_slices):
+        """Capture independent DFlash taps without replacing P's MTP output.
+
+        The worker must enter this request-scoped context around forward and
+        relay the stage snapshots through the aux connector before marking
+        DFlash context ready. Merely configuring a schema enables no capture.
+        """
+        from .dflash_aux import DFlashAuxCapture
+
+        if not self._dflash_aux_capture_supported:
+            raise ValueError("Qwen4 independent DFlash aux capture requires eager TP1/PCP1/DCP1")
+        return DFlashAuxCapture(self, schema, row_slices)
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)
@@ -383,6 +418,10 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         return super()._apply(convert, recurse=recurse)
 
     def mono_forward(self, *args, **kwargs):
+        if self._dflash_aux_schema is not None:
+            # Independent hooks must observe each decoder; the monokernel
+            # bypasses those module calls, even when the runner is eager.
+            return None
         if vllm_version_is("0.36.0") and self.aux_hidden_state_layers:
             # The monokernel step skips the stock forward, which carries the
             # v0.36.0 aux taps, so fall back to it whenever they are requested.
@@ -390,6 +429,50 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         return super().mono_forward(*args, **kwargs)
 
     def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        schema = self._dflash_aux_schema
+        if schema is None:
+            return self._forward_impl(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+        from contextlib import nullcontext
+
+        from .dflash_aux import finish_aux_relay
+
+        row_slices = self._dflash_aux_row_slices
+        self._dflash_aux_completed = None
+        context = self.capture_dflash_aux(schema, row_slices) if row_slices else nullcontext(None)
+        try:
+            with context as capture:
+                output = self._forward_impl(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+            taps = capture.require_local_taps() if capture is not None else {}
+            num_rows = sum(part.stop - part.start for part in row_slices)
+            hidden = (
+                output["hidden_states"]
+                if isinstance(output, IntermediateTensors)
+                else (output[0] if isinstance(output, tuple) else output)
+            )
+            output, taps = finish_aux_relay(
+                self,
+                schema,
+                taps,
+                intermediate_tensors,
+                output,
+                num_rows,
+                dtype=hidden.dtype,
+                device=positions.device,
+            )
+            if self.end_layer == self.config.num_hidden_layers:
+                self._dflash_aux_completed = taps
+            return output
+        finally:
+            self._dflash_aux_row_slices = ()
+
+    def _forward_impl(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,

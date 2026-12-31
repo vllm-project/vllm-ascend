@@ -267,8 +267,16 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
-        shared_groups = _get_shared_backing_groups(vllm_config, kv_cache_spec)
-        if shared_groups is not None:
+        from vllm_ascend.ascend_config import get_dflash_aux_config
+        from vllm_ascend.models.qwen4_exp.draft_cache import get_qwen4_target_and_draft_groups
+
+        separated_groups = get_qwen4_target_and_draft_groups(
+            vllm_config, kv_cache_spec, self._get_native_groups, aux_config=get_dflash_aux_config(vllm_config)
+        )
+        shared_groups = None if separated_groups is not None else _get_shared_backing_groups(vllm_config, kv_cache_spec)
+        if separated_groups is not None:
+            groups = separated_groups
+        elif shared_groups is not None:
             groups = shared_groups
         else:
             groups = self._get_native_groups(vllm_config, kv_cache_spec)

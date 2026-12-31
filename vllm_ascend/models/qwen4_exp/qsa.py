@@ -729,6 +729,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
         raw_index_qk: torch.Tensor | None = None,
+        metadata_override: tuple[Any, Any] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Run separate Ascend preparation with main's packed-input ABI."""
         del attn, qkv, slot_mapping, gate_out
@@ -748,6 +749,7 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             projected_index_key=projected_index_key,
             indexer_pcp_payload=indexer_pcp_payload,
             raw_index_qk=raw_index_qk,
+            metadata_override=metadata_override,
         )
         if topk is not None:
             for _, select in topk:
@@ -830,9 +832,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
         projected_index_key: torch.Tensor | None = None,
         indexer_pcp_payload: torch.Tensor | None = None,
         raw_index_qk: torch.Tensor | None = None,
+        metadata_override: tuple[Any, Any] | None = None,
     ) -> tuple[torch.Tensor, DCPTopK | None]:
         """Defer DCP selection so each main KV gather can overlap its top-k work."""
-        metadata = self._metadata()
+        metadata = self._metadata() if metadata_override is None else metadata_override
         if metadata is None:
             if out is not None:
                 if not self.skip_topk:
@@ -2180,10 +2183,23 @@ class _QSAIndexerCacheBinding:
 
 
 class AscendQSARawKeyCache(_QSAIndexerCacheBinding, QSARawKeyCache):
+    if hasattr(QSARawKeyCache, "get_block_size_alignment"):
+
+        def get_block_size_alignment(self, vllm_config) -> int:
+            from .pd_cache_config import get_qsa_raw_cache_config
+
+            native = super().get_block_size_alignment(vllm_config)
+            return get_qsa_raw_cache_config(vllm_config).resolve(self.compress_ratio, native)
+
     def get_kv_cache_config(self, vllm_config):
         # Newer planners already include the ring in block-size alignment.
         if hasattr(self, "get_block_size_alignment"):
             return super().get_kv_cache_config(vllm_config)
+        from .pd_cache_config import get_qsa_raw_cache_config
+
+        configured = get_qsa_raw_cache_config(vllm_config)
+        if configured.minimum_capacity is not None or configured.capacities_by_ratio:
+            raise ValueError("QSA PD raw capacity overrides require the native QSA block-alignment API")
         span = self.compress_ratio + vllm_config.num_speculative_tokens
         capacity = round_up(span, self.compress_ratio)
         block_size = self.cache_config.block_size
@@ -2424,6 +2440,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
     """Qwen4Exp QSA owner for floating-point, MX and INT8 caches."""
 
     supports_dcp = True
+    supports_qsa_terminal_fork = True
+    supports_mtp_tree = True
+    supports_dflash_tree = True
+    supports_qsa_tree_graph = False
     hisparse_cache: "HiSparseCacheHandle | None" = None
     qkv_proj: nn.Module
 
@@ -2604,6 +2624,68 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self.qkv_proj = AscendQwen4ExpQSAQKVIndexerLinear(self.qkv_proj, self.index_qk_size)
             del self.indexer.index_qk_proj
             self.fuse_indexer_projection = True
+
+    def prepare_tree_step(self, batch: Any) -> None:
+        """Bind the target's method-specific cache transaction for this batch."""
+        self._qsa_tree_step = None
+        tree = getattr(self, "tree_state", None)
+        if tree is None or getattr(batch, "is_dummy", False) or not batch.num_draft_tokens:
+            return
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        from .tree_qsa import QSAGeneralTreeStep, QSATerminalForkStep
+
+        config = get_tree_spec_config(self.vllm_config)
+        step_cls = QSAGeneralTreeStep if getattr(tree, "mode", None) == "dflash" else QSATerminalForkStep
+        use_strided_row_copy = config is not None and config.qsa_strided_row_copy
+        step: Any = step_cls(self, batch, tree, use_strided_row_copy=use_strided_row_copy)
+        if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_chain_mode", "off") != "off":
+            from .tree_qsa_chain import QSAChainTransaction
+
+            step = QSAChainTransaction(
+                self, batch, tree, tree.qsa_chain_mode, use_strided_row_copy=use_strided_row_copy
+            )
+        if getattr(tree, "mode", None) == "dflash" and getattr(tree, "qsa_canonical_mode", "off") != "off":
+            from .tree_qsa_canonical import QSACanonicalTransaction, QSAGroupedCanonicalTransaction
+
+            canonical_cls = (
+                QSAGroupedCanonicalTransaction
+                if config is not None and config.qsa_canonical_request_groups
+                else QSACanonicalTransaction
+            )
+            step = canonical_cls(
+                self,
+                batch,
+                tree,
+                tree.qsa_canonical_mode,
+                use_strided_row_copy=use_strided_row_copy,
+                **(
+                    {"split_ordinary": config.qsa_mixed_ordinary_groups}
+                    if canonical_cls is QSAGroupedCanonicalTransaction
+                    else {}
+                ),
+            )
+        if not step.requests:
+            return
+        parallel = self.vllm_config.parallel_config
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("QSA trees require PCP=DCP=1")
+        if self.hisparse_cache is not None or layer_kv_format(self) is not QSAKVCacheFormat.BF16:
+            raise ValueError("QSA trees require BF16 KV without HiSparse")
+        if getattr(self.indexer, "qsa_indexer_format", QSAIndexerFormat.BF16) is not QSAIndexerFormat.BF16:
+            raise ValueError("QSA trees require a BF16 indexer cache")
+        _, layout = resolve_qsa_kv_layout(self.kv_cache[0])
+        self._qsa_tree_row_axis = 2 if layout == "PA_BNBD" else 1
+        self._qsa_tree_step = step
+
+    def commit_tree_step(self, batch: Any, num_sampled: torch.Tensor) -> None:
+        """Commit the accepted leaf after tree sampling has selected a path."""
+        step = getattr(self, "_qsa_tree_step", None)
+        if step is not None:
+            path = batch.spec_tree_path
+            if path is None:
+                raise RuntimeError("QSA tree cache commit requires an accepted path")
+            step.commit(path, num_sampled)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = None
@@ -3105,8 +3187,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
         projected_index_query: torch.Tensor | None = None,
         projected_index_key: torch.Tensor | None = None,
         select_rows: torch.Tensor | None = None,
+        _tree_metadata: dict[str, Any] | None = None,
     ) -> None:
-        metadata = get_forward_context().attn_metadata
+        metadata = get_forward_context().attn_metadata if _tree_metadata is None else _tree_metadata
         if isinstance(metadata, list):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
@@ -3115,6 +3198,28 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             output.zero_()
             if gate is not None:
                 gate.zero_()
+            return
+        tree_step = getattr(self, "_qsa_tree_step", None)
+        if _tree_metadata is None and tree_step is not None:
+            tree_step.run(
+                metadata,
+                hidden_states,
+                positions,
+                output,
+                dict(
+                    query=query,
+                    key=key,
+                    value=value,
+                    qkv=qkv,
+                    gate=gate,
+                    prepared_input=prepared_input,
+                    fused_projection=fused_projection,
+                    index_projection=index_projection,
+                    projected_index_query=projected_index_query,
+                    projected_index_key=projected_index_key,
+                    select_rows=select_rows,
+                ),
+            )
             return
         main_metadata = metadata[self.layer_name]
         hisparse = self.hisparse_cache is not None
@@ -3304,6 +3409,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 projected_index_key=projected_index_key,
                 indexer_pcp_payload=indexer_pcp_payload,
                 **indexer_raw_kwargs,
+                metadata_override=(side_metadata, metadata[self.indexer.compressed_key_cache.prefix])
+                if _tree_metadata is not None
+                else None,
             )[0]
         expected_width = self.indexer.token_topk // GBSA_COMPRESS_RATIO if union_only else self.indexer.output_width
         if selected.shape != (out_rows, expected_width):
@@ -3345,7 +3453,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # Upstream compact_topk_indices still gathers the original row IDs.
             # The destination can overlap the compact prefix used by GBSA.
             self.topk_indices_buffer.index_copy_(0, select_rows, selected.clone())
-        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        if _tree_metadata is None:
+            maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
 
 
 def _qsa_forward(hidden_states: torch.Tensor, positions: torch.Tensor, layer_name: LayerNameType) -> torch.Tensor:

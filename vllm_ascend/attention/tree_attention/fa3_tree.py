@@ -50,32 +50,41 @@ def build_tree_visibility_mask(common: AscendCommonAttentionMetadata) -> torch.T
     return mask
 
 
-def _is_draft_loader() -> bool:
-    """The loader tag distinguishes draft attention from target verification."""
-    from vllm.compilation import backends
-
-    return backends.model_tag == "dflash_head"
+def _require_tree_custom_mask() -> None:
+    """Keep target verification fail-fast without requiring masks for drafts."""
+    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
+    try:
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
+    except ImportError as exc:
+        raise ValueError(mask_error) from exc
+    if not callable(fa3_custom_mask):
+        raise ValueError(mask_error)
 
 
 class AscendTreeDraftFA3AttentionBackend(AscendFlashAttentionBackend):
-    """The stock FA3 backend serving the DFlash2 draft and the tree target.
-
-    The platform seam resolves this one class for both models; the loader
-    tag picks the pair: the draft keeps its graph-buffer tiling builder,
-    the target gets the verify pair that attaches the FA3 custom mask.
-    """
+    """Persist the draft's stock FA3 role beyond the temporary loader scope."""
 
     @staticmethod
     def get_impl_cls() -> type[AscendFlashAttentionImpl]:
-        return AscendFlashAttentionImpl if _is_draft_loader() else AscendTreeVerifyFA3AttentionImpl
+        return AscendFlashAttentionImpl
 
     @staticmethod
     def get_builder_cls() -> type[AscendFlashAttentionMetadataBuilder]:
-        return (
-            AscendTreeDraftFA3AttentionMetadataBuilder
-            if _is_draft_loader()
-            else AscendTreeVerifyFA3AttentionMetadataBuilder
-        )
+        return AscendTreeDraftFA3AttentionMetadataBuilder
+
+
+class AscendTreeVerifyFA3AttentionBackend(AscendFlashAttentionBackend):
+    """Persist the target's masked verification role, including delayed builders."""
+
+    @staticmethod
+    def get_impl_cls() -> type[AscendFlashAttentionImpl]:
+        _require_tree_custom_mask()
+        return AscendTreeVerifyFA3AttentionImpl
+
+    @staticmethod
+    def get_builder_cls() -> type[AscendFlashAttentionMetadataBuilder]:
+        _require_tree_custom_mask()
+        return AscendTreeVerifyFA3AttentionMetadataBuilder
 
 
 class AscendTreeDraftFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):

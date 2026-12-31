@@ -175,6 +175,7 @@ calls shared normalization, activation and attention-gate operators directly.
 | [mxfp_k_scale.py](mxfp_k_scale.py) | Model/attention primitive or shared utility |
 | [packed_cache_slot_mapping.py](packed_cache_slot_mapping.py) | Model/attention primitive or shared utility |
 | [paged_mqa_rows.py](paged_mqa_rows.py) | DeepSeek V4.1 [paged MQA row preparation](docs/paged_mqa_rows.md) |
+| [strided_page_copy.py](strided_page_copy.py) | Experimental selected-page gather/scatter; [contract](docs/strided_page_copy.md), default-off caller integration |
 | [pcp_kv_cache.py](pcp_kv_cache.py) | Model/attention primitive or shared utility |
 | [prepare_indexer_indices.py](prepare_indexer_indices.py) | Model/attention primitive or shared utility |
 | [prepare_nonempty_keypool_inputs.py](prepare_nonempty_keypool_inputs.py) | Model/attention primitive or shared utility |

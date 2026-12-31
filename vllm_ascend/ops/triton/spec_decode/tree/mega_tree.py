@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused DFlash2 scoring and budgeted best-first search."""
 
+import math
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -103,8 +105,12 @@ def _build_tree_best_first_kernel(
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
     for node in tl.range(1, budget + 1):
-        best = tl.max(pending, 0)
-        parent = tl.min(tl.where(pending == best, lane, LANES), 0)
+        # Only emitted nodes own frontier rows. Bound both reductions so
+        # inactive lanes cannot become parents in multi-program launches.
+        active = lane < node
+        frontier = tl.where(active, pending, -float("inf"))
+        best = tl.max(frontier, 0)
+        parent = tl.min(tl.where(active & (pending == best), lane, LANES), 0)
         own = lane == parent
         cursor = tl.sum(tl.where(own, cursors, 0), 0)
         prefix = tl.sum(tl.where(own, prefixes, 0.0), 0)
@@ -166,12 +172,22 @@ def build_dflash2_tree(
     successor_codebook,
     tokens,
     parents,
+    *,
+    score_temperature=1.0,
 ):
     """Fill each request's configured budget from its normalized transition rows."""
+    if not math.isfinite(score_temperature) or score_temperature <= 0:
+        raise ValueError("Tree score_temperature must be finite and positive")
     corrections = _compute_dflash2_transition_bias(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
     scores = corrections.float() + unary_logits.float().unsqueeze(2)
+    if score_temperature != 1.0:
+        # Re-normalize each conditional row after scaling, rather than
+        # scaling already accumulated path scores (which preserves ranking).
+        # Center first so large finite positive logits do not overflow when
+        # sharpening. T=1 retains the original operations and launch count.
+        scores = (scores - scores.amax(dim=-1, keepdim=True)) / score_temperature
     # A parent can contribute at most one sibling per available output slot.
     width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
