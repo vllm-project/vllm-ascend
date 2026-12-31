@@ -458,7 +458,22 @@ def test_categorical_sample_markov_bias_matches_adding_first(dtype):
     cache = torch.zeros(num_tokens, 2, vocab_size, dtype=dtype, device=DEVICE)
     expected_cache = torch.zeros_like(cache)
     expected = categorical_sample(logits + bias, logits_cache=expected_cache, **kwargs)
-    sampled = categorical_sample(logits, bias=bias, logits_cache=cache, **kwargs)
+    from vllm_ascend.ops.triton.sample.dspark_sample import dspark_sample
+
+    sampled = torch.empty(num_tokens, dtype=torch.long, device=DEVICE)
+    dspark_sample(
+        logits,
+        bias,
+        kwargs["expanded_idx_mapping"],
+        temperature,
+        seed,
+        pos + 1,
+        cache,
+        kwargs["logits_cache_col"],
+        sampled,
+        None,
+        None,
+    )
 
     torch.testing.assert_close(sampled, expected, rtol=0, atol=0)
     torch.testing.assert_close(cache, expected_cache, rtol=0, atol=0)
@@ -473,6 +488,7 @@ def test_categorical_sample_markov_bias_matches_adding_first(dtype):
 def test_dspark_markov_chain_matches_unfused_steps(with_confidence):
     from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 
+    from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
     from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
     torch.manual_seed(7)
@@ -483,7 +499,11 @@ def test_dspark_markov_chain_matches_unfused_steps(with_confidence):
     head = DSparkMarkovHead.__new__(DSparkMarkovHead)
     torch.nn.Module.__init__(head)
     head.markov_w1 = torch.nn.Embedding.from_pretrained(w1)
-    model = SimpleNamespace(
+
+    class DraftModel(DSparkSamplingMixin, SimpleNamespace):
+        pass
+
+    model = DraftModel(
         model=SimpleNamespace(markov_head=head),
         markov_bias=lambda embed: embed @ w2,
         compute_confidence=lambda hidden, embed: embed[:, 0].float(),
@@ -506,7 +526,8 @@ def test_dspark_markov_chain_matches_unfused_steps(with_confidence):
         model.output_logit_transform_params = lambda: (0.5, 4.0)
         model.apply_output_logit_transform = lambda x: 4.0 * torch.tanh(x.float() / 8.0)
         spec._draft_scatter_buf = torch.empty_like(base[:, 0])
-    spec._init_markov_sampling(model)
+    model.init_markov_sampling(spec)
+    assert model._markov_embeds is not None
     mapping = torch.tensor([2, 0, 3, 1], device=DEVICE)[:, None].repeat(1, steps)
     positions = torch.arange(rows * steps, device=DEVICE).view(rows, steps) + 11
     prev = torch.arange(2 * rows, dtype=torch.int32, device=DEVICE)

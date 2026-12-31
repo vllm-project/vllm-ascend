@@ -39,6 +39,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
     KimiMLP,
@@ -251,7 +252,7 @@ class AscendK3DSparkModel(UpstreamK3DSparkModel):
         return hidden_states
 
 
-class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
+class AscendK3DSparkForCausalLM(DSparkSamplingMixin, UpstreamK3DSparkForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
         assert vllm_config.speculative_config is not None

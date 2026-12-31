@@ -86,6 +86,42 @@ def test_draft_without_hook_preserves_target_capture(monkeypatch):
     assert vars(config) == {"architectures": ["DSparkDraftModel"]}
 
 
+def test_markov_greedy_fallback_uses_previous_token_and_model_mapping():
+    from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
+
+    head = DSparkMarkovHead.__new__(DSparkMarkovHead)
+    torch.nn.Module.__init__(head)
+    head.markov_w1 = torch.nn.Embedding.from_pretrained(torch.eye(3))
+    model = AscendQwen3DSparkForCausalLM.__new__(AscendQwen3DSparkForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.model = SimpleNamespace(markov_head=head)
+    model.markov_bias = lambda embed: embed
+    model.draft_id_to_target_id = torch.tensor([1, 1, -2])
+
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model = model
+    spec.use_draft_logits = spec.use_confidence_head = spec._fuse_markov_bias = False
+    spec.acceptance_estimator = spec.draft_logits = None
+    spec.num_speculative_steps = 2
+    spec.vocab_size = 3
+    spec._step_cols = torch.arange(2)
+    model.init_markov_sampling(spec)
+
+    tokens = torch.full((1, 2), -1, dtype=torch.long)
+    logits = torch.zeros(1, 2, 3)
+    confidence = spec._sample_markov_chain(
+        logits,
+        logits,
+        torch.tensor([2, 0]),
+        torch.zeros_like(tokens),
+        torch.tensor([[4, 5]]),
+        tokens,
+        prev_indices=torch.tensor([1]),
+    )
+    assert confidence is None
+    torch.testing.assert_close(tokens, torch.tensor([[1, 2]]))
+
+
 def test_process_weight_preserves_the_unrotated_projection():
     generator = torch.Generator().manual_seed(7)
     rotation, _ = torch.linalg.qr(torch.randn(_HIDDEN, _HIDDEN, dtype=torch.float64, generator=generator))
