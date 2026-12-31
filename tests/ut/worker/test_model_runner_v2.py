@@ -825,6 +825,28 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger.step.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "depth,group,mode,expected",
+    [
+        (4, "pp_broadcast", "AIV", 1),
+        (3, "pp_broadcast", "AIV_ONLY", 1),
+        (2, "pp_broadcast", "AIV", None),
+        (4, "pp_broadcast", "AICPU", None),
+        (4, "pp", "AIV", None),
+        (4, "pcp", "AIV", None),
+    ],
+)
+def test_pp_broadcast_expansion_mode(depth, group, mode, expected, monkeypatch):
+    from vllm_ascend.utils import get_default_buffer_config, get_hccl_config_for_pg_options
+
+    monkeypatch.setenv("HCCL_OP_EXPANSION_MODE", mode)
+    config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=depth, data_parallel_size=1))
+    with patch("vllm.config.get_current_vllm_config", return_value=config):
+        options = get_hccl_config_for_pg_options(group)
+    assert options.pop("hccl_op_expansion_mode", None) == expected
+    assert options == get_default_buffer_config()
+
+
 @pytest.mark.parametrize("depth", [2, 3, 4, 8])
 def test_pp_cleanup_posts_deferred_tail_in_order(depth, stub_dp_skip_gate):
     from vllm.v1.worker.gpu import pp_utils
