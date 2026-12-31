@@ -27,6 +27,7 @@ from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy, StairPlan
 from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.platform import NPUPlatform
+from vllm_ascend.utils import vllm_version_is
 
 
 @contextmanager
@@ -257,7 +258,11 @@ def _run_cycles(state, stream):
         if not hasattr(model, "eplb_stats"):
             model.eplb_stats = object()
     while (epoch := state.wait_for_rearrangement(stream)) is not None:
-        patch_eplb._async_worker._transfer_cycle(state, stream, False, epoch, group)
+        if vllm_version_is("0.36.0"):
+            state.rearrange_event = SimpleNamespace(take_waited_publication=lambda e=epoch, g=group: (e, g))
+            patch_eplb._async_worker._transfer_cycle(state, stream, False)
+        else:
+            patch_eplb._async_worker._transfer_cycle(state, stream, False, epoch, group)
 
 
 def _patch_async_worker(
@@ -442,7 +447,7 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
             target[:2] = target[:2].flip(1)
         return target
 
-    def plan_worker_rebalance(_stats, cur):
+    def execute_worker_rebalance(cur):
         target = target_for(cur)
         sources = StairPlan(
             target.numpy().reshape(3, 2, 1),
@@ -455,7 +460,8 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         model_state.eplb_stats = object()
         return StairTarget(target, sources)
 
-    monkeypatch.setattr(policy, "plan_worker_rebalance", plan_worker_rebalance)
+    monkeypatch.setattr(policy, "prepare_worker_rebalance", lambda _stats, cur: cur)
+    monkeypatch.setattr(policy, "execute_worker_rebalance", execute_worker_rebalance)
 
     def consume(*, stream, timeout=None):
         res = model_state.pending_result
@@ -487,15 +493,10 @@ def test_async_worker_logs_cycle_statistics_after_consumption(monkeypatch, rank,
         all_reduce=lambda flag, **_kwargs: flag.mul_(2),
     )
     monkeypatch.setattr(async_transfer, "stage_explicit_layer_transfer", transfer_layer)
-    orig_plan = async_transfer._plan_model
+    orig_plan = async_transfer._plan
     if scenario == "missing_topology":
         monkeypatch.setattr(
-            async_transfer,
-            "_plan_model",
-            lambda *a: (
-                (res := orig_plan(*a)),
-                (res[0], replace(res[1], node_ids=None) if res[1] is not None else None, res[2]),
-            )[1],
+            async_transfer, "_plan", lambda *a: (o := orig_plan(*a), replace(o, plan=replace(o.plan, node_ids=None)))[1]
         )
     monkeypatch.setattr(async_transfer, "_pin_host_map", lambda tensor: tensor.clone())
 
@@ -954,13 +955,113 @@ def test_owner_stats_ready_returns_named_outcomes(monkeypatch, epoch, rebalanced
         reduce_mock.assert_not_called()
 
 
-def test_multi_model_noop_returns_early_after_stop(monkeypatch):
+@pytest.mark.parametrize(("ft", "reset_epoch", "records_error"), [(True, 3, True), (True, 4, False), (False, 3, False)])
+def test_release_transfer_cycle_error_and_forwarding(monkeypatch, ft, reset_epoch, records_error):
+    expected_group, stream = object(), MagicMock()
+    state = _release_state(epoch=reset_epoch, ft=ft)
+    state._hixl_session = None
+    state.rearrange_event = SimpleNamespace(take_waited_publication=lambda: (3, expected_group))
+    error = RuntimeError("transfer failed")
+    transfer_mock = MagicMock(side_effect=error)
+    monkeypatch.setattr(patch_eplb, "vllm_version_is", lambda target: target == "0.36.0")
+    monkeypatch.setattr(patch_eplb, "transfer_cycle", transfer_mock)
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        patch_eplb._async_worker._transfer_cycle(state, stream, False)
+    transfer_mock.assert_called_once_with(state, stream, 3, expected_group)
+    assert state.async_worker_recoverable_error == ((error, 3) if records_error else None)
+
+    stopping = _release_state()
+    stopping.async_worker_stop = SimpleNamespace(is_set=lambda: True)
+    stopping._record_release_cycle_error(RuntimeError("shutdown failed"), stopping.ft_reset_epoch)
+    assert stopping.async_worker_recoverable_error is None
+
+
+class _FakeReleaseEvent:
+    def __init__(self, *, wait_error=None, wait_result=True):
+        self._recorded, self.wait_error, self.wait_result = threading.Event(), wait_error, wait_result
+
+    def record(self, *_args, **_kwargs):
+        self._recorded.set()
+
+    def wait(self, stream=None, timeout=None):
+        if self.wait_error is not None:
+            self._recorded.clear()
+            raise self.wait_error
+        if not self.wait_result:
+            return False
+        self._recorded.clear()
+        return True
+
+
+def _release_state(epoch=3, ft=True):
+    return _cycle_state(
+        {},
+        ft_reset_epoch=epoch,
+        rearrange_epoch=epoch,
+        rearrange_cpu_group=object(),
+        parallel_config=SimpleNamespace(enable_fault_tolerance=ft),
+        async_worker_recoverable_error=None,
+        async_worker_fatal_error=None,
+        async_worker_error=None,
+    )
+
+
+def test_release_event_publication_snapshot_and_guards():
+    # Snapshot is captured on record() before a later epoch/group update.
+    state = _release_state()
+    first_group = state.rearrange_cpu_group
+    adapter = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state)
+    adapter.record()
+    state.rearrange_epoch, state.rearrange_cpu_group = 4, object()
+    assert adapter.wait(stream=None, timeout=0.1) is True
+    assert adapter.take_waited_publication() == (3, first_group) and adapter.take_waited_publication() is None
+
+    # A blocked waiter observes the publication recorded after it entered wait().
+    state2 = _release_state(epoch=3)
+    adapter2 = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state2)
+    result = {}
+    thread = threading.Thread(target=lambda: result.__setitem__("ready", adapter2.wait(stream=None, timeout=2)))
+    thread.start()
+    new_group = object()
+    state2.rearrange_epoch, state2.rearrange_cpu_group = 4, new_group
+    adapter2.record()
+    thread.join(timeout=2)
+    assert not thread.is_alive() and result["ready"] is True
+    assert adapter2.take_waited_publication() == (4, new_group)
+
+    # Timeout, unrecorded wait, double-record guard, and stale-epoch wait failure.
+    assert state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(wait_result=False), state).wait(timeout=0.1) is False
+    assert state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state).wait(timeout=0.01) is False
+    state3 = _release_state()
+    adapter3 = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state3)
+    adapter3.record()
+    state3.rearrange_epoch = 4
+    with pytest.raises(RuntimeError, match="previous event"):
+        adapter3.record()
+    assert adapter3.wait(timeout=0.1) is True and adapter3.take_waited_publication() == (3, state3.rearrange_cpu_group)
+
+    stale_state = _release_state(epoch=3)
+    session = SimpleNamespace(_error=None, _usable=True)
+    stale_state._hixl_session = session
+    err = RuntimeError("device wait failed")
+    stale_adapter = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(wait_error=err), stale_state)
+    stale_adapter.record()
+    stale_state.ft_reset_epoch = 4
+    with pytest.raises(RuntimeError, match="device wait failed"):
+        stale_adapter.wait(stream=None, timeout=0.1)
+    assert session._error is err and session._usable is False and stale_state.async_worker_recoverable_error is None
+
+
+def test_transfer_cycle_cancellation_stop_and_hixl_guards(monkeypatch):
     cpu_group = SimpleNamespace(size=lambda: 2)
     monkeypatch.setattr(
         async_transfer._async_worker,
         "get_eplb_group",
         lambda: SimpleNamespace(cpu_group=cpu_group, device_group=object()),
     )
+
+    # 1. Multi-model noop returns early once stop is set after the first model.
     models = {"first": SimpleNamespace(rebalanced=True), "second": SimpleNamespace(rebalanced=True)}
     state = _cycle_state(
         models,
@@ -979,3 +1080,53 @@ def test_multi_model_noop_returns_early_after_stop(monkeypatch):
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_mock)
     async_transfer.transfer_cycle(state, MagicMock(), 0, cpu_group)
     assert published == [models["first"]] and reduce_mock.call_count == 0
+
+    # 2. Empty plan whose noop publication fails still joins the next model's cancel vote.
+    mapping = torch.zeros((1, 2))
+    empty = async_transfer._PlanOutcome(mapping, async_transfer._MigrationPlan(mapping, [], None, None))
+    noop_models = {"first": SimpleNamespace(rebalanced=True), "second": SimpleNamespace(rebalanced=True)}
+    noop_state = _cycle_state(
+        noop_models,
+        async_worker_stop=threading.Event(),
+        owner_stats_ready=MagicMock(return_value=state_module.PublicationOutcome.PLAN),
+    )
+    plan_once = MagicMock(return_value=empty)
+    vote_mock = MagicMock(side_effect=[True, False])
+    with (
+        patch.object(async_transfer, "_plan", plan_once),
+        patch.object(
+            async_transfer,
+            "_publish_noop",
+            lambda *_a: (
+                setattr(noop_state, "ft_reset_epoch", 1),
+                setattr(noop_models["first"], "rebalanced", False),
+                False,
+            )[2],
+        ),
+        patch.object(async_transfer, "_vote", vote_mock),
+    ):
+        async_transfer.transfer_cycle(noop_state, MagicMock(), 0, cpu_group)
+    assert plan_once.call_count == 1 and vote_mock.call_count == 2 and vote_mock.call_args_list[1].args[3] is False
+
+    # 3. set_stream failure on cancel marks HIXL session; _cancel_old_cycle skips replaced groups.
+    err, session = RuntimeError("set_stream failed"), SimpleNamespace(_error=None, _usable=True)
+    guard_state = _cycle_state(
+        {},
+        session=session,
+        parallel_config=SimpleNamespace(enable_fault_tolerance=True),
+        async_worker_stop=threading.Event(),
+        cancel_publication=MagicMock(),
+    )
+    bad_model = SimpleNamespace(eplb_stats=None, communicator=SimpleNamespace(set_stream=MagicMock(side_effect=err)))
+    vote = MagicMock(return_value=False)
+    monkeypatch.setattr(async_transfer, "_vote", vote)
+    with pytest.raises(RuntimeError, match="set_stream failed"):
+        async_transfer._plan(guard_state, bad_model, MagicMock(), 0, cpu_group)
+    assert session._error is err and session._usable is False
+
+    vote.reset_mock()
+    async_transfer._cancel_old_cycle(guard_state, 0, object(), has_more_work=True)
+    vote.assert_not_called()
+    guard_state.cancel_publication.assert_called_once_with(0)
+    async_transfer._cancel_old_cycle(guard_state, 0, cpu_group, has_more_work=True)
+    vote.assert_called_once_with(guard_state, 0, cpu_group, False)

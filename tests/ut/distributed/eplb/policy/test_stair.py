@@ -77,15 +77,16 @@ class TestStairLoadStatistics(unittest.TestCase):
         self.assertIsInstance(result, torch.Tensor)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
-    def test_plan_worker_rebalance_returns_typed_target(self, get_eplb_group):
+    def test_worker_plan_prepare_and_execute(self, get_eplb_group):
         policy = StairEplbPolicy(StairConfig())
         get_eplb_group.return_value.cpu_group.size.return_value = 2
         plan, stats = _complete_stair_plan(), _worker_stats()
         with patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner:
             with self.assertRaises(ValueError):
-                policy.plan_worker_rebalance(stats, torch.tensor([[0, 1, 2]]))
+                policy.prepare_worker_rebalance(stats, torch.tensor([[0, 1, 2]]))
+            prepared = policy.prepare_worker_rebalance(stats, torch.tensor([[0, 1, 2, 3]]))
             planner.assert_not_called()
-            result = policy.plan_worker_rebalance(stats, torch.tensor([[0, 1, 2, 3]]))
+            result = policy.execute_worker_rebalance(prepared)
 
         planner.assert_called_once()
         self.assertIsInstance(result, StairTarget)
