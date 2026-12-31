@@ -387,6 +387,7 @@ class NPUOffloadingWorker(OffloadingWorker):
 
         npu_tensors: list[torch.Tensor] = []
         cpu_tensors: list[torch.Tensor] = []
+        cpu_tensor: torch.Tensor | None = None
         try:
             create_worker_view = _get_worker_view_factory(mmap_region) if mmap_region is not None else None
             for kv_cache_tensor in kv_caches.tensors:
@@ -466,13 +467,16 @@ class NPUOffloadingWorker(OffloadingWorker):
             # named shm files, while native registrations still need the mmap.
             _unlink_created_region_files(mmap_region)
             # Construction failed before worker ownership became visible to
-            # the connector. Drop any handler-owned tensor views before
+            # the connector. Drop any handler-owned and local tensor views before
             # closing the mapping, otherwise mmap.close() can fail with an
             # exported-buffer error and leave a stale shm file behind.
             for handler_name in ("_store_handler", "_load_handler", "_expedited_load_handler"):
                 handler = getattr(self, handler_name, None)
                 if handler is not None:
                     handler.shutdown()
+            cpu_tensor = None
+            cpu_tensors.clear()
+            npu_tensors.clear()
             # Failed sync/unregister must skip mmap cleanup: native registrations
             # still need the mapping, retained by the process-scoped owner.
             self._unpin_shared_region()
