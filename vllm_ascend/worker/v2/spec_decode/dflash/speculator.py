@@ -5,7 +5,7 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -14,13 +14,14 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_speculator
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
-from vllm_ascend.ascend_config import draft_config_context
+from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
@@ -29,9 +30,14 @@ from vllm_ascend.ops.triton.spec_decode.prepare_dflash_inputs import prepare_dfl
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_factory, build_attn_metadata_wrapper
+from vllm_ascend.worker.v2.spec_decode.dflash.prompt_lookup import MAX_BATCH, MAX_DEFERRED_ROWS, PromptLookup
 from vllm_ascend.worker.v2.spec_decode.draft_metadata import prepare_draft_fia_lengths, update_draft_attn_metadata
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft_profile_inputs
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.states import RequestState
 
 
 def detect_draft_attn_architecture(attn_groups: Any) -> tuple[str | None, bool, bool]:
@@ -110,6 +116,12 @@ def _prepare_dflash_inputs_with_block_stride(
 
 
 class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
+    _lookup: PromptLookup | None = None
+    _prepared_lookup: "tuple[InputBatch, RequestState] | None" = None
+    _can_defer = False
+    _deferring = False
+    _buffered = 0
+
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
 
@@ -238,6 +250,72 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         super().__init__(vllm_config, device)
         if not self.context_kv_only:
             self._lmhead_tp_validate_draft_sampling()
+            if getattr(get_ascend_config(), "enable_dflash_prompt_lookup", False) is True:
+                self._lookup = PromptLookup(self.num_speculative_steps, device)
+
+    def prepare_propose(
+        self, input_batch: InputBatch, num_sampled: torch.Tensor, num_rejected: torch.Tensor, sampler: "Sampler"
+    ) -> None:
+        super().prepare_propose(input_batch, num_sampled, num_rejected, sampler)
+        if self._lookup is None:
+            return
+        self._prepared_lookup = None
+        n = input_batch.num_reqs
+        if not 0 < n <= MAX_BATCH:
+            return
+        # Only use CPU mirrors here. A greedy drafter can have a sampling target.
+        slots = input_batch.idx_mapping_np[:n]
+        temperatures = sampler.sampling_states.temperature.np
+        if len(set(slots)) != n or min(slots) < 0 or max(slots) >= len(temperatures):
+            return
+        if np.all(temperatures[slots] == 0):
+            self._prepared_lookup = (input_batch, sampler.req_states)
+
+    def finish_prompt_lookup(self, removed: set[str]) -> None:
+        """Drain pending writes before request slots can be reassigned."""
+        if self._lookup is not None:
+            self._prepared_lookup = None
+            self._lookup.invalidate(removed)
+            self._flush_context()
+
+    def _flush_context(self) -> None:
+        """Materialize all pending draft context before the next neural query."""
+        n = self._buffered
+        if not n:
+            return
+        slots = self._saved_slots[:, :n]
+        mapping = slots[0] if self._layer_group_idx is None else [slots[g] for g in self._layer_group_idx]
+        hidden = self.model.combine_hidden_states(self._saved_aux[:n])
+        self.model.precompute_and_store_context_kv(hidden, self._saved_positions[:n], mapping)
+        self._buffered = 0
+
+    def _store_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_graph_tokens: int = 0,
+    ) -> None:
+        if not self._deferring:
+            return super()._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states, num_graph_tokens)
+        assert aux_hidden_states and self._aux_staging is not None and not num_graph_tokens
+        if not hasattr(self, "_saved_aux"):
+            self._saved_aux = self._aux_staging.new_empty((MAX_DEFERRED_ROWS, self._aux_staging.size(-1)))
+            self._saved_slots = self._context_slot_mappings.new_empty(
+                (self._context_slot_mappings.size(0), MAX_DEFERRED_ROWS)
+            )
+            self._saved_positions = self.context_positions.new_empty(MAX_DEFERRED_ROWS)
+        if self._buffered + num_tokens > MAX_DEFERRED_ROWS:
+            self._flush_context()
+        dst = slice(self._buffered, self._buffered + num_tokens)
+        torch.cat([v[:num_tokens] for v in aux_hidden_states], dim=-1, out=self._saved_aux[dst])
+        self._saved_slots[:, dst].copy_(self._context_slot_mappings[:, :num_tokens])
+        self._saved_positions[dst].copy_(self.context_positions[:num_tokens])
+        self._buffered += num_tokens
+
+    def _precompute_context_kv(self, start: int, end: int, dummy_run: bool = False) -> None:
+        if not self._deferring:
+            super()._precompute_context_kv(start, end, dummy_run)
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -268,6 +346,12 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 target_input_buffers,
                 target_attn_groups,
                 kernel_block_sizes=kernel_block_sizes,
+            )
+        # Shared or evictable draft blocks need immediate writes even on hits.
+        if self._lookup is not None:
+            self._can_defer = not self.vllm_config.cache_config.enable_prefix_caching and not any(
+                issubclass(kv_cache_config.kv_cache_groups[g].manager_cls, SlidingWindowManager)
+                for g in self.draft_kv_cache_group_ids
             )
         self._context_slot_mappings = torch.zeros(
             len(self.draft_kv_cache_group_ids),
@@ -357,22 +441,54 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
         self.draft_graph_replay_metadata = None
-        return super().propose(
-            input_batch,
-            attn_metadata,
-            slot_mappings,
-            last_hidden_states,
-            aux_hidden_states,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            temperature,
-            seeds,
-            sync_state,
-            dummy_run,
-            skip_attn_for_dummy_run,
-            mm_inputs,
-            is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
-        )
+        proposal = None
+        if self._lookup is not None:
+            prepared, self._prepared_lookup = self._prepared_lookup, None
+            if (
+                prepared is not None
+                and prepared[0] is input_batch
+                and not dummy_run
+                and not is_profile
+                and mm_inputs is None
+                and self.pcp_manager is None
+                and self.dp_size == 1
+                and num_speculative_tokens in (None, self.num_speculative_steps)
+            ):
+                proposal = self._lookup.propose(input_batch, prepared[1], num_sampled)
+            else:
+                self._lookup.invalidate()
+            self._deferring = (
+                proposal is not None
+                and self._can_defer
+                and bool(aux_hidden_states)
+                and self._aux_staging is not None
+                and input_batch.num_tokens <= MAX_DEFERRED_ROWS
+            )
+            if not self._deferring:
+                self._flush_context()
+
+        # Width zero still prepares the rejection-adjusted context slot mappings.
+        # Only skip the neural query when the entire batch has a continuation.
+        try:
+            drafts = super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=0 if proposal is not None else num_speculative_tokens,
+            )
+        finally:
+            self._deferring = False
+        return drafts if proposal is None else proposal.to(dtype=drafts.dtype)

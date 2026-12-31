@@ -769,6 +769,7 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "enable_dflash_prompt_lookup": false,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -900,6 +901,7 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    enable_dflash_prompt_lookup: bool = False
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -1059,6 +1061,36 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        if getattr(self, "enable_dflash_prompt_lookup", False) is True:
+            spec = vc.speculative_config
+            if (
+                spec is None
+                or getattr(getattr(spec, "speculator_config", None), "speculator_class", None)
+                != "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator"
+            ):
+                raise ValueError("enable_dflash_prompt_lookup requires a standard DFlash draft model")
+            if (
+                spec.draft_sample_method != "greedy"
+                or spec.rejection_sample_method != "standard"
+                or self.rejection_sampler_config.enable_entropy_verify
+                or spec.enable_adaptive_verification
+                or vc.watermark_config is not None
+            ):
+                raise ValueError(
+                    "enable_dflash_prompt_lookup requires greedy drafts and standard verification "
+                    "without entropy verification, adaptive verification or watermarking"
+                )
+            parallel = vc.parallel_config
+            if (
+                parallel.pipeline_parallel_size > 1
+                or parallel.data_parallel_size > 1
+                or parallel.prefill_context_parallel_size > 1
+                or parallel.decode_context_parallel_size > 1
+                or vc.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "enable_dflash_prompt_lookup requires colocated inference without DP, PP or context parallelism"
+                )
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         shared_config = self.shared_engram
         offload_config = shared_config if isinstance(shared_config, EngramOffloadConfig) else None

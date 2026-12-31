@@ -1007,6 +1007,16 @@ class NPUModelRunner(GPUModelRunner):
             finally:
                 self.max_num_tokens = global_tokens
 
+    def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        # Draft context may still reference pages that are about to be reused.
+        if scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids:
+            finish = getattr(self.speculator, "finish_prompt_lookup", None)
+            if finish is not None:
+                removed = scheduler_output.finished_req_ids.union(scheduler_output.preempted_req_ids or ())
+                with self.draft_context():
+                    finish(removed)
+        super().finish_requests(scheduler_output)
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         if not scheduler_output.kv_cache_block_copies:
             return super().update_requests(scheduler_output)

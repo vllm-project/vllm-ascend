@@ -335,6 +335,30 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
 The checkpoint's architecture selects the DFlash variant.
 
+For batched code editing with repeated passages, you can try
+`--additional-config '{"enable_dflash_prompt_lookup": true}'` with standard
+DFlash. The default is off. Standalone requests always use neural drafts.
+A request left over from a multi-request batch remains eligible.
+
+- With 2 to 32 active requests, the longest prompt must be at most 640 tokens.
+  The last remaining request can have up to 4,096 prompt tokens. These
+  thresholds are experimental. A new batch needs a step to collect history.
+- The worker searches each request's last 1,024 committed tokens from the
+  previous step for an earlier copy of its 12-token suffix. For draft length
+  `K`, the continuation must contain `2K + 1` prompt tokens plus a 12-token
+  margin. The current step's accepted length plus one aligns the next draft.
+- Only a full batch of hits skips the neural draft query. The target verifies
+  every draft as usual. With prefix caching off and non-windowed draft attention,
+  the worker can batch up to 128 context rows before the next neural query.
+  The host search and device transfers can cost more than they save. Measure
+  throughput and compare token IDs on your workload. Different verification
+  batches can change floating-point results even with greedy decoding.
+
+Use greedy drafts, standard verification, and colocated serving without
+data, pipeline or context parallelism. DFlash2, adaptive verification,
+watermarking and entropy verification are unsupported. Any nonzero target
+temperature, multimodal inputs or a batch larger than 32 bypasses lookup.
+
 ##### DFlash2
 
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,

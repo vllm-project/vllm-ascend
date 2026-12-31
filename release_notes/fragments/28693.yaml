@@ -1,0 +1,8 @@
+pr: 28693
+entries:
+  - category: feature
+    text: >-
+      Set `enable_dflash_prompt_lookup` to `true` in `--additional-config`
+      to let greedy DFlash skip neural draft queries when all active requests
+      match their own prompts. Standalone requests bypass this opt-in feature.
+      The last request in a multi-request batch remains eligible.

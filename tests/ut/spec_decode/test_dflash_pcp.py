@@ -50,6 +50,92 @@ def test_global_draft_batch_negotiates_its_own_capacity(monkeypatch, pcp_enabled
     assert received == [None if pcp_enabled else sync]
 
 
+def test_lookup_skips_only_complete_greedy_batches(monkeypatch):
+    spec = object.__new__(spec_module.AscendDFlashSpeculator)
+    spec.num_speculative_steps = 7
+    spec.dp_size = 1
+    spec.pcp_manager = None
+    spec._lookup = spec_module.PromptLookup(7, torch.device("cpu"))
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.arange(2),
+        idx_mapping_np=torch.arange(2).numpy(),
+        req_ids=["x", "y"],
+        prefill_len_np=[40, 40],
+        has_prefill=False,
+        num_tokens=16,
+        num_draft_tokens=14,
+    )
+    history = torch.arange(64, dtype=torch.int32).repeat(2, 1)
+    history[:, -12:] = history[:, :12]
+    states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=history),
+        total_len=SimpleNamespace(gpu=torch.tensor([64, 64])),
+        prompt_len=SimpleNamespace(np=[40, 40]),
+        vocab_size=64,
+    )
+    temperatures = torch.zeros(2).numpy()
+    sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=temperatures)), req_states=states
+    )
+    monkeypatch.setattr(DFlashSpeculator, "prepare_propose", lambda *a: None)
+    widths = []
+
+    def parent(self, *args, **kwargs):
+        widths.append(kwargs["num_speculative_tokens"])
+        return torch.full((2, 7), 5)
+
+    monkeypatch.setattr(DFlashSpeculator, "propose", parent)
+    sampled, rejected = torch.tensor([1, 1]), torch.tensor([7, 7])
+
+    def run(prepare=True):
+        if prepare:
+            spec.prepare_propose(batch, sampled, rejected, sampler)
+        return spec.propose(
+            batch, None, None, None, None, sampled, rejected, None, None, None, None, num_speculative_tokens=7
+        ).tolist()
+
+    neural = [[5] * 7] * 2
+    assert run() == neural
+    assert run() == [list(range(13, 20))] * 2
+    assert run(prepare=False) == neural
+    assert run() == neural
+    temperatures[1] = 0.7
+    assert run() == neural
+    temperatures[1] = 0
+    batch.idx_mapping_np[1] = -1
+    assert run() == neural
+    batch.num_reqs = 33
+    assert run() == neural
+    assert widths == [7, 0, 7, 7, 7, 7, 7]
+
+
+def test_lookup_drains_saved_context_before_slot_reuse():
+    spec = object.__new__(spec_module.AscendDFlashSpeculator)
+    spec._lookup = spec_module.PromptLookup(7, torch.device("cpu"))
+    spec._deferring = True
+    spec._aux_staging = torch.empty(2, 2)
+    spec._context_slot_mappings = torch.tensor([[10, -1], [20, -1]])
+    spec._layer_group_idx = [1, 0]
+    spec.context_positions = torch.arange(2)
+    writes = []
+
+    def store(hidden, positions, slots):
+        writes.append((hidden.tolist(), positions.tolist(), [s.tolist() for s in slots]))
+
+    spec.model = SimpleNamespace(combine_hidden_states=lambda h: h, precompute_and_store_context_kv=store)
+    aux = [torch.ones(2, 1), torch.zeros(2, 1)]
+    for _ in range(2):
+        spec._store_hidden_states(2, torch.empty(0), aux)
+        spec._precompute_context_kv(0, 2)
+        spec.context_positions.add_(2)
+        spec._context_slot_mappings[:, 0].add_(2)
+    assert not writes
+    spec.finish_prompt_lookup({"x"})
+    spec._flush_context()
+    assert writes == [([[1, 0]] * 4, [0, 1, 2, 3], [[20, -1, 22, -1], [10, -1, 12, -1]])]
+
+
 @pytest.mark.parametrize("pcp_size,tp_size", [(1, 1), (1, 2), (2, 1), (2, 2), (8, 1)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
 @pytest.mark.parametrize("vocab_range", ["small", "fp32_boundary", "above_fp32_boundary"])
