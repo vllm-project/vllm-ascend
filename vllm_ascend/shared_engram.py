@@ -8,22 +8,13 @@ import threading
 import time
 from pathlib import Path
 
-import torch
-import torch_npu  # noqa: F401
-from safetensors import safe_open
-
-# Initialize the normal operator registry before Engram's DeviceOperator import.
-import vllm_ascend.ops  # noqa: F401
-from vllm_ascend.models.deepseek_v41.engram.shared_pool import (
-    SharedPoolOwner,
-    checkpoint_identity,
-    has_ple_checkpoint,
-    parse_endpoint,
-    shard_range,
-)
-
 
 def load_tables(owner, model, stop):
+    import torch
+    from safetensors import safe_open
+
+    from vllm_ascend.models.deepseek_v41.engram.shared_pool import shard_range
+
     root = Path(model)
     config = json.loads((root / "config.json").read_text())["text_config"]
     index = json.loads((root / "quant_model_weights.safetensors.index.json").read_text())["weight_map"]
@@ -77,7 +68,9 @@ def load_tables(owner, model, stop):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="For other backends, use --backend a2 or a5 followed by --help."
+    )
     parser.add_argument("--model", required=True)
     parser.add_argument("--backend", required=True, choices=("a3",))
     parser.add_argument("--endpoint", required=True, help="Reachable owner control host:port")
@@ -88,6 +81,18 @@ def main():
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--generation", help="Shared unique generation for sharded owners")
     args = parser.parse_args()
+    import torch
+    import torch_npu  # noqa: F401
+
+    # Initialize the normal operator registry before Engram's DeviceOperator import.
+    import vllm_ascend.ops  # noqa: F401
+    from vllm_ascend.models.deepseek_v41.engram.shared_pool import (
+        SharedPoolOwner,
+        checkpoint_identity,
+        has_ple_checkpoint,
+        parse_endpoint,
+    )
+
     parse_endpoint(args.endpoint)
     torch.npu.set_device(args.device)
     stop = threading.Event()
@@ -134,10 +139,15 @@ def main():
 
 
 def dispatch():
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--backend", choices=("a2", "a3", "a5"))
+    parser.add_argument("--endpoint", default="")
     args, _ = parser.parse_known_args()
-    if args.backend in ("a2", "a5"):
+    if args.backend == "a5" and args.endpoint.startswith("/"):
+        from vllm_ascend.engram_node_shared import run_cli
+
+        run_cli()
+    elif args.backend in ("a2", "a5"):
         from vllm_ascend.shared_engram_rdma import main as rdma_main
 
         rdma_main()
