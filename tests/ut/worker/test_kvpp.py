@@ -11,6 +11,7 @@ from vllm.config import KVTransferConfig
 
 from tests.ut.kvpp_utils import (
     ManualExecutor,
+    allocate_kvpp_test_cache,
     indexer_name,
     layer_name,
     make_attention_cache_case,
@@ -18,10 +19,14 @@ from tests.ut.kvpp_utils import (
     make_dspark_kvpp_case,
     make_kvpp_config,
     make_kvpp_specs,
+    make_layer_cache_configs,
 )
-from vllm_ascend.core.kv_cache_placement import register_kvpp_draft_layers
+from vllm_ascend.core.kv_cache_placement import (
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+    register_kvpp_draft_layers,
+)
 from vllm_ascend.distributed import kvpp as transport_module
-from vllm_ascend.worker import kvpp_cache
 from vllm_ascend.worker.v2 import kvpp
 
 
@@ -52,8 +57,7 @@ class TestKVPPRuntime(TestCase):
         )
         stack.enter_context(patch.object(kvpp, "ThreadPoolExecutor", return_value=self.executor))
         self.group = SimpleNamespace(rank_in_group=1, ranks=[4, 9], device_group=object())
-        for module in (kvpp, kvpp_cache):
-            stack.enter_context(patch.object(module, "get_kvpp_group", return_value=self.group))
+        stack.enter_context(patch.object(kvpp, "get_kvpp_group", return_value=self.group))
         self.broadcast = stack.enter_context(patch.object(transport_module.dist, "broadcast"))
 
     def test_broadcast_covers_only_the_contiguous_mla_and_indexer_bundle(self):
@@ -83,9 +87,12 @@ class TestKVPPRuntime(TestCase):
                 if not explicit:
                     for name, parts in caches.items():
                         context[name].kv_cache = parts
+                plan = create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs(specs), self.group.rank_in_group
+                )
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
-                    kv_cache_config=make_cache_config(specs, 2),
+                    kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(specs, 2), plan),
                     static_forward_context=context,
                     kv_caches=caches if explicit else None,
                 )
@@ -108,17 +115,23 @@ class TestKVPPRuntime(TestCase):
                 self.assertEqual(torch.count_nonzero(caches[mtp][0]), 0)
 
     def test_inactive_runtime_does_not_install_hooks_or_schedule_work(self):
-        for enabled, draft_only in ((False, False), (True, True)):
-            with self.subTest(enabled=enabled, draft_only=draft_only):
-                config = make_kvpp_config()
+        for enabled, tp, draft_only in ((False, 3, False), (True, 1, False), (True, 3, True)):
+            with self.subTest(enabled=enabled, tp=tp, draft_only=draft_only):
+                config = make_kvpp_config(tp)
                 config.additional_config["enable_kvpp"] = enabled
                 context = config.compilation_config.static_forward_context
                 specs = make_kvpp_specs()
                 if draft_only:
                     specs = {layer_name(17): specs[layer_name(17)]}
+                kv_cache_config = make_cache_config(specs)
+                if enabled:
+                    plan = create_kvpp_cache_allocation_plan(
+                        config, make_layer_cache_configs(specs), self.group.rank_in_group
+                    )
+                    kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, plan)
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
-                    kv_cache_config=make_cache_config(specs),
+                    kv_cache_config=kv_cache_config,
                     static_forward_context=context,
                     kv_caches={},
                 )
@@ -127,6 +140,50 @@ class TestKVPPRuntime(TestCase):
                 self.assertIsNone(runtime.scheduler)
                 self.assertFalse(self.executor.submitted)
                 self.assertFalse(any(hasattr(context[name].impl, "layerwise_kv_cache_hook") for name in specs))
+
+    def test_single_tensor_binding_creates_contiguous_broadcast_buffer(self):
+        main = layer_name(9)
+        config = make_kvpp_config(2)
+        _, specs, layers = make_attention_cache_case(False, mla_cache_layout="token_interleaved")
+        specs = {main: specs[main]}
+        context = config.compilation_config.static_forward_context
+        context[main] = layers[main]
+        context[main].impl = SimpleNamespace()
+        runner = SimpleNamespace(speculator=SimpleNamespace(draft_attn_layer_names=set()))
+        register_kvpp_draft_layers(config, runner, specs, is_last_pp_rank=True)
+        backing = torch.full((100,), -1, dtype=torch.int8)
+        # Single-tensor binding (e.g. FlashMLA unpacking a 1-element tuple).
+        bound = backing[4:100].view(torch.bfloat16).view(2, 2, 1, 12)
+        plan = create_kvpp_cache_allocation_plan(config, make_layer_cache_configs(specs), self.group.rank_in_group)
+        runtime = kvpp.KVPPRuntime.create_from_kv_cache(
+            vllm_config=config,
+            kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(specs, 2), plan),
+            static_forward_context=context,
+            kv_caches={main: bound},
+        )
+        self.assertEqual(runtime.scheduler.attention_layer_names, (main,))
+        self.broadcast.reset_mock()
+        runtime.prepare_forward(True)
+        self.executor.run_next()
+        context[main].impl.layerwise_kv_cache_hook.wait_for_layer(main)
+        runtime.complete_forward()
+        self.assertEqual(self.broadcast.call_count, 1)
+        payload = self.broadcast.call_args.args[0]
+        self.assertEqual((payload.dtype, payload.shape, payload.storage_offset()), (torch.int8, (96,), 4))
+        payload.copy_(torch.arange(96, dtype=torch.int8))
+        torch.testing.assert_close(bound.reshape(-1).view(torch.int8), torch.arange(96, dtype=torch.int8))
+        self.assertTrue(torch.all(backing[:4] == -1))
+
+    def test_create_from_kv_cache_requires_kvpp_allocation_plan(self):
+        config = make_kvpp_config(2)
+        specs = make_kvpp_specs()
+        with self.assertRaisesRegex(ValueError, "KVPP requires an initialized KVPP allocation plan"):
+            kvpp.KVPPRuntime.create_from_kv_cache(
+                vllm_config=config,
+                kv_cache_config=make_cache_config(specs, 2),
+                static_forward_context=config.compilation_config.static_forward_context,
+                kv_caches={},
+            )
 
     def test_only_layerwise_store_defers_first_prefetch_until_attention(self):
         store = "AscendStoreConnector"
@@ -153,9 +210,13 @@ class TestKVPPRuntime(TestCase):
                     kv_connector=name, kv_role="kv_producer", kv_connector_extra_config=extra
                 )
                 main = layer_name(9)
+                main_specs = {main: make_kvpp_specs()[main]}
+                plan = create_kvpp_cache_allocation_plan(
+                    config, make_layer_cache_configs(main_specs), self.group.rank_in_group
+                )
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config,
-                    kv_cache_config=make_cache_config({main: make_kvpp_specs()[main]}),
+                    kv_cache_config=apply_kvpp_kv_cache_plan(make_cache_config(main_specs), plan),
                     static_forward_context=config.compilation_config.static_forward_context,
                     kv_caches={main: (torch.zeros(96, dtype=torch.int8),)},
                 )
@@ -189,14 +250,28 @@ class TestKVPPRuntime(TestCase):
             self.assertFalse(self.executor.pending)
         self.assertEqual(transport.prefetch.call_count, 6)
 
-    def test_dspark_prefetch_skips_draft_layers_and_broadcasts_from_each_owner(self):
-        self.group.ranks = [4, 9, 12]
-        for names in (None, ("draft.layers.9.attn", "draft.layers.103.attn", "draft.cache")):
-            with self.subTest(names=names):
-                config, specs, drafts = make_dspark_kvpp_case(draft_names=names)
-                cache = make_cache_config(specs)
-                caches = kvpp_cache.allocate_kvpp_cache(config, cache, torch.device("cpu"))
+    def test_target_broadcasts_follow_physical_owners_and_preserve_drafts(self):
+        # Non-consecutive device ranks expose confusion between group and global ranks.
+        for tp, pcp, ranks, sources, draft_names in (
+            (3, 1, [4, 9, 12], [4, 4, 4, 9, 9, 9, 12, 12], None),
+            (
+                3,
+                1,
+                [4, 9, 12],
+                [4, 4, 4, 9, 9, 9, 12, 12],
+                ("draft.layers.9.attn", "draft.layers.103.attn", "draft.cache"),
+            ),
+            (1, 2, [4, 9], [4] * 4 + [9] * 4, (layer_name(17),)),
+            (2, 2, [4, 9, 12, 17], [4, 4, 9, 9, 12, 12, 17, 17], (layer_name(17),)),
+        ):
+            with self.subTest(tp=tp, pcp=pcp, drafts=draft_names):
+                self.group.ranks = ranks
+                if pcp == 1:
+                    config, specs, drafts = make_dspark_kvpp_case(tp, draft_names=draft_names)
+                else:
+                    config, specs, drafts = make_kvpp_config(tp, pcp), make_kvpp_specs(), draft_names
                 context = config.compilation_config.static_forward_context
+                _, cache, caches = allocate_kvpp_test_cache(config, specs, self.group.rank_in_group, drafts=drafts)
                 runtime = kvpp.KVPPRuntime.create_from_kv_cache(
                     vllm_config=config, kv_cache_config=cache, static_forward_context=context, kv_caches=caches
                 )
@@ -204,16 +279,29 @@ class TestKVPPRuntime(TestCase):
                 self.assertEqual(runtime.scheduler.attention_layer_names, targets)
                 self.assertFalse(any(hasattr(context[name].impl, "layerwise_kv_cache_hook") for name in drafts))
                 self.broadcast.reset_mock()
+                self.broadcast.side_effect = self.receive_layer
                 runtime.prepare_forward(True)
-                for name in targets:
+                for name, source in zip(targets, sources, strict=True):
                     self.executor.run_next()
                     context[name].impl.layerwise_kv_cache_hook.wait_for_layer(name)
-                    self.assertEqual(self.broadcast.call_args.args[0].data_ptr(), caches[name][0].data_ptr())
+                    payload = self.broadcast.call_args.args[0]
+                    self.assertEqual(payload.data_ptr(), caches[name][0].data_ptr())
+                    self.assertTrue(torch.all(caches[name][0] == source))
+                    if name == layer_name(11):
+                        for part in caches[indexer_name(11)]:
+                            self.assertTrue(torch.all(part == source))
                 runtime.complete_forward()
-                self.assertEqual(
-                    [call.kwargs["src"] for call in self.broadcast.call_args_list], [4, 4, 4, 9, 9, 9, 12, 12]
-                )
+                self.assertEqual([call.kwargs["src"] for call in self.broadcast.call_args_list], sources)
                 self.assertFalse(self.executor.pending)
+                for name in drafts:
+                    for part in caches[name]:
+                        self.assertEqual(torch.count_nonzero(part).item(), 0)
+
+    def receive_layer(self, tensor, *, src, group, async_op):
+        self.assertIs(group, self.group.device_group)
+        self.assertTrue(async_op)
+        tensor.fill_(src)
+        return self.broadcast.return_value
 
     def test_prefetch_failure_stops_the_pipeline(self):
         for layerwise in (False, True):

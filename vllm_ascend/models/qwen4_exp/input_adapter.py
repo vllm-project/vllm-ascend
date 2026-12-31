@@ -11,12 +11,14 @@ MRoPE cache gather.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from typing import Any
 
 import torch
 
 from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+from vllm_ascend.ops.triton.qwen4_exp import qsa_metadata
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import qli_padded_query_heads
 
 from .c8_formats import QSAIndexerFormat, QSAKVCacheFormat, layer_kv_format
@@ -156,11 +158,13 @@ class _Qwen4ExpPreparedRotaryEmbedding(torch.nn.Module):
 class Qwen4ExpPreparedInputAdapter:
     """Prepare model-specific replay inputs without changing public MRV2."""
 
-    def __init__(self, layers: Iterable[torch.nn.Module]) -> None:
+    def __init__(self, layers: Iterable[torch.nn.Module], *, max_num_tokens: int) -> None:
+        self._max_num_tokens = max_num_tokens
         self._layers: tuple[Any, ...] = ()
         self._rope_buffers: dict[tuple[int, tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
         self._graph_query_offsets: dict[tuple[torch.device, int, int], torch.Tensor] = {}
         self._metadata_buffers: dict[tuple[object, ...], torch.Tensor] = {}
+        self._gbsa_scratch: dict[tuple[torch.device, int, int], dict[str, torch.Tensor]] = {}
         self.register_layers(layers)
 
     def register_layers(self, layers: Iterable[torch.nn.Module], *, is_draft: bool = False) -> None:
@@ -189,49 +193,48 @@ class Qwen4ExpPreparedInputAdapter:
 
     def prepare_positions(self, positions: torch.Tensor, num_tokens: int) -> None:
         """Prepare one- or three-axis MRoPE positions for capture/replay."""
-        if positions.ndim == 1:
-            positions = positions[:num_tokens]
-        elif positions.ndim == 2:
-            positions = positions[:, :num_tokens]
-        else:
+        if num_tokens > self._max_num_tokens:
+            raise ValueError(f"QSA positions exceed the token capacity: {num_tokens} > {self._max_num_tokens}")
+        if positions.ndim not in (1, 2):
             raise ValueError("QSA positions must be one- or two-dimensional")
+        if not 0 <= num_tokens <= positions.shape[-1]:
+            raise ValueError(f"Invalid QSA token count {num_tokens} for position length {positions.shape[-1]}")
+        positions = positions[..., :num_tokens]
         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+        layout = tuple(positions.shape[:-1])
         for layer in self._layers:
             if getattr(layer, "is_mtp_qsa", False) or layer.layer_name.startswith("mtp."):
                 continue
             cache = layer.rotary_emb.cos_sin_cache
-            cache_key = (
-                cache.data_ptr(),
-                tuple(positions.shape),
-                layer.q_norm.weight.dtype,
-                layer.q_norm.weight.device,
-            )
-            prepared = prepared_by_cache.get(cache_key)
-            if prepared is not None:
-                if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
-                    layer.rotary_emb.set_prepared_cos_sin(prepared)
-                else:
-                    layer._qsa_prepared_cos_sin = prepared
-                continue
-            safe_positions = positions.clamp(0, cache.shape[0] - 1).contiguous()
-            gathered = cache[safe_positions]
-            target_dtype = layer.q_norm.weight.dtype
-            if gathered.device != layer.q_norm.weight.device:
-                gathered = gathered.to(layer.q_norm.weight.device)
-            if gathered.dtype != target_dtype:
-                gathered = gathered.to(target_dtype)
-            key = (cache.data_ptr(), tuple(gathered.shape), gathered.dtype, gathered.device)
-            buffer = self._rope_buffers.get(key)
+            weight = layer.q_norm.weight
+            cache_key = (cache.data_ptr(), (*layout, cache.shape[-1]), weight.dtype, weight.device)
+            buffer = prepared_by_cache.get(cache_key)
             if buffer is None:
-                buffer = torch.empty_like(gathered)
+                storage = self._rope_buffers.get(cache_key)
+                if storage is None:
+                    # MRV2 prepares dummy inputs before entering ACL graph capture
+                    # and live inputs before replay, so storage lives outside the graph pool.
+                    storage = weight.new_empty((math.prod(layout) * self._max_num_tokens, cache.shape[-1]))
+                    self._rope_buffers[cache_key] = storage
+                # Pack the axes into consecutive rows so short batches keep the
+                # captured address and contiguous strides without padding gaps.
+                rows = storage[: positions.numel()]
+                indices = positions.clamp(0, cache.shape[0] - 1).reshape(-1)
+                # index_select can resize a mismatched out tensor and invalidate the captured address.
+                expected_shape = (indices.numel(), *cache.shape[1:])
+                if rows.shape != expected_shape:
+                    raise RuntimeError(f"QSA RoPE gather shape mismatch: expected {expected_shape}, got {rows.shape}")
+                if cache.dtype == rows.dtype and cache.device == rows.device:
+                    torch.index_select(cache, 0, indices, out=rows)
+                else:
+                    rows.copy_(cache[indices])
+                buffer = rows.view(*positions.shape, cache.shape[-1])
                 torch._dynamo.maybe_mark_dynamic(buffer, positions.ndim - 1)
-                self._rope_buffers[key] = buffer
-            buffer.copy_(gathered)
+                prepared_by_cache[cache_key] = buffer
             if isinstance(layer.rotary_emb, _Qwen4ExpPreparedRotaryEmbedding):
                 layer.rotary_emb.set_prepared_cos_sin(buffer)
             else:
                 layer._qsa_prepared_cos_sin = buffer
-            prepared_by_cache[cache_key] = buffer
 
     def prepare_attention_metadata(
         self,
@@ -519,6 +522,38 @@ class Qwen4ExpPreparedInputAdapter:
         setattr(metadata, field, prepared)
         prepared_this_step[signature] = prepared
 
+    def _get_gbsa_scratch(
+        self,
+        device: torch.device,
+        num_kv_heads: int,
+        rows: int,
+        max_groups: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (device, num_kv_heads, max_groups)
+        entry = self._gbsa_scratch.get(key)
+        if entry is None or entry["visible"].shape[0] < rows:
+            cap_rows = max(256, rows)
+            entry = {
+                "visible": torch.empty((cap_rows,), dtype=torch.int32, device=device),
+                "sparse_count_flat": torch.empty((num_kv_heads * cap_rows,), dtype=torch.int32, device=device),
+                "sparse_idx_flat": torch.zeros(
+                    (num_kv_heads * cap_rows * max_groups,),
+                    dtype=torch.int32,
+                    device=device,
+                ),
+                "cu_q": torch.arange(cap_rows + 1, dtype=torch.int64, device=device),
+            }
+            self._gbsa_scratch[key] = entry
+        visible = entry["visible"][:rows]
+        sparse_count = entry["sparse_count_flat"][: num_kv_heads * rows].view(num_kv_heads, rows)
+        sparse_idx = entry["sparse_idx_flat"][: num_kv_heads * rows * max_groups].view(
+            num_kv_heads,
+            rows,
+            max_groups,
+        )
+        cu_q = entry["cu_q"][: rows + 1]
+        return visible, sparse_count, sparse_idx, cu_q
+
     def _prepare_gbsa(
         self,
         layer: Any,
@@ -610,27 +645,45 @@ class Qwen4ExpPreparedInputAdapter:
             return
         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
             graph_cu_q.copy_(graph_offsets)
-        # Match both Python indexing and the Triton preparation kernel: a
-        # negative request index addresses from the end, so graph-padding -1
-        # rows use the final request rather than request zero.
-        req_i64 = token_to_req.to(torch.int64)
-        visible = torch.minimum(
-            positions.add(1).clamp_min(0),
-            raw.seq_lens[req_i64],
-        ).to(torch.int32)
-        # GBSA handles the incomplete group implicitly, outside the indexer's top-k budget.
-        counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
-        sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
-        sparse_idx = torch.zeros(
-            (num_kv_heads, rows, max_groups),
-            dtype=torch.int32,
-            device=positions.device,
-        )
-        if cu_q is None:
-            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
-            kv_lengths = visible
+        if positions.device.type == "npu" and qsa_metadata.HAS_TRITON:
+            visible, sparse_count, sparse_idx, scratch_cu_q = self._get_gbsa_scratch(
+                positions.device,
+                num_kv_heads,
+                rows,
+                max_groups,
+            )
+            qsa_metadata.prepare_gbsa_visible_and_counts(
+                positions,
+                raw.seq_lens,
+                token_to_req,
+                visible,
+                sparse_count,
+                rows=rows,
+                max_groups=max_groups,
+                compress_ratio=GBSA_COMPRESS_RATIO,
+                num_kv_heads=num_kv_heads,
+            )
+            if cu_q is None:
+                cu_q = scratch_cu_q
         else:
-            kv_lengths = raw.seq_lens
+            # Match both Python indexing and the Triton preparation kernel: a
+            # negative request index addresses from the end, so graph-padding -1
+            # rows use the final request rather than request zero.
+            req_i64 = token_to_req.to(torch.int64)
+            visible = torch.minimum(
+                positions.add(1).clamp_min(0),
+                raw.seq_lens[req_i64],
+            ).to(torch.int32)
+            counts = visible.floor_divide(GBSA_COMPRESS_RATIO).clamp_max(max_groups)
+            sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+            sparse_idx = torch.zeros(
+                (num_kv_heads, rows, max_groups),
+                dtype=torch.int32,
+                device=positions.device,
+            )
+            if cu_q is None:
+                cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
+        kv_lengths = raw.seq_lens if request_layout else visible
         # FULL graph slots can reserve more queries than a padded request has KV.
         # Keep storage offsets for indexing and pass the usable causal span separately.
         used_q = torch.minimum(cu_q.diff().to(torch.int32), kv_lengths) if is_quantized and request_layout else None
@@ -685,11 +738,7 @@ class Qwen4ExpPreparedInputAdapter:
                 if (full_graph and used_q is not None)
                 else used_q
             )
-            if request_layout:
-                req_idx = torch.where(req_i64 < 0, req_i64 + requests, req_i64)
-                has_visible = ((positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
-            else:
-                has_visible = (visible > 0).view(-1, 1, 1)
+            has_visible = (visible > 0).view(-1, 1, 1)
             cached_has_visible = (
                 self._persistent_metadata(("gbsa_has_visible", rows), has_visible) if full_graph else has_visible
             )

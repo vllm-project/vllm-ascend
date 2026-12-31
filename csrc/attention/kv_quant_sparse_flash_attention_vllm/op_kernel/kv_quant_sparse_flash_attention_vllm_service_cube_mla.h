@@ -464,9 +464,15 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::CopyInMm1KVToL1(LocalTensor<K_R
     uint32_t nL1, uint32_t nL1Size, uint32_t nL1SizeAlign, uint32_t kL1, uint32_t kSize)
 {
     if constexpr (QSFAT::noRope) {
-        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 + nL1 * N_SPLIT_SIZE * 512 + kL1 * 256;
-        GlobalTensor<K_ROPE_T> source = kvMergeGm_[offset];
-        DataCopyGmNDToL1<K_ROPE_T>(bL1Tensor, source, nL1Size, nL1SizeAlign, 256, 512);
+        // Reuse the NZ workspace layout for both MM1 and MM2.
+        DataCopyParams params;
+        params.blockLen = nL1Size;
+        params.blockCount = 256 / BLOCK_ELEMENT_NUM;
+        params.srcStride = constInfo.s2BaseSize - nL1Size;
+        params.dstStride = nL1SizeAlign - nL1Size;
+        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 +
+                          nL1 * N_SPLIT_SIZE * BLOCK_ELEMENT_NUM + kL1 * 256 * constInfo.s2BaseSize;
+        DataCopy(bL1Tensor, kvMergeGm_[offset], params);
     } else {
         DataCopyParams copyParams;
         copyParams.blockLen = nL1Size;
@@ -584,14 +590,6 @@ template <typename QSFAT>
 __aicore__ inline void QSFAMatmulService<QSFAT>::CopyInMm2KVToL1(LocalTensor<K_ROPE_T>& bL1Tensor, const RunInfo& info,
     uint32_t nL1, uint32_t qsfaKL1, uint32_t qsfaKOffset, uint32_t kL0Size, uint32_t kL0SizeAlign, uint32_t nL1Size)
 {
-    if constexpr (QSFAT::noRope) {
-        uint64_t offset = info.loop % 4 * N_WORKSPACE_SIZE * 576 + qsfaKL1 * 128 * 512 + nL1 * N_SPLIT_SIZE;
-        GlobalTensor<K_ROPE_T> source = kvMergeGm_[offset];
-        LocalTensor<K_ROPE_T> target = bL1Tensor[(qsfaKL1 - qsfaKOffset) * 128 * N_SPLIT_SIZE];
-        DataCopyGmNDToL1<K_ROPE_T>(target, source, kL0Size, kL0SizeAlign, nL1Size, 512);
-        return;
-    }
-
     DataCopyParams copyParams;
     copyParams.blockLen = kL0Size;
     copyParams.blockCount = nL1Size / BLOCK_ELEMENT_NUM;
@@ -702,12 +700,16 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm1(const RunInfo& info,
         // 左矩阵L1选择12块还是34块的index, 由m l1 index决定
         // 左矩阵L1选择12块或34块的前一块还是后一块, 由k l1 index决定
         uint32_t mIdx = qpL1BufIter + mL1;
-        ka = GetQPL1RealIdx(mIdx, 0);
+        ka = (QSFAT::noRope && constInfo.gSize == 64) ? 0U : GetQPL1RealIdx(mIdx, 0);
         LocalTensor<Q_T> aL1Tensor = l1QPTensor[ka * L1_BLOCK_OFFSET];
+        // For a single 64-head group, Q owns the first L1 pair across S2 tiles.
+        // Keep the ownership events balanced even when no DMA is required.
         WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[ka]);
-        CopyInMm1AToL1(aL1Tensor, info, mSplitInfo.nBufferStartM + mL1 * M_SPLIT_SIZE, mL1Size, kSize, 0);
-        SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
-        WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+        if (!QSFAT::noRope || constInfo.gSize != 64 || info.isFirstSInnerLoop) {
+            CopyInMm1AToL1(aL1Tensor, info, mSplitInfo.nBufferStartM + mL1 * M_SPLIT_SIZE, mL1Size, kSize, 0);
+            SetFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+            WaitFlag<HardEvent::MTE2_MTE1>(mte21QPIds[ka]);
+        }
         for (uint32_t nL1 = 0; nL1 < nL1Loops; nL1++) { // L1切n, 512/128=4
             if (nL1 == (nL1Loops - 1)) {
                 // 尾块重新计算size
@@ -833,14 +835,22 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
             // 此处必须先初始化kL0Size, 再求kL0Loops, 否则由于循环会改变kL0Size大小, 导致kL0Loops错误
             kL0Loops = (kL1Size + kL0Size - 1) / kL0Size;
             kL0SizeAlign = kL0Size;
-            for (uint32_t qsfaKL1 = qsfaKOffset; qsfaKL1 < kL0Loops + qsfaKOffset; qsfaKL1++) { // 128 循环搬pa
-                if (qsfaKL1 == qsfaKOffset + kL0Loops - 1) {
-                    // 尾块
-                    kL0Size = kL1Size - (kL0Loops - 1) * kL0Size;
-                    kL0SizeAlign = QSFAAlign(kL0Size, 16U);
-                }
-                if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
-                    CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKL1, qsfaKOffset, kL0Size, kL0SizeAlign, nL1Size);
+            // A full NZ tile fits in one L1 slot. Keep the 128-row L0 transfers
+            // and select their row windows within the same 256-row source.
+            static_assert(256 * N_SPLIT_SIZE <= L1_BLOCK_OFFSET, "MM2 KV tile exceeds its L1 slot");
+            const bool combinedKv = QSFAT::noRope && TEMPLATE_MODE == V_TEMPLATE && kL1Size == 256;
+            if (combinedKv) {
+                CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKOffset, qsfaKOffset, kL1Size, kL1SizeAlign, nL1Size);
+            } else {
+                for (uint32_t qsfaKL1 = qsfaKOffset; qsfaKL1 < kL0Loops + qsfaKOffset; qsfaKL1++) { // 128 循环搬pa
+                    if (qsfaKL1 == qsfaKOffset + kL0Loops - 1) {
+                        // 尾块
+                        kL0Size = kL1Size - (kL0Loops - 1) * kL0Size;
+                        kL0SizeAlign = QSFAAlign(kL0Size, 16U);
+                    }
+                    if constexpr (TEMPLATE_MODE == V_TEMPLATE) {
+                        CopyInMm2KVToL1(bL1Tensor, info, nL1, qsfaKL1, qsfaKOffset, kL0Size, kL0SizeAlign, nL1Size);
+                    }
                 }
             }
             SetFlag<HardEvent::MTE2_MTE1>(mte21KVIds[qsfaKb]);
@@ -855,7 +865,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                 }
 
                 uint32_t mIdx = mBaseIdx + qsfaML1;
-                ka = GetQPL1RealIdx(mIdx, k1);
+                ka = (QSFAT::noRope && constInfo.gSize == 64) ? 2U + k1 : GetQPL1RealIdx(mIdx, k1);
                 LocalTensor<K_ROPE_T> aL1Tensor = l1QPTensor[ka * L1_BLOCK_OFFSET];
                 if (nL1 == 0) {
                     WaitFlag<HardEvent::MTE1_MTE2>(mte21QPIds[ka]);
@@ -881,7 +891,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                     LocalTensor<K_ROPE_T> bL0Tensor =
                         bL0TensorPingPong[(abL0BufIter % 2) * (L0B_PP_SIZE / sizeof(K_ROPE_T))];
                     LoadData3DParamsV2<K_ROPE_T> loadData3DParamsForB;
-                    loadData3DParamsForB.l1H = kL0SizeAlign / 16; // 源操作数height
+                    loadData3DParamsForB.l1H = (combinedKv ? kL1SizeAlign : kL0SizeAlign) / 16;
                     loadData3DParamsForB.l1W = 16;                // 源操作数weight=16，目的height=l1H*L1W
                     loadData3DParamsForB.padList[0] = 0;
                     loadData3DParamsForB.padList[1] = 0;
@@ -890,7 +900,7 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
 
                     loadData3DParamsForB.mExtension = kL0SizeAlign; // 在目的操作数height维度的传输长度
                     loadData3DParamsForB.kExtension = nL1SizeAlign; // 在目的操作数width维度的传输长度
-                    loadData3DParamsForB.mStartPt = 0;              // 卷积核在目的操作数width维度的起点
+                    loadData3DParamsForB.mStartPt = combinedKv ? qsfaKL0 * qsfaBaseK : 0;
                     loadData3DParamsForB.kStartPt = 0;              // 卷积核在目的操作数height维度的起点
                     loadData3DParamsForB.strideH = 1;
                     loadData3DParamsForB.strideW = 1;
@@ -905,8 +915,8 @@ __aicore__ inline void QSFAMatmulService<QSFAT>::ComputeMm2(const RunInfo& info,
                     loadData3DParamsForB.fMatrixCtrl = 0;
                     // 源操作数的通道数。膨胀系数为1时，目的weight为filterW*filterH*channelSize
                     loadData3DParamsForB.channelSize = nL1SizeAlign;
-                    LoadData<K_ROPE_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[qsfaKL0 * qsfaBaseK * qsfaBaseN],
-                                                        loadData3DParamsForB);
+                    const uint32_t bOffset = combinedKv ? 0 : qsfaKL0 * qsfaBaseK * qsfaBaseN;
+                    LoadData<K_ROPE_T, LOAD3DV2_CONFIG>(bL0Tensor, bL1Tensor[bOffset], loadData3DParamsForB);
                     LocalTensor<K_ROPE_T> aL0Tensor =
                         aL0TensorPingPong[(abL0BufIter % 2) * (L0A_PP_SIZE / sizeof(K_ROPE_T))];
                     LoadData3DParamsV2<K_ROPE_T> loadData3DParamsForA;

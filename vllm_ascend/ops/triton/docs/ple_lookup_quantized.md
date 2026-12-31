@@ -87,7 +87,7 @@ INT32/INT64 and sliced IDs, changed IDs during graph replay, metadata rejection,
 and decode/batched-decode/MTP-shaped/prefill row counts at width 160.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_ple_quant_lookup.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_ple_quant_lookup.py
 ```
 
 Model-level dataset accuracy and latency/throughput must be reported separately

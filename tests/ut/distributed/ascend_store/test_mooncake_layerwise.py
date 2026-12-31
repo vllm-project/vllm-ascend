@@ -25,7 +25,10 @@ import numpy as np
 
 # isort: off
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_vllm_config
+import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm_ascend.ascend_config import AscendConfig, SparseKVOffloadConfig
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
@@ -295,11 +298,23 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.model_name = "model"
         worker.head_or_tp_rank = 0
         worker.metadata = [KeyMetadata("model", 0, 0, 0)]
+        spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.uint8)
+        layer_cfg = (
+            SlidingWindowManager.layer_config(spec, sliding_window=16)
+            if sliding
+            else FullAttentionManager.layer_config(spec)
+        )
+        worker.kv_cache_config = KVCacheConfig(
+            num_blocks=4,
+            kv_cache_tensors=[],
+            kv_cache_groups=[KVCacheGroup.from_layers({"model.layers.0.attn": layer_cfg})],
+        )
         worker.backend_name = "mooncake"
         worker.layerwise_backend = mooncake_backend.MooncakeBackend
+        vllm_config = make_vllm_config(pp_size=1, tp_size=1)
         worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
-            vllm_config=SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1)),
-            kv_cache_config=None,
+            vllm_config=vllm_config,
+            kv_cache_config=worker.kv_cache_config,
             model_name=worker.model_name,
             use_hybrid=False,
             grouped_block_size=worker.grouped_block_size,
@@ -311,7 +326,7 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker.use_kvpp = False
         worker.has_shared_kv = False
         worker._dflash_draft_start_layer = None
-        worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+        worker.vllm_config = vllm_config
         worker._layer_load_aborted = threading.Event()
         worker._load_session_lock = threading.Lock()
         worker._invalid_block_ids_lock = threading.Lock()
@@ -319,8 +334,6 @@ class TestMooncakeWorkerSessionPreparation(unittest.TestCase):
         worker._failed_requests = set()
         worker.kv_recv_thread = MagicMock(load_disabled=threading.Event())
         worker.cacheable_group_ids = [0]
-        group = SimpleNamespace(manager_cls=SlidingWindowManager if sliding else FullAttentionManager)
-        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
         worker._data_plane = make_data_plane(worker)
         worker.layerwise_offload = False
         worker.independent_layers = []

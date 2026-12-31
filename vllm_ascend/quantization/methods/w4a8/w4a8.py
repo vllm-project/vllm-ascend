@@ -247,6 +247,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
                 pertoken_scale=layer.ascend_pertoken_scale,
                 activation=layer.activation,
+                lora_context=getattr(layer, "_ascend_moe_lora_context", None),
                 is_per_channel_weight=self.is_per_channel_weight,
             ),
             quant_method=self,
@@ -598,7 +599,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_list_type=group_list_type,
             output_dtype=torch.bfloat16,
         )[0]
-        dispose_tensor(mlp_compute_input.hidden_states)
+        if mlp_compute_input.lora_context is None:
+            dispose_tensor(mlp_compute_input.hidden_states)
         return hidden_states
 
     def apply_act_quant(self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor):
@@ -608,6 +610,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         _, _, w2, w2_scale = self._get_mlp_weights(mlp_compute_input.layer)
         _, bias2 = self._get_mlp_scale_bias(mlp_compute_input.layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
+        min_rows = get_current_hardware_profile().w4a8_gmm2_tuning_min_rows
+        tuning_config = [0, 0, -1] if min_rows is not None and hidden_states.shape[0] >= min_rows else None
         return torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w2,
@@ -619,6 +623,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             group_type=0,
             group_list=group_list,
             output_dtype=torch.bfloat16,
+            tuning_config=tuning_config,
         )[0]
 
     def process_weights_after_loading_modelslim(self, layer):

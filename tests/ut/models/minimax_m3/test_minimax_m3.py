@@ -201,7 +201,7 @@ class TestMiniMaxM3Modeling(unittest.TestCase):
 
     def test_mmrs_token_limits(self):
         self.assertEqual(_MMRS_MIN_TOKENS, 256)
-        self.assertEqual(_MMRS_MAX_TOKENS, 16384)
+        self.assertIsNone(_MMRS_MAX_TOKENS)
 
     def test_pp_auxiliary_states_match_unsplit_target(self):
         from vllm.v1.worker.gpu.pp_utils import PPHandler

@@ -35,6 +35,17 @@ class AscendW8A8LinearMethod310(AscendW8A8Linear310pScheme):
       - This scheme is discovered via 310P local registry.
     """
 
+    @staticmethod
+    def wrap_deq_scale_loader(weight_loader):
+        def load_deq_scale(param, loaded_weight, *args, **kwargs):
+            # 310P expects the FP32 bits in the low 32 bits of each INT64.
+            # Numeric conversion would truncate sub-unit scales to zero.
+            if loaded_weight.dtype == torch.float32:
+                loaded_weight = loaded_weight.view(torch.int32).long()
+            return weight_loader(param, loaded_weight, *args, **kwargs)
+
+        return load_deq_scale
+
     def get_perchannel_param(self, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
         params: dict[str, Any] = {}
         params["quant_bias"] = torch.empty(output_size, dtype=torch.int32)

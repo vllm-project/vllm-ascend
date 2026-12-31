@@ -27,16 +27,14 @@ from vllm_ascend.attention.dsa_v41 import (
 )
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
-    apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
+    iter_pcp_segment_ranges,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 def get_v41_cp_classes():
@@ -137,8 +135,7 @@ def build_v41_pcp_c2_metadata(
     rank,
     device,
     *,
-    decode_sharded,
-    dcp_world_size=1,
+    rank_segments,
     min_send_rows,
     num_local_reqs,
     num_ring_rows,
@@ -146,29 +143,27 @@ def build_v41_pcp_c2_metadata(
     buffer_capacity,
 ):
     """Use runner segment ownership; send chunk ends and each request's ring tail."""
-    query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
-    query_start_rows = batch.query_start_loc_np[: batch.num_reqs + 1]
-    is_prefilling = apply_prefill_as_decode_mask(
-        batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
-    )[: batch.num_reqs]
-    manager = AscendPCPManager.__new__(AscendPCPManager)
-    manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
-    manager.shard_decode_requests = decode_sharded
-    rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    num_reqs = batch.num_reqs
+    if batch.is_dummy:
+        # Capture and idle DP skip partitioning. Keep padded collectives but no valid ring writes.
+        rank_segments = [[] for _ in range(world)]
+        num_reqs = 0
+    elif rank_segments is None:
+        raise ValueError("Missing PCP segments for V4.1 C2 metadata")
+
+    query_start_rows = batch.query_start_loc_np
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
-        for segment in peer_segments:
-            req_idx = segment.global_batch_req_idx
-            chunk_start_row = segment.global_batch_slice.start
-            chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
+        for req_idx, chunk_start_row, local_start, length in iter_pcp_segment_ranges(peer_segments, query_start_rows):
+            chunk_end_row = min(chunk_start_row + length, batch.num_tokens)
             if chunk_end_row <= chunk_start_row:
                 continue
             ring_tail_start_row = max(
                 chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
             )
             for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
-                global_to_local_rows[global_row] = segment.rank_local_batch_slice.start + global_row - chunk_start_row
+                global_to_local_rows[global_row] = local_start + global_row - chunk_start_row
         rank_send_rows.append(sorted(global_to_local_rows.items()))
     num_send_rows = max(1, min_send_rows, *(len(rows) for rows in rank_send_rows))
     global_to_gathered_rows: dict[int, int] = {}
@@ -177,8 +172,7 @@ def build_v41_pcp_c2_metadata(
             # Replicated tokens use the first copy in the rank-major gather.
             global_to_gathered_rows.setdefault(global_row, peer_rank * num_send_rows + send_row_idx)
     prev_token_row_indices = []
-    for segment in rank_segments[rank]:
-        req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
+    for req_idx, chunk_start_row, _, _ in iter_pcp_segment_ranges(rank_segments[rank], query_start_rows):
         # CPU lengths can be optimistic after draft rejection. The pooling
         # kernel uses the exact device start to decide whether it needs this row.
         prev_token_row_indices.append(
@@ -187,7 +181,7 @@ def build_v41_pcp_c2_metadata(
             else -1
         )
     ring_source_row_indices, ring_request_indices, ring_token_offsets = [], [], []
-    for req_idx in range(len(query_lens)):
+    for req_idx in range(num_reqs):
         request_end_row = min(int(query_start_rows[req_idx + 1]), batch.num_tokens)
         for global_row in range(
             max(int(query_start_rows[req_idx]), request_end_row - STATE_RING_ROWS), request_end_row
@@ -234,7 +228,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     local_num_tokens_after_padding: int
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
-    c2_metadata: V41PCPC2Metadata
+    c2_metadata: V41PCPC2Metadata | None
 
     @classmethod
     def from_local_metadata(
@@ -243,7 +237,7 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
         global_metadata: AscendDSAV41Metadata,
         local_num_tokens_after_padding: int,
         hidden_restore_idx: torch.Tensor,
-        c2_metadata: V41PCPC2Metadata,
+        c2_metadata: V41PCPC2Metadata | None,
     ) -> "AscendDSAV41PCPMetadata":
         values = {field.name: getattr(local, field.name) for field in fields(AscendDSAV41Metadata)}
         values["global_metadata"] = global_metadata
@@ -386,7 +380,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cache_seq_lens=self._cache_seq_lens[:num_reqs].zero_(),
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
@@ -556,13 +550,21 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
 
         kwargs["common_v41_batch_metadata"] = shared
+        if "v41_group_slots" in kwargs:
+            # Replicated decode normally masks one row at a time. The first
+            # batched conversion reads every group, including later rows.
+            if not needs_global_metadata and pcp_context.global_batch.is_dummy and "swa_slots_masked" not in shared:
+                pcp_context.global_slot_mappings.fill_(-1)
+                shared["swa_slots_masked"] = True
+            owner = self._pcp_context_owner
+            kwargs["v41_group_slots"] = (pcp_context.global_slot_mappings, pcp_cache_group_idx)
+            kwargs["v41_swa_slot_owner"] = owner._global_builder if needs_global_metadata else owner
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
             global_kwargs.update(
                 num_actual_reqs=pcp_context.global_batch.num_reqs,
                 build_query=False,
                 update_cache=True,
-                build_compressor_metadata=True,
             )
             global_rope = self._build_pcp_rope_views(
                 global_common, global_cache=True, shared_rope=shared.setdefault("global_rope", {})
@@ -583,7 +585,6 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 # C2 needs each local chunk's start, length and ring page;
                 # token cache writes still use the global metadata.
                 update_cache=not needs_global_metadata or self._cache_kind == "compressor_state",
-                build_compressor_metadata=True,
             )
             for name in ("common_v41_metadata", "common_v41_batch_metadata"):
                 cache = kwargs.get(name)
@@ -614,15 +615,13 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 shared[key] = indices
             local_metadata.dcp_read_layout = layout.for_query_rows(indices, local_metadata.num_reqs)
         c2_metadata = shared.get("c2_metadata")
-        if c2_metadata is None:
-            batch = pcp_context.global_batch
+        if c2_metadata is None and kwargs.get("build_compressor_metadata", True):
             c2_metadata = build_v41_pcp_c2_metadata(
-                batch,
+                pcp_context.global_batch,
                 self._pcp_world_size,
                 self._pcp_rank,
                 self._seq_lens.device,
-                decode_sharded=self._is_decode_sharded,
-                dcp_world_size=self.dcp_size,
+                rank_segments=pcp_context.segments_by_rank,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
@@ -765,6 +764,7 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         from vllm_ascend.ops.triton.compressor.compressor_triton import write_pcp_ring_rows
 
         c2_metadata = local_metadata.swa.c2_metadata
+        assert c2_metadata is not None
         compressor = attn.compressor
         hidden_states_fp32 = hidden_states.float()
         kv, scores = compressor.wkv(hidden_states_fp32), compressor.wgate(hidden_states_fp32)

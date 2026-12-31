@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
-from abc import ABC, abstractmethod
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -12,19 +12,18 @@ from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
     FullAttentionSpec,
-    KVCacheSpecRegistry,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
@@ -368,18 +367,7 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
-    """Attention with multiple components in each kernel cache page."""
-
-    @abstractmethod
-    def get_packed_cache_layout(
-        self, kernel_block_size: int
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        """Return the in-page component shapes and dtypes in storage order."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
 
     @staticmethod
@@ -435,6 +423,23 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return legacy_block_table_width(self, vllm_config, max_len)
+
+    def get_block_stride_alignment(self) -> int:
+        alignment = super().get_block_stride_alignment()
+        if (
+            self.cache_role is not SparseCacheRole.INDEXER
+            or not self.cache_sparse_li_c8
+            or not self.block_table_block_size
+        ):
+            return alignment
+        # Core may spread pages by replacing the stride alignment. A single
+        # C8 page uses the actual slab stride, so it needs only row alignment.
+        if self.block_size <= self.block_table_block_size:
+            if self.page_size_padded == alignment and alignment > self.page_size_bytes:
+                return self.head_size
+            return alignment
+        # Expanded blocks address consecutive K/scale pages by physical page ID.
+        return math.lcm(alignment, self.block_table_block_size * self.state_content_size_bytes)
 
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
@@ -615,41 +620,3 @@ class AscendCircularBufferSpec(CircularBufferSpec):
 
     def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
         return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
-
-
-def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendCircularBufferSpec,
-        manager_class=AscendCircularBufferManager,
-        uniform_type_base_spec=AscendCircularBufferSpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMLAAttentionSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMiniMaxM3Int8CacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSFAIndexerCacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
-        uniform_type_base_spec=SlidingWindowMLASpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendIndexerKPoolTailSpec,
-        manager_class=KpoolTailManager,
-        uniform_type_base_spec=AscendIndexerKPoolTailSpec,
-    )

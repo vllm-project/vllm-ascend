@@ -17,7 +17,7 @@ index quantization and cache writes for eligible long chunks.
 | Parameter | Direction | Description | Type | Format |
 | --- | --- | --- | --- | --- |
 | k, v | Input | P cache planes with dense rows | E4M3 | [pages, 128, 1, 128] |
-| dst | Output | Contiguous K and V planes updated in place | uint8 | [2, slots, 128, 1, 80] |
+| dst | Output | Contiguous buffer of K/V pairs updated in place | uint8 | [slots, 2, 128, 1, 80] |
 | plan | Input | Source, destination, first row and exclusive end | int32 | [count, 4] |
 
 ## Constraints
@@ -46,8 +46,12 @@ The platform resolves the window before constructing either side of the
 producer. For an eligible configuration it sets `kv_connector_module_path`
 on the pull entry only. The model's [producer wrapper](../../../models/minimax_m3/fp8_wire_connector.py)
 passes a shallow copy of the cache dictionary to native pull registration.
-For layers 4 through 55 this view contains the two compact planes. The
-runner and a sibling store keep the original FP8 tensors. The outer layers
+For layers 4 through 55, each slot contains a 10,240-byte K page followed
+by a 10,240-byte V page. Both views have a 20,480-byte page stride.
+Within each page the first 8,192 bytes hold codes and the last 2,048 bytes
+hold scales. When Decode has the same layout, V2 can merge the pair and
+then combine consecutive slots if the destination pages are also adjacent.
+The runner and a sibling store keep the original FP8 tensors. The outer layers
 and indexer keep their original bindings in both views.
 
 Native registration derives addresses, byte lengths and strides from the
@@ -64,6 +68,15 @@ cannot release it. The consumer uses the existing group lookup and READ.
 Compare the packed bytes with the compact cache writer using the same
 FP8-rounded inputs. Check both separate and interleaved K/V planes and
 verify that rows outside the scheduled ranges remain unchanged.
+The destination slot and plane select page `2 * slot + plane`. The number
+of slots no longer specializes the kernel. Input page strides and tile
+size remain compile-time constants.
+
+Run the registration test on CPU to check the K/V addresses and page strides.
+
+```bash
+pytest -q tests/ut/models/minimax_m3/test_fused_sparse_prepare.py -k wire_registration
+```
 
 ## Example
 

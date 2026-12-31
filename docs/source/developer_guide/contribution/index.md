@@ -32,7 +32,7 @@ Every pull request goes through the same stages. The bots and the maintainers do
 | 1. Set up | Install the lint tools. For tests, start a container. | [Set up a development environment](./setup.md) |
 | 2. Make the change | Follow the code style. Add a test, and register a new test file. | [Code style](./code_style.md), [Write and run tests](./testing.md) |
 | 3. Check locally | Run `bash format.sh ci` and the unit tests that cover the change. | mypy only runs in CI. |
-| 4. Open the pull request | Give the title a change-type tag. Fill in the description, including the release note decision. | CI starts once. A bot rewrites the description and posts a welcome comment. |
+| 4. Open the pull request | Give the title a change-type tag. Fill in the description, including the release note decision. | CI starts automatically and a bot posts a welcome comment. For PRs targeting `main`, CI Gate Status updates only the `- vLLM main:` line after a suite reports a result. |
 | 5. Run CI | Comment `/ci run` after every push. Comment `/ci e2e <path>` while iterating on one test. | Without a label, the lint checks and the recommended unit tests run. The E2E suite runs when a maintainer adds a label. |
 | 6. Review | Answer review comments. Ask for a test label if nobody has added one. | Every changed file needs an approval from one of its owners. The author does not count. |
 | 7. Merge | Resolve conflicts. | The `ci-gate` check passes when CI and the owner approvals are in place. A maintainer merges. |
