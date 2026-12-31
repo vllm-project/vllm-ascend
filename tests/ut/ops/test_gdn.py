@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
+from torch.func import functional_call
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
@@ -114,6 +115,24 @@ def test_packed_getter_resolves_lora_base_layer():
     packed = _get_packed_conv_weights(layer)
     assert packed is layer.conv1d.base_layer.get_parameter(_PACKED_CONV_WEIGHT_NAME)
     assert _PACKED_CONV_WEIGHT_NAME not in layer.conv1d._parameters
+
+
+def test_packed_getter_works_under_functional_call_reparametrization():
+    layer = _make_layer(_source_weight())
+    initialize_packed_conv_weight(layer)
+    base_conv = _get_base_conv1d(layer)
+    expected = base_conv.get_parameter(_PACKED_CONV_WEIGHT_NAME).detach().clone()
+
+    def forward():
+        return _get_packed_conv_weights(layer)
+
+    layer.forward = forward
+    # vLLM's explicit-copy offload fallback calls functional_call with plain
+    # tensors, which temporarily replaces parameters with non-Parameter tensors.
+    staged = {name: value.detach().clone() for name, value in layer.state_dict().items()}
+    got = functional_call(layer, staged)
+    assert isinstance(got, torch.Tensor)
+    torch.testing.assert_close(got, expected)
 
 
 def test_meta_weight_keeps_meta_placeholder():

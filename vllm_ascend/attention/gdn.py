@@ -237,12 +237,21 @@ def _refresh_recurrent_gate_bias(layer: nn.Module) -> None:
     """Refresh the FP32 gate constant after loading, never during decode."""
     bias = getattr(layer, "_recurrent_dt_bias_fp32", None)
     if bias is not None and not layer.dt_bias.is_meta:
-        if bias.device != layer.dt_bias.device or bias.shape != layer.dt_bias.shape:
-            # Initial loading may materialize meta weights or replace them with PCP shards.
-            # Same-device, same-shape reloads keep graph-captured buffer addresses.
+        if bias.is_meta:
+            # Initial loading materializes meta weights; put the buffer on
+            # the loaded weight's device.
             bias = torch.empty_like(layer.dt_bias, dtype=torch.float32)
             layer._recurrent_dt_bias_fp32 = bias
-        bias.copy_(layer.dt_bias)
+        elif bias.shape != layer.dt_bias.shape:
+            # PCP sharding can replace the TP-local weight with a smaller shard.
+            # Keep the existing buffer device so an offloaded CPU dt_bias does
+            # not pull the accelerator decode constant back to host memory.
+            bias = torch.empty(layer.dt_bias.shape, dtype=torch.float32, device=bias.device)
+            layer._recurrent_dt_bias_fp32 = bias
+        source = layer.dt_bias
+        if source.device != bias.device or source.dtype != torch.float32:
+            source = source.to(device=bias.device, dtype=torch.float32)
+        bias.copy_(source)
 
 
 def refresh_recurrent_gate_biases(model: nn.Module) -> None:
@@ -306,8 +315,12 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
 
 
 def _get_packed_conv_weights(layer: nn.Module) -> torch.Tensor:
-    """Return the registered, kernel-layout convolution parameter."""
-    return _get_base_conv1d(layer).get_parameter(_PACKED_CONV_WEIGHT_NAME)
+    """Return the registered, kernel-layout convolution weight.
+
+    Use attribute access so the lookup also works while a CPU-offload
+    fallback temporarily reparametrizes the module with plain tensors.
+    """
+    return getattr(_get_base_conv1d(layer), _PACKED_CONV_WEIGHT_NAME)
 
 
 def shard_gdn_heads_over_pcp(
