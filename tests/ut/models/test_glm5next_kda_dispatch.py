@@ -334,17 +334,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     history = 3 + layer.num_spec
     state_shape = (8, 384, history) if dim_first else (8, history, 384)
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
-    layer.recoverssm_records = (
-        SimpleNamespace(
-            correction=torch.zeros(1, 1, layer.num_spec + 1, 128),
-            key_gate=torch.zeros(1, 1, layer.num_spec + 1, 256, dtype=torch.bfloat16),
-            decay_cache=None,
-            normalized_key_cache=None,
-            chunked_workspace=None,
-        )
-        if recover
-        else None
-    )
+    layer.recoverssm_records = object() if recover else None
     layer._conv_state_dim_first = dim_first
     layer._merged_conv_weight = None
     # Checkpoints retain FP32 convolution weights; AscendC needs the activation
@@ -532,9 +522,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
 
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 
-    def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
-        assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
-        assert capacity == layer.num_spec + 1 and a_log.shape == (1,)
+    def verify(q, k, v, gate, beta, a_log, bias, bound, state, records, starts, indices, **kwargs):
+        assert records is layer.recoverssm_records and a_log is layer.A_log
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
         assert state is layer.kv_cache[1]
         assert q.shape[1] == 2
@@ -554,8 +543,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
 
     fused = Mock(return_value=False)
     if recover:
-        layer.kda_verify = SimpleNamespace(try_fused=fused, try_verify=Mock(return_value=None))
-    monkeypatch.setattr(model_kda.kda_recoverssm, "kda_recoverssm_verify", verify)
+        layer.kda_verify = SimpleNamespace(try_fused=fused, verify=verify)
     monkeypatch.setattr(model_kda, "chunk_kda", prefill)
     # Distinguish tokens, channels and Q/K/V so swaps and partial writes fail.
     query = torch.arange(1, tokens + 1, dtype=torch.bfloat16)[:, None]

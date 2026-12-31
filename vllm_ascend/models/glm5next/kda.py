@@ -30,7 +30,6 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -212,29 +211,6 @@ def _fused_qkv_conv1d(
     return conv1d
 
 
-def bind_kda_verify(layer: "Glm5NextLinearAttention", *, warmup: bool = True) -> None:
-    owner = layer.kda_verify
-    assert owner is not None
-    history, state = layer.kv_cache
-    if layer._conv_state_dim_first:
-        history = history.transpose(-1, -2)
-    norm = layer.o_norm
-    owner.bind(
-        state,
-        history,
-        layer.recoverssm_records,
-        layer.A_log,
-        layer.dt_bias,
-        layer.kda_lower_bound,
-        conv_weight=layer._merged_conv_weight,
-        norm_weight=norm.weight,
-        norm_eps=norm.eps,
-        norm_activation=norm.activation,
-        norm_bias=norm.bias,
-        warmup=warmup,
-    )
-
-
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     binds_materialized_kv_cache = True
@@ -247,7 +223,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
     recoverssm_records: "AscendKDARecords | None" = None
-    kda_verify: kda_recoverssm.GlmVerify | None = None
+    kda_verify: kda_recoverssm.Verify | None = None
 
     def get_state_dtype(
         self,
@@ -375,17 +351,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
         if self.use_recoverssm:
-            self.recoverssm_records, self.kda_verify = kda_recoverssm.prepare_verify(
-                device=self.A_log.device,
-                heads=self.local_num_heads,
-                head_dim=self.head_dim,
-                capacity=vllm_config.scheduler_config.max_num_seqs,
-                window=self.num_spec + 1,
-                dtype=vllm_config.model_config.dtype,
-                state_dtype=self.get_state_dtype()[1],
-                pcp_size=self.pcp_size,
-                enable_jit_warmup=vllm_config.kernel_config.enable_jit_warmup,
-            )
+            self.recoverssm_records, self.kda_verify = kda_recoverssm.prepare_verify(vllm_config, self)
 
         self.g_b_proj = column_linear(
             self.head_dim,
@@ -432,11 +398,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             super().bind_kv_cache(kv_cache)
         else:
             self.kv_cache = kv_cache
+        self._bind_verify()
+
+    def _cache_views(self):
+        history, state = self.kv_cache
+        return (history.transpose(-1, -2) if self._conv_state_dim_first else history), state
+
+    def _bind_verify(self, *, refit=False):
         if self.kda_verify is not None:
-            if self.kv_cache and not get_mrv2_in_profile_run():
-                bind_kda_verify(self)
-            else:
-                self.kda_verify.unbind()
+            cache = self._cache_views() if getattr(self, "kv_cache", None) else None
+            self.kda_verify.bind(self, cache, self._merged_conv_weight, refit=refit)
 
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
@@ -458,8 +429,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
-        if self.kda_verify is not None and self.kda_verify.is_bound and self.kv_cache:
-            bind_kda_verify(self, warmup=False)
+        self._bind_verify(refit=True)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         load_head_shard(param, loaded_weight, self.tp_rank)
@@ -703,11 +673,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
-        conv_state, recurrent_state = self.kv_cache
-        # AscendC consumes [cache, state_len, dim]. Preserve the original storage.
-        # Layout is process-global and resolved once at init (see __init__).
-        if self._conv_state_dim_first:
-            conv_state = conv_state.transpose(-1, -2)
+        conv_state, recurrent_state = self._cache_views()
 
         # One merged short-conv over q|k|v instead of three separate calls. The
         # 1D conv is independent per channel, so concatenating q/k/v along the
@@ -815,13 +781,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
             verify_out = None
-            if self.use_recoverssm:
+            if verifier is not None:
                 records = self.recoverssm_records
                 assert records is not None
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
                 verify_out = core_attn_out[:, : v_spec.shape[0]] if q_ns is None else None
-                spec_output = kda_recoverssm.verify(
+                spec_output = verifier.verify(
                     rearrange(q_spec),
                     rearrange(k_spec),
                     rearrange(v_spec),
@@ -834,7 +800,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     records,
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
-                    verifier=verifier,
                     out=verify_out,
                 )
             else:

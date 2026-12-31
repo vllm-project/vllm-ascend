@@ -16,10 +16,9 @@ from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager, reset_workspace_manager
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.glm5next import kda
 from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+from vllm_ascend.ops import kda_recoverssm
 from vllm_ascend.ops.tilelang import HAS_TILELANG
-from vllm_ascend.ops.tilelang.kda import verify as glm_verify
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as kda_verify
 from vllm_ascend.ops.triton.kda import recoverssm
 
@@ -276,9 +275,6 @@ def test_capture_miss_uses_real_fallback(record_dtype, worker_workspace, monkeyp
 @pytest.mark.parametrize("align", [False, True])
 @torch.inference_mode()
 def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
-    # The upstream record allocator imports FLA, which can initialize a device.
-    from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-
     device = torch.device("npu", 0)
     generator = torch.Generator().manual_seed(42)
     heads, dim, window = 16, 128, 6
@@ -298,44 +294,45 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
     norm_weight = sample(dim)
     norm = SimpleNamespace(weight=norm_weight.to(device), eps=1e-5, activation="sigmoid", bias=None)
     layer = SimpleNamespace(
-        _conv_state_dim_first=is_conv_state_dim_first(),
         kv_cache=(conv.transpose(1, 2) if is_conv_state_dim_first() else conv, checkpoint),
-        recoverssm_records=AscendKDARecords.allocate(
-            capacity, heads, window, dim, torch.bfloat16, device, verify_dtype=torch.float32
-        ),
+        num_spec=window - 1,
+        head_dim=dim,
+        local_num_heads=heads,
+        pcp_size=1,
+        get_state_dtype=lambda: (conv.dtype, checkpoint.dtype),
         kda_lower_bound=-5.0,
         A_log=torch.zeros(heads, dtype=torch.float32, device=device),
         dt_bias=torch.zeros(heads * dim, dtype=torch.float32, device=device),
         _merged_conv_weight=weight.to(device),
         o_norm=norm,
     )
-    layer.local_num_heads = heads
-    layer.get_state_dtype = lambda: (conv.dtype, checkpoint.dtype)
-    layer.kda_verify = glm_verify.GlmVerify.prepare(layer.recoverssm_records, checkpoint.dtype)
     builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
     builder.layer_names = ["kda"]
     builder.kv_cache_spec = SimpleNamespace(block_size=8)
     builder.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=capacity),
+        model_config=SimpleNamespace(dtype=conv.dtype),
         num_speculative_tokens=window - 1,
         compilation_config=SimpleNamespace(static_forward_context={"kda": layer}),
         kernel_config=SimpleNamespace(enable_jit_warmup=True),
         cache_config=SimpleNamespace(enable_prefix_caching=align),
     )
     builder._commit_layers = builder.recoverssm_context = None
+    layer.recoverssm_records, verifier = kda_recoverssm.prepare_verify(builder.vllm_config, layer)
+    records = layer.recoverssm_records
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        kda.bind_kda_verify(layer)
-        builder._commit_kernels = builder._prepare_commit(builder.vllm_config, device)
+        verifier.bind(layer, (conv, checkpoint), layer._merged_conv_weight)
+        builder._commit = kda_recoverssm.Commit(
+            builder.vllm_config, builder.layer_names, device, builder.kv_cache_spec.block_size
+        )
     jit_module = import_module("tilelang.jit")
     compile_kernel = Mock(wraps=jit_module.compile)
     monkeypatch.setattr(jit_module, "compile", compile_kernel)
     registry.warmup()
     assert compile_kernel.call_count == 6
     context = builder._get_recoverssm_context()
-    assert context.tilelang is not None
     monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock(side_effect=AssertionError("unexpected fallback")))
-    records = layer.recoverssm_records
 
     def reference(page, span, count, destination):
         raw = torch.cat((history[page, :3], x[span]))
@@ -363,7 +360,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
         return qkv
 
     def run_step():
-        assert layer.kda_verify.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
+        assert verifier.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
         context.commit(counts, indices, starts, **options)
 
     for widths, prefix in ((lengths, accepted), ((1,), (1,))):
@@ -417,9 +414,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
             assert out[0, offsets[-1] :].isnan().all()
         else:
             before = checkpoint.clone()
-            assert layer.kda_verify.try_fused(
-                x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out
-            )
+            assert verifier.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
             assert torch.equal(checkpoint, before)
             context.commit(counts, indices, starts, **options)
 
@@ -434,15 +429,13 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
         assert torch.equal(checkpoint.cpu()[[0, capacity]], state[[0, capacity]])
 
     split_inputs = qkv.to(device).view(1, 1, 3 * heads, dim).chunk(3, dim=2)
-    actual = layer.kda_verify.try_verify(*split_inputs, g, beta_npu[None], checkpoint, records, starts, indices, None)
-    native = recoverssm.kda_recoverssm_verify(
-        *split_inputs,
-        g,
-        beta_npu[None],
-        layer.A_log,
-        layer.dt_bias,
-        layer.kda_lower_bound,
-        checkpoint,
+    inputs = (*split_inputs, g, beta_npu[None], layer.A_log, layer.dt_bias, layer.kda_lower_bound, checkpoint)
+    native_verify = recoverssm.kda_recoverssm_verify
+    fallback = Mock(side_effect=AssertionError("unexpected Verify fallback"))
+    monkeypatch.setattr(recoverssm, "kda_recoverssm_verify", fallback)
+    actual = verifier.verify(*inputs, records, starts, indices, out=None)
+    native = native_verify(
+        *inputs,
         records.correction,
         records.key_gate,
         starts,

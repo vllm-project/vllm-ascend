@@ -3,7 +3,7 @@
 """CPU dispatch tests for KDA Verify and Commit."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -11,9 +11,10 @@ from vllm.v1.worker import workspace
 
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
 from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMetadataBuilder
+from vllm_ascend.ops import kda_recoverssm
 from vllm_ascend.ops.tilelang import kda
 from vllm_ascend.ops.tilelang.kda import verify as glm_verify
-from vllm_ascend.ops.tilelang.kda.commit import CommitKernels
+from vllm_ascend.ops.tilelang.kda.commit import BoundCommit
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as verify
 from vllm_ascend.ops.triton.kda import recoverssm
 
@@ -102,15 +103,23 @@ def test_glm_verify_capture_miss_skips_writes(case, monkeypatch):
     records = make_layer(rows=3, heads=3, dim=128, verify_dtype=torch.float32).recoverssm_records
     owner.bind(data["checkpoint_state"], None, records, data["A_log"], data["dt_bias"], -5.0)
     out = data["out"].fill_(-1)
-    args = tuple(data[k] for k in ("q", "k", "v", "raw_g", "raw_beta", "checkpoint_state"))
-    args += (records, data["query_start_loc"], data["state_indices"])
+    records.chunked_workspace = None
+    verifier = kda_recoverssm.Verify(owner)
+    inputs = tuple(data[k] for k in ("q", "k", "v", "raw_g", "raw_beta", "A_log", "dt_bias"))
+    state, starts, indices = (data[k] for k in ("checkpoint_state", "query_start_loc", "state_indices"))
+    args = (*inputs, -5.0, state, records, starts, indices)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
-    assert owner.try_verify(*args, out) is None
+    fallback = Mock()
+    monkeypatch.setattr(recoverssm, "kda_recoverssm_verify", fallback)
+    assert verifier.verify(*args, out=out) is fallback.return_value
+    fallback.assert_called_once()
+    assert fallback.call_args.args[9] is records.correction and fallback.call_args.kwargs["out"] is out
     assert (out == -1).all() and not records.correction.count_nonzero()
     launch = Mock()
     monkeypatch.setattr(owner.kernel, "executor", lambda key: launch)
-    assert owner.try_verify(*args, out) is out
+    assert verifier.verify(*args, out=out) is out
     launch.assert_called_once()
+    fallback.assert_called_once()
 
 
 def test_glm_fusion_checks_page_stride_not_total_history_span(case, monkeypatch):
@@ -121,19 +130,27 @@ def test_glm_fusion_checks_page_stride_not_total_history_span(case, monkeypatch)
         state = torch.empty(pages, heads, 128, 128)
         history = torch.empty_strided((pages, rows, channels), (4_595_712 // 2, channels, 1), dtype=torch.bfloat16)
     owner = glm_verify.GlmVerify(4, heads, window, state.device)
-    weights = dict(
-        conv_weight=history[0, :4], norm_weight=history[0, 0, :128], norm_eps=1e-5, norm_activation="sigmoid"
-    )
+    verifier = kda_recoverssm.Verify(owner)
+    layer.o_norm = SimpleNamespace(weight=history[0, 0, :128], eps=1e-5, activation="sigmoid", bias=None)
+    layer.kda_lower_bound = -5.0
+    weight = history[0, :4]
     register = Mock()
     monkeypatch.setattr(glm_verify.VerifyKernel, "register_warmup", register)
-    args = (layer.recoverssm_records, layer.A_log, layer.dt_bias, -5.0)
-    owner.bind(state, history, *args, **weights)
+    verifier.bind(layer, None, weight, refit=True)
+    register.assert_not_called()
+    verifier.bind(layer, (history, state), weight)
     standalone = glm_verify.VerifyCompileKey()
-    register.assert_called_once_with((standalone, glm_verify.VerifyCompileKey(weights["norm_eps"])))
+    register.assert_called_once_with((standalone, glm_verify.VerifyCompileKey(layer.o_norm.eps)))
+    refit = weight.clone()
+    verifier.bind(layer, (history, state), refit, refit=True)
+    register.assert_called_once()
+    assert owner.fusion is not None and owner.fusion.conv_weight is refit
     strided = history.transpose(1, 2).contiguous().transpose(1, 2)
-    for view, options in ((strided, weights), (history, weights | {"norm_activation": "silu"})):
-        owner.bind(state, view, *args, **options)
-        assert register.call_args == call((standalone,)) and owner.fusion is None
+    verifier.bind(layer, (strided, state), weight)
+    assert register.call_args == call((standalone,)) and owner.fusion is None
+    layer.o_norm.activation = "silu"
+    verifier.bind(layer, (history, state), weight)
+    assert register.call_args == call((standalone,)) and owner.fusion is None
 
 
 def test_glm_commit_rebinds_all_pages_independently_of_verify(case, monkeypatch):
@@ -143,29 +160,43 @@ def test_glm_commit_rebinds_all_pages_independently_of_verify(case, monkeypatch)
     conv, state = layers[0].kv_cache
     layers[0].kv_cache = conv, torch.empty_strided(state.shape, (state.stride(0) + 64, *state.stride()[1:]))
     builder = Glm5NextRecoverSSMMetadataBuilder.__new__(Glm5NextRecoverSSMMetadataBuilder)
-    builder.vllm_config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4), num_speculative_tokens=3)
-    builder._commit_layers = layers
-    device = SimpleNamespace(type="npu")
-    options = dict(
-        device=device, heads=1, layers=2, capacity=4, window=4, conv_dtype=conv.dtype, state_dtype=state.dtype
+    layers[0].get_state_dtype = lambda: (conv.dtype, state.dtype)
+    group = dict(zip(("first", "second"), layers))
+    builder.layer_names = list(group)
+    builder.vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        num_speculative_tokens=3,
+        compilation_config=SimpleNamespace(static_forward_context=group),
+        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
     )
+    builder._commit_layers = None
+    device = SimpleNamespace(type="npu")
     monkeypatch.setattr(kda, "is_ascend_tilelang_available", lambda: False)
-    assert CommitKernels.prepare(**options, block_size=4) is None
+    assert isinstance(
+        kda_recoverssm.Commit(builder.vllm_config, builder.layer_names, device, 4).bind(layers),
+        recoverssm.KDARecoverSSMCommitContext,
+    )
     monkeypatch.setattr(kda, "is_ascend_tilelang_available", lambda: True)
-    assert CommitKernels.prepare(**options, block_size=3) is None
-    builder._commit_kernels = CommitKernels.prepare(**options, block_size=None)
+    builder._commit = kda_recoverssm.Commit(builder.vllm_config, builder.layer_names, device, 4)
     builder.recoverssm_context = None
     original = builder._get_recoverssm_context()
-    assert original.tilelang is not None and builder._get_recoverssm_context() is original
+    assert builder._get_recoverssm_context() is original
     fallback = Mock()
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
     monkeypatch.setattr(recoverssm.KDARecoverSSMCommitContext, "commit", fallback)
     ids = torch.ones(1, dtype=torch.int32)
-    original.commit(ids, ids, torch.arange(2, dtype=torch.int32))
-    fallback.assert_called_once()
+    starts = torch.arange(2, dtype=torch.int32)
+    original.commit(ids, ids, starts, request_indices=None)
+    fallback.assert_called_once_with(ids, ids, starts, request_indices=None)
     layers[0].kv_cache = conv, state
     rebound = builder._get_recoverssm_context()
-    assert rebound is not original and rebound.tilelang is not None
-    assert rebound.tilelang.addresses[0][0] == state.data_ptr()
+    assert rebound is not original
+    with patch.object(BoundCommit, "try_commit", autospec=True, return_value=True) as launch:
+        rebound.commit(ids, ids, starts, request_indices=ids)
+    launch.assert_called_once()
+    assert launch.call_args.args[0].addresses[0][0] == state.data_ptr()
+    assert launch.call_args.kwargs["request_indices"] is ids
+    fallback.assert_called_once()
     layers[0].recoverssm_records.correction = torch.empty_strided((4, 1, 4, 128), (640, 512, 128, 1))
-    assert builder._get_recoverssm_context().tilelang is None
+    assert isinstance(builder._get_recoverssm_context(), recoverssm.KDARecoverSSMCommitContext)

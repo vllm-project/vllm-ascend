@@ -199,32 +199,47 @@ class BoundCommit:
             context.normalized_key_base_addrs,
         )
 
-    def try_commit(self, accepted, indices, offsets, mapping, table, computed, block_size) -> bool:
+    def try_commit(
+        self,
+        num_accepted_tokens,
+        state_indices,
+        query_start_loc,
+        request_indices=None,
+        block_table=None,
+        num_computed_tokens=None,
+        mamba_block_size=None,
+    ) -> bool:
         kernels = self.kernels
-        batch = indices.numel()
+        batch = state_indices.numel()
         if not batch:
             return True
         if (
             batch > kernels.state.layout.capacity
-            or offsets.shape != (batch + 1,)
-            or indices.ndim != 1
-            or accepted.ndim != 1
-            or (mapping is not None and (mapping.ndim != 1 or mapping.numel() < batch))
-            or block_size != kernels.block_size
-            or (table is None) != (block_size is None)
-            or (computed is None) != (table is None)
+            or query_start_loc.shape != (batch + 1,)
+            or state_indices.ndim != 1
+            or num_accepted_tokens.ndim != 1
+            or (request_indices is not None and (request_indices.ndim != 1 or request_indices.numel() < batch))
+            or mamba_block_size != kernels.block_size
+            or (block_table is None) != (mamba_block_size is None)
+            or (num_computed_tokens is None) != (block_table is None)
         ):
             return False
         width = stride = 1
-        requests = accepted.numel()
-        if table is not None:
-            if table.ndim != 2 or not table.shape[1] or table.stride(1) != 1 or computed.ndim != 1:
+        requests = num_accepted_tokens.numel()
+        if block_table is not None:
+            assert num_computed_tokens is not None
+            if (
+                block_table.ndim != 2
+                or not block_table.shape[1]
+                or block_table.stride(1) != 1
+                or num_computed_tokens.ndim != 1
+            ):
                 return False
-            width, stride = table.shape[1], table.stride(0)
-            requests = min(requests, table.shape[0], computed.numel())
-        if not requests or (mapping is None and requests < batch):
+            width, stride = block_table.shape[1], block_table.stride(0)
+            requests = min(requests, block_table.shape[0], num_computed_tokens.numel())
+        if not requests or (request_indices is None and requests < batch):
             return False
-        args = (accepted, indices, offsets, mapping, table, computed)
+        args = (num_accepted_tokens, state_indices, query_start_loc, request_indices, block_table, num_computed_tokens)
         if any(t.dtype != torch.int32 or t.device != self.plan.device for t in args if t is not None):
             return False
 
@@ -232,17 +247,17 @@ class BoundCommit:
         executor = kernels.state.executor()
         if executor is None:
             return False
-        ids = indices.contiguous()
+        ids = state_indices.contiguous()
         inputs = (
-            accepted.contiguous(),
+            num_accepted_tokens.contiguous(),
             ids,
-            offsets.contiguous(),
-            mapping.contiguous() if mapping is not None else ids,
-            flatten_strided(table) if table is not None else ids,
-            computed.contiguous() if computed is not None else ids,
+            query_start_loc.contiguous(),
+            request_indices.contiguous() if request_indices is not None else ids,
+            flatten_strided(block_table) if block_table is not None else ids,
+            num_computed_tokens.contiguous() if num_computed_tokens is not None else ids,
             self.plan,
         )
-        plan_key = kernels.plan_keys[mapping is not None]
+        plan_key = kernels.plan_keys[request_indices is not None]
         plan_args = (batch, width, stride, requests, self.pages)
         compact_args = (self.state_table, self.conv_table, ids, self.plan, batch, self.pages)
         if not kernels.plan.is_jit_cached(kernels.plan.kernel(), (*inputs, *plan_args), {"key": plan_key}):

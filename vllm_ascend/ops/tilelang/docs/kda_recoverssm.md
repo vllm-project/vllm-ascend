@@ -27,7 +27,7 @@
 
 ### GLM Verify and Commit
 
-The [GLM layer](../../../models/glm5next/kda.py) supplies the cache views, weights and gate parameters to [Verify](../kda/verify.py). GLM uses the bounded sigmoid gate, FP32 decay and FP32 normalized keys. Standalone Verify consumes the post-convolution views above. For a pure speculative batch, [fused Verify](../kda/verify_kernel.py) also runs four-tap convolution, SiLU and gated RMSNorm. Cube sends projections directly from L0C to UB. Vector solves the corrections, rounds attention to BF16 and applies the sigmoid gate and norm.
+The [GLM layer](../../../models/glm5next/kda.py) passes cache views and weights to the [KDA adapter](../../kda_recoverssm.py). The adapter prepares one Verify instance per layer and selects the implementation for each call. GLM uses the bounded sigmoid gate, FP32 decay and FP32 normalized keys. Standalone Verify consumes the post-convolution views above. For a pure speculative batch, [fused Verify](../kda/verify_kernel.py) also runs four-tap convolution, SiLU and gated RMSNorm. Cube sends projections directly from L0C to UB. Vector solves the corrections, rounds attention to BF16 and applies the sigmoid gate and norm.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -39,7 +39,7 @@ The [GLM layer](../../../models/glm5next/kda.py) supplies the cache views, weigh
 
 For a live window of length `L`, Verify stores the last `L+2` unactivated rows. After sampling, [Commit](../kda/commit.py) compacts three rows from offset `A-1` and applies the first `A` records. A retained request must accept at least its target token (`1 <= A <= L`). Zero skips Commit and cannot restore overwritten history. Use zero only for empty rows, null pages or discarded state.
 
-The [GLM metadata builder](../../../models/glm5next/recoverssm_metadata.py) supplies the group size, local heads, cache dtypes, request capacity, speculative window and optional block size. The [KDA operators](../../kda_recoverssm.py) select Verify and Commit independently. Commit checks device support and geometry before registering the group kernels for warmup. It binds the checkpoint and record addresses after allocation and refreshes them when the tensors change.
+The [GLM metadata builder](../../../models/glm5next/recoverssm_metadata.py) prepares Commit once per layer group. The adapter registers eligible kernels independently of Verify. After KV allocation it binds the existing KDA context to the group's checkpoint and record tensors. When those tensors change, the builder replaces the binding. The sampler uses the same Commit callback in both cases.
 
 TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [history compaction](../gdn_recoverssm/compact.py). The plan maps Verify rows to sampler requests and selects the page containing the last accepted token. One KDA state kernel reads each initial checkpoint once. When a prefix crosses into a different page, it recovers both the boundary and final states from that checkpoint. An exact page end needs only the final write. Unsupported layouts or missing specializations select the entire existing Commit path before any writes.
 

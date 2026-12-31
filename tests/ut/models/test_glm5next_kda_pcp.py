@@ -24,17 +24,17 @@ from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 @pytest.mark.parametrize(
     ("device_type", "overrides", "expected_workspace"),
-    [(AscendDeviceType.A3, {"window": window}, True) for window in (3, 4, 5, 6)]
+    [(AscendDeviceType.A3, {"num_spec": num_spec}, True) for num_spec in (2, 3, 4, 5)]
     + [
         (AscendDeviceType.A2, {}, False),
         (AscendDeviceType.A5, {}, False),
         (AscendDeviceType._310P, {}, False),
-        (AscendDeviceType.A3, {"window": 2}, False),
-        (AscendDeviceType.A3, {"window": 7}, False),
+        (AscendDeviceType.A3, {"num_spec": 1}, False),
+        (AscendDeviceType.A3, {"num_spec": 6}, False),
         (AscendDeviceType.A3, {"pcp_size": 2}, False),
         (AscendDeviceType.A3, {"state_dtype": torch.float32}, False),
-        (AscendDeviceType.A3, {"capacity": 15}, False),
-        (AscendDeviceType.A3, {"heads": 12}, False),
+        (AscendDeviceType.A3, {"max_num_seqs": 15}, False),
+        (AscendDeviceType.A3, {"local_num_heads": 12}, False),
     ],
 )
 def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, expected_workspace):
@@ -43,10 +43,22 @@ def test_chunked_verify_workspace_dispatch(monkeypatch, device_type, overrides, 
     manager = Mock()
     manager.get_persistent_resource.return_value = workspace
     monkeypatch.setattr(chunked_verify, "current_workspace_manager", lambda: manager)
-    config = dict(heads=8, capacity=16, window=4, state_dtype=torch.bfloat16, pcp_size=1)
-    records, _ = kda_recoverssm.prepare_verify(
-        device=torch.device("cpu"), head_dim=128, dtype=torch.bfloat16, enable_jit_warmup=False, **(config | overrides)
+    layer_config = {"num_spec": 3, "pcp_size": 1, "local_num_heads": 8, **overrides}
+    state_dtype = layer_config.pop("state_dtype", torch.bfloat16)
+    max_num_seqs = layer_config.pop("max_num_seqs", 16)
+    layer = SimpleNamespace(
+        A_log=SimpleNamespace(device=torch.device("cpu")),
+        get_state_dtype=lambda: (torch.bfloat16, state_dtype),
+        head_dim=128,
+        **layer_config,
     )
+
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
+    )
+    records, _ = kda_recoverssm.prepare_verify(config, layer)
     result = records.chunked_workspace
     if expected_workspace:
         assert result is workspace

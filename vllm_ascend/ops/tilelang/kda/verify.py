@@ -153,22 +153,7 @@ class GlmVerify:
     def is_bound(self) -> bool:
         return self.kernel is not None
 
-    def bind(
-        self,
-        state,
-        history,
-        records,
-        a_log,
-        bias,
-        lower_bound,
-        *,
-        conv_weight=None,
-        norm_weight=None,
-        norm_eps=None,
-        norm_activation=None,
-        norm_bias=None,
-        warmup=True,
-    ):
+    def bind(self, state, history, records, a_log, bias, lower_bound, *, conv_weight=None, norm=None, warmup=True):
         self.unbind()
         layout = self.layout(state)
         if layout is None:
@@ -203,15 +188,16 @@ class GlmVerify:
         keys = [self.verify_key]
         if (
             conv_weight is not None
-            and norm_activation == "sigmoid"
-            and norm_bias is None
-            and norm_eps is not None
-            and norm_weight is not None
+            and norm is not None
+            and norm.activation == "sigmoid"
+            and norm.bias is None
+            and norm.eps is not None
+            and norm.weight is not None
             and self.supports_history(history, state)
-            and self._supports_weights(conv_weight, norm_weight)
+            and self._supports_weights(conv_weight, norm.weight)
         ):
-            self.fusion = GlmFusion(conv_weight, norm_weight)
-            self.fused_key = VerifyCompileKey(norm_eps)
+            self.fusion = GlmFusion(conv_weight, norm.weight)
+            self.fused_key = VerifyCompileKey(norm.eps)
             keys.append(self.fused_key)
         if warmup:
             self.kernel.register_warmup(tuple(keys))

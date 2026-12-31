@@ -11,7 +11,6 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import KimiK3KDAMetadataBuilder
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
 
-from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import (
     GDNCausalConv1dMetadata,
     GDNDecodeMetadata,
@@ -197,45 +196,21 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
-    recoverssm_context: kda_recoverssm.KDACommitContext | None
+    recoverssm_context: kda_recoverssm.CommitContext | None
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
         self._commit_layers = None
-        self._commit_kernels = self._prepare_commit(vllm_config, device)
+        self._commit = kda_recoverssm.Commit(vllm_config, self.layer_names, device, kv_cache_spec.block_size)
 
-    def _prepare_commit(self, config, device):
-        kernel_config = getattr(config, "kernel_config", None)
-        if not self.layer_names or not getattr(kernel_config, "enable_jit_warmup", False) or get_mrv2_in_profile_run():
-            return None
-        layer = config.compilation_config.static_forward_context[self.layer_names[0]]
-        conv_dtype, state_dtype = layer.get_state_dtype()
-        return kda_recoverssm.CommitKernels.prepare(
-            device=device,
-            heads=layer.local_num_heads,
-            layers=len(self.layer_names),
-            capacity=config.scheduler_config.max_num_seqs,
-            window=1 + config.num_speculative_tokens,
-            conv_dtype=conv_dtype,
-            state_dtype=state_dtype,
-            block_size=self.kv_cache_spec.block_size if config.cache_config.enable_prefix_caching else None,
-        )
-
-    def _get_recoverssm_context(self) -> kda_recoverssm.KDACommitContext:
+    def _get_recoverssm_context(self) -> kda_recoverssm.CommitContext:
         if self._commit_layers is None:
             forward_context = self.vllm_config.compilation_config.static_forward_context
             self._commit_layers = [forward_context[name] for name in self.layer_names]
-        cached = self.recoverssm_context
-        if cached is not None and cached.is_bound_to(self._commit_layers):
-            return cached
-        self.recoverssm_context = kda_recoverssm.KDACommitContext.bind(
-            self._commit_layers,
-            window=1 + self.vllm_config.num_speculative_tokens,
-            capacity=self.vllm_config.scheduler_config.max_num_seqs,
-            kernels=self._commit_kernels,
-        )
+        if self.recoverssm_context is None or not self.recoverssm_context.is_bound_to(self._commit_layers):
+            self.recoverssm_context = self._commit.bind(self._commit_layers)
         return self.recoverssm_context
 
     def build(self, *args, **kwargs):
