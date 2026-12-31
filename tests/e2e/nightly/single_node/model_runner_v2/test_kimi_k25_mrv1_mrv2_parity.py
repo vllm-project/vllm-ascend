@@ -126,10 +126,20 @@ def collect(runner: str) -> Path:
             body = _chat(payload)
             choice = body["choices"][0]
             message = choice.get("message") or {}
+            # With --reasoning-parser kimi_k2, v0.30.0-a3 returns message.content=None
+            # and puts the answer in message.reasoning (verified on the MRV1 server).
+            # Older/other builds use reasoning_content; accept either.
+            reasoning = message.get("reasoning") or message.get("reasoning_content")
             snapshot[mode][name] = {
-                "text": message.get("content"),
-                # Kimi K2.5 specific output: reasoning / tool-call fields must be parseable.
-                "has_reasoning_content": "reasoning_content" in message,
+                "text": message.get("content") or reasoning,
+                "has_reasoning_content": bool(reasoning),
+                "reasoning_field": (
+                    "reasoning"
+                    if message.get("reasoning")
+                    else "reasoning_content"
+                    if message.get("reasoning_content")
+                    else None
+                ),
                 "tool_calls": message.get("tool_calls"),
                 "finish_reason": choice.get("finish_reason"),
                 "tokens": _tokens(choice),
@@ -170,6 +180,8 @@ def test_kimi_k25_model_specific_output_parseable(prompt_name: str) -> None:
     for runner in ("mrv1", "mrv2"):
         greedy = _snapshot(runner)["greedy"][prompt_name]
         assert isinstance(greedy["has_reasoning_content"], bool)
+        # At least one parseable body: either plain content or the reasoning field.
+        assert greedy["text"] or greedy["has_reasoning_content"]
         assert greedy["tool_calls"] is None or isinstance(greedy["tool_calls"], list)
         assert greedy["finish_reason"] is not None
 
