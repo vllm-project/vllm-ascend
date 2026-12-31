@@ -90,37 +90,6 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
         # field from the sending thread, so it needs no lock.
         self._next_status_report_at = 0.0
 
-    def update_metadata(self, metadata) -> None:
-        layouts = [worker.transfer_layout for worker in metadata.values()]
-        offer = None
-        if any(layout is not None for layout in layouts):
-            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import LayoutOffer, WorkerLayout
-
-            if not all(layouts):
-                raise ValueError("Inconsistent heterogeneous KV opt-in across producer workers")
-            offers = {
-                LayoutOffer(view.version, view.kind)
-                for view in (msgspec.msgpack.decode(layout, type=WorkerLayout) for layout in layouts)
-            }
-            if len(offers) != 1:
-                raise ValueError("Inconsistent KV layout identities across producer workers")
-            offer = offers.pop()
-        super().update_metadata(metadata)
-        self._metadata_snapshot = (offer, self.encoded_metadata)
-
-    def _metadata_reply(self, message) -> bytes:
-        offer, encoded_metadata = self._metadata_snapshot
-        rejected = msgspec.msgpack.encode((b"Mooncake heterogeneous negotiation required",))
-        if offer is None:
-            return encoded_metadata
-        if len(message) != 2 or not isinstance(message[1], bytes):
-            return rejected
-        try:
-            return offer.reply(message[1], encoded_metadata)
-        except (ValueError, msgspec.DecodeError) as exc:
-            logger.warning("Rejected Mooncake layout handshake: %s", exc)
-            return rejected
-
     def add_delayed_request(self, request_id: str) -> None:
         with self.state_lock:
             if request_id not in self.delayed_free_requests and request_id not in self.renewed_requests:
@@ -214,7 +183,7 @@ class MooncakeSchedulerSendingThread(MooncakeMetadataThread):
             try:
                 msg = decoder.decode(payload[0])
                 if msg and msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", self._metadata_reply(msg)))
+                    sock.send_multipart((identity, b"", self.encoded_metadata))
                 elif msg[0] == DONE_RECVING_MSG and len(msg) == 2:
                     self._handle_finished_request(str(msg[1]))
                     sock.send_multipart((identity, b"", ACK_MSG))

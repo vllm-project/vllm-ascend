@@ -19,6 +19,9 @@ from vllm.utils.network_utils import get_ip, make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import KVConnectorOutput
+from zmq.constants import SocketOption, SocketType
+from zmq.error import Again
+
 from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
@@ -29,9 +32,6 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layout,
 )
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from zmq.constants import SocketOption, SocketType
-from zmq.error import Again
-
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakePCPTransferMetadata,
     MooncakePPTransferMetadata,
@@ -324,7 +324,6 @@ class MooncakeMetadataThread(threading.Thread):
                         kv_caches_base_addr=aligned_base_addrs,
                         local_ip=worker_metadata.local_ip,
                         handshake_port=worker_metadata.handshake_port,
-                        transfer_layout=worker_metadata.transfer_layout,
                     )
                 metadata_by_pcp_rank[pcp_rank] = MooncakePCPTransferMetadata(metadata_by_tp_rank=metadata_by_tp_rank)
 
@@ -344,6 +343,7 @@ class MooncakeMetadataThread(threading.Thread):
                 block_size_scales=block_size_scales,
                 metadata_by_pcp_rank=metadata_by_pcp_rank,
                 indexer_replication_sizes=indexer_replication_sizes,
+                pd_he_convertKey=reference.pd_he_convertKey,
             )
         return merged
 

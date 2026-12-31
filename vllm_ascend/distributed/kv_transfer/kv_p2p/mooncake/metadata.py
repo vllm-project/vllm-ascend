@@ -51,7 +51,9 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
-    transfer_layout: bytes | None = None
+    # ``layer name=dtype token`` pairs of this worker's caches, consumed by a
+    # heterogeneous consumer to pick a row converter.
+    pd_he_convertKey: str = ""
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)
@@ -107,7 +109,6 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
-    transfer_layout: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ class MooncakePPTransferMetadata:
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
     hisparse_host_layers: tuple[str, ...] = ()
+    pd_he_convertKey: str = ""
 
     def __post_init__(self) -> None:
         _validate_layer_dcp_sizes(self.layer_names, self.layer_dcp_sizes)

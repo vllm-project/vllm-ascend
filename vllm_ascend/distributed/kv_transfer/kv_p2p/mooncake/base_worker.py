@@ -53,6 +53,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     collect_configured_register_regions,
     get_spec_dcp_size,
 )
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converters import dtype_token
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging import (
+    STAGING_ROW_BYTES,
+    StagingPool,
+    allocate_staging,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import HeterogeneousStagingConfig
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
 )
@@ -70,10 +77,6 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
-
-    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-        MooncakeHeterogeneousAdapter,
-    )
 
 
 def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tensor, ...]) -> bool:
@@ -325,7 +328,8 @@ class MooncakeTransferAddressMixin:
 class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
     """Worker implementation shared by Mooncake transfer modes."""
 
-    transfer_policy: "MooncakeHeterogeneousAdapter | None" = None
+    # Set by the connector when a consumer enables heterogeneous conversion.
+    pd_he_staging_config: HeterogeneousStagingConfig | None = None
 
     @staticmethod
     def _get_transfer_max_workers(vllm_config: VllmConfig, default: int = 32) -> int:
@@ -594,6 +598,55 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             ):
                 raise ValueError(f"KV sharing layer {layer_name!r} must bind to the same cache as {target_name!r}.")
 
+    def _validate_heterogeneous_geometry(
+        self,
+        layer_name: str,
+        spec: KVCacheSpec,
+        caches: tuple[torch.Tensor, ...],
+        layer_block_size: int,
+    ) -> int:
+        """Check one layer's row/token geometry and return its rows per page.
+
+        Heterogeneous spans address rows, and one row holds ``tokens_per_state``
+        prompt tokens, so a page's rows must cover the scheduler's block span.
+        """
+        ratio = getattr(spec, "tokens_per_state", 1)
+        max_rows = 1
+        for cache in caches:
+            rows = cache.shape[1] if cache.ndim >= 2 else 1
+            if cache.shape[0] % self.num_blocks or rows * ratio != layer_block_size:
+                raise ValueError(
+                    f"Heterogeneous KV geometry mismatch for {layer_name!r}: "
+                    f"{cache.shape[0]} pages of {rows} rows x {ratio} tokens do not match "
+                    f"{self.num_blocks} blocks of {layer_block_size} tokens"
+                )
+            max_rows = max(max_rows, rows)
+        return max_rows
+
+    def _allocate_heterogeneous_staging(
+        self,
+        kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
+        layer_names: list[str],
+        max_rows: int,
+        register_regions: Any,
+    ) -> None:
+        """Allocate the conversion staging pool and register it for Mooncake READs."""
+        config = self.pd_he_staging_config
+        assert config is not None
+        device = as_kv_cache_tensors(kv_caches[layer_names[0]])[0].device
+        rows = max_rows * config.effective_batch_blocks
+        allocation = allocate_staging(device, rows * STAGING_ROW_BYTES, config.buffer_count)
+        register_regions.ptrs.append(allocation.registered_base_addr)
+        register_regions.lengths.append(allocation.registered_size_bytes)
+        self.pd_he_staging_allocation = allocation
+        self.pd_he_staging = StagingPool(allocation.buffers, rows)
+        logger.info(
+            "Heterogeneous KV staging: buffers=%d, rows=%d, bytes=%d",
+            config.buffer_count,
+            rows,
+            allocation.registered_size_bytes,
+        )
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
@@ -624,6 +677,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         block_size_scales_per_layer: list[list[int]] = []
         indexer_replication_sizes: list[int] = []
         configured_layer_names: set[str] = set()
+        heterogeneous = self.pd_he_staging_config is not None and self.kv_transfer_config.is_kv_consumer
+        self.pd_he_staging: StagingPool | None = None
+        self.pd_he_staging_allocation: Any | None = None
+        pd_he_max_rows = 0
         # Prefer the allocator's resolved layout over the environment requested at startup.
         layout = getattr(self.kv_cache_config, "kv_cache_layout", None)
         if layout is None:
@@ -707,6 +764,11 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                     layer_block_size //= spec.indexer_cp_size
                     layer_block_size *= spec.sfa_dcp_replicated_indexer_size
                 layer_block_sizes.append(layer_block_size)
+                if heterogeneous:
+                    pd_he_max_rows = max(
+                        pd_he_max_rows,
+                        self._validate_heterogeneous_geometry(layer_name, spec, caches, layer_block_size),
+                    )
                 layer_dcp_sizes.append(get_spec_dcp_size(spec, self.dcp_size))
                 layer_dcp_sharded.append(spec.dcp_sharded)
                 group_indices.append(self.layer_name_to_group_index[layer_name])
@@ -720,18 +782,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 )
 
         register_regions = collect_configured_register_regions(self.kv_cache_config, kv_caches)
-        transfer_layout = None
-        if self.transfer_policy is not None:
-            transfer_layout = self.transfer_policy.register(
-                self.vllm_config,
-                self.kv_cache_config,
-                kv_caches,
-                layer_names,
-                group_indices,
-                kv_caches_base_addr,
-                register_regions,
-                self.engine,
-            )
+        if heterogeneous:
+            self._allocate_heterogeneous_staging(kv_caches, layer_names, pd_he_max_rows, register_regions)
         validate_register_region_count(register_regions)
         self._register_transfer_buffers(register_regions.ptrs, register_regions.lengths)
 
@@ -754,7 +806,9 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             dcp_sharded=layer_dcp_sharded,
             local_ip=self.side_channel_host,
             handshake_port=self.handshake_port,
-            transfer_layout=transfer_layout,
+            pd_he_convertKey=";".join(
+                f"{layer_name}={dtype_token(*as_kv_cache_tensors(kv_caches[layer_name]))}" for layer_name in layer_names
+            ),
         )
         self.transfer_metadata = transfer_metadata
         self.xfer_handshake_metadata = transfer_metadata

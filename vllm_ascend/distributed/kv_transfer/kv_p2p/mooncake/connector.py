@@ -274,9 +274,6 @@ class MooncakePullConnector(MooncakeBaseConnector):
             return _MemFabricPullWorker(vllm_config, str(self.engine_id), kv_cache_config)
         worker = MooncakePullConnectorWorker(vllm_config, str(self.engine_id), kv_cache_config)
         if (transfer.kv_connector_extra_config or {}).get("enable_heterogeneous_kv_transfer", False):
-            from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-                MooncakeHeterogeneousAdapter,
-            )
             from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging_config import (
                 HeterogeneousStagingConfig,
             )
@@ -284,7 +281,8 @@ class MooncakePullConnector(MooncakeBaseConnector):
             staging = HeterogeneousStagingConfig.from_extra_config(transfer.kv_connector_extra_config or {})
             if not transfer.is_kv_consumer:
                 logger.warning("Heterogeneous staging configuration has no effect on a KV producer")
-            worker.transfer_policy = MooncakeHeterogeneousAdapter(staging=staging)
+            else:
+                worker.pd_he_staging_config = staging
         return worker
 
 
@@ -385,8 +383,7 @@ class MooncakeConnectorV2(MooncakeBaseConnector):
             HeterogeneousStagingConfig.from_extra_config(extra_config)
         elif extra_config.get(HETEROGENEOUS_CONFIG_KEY) is not None:
             logger.warning(
-                "kv_connector_extra_config.%s is ignored because "
-                "enable_heterogeneous_kv_transfer is not enabled",
+                "kv_connector_extra_config.%s is ignored because enable_heterogeneous_kv_transfer is not enabled",
                 HETEROGENEOUS_CONFIG_KEY,
             )
         if enabled and (

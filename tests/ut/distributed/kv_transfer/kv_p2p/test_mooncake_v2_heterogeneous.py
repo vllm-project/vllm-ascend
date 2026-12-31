@@ -1,152 +1,160 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Unit tests for the pull worker's heterogeneous layer routing."""
 
 from types import SimpleNamespace
 
-import msgspec
 import pytest
 import torch
 
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-    STAGING_ALIGNMENT_BYTES,
-    MooncakeHeterogeneousAdapter,
-)
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.cache_schemas.deepseek_v4 import (
-    DEEPSEEK_V4_FLASH_FP8_PACKED,
-    DEEPSEEK_V4_FLASH_INT8_BF16,
-    DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8,
-)
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import (
-    LAYOUT_METADATA_VERSION,
-    KVCacheTensorLayout,
-    LayoutOffer,
-    WorkerLayout,
-)
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 
 
-def test_layout_offer_negotiates_only_registered_directional_route():
-    source = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-    target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_FP8_PACKED)
-    reply = source.reply(msgspec.msgpack.encode(target), b"metadata")
+class _FakeConverter:
+    key = "bf16_fp8"
+    row_bytes = 1024
 
-    decoded_source, metadata = target.unwrap(reply)
+    def __init__(self) -> None:
+        self.bound = None
 
-    assert decoded_source == source
-    assert metadata == b"metadata"
-    with pytest.raises(ValueError, match="Unsupported KV transfer"):
-        LayoutOffer(LAYOUT_METADATA_VERSION, "unknown.layout.v1").reply(msgspec.msgpack.encode(target), b"metadata")
+    def staging_components(self) -> tuple[tuple[int, int], ...]:
+        return ((0, 1024),)
 
+    def bind(self, target_cache) -> None:
+        self.bound = target_cache
 
-def test_layout_offer_rejects_version_and_identity_mismatch():
-    source = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-    target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_FP8_PACKED)
-    reply = source.reply(msgspec.msgpack.encode(target), b"metadata")
-    wrong_target = LayoutOffer(LAYOUT_METADATA_VERSION, DEEPSEEK_V4_FLASH_INT8_BF16)
-
-    with pytest.raises(ValueError, match="Inconsistent Mooncake KV layout"):
-        wrong_target.unwrap(reply)
-    with pytest.raises(ValueError, match="Unsupported KV layout handshake version"):
-        LayoutOffer(LAYOUT_METADATA_VERSION - 1, source.kind).route_to(target)
+    def convert(self, staging, rows, slots) -> None:  # pragma: no cover - not exercised here
+        raise AssertionError("convert must not run while routing layers")
 
 
-def test_worker_layout_msgpack_round_trip_keeps_per_component_geometry():
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[32],
-        layers={
-            "layer.k_cache": [
-                KVCacheTensorLayout(
-                    name="layer.k_cache",
-                    region_index=0,
-                    offset=64,
-                    shape=[64, 32, 1, 512],
-                    stride=[16384, 512, 512, 1],
-                    dtype="torch.bfloat16",
-                    group_ids=[0],
-                    tensor_index=0,
-                )
-            ]
-        },
+def make_thread(local_dtype=torch.bfloat16, local_rows: int = 4, staging: bool = True):
+    thread = object.__new__(pull_worker.MooncakePullRecvingThread)
+    thread.pd_he_staging = SimpleNamespace(max_rows=8) if staging else None
+    thread.layer_names = ["layer.0"]
+    thread.kv_caches = {"layer.0": torch.zeros(8, local_rows, 512, dtype=local_dtype)}
+    thread.layer_block_sizes = [local_rows]
+    thread.block_size_scales = [[1]]
+    thread.block_lens = [[local_rows * 1024]]
+    thread.block_strides = [[local_rows * 1024]]
+    thread.block_shapes = [[(local_rows, 512)]]
+    thread.group_indices = [0]
+    thread.local_metadata = SimpleNamespace(layer_dcp_sizes=[1], num_blocks=8)
+    thread.kv_cache_specs = [SimpleNamespace(tokens_per_state=2)]
+    thread.spec_indices = [0]
+    return thread
+
+
+def make_remote(convert_key: str, rows: int = 4, dcp_size: int = 1, scale: int = 1):
+    return SimpleNamespace(
+        pd_he_convertKey=convert_key,
+        layer_dcp_sizes=[dcp_size],
+        block_size_scales=[[scale]],
+        block_lens=[[rows * 1024]],
+        block_strides=[[rows * 1024]],
+        block_shapes=[[(rows, 512)]],
+        layer_block_sizes=[rows],
+        group_indices=[0],
+        num_blocks=8,
     )
 
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(layout), type=WorkerLayout)
 
-    assert decoded == layout
-
-
-def test_v2_policy_uses_registered_model_strategy_without_connector_branches():
-    policy = MooncakeHeterogeneousAdapter()
-
-    assert len(policy.strategies) == 1
-    assert policy.strategies[0].target_kind == DEEPSEEK_V4_FLASH_FP8_PACKED
-    assert policy.strategies[0].converter_key == DEEPSEEK_V4_FLASH_INT8_BF16_TO_FP8
-
-
-
-def test_staging_allocation_is_aligned_and_partitions_registered_storage():
-    staging_size = 4096
-    buffer_count = 3
-    allocation = MooncakeHeterogeneousAdapter.allocate_staging(
-        torch.device("cpu"), staging_size, buffer_count
+def build(thread, remote, tp_groups=None):
+    return thread._build_heterogeneous_layers(
+        SimpleNamespace(metadata_by_pp_rank={0: remote}),
+        {0: [(0, 0)]},
+        {0: {(0, 0): tp_groups or [[0]]}},
     )
-    assert allocation.registered_base_addr % STAGING_ALIGNMENT_BYTES == 0
-    assert allocation.registered_size_bytes == staging_size * buffer_count
-    assert [buffer.numel() for buffer in allocation.buffers] == [staging_size] * buffer_count
-    assert [buffer.data_ptr() for buffer in allocation.buffers] == [
-        allocation.registered_base_addr + index * staging_size
-        for index in range(buffer_count)
-    ]
 
 
-def test_worker_layout_validation_rejects_component_outside_registered_page():
-    view = KVCacheTensorLayout(
-        name="layer.k_cache", region_index=0, offset=0, shape=[2, 4],
-        stride=[4, 1], dtype="torch.uint8", group_ids=[0], tensor_index=0,
-    )
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[4],
-        layers={"layer.k_cache": [view]},
-    )
-    metadata = SimpleNamespace(
-        layer_names=["layer.k_cache"], group_indices=[0], num_blocks=2,
-        block_size_scales=[[1]], block_strides=[[4]],
-    )
-    layout.validate(metadata, [0], [[4096]])
-    invalid_view = msgspec.structs.replace(view, offset=1)
-    invalid_layout = msgspec.structs.replace(
-        layout, layers={"layer.k_cache": [invalid_view]}
-    )
-    with pytest.raises(ValueError, match="Invalid page stride or extent"):
-        invalid_layout.validate(metadata, [0], [[4096]])
+def test_routing_is_disabled_without_a_staging_pool():
+    thread = make_thread(staging=False)
+    assert build(thread, make_remote("")) == {}
 
 
-def test_v2_policy_rejects_peer_without_versioned_worker_layout():
-    view = KVCacheTensorLayout(
-        name="layer.k_cache", region_index=0, offset=0, shape=[2, 4],
-        stride=[4, 1], dtype="torch.uint8", group_ids=[0], tensor_index=0,
+def test_routing_fails_fast_when_the_producer_publishes_no_convert_key():
+    thread = make_thread()
+    with pytest.raises(RuntimeError, match="pd_he_convertKey"):
+        build(thread, make_remote(""))
+
+
+def test_routing_fails_fast_when_a_layer_has_no_convert_key():
+    thread = make_thread()
+    with pytest.raises(RuntimeError, match="no convert key"):
+        build(thread, make_remote("layer.1=bf16"))
+
+
+def test_routing_fails_fast_when_no_converter_matches_the_row_formats():
+    thread = make_thread()
+    with pytest.raises(RuntimeError, match="No heterogeneous converter"):
+        build(thread, make_remote("layer.0=fp32"))
+
+
+def test_matching_format_and_geometry_keeps_the_homogeneous_path():
+    thread = make_thread()
+    assert build(thread, make_remote("layer.0=bf16")) == {0: {}}
+
+
+def test_matching_format_with_another_page_geometry_uses_direct_spans():
+    thread = make_thread()
+    layers = build(thread, make_remote("layer.0=bf16", rows=8))
+    layer = layers[0][(0, 0)]
+    assert layer.converter is None
+    assert layer.local_rows == 4
+    assert layer.remote_rows == 8
+    assert layer.ratio == 2
+
+
+def test_differing_format_binds_a_converter_to_the_local_cache(monkeypatch):
+    thread = make_thread(local_dtype=torch.float8_e4m3fn)
+    converter = _FakeConverter()
+    monkeypatch.setattr(pull_worker, "get_converter", lambda key, max_rows: converter)
+    layers = build(thread, make_remote("layer.0=bf16"))
+    assert layers[0][(0, 0)].converter is converter
+    assert converter.bound is thread.kv_caches["layer.0"]
+
+
+def test_routing_rejects_sharded_pages_and_multiple_candidate_groups():
+    thread = make_thread()
+    with pytest.raises(ValueError, match="candidate group"):
+        build(thread, make_remote("layer.0=bf16", rows=8), tp_groups=[[0], [1]])
+    with pytest.raises(ValueError, match="unsharded pages"):
+        build(thread, make_remote("layer.0=bf16", rows=8, dcp_size=2))
+    with pytest.raises(ValueError, match="unsharded pages"):
+        build(thread, make_remote("layer.0=bf16", rows=8, scale=2))
+
+
+def test_map_heterogeneous_pages_trims_to_the_shared_prefix():
+    thread = make_thread()
+    layer = pull_worker._HeterogeneousLayer(
+        converter=None,
+        local_components=((4, 1024, 4096),),
+        remote_components=((4, 1024, 4096),),
+        local_rows=4,
+        remote_rows=4,
+        ratio=2,
     )
-    layout = WorkerLayout(
-        version=LAYOUT_METADATA_VERSION,
-        kind=DEEPSEEK_V4_FLASH_INT8_BF16,
-        group_sizes=[4],
-        layers={"layer.k_cache": [view]},
+    request = SimpleNamespace(
+        local_block_ids=([5, 6],),
+        remote_block_ids=([1, 2],),
+        local_full_block_ids=([5, 6],),
+        remote_num_prompt_tokens=8,
     )
-    local = SimpleNamespace(
-        layer_names=["layer.k_cache"], group_indices=[0], num_blocks=2,
-        block_size_scales=[[1]], block_strides=[[4]],
-        kv_caches_base_addr=[[4096]],
+    assert thread._map_heterogeneous_pages(request, (0, 0), make_remote("layer.0=bf16"), layer) == ([5, 6], [1, 2])
+
+
+def test_map_heterogeneous_pages_skips_requests_without_local_pages():
+    thread = make_thread()
+    layer = pull_worker._HeterogeneousLayer(
+        converter=None,
+        local_components=((4, 1024, 4096),),
+        remote_components=((4, 1024, 4096),),
+        local_rows=4,
+        remote_rows=4,
+        ratio=2,
     )
-    remote = SimpleNamespace(metadata_by_pp_rank={
-        0: SimpleNamespace(metadata_by_pcp_rank={
-            0: SimpleNamespace(metadata_by_tp_rank={
-                0: SimpleNamespace(transfer_layout=None)
-            })
-        })
-    })
-    policy = MooncakeHeterogeneousAdapter(strategies=())
-    policy.target = layout
-    policy.offer = LayoutOffer(LAYOUT_METADATA_VERSION, layout.kind)
-    with pytest.raises(ValueError, match="requires a versioned layout"):
-        policy.resolve_peer_plan(local, remote, {}, {})
+    request = SimpleNamespace(
+        local_block_ids=([],),
+        remote_block_ids=([1],),
+        local_full_block_ids=([],),
+        remote_num_prompt_tokens=8,
+    )
+    assert thread._map_heterogeneous_pages(request, (0, 0), make_remote("layer.0=bf16"), layer) is None

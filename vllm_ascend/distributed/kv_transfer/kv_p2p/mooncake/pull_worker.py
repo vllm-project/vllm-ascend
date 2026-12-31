@@ -7,8 +7,9 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import suppress
-from typing import TYPE_CHECKING, Any, TypeVar
+from contextlib import nullcontext, suppress
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 import msgspec
 import numpy as np
@@ -52,6 +53,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFa
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     align_swa_blocks,
+    as_kv_cache_tensors,
     ensure_zmq_recv,
     ensure_zmq_send,
     get_spec_dcp_rank,
@@ -59,7 +61,21 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
-from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.execution import TransferPlanExecutor
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.converters import (
+    TransferConvert,
+    dtype_token,
+    get_converter,
+    parse_convert_key,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.page_mapping import (
+    PageGeometry,
+    align_page_ids,
+    iter_block_token_spans,
+    span_addrs,
+    span_batches,
+    state_transfer_span,
+)
+from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.staging import StagingPool
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     batch_transfer_sync_read,
     invalidate_cached_metadata,
@@ -69,11 +85,22 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     concat_uint64_chunks,
 )
 
-if TYPE_CHECKING:
-    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.heterogeneous_adapter import (
-        MooncakeHeterogeneousAdapter,
-    )
-    from vllm_ascend.distributed.kv_transfer.pd_heterogeneous.transfer_contract import TransferPlan
+
+@dataclass(frozen=True)
+class _HeterogeneousLayer:
+    """How one local/remote layer pair transfers while conversion is enabled.
+
+    ``components`` entries are ``(rows per page, bytes per row, page stride)``
+    in cache tensor order; base addresses stay per rank and are resolved when a
+    bucket executes.
+    """
+
+    converter: TransferConvert | None
+    local_components: tuple[tuple[int, int, int], ...]
+    remote_components: tuple[tuple[int, int, int], ...]
+    local_rows: int
+    remote_rows: int
+    ratio: int
 
 
 class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
@@ -83,8 +110,6 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     the transfer algorithm. Metadata lookup, block mapping, and Mooncake READ
     submission belong in the selected queue-processing strategy.
     """
-
-    transfer_policy: "MooncakeHeterogeneousAdapter | None" = None
 
     def __init__(
         self,
@@ -132,6 +157,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.block_lens = local_metadata.block_lens
         self.block_shapes = local_metadata.block_shapes
         self.block_size_scales = local_metadata.block_size_scales
+        # Set by the owning worker after registration; None disables conversion.
+        self.kv_caches: dict[str, Any] = {}
+        self.pd_he_staging: StagingPool | None = None
+        # engine_id -> remote_pp_rank -> layer pair -> transfer mode.
+        self.pd_he_layers: dict[str, dict[int, dict[tuple[int, int], _HeterogeneousLayer]]] = {}
 
         self.use_mla = self.model_config.is_deepseek_mla
         hf_text_config = self.model_config.hf_text_config
@@ -706,13 +736,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         try:
             tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
             layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
-            transfer_plan = None
-            if self.transfer_policy is not None:
-                transfer_plan = self.transfer_policy.resolve_peer_plan(
-                    self.local_metadata, remote_metadata, layer_pairs_by_pp_rank, tp_rank_groups_by_pp_rank
-                )
+            hetero_layers_by_pp_rank = self.pd_he_layers.get(remote_engine_id, {})
             for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
                 pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+                hetero_layers = hetero_layers_by_pp_rank.get(remote_pp_rank, {})
                 transfer_block_buckets, request_ids_by_remote_rank = self._build_transfer_block_buckets(
                     pp_metadata,
                     layer_pairs,
@@ -722,7 +749,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     requests,
                     transfer_block_ids_by_spec,
                     selection_index_offset=selection_index_offset,
-                    **({"transfer_plan": transfer_plan} if transfer_plan is not None else {}),
+                    hetero_layers=hetero_layers,
                 )
                 for (remote_pcp_rank, remote_tp_rank), transfer_entries_by_spec in transfer_block_buckets.items():
                     request_ids = request_ids_by_remote_rank[(remote_pcp_rank, remote_tp_rank)]
@@ -737,7 +764,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         pp_metadata,
                         transfer_entries_by_spec,
                         metadata_snapshot=remote_metadata,
-                        **({"transfer_plan": transfer_plan} if transfer_plan is not None else {}),
+                        hetero_layers=hetero_layers,
                     )
                     future_to_task[future] = (
                         remote_pp_rank,
@@ -766,7 +793,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             ],
         ],
         selection_index_offset: int = 0,
-        transfer_plan: "TransferPlan | None" = None,
+        hetero_layers: dict[tuple[int, int], _HeterogeneousLayer] | None = None,
     ) -> tuple[
         dict[tuple[int, int], dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]]],
         dict[tuple[int, int], set[str]],
@@ -813,8 +840,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                     ),
                 )
                 transfer_block_ids = request_block_ids_by_spec.get(cache_key)
-                if transfer_plan is not None:
-                    mapped = transfer_plan.map_blocks(remote_metadata, layer_pair, request_metadata)
+                hetero_layer = None if hetero_layers is None else hetero_layers.get(layer_pair)
+                if hetero_layer is not None:
+                    mapped = self._map_heterogeneous_pages(request_metadata, layer_pair, remote_metadata, hetero_layer)
                     if mapped is None:
                         continue
                     rank = self._select_remote_tp_rank(remote_tp_rank_groups[0], selection_index)
@@ -871,6 +899,295 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                         (request_id, local_block_ids, remote_block_ids)
                     )
         return transfer_block_buckets, request_ids_by_remote_rank
+
+    def _map_heterogeneous_pages(
+        self,
+        request_metadata: ReqMeta,
+        layer_pair: tuple[int, int],
+        remote_metadata: MooncakePPTransferMetadata,
+        layer: _HeterogeneousLayer,
+    ) -> tuple[list[int], list[int]] | None:
+        """Return the physical pages both sides still need for one layer pair."""
+        local_layer_index, remote_layer_index = layer_pair
+        local_group = self.group_indices[local_layer_index]
+        local_block_ids = list(request_metadata.local_block_ids[local_group])
+        if not local_block_ids:
+            return None
+        full_block_ids = request_metadata.local_full_block_ids
+        return align_page_ids(
+            local_block_ids,
+            list(request_metadata.remote_block_ids[remote_metadata.group_indices[remote_layer_index]]),
+            full_block_ids[local_group] if local_group < len(full_block_ids) else (),
+            layer.local_rows * layer.ratio,
+            layer.remote_rows * layer.ratio,
+            request_metadata.remote_num_prompt_tokens,
+            self.local_metadata.num_blocks,
+            remote_metadata.num_blocks,
+        )
+
+    @staticmethod
+    def _component_geometry(
+        shapes: list[tuple[int, ...]],
+        lengths: list[int],
+        strides: list[int],
+        layer_name: str,
+    ) -> tuple[tuple[int, int, int], ...]:
+        """Describe every cache component as ``(rows per page, row bytes, page stride)``."""
+        components = []
+        for shape, length, stride in zip(shapes, lengths, strides, strict=True):
+            if len(shape) < 2 or shape[0] <= 0 or length % shape[0]:
+                raise RuntimeError(f"Cannot address rows of layer {layer_name!r}: shape={shape}, length={length}")
+            components.append((shape[0], length // shape[0], stride))
+        if len({component[0] for component in components}) != 1:
+            raise RuntimeError(f"Components of layer {layer_name!r} disagree on rows per page: {components}")
+        return tuple(components)
+
+    def _same_page_geometry(
+        self,
+        local_layer_index: int,
+        remote_layer_index: int,
+        remote_metadata: MooncakePPTransferMetadata,
+    ) -> bool:
+        """Whether the homogeneous batch path addresses both caches identically."""
+        return (
+            self.layer_block_sizes[local_layer_index] == remote_metadata.layer_block_sizes[remote_layer_index]
+            and self.block_size_scales[local_layer_index] == remote_metadata.block_size_scales[remote_layer_index]
+            and self.block_lens[local_layer_index] == remote_metadata.block_lens[remote_layer_index]
+            and self.block_strides[local_layer_index] == remote_metadata.block_strides[remote_layer_index]
+            and self.block_shapes[local_layer_index] == remote_metadata.block_shapes[remote_layer_index]
+        )
+
+    def _build_heterogeneous_layers(
+        self,
+        remote_metadata: MooncakeTransferMetadataGroups,
+        layer_pairs_by_pp_rank: dict[int, list[tuple[int, int]]],
+        tp_rank_groups_by_pp_rank: dict[int, dict[tuple[int, int], list[list[int]]]],
+    ) -> dict[int, dict[tuple[int, int], _HeterogeneousLayer]]:
+        """Resolve how each layer pair transfers while conversion is enabled.
+
+        Layers whose row format and page geometry both match keep the
+        homogeneous batch path, so only converted or re-paged layers are
+        returned here.
+        """
+        staging = self.pd_he_staging
+        if staging is None:
+            return {}
+        layers_by_pp_rank: dict[int, dict[tuple[int, int], _HeterogeneousLayer]] = {}
+        for remote_pp_rank, layer_pairs in layer_pairs_by_pp_rank.items():
+            pp_metadata = remote_metadata.metadata_by_pp_rank[remote_pp_rank]
+            remote_tokens = parse_convert_key(pp_metadata.pd_he_convertKey)
+            if not remote_tokens:
+                raise RuntimeError(
+                    f"Producer PP rank {remote_pp_rank} published no pd_he_convertKey while heterogeneous "
+                    "KV conversion is enabled"
+                )
+            layers: dict[tuple[int, int], _HeterogeneousLayer] = {}
+            for layer_pair in layer_pairs:
+                local_layer_index, remote_layer_index = layer_pair
+                layer_name = self.layer_names[local_layer_index]
+                peer_token = remote_tokens.get(layer_name)
+                if peer_token is None:
+                    raise RuntimeError(f"Producer metadata has no convert key for layer {layer_name!r}")
+                local_token = dtype_token(*as_kv_cache_tensors(self.kv_caches[layer_name]))
+                converter = None
+                if peer_token != local_token:
+                    converter = get_converter(f"{peer_token}_{local_token}", staging.max_rows)
+                    if converter is None:
+                        raise RuntimeError(
+                            f"No heterogeneous converter for layer {layer_name!r}: "
+                            f"peer={peer_token}, local={local_token}"
+                        )
+                elif self._same_page_geometry(local_layer_index, remote_layer_index, pp_metadata):
+                    continue
+
+                if len(tp_rank_groups_by_pp_rank[remote_pp_rank][layer_pair]) != 1:
+                    raise ValueError(
+                        f"Heterogeneous transfer of layer {layer_name!r} needs exactly one producer TP candidate group"
+                    )
+                if (
+                    self.local_metadata.layer_dcp_sizes[local_layer_index] != 1
+                    or pp_metadata.layer_dcp_sizes[remote_layer_index] != 1
+                    or any(scale != 1 for scale in self.block_size_scales[local_layer_index])
+                    or any(scale != 1 for scale in pp_metadata.block_size_scales[remote_layer_index])
+                ):
+                    raise ValueError(f"Heterogeneous transfer of layer {layer_name!r} requires unsharded pages")
+                local_components = self._component_geometry(
+                    self.block_shapes[local_layer_index],
+                    self.block_lens[local_layer_index],
+                    self.block_strides[local_layer_index],
+                    layer_name,
+                )
+                remote_components = self._component_geometry(
+                    pp_metadata.block_shapes[remote_layer_index],
+                    pp_metadata.block_lens[remote_layer_index],
+                    pp_metadata.block_strides[remote_layer_index],
+                    layer_name,
+                )
+                if converter is not None:
+                    converter.bind(self.kv_caches[layer_name])
+                spec = self.kv_cache_specs[self.spec_indices[local_layer_index]]
+                layers[layer_pair] = _HeterogeneousLayer(
+                    converter=converter,
+                    local_components=local_components,
+                    remote_components=remote_components,
+                    local_rows=local_components[0][0],
+                    remote_rows=remote_components[0][0],
+                    ratio=getattr(spec, "tokens_per_state", 1),
+                )
+            layers_by_pp_rank[remote_pp_rank] = layers
+        return layers_by_pp_rank
+
+    def _execute_heterogeneous_entries(
+        self,
+        remote_pcp_rank: int,
+        remote_tp_rank: int,
+        remote_metadata: MooncakePPTransferMetadata,
+        hetero_entries: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
+        hetero_layers: dict[tuple[int, int], _HeterogeneousLayer],
+    ) -> None:
+        """Transfer the converted and re-paged layers of one remote rank bucket."""
+        staging = self.pd_he_staging
+        assert staging is not None
+        tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
+        pending_events: dict[int, Any] = {}
+        for layer_pair, entries in hetero_entries.items():
+            layer = hetero_layers[layer_pair]
+            local_layer_index, remote_layer_index = layer_pair
+            layer_name = self.layer_names[local_layer_index]
+            local_caches = as_kv_cache_tensors(self.kv_caches[layer_name])
+            local_geometry = [
+                PageGeometry(
+                    base_addr=self.kv_caches_base_addr[local_layer_index][index],
+                    page_stride=page_stride,
+                    rows=rows,
+                    row_bytes=row_bytes,
+                    num_pages=self.local_metadata.num_blocks,
+                )
+                for index, (rows, row_bytes, page_stride) in enumerate(layer.local_components)
+            ]
+            remote_geometry = [
+                PageGeometry(
+                    base_addr=tp_metadata.kv_caches_base_addr[remote_layer_index][index],
+                    page_stride=page_stride,
+                    rows=rows,
+                    row_bytes=row_bytes,
+                    num_pages=remote_metadata.num_blocks,
+                )
+                for index, (rows, row_bytes, page_stride) in enumerate(layer.remote_components)
+            ]
+            for geometry in local_geometry + remote_geometry:
+                geometry.validate(layer_name)
+            max_rows = staging.max_rows if layer.converter is not None else max(layer.local_rows, layer.remote_rows)
+            for _, local_block_ids, remote_block_ids in entries:
+                spans = list(
+                    iter_block_token_spans(remote_block_ids, local_block_ids, layer.remote_rows, layer.local_rows)
+                )
+                for batch in span_batches(spans, max_rows):
+                    if layer.converter is None:
+                        self._read_direct_spans(session_id, batch, local_caches, local_geometry, remote_geometry)
+                        continue
+                    event = self._convert_staged_batch(session_id, layer, batch, remote_geometry)
+                    if event is not None:
+                        pending_events[id(event)] = event
+        staging.wait(pending_events)
+
+    def _read_direct_spans(
+        self,
+        session_id: str,
+        batch: list[tuple[int, int, int, int, int]],
+        local_caches: tuple[torch.Tensor, ...],
+        local_geometry: list[PageGeometry],
+        remote_geometry: list[PageGeometry],
+    ) -> None:
+        """READ row spans straight into the local cache when no conversion is needed."""
+        local_addrs: list[int] = []
+        remote_addrs: list[int] = []
+        lengths: list[int] = []
+        for span in batch:
+            for local_cache, local_component, remote_component in zip(
+                local_caches, local_geometry, remote_geometry, strict=True
+            ):
+                if local_cache.dtype == torch.float32:
+                    local_addr, remote_addr, length = state_transfer_span(
+                        local_cache, local_component, remote_component, span
+                    )
+                else:
+                    local_addr, remote_addr, length = span_addrs(local_component, remote_component, span)
+                local_addrs.append(local_addr)
+                remote_addrs.append(remote_addr)
+                lengths.append(length)
+        ret = batch_transfer_sync_read(
+            self.engine,
+            session_id,
+            as_uint64_transfer_array(local_addrs),
+            as_uint64_transfer_array(remote_addrs),
+            as_uint64_transfer_array(lengths),
+        )
+        if ret < 0:
+            raise RuntimeError(f"Mooncake heterogeneous span transfer failed, ret={ret}")
+
+    def _convert_staged_batch(
+        self,
+        session_id: str,
+        layer: _HeterogeneousLayer,
+        batch: list[tuple[int, int, int, int, int]],
+        remote_geometry: list[PageGeometry],
+    ) -> Any | None:
+        """READ peer rows into one staging buffer and convert them into local slots."""
+        staging = self.pd_he_staging
+        converter = layer.converter
+        assert staging is not None and converter is not None
+        components = converter.staging_components()
+        if len(components) != len(remote_geometry):
+            raise RuntimeError(
+                f"Converter {converter.key} stages {len(components)} components but the peer published "
+                f"{len(remote_geometry)}"
+            )
+        state = staging.acquire()
+        try:
+            local_addrs: list[int] = []
+            remote_addrs: list[int] = []
+            lengths: list[int] = []
+            cursors = [0] * len(components)
+            for remote_page, remote_row, _, _, rows in batch:
+                for index, (offset, row_bytes) in enumerate(components):
+                    remote_component = remote_geometry[index]
+                    if remote_component.row_bytes != row_bytes:
+                        raise RuntimeError(
+                            f"Converter {converter.key} stages {row_bytes} bytes per row but the peer row holds "
+                            f"{remote_component.row_bytes}"
+                        )
+                    local_addrs.append(state.storage.data_ptr() + offset + cursors[index])
+                    remote_addrs.append(remote_component.row_addr(remote_page, remote_row))
+                    lengths.append(rows * row_bytes)
+                    cursors[index] += rows * row_bytes
+            ret = batch_transfer_sync_read(
+                self.engine,
+                session_id,
+                as_uint64_transfer_array(local_addrs),
+                as_uint64_transfer_array(remote_addrs),
+                as_uint64_transfer_array(lengths),
+            )
+            if ret < 0:
+                raise RuntimeError(f"Mooncake heterogeneous staging transfer failed, ret={ret}")
+            with torch.npu.stream(state.stream) if state.stream is not None else nullcontext():
+                slots = torch.cat(
+                    [
+                        torch.arange(
+                            span[2] * layer.local_rows + span[3],
+                            span[2] * layer.local_rows + span[3] + span[4],
+                            dtype=torch.int32,
+                            device=state.storage.device,
+                        )
+                        for span in batch
+                    ]
+                )
+                converter.convert(state.storage, sum(span[4] for span in batch), slots)
+        except Exception:
+            staging.discard(state)
+            raise
+        return staging.release(state, writeback_submitted=True)
 
     @staticmethod
     def _expand_block_ids(block_ids: list[int], scale: int) -> list[int]:
@@ -1422,38 +1739,26 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         ],
         metadata_snapshot: MooncakeTransferMetadataGroups | None = None,
-        transfer_plan: "TransferPlan | None" = None,
+        hetero_layers: dict[tuple[int, int], _HeterogeneousLayer] | None = None,
     ) -> None:
         """Calculate addresses and execute one remote PP/PCP/TP transfer bucket.
 
         ``transfer_entries_by_spec`` maps local spec index to layer-index pairs,
         then to ``(request_id, local_block_ids, remote_block_ids)`` records.
         """
-        if transfer_plan is not None:
-            try:
-                TransferPlanExecutor.execute(
-                    transfer_plan,
-                    remote_pp_rank,
-                    remote_pcp_rank,
-                    remote_tp_rank,
-                    transfer_entries_by_spec,
-                )
-            except Exception:
-                if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
-                    invalidate_cached_metadata(
-                        self.remote_metadata, metadata_snapshot.engine_id, metadata_snapshot, self.remote_metadata_lock
-                    )
-                raise
-            return
         post_read_actions: list[Callable[[], None]] = []
         src_chunks: list[npt.NDArray[np.uint64]] = []
         dst_chunks: list[npt.NDArray[np.uint64]] = []
         length_chunks: list[npt.NDArray[np.uint64]] = []
+        hetero_entries: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]] = {}
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
             # Equal local specs can correspond to different remote sequence
             # layouts. Only share block/address caches within one such layout.
             entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
             for layer_pair, entries in transfer_entries_by_layer.items():
+                if hetero_layers is not None and layer_pair in hetero_layers:
+                    hetero_entries[layer_pair] = entries
+                    continue
                 layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
                 entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
             for grouped_entries in entries_by_dcp_size.values():
@@ -1472,6 +1777,22 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 )
                 if post_read_action is not None:
                     post_read_actions.append(post_read_action)
+
+        if hetero_entries:
+            try:
+                self._execute_heterogeneous_entries(
+                    remote_pcp_rank,
+                    remote_tp_rank,
+                    remote_metadata,
+                    hetero_entries,
+                    hetero_layers or {},
+                )
+            except Exception:
+                if self.vllm_config.parallel_config.enable_fault_tolerance and metadata_snapshot is not None:
+                    invalidate_cached_metadata(
+                        self.remote_metadata, metadata_snapshot.engine_id, metadata_snapshot, self.remote_metadata_lock
+                    )
+                raise
 
         src_addrs = concat_uint64_chunks(src_chunks)
         if not src_addrs.size:
@@ -1603,11 +1924,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             sock.setsockopt(zmq.RCVTIMEO, 1000)  # type: ignore[attr-defined]
             ensure_zmq_send(
                 sock,
-                self.encoder.encode(
-                    (b"get_meta_msg",)
-                    if self.transfer_policy is None
-                    else (b"get_meta_msg", self.encoder.encode(self.transfer_policy.offer))
-                ),
+                self.encoder.encode((b"get_meta_msg",)),
                 path,
             )
             metadata_bytes = ensure_zmq_recv(sock, path)
@@ -1617,27 +1934,16 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 f"Mooncake producer scheduler returned no transfer metadata for engine {remote_engine_id!r} from {path}"
             )
 
-        offer = None
-        if self.transfer_policy is not None:
-            offer, metadata_bytes = self.transfer_policy.offer.unwrap(metadata_bytes)
         transfer_metadata = self.decoder.decode(metadata_bytes)
         self._validate_remote_metadata(transfer_metadata, remote_engine_id)
-        metadata_by_pp_rank = getattr(transfer_metadata, "metadata_by_pp_rank", {})
-        if self.transfer_policy is None and any(
-            worker.transfer_layout is not None
-            for stage in metadata_by_pp_rank.values()
-            for replica in stage.metadata_by_pcp_rank.values()
-            for worker in replica.metadata_by_tp_rank.values()
-        ):
-            raise ValueError("Producer enabled heterogeneous KV transfer but consumer did not")
         remote_tp_rank_groups, remote_layer_index_pairs = self._build_remote_transfer_layout(transfer_metadata)
-        if self.transfer_policy is not None:
-            self.transfer_policy.resolve_peer_plan(
-                self.local_metadata, transfer_metadata, remote_layer_index_pairs, remote_tp_rank_groups, offer
-            )
+        hetero_layers = self._build_heterogeneous_layers(
+            transfer_metadata, remote_layer_index_pairs, remote_tp_rank_groups
+        )
         with self.remote_metadata_lock:
             self.remote_tp_rank_groups[remote_engine_id] = remote_tp_rank_groups
             self.remote_layer_index_pairs[remote_engine_id] = remote_layer_index_pairs
+            self.pd_he_layers[remote_engine_id] = hetero_layers
             self.remote_metadata[remote_engine_id] = transfer_metadata
         logger.debug(
             "Mooncake remote transfer layout for engine %s: TP candidates=%s, layer index pairs=%s",
@@ -1707,7 +2013,8 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
         if self.kv_transfer_config.is_kv_consumer:
             ready_event = threading.Event()
             self._recving_thread = self._create_recving_thread(ready_event)
-            self._recving_thread.transfer_policy = getattr(self, "transfer_policy", None)
+            self._recving_thread.kv_caches = kv_caches
+            self._recving_thread.pd_he_staging = self.pd_he_staging
             self._recving_thread.start()
             if not ready_event.wait(timeout=10):
                 raise RuntimeError("Timed out starting Mooncake pull receiving thread")
