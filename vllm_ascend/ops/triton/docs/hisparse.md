@@ -67,7 +67,8 @@ request tensors or outputs.
 ### `build_urma_descriptors`
 
 On Ascend 950, HiSparse FULL decode uses one launch to prepare the three
-follower packets. The operator computes addresses only. The caller retains
+follower packets. The operator computes addresses and can also produce a
+shared C8 follower plan. The caller retains
 the registered buffers and submits the copies on the URMA stream.
 
 | Parameter | Direction | Description | Type and layout |
@@ -78,6 +79,8 @@ the registered buffers and submits the copies on the URMA stream.
 | `bindings` | Input | Three tuples of arena, Host base, Hot base and shared zero-row address | Runtime byte addresses |
 | `layouts` | Input | Host rows, Hot rows, row bytes, page rows and page stride in bytes per follower | Three integer tuples |
 | `block`, `lanes` | Optional | Tile width (default 128) and programs per row (chosen from rows and topk by default) | Launch parameters |
+| `request_split` | Optional | Request IDs, valid length, original plan, separate output plan, row budget | Contiguous INT32 [rows], [1], [rows, 2056], [rows, 2056] and a nonnegative signed 32-bit integer |
+| `request_trace` | Optional, in place | Zero-initialized diagnostic ring, private to a serialized producer and group | Contiguous INT32 [1025, 4] |
 
 The caller provides same-device tensors, 1 to 1024 rows and a positive topk
 with fewer than 2^31 slots. Counts are clamped to [0, topk]. Each row starts
@@ -111,6 +114,34 @@ batches. Rounding to nearest avoids halving parallelism on lower-core SKUs
 (e.g., 56 AIV at `rows = 16` still launches 32 programs), and capping `lanes` by
 `ceil_div(topk, block)` avoids empty tiles and limits repeated per-program
 `counts` prefix scans.
+
+#### Optional whole-request split
+
+The experimental PD decode path requires topk 2048, one contiguous run per
+request ID in the valid prefix and a compact miss list deduplicated within
+each request. The budget is shared by the three followers and applied to each
+packet independently. Include complete requests in order until the next one
+would exceed the budget. Even a query with zero compact entries can have
+duplicate reads. The entire request stays on one side of the boundary.
+
+Only lane zero of a row writes its follower plan. It clears the signed
+references to -1 and all eight bitmap words to zero for prefetched or padded
+rows. Otherwise it copies the entire original row. The two plans must occupy
+disjoint storage. The first query of the crossing request publishes the
+retained prefix length for every packet, or program zero publishes the total
+when all requests fit. There is no cross-program read of these outputs.
+The producer records descriptor readiness after this kernel. The bank and
+plan remain live through the last follower attention.
+
+The split and diagnostic flags select compile-time variants. Request IDs,
+valid length and counts can change at replay. The runtime budget is captured
+by value and requires graph recapture to change. Optional diagnostics save
+the invocation count in element [0, 0] and the latest 1024 records of
+total misses, prefetched rows, valid queries and graph rows. Disable
+diagnostics for timing. On Ascend 950, run the changing-boundary replay test
+in `tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py`
+with `-k urma_request_split_replay`. It checks the packets and follower
+plan using synthetic addresses without submitting a transfer.
 
 ### `gather_rows_kernel`
 
@@ -221,6 +252,33 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `base` | Input | First subpage in the current window | INT32 | Scalar |
 | `SHIFT` | Attribute | Number of low slot bits to remove to obtain a subpage ID | Integer | Scalar |
 
+### `sync_cached_tokens`
+
+Reconstructs the logical `cached_tokens` shadow table in place from updated
+`device_global_indices` (`dgi`) tags after a legacy fallback resolution step on
+Ascend 950. Invoked by `FastResidencyResolver.sync_after_fallback` in
+`vllm_ascend/hisparse/fast_residency.py` so subsequent unified multi-core steps
+retain Hot hits without invalidating the cache.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `dgi` | Input | Live Hot-cache Host-row tags updated by the legacy resolver | INT32 | Contiguous `[num_states, hot_size]` |
+| `cached_tokens` | Input/Output, in place | Reconstructed logical token IDs (`-1` for empty/unmapped tags) | INT32 | Contiguous `[num_states, hot_size]` |
+| `request_state_indices` | Input | Active request-to-state mapping | INT32 | Contiguous 1D `[>= requests]` |
+| `source_block_table` | Input | Per-request logical-page to Host-block table | INT32 | 2D `[>= requests, src_cols]`, dense columns |
+| `block_size` | Input | Positive rows per Host page (runtime scalar) | INT32 | Scalar |
+
+Empty request, page, state or Hot dimensions return immediately without
+launching. Tags below `block_size` (page 0 / negative sentinels) are treated as
+empty and written as `-1`. When duplicate valid entries appear in
+`request_state_indices`, only the last matching request updates that state row
+within a launch; existing `cached_tokens` entries whose page still matches `dgi`
+are kept without scanning `source_block_table`. All six dynamic scalar
+parameters (including `block_size`) use `do_not_specialize` and all four tensor
+pointers use `do_not_specialize_on_alignment`, leaving only the fixed internal
+tile constants (`REQ_TILE=256`, `SLOT_TILE=128`, `PAGE_TILE=32`) as
+`tl.constexpr` so runtime calls compile a single static variant.
+
 ## Constraints
 
 - Inputs must satisfy the Python wrappers' device, shape, dtype, stride and
@@ -260,6 +318,10 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   compiles the tuple signature once. Changing IDs or the number of active states
   changes runtime arguments or the launch grid.
   Each program covers up to 2048 tags for one group and active state.
+- Cached-token fallback sync mutates `cached_tokens` in place and is validated
+  against an exact integer CPU reference (`rtol=0`, `atol=0`). It is invoked
+  only when Ascend 950 unified residency planning falls back to the legacy
+  resolver, so startup warmup is not required.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
   neighboring bytes, page gaps and invalid rows.
@@ -281,7 +343,7 @@ The URMA test compares packet fields against a CPU reference on Ascend 950.
 The PR integration test replays a graph across the 65,536-entry boundary.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k urma
 pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
 ```
 
@@ -294,12 +356,13 @@ Native resolver/DMA and direct-mirror integration cases remain separately in
 operator tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k sync_cached_tokens
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/distributed/kv_transfer/test_hisparse_foundation_cpu.py -k invalidation_dispatch
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_representatives.py
 ```
 
 Warmup unit tests use CPU contract doubles for eligibility, the no-write sentinel,

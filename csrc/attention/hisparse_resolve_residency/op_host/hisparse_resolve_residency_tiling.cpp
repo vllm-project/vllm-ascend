@@ -17,16 +17,22 @@ constexpr size_t kStatesInput = 3;
 constexpr size_t kSourceInput = 4;
 constexpr size_t kResidentInput = 5;
 constexpr size_t kValidRowsInput = 6;
+constexpr size_t kQueryStartLocInput = 7;
+constexpr size_t kSeqLensInput = 8;
+constexpr size_t kSlotMappingInput = 9;
 constexpr size_t kTagsOutput = 0;
 constexpr size_t kLruOutput = 1;
 constexpr size_t kPhysicalOutput = 2;
 constexpr size_t kResolvedOutput = 3;
 constexpr size_t kErrorsOutput = 4;
 constexpr size_t kAttentionOutput = 5;
+constexpr size_t kCountsOutput = 6;
 constexpr size_t kSwapHostOutput = 7;
 constexpr size_t kSwapDeviceOutput = 8;
 constexpr size_t kSwapCountsOutput = 9;
 constexpr size_t kMissMaskOutput = 10;
+constexpr size_t kStatsOutput = 11;
+constexpr size_t kCachedTokensOutput = 12;
 
 constexpr size_t kHostRowsAttr = 0;
 constexpr size_t kHotBlockSizeAttr = 1;
@@ -43,6 +49,284 @@ constexpr size_t kHotTableStrideAttr = 11;
 constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
+constexpr size_t kNumRequestsAttr = 15;
+constexpr size_t kHotRowsAttr = 16;
+
+constexpr int64_t kPlanMaxTopK = 2048;
+constexpr int64_t kPlanSmallHotLimit = 16384;
+constexpr int64_t kPlanMaxHotSlots = 32768;
+constexpr int64_t kPlanMaxFallbackTokensPerBlock = 32768;
+constexpr uint32_t kPlanTeamUbBytes = 216 * 1024;
+
+bool hasTensor(const gert::StorageShape* tensor) {
+    return tensor != nullptr && tensor->GetOriginShape().GetDimNum() != 0;
+}
+
+bool matchMatrix(const gert::StorageShape* tensor, int64_t rows, int64_t cols) {
+    if (tensor == nullptr) return false;
+    const auto& shape = tensor->GetOriginShape();
+    return shape.GetDimNum() == 2 && shape.GetDim(0) == rows && shape.GetDim(1) == cols;
+}
+
+bool vectorAtLeast(const gert::StorageShape* tensor, int64_t count) {
+    return tensor != nullptr && tensor->GetOriginShape().GetDimNum() == 1 &&
+           tensor->GetOriginShape().GetDim(0) >= count;
+}
+
+bool matchTable(const gert::StorageShape* tensor, int64_t rows, int64_t stride, int64_t minColumns = 1) {
+    if (tensor == nullptr) return false;
+    const auto& shape = tensor->GetOriginShape();
+    return shape.GetDimNum() == 2 && shape.GetDim(0) >= rows && shape.GetDim(1) >= minColumns &&
+           shape.GetDim(1) <= stride;
+}
+
+ge::graphStatus TilePlan(gert::TilingContext* context,
+                         HisparseResolveResidencyTilingData& tiling,
+                         platform_ascendc::PlatformAscendC& ascendcPlatform,
+                         uint64_t platformUbBytes,
+                         bool arch22,
+                         int64_t rows,
+                         int64_t topk,
+                         int64_t states,
+                         int64_t capacity,
+                         int64_t requests,
+                         int64_t hotRows,
+                         int64_t hostRows,
+                         int64_t blockSize,
+                         int64_t sourceBlockSize,
+                         int64_t residentBlockSize,
+                         int64_t residentNullBlock,
+                         int64_t attentionBlockStride,
+                         int64_t unionRows,
+                         int64_t attentionCapacity,
+                         int64_t logicalStride,
+                         int64_t sourceStride,
+                         int64_t residentStride,
+                         int64_t hotTableStride,
+                         int64_t attentionStride,
+                         int64_t countsStride,
+                         int64_t byteMissMask) {
+    using namespace vllm_ascend::hisparse;
+    const auto* name = context->GetNodeName();
+    OP_CHECK_IF(arch22,
+                OP_LOGE(name, "HiSparse fused multi-core planning is supported only on Ascend 950."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(topk <= 0 || topk > kPlanMaxTopK || capacity < topk || capacity > kPlanMaxHotSlots,
+                OP_LOGE(name, "HiSparse fused plan requires 1 <= TopK <= 2048 and TopK <= Hot <= 32768."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(unionRows < topk || unionRows > capacity,
+                OP_LOGE(name, "HiSparse fused plan requires TopK <= maxUnionRows <= Hot capacity."),
+                return ge::GRAPH_FAILED);
+    const auto* source = context->GetOptionalInputShape(kSourceInput);
+    const auto* resident = context->GetOptionalInputShape(kResidentInput);
+    const bool hasResident = hasTensor(resident);
+    OP_CHECK_IF(blockSize <= 0 || blockSize > INT32_MAX || sourceBlockSize != blockSize ||
+                    (hasResident ? (residentBlockSize != blockSize)
+                                 : (residentBlockSize != 0 && residentBlockSize != blockSize)),
+                OP_LOGE(name, "HiSparse fused plan requires matching positive int32 block sizes."),
+                return ge::GRAPH_FAILED);
+    const int64_t rowFactor =
+        std::max<int64_t>(topk + (byteMissMask == kRefillPlanMode ? kOverlapBitmapSuffix : 0), 8);
+    OP_CHECK_IF(rows < requests || rows > INT32_MAX / rowFactor || states < requests || states > INT32_MAX / capacity ||
+                    logicalStride < topk || logicalStride > INT32_MAX || attentionStride < topk ||
+                    attentionStride > INT32_MAX || sourceStride > INT32_MAX ||
+                    (hasResident && residentStride > INT32_MAX) || hotTableStride > INT32_MAX,
+                OP_LOGE(name, "Invalid request count, state count, or strides for HiSparse fused plan."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(hotRows < blockSize || hotRows > INT32_MAX || (hotRows % blockSize) != 0 ||
+                    attentionBlockStride < blockSize || attentionBlockStride > INT32_MAX ||
+                    (hotRows / blockSize - 1) * attentionBlockStride + (blockSize - 1) > INT32_MAX ||
+                    attentionCapacity < 0 || attentionCapacity > INT32_MAX ||
+                    (attentionCapacity > 0 &&
+                     (hotRows / blockSize - 1) * attentionBlockStride + (blockSize - 1) >= attentionCapacity),
+                OP_LOGE(name, "Invalid Hot or Attention geometry for HiSparse fused plan."),
+                return ge::GRAPH_FAILED);
+
+    const auto* hotTable = context->GetOptionalInputShape(kHotTableInput);
+    const auto* queryStartLoc = context->GetOptionalInputShape(kQueryStartLocInput);
+    const auto* stateIds = context->GetOptionalInputShape(kStatesInput);
+    const auto* reqIds = context->GetOptionalInputShape(kRequestsInput);
+    const auto* validRows = context->GetOptionalInputShape(kValidRowsInput);
+    const int64_t hotPages = (capacity + blockSize - 1) / blockSize;
+    OP_CHECK_IF(!matchTable(source, requests, sourceStride) ||
+                    (hasResident && !matchTable(resident, states, residentStride)) ||
+                    !matchTable(hotTable, requests, hotTableStride, hotPages) ||
+                    !vectorAtLeast(queryStartLoc, requests + 1) ||
+                    !vectorAtLeast(stateIds, requests) ||
+                    !vectorAtLeast(reqIds, rows) ||
+                    (hasTensor(validRows) && validRows->GetOriginShape().GetShapeSize() != 1),
+                OP_LOGE(name, "Invalid page tables or request metadata for HiSparse fused plan."),
+                return ge::GRAPH_FAILED);
+
+    const auto* seqLens = context->GetOptionalInputShape(kSeqLensInput);
+    const auto* slotMapping = context->GetOptionalInputShape(kSlotMappingInput);
+    const auto* slotMappingDesc = context->GetOptionalInputDesc(kSlotMappingInput);
+    const bool hasSeqLens = hasTensor(seqLens);
+    const bool hasWrites = hasTensor(slotMapping);
+    OP_CHECK_IF(hasSeqLens != hasWrites ||
+                    (hasWrites &&
+                     (!slotMappingDesc ||
+                      (slotMappingDesc->GetDataType() != ge::DT_INT32 &&
+                       slotMappingDesc->GetDataType() != ge::DT_INT64) ||
+                      !vectorAtLeast(seqLens, requests) || !vectorAtLeast(slotMapping, rows))),
+                OP_LOGE(name, "Current KV requires matching seq_lens and int32/int64 slot_mapping."),
+                return ge::GRAPH_FAILED);
+
+    const auto* cachedTokens = context->GetOutputShape(kCachedTokensOutput);
+    const auto* physical = context->GetOutputShape(kPhysicalOutput);
+    const auto* attention = context->GetOutputShape(kAttentionOutput);
+    const auto* counts = context->GetOutputShape(kCountsOutput);
+    const auto* missMask = context->GetOutputShape(kMissMaskOutput);
+    const auto* swapHost = context->GetOutputShape(kSwapHostOutput);
+    const auto* swapDevice = context->GetOutputShape(kSwapDeviceOutput);
+    const auto* swapCounts = context->GetOutputShape(kSwapCountsOutput);
+    const auto* stats = context->GetOutputShape(kStatsOutput);
+    const auto* errors = context->GetOutputShape(kErrorsOutput);
+    const auto* resolved = context->GetOutputShape(kResolvedOutput);
+
+    OP_CHECK_IF(!matchMatrix(cachedTokens, states, capacity) || !matchMatrix(physical, rows, topk),
+                OP_LOGE(name, "HiSparse fused plan requires matching cached_tokens and physical outputs."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(hasTensor(missMask),
+                OP_LOGE(name, "HiSparse fused plan does not support miss_mask."),
+                return ge::GRAPH_FAILED);
+    if (hasTensor(counts)) {
+        const auto& cShape = counts->GetOriginShape();
+        const bool validCountsShape =
+            (cShape.GetDimNum() == 1 && cShape.GetDim(0) >= rows) ||
+            (cShape.GetDimNum() == 2 && cShape.GetDim(0) >= rows && cShape.GetDim(1) == 1);
+        OP_CHECK_IF(!validCountsShape || countsStride <= 0 || countsStride > INT32_MAX,
+                    OP_LOGE(name, "Invalid valid_counts geometry or stride for HiSparse fused plan."),
+                    return ge::GRAPH_FAILED);
+    }
+
+    const bool hasAttention = hasTensor(attention);
+    OP_CHECK_IF((attentionCapacity > 0 && !hasAttention) ||
+                    (hasAttention && !matchMatrix(attention, rows, topk)),
+                OP_LOGE(name, "Invalid attention output geometry for HiSparse fused plan."),
+                return ge::GRAPH_FAILED);
+
+    const bool hasSwapHost = hasTensor(swapHost);
+    const bool hasSwapDevice = hasTensor(swapDevice);
+    const bool hasSwapCounts = hasTensor(swapCounts);
+    OP_CHECK_IF(hasSwapHost != hasSwapDevice || hasSwapHost != hasSwapCounts,
+                OP_LOGE(name, "All three compact HiSparse swap outputs are required together."),
+                return ge::GRAPH_FAILED);
+    if (hasSwapHost) {
+        OP_CHECK_IF(!matchMatrix(swapHost, rows, topk) || !matchMatrix(swapDevice, rows, topk) ||
+                        !vectorAtLeast(swapCounts, rows),
+                    OP_LOGE(name, "Invalid compact swap output geometry for HiSparse fused plan."),
+                    return ge::GRAPH_FAILED);
+    }
+    OP_CHECK_IF(hasTensor(stats) && !vectorAtLeast(stats, 2),
+                OP_LOGE(name, "Stats buffer must have at least two int64 elements."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(hasTensor(errors) && !matchMatrix(errors, rows, 8),
+                OP_LOGE(name, "Errors buffer must have shape [rows, 8]."),
+                return ge::GRAPH_FAILED);
+
+    const bool overlap = byteMissMask == kRefillPlanMode;
+    if (overlap) {
+        OP_CHECK_IF(!hasAttention || attentionCapacity <= 0 || hostRows > INT32_MAX - 1 ||
+                        !hasTensor(resolved) || resolved->GetOriginShape().GetDimNum() != 2 ||
+                        resolved->GetOriginShape().GetDim(0) != rows ||
+                        !is_overlap_bitmap_width(topk, resolved->GetOriginShape().GetDim(1)),
+                    OP_LOGE(name, "C8 overlap requires compact attention and a [rows, TopK + 8] refill plan."),
+                    return ge::GRAPH_FAILED);
+    }
+
+    const uint32_t cores = ascendcPlatform.GetCoreNumAiv();
+    const int64_t team = (requests * 4 <= static_cast<int64_t>(cores)) ? 4 : 2;
+    OP_CHECK_IF(requests > INT32_MAX / team || cores < static_cast<uint32_t>(team) ||
+                    platformUbBytes < kPlanTeamUbBytes + kResolverDcacheReserveBytes ||
+                    context->SetLocalMemorySize(kPlanTeamUbBytes) != ge::GRAPH_SUCCESS ||
+                    context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
+                OP_LOGE(name, "Insufficient AIV cores, UB budget, or schedule mode for HiSparse fused plan."),
+                return ge::GRAPH_FAILED);
+
+    const uint32_t blocks =
+        static_cast<uint32_t>(std::min<int64_t>(requests, static_cast<int64_t>(cores) / team) * team);
+    const int64_t capWords = (capacity + 31) / 32;
+    const int64_t summaryStride = 16 + ((2 * capWords + 7) & ~int64_t{7});
+    const int64_t lruBackupWords = capacity > kPlanSmallHotLimit ? requests * (((capacity + 15) / 16) * 8) : 0;
+    const int64_t exchangeWords =
+        requests * team * summaryStride + lruBackupWords +
+        static_cast<int64_t>(blocks) * kPlanMaxFallbackTokensPerBlock;
+
+    const uint64_t bs = static_cast<uint64_t>(blockSize);
+    const bool isPow2 = (bs & (bs - 1ULL)) == 0ULL;
+    uint64_t blockShift = 0;
+    uint64_t divMul = 0;
+    uint64_t divShift = 0;
+    uint64_t blockModeKey = 0;
+    if (bs == 128ULL) {
+        blockShift = 7ULL;
+        blockModeKey = 0ULL;
+    } else if (isPow2) {
+        blockShift = static_cast<uint64_t>(__builtin_ctzll(bs));
+        blockModeKey = 1ULL;
+    } else {
+        const uint64_t log2d = 63ULL - static_cast<uint64_t>(__builtin_clzll(bs));
+        divShift = 32ULL + log2d;
+        divMul = ((1ULL << divShift) / bs) + 1ULL;
+        blockModeKey = 2ULL;
+    }
+    const uint64_t tilingKey = 3ULL + blockModeKey + (capacity > kPlanSmallHotLimit ? 3ULL : 0ULL);
+
+    auto* rawTiling = context->GetRawTilingData();
+    auto* workspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_IF(rawTiling == nullptr || workspace == nullptr || rawTiling->GetCapacity() < tiling.GetDataSize(),
+                OP_LOGE(name, "failed to query tiling or workspace."),
+                return ge::GRAPH_FAILED);
+
+    tiling.set_rows(rows);
+    tiling.set_topk(topk);
+    tiling.set_hotSlots(capacity);
+    tiling.set_hostRows(hostRows);
+    tiling.set_logicalStride(logicalStride);
+    tiling.set_stateIndexCount(stateIds->GetOriginShape().GetDim(0));
+    tiling.set_tagRows(states);
+    tiling.set_sourceRows(source->GetOriginShape().GetDim(0));
+    tiling.set_sourceColumns(source->GetOriginShape().GetDim(1));
+    tiling.set_sourceStride(sourceStride);
+    tiling.set_sourceBlockSize(blockSize);
+    tiling.set_residentRows(hasResident ? resident->GetOriginShape().GetDim(0) : 0);
+    tiling.set_residentColumns(hasResident ? resident->GetOriginShape().GetDim(1) : 0);
+    tiling.set_residentStride(hasResident ? residentStride : 0);
+    tiling.set_residentBlockSize(hasResident ? blockSize : 0);
+    tiling.set_residentNullBlock(static_cast<uint64_t>(residentNullBlock));
+    tiling.set_hotBlockSize(blockSize);
+    tiling.set_hotTableStride(hotTableStride);
+    tiling.set_attentionStride(attentionStride);
+    tiling.set_attentionBlockStride(attentionBlockStride);
+    tiling.set_countsStride(hasTensor(counts) ? countsStride : 1);
+    tiling.set_maxUnionRows(unionRows);
+    tiling.set_hashSize(0);
+    tiling.set_attentionCapacity(attentionCapacity);
+    tiling.set_byteMissMask(0);
+    tiling.set_emitGatherPlan(0);
+    tiling.set_ubBytes(kPlanTeamUbBytes);
+    tiling.set_coopEnabled(0);
+    tiling.set_usedCoreNum(blocks);
+    tiling.set_coopGroupStrideBytes(0);
+    tiling.set_numRequests(requests);
+    tiling.set_hotRows(hotRows);
+    tiling.set_coresPerRequest(team);
+    tiling.set_planOverlap(overlap ? 1ULL : 0ULL);
+    tiling.set_slots64((hasWrites && slotMappingDesc->GetDataType() == ge::DT_INT64) ? 1ULL : 0ULL);
+    tiling.set_hasWrites(hasWrites ? 1ULL : 0ULL);
+    tiling.set_blockShift(blockShift);
+    tiling.set_divMul(divMul);
+    tiling.set_divShift(divShift);
+
+    tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
+    rawTiling->SetDataSize(tiling.GetDataSize());
+    context->SetTilingKey(tilingKey);
+    context->SetBlockDim(blocks);
+    workspace[0] = ascendcPlatform.GetLibApiWorkSpaceSize() +
+                   static_cast<size_t>(exchangeWords) * sizeof(int32_t);
+    return ge::GRAPH_SUCCESS;
+}
 
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
@@ -112,6 +396,34 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto socVersion = ascendcPlatform.GetSocVersion();
     const bool arch22 = socVersion == platform_ascendc::SocVersion::ASCEND910B ||
                         socVersion == platform_ascendc::SocVersion::ASCEND910_93;
+    const auto* numRequests = attrs->GetInt(kNumRequestsAttr);
+    const auto* hotRowsAttr = attrs->GetInt(kHotRowsAttr);
+    const auto* sourceBlockSize = attrs->GetInt(kSourceBlockSizeAttr);
+    const auto* residentBlockSize = attrs->GetInt(kResidentBlockSizeAttr);
+    const auto* residentNullBlock = attrs->GetInt(kResidentNullBlockAttr);
+    const auto* logicalStride = attrs->GetInt(kLogicalStrideAttr);
+    const auto* sourceStride = attrs->GetInt(kSourceStrideAttr);
+    const auto* residentStride = attrs->GetInt(kResidentStrideAttr);
+    const auto* hotTableStride = attrs->GetInt(kHotTableStrideAttr);
+    const auto* attentionStride = attrs->GetInt(kAttentionStrideAttr);
+    const auto* countsStride = attrs->GetInt(kCountsStrideAttr);
+    const auto* byteMissMask = attrs->GetInt(kByteMissMaskAttr);
+    OP_CHECK_IF(numRequests == nullptr || hotRowsAttr == nullptr || sourceBlockSize == nullptr ||
+                    residentBlockSize == nullptr || residentNullBlock == nullptr || logicalStride == nullptr ||
+                    sourceStride == nullptr || residentStride == nullptr || hotTableStride == nullptr ||
+                    attentionStride == nullptr || countsStride == nullptr || byteMissMask == nullptr,
+                OP_LOGE(context->GetNodeName(), "required attributes are missing."),
+                return ge::GRAPH_FAILED);
+    OP_CHECK_IF(*numRequests < 0 || *numRequests > INT32_MAX,
+                OP_LOGE(context->GetNodeName(), "numRequests must be a non-negative int32."),
+                return ge::GRAPH_FAILED);
+    if (*numRequests > 0) {
+        return TilePlan(context, tiling, ascendcPlatform, platformUbBytes, arch22, rows, topk,
+                        tagShape.GetDim(0), hot, *numRequests, *hotRowsAttr, *hostRows, *hotBlockSize,
+                        *sourceBlockSize, *residentBlockSize, *residentNullBlock, *attentionBlockStride,
+                        *unionRows, *attentionCapacity, *logicalStride, *sourceStride, *residentStride,
+                        *hotTableStride, *attentionStride, *countsStride, *byteMissMask);
+    }
     const uint64_t ubBudget = arch22 ? resolver_arch22_ub_budget(platformUbBytes)
                                      : resolver_simt_ub_budget(platformUbBytes);
     OP_CHECK_IF(ubBudget == 0,
@@ -137,14 +449,6 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "resident must be two-dimensional."),
                 return ge::GRAPH_FAILED);
 
-    const auto* sourceBlockSize = attrs->GetInt(kSourceBlockSizeAttr);
-    const auto* residentBlockSize = attrs->GetInt(kResidentBlockSizeAttr);
-    const auto* sourceStride = attrs->GetInt(kSourceStrideAttr);
-    const auto* residentStride = attrs->GetInt(kResidentStrideAttr);
-    OP_CHECK_IF(sourceBlockSize == nullptr || residentBlockSize == nullptr ||
-                    sourceStride == nullptr || residentStride == nullptr,
-                OP_LOGE(context->GetNodeName(), "required attributes are missing."),
-                return ge::GRAPH_FAILED);
     OP_CHECK_IF(source != nullptr && *sourceBlockSize <= 0,
                 OP_LOGE(context->GetNodeName(), "invalid source block size."),
                 return ge::GRAPH_FAILED);
@@ -152,16 +456,8 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                 OP_LOGE(context->GetNodeName(), "invalid resident block size."),
                 return ge::GRAPH_FAILED);
 
-    const auto* logicalStride = attrs->GetInt(kLogicalStrideAttr);
-    const auto* hotTableStride = attrs->GetInt(kHotTableStrideAttr);
-    const auto* attentionStride = attrs->GetInt(kAttentionStrideAttr);
-    const auto* countsStride = attrs->GetInt(kCountsStrideAttr);
-    const auto* byteMissMask = attrs->GetInt(kByteMissMaskAttr);
-    OP_CHECK_IF(logicalStride == nullptr || hotTableStride == nullptr || attentionStride == nullptr ||
-                    countsStride == nullptr || byteMissMask == nullptr,
-                OP_LOGE(context->GetNodeName(), "required attributes are missing."),
-                return ge::GRAPH_FAILED);
     const bool emitPlan = *byteMissMask == kRefillPlanMode;
+    bool gatherPlan = false;
     if (emitPlan) {
         // The overlap compaction reuses the union scratch for two TopK rows.
         OP_CHECK_IF(arch22 || *attentionCapacity <= 0 || topk > *unionRows,
@@ -173,8 +469,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
                     OP_LOGE(context->GetNodeName(), "overlap plan must have one output row per TopK row."),
                     return ge::GRAPH_FAILED);
         const int64_t width = resolved->GetOriginShape().GetDim(1);
-        OP_CHECK_IF(!is_overlap_bitmap_width(topk, width),
-                    OP_LOGE(context->GetNodeName(), "overlap requires a K + 8 bitmap plan."),
+        gatherPlan = is_gather_plan_width(topk, width);
+        OP_CHECK_IF(!gatherPlan && !is_overlap_bitmap_width(topk, width),
+                    OP_LOGE(context->GetNodeName(), "invalid overlap or gather plan width."),
                     return ge::GRAPH_FAILED);
         const auto* table = context->GetInputShape(kHotTableInput);
         const auto requestCount = states ? states->GetOriginShape().GetDim(0) : tagShape.GetDim(0);
@@ -260,6 +557,16 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(emitPlan ? 0 : *byteMissMask);
+    tiling.set_emitGatherPlan(gatherPlan);
+    tiling.set_numRequests(0);
+    tiling.set_hotRows(0);
+    tiling.set_coresPerRequest(0);
+    tiling.set_planOverlap(0);
+    tiling.set_slots64(0);
+    tiling.set_hasWrites(0);
+    tiling.set_blockShift(0);
+    tiling.set_divMul(0);
+    tiling.set_divShift(0);
 
     const uint32_t aivNum = ascendcPlatform.GetCoreNumAiv();
     const auto* physical = context->GetOutputShape(kPhysicalOutput);

@@ -12,9 +12,12 @@ import torch_npu
 from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
+    DeepseekV41FoldedIndexBackend,
+    DeepseekV41IndexerBackend,
     scatter_cache_sk,
 )
 from vllm_ascend.device.device_op import DeviceOperator
@@ -98,12 +101,14 @@ class DeepseekV41Indexer(nn.Module):
         )
         self.fused_prologue_qw = None
         shape = (config.hidden_size, config.q_lora_rank, self.n_heads, self.width, self.rope_width)
-        # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
+        # The QW kernel is specialized for this Flash shape and transposes
+        # wq_b/weights_proj into a QW-only layout at load time, bypassing LoRA.
         if (
             self.packed_cache_ops is not None
             and shape == _QW_FLASH_SHAPE
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
+            and getattr(vllm_config, "lora_config", None) is None
         ):
             from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
 
@@ -119,17 +124,23 @@ class DeepseekV41Indexer(nn.Module):
             self.k_cache = DeepseekV41CacheLayer(
                 vllm_config,
                 f"{prefix}.k_cache",
-                make_index_cache_spec(
-                    block_size=vllm_config.cache_config.block_size,
-                    head_size=self.width,
-                    compress_ratio=compress_ratio,
+                FullAttentionManager.layer_config(
+                    make_index_cache_spec(
+                        block_size=vllm_config.cache_config.block_size,
+                        head_size=self.width,
+                        compress_ratio=compress_ratio,
+                    )
                 ),
+                DeepseekV41IndexerBackend,
             )
             self.k_cache_folded = (
                 DeepseekV41CacheLayer(
                     vllm_config,
                     f"{prefix}.k_cache_folded",
-                    make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
+                    FullAttentionManager.layer_config(
+                        make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size)
+                    ),
+                    DeepseekV41FoldedIndexBackend,
                 )
                 if is_candidate_source and uses_a5_packed_cache()
                 else None

@@ -44,8 +44,20 @@ def _supports_checkpoint_boundary_policy(config) -> bool:
 def initialize_gdn_checkpoints(layer) -> None:
     if not get_ascend_config().gdn_internal_prefill_checkpoints:
         return
-    # The checkpoint path is validated on the standard A2/A3 adaptor only.
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
+    profile = get_current_hardware_profile()
+    chunk32 = profile.device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+    if chunk32:
+        from vllm_ascend.attention.gdn import _get_fla_gdn_prefill_op
+
+        # Chunk32 consumes raw beta. Never advertise this path without its fused kernel.
+        if (
+            layer.vllm_config.kv_transfer_config is None
+            or not profile.supports(HardwareCapability.FLA_GDN_PREFILL)
+            or not profile.supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
+            or _get_fla_gdn_prefill_op() is None
+        ):
+            return
+    elif profile.device_adaptor_family != DeviceAdaptorFamily.STANDARD:
         return
     # Do not advertise unsupported layers: the upstream all-layer capability
     # check keeps the scheduler's split fallback when any layer cannot export.
@@ -65,6 +77,7 @@ def initialize_gdn_checkpoints(layer) -> None:
     from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 
     layer._ascend_internal_checkpoint_enabled = True
+    layer._ascend_checkpoint_chunk32 = chunk32
     layer.register_buffer("_ascend_checkpoint_workspace", None, persistent=False)
     layer._checkpoint_alignment = GDN_CHECKPOINT_ALIGNMENT
     layer._max_num_batched_tokens = config.scheduler_config.max_num_batched_tokens
@@ -216,6 +229,25 @@ def _run_fla_prefill(inputs, initial_state, chunk, checkpoint, states, cache_dty
     return torch.cat(parts, dim=1), final
 
 
+def project_checkpoint_output(out_proj, hidden_states, metadata):
+    # Match the original two GEMM shapes for a single prefill. Changing the
+    # row count can change quantized projection rounding at the cache boundary.
+    offsets = getattr(getattr(metadata, "checkpoint", None), "offsets", None)
+    if (
+        offsets
+        and len(offsets) == 1
+        and not metadata.num_decodes
+        and not metadata.num_spec_decodes
+        and 0 < offsets[0] < hidden_states.shape[0]
+    ):
+        cut = offsets[0]
+        prefix, _ = out_proj(hidden_states[:cut])
+        suffix, _ = out_proj(hidden_states[cut:])
+        return torch.cat((prefix, suffix), dim=0)
+    out, _ = out_proj(hidden_states)
+    return out
+
+
 def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initial_state):
     checkpoint = metadata.checkpoint
     cu_seqlens = metadata.prefill_query_start_loc
@@ -226,7 +258,6 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
     if (
         q.device.type == "npu"
         and q.dtype == torch.bfloat16
-        and profile.device_adaptor_family == DeviceAdaptorFamily.STANDARD
         and profile.supports(HardwareCapability.FLA_GDN_PREFILL)
         and (checkpoint is None or getattr(checkpoint, "offsets", None) is not None)
     ):
@@ -234,6 +265,8 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
 
         fused_fwd = _get_fla_gdn_prefill_op()
 
+    if fused_fwd is None and getattr(layer, "_ascend_checkpoint_chunk32", False):
+        raise RuntimeError("GDN checkpoint prefill with raw beta requires the chunk32 FLA kernel and host offsets")
     if fused_fwd is not None:
         output, final_state = _run_fla_prefill(
             (q, k, v, g, beta), initial_state, chunk, checkpoint, states, layer.kv_cache[1].dtype, fused_fwd

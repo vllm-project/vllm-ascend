@@ -23,6 +23,11 @@ _MAX_HOST_SLOT = tl.constexpr(torch.iinfo(torch.int32).max)
 _INVALID_SORTED_SLOT_KEY = tl.constexpr(torch.iinfo(torch.int64).max)
 _PREFILL_REPRESENTATIVE_TILE = 256
 _MAX_PREFILL_REPRESENTATIVE_ROWS = torch.iinfo(torch.int32).max - _PREFILL_REPRESENTATIVE_TILE
+# Tile sizes for fallback cached_tokens sync: cover 256 requests per duplicate
+# check pass, vectorize 128 Hot slots per program, and scan 32 source pages per tile.
+_SYNC_REQ_TILE = 256
+_SYNC_SLOT_TILE = 128
+_SYNC_PAGE_TILE = 32
 
 
 @triton.jit(
@@ -498,8 +503,8 @@ def _write_urma_descriptor_packet(
 
 
 @triton.jit(
-    do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero", "hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
-    do_not_specialize_on_alignment=["hr0", "dr0", "hr1", "dr1", "hr2", "dr2"],
+    do_not_specialize=["h0", "d0", "h1", "d1", "h2", "d2", "zero", "hr0", "dr0", "hr1", "dr1", "hr2", "dr2", "limit"],
+    do_not_specialize_on_alignment=["hr0", "dr0", "hr1", "dr1", "hr2", "dr2", "limit"],
 )
 def _build_urma_descriptors_kernel(
     source_ptr,
@@ -544,6 +549,14 @@ def _build_urma_descriptors_kernel(
     LANES: tl.constexpr,
     BINS: tl.constexpr,
     B: tl.constexpr,
+    request_ids_ptr,
+    valid_rows_ptr,
+    original_ptr,
+    residual_ptr,
+    limit,
+    REQUEST_SPLIT: tl.constexpr,
+    trace_ptr,
+    TRACE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     row = pid // LANES
@@ -552,10 +565,54 @@ def _build_urma_descriptors_kernel(
     ids = tl.arange(0, R)
     raw = tl.load(counts_ptr + ids, mask=ids < ROWS, other=0)
     clamped = tl.minimum(tl.maximum(raw, 0), TOPK)
+    if REQUEST_SPLIT:
+        valid_rows = tl.minimum(ROWS, tl.maximum(tl.load(valid_rows_ptr), 0))
+        clamped = tl.where(ids < valid_rows, clamped, 0)
     start = tl.sum(tl.where(ids < row, clamped, 0), axis=0)
     count = tl.minimum(tl.maximum(tl.load(counts_ptr + row), 0), TOPK)
-    if pid == 0:
+    publish = pid == 0
+    if REQUEST_SPLIT:
         total = tl.sum(clamped, axis=0)
+        use_c8 = (row < valid_rows) & (total > limit)
+        if total > limit:
+            # The resolver deduplicates within contiguous requests. Include
+            # every query in this request, even rows with only duplicate reads.
+            req = tl.load(request_ids_ptr + row)
+            reqs = tl.load(request_ids_ptr + ids, mask=ids < valid_rows, other=-1)
+            end = tl.sum(tl.where((ids < row) | (reqs == req), clamped, 0), axis=0)
+            use_c8 = (row < valid_rows) & (end > limit)
+            prev = tl.load(request_ids_ptr + tl.maximum(row - 1, 0))
+            first = (row == 0) | (prev != req)
+            # Exactly one request straddles the budget. Its first lane
+            # publishes the prefix length, including zero and exact fits.
+            publish = (lane == 0) & first & (start <= limit) & use_c8
+            total = start
+        count = tl.where((row < valid_rows) & (use_c8 == 0), count, 0)
+        # One contiguous plan row per query. Preserve all signed references
+        # and bitmap words together. Never modify the leader's own plan.
+        if lane == 0:
+            off = row * (TOPK + 8)
+            cols = off + tl.arange(0, TOPK)
+            words = off + TOPK + tl.arange(0, 8)
+            if use_c8:
+                tl.store(residual_ptr + cols, tl.load(original_ptr + cols))
+                tl.store(residual_ptr + words, tl.load(original_ptr + words))
+            else:
+                tl.store(residual_ptr + cols, -1)
+                tl.store(residual_ptr + words, 0)
+    if publish:
+        if not REQUEST_SPLIT:
+            total = tl.sum(clamped, axis=0)
+        if TRACE:
+            # One program per group invocation. Replays are serialized on
+            # the group's producer stream; there is no cross-program read.
+            seen = tl.load(trace_ptr)
+            sample = trace_ptr + (1 + seen % 1024) * 4
+            tl.store(sample, tl.sum(clamped, axis=0))
+            tl.store(sample + 1, total)
+            tl.store(sample + 2, valid_rows)
+            tl.store(sample + 3, ROWS)
+            tl.store(trace_ptr, seen + 1)
         b = tl.arange(0, B)
         used = tl.minimum(tl.maximum(total - b * MAX_BATCH_SIZE, 0), MAX_BATCH_SIZE)
         for layer in tl.static_range(3):
@@ -625,13 +682,28 @@ def _build_urma_descriptors_kernel(
         )
 
 
-def build_urma_descriptors(source, destination, counts, bank, bindings, layouts, *, block=128, lanes=None):
+def build_urma_descriptors(
+    source,
+    destination,
+    counts,
+    bank,
+    bindings,
+    layouts,
+    *,
+    block=128,
+    lanes=None,
+    request_split=None,
+    request_trace=None,
+):
     """Write three URMA descriptor packets into the preallocated bank on the current stream.
 
     The caller validates contiguous int32 plans, placement, registration and stream ordering.
 
     Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
     Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
+    Optional request_split supplies one contiguous run per request ID, valid row
+    count, the leader plan, a separate follower plan and the per-follower budget.
+    Optional request_trace is a dedicated, initially zeroed diagnostic ring.
     """
     from vllm_ascend.hisparse.urma_layout import (
         COUNT_ITEMSIZE,
@@ -670,6 +742,35 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
     share_f2 = layouts[1][:2] == layouts[0][:2]
     share_f3 = layouts[2][:2] == layouts[0][:2]
     geometry = tuple(n for item in layouts for n in item)
+    if request_split is not None:
+        request_ids, valid_rows, original, residual, limit = request_split
+        if (
+            topk != 2048
+            or not isinstance(limit, int)
+            or not 0 <= limit < 2**31
+            or request_ids.shape != (rows,)
+            or valid_rows.numel() != 1
+            or original.shape != (rows, topk + 8)
+            or residual.shape != original.shape
+            or abs(residual.data_ptr() - original.data_ptr()) < rows * (topk + 8) * 4
+            or any(
+                t.dtype != torch.int32 or t.device != source.device or not t.is_contiguous()
+                for t in (request_ids, valid_rows, original, residual)
+            )
+        ):
+            raise ValueError("Invalid URMA request split")
+    else:
+        # Unused pointer arguments are compiled out of the ordinary builder.
+        request_ids = valid_rows = original = residual = counts
+        limit = 0
+    if request_trace is not None and (
+        request_split is None
+        or request_trace.shape != (1025, 4)
+        or request_trace.dtype != torch.int32
+        or request_trace.device != source.device
+        or not request_trace.is_contiguous()
+    ):
+        raise ValueError("Invalid URMA request trace")
     # These are views only. No tensor allocation, CPU prefix scan or item() during replay.
     _build_urma_descriptors_kernel[(rows * lanes,)](
         source,
@@ -695,4 +796,136 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         lanes,
         packet.bins,
         max(8, triton.next_power_of_2(packet.bins)),
+        request_ids,
+        valid_rows,
+        original,
+        residual,
+        limit,
+        request_split is not None,
+        request_trace if request_trace is not None else counts,
+        request_trace is not None,
+    )
+
+
+@triton.jit(
+    do_not_specialize=["source_stride", "num_requests", "num_states", "src_cols", "hot_size", "block_size"],
+    do_not_specialize_on_alignment=["dgi_ptr", "cached_ptr", "states_ptr", "source_ptr"],
+)
+def _sync_cached_tokens_kernel(
+    dgi_ptr,
+    cached_ptr,
+    states_ptr,
+    source_ptr,
+    source_stride,
+    num_requests,
+    num_states,
+    src_cols,
+    hot_size,
+    block_size,
+    REQ_TILE: tl.constexpr,
+    SLOT_TILE: tl.constexpr,
+    PAGE_TILE: tl.constexpr,
+):
+    pid_req = tl.program_id(0)
+    pid_tile = tl.program_id(1)
+    st = tl.load(states_ptr + pid_req)
+    valid = (st >= 0) & (st < num_states)
+    is_latest = valid
+    if valid:
+        for r_base in range(0, num_requests, REQ_TILE):
+            r_offs = r_base + tl.arange(0, REQ_TILE)
+            in_r = r_offs < num_requests
+            other_st = tl.load(states_ptr + r_offs, mask=in_r, other=-1)
+            later_dup = (r_offs > pid_req) & in_r & (other_st == st)
+            is_latest = is_latest & (tl.sum(later_dup.to(tl.int32), axis=0) == 0)
+
+    if is_latest:
+        slots = pid_tile * SLOT_TILE + tl.arange(0, SLOT_TILE)
+        in_slot = slots < hot_size
+        row_off = st.to(tl.int64) * hot_size + slots
+        tags = tl.load(dgi_ptr + row_off, mask=in_slot, other=-1)
+        cur_tok = tl.load(cached_ptr + row_off, mask=in_slot, other=-1)
+
+        has_tag = in_slot & (tags >= block_size)
+        want_blk = tags // block_size
+        offset = tags % block_size
+        req_src_base = source_ptr + pid_req.to(tl.int64) * source_stride
+
+        cur_page = cur_tok // block_size
+        can_keep = has_tag & (cur_tok >= 0) & (cur_page < src_cols) & ((cur_tok % block_size) == offset)
+        cur_blk = tl.load(req_src_base + cur_page, mask=can_keep, other=-1)
+        keep_hit = can_keep & (cur_blk == want_blk)
+        already_ok = (~has_tag & (cur_tok == -1)) | keep_hit
+
+        if tl.sum((in_slot & ~already_ok).to(tl.int32), axis=0) > 0:
+            reconstructed = tl.where(keep_hit, cur_tok, -1)
+            need_search = has_tag & ~keep_hit
+            if tl.sum(need_search.to(tl.int32), axis=0) > 0:
+                p_base = 0
+                while (p_base < src_cols) & (tl.sum(need_search.to(tl.int32), axis=0) > 0):
+                    p_offs = p_base + tl.arange(0, PAGE_TILE)
+                    p_valid = p_offs < src_cols
+                    blks = tl.load(req_src_base + p_offs, mask=p_valid, other=-1)
+                    eq = need_search[:, None] & p_valid[None, :] & (want_blk[:, None] == blks[None, :])
+                    first_p = tl.min(tl.where(eq, p_offs[None, :], src_cols), axis=1)
+                    any_eq = first_p < src_cols
+                    cand = first_p.to(tl.int64) * block_size + offset.to(tl.int64)
+                    in_i32 = any_eq & (cand <= _MAX_HOST_SLOT)
+                    reconstructed = tl.where(in_i32, cand.to(tl.int32), reconstructed)
+                    need_search = need_search & ~any_eq
+                    p_base += PAGE_TILE
+            tl.store(cached_ptr + row_off, reconstructed, mask=in_slot)
+
+
+def sync_cached_tokens(
+    dgi: torch.Tensor,
+    cached_tokens: torch.Tensor,
+    request_state_indices: torch.Tensor,
+    source_block_table: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Reconstruct logical ``cached_tokens`` in place from updated ``dgi`` tags."""
+    if block_size <= 0 or block_size > torch.iinfo(torch.int32).max:
+        raise ValueError("block_size must be a positive int32 integer")
+    device = cached_tokens.device
+    if dgi.device != device or request_state_indices.device != device or source_block_table.device != device:
+        raise ValueError("sync_cached_tokens inputs must reside on the same device")
+    if (
+        dgi.dtype != torch.int32
+        or cached_tokens.dtype != torch.int32
+        or request_state_indices.dtype != torch.int32
+        or source_block_table.dtype != torch.int32
+    ):
+        raise ValueError("sync_cached_tokens requires int32 tensors")
+    if (
+        dgi.ndim != 2
+        or cached_tokens.shape != dgi.shape
+        or not dgi.is_contiguous()
+        or not cached_tokens.is_contiguous()
+    ):
+        raise ValueError("dgi and cached_tokens must be matching contiguous 2-D tensors")
+    if request_state_indices.ndim != 1 or not request_state_indices.is_contiguous():
+        raise ValueError("request_state_indices must be a contiguous 1-D tensor")
+    if source_block_table.ndim != 2 or source_block_table.stride(1) != 1:
+        raise ValueError("source_block_table must be a 2-D tensor with contiguous columns")
+
+    requests = min(request_state_indices.numel(), source_block_table.size(0))
+    num_states, hot_size = cached_tokens.shape
+    if requests <= 0 or source_block_table.size(1) <= 0 or num_states <= 0 or hot_size <= 0:
+        return
+    grid = (requests, triton.cdiv(hot_size, _SYNC_SLOT_TILE))
+    _sync_cached_tokens_kernel[grid](
+        dgi,
+        cached_tokens,
+        request_state_indices,
+        source_block_table,
+        source_block_table.stride(0),
+        requests,
+        num_states,
+        source_block_table.size(1),
+        hot_size,
+        block_size,
+        REQ_TILE=_SYNC_REQ_TILE,
+        SLOT_TILE=_SYNC_SLOT_TILE,
+        PAGE_TILE=_SYNC_PAGE_TILE,
     )

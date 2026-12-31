@@ -271,7 +271,7 @@ def test_qwen4_cache_admission_matches_unified_planner_allocation() -> None:
             hf_config=SimpleNamespace(model_type="qwen4_exp"),
             hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
         ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
@@ -308,7 +308,7 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     )
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=135168, hf_config=SimpleNamespace(model_type="qwen4_exp")),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         cache_config=SimpleNamespace(
             block_size=specs["model.layers.3.self_attn.attn"].block_size,
             mamba_cache_mode="align",
@@ -991,6 +991,7 @@ def _qsa_page_test_config(manager_block_size, *, user_specified_block_size=False
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=2),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
             prefill_context_parallel_size=1,
             cp_kv_cache_interleave_size=1,
         ),
@@ -1420,6 +1421,7 @@ def test_qsa_dcp_gathers_from_reserved_composite_pages(monkeypatch, explicit_blo
     )
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.decode_context_parallel_size = 2
+    config.parallel_config.max_dcp_size = 2
     config.attention_config.sparse_mla_prefill_workspace_factor = 5
     _, (main_group, compressed_group), _, caches = _allocate_qsa_composite_cache(
         monkeypatch, groups, config, qsa.AscendPCPQSACompressedKeyCache
@@ -1984,3 +1986,68 @@ def test_unified_allocation_materializes_three_state_gdn_views_without_aliasing(
             torch.testing.assert_close(
                 view[block_id], torch.full_like(view[block_id], float(block_id * 10 + view_id + 1))
             )
+
+
+def test_qwen4_dspark_draft_groups_use_private_slots_and_preserve_qsa_owners() -> None:
+    """DSpark draft_prefix_only groups keep private slots, MTP QSA stays in target, draft ring rejects."""
+    from tests.ut.kvpp_utils import make_layer_cache_configs
+
+    target_specs = _ungrouped_qwen_specs()
+    # Mark a target QSA main owner as draft (MTP QSA) to verify it stays paired with its QSA group.
+    target_specs["model.layers.3.self_attn.attn"] = replace(
+        target_specs["model.layers.3.self_attn.attn"], is_draft=True
+    )
+    draft_specs: dict[str, KVCacheSpec] = {
+        "draft_model.layers.0.self_attn.attn": SlidingWindowSpec(
+            block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16, sliding_window=2048, is_draft=True
+        ),
+        "draft_model.layers.1.self_attn.attn": FullAttentionSpec(
+            block_size=256, num_kv_heads=2, head_size=128, dtype=torch.bfloat16, is_draft=True
+        ),
+    }
+    runtime = SimpleNamespace(
+        additional_config=None,
+        model_config=SimpleNamespace(
+            max_model_len=135168,
+            hf_config=SimpleNamespace(model_type="qwen4_exp"),
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+            supports_kv_cache_grouping=False,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="align",
+            num_gpu_blocks_override=3,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
+        max_in_flight_tokens=4096,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=SimpleNamespace(method="dspark"),
+        kv_transfer_config=None,
+    )
+    builder = AscendKVCacheConfigBuilder()
+    target_groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs(target_specs))
+    groups = builder.get_kv_cache_groups(runtime, make_layer_cache_configs({**target_specs, **draft_specs}))
+    draft_gids = tuple(i for i, g in enumerate(groups) if any(n in draft_specs for n in g.layer_names))
+    assert len(draft_gids) == 2
+    assert all(getattr(groups[gid], "draft_prefix_only", False) for gid in draft_gids)
+    assert all("model.ple" not in groups[gid].layer_names for gid in draft_gids)
+    expected_extra = sum(spec.page_size_bytes for spec in draft_specs.values())
+    assert builder._get_pool_bytes_per_block(runtime, groups) == (
+        builder._get_pool_bytes_per_block(runtime, target_groups) + expected_extra
+    )
+
+    plan = builder.get_kv_cache_config_from_groups(runtime, groups, num_blocks=3)
+    assert plan.dspark_draft_only_group_ids == draft_gids
+    descriptors = {owner: tensor for tensor in plan.kv_cache_tensors for owner in tensor.layers}
+    main_offsets = {descriptors[n].offset for n in target_specs if n.endswith(".attn")}
+    for name, spec in draft_specs.items():
+        desc = descriptors[name]
+        assert desc.block_stride == spec.page_size_bytes and desc.offset not in main_offsets
+
+    ring_spec = CircularBufferSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unsupported=.*draft.ring"):
+        get_qwen4_exp_pool_bytes_per_block(
+            [*_groups(), KVCacheGroupSpec(["draft.ring"], ring_spec, is_eagle_group=True)]
+        )
