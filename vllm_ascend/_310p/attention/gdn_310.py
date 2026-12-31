@@ -20,6 +20,7 @@
 import torch
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
@@ -55,6 +56,8 @@ def _zero_padded_tokens(
 
 
 def _310p_get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
+    if is_conv_state_dim_first():
+        raise NotImplementedError("310P GDN causal convolution requires VLLM_SSM_CONV_STATE_LAYOUT=SD.")
     conv_state_dtype, _ = _original_get_state_dtype(self)
     return conv_state_dtype, torch.float16
 
@@ -230,88 +233,34 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(mixed_qkv_non_spec)
 
         g, beta = fused_gdn_gating_pytorch(self.A_log, a, b, self.dt_bias)
-        if attn_metadata.num_prefills > 0 or spec_sequence_masks is not None:
-            if spec_sequence_masks is not None:
-                if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
-                    g_spec = g
-                    beta_spec = beta
-                    g_non_spec = None
-                    beta_non_spec = None
-                else:
-                    g_spec = g.index_select(1, spec_token_indx)
-                    beta_spec = beta.index_select(1, spec_token_indx)
-                    g_non_spec = g.index_select(1, non_spec_token_indx)
-                    beta_non_spec = beta.index_select(1, non_spec_token_indx)
+        # 2. Speculative rows use the accepted-token offsets from the shared builder.
+        if spec_sequence_masks is not None:
+            if mixed_qkv_non_spec is None:
+                g_spec, beta_spec = g, beta
             else:
-                g_spec = None
-                beta_spec = None
-                g_non_spec = g
-                beta_non_spec = beta
+                g_spec = g.index_select(1, spec_token_indx)
+                beta_spec = beta.index_select(1, spec_token_indx)
+                g = g.index_select(1, non_spec_token_indx)
+                beta = beta.index_select(1, non_spec_token_indx)
+            num_spec = attn_metadata.num_spec_decodes
+            core_attn_out_spec = npu_recurrent_gated_delta_rule_310(
+                q=query_spec,
+                k=key_spec,
+                v=value_spec,
+                g=g_spec,
+                beta=beta_spec,
+                state=ssm_state,
+                cu_seqlens=spec_query_start_loc[: num_spec + 1],
+                ssm_state_indices=spec_state_indices_tensor[:num_spec],
+                num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens[:num_spec],
+                use_qk_l2norm_in_kernel=True,
+            )
 
-            # 2. Recurrent attention
-
-            # 2.1: Process the multi-query part
-            if spec_sequence_masks is not None:
-                num_spec = attn_metadata.num_spec_decodes
-                core_attn_out_spec = npu_recurrent_gated_delta_rule_310(
-                    q=query_spec,
-                    k=key_spec,
-                    v=value_spec,
-                    g=g_spec,
-                    beta=beta_spec,
-                    state=ssm_state,
-                    cu_seqlens=spec_query_start_loc[: num_spec + 1],
-                    ssm_state_indices=spec_state_indices_tensor[:num_spec],
-                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens[:num_spec],
-                    use_qk_l2norm_in_kernel=True,
-                )
-            else:
-                core_attn_out_spec = None
-
-            # 2.2: Process the remaining part
-            if attn_metadata.num_prefills > 0:
-                initial_state = ssm_state[non_spec_state_indices_tensor].contiguous()
-                initial_state.masked_fill_(~has_initial_state.view(-1, 1, 1, 1), 0)
-                (
-                    core_attn_out_non_spec,
-                    last_recurrent_state,
-                ) = chunk_gated_delta_rule_310(
-                    q=query_non_spec,
-                    k=key_non_spec,
-                    v=value_non_spec,
-                    g=g_non_spec,
-                    beta=beta_non_spec,
-                    initial_state=initial_state,
-                    output_final_state=True,
-                    cu_seqlens=non_spec_query_start_loc,
-                    head_first=False,
-                    use_qk_l2norm_in_kernel=True,
-                )
-
-                state_rows = ssm_state.view(ssm_state.shape[0], -1)
-                state_rows.index_copy_(
-                    0,
-                    non_spec_state_indices_tensor,
-                    last_recurrent_state.to(ssm_state.dtype).view(-1, state_rows.shape[1]),
-                )
-            elif attn_metadata.num_decodes > 0:
-                num_decodes = attn_metadata.num_decodes
-                core_attn_out_non_spec = npu_recurrent_gated_delta_rule_310(
-                    q=query_non_spec[:, :num_decodes],
-                    k=key_non_spec[:, :num_decodes],
-                    v=value_non_spec[:, :num_decodes],
-                    g=g_non_spec[:, :num_decodes],
-                    beta=beta_non_spec[:, :num_decodes],
-                    state=ssm_state,
-                    cu_seqlens=non_spec_query_start_loc[: num_decodes + 1],
-                    ssm_state_indices=non_spec_state_indices_tensor[:num_decodes],
-                    use_qk_l2norm_in_kernel=True,
-                )
-            else:
-                core_attn_out_non_spec = None
-
-        elif attn_metadata.num_decodes > 0:
-            num_decodes = attn_metadata.num_decodes
+        # Ordinary decode rows precede prefills. Keep the recurrent update
+        # identical to standalone decode even when a prefill joins the batch.
+        core_attn_out_non_spec = None
+        num_decodes = attn_metadata.num_decodes
+        if num_decodes:
             core_attn_out_non_spec = npu_recurrent_gated_delta_rule_310(
                 q=query_non_spec[:, :num_decodes],
                 k=key_non_spec[:, :num_decodes],
@@ -322,6 +271,29 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 cu_seqlens=non_spec_query_start_loc[: num_decodes + 1],
                 ssm_state_indices=non_spec_state_indices_tensor[:num_decodes],
                 use_qk_l2norm_in_kernel=True,
+            )
+
+        if attn_metadata.num_prefills:
+            start = attn_metadata.num_decode_tokens
+            indices = attn_metadata.prefill_state_indices
+            initial_state = ssm_state[indices].contiguous()
+            initial_state.masked_fill_(~attn_metadata.prefill_has_initial_state.view(-1, 1, 1, 1), 0)
+            prefill_out, last_state = chunk_gated_delta_rule_310(
+                q=query_non_spec[:, start:],
+                k=key_non_spec[:, start:],
+                v=value_non_spec[:, start:],
+                g=g[:, start:],
+                beta=beta[:, start:],
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=attn_metadata.prefill_query_start_loc,
+                head_first=False,
+                use_qk_l2norm_in_kernel=True,
+            )
+            state_rows = ssm_state.view(ssm_state.shape[0], -1)
+            state_rows.index_copy_(0, indices, last_state.to(ssm_state.dtype).view(-1, state_rows.shape[1]))
+            core_attn_out_non_spec = (
+                torch.cat((core_attn_out_non_spec, prefill_out), dim=1) if num_decodes else prefill_out
             )
         # 3. Merge core attention output
         if spec_sequence_masks is not None and core_attn_out_non_spec is not None:
