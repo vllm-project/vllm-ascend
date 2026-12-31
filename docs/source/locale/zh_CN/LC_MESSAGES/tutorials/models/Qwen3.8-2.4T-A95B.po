@@ -478,7 +478,7 @@ msgstr ""
 "   的GPQA Diamond结果，仅供参考。"
 
 msgid "| dataset | model | metric | mode | vllm-api-general-chat |"
-msgstr "| dataset | model | metric | mode | vllm-api-general-chat |"
+msgstr "| 数据集 | 模型 | 指标 | 模式 | vllm-api-general-chat |"
 
 msgid "| GPQA Diamond | Qwen3.8-2.4T-A95B-w4a8 | accuracy | gen | 91.92% |"
 msgstr "| GPQA Diamond | Qwen3.8-2.4T-A95B-w4a8 | accuracy | gen | 91.92% |"

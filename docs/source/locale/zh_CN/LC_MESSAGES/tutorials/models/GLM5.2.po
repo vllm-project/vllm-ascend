@@ -789,9 +789,7 @@ msgstr "| 角色 | 节点数 | 全局 DP | TP | PP | DCP | 本地 DP rank 数 | 
 msgid ""
 "| dataset | model | hardware | deployment | metric | mode | vllm-api-"
 "general-chat |"
-msgstr ""
-"| dataset | model | hardware | deployment | metric | mode | vllm-api-"
-"general-chat |"
+msgstr "| 数据集 | 模型 | 硬件 | 部署方式 | 指标 | 模式 | vllm-api-general-chat |"
 
 msgid ""
 "| GPQA Diamond | GLM-5.3-w8a8c8 | A3 | PD disaggregation | accuracy | gen | "

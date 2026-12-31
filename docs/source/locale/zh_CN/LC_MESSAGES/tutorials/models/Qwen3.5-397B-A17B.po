@@ -726,7 +726,7 @@ msgid "Run the evaluation:"
 msgstr "运行评估："
 
 msgid "| dataset | version | metric   | mode | vllm-api-general-chat |"
-msgstr "| dataset | version | metric   | mode | vllm-api-general-chat |"
+msgstr "| 数据集 | 版本 | 指标 | 模式 | vllm-api-general-chat |"
 
 msgid ""
 "Record software and checkpoint versions, and keep the dataset, prompt, chat "

@@ -684,7 +684,7 @@ msgstr ""
 "端点。"
 
 msgid "| dataset | version | metric | mode | vllm-api-general-chat | note |"
-msgstr "| dataset | version | metric | mode | vllm-api-general-chat | note |"
+msgstr "| 数据集 | 版本 | 指标 | 模式 | vllm-api-general-chat | 备注 |"
 
 msgid ""
 "1. Refer to [Using "
