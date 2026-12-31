@@ -49,6 +49,7 @@ from vllm_ascend.models.deepseek_v4.model import (
     DeepseekV4DecoderLayer,
     DeepseekV4MoE,
 )
+from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 
 
@@ -424,7 +425,7 @@ class DeepseekV4DSparkModel(nn.Module):
         )
 
 
-class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
+class DSparkDeepseekV4ForCausalLM(DSparkSamplingMixin, nn.Module, DeepseekV2MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
     # Extend the target's checkpoint mapping with the DSpark-specific rename,
     # e.g. mtp.0.ffn.experts.7.w1.weight -> model.mtp.0.mlp.experts.7.gate_proj.weight.

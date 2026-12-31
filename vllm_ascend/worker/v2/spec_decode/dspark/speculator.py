@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
 from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -61,8 +62,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
-    # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # the group-agreed capacity and trim the logits back. The upstream
+    # _sample_sequential still owns the LM head and Markov chain dispatch.
     _lmhead_tp_sample_draft_supported = True
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -110,6 +111,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             model.configure_target_aux_hidden_capture(target_model)
 
         self._lmhead_tp_wrap_draft_logits(model)
+        if isinstance(model, DSparkSamplingMixin):
+            model.init_markov_sampling(self)
 
         return model
 

@@ -55,6 +55,7 @@ from vllm_ascend.models.deepseek_v41.model import (
     DeepseekV41SWAAttention,
     prepare_mega_gate_image_mask,
 )
+from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
 from vllm_ascend.utils import normalize_deepseek_v41_config
 
@@ -436,7 +437,7 @@ class DeepseekV41DSparkModel(torch.nn.Module):
         )
 
 
-class DSparkDeepseekV41ForCausalLM(torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
+class DSparkDeepseekV41ForCausalLM(DSparkSamplingMixin, torch.nn.Module, DeepseekV41MixtureOfExperts, SupportsEagle3):
     draft_id_to_target_id = None
 
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}

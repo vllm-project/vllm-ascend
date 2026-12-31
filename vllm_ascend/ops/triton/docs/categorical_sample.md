@@ -64,7 +64,22 @@
     - Random sampling is distribution-equivalent to Gumbel-Max but does not consume random numbers in the same way. Therefore the same `seed`/`pos` is deterministic within `categorical_sample`, but is not required to return the exact same token sequence as the previous Gumbel implementation.
     - FP64/fixed-point sampling is not added by this operator; `use_fp64=True` remains unsupported on NPU.
 
+## DSpark Markov sampling
+
+The model hook `DSparkSamplingMixin.sample_markov_chain` computes the bias GEMM and calls [dspark_sample](../sample/dspark_sample.py) once per draft step. It returns the embeddings for upstream confidence scoring. Returning `None` delegates sampling to the upstream loop, including for reduced vocabularies, non-identity mappings, watermarking, recurrent heads and online acceptance estimation.
+
+The dedicated prepare and sample kernels share the block reduction, hierarchical selection and token scan with the generic two-kernel path. The generic single-kernel path is unchanged.
+
+1. Prepare reads a strided step of logits and its bias. It sums in FP32 and rounds back when both dtypes match. Output scaling and optional soft capping run in FP32, followed by scatter rounding for an explicit identity map. The cache receives these values before temperature scaling.
+2. Sample uses the draft step and position `P - 1` for the random draw, reloads the selected block with the same rounding, writes the token into the draft column and gathers its embedding for the next step. The final step skips the gather.
+
+The anchor supplies the first embedding. With a confidence head the buffer has shape `[requests, steps, rank]` in request order. Otherwise all steps reuse one slot per request.
+
 ## Test Cases
+
+The DSpark case compares sampled IDs and cached logits exactly against sampling from `logits + bias` with the same seed and positions. It covers a strided draft step, a partial final block, and a near tie that rounds to a tie in FP16 and BF16.
+
+The multi-step case checks draft columns, mapped cache rows and confidence inputs against explicit embedding lookups. It covers both single-slot reuse and an identity map with output scaling and soft capping.
 
 The single-operator tests use the long-vocabulary inference shape `vocab_size=151936`, which is not divisible by either the 8192 coarse block or the 1024 fine block and therefore covers hierarchy-tail masking. Batch/token counts include `1`, `16`, and `64`, matching the operator's long-vocabulary performance validation range. Greedy and cache results are checked bit-exact. Random sampling cannot be validated by exact token equality against Gumbel-Max because the RNG consumption pattern is intentionally different; the tests instead cover deterministic replay, mixed greedy/random rows, exact single-support sampling across hierarchy boundaries, temperature-scaling equivalence, cache semantics, and an equal-mass finite-support distribution sanity check.
 

@@ -99,6 +99,7 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter, sp_shard
+from vllm_ascend.models.dspark_sampling import DSparkSamplingMixin
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention
 from vllm_ascend.ops.rotary_embedding import (
     gather_mla_rope,
@@ -1058,7 +1059,7 @@ class AscendMistralLarge4ForCausalLM(MistralLarge4ForCausalLM, MistralLarge4Mixt
         return loaded
 
 
-class AscendMistralLarge4DSparkForCausalLM(MistralLarge4DSparkForCausalLM):
+class AscendMistralLarge4DSparkForCausalLM(DSparkSamplingMixin, MistralLarge4DSparkForCausalLM):
     """Build Mistral Large 4's dense MLA DSpark draft with Ascend attention.
 
     The upstream draft imports the same AMD decoder layer as the target, but
