@@ -40,7 +40,6 @@ from vllm_ascend.ascend_forward_context import (
     use_cann_megamoe,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.distributed.eplb.packed_rows import packed_expert_views
 from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -544,9 +543,6 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         weights = list(get_weight_views(self))
         if not weights:
             raise NotImplementedError(f"EPLB weight views are not defined for {self.quant_method.__class__.__name__}.")
-        packed = packed_expert_views(self, weights)
-        if packed is not None:
-            return packed
         flattened_weights = []
         for weight in weights:
             if isinstance(weight, (list, tuple)):

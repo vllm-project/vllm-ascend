@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import fields
 from datetime import timedelta
@@ -38,8 +38,7 @@ from vllm_ascend import ascend_config
 from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
-from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state
-from vllm_ascend.distributed.eplb.packed_rows import register_packed_rows
+from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state, register_packed_rows
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -392,11 +391,10 @@ class AscendEplbState(_eplb_state.EplbState):
             raise RuntimeError("Cannot add EPLB models after HIXL initialization")
         token = EXPERT_MAPPING_EP_SIZE.set(get_ep_group().world_size)
         try:
-            with register_packed_rows(model) if self._use_packed_rows else nullcontext():
-                if vllm_version_is("0.36.0"):
-                    super().add_model(model, model_config, model_name=model_name)
-                else:
-                    super().add_model(model, model_config, model_name=model_name, is_draft=is_draft)
+            if vllm_version_is("0.36.0"):
+                super().add_model(model, model_config, model_name=model_name)
+            else:
+                super().add_model(model, model_config, model_name=model_name, is_draft=is_draft)
         finally:
             EXPERT_MAPPING_EP_SIZE.reset(token)
         # Snapshot the placement for every profile, not just AllGather. The load
@@ -550,6 +548,9 @@ class AscendEplbState(_eplb_state.EplbState):
 
     def _propagate_shared_tensors(self, model, num_unpadded_tokens_tensors) -> None:
         super()._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        # add_model calls this after the final uint8 views and before empty_like.
+        if self._use_packed_rows and not self.static_mode:
+            register_packed_rows(model)
         if get_current_hardware_profile().moe_comm_policy is not MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
             return
         if self.should_record_tensor is None:

@@ -10,12 +10,115 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch_npu
 from vllm.distributed.eplb.rebalance_execute import TransferMetadata
 from vllm.logger import logger
 
 from vllm_ascend.distributed.eplb.eplb_communicator import _is_raw_byte_copy_view, _npu_storage_format
-from vllm_ascend.distributed.eplb.packed_rows import PackedExpertRows
-from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, SWAP_BLOCKS_D2D, swap_blocks_batch_copy
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, SWAP_BLOCKS_D2D, is_internal_npu_format, swap_blocks_batch_copy
+
+_NZ_C0_16 = 50
+_FIELDS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
+
+def _compact(tensor: torch.Tensor) -> bool:
+    return (
+        tensor.is_contiguous() and tensor.storage_offset() == 0 and tensor.untyped_storage().nbytes() == tensor.nbytes
+    )
+
+
+def _byte_rows(weight: torch.Tensor) -> torch.Tensor:
+    # Keep the NZ allocation alive but give EPLB independent ND metadata.
+    slots = weight.size(0)
+    width = weight.nbytes // slots
+    core = torch_npu._C
+    storage = core._construct_storage_from_data_pointer(weight.data_ptr(), weight.device, weight.nbytes)
+    if storage._cdata == weight.untyped_storage()._cdata:
+        raise ValueError("EPLB byte rows need independent storage metadata")
+    alias = core._construct_NPU_Tensor_From_Storage_And_Metadata(
+        {
+            "size": (slots, width),
+            "stride": (width, 1),
+            "dtype": torch.uint8,
+            "storage_offset": 0,
+            "npu_format": ACL_FORMAT_FRACTAL_ND,
+        },
+        storage,
+    )
+    if torch_npu.get_npu_format(alias) != ACL_FORMAT_FRACTAL_ND or torch_npu.get_npu_format(weight) != _NZ_C0_16:
+        raise ValueError("Invalid EPLB NZ byte alias")
+    return alias
+
+
+class PackedExpertRows(list[torch.Tensor]):
+    """Keep each non-owning ND alias bound to its original allocation."""
+
+    def __init__(self, layer: Any, owners: tuple[torch.Tensor, ...], views: Sequence[torch.Tensor]):
+        self.layer = layer
+        self.owners = owners
+        self.layout = [(t.shape, t.dtype, torch_npu.get_npu_format(t), t.data_ptr()) for t in owners]
+        super().__init__([_byte_rows(owners[0]), _byte_rows(owners[1]), *views[2:]])
+        self.validate()
+
+    def validate(self) -> None:
+        for name, owner, row, layout in zip(_FIELDS, self.owners, self, self.layout, strict=True):
+            if (
+                getattr(self.layer, name, None) is not owner
+                or not _compact(owner)
+                or (owner.shape, owner.dtype, torch_npu.get_npu_format(owner), owner.data_ptr()) != layout
+                or row.data_ptr() != owner.data_ptr()
+                or row.device != owner.device
+                or row.dtype != torch.uint8
+                or row.shape != (owner.size(0), owner.nbytes // owner.size(0))
+                or not _compact(row)
+                or is_internal_npu_format(row)
+            ):
+                raise RuntimeError("Packed EPLB weights changed, register the layer again")
+
+
+def register_packed_rows(model: Any) -> None:
+    """Bind only verified stacked NZ layers after vLLM's dtype views."""
+    core = getattr(torch_npu, "_C", None)
+    names = ("_construct_storage_from_data_pointer", "_construct_NPU_Tensor_From_Storage_And_Metadata")
+    if not all(callable(getattr(core, name, None)) for name in names):
+        return
+    if len(model.moe_layers) != len(model.expert_weights):
+        return
+    seen: set[int] = set()
+    for idx, (runner, views) in enumerate(zip(model.moe_layers, model.expert_weights, strict=True)):
+        layer = getattr(runner, "routed_experts", runner)
+        if len(views) != len(_FIELDS) or getattr(layer, "_deepgemm_mega_moe", None) is None:
+            continue
+        owners = tuple(getattr(layer, name, None) for name in _FIELDS)
+        if any(
+            not isinstance(w, torch.Tensor)
+            or not isinstance(v, torch.Tensor)
+            or w.device.type != "npu"
+            or w.device != owners[0].device
+            or not w.numel()
+            or not w.ndim
+            or w.size(0) != getattr(layer, "local_num_experts", None)
+            or w.element_size() != 1
+            or not _compact(w)
+            or v.data_ptr() != w.data_ptr()
+            or v.device != w.device
+            or v.nbytes != w.nbytes
+            for w, v in zip(owners, views, strict=True)
+        ):
+            continue
+        if any(
+            w.dtype != torch.uint8
+            or w.ndim != 3
+            or torch_npu.get_npu_format(w) != _NZ_C0_16
+            or w.size(1) % 16
+            or w.size(2) % 16
+            for w in owners[:2]
+        ) or any(is_internal_npu_format(w) for w in owners[2:]):
+            continue
+        if owners[0].data_ptr() in seen:
+            raise ValueError("EPLB cannot migrate two layers sharing packed expert storage")
+        seen.add(owners[0].data_ptr())
+        model.expert_weights[idx] = PackedExpertRows(layer, owners, views)
 
 
 def _can_batch_local_rows(weight: torch.Tensor, buffer: torch.Tensor) -> bool:
@@ -29,9 +132,8 @@ def _can_batch_local_rows(weight: torch.Tensor, buffer: torch.Tensor) -> bool:
         or weight.device != buffer.device
     ):
         return False
-    for tensor in (weight, buffer):
-        if not tensor.is_contiguous() or tensor.storage_offset() or tensor.untyped_storage().nbytes() != tensor.nbytes:
-            return False
+    if not _compact(weight) or not _compact(buffer):
+        return False
     fmt = _npu_storage_format(weight)
     if fmt is None or fmt != _npu_storage_format(buffer) or weight.data_ptr() == buffer.data_ptr():
         return False
@@ -273,23 +375,7 @@ def stage_explicit_layer_transfer(
 
         _copy_rows(expert_weights, expert_weight_buffers, local_moves)
     communicator.execute()
+    fields = (is_unchanged, is_received_locally, recv_primary_mask, recv_count, recv_expert_ids, recv_dst_rows)
     if isinstance(expert_weights, PackedExpertRows):
-        return _PackedTransfer(
-            is_unchanged,
-            is_received_locally,
-            recv_primary_mask,
-            recv_count,
-            recv_expert_ids,
-            recv_dst_rows,
-            expert_weights,
-            packed_buffers,
-            layer_idx,
-        )
-    return TransferMetadata(
-        is_unchanged=is_unchanged,
-        is_received_locally=is_received_locally,
-        recv_primary_mask=recv_primary_mask,
-        recv_count=recv_count,
-        recv_expert_ids=recv_expert_ids,
-        recv_dst_rows=recv_dst_rows,
-    )
+        return _PackedTransfer(*fields, expert_weights, packed_buffers, layer_idx)
+    return TransferMetadata(*fields)

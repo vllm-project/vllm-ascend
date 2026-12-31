@@ -16,8 +16,13 @@ from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendHixlEplbCommunicator,
     _allocate_receive_buffer,
 )
-from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state, stage_explicit_layer_transfer
-from vllm_ascend.distributed.eplb.packed_rows import packed_expert_views, register_packed_rows
+from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.distributed.eplb.explicit_transfer import (
+    PackedExpertRows,
+    packed_model_state,
+    register_packed_rows,
+    stage_explicit_layer_transfer,
+)
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,
     EplbStackedInternalTensor,
@@ -158,10 +163,11 @@ def test_packed_rows_survive_registration_and_commit_mixed_sources(monkeypatch):
         w13_weight_scale=owners[2],
         w2_weight_scale=owners[3],
     )
-    model = SimpleNamespace(expert_weights=[])
+    model = SimpleNamespace(moe_layers=[SimpleNamespace(routed_experts=layer)], expert_weights=[])
     buffers = [torch.zeros_like(t).view(4, -1) for t in owners]
-    _mock_npu_storages(monkeypatch, {t.data_ptr(): 2 for t in owners + buffers})
-    nz = {t.untyped_storage()._cdata for t in owners[:2]}
+    padded_parent = torch.zeros((5, 16, 16), dtype=torch.uint8)
+    _mock_npu_storages(monkeypatch, {t.data_ptr(): 2 for t in [*owners, *buffers, padded_parent]})
+    nz = {t.untyped_storage()._cdata for t in [*owners[:2], padded_parent]}
     monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: 50 if t.untyped_storage()._cdata in nz else 2)
     by_ptr = {t.data_ptr(): t for t in owners}
 
@@ -175,16 +181,37 @@ def test_packed_rows_survive_registration_and_commit_mixed_sources(monkeypatch):
         _construct_storage_from_data_pointer=storage, _construct_NPU_Tensor_From_Storage_And_Metadata=alias
     )
     monkeypatch.setattr(torch_npu, "_C", core, raising=False)
-    assert packed_expert_views(layer, owners) is None
-    with register_packed_rows(model):
-        # An offset/padded expert stack cannot be split using logical sizes.
-        layer.w13_weight = torch.zeros((5, 16, 16), dtype=torch.uint8)[1:]
-        assert packed_expert_views(layer, [layer.w13_weight, *owners[1:]]) is None
-        layer.w13_weight = owners[0]
-        views = packed_expert_views(layer, owners)
-        assert views is not None
-        model.expert_weights.append([w.view(torch.uint8) for w in views])
+    # Reproduce the final upstream views before it allocates receive buffers.
+    views = [EplbStackedInternalTensor.wrap(t) for t in owners[:2]] + owners[2:]
+    registered = [w.view(torch.uint8) for w in views]
+    model.expert_weights.append(registered)
+    # An offset slice with its own matching registration must still be rejected.
+    padded = padded_parent[1:]
+    layer.w13_weight, registered[0] = padded, EplbStackedInternalTensor.wrap(padded)
+    register_packed_rows(model)
+    assert model.expert_weights[0] is registered
+    layer.w13_weight = owners[0]
+    register_packed_rows(model)
+    assert model.expert_weights[0] is registered  # Upstream view no longer matches.
+    registered[0] = views[0].view(torch.uint8)
+
+    monkeypatch.setattr("vllm_ascend.distributed.eplb.eplb_state.get_current_hardware_profile", MagicMock())
+    state = AscendEplbState.__new__(AscendEplbState)
+    state.should_record_tensor = None
+    state.static_mode = False
+    state._use_packed_rows = False
+    state._propagate_shared_tensors(model, [])
+    assert model.expert_weights[0] is registered
+    state._use_packed_rows = True
+    state.static_mode = True
+    state._propagate_shared_tensors(model, [])
+    assert model.expert_weights[0] is registered
+    state.static_mode = False
+    state._propagate_shared_tensors(model, [])
     rows = model.expert_weights[0]
+    assert isinstance(rows, PackedExpertRows)
+    assert all(t.ndim == 2 and t.dtype == torch.uint8 for t in rows)
+    assert all(a is b for a, b in zip(rows[2:], registered[2:]))
     assert [t.data_ptr() for t in rows] == [t.data_ptr() for t in owners]
     assert torch_npu.get_npu_format(rows[0]) == 2 and torch_npu.get_npu_format(owners[0]) == 50
 
