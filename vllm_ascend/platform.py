@@ -32,7 +32,7 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import AscendLogConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import AscendLogConfig, KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.attention.backend_selector import _resolve_tree_fa3_backend, _select_attn_backend_cls
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -669,6 +669,22 @@ class NPUPlatform(Platform):
         super().update_block_size_for_backend(vllm_config)
 
     @classmethod
+    def get_vmm_driver_cls(cls) -> str:
+        return "vllm_ascend.device_allocator.vmm_driver.AscendVmmDriver"
+
+    @classmethod
+    def extensible_kv_cache_unsupported_reason(cls, vllm_config: VllmConfig) -> str | None:
+        if vllm_config.kv_transfer_config is not None:
+            return "kv_transfer_config is not supported on Ascend"
+        if not get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
+            return "non-standard Ascend workers"
+        if KVPPConfig.from_vllm_config(vllm_config).size > 1:
+            return "KVPP"
+        if vllm_config.attention_config.hisparse_config is not None:
+            return "hisparse_config"
+        return None
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         # Lazy import vllm/vllm-ascend to avoid circular import
         from vllm_ascend.quantization.utils import maybe_auto_detect_quantization
@@ -678,6 +694,13 @@ class NPUPlatform(Platform):
         ascend_log_cfg, old_log_dir = AscendLogConfig.from_config(vllm_config)
         configure_ascend_file_logging(ascend_log_cfg, old_log_dir)
         configure_ascend_logging()
+
+        cache = vllm_config.cache_config
+        if cache.enable_extensible_kv_cache is None:
+            cache.enable_extensible_kv_cache = False
+        elif cache.enable_extensible_kv_cache is True:
+            if reason := cls.extensible_kv_cache_unsupported_reason(vllm_config):
+                raise ValueError(f"enable_extensible_kv_cache: {reason}.")
 
         device_config = getattr(vllm_config, "device_config", None)
         if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
@@ -697,6 +720,11 @@ class NPUPlatform(Platform):
         _fix_incompatible_config(vllm_config)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        if vllm_config.cache_config.enable_extensible_kv_cache is True:
+            if ascend_config.sparse_kv_offload_config.enabled:
+                raise ValueError("enable_extensible_kv_cache: sparse_kv_offload_config.")
+            if ascend_config.xlite_graph_config.enabled:
+                raise ValueError("enable_extensible_kv_cache: xlite_graph_config.")
 
         # 3. Validate static feature and model constraints
         _validate_int8_swa_bf16(vllm_config)

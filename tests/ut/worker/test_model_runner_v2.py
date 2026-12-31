@@ -43,6 +43,7 @@ from vllm_ascend.attention.mxfp_v_scale import (
     QSAMXFPVScale,
     bound_mxfp_v_scales,
     fill_mxfp_v_scale_cache,
+    mxfp_initial_binding,
     restore_mxfp_v_scales,
 )
 from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
@@ -1833,7 +1834,8 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         kv_cache_groups=[],
     )
 
-    def _super(self, kv_cache_config, kv_cache_allocation_context=None):
+    def _super(self, kv_cache_config, kv_cache_allocation_context=None, *, extensible):
+        assert not extensible
         self.kv_cache_config = kv_cache_config
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])
@@ -1902,7 +1904,8 @@ def test_initialize_kv_cache_registers_kimi_verify_after_binding(warmup_enabled)
     checkpoint = object()
     order = []
 
-    def bind_cache(self, bound_config, kv_cache_allocation_context=None):
+    def bind_cache(self, bound_config, kv_cache_allocation_context=None, *, extensible):
+        assert not extensible
         self.kv_cache_config = bound_config
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])
@@ -2031,7 +2034,8 @@ def test_initialize_kv_cache_prepares_v41_ring_compressor_for_circular_managers(
         ],
     )
 
-    def _super(self, cfg, kv_cache_allocation_context=None):
+    def _super(self, cfg, kv_cache_allocation_context=None, *, extensible):
+        assert not extensible
         self.kv_cache_config = cfg
         self.attn_groups = []
         self.block_tables = SimpleNamespace(block_tables=[])
@@ -2488,6 +2492,24 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     runner = _c8_mxfp_runner({"attn": layer}, num_blocks=num_pages)
     bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, views, layer, runner, pitch
+
+
+@pytest.mark.parametrize("ratio", [1, 3])
+def test_extensible_mxfp_scale_binding_writes_only_committed_pages(ratio):
+    layer = make_mxfp_layer()
+    pages = torch.zeros(mxfp_v_scale_cache_shape(4 * ratio, 128, 2, 64), dtype=torch.uint8)
+    views = (None, None, None, pages)
+    with mxfp_initial_binding(SimpleNamespace(capacity_blocks=4, num_committed_blocks=1)):
+        MXFPVScale.bind(layer, views)
+    assert layer.kv_cache is views
+    expected = torch.empty_like(pages)
+    fill_mxfp_v_scale_cache(layer.v_cache_scale, expected)
+    assert torch.equal(pages[:ratio], expected[:ratio])
+    assert not pages[ratio:].any()
+
+    MXFPVScale.bind(layer, (None, None, None, pages[: 3 * ratio]))
+    assert torch.equal(pages[: 3 * ratio], expected[: 3 * ratio])
+    assert not pages[3 * ratio :].any()
 
 
 def test_binding_c8_v_scales_initializes_only_page_owners():
