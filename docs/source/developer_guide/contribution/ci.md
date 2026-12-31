@@ -72,7 +72,7 @@ Test files that the pull request adds or changes are always selected, even befor
 
 Each test file declares the runner it needs in the manifest `.github/workflows/configs/e2e_runners.yaml`. The manifest groups test files into partition blocks such as `a2-1`, `a3-2`, `a3-2-gemma4`, `a3-2-ops`, `a3-4`, `a5-1`, `a5-2`, `a5-4`, `310p-1`, `310p-2`, `310p-4`; a file's block is its logical partition. `select_tests.py` rejects a PR E2E test file that is missing from the manifest or listed in two blocks, and `coverage.py` flags entries for files that no longer exist.
 
-The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml) maps each partition to the exact runner label and says how many balanced groups it is split into.
+The `partition` section of [`test_config.yaml`](https://github.com/vllm-project/vllm-ascend/blob/main/.github/workflows/configs/test_config.yaml) maps each partition to the exact runner label and says how many balanced groups it is split into. Files listed under the manifest's top-level `unscheduled:` key are registered but manual-only: PR CI does not schedule them and `coverage.py` exempts their estimates.
 
 | Partition | Hardware |
 | --- | --- |

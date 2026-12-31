@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 """Use one idle A2 or A3 NPU. From the repository root, run:
 
-pytest -sv tests/e2e/pull_request/one_card/model_runner_v2/test_preload.py
+pytest -sv tests/e2e/pull_request/worker/v2/test_preload.py
 """
 
 import os

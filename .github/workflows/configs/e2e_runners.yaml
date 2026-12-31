@@ -260,13 +260,13 @@ e2e_runners:
     - tests/e2e/pull_request/quantization/test_w8a16_fp8_moe_a5.py
   a5-2:
     - tests/e2e/pull_request/distributed/kv_transfer/kv_pool/test_qwen38_27b_w8a8_mxfp8_memcache_pool.py
+    - tests/e2e/pull_request/distributed/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
+    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_deepseek_v4_ipc.py
     - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/test_step5_ipc.py
     - tests/e2e/pull_request/models/test_mistral_large4_tp2.py
   a5-4:
     - tests/e2e/pull_request/distributed/test_data_parallel_tp2.py
-    - tests/e2e/pull_request/distributed/weight_transfer/hccl/target/mxfp/test_qwen_hccl_mxfp8.py
-    - tests/e2e/pull_request/distributed/weight_transfer/ipc/target/mxfp/test_qwen_ipc_mxfp8.py
     - tests/e2e/pull_request/models/test_engram_registration_performance.py
     - tests/e2e/pull_request/models/test_glm5_3_flash_hif8.py
     - tests/e2e/pull_request/models/test_glm5_3_flash_pd.py

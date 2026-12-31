@@ -440,3 +440,8 @@ msgid ""
 msgstr ""
 "- **收集阶段**：检查 vLLM 版本，并从你的代码检出中安装 `requirements-dev.txt`。如果你从 nightly 镜像开始，请[检查镜像和测试依赖](./setup.md#check-a-nightly-image-before-running-unit-tests)。\n"
 "    - **执行阶段**：使用失败的 pytest 节点 ID 和相同的 `TORCH_DEVICE_BACKEND_AUTOLOAD=0` 设置重新运行该测试。如果 traceback 显示调用了真实的 NPU API，请在测试中 mock 该调用。将硬件验证保留在 [E2E 测试](#end-to-end-tests)中。"
+
+msgid ""
+"- **Manual-only operator tests** staged by upstream #28292 (`ops/singlecard_ops/`, `ops/multicard_ops_a3/`) are listed under `unscheduled:` in the manifest: PR CI does not schedule them and they need no estimate. Run them manually on the required hardware; promote one to PR CI by moving its path from `unscheduled:` into a partition block."
+msgstr ""
+"- **仅手动的算子测试**：上游 #28292 暂存的 `ops/singlecard_ops/`、`ops/multicard_ops_a3/` 登记在清单的 `unscheduled:` 下：PR CI 不调度它们，也无需估算。请在所需硬件上手动运行；把某文件路径从 `unscheduled:` 移入分区区块即可将其纳入 PR CI。"

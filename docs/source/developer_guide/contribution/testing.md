@@ -126,6 +126,8 @@ Then register it in the CI metadata, in the same pull request:
 - Do not add entries for files under `tests/ut/`. They run on CPU and are not divided by time.
 - Leave the entries of other test files alone. The daily workflow owns their measured values.
 
+- **Manual-only operator tests** staged by upstream #28292 (`ops/singlecard_ops/`, `ops/multicard_ops_a3/`) are listed under `unscheduled:` in the manifest: PR CI does not schedule them and they need no estimate. Run them manually on the required hardware; promote one to PR CI by moving its path from `unscheduled:` into a partition block.
+
 To preview which runner a set of tests is routed to:
 
 ```bash

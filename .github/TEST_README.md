@@ -203,7 +203,7 @@ declared in `.github/workflows/configs/e2e_runners.yaml`:
 | `310p-2` | 310P NPU x2 |
 | `310p-4` | 310P NPU x4 |
 
-Every test file under `tests/e2e/pull_request/` must appear in exactly one
+Files under the top-level `unscheduled:` key are registered but manual-only (not scheduled by PR CI, estimates exempt). Every test file under `tests/e2e/pull_request/` must appear in exactly one
 manifest partition block; the `select-tests` job fails when a PR E2E test
 file is unlisted or listed twice, and `coverage.py` flags stale entries. The rendered documentation keeps the user-facing copy of
 the routing rules in `docs/source/developer_guide/contribution/ci.md`.

@@ -21,26 +21,35 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 _SINGLECARD_DIR = Path(__file__).with_name("singlecard_ops")
 
 
-def _a3_2_ops_files() -> set[str]:
-    # The packed single-card operator partition spans several mirror dirs, so
-    # membership comes from the manifest, not the path. Try both manifest
-    # locations (configs/ after the relocation, scripts/ before it).
-    for rel in (".github/workflows/configs/e2e_runners.yaml", ".github/workflows/scripts/e2e_runners.yaml"):
-        manifest = _REPO_ROOT / rel
-        if manifest.is_file():
-            meta = yaml.safe_load(manifest.read_text()) or {}
-            return {p for p, part in (meta.get("e2e_runners", {}) or {}).items() if part == "a3-2-ops"}
-    return set()
+_MANIFEST = _REPO_ROOT / ".github/workflows/configs/e2e_runners.yaml"
+_META = yaml.safe_load(_MANIFEST.read_text()) or {} if _MANIFEST.is_file() else {}
+# The packed single-card operator partition spans several mirror dirs, so
+# membership comes from the manifest block, not the path.
+_A3_2_OPS = set((_META.get("e2e_runners", {}) or {}).get("a3-2-ops") or [])
+# Manual-only files staged by upstream #28292 (singlecard_ops/, multicard_ops_a3/,
+# and a few root ops files); the slow-case circuit breaker applies to them.
+_UNSCHEDULED = {str(p).replace("\\", "/") for p in (_META.get("unscheduled", []) or [])}
 
 
-_A3_2_OPS = _a3_2_ops_files()
+def _repo_rel(node_path: Path) -> str | None:
+    try:
+        return node_path.resolve().relative_to(_REPO_ROOT).as_posix()
+    except ValueError:
+        return None
 
 
 def _is_singlecard_ops(node_path: Path) -> bool:
     if node_path.is_relative_to(_SINGLECARD_DIR):
         return True
-    rel = node_path.resolve().relative_to(_REPO_ROOT).as_posix()
-    return rel in _A3_2_OPS
+    rel = _repo_rel(node_path)
+    return rel is not None and rel in _A3_2_OPS
+
+
+def _is_manual_ops(node_path: Path) -> bool:
+    if node_path.is_relative_to(_SINGLECARD_DIR):
+        return True
+    rel = _repo_rel(node_path)
+    return rel is not None and rel in _UNSCHEDULED
 
 
 _per_file_slow_cases = {}
@@ -74,9 +83,9 @@ def pytest_runtest_setup(item):
 def pytest_runtest_teardown(item, nextitem):
     global _current_file
 
-    # The slow-case circuit breaker is scoped to the upstream manual singlecard
-    # tree only; routed PR-CI ops must not be auto-skipped by it.
-    if not Path(item.fspath).is_relative_to(_SINGLECARD_DIR):
+    # The slow-case circuit breaker is scoped to the upstream manual operator
+    # tree (unscheduled); routed PR-CI ops must not be auto-skipped by it.
+    if not _is_manual_ops(Path(item.fspath)):
         return
 
     file_path = item.fspath

@@ -331,6 +331,16 @@ def _scan_e2e_test_dir(
     else:
         test_files = sorted(str(f) for f in path.rglob("test_*.py"))
     for f in test_files:
+        posix = _as_posix_path(_pytest_node_file_path(f))
+        if posix in _E2E_UNSCHEDULED:
+            # Registered as manual-only: silent in directory scans, accurate
+            # notice when explicitly requested.
+            if path.is_file():
+                print(
+                    f"Warning: E2E test file {f} is listed under unscheduled (manual-only), skipping.",
+                    file=sys.stderr,
+                )
+            continue
         key = _resolve_partition(f)
         if key is not None:
             groups[key].append(f)

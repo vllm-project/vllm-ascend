@@ -70,16 +70,15 @@ _unscheduled = {str(p).replace("\\", "/") for p in (_rn_meta.get("unscheduled", 
 # Expand all E2E / UT test files in the repo (file-level). All UTs run on CPU.
 e2e_files = {f.as_posix() for f in Path("tests/e2e/pull_request").rglob("test_*.py")}
 cpu_ut_files = {f.as_posix() for f in Path("tests/ut").rglob("test_*.py")}
-npu_ut_files: set[str] = set()
-npu_ut_files: set[str] = set()
 
 # Estimate-exempt: manual-only files registered under ``unscheduled:`` (the
 # operator tree staged by upstream #28292) plus the packed a3-2-ops operator
 # partition. Routed ops tests outside a3-2-ops still require estimates.
 ops_files = _unscheduled | {p for p in e2e_files if _runners.get(p) == "a3-2-ops"}
 
-# Require time estimates for E2E and NPU UT files except exempt operator tests.
-need_et_files = (e2e_files | npu_ut_files) - ops_files
+# Require time estimates for E2E files except exempt operator tests. UT runs in
+# the CPU unit-test job and needs no per-file estimate.
+need_et_files = e2e_files - ops_files
 existing_et_keys = set(_et.keys())
 missing_et = sorted(need_et_files - existing_et_keys)
 # CPU UT should NOT have estimated_times
@@ -197,7 +196,6 @@ else:
 print("\n[2] estimated_times coverage (file-level):")
 e2e_need = e2e_files - ops_files
 print(f"    E2E: {len([p for p in e2e_need if p in existing_et_keys])}/{len(e2e_need)} covered")
-print(f"    NPU UT: {len([p for p in npu_ut_files if p in existing_et_keys])}/{len(npu_ut_files)} covered")
 print(f"    Operator tests: {len(ops_files)} exempt from the estimate requirement")
 print(f"    CPU UT (should be 0): {len(cpu_ut_leaked)} leaked")
 if missing_et:

@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -302,3 +303,58 @@ def test_e2e_manifest_rejects_cpu_partition(monkeypatch):
     monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {"tests/e2e/pull_request/ops/test_a.py": "cpu-0"})
     with pytest.raises(ValueError, match="CPU"):
         select_tests._validate_runner_config(runners, partition_config)
+
+
+class TestUnscheduled:
+    def _tree(self, tmp_path, routed, unscheduled):
+        manifest = tmp_path / ".github" / "workflows" / "configs" / "e2e_runners.yaml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        body = ("e2e_runners:\n  a2-1:\n" + "".join(f"    - {p}\n" for p in routed)) if routed else "e2e_runners: {}\n"
+        body += "unscheduled:\n" + "".join(f"  - {p}\n" for p in unscheduled)
+        manifest.write_text(body, encoding="utf-8")
+        for rel in routed + unscheduled:
+            f = tmp_path / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("def test_placeholder():\n    pass\n", encoding="utf-8")
+        return manifest
+
+    def test_unscheduled_not_routed_and_silent_in_dir_scan(self, tmp_path, monkeypatch, capsys):
+        routed = ["tests/e2e/pull_request/ops/test_a.py"]
+        uns = ["tests/e2e/pull_request/ops/singlecard_ops/test_u.py"]
+        manifest = self._tree(tmp_path, routed, uns)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        monkeypatch.setattr(select_tests, "_E2E_UNSCHEDULED", set())
+        select_tests._load_e2e_runners(manifest)
+        groups = defaultdict(list)
+        select_tests._scan_e2e_test_dir("tests/e2e/pull_request/ops", groups)
+        assert {k: [p.replace("\\", "/") for p in v] for k, v in groups.items()} == {"a2-1": routed}
+        assert capsys.readouterr().err == ""
+
+    def test_unscheduled_explicit_file_gives_accurate_notice(self, tmp_path, monkeypatch, capsys):
+        uns = ["tests/e2e/pull_request/ops/singlecard_ops/test_u.py"]
+        manifest = self._tree(tmp_path, [], uns)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        monkeypatch.setattr(select_tests, "_E2E_UNSCHEDULED", set())
+        select_tests._load_e2e_runners(manifest)
+        groups = defaultdict(list)
+        select_tests._scan_e2e_test_dir(uns[0], groups)
+        assert groups == {}
+        assert "unscheduled (manual-only)" in capsys.readouterr().err
+
+    def test_routed_and_unscheduled_overlap_rejected(self, tmp_path):
+        both = "tests/e2e/pull_request/ops/test_a.py"
+        manifest = self._tree(tmp_path, [both], [both])
+        with pytest.raises(ValueError, match="both as routed and unscheduled"):
+            select_tests._load_e2e_runners(manifest)
+
+    def test_completeness_accepts_unscheduled(self, tmp_path, monkeypatch):
+        routed = ["tests/e2e/pull_request/ops/test_a.py"]
+        uns = ["tests/e2e/pull_request/ops/singlecard_ops/test_u.py"]
+        manifest = self._tree(tmp_path, routed, uns)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(select_tests, "_E2E_RUNNERS", {})
+        monkeypatch.setattr(select_tests, "_E2E_UNSCHEDULED", set())
+        select_tests._load_e2e_runners(manifest)
+        select_tests._check_manifest_completeness(manifest)

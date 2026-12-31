@@ -344,7 +344,7 @@
 # RLHF e2e tests
 /tests/e2e/common/rlhf/ @Ronald1995 @Annarine @Liccol
 /tests/e2e/nightly @wenjun91 @CuixyHW
-tests/e2e/pull_request/ops/triton/gdn/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
+/tests/e2e/pull_request/ops/triton/gdn/test_qwen_gdn_recoverssm.py @wenjun91 @ShyRa1n @Biuapha @drslark @chenxi-hh
 /tests/ut/models/test_glm5next_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /tests/ut/models/test_glm5next_recoverssm_metadata.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /tests/ut/models/test_kimi_recoverssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
@@ -388,6 +388,10 @@ tests/e2e/pull_request/ops/triton/gdn/test_qwen_gdn_recoverssm.py @wenjun91 @Shy
 # Keep the operator test owners after the pull_request exemption.
 /tests/e2e/pull_request/ops/singlecard_ops/ @wenjun91 @CuixyHW @Foriv
 /tests/e2e/pull_request/ops/multicard_ops_a3/ @wenjun91 @CuixyHW @Foriv
+/tests/e2e/pull_request/ops/conftest.py @wenjun91 @CuixyHW @Foriv
+/tests/e2e/pull_request/ops/__init__.py @wenjun91 @CuixyHW @Foriv
+/tests/e2e/pull_request/ops/test_mega_moe.py @wenjun91 @CuixyHW @Foriv
+/tests/e2e/pull_request/ops/test_minimax_qknorm_rope_cache_performance.py @wenjun91 @CuixyHW @Foriv
 /tests/e2e/pull_request/ops/singlecard_ops/triton/ @Foriv @ShyRa1n
 /tests/e2e/pull_request/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /tests/e2e/pull_request/ops/singlecard_ops/test_gdn_recoverssm_context_npu.py @Foriv @ShyRa1n @Biuapha @drslark @chenxi-hh
