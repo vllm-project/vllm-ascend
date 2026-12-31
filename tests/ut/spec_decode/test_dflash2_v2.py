@@ -29,6 +29,7 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import is_forward_context_available, override_forward_context
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -547,7 +548,6 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
     assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
-    assert "init_cudagraph_manager" in AscendLiLiCorrSpeculator.__dict__
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
     assert AscendLiLiCorrSpeculator._score_candidates is LiLiCorrSpeculator._score_candidates
 
@@ -631,19 +631,79 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
         assert speculator.target_embeddings is embedding
 
 
-@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
-def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
+@pytest.mark.parametrize(
+    "context_only,enforce_eager,support,expected",
+    [
+        (False, False, AttentionCGSupport.UNIFORM_BATCH, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, None, AttentionCGSupport.ALWAYS, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, True, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (True, False, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (False, False, AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, CUDAGraphMode.NONE),
+    ],
+)
+def test_lilicorr_graph_dispatch(context_only, enforce_eager, support, expected):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
     speculator.context_kv_only = context_only
+    speculator._replicated_pcp_draft = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
-    with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
-        if context_only or enforce_eager:
-            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_called_once_with(CUDAGraphMode.NONE)
-        else:
-            with pytest.raises(NotImplementedError, match="graph mode"):
-                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_not_called()
+    speculator.attn_cg_support = SimpleNamespace(min_cg_support=support, min_cg_attn_backend="test")
+    speculator.vllm_config = object()
+    speculator.device = torch.device("cpu")
+    speculator.num_query_per_req = 8
+    speculator.max_num_reqs = 4
+    speculator.update_stream = object()
+    with patch.object(dflash_module.dflash_speculator, "DFlashCudaGraphManager") as manager:
+        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert manager.call_args.args[2] == expected
+    assert manager.call_args.kwargs["decode_query_lens"] == {8: 4}
+    assert speculator.query_cudagraph_manager.speculator is speculator
+    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+
+
+def test_lilicorr_prepare_context_anchor_masks_only_graph_padding(monkeypatch):
+    """Verify the Ascend override masks padded FULL-graph rows without affecting eager profiling."""
+    dtype = torch.bfloat16
+    speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    speculator.num_speculative_steps = 2
+    speculator.hidden_states = torch.arange(36, dtype=dtype).view(9, 4)
+    speculator._num_rejected = torch.tensor([1, 2, 0], dtype=torch.int32)
+    speculator.sample_idx_mapping = torch.full((6,), -1, dtype=torch.int64)
+    speculator.anchor_hidden = torch.full((4, 4), 23.0, dtype=dtype)
+    speculator.anchor_valid = torch.ones(4, dtype=torch.bool)
+    speculator.model = SimpleNamespace(model=SimpleNamespace(hidden_norm=lambda value: value * 2))
+    query_start_loc = torch.tensor([0, 3, 6, 9], dtype=torch.int32)
+
+    fixed = (speculator.anchor_hidden, speculator.anchor_valid)
+    addresses = [tensor.data_ptr() for tensor in fixed]
+
+    # Graph path: row 2 has a nonempty padded span in query_start_loc, but
+    # sample_idx_mapping == -1 marks it as padding and zeroes it in place.
+    speculator.sample_idx_mapping[:4] = 0
+
+    def forbid_host_read(*args, **kwargs):
+        raise AssertionError("LiLiCorr graph anchor preparation must not read device tensors on the host")
+
+    with monkeypatch.context() as no_host:
+        for operation in ("item", "cpu", "tolist"):
+            no_host.setattr(torch.Tensor, operation, forbid_host_read)
+        speculator.prepare_context_anchor(3, query_start_loc, speculator._num_rejected)
+
+    expected_live = speculator.hidden_states[torch.tensor([1, 3])] * 2
+    torch.testing.assert_close(speculator.anchor_hidden[:2], expected_live, rtol=0, atol=0)
+    torch.testing.assert_close(speculator.anchor_valid[:2], torch.tensor([True, True]))
+    assert not speculator.anchor_valid[2]
+    assert not speculator.anchor_hidden[2].any()
+    assert [tensor.data_ptr() for tensor in fixed] == addresses
+
+    # Eager path: unpopulated sample_idx_mapping (-1, e.g. during profiling)
+    # must not mask out live rows when num_rejected is not the persistent buffer.
+    speculator.sample_idx_mapping.fill_(-1)
+    eager_rejected = torch.tensor([1, 3], dtype=torch.int32)
+    speculator.prepare_context_anchor(2, query_start_loc, eager_rejected)
+
+    expected_eager = torch.stack([speculator.hidden_states[1] * 2, torch.zeros(4, dtype=dtype)])
+    torch.testing.assert_close(speculator.anchor_hidden[:2], expected_eager, rtol=0, atol=0)
+    torch.testing.assert_close(speculator.anchor_valid[:2], torch.tensor([True, False]))
 
 
 def test_selector_scores_without_forward_context():

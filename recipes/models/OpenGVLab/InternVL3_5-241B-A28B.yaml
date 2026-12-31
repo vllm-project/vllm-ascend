@@ -76,6 +76,7 @@ variants:
     vram_minimum_gb: 289
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 4
     hardware_overrides:
       ascend_910c:

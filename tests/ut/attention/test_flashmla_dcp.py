@@ -391,6 +391,19 @@ def configure_dspark_metadata(spec, provider):
     spec._prepare_draft_dcp_metadata_inputs = lambda *args: None
 
 
+@pytest.mark.parametrize("initial_scale", [0.0625, 0.125])
+def test_a3_builder_uses_final_layer_scale(runtime, initial_scale):
+    a3 = sys.modules["vllm_ascend.attention.a3_mla_sink"]
+    original = a3.A3MLAAdapter(a3.A3MLAConfig(8, initial_scale), object(), object())
+    builder = runtime.builder(size=2, a3_adapter=original)
+    assert (builder.current_adapter is original) == (initial_scale == 0.125)
+    assert original.config.softmax_scale == initial_scale
+    for adapter in (builder.current_adapter, *builder.adapters.values()):
+        assert adapter.config.softmax_scale == 0.125
+        assert adapter.attention_op is original.attention_op
+        assert adapter.metadata_op is original.metadata_op
+
+
 @pytest.mark.parametrize("size", [1, 8])
 def test_dspark_full_graph_refreshes_schedules_once_per_round(runtime, monkeypatch, size):
     """Regression: target + propose + replay previously submitted six schedules."""

@@ -73,6 +73,9 @@ both outputs and all cache bytes against native quantization and scatter.
 - `NUM_SLOTS` and `NUM_TOKENS` are runtime scalars with `do_not_specialize`, so varying the actual token count or loop bound does not create a specialization for each value.
 - `num_blocks` is the runtime cache capacity. It is not hardcoded and is not a kernel compile parameter. Main and index block sizes may differ.
 - Cache writes use the actual tensor strides, including block padding.
+  On A3, tiled BF16 writes allow interleaved K/V pages. For multi-page
+  caches, K and V must share strides `(S, D, D, 1)` with `S >= page_size * D`,
+  so rows stay contiguous within each page. `D` is the head dimension.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
 - FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. Union prefill uses FP8 Q on all FP8-backed layers, including compact A8C4 and the eight FP8 fallback layers. For decode-only batches, compact A8C4 and native FP8 layers use FP8 Q while the eight FP8 fallback layers keep BF16 Q. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
@@ -93,7 +96,7 @@ both outputs and all cache bytes against native quantization and scatter.
 ```bash
 pytest -q tests/ut/models/minimax_m3
 pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
 ```
 
 Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
@@ -120,11 +123,11 @@ ACLGraph capture buckets or captured scalar arguments change automatically.
 ```bash
 pytest -sv tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py \
   -k 'compiled_variant or layout_variants'
-pytest -sv tests/e2e/nightly/single_node/ops/test_minimax_qknorm_rope_cache_performance.py \
+pytest -sv tests/e2e/pull_request/ops/test_minimax_qknorm_rope_cache_performance.py \
   -o junit_family=legacy --junitxml=/tmp/minimax-qk-performance.xml
 ```
 
-The nightly test compares runtime `NUM_SLOTS` with a generated constexpr
+The performance test compares runtime `NUM_SLOTS` with a generated constexpr
 reference that uses exactly the same kernel body. It checks bit-exact outputs
 and cache writes, then alternates timing order across five samples. Measurements
 use 20 captured calls and 10 replays with NPU Events, excluding compilation.
@@ -177,9 +180,8 @@ NPUs. BF16 coverage runs on A3 and A5; FP8 coverage and the FP8-query producer
 tests require A5. CPU mocks alone do not establish that contract or a speedup.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_mixed_fp8.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
 ```
 
 The same FP8-query tests are exposed to A5 PR CI through

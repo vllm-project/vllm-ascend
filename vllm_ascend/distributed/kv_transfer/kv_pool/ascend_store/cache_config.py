@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -279,6 +279,13 @@ def uses_hybrid_kv_cache(scheduler_config: Any, kv_cache_groups: Sequence[KVCach
             or len({(group.block_size, group.dcp_sharded) for group in kv_cache_groups}) > 1
         )
     )
+
+
+def infer_kv_head_put_step(model_config: ModelConfig, tp_size: int) -> tuple[int, int]:
+    """Return ``(num_kv_heads, put_step)`` for the target model's TP layout."""
+    num_kv_heads = 1 if model_config.use_mla else model_config.get_total_num_kv_heads()
+    put_step = tp_size // num_kv_heads if 0 < num_kv_heads < tp_size else 1
+    return num_kv_heads, put_step
 
 
 def infer_group_block_sizes(

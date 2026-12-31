@@ -27,6 +27,7 @@ from tests.e2e.pull_request.four_card.context_parallel.test_accuracy_v2 import (
     MAX_NUM_SEQS,
     InferenceCase,
 )
+from vllm_ascend.utils import vllm_version_is
 
 DCP_Q_REPLICATE_MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
 
@@ -43,6 +44,13 @@ class DCPQReplicationWorker:
         assert group.world_size == 2
         assert group.ranks == [0, 1]
         config = self.model_runner.vllm_config
+        if not vllm_version_is("0.36.0"):
+            from vllm.config import ParallelGroup
+
+            # Check the resolved layout without registering another Q_PROJ consumer.
+            q_group = config.parallel_config.for_group(ParallelGroup.Q_PROJ)
+            assert q_group.tensor_parallel_size == (1 if enabled else 2)
+
         # The MLA wrapper and its attention layer can expose the same backend.
         implementations = {}
         for layer in config.compilation_config.static_forward_context.values():
@@ -139,3 +147,27 @@ def test_dcp_q_replication(graph_mode: str | None, monkeypatch: pytest.MonkeyPat
     # Compare OFF/ON at matching cache states, using OFF outputs as reference goldens.
     for baseline, replicated in zip(*results, strict=True):
         assert replicated == baseline
+
+
+@pytest.mark.e2e_model(DCP_Q_REPLICATE_MLA_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="moe",
+    feature="lora",
+    parallel="TP,DCP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="BF16",
+    graph_mode="eager",
+)
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free(target_free_percentage=0.8)
+def test_legacy_dcp_q_replication_with_lora(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A legacy request with LoRA must load on both ranks using regular TP."""
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    case = DCP_Q_REPLICATE_MLA_CASE
+    with VllmRunner(
+        case.model, **case.runner_kwargs, enable_lora=True, dcp_q_replicate=True, enforce_eager=True
+    ) as runner:
+        assert runner.model.llm_engine.vllm_config.lora_config is not None
+        ranks = runner.model.collective_rpc("check_dcp_q_replication", args=(False,))
+        assert sorted(ranks) == [0, 1]

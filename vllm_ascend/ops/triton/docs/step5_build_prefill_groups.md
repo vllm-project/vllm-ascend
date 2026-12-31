@@ -84,5 +84,5 @@ implementation of the grouping rules (integer output → exact comparison),
 then feed the metadata to `update_prefill` end-to-end.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_step5_summary_update.py -k groups
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_step5_summary_update.py -k groups
 ```

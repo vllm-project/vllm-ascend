@@ -1212,17 +1212,13 @@ For DP>1, the launcher executes the role script without filtering.
       --quantization ascend \
       --kv-cache-dtype int8 \
       --attention-config.indexer_kv_dtype int8 \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --prefix-cache-retention-interval None \
       --gpu-memory-utilization 0.9 \
-      --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
       --enforce-eager \
-      --additional-config '{"enable_flashcomm1": false}' \
       --kv-transfer-config '{
         "kv_connector": "MooncakeConnectorV2",
         "kv_role": "kv_producer",
@@ -1324,11 +1320,8 @@ For DP>1, the launcher executes the role script without filtering.
       --quantization ascend \
       --kv-cache-dtype int8 \
       --attention-config.indexer_kv_dtype int8 \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --prefix-cache-retention-interval None \
       --gpu-memory-utilization 0.9 \
-      --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
@@ -1337,7 +1330,6 @@ For DP>1, the launcher executes the role script without filtering.
       --additional-config '{
         "enable_shared_expert_dp": true,
         "scheduler_config": {"recompute_scheduler_enable": true},
-        "enable_flashcomm1": false,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
           "enable_static_kernel": false,
@@ -2059,17 +2051,13 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --quantization ascend \
       --kv-cache-dtype int8 \
       --attention-config.indexer_kv_dtype int8 \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --prefix-cache-retention-interval None \
       --gpu-memory-utilization 0.9 \
-      --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
       --speculative-config '{"num_speculative_tokens": 3, "method": "deepseek_mtp", "enforce_eager": false}' \
       --enforce-eager \
-      --additional-config '{"enable_flashcomm1": false}' \
       --kv-transfer-config '{
         "kv_connector": "MultiConnector",
         "kv_role": "kv_producer",
@@ -2162,11 +2150,8 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --quantization ascend \
       --kv-cache-dtype int8 \
       --attention-config.indexer_kv_dtype int8 \
-      --enable-chunked-prefill \
-      --enable-prefix-caching \
       --prefix-cache-retention-interval None \
       --gpu-memory-utilization 0.9 \
-      --async-scheduling \
       --tool-call-parser glm47 \
       --reasoning-parser glm47 \
       --enable-auto-tool-choice \
@@ -2175,7 +2160,6 @@ and tenant options, refer to the [KV Cache Pool Deployment Guide](../../user_gui
       --additional-config '{
         "enable_shared_expert_dp": true,
         "scheduler_config": {"recompute_scheduler_enable": true},
-        "enable_flashcomm1": false,
         "ascend_compilation_config": {
           "enable_npugraph_ex": true,
           "enable_static_kernel": false,

@@ -690,25 +690,40 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
             is True
         )
 
+        from dataclasses import replace
+
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
+        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
+        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
+        from vllm_ascend.ops.fused_moe.moe_mlp import _unified_apply_activation
+        from vllm_ascend.quantization.quant_type import QuantType
 
         gate_up = torch.randn(2, 6)
+        act_base = MoEMlpComputeInput(
+            hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
+            group_list=torch.tensor([1, 1], dtype=torch.int64),
+            group_list_type=1,
+            dynamic_scale=None,
+            topk_scales=None,
+            weights=MoEWeights(w1=None, w2=None),
+            quant=MoEQuantParams(quant_type=QuantType.W8A8),
+            fusion=True,
+            activation=MoEActivation.SWIGLUOAI,
+        )
         with patch("vllm_ascend.ops.activation.AscendSwigluOAIAndMul.swiglu_oai_forward", return_value="oai") as oai:
-            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUOAI, 0.0, 1.0, 0.0) == "oai"
+            assert _unified_apply_activation(act_base, gate_up, None) == "oai"
             oai.assert_called_once_with(gate_up)
+        act_step = replace(act_base, activation=MoEActivation.SWIGLUSTEP)
         with patch(
             "vllm_ascend.ops.activation.AscendSwigluStepAndMul.swiglustep_forward",
             return_value="step",
         ) as step:
-            assert lora_quant_moe._apply_moe_activation(gate_up, MoEActivation.SWIGLUSTEP, 0.0, 1.0, 0.0) == "step"
+            assert _unified_apply_activation(act_step, gate_up, None) == "step"
             step.assert_called_once()
 
         from vllm_ascend.ascend_forward_context import MoECommType
         from vllm_ascend.device.device_op import DeviceOperator
-        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
-        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
-        from vllm_ascend.quantization.quant_type import QuantType
 
         mlp_input = MoEMlpComputeInput(
             hidden_states=torch.randn(2, 4, dtype=torch.bfloat16),
@@ -746,7 +761,7 @@ def test_lora_deferred_imports_usable_after_standalone_import_and_ops_init() -> 
                 create=True,
             ),
             patch(
-                "vllm_ascend.lora.quant_moe._apply_moe_activation",
+                "vllm_ascend.ops.fused_moe.moe_mlp._unified_apply_activation",
                 return_value=torch.randn(2, 3, dtype=torch.bfloat16),
             ),
             patch.object(DeviceOperator, "npu_grouped_matmul_gmm2", return_value=down_out) as mock_gmm2,

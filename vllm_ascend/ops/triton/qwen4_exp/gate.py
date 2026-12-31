@@ -7,7 +7,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.qwen4_exp.c8_utils import get_qsa_c8_vector_cores as _vector_cores
 
 _PREFILL_MIN_ROWS = 128
 _FLAT_BLOCK_ELEMENTS = 4096
@@ -16,23 +16,15 @@ _MAX_TILE_ELEMENTS = 8192
 _MAX_BLOCK_ROWS = 8
 
 
-def _vector_cores() -> int:
-    try:
-        return get_vectorcore_num()
-    except AssertionError:
-        init_device_properties_triton()
-        return get_vectorcore_num()
-
-
 def _is_dense_row_3d(t: torch.Tensor) -> bool:
     return t.stride(2) == 1 and (t.shape[1] == 1 or t.stride(1) == t.shape[2])
 
 
 def _as_3d_rows(t: torch.Tensor, rows: int, heads: int, head_dim: int) -> torch.Tensor:
-    if t.ndim == 2 and heads == 1 and t.shape == (rows, head_dim):
-        return t.unsqueeze(1)
-    if t.ndim == 3 and t.shape == (rows, heads, head_dim):
+    if t.shape == (rows, heads, head_dim):
         return t
+    if heads == 1 and t.shape == (rows, head_dim):
+        return t.unsqueeze(1)
     return t.reshape(rows, heads, head_dim)
 
 
@@ -162,9 +154,9 @@ def _launch_gate_kernel(
         out_3d,
         gate_3d,
         flat_vis if flat_vis is not None else out_3d,
-        *src_arg.stride()[:1],
-        *out_3d.stride()[:1],
-        *gate_3d.stride()[:1],
+        src_arg.stride(0),
+        out_3d.stride(0),
+        gate_3d.stride(0),
         src_arg.stride(1),
         out_3d.stride(1),
         gate_3d.stride(1),
@@ -206,22 +198,11 @@ def _gate_out_impl(
     num_actual_tokens: int,
     visible_mask: torch.Tensor | None = None,
 ) -> None:
-    if output.ndim not in (2, 3):
-        raise ValueError("QSA output must be 2D [rows, width] or 3D [rows, heads, head_dim]")
     rows = output.shape[0]
-    width = output[0].numel() if rows > 0 else 0
-    if gate.shape[0] != rows or (rows > 0 and gate[0].numel() != width):
-        raise ValueError("QSA output and gate must have matching row count and row width")
-    if rows == 0 or width == 0:
+    if rows == 0 or output[0].numel() == 0:
         return
     live = min(max(int(num_actual_tokens), 0), rows)
-    if src.shape[0] < live or (live > 0 and src[0].numel() != width):
-        raise ValueError("QSA source rows must cover live tokens with matching width")
-    flat_vis = None
-    if visible_mask is not None:
-        flat_vis = visible_mask.reshape(-1)
-        if flat_vis.numel() < live:
-            raise ValueError("QSA visible_mask must cover all live rows")
+    flat_vis = visible_mask.reshape(-1) if visible_mask is not None else None
     out_3d = output.unsqueeze(1) if output.ndim == 2 else output
     _, heads, head_dim = out_3d.shape
     src_3d = _as_3d_rows(src[:live], live, heads, head_dim) if live > 0 else out_3d
