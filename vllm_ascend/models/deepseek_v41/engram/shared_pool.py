@@ -50,14 +50,22 @@ def _release_shared_client(key):
     item[0].close()
 
 
-def rollback_shared_engram(close: Callable[[], None]) -> bool:
+def rollback_shared_engram(close: Callable[[], None], *, tracked: bool = False) -> bool:
     try:
         close()
     except BaseException:
-        _failed_startup_cleanups.append(close)
+        if not tracked:  # A tracked owner already has a shutdown retry in the runner.
+            _failed_startup_cleanups.append(close)
         logging.getLogger(__name__).exception("Shared Engram startup cleanup failed; retaining mapping")
         return False
     return True
+
+
+def rollback_shared_tables(model) -> None:
+    """Undo external table attachments if a wrapper fails after its inner model was built."""
+    for module in reversed(list(model.modules())):
+        if getattr(module, "_shared_pool_client", None) is not None or getattr(module, "_node_lease", None) is not None:
+            rollback_shared_engram(module.close_host_offload, tracked=getattr(module, "_tracked_host_owner", False))
 
 
 def _close_all(items):

@@ -303,7 +303,7 @@ def test_existing_owner_cli_selects_qwen_checkpoint(checkpoint, monkeypatch, bac
     import threading
     import types
 
-    from vllm_ascend.models.deepseek_v41.engram import shared_rdma
+    from vllm_ascend.models.deepseek_v41.engram import shared_pool, shared_rdma
 
     root, data = checkpoint
     monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
@@ -371,7 +371,7 @@ def test_existing_owner_cli_selects_qwen_checkpoint(checkpoint, monkeypatch, bac
 
     if backend == "a3":
         cli = importlib.import_module("vllm_ascend.shared_engram")
-        monkeypatch.setattr(cli, "SharedPoolOwner", PoolOwner)
+        monkeypatch.setattr(shared_pool, "SharedPoolOwner", PoolOwner)
         monkeypatch.setattr(ple.PLECheckpoint, "load_bm", lambda self, owner, stop: events.append("load"))
         extra = []
     else:

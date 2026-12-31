@@ -33,7 +33,7 @@ from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCuda
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
-from .engram.shared_pool import rollback_shared_engram
+from .engram.shared_pool import rollback_shared_tables
 from .engram_lifecycle import close_engram_on_init_failure
 from .model import AscendDeepseekV41LLMForCausalLM
 from .vision import DeepseekV41Aligner, DeepseekV41ViT
@@ -141,9 +141,7 @@ class AscendDeepseekV41ForCausalLM(
         except BaseException:
             language_model = getattr(self, "language_model", None)
             if language_model is not None:
-                for module in reversed(list(language_model.modules())):
-                    if getattr(module, "_shared_pool_client", None) is not None:
-                        rollback_shared_engram(module.close_host_offload)
+                rollback_shared_tables(language_model)
             raise
 
     def _parse_and_validate_image_input(self, **kwargs: object) -> dict | None:

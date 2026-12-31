@@ -624,6 +624,61 @@ def test_initialize_from_config_selects_kv_pool(worker_constructor, monkeypatch,
     assert selected is (connector_pool if connector_pool is not None else pools["kv_cache"])
 
 
+def test_node_shared_engram_rejects_reset_before_any_write(worker_constructor, monkeypatch):
+    import torch
+    from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_ascend.ascend_config import SharedEngramConfig
+    from vllm_ascend.model_loader.preload.config import mark_daemon_owned_weights
+
+    worker = construct_worker(worker_constructor)
+    config = worker_constructor.module.get_ascend_config()
+    config.shared_engram = SharedEngramConfig(backend="a5", endpoints=["/run/owner.sock"])
+    target = torch.nn.Embedding.from_pretrained(torch.ones(2, 2))
+    worker.model_runner = Mock(spec=GPUModelRunner)
+    worker.model_runner.model = target
+    worker.model_runner.get_model.return_value = target
+    monkeypatch.setattr(worker, "synchronize_device", lambda: None)
+
+    with pytest.raises(RuntimeError, match="Node-shared Engram"):
+        worker.reset_weights()
+    if "model" in inspect.signature(GPUWorker.reset_weights).parameters:
+
+        class ReadOnlyTable(torch.nn.Module, WeightReloadValidator):
+            def validate_weight_reload(self):
+                raise NotImplementedError("read-only draft table")
+
+        draft = torch.nn.Embedding.from_pretrained(torch.ones(2, 2))
+        worker.speculative_config = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+        worker.model_runner.get_draft_model.return_value = torch.nn.Sequential(draft, ReadOnlyTable())
+        with pytest.raises(RuntimeError, match="Node-shared Engram"):
+            worker.reset_weights("target")
+        with pytest.raises(RuntimeError, match="Node-shared Engram"):
+            worker.reset_weights(model="both")
+        with pytest.raises(NotImplementedError, match="read-only draft table"):
+            worker.reset_weights("draft")
+        assert torch.all(draft.weight == 1)
+        worker.model_runner.get_draft_model.return_value = draft
+        worker.reset_weights(model="draft")
+        assert torch.all(draft.weight == 0)
+    assert torch.all(target.weight == 1)
+
+    config.shared_engram = SharedEngramConfig(backend="a5", endpoints=["host:29500"])
+    worker.reset_weights()
+    assert torch.all(target.weight == 0)
+
+    config.shared_engram = None
+    target.weight.fill_(1)
+    mark_daemon_owned_weights(target)
+    with pytest.raises(ValueError, match="zero_copy"):
+        worker._start_weight_update()
+    with pytest.raises(ValueError, match="zero_copy"):
+        worker.reset_weights()
+    assert torch.all(target.weight == 1)
+
+
 @pytest.mark.parametrize("runner_fails", [False, True])
 def test_static_kernel_release_requires_successful_runner_shutdown(monkeypatch, runner_fails):
     from vllm.v1.worker import gpu_worker
