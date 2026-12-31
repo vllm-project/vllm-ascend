@@ -7,7 +7,6 @@ from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
@@ -41,7 +40,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
     build_pool_key_namespace,
     has_hisparse_cache_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import (
+    BlockOps,
+    InFlightSaveBlockTracker,
+    get_block_ops,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
     KeyHeadMode,
     group_lookup_key_coordinates,
@@ -155,8 +158,8 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         self._newly_allocated_req_ids: set[str] = set()
         self._async_loading_req_ids: set[str] = set()
 
-        self._block_pool: BlockPool | None = None
         self._kv_cache_manager: KVCacheManager | None = None
+        self._block_ops: BlockOps | None = None
 
         model_config = vllm_config.model_config
         self.use_mla = model_config.use_mla
@@ -961,28 +964,30 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
         """Release request ownership across all groups."""
         return False, None
 
-    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
-        self._block_pool = gpu_block_pool
-
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
         self._kv_cache_manager = kv_cache_manager
+        self._block_ops = get_block_ops(kv_cache_manager)
+
+    def _can_discard_loading_ids(self) -> bool:
+        ops = self._block_ops
+        if ops is None:
+            return False
+        # get_num_free_blocks() covers pool 0 only. With other pools, wait for
+        # receive completions instead of treating an idle device pool as proof.
+        if any(ops.kv_cache_config.block_pool_ids):
+            return False
+        # The null block is never returned to the free queue.
+        return ops.get_num_free_blocks() == ops.kv_cache_config.num_blocks - 1
 
     def reset_store(self) -> bool:
         """Drain the send queue and ``remove_all`` when no in-flight blocks are held."""
-        stale_ids = bool(self._async_loading_req_ids)
-        # True when any block besides the null block is still held.
-        if self._block_pool is None:
-            blocks_still_referenced = True
-        else:
-            used = self._block_pool.num_gpu_blocks - self._block_pool.get_num_free_blocks()
-            blocks_still_referenced = used != 1
-        if stale_ids and blocks_still_referenced:
-            logger.error(
-                "AscendStore reset_store refused; blocks still referenced loading_req_ids=%s",
-                self._async_loading_req_ids,
-            )
-            return False
-        if stale_ids:
+        if self._async_loading_req_ids:
+            if not self._can_discard_loading_ids():
+                logger.error(
+                    "AscendStore reset_store refused; cannot rule out pending loads for %s",
+                    self._async_loading_req_ids,
+                )
+                return False
             self._async_loading_req_ids.clear()
 
         if self.client is None:
@@ -1022,8 +1027,8 @@ class KVPoolScheduler(BaseKVPoolScheduler):
                     self._failed_external_load_req_ids.add(request_id)
         super().update_connector_output(connector_output)
         meta = connector_output.kv_connector_worker_meta
-        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_pool is not None:
-            self._in_flight_save_blocks.complete(meta.completed_events, self._block_pool)
+        if isinstance(meta, AscendStoreKVConnectorWorkerMetadata) and self._block_ops is not None:
+            self._in_flight_save_blocks.complete(meta.completed_events, self._block_ops)
 
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
@@ -1035,7 +1040,21 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         return self._in_flight_save_blocks.has_pending_work()
 
     def has_pending_block_frees(self) -> bool:
-        return self._block_pool is not None and self._in_flight_save_blocks.has_pending_block_frees(self._block_pool)
+        return self._kv_cache_manager is not None and self._in_flight_save_blocks.has_pending_block_frees(
+            self._kv_cache_manager
+        )
+
+    def retire_pending_save_events(self) -> None:
+        """Release save pins after recovery has stopped worker I/O and drained outputs."""
+        tracker = self._in_flight_save_blocks
+        if not tracker.has_pending_work():
+            return
+
+        assert self._block_ops is not None
+        # No more worker reports will arrive. Retire only the outstanding pins
+        # without publishing the interrupted transfers as successful saves.
+        remaining = {event: tracker.expected_worker_count - count for event, count in tracker.sending_events.items()}
+        tracker.complete(remaining, self._block_ops)
 
     def reset_store(self) -> bool:
         tracker = self._in_flight_save_blocks
@@ -1053,10 +1072,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         if req_meta.can_save and req_meta.event_id is None and self.cache_coordinator is not None:
             if tail := self._partial_tail_non_mamba_puts(req_meta):
                 req_meta.boundary_puts = [*tail, *(req_meta.boundary_puts or [])]
-        self._in_flight_save_blocks.retain(
-            req_meta,
-            self._block_pool,
-        )
+        self._in_flight_save_blocks.retain(req_meta, self._block_ops)
 
     def _partial_tail_non_mamba_puts(self, req_meta: ReqMeta) -> list[BoundaryPut]:
         """Locate the non-Mamba blocks a partial-tail save publishes.
@@ -1170,7 +1186,7 @@ class KVPoolScheduler(BaseKVPoolScheduler):
         req_meta.boundary_puts = [*self._partial_tail_non_mamba_puts(req_meta), *mamba_puts]
         assert request.request_id not in self._finished_partial_tail_metas
         # This job has no normal save range. Pin only its exact boundary sources.
-        self._in_flight_save_blocks.retain(req_meta, self._block_pool)
+        self._in_flight_save_blocks.retain(req_meta, self._block_ops)
         self._finished_partial_tail_metas[request.request_id] = req_meta
         # The store job owns exact block refs, so request cleanup need not wait.
         return False

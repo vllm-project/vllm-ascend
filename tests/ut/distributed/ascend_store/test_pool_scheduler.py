@@ -31,8 +31,9 @@ import pytest
 import torch
 from vllm import SamplingParams
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.utils.hashing import sha256
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -45,7 +46,7 @@ from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_save_manager
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -652,8 +653,8 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         self.assertEqual(scheduler.num_mamba_speculative_blocks_by_group, {1: 3, 2: 0})
 
-        scheduler.bind_gpu_block_pool(MagicMock())
-        scheduler._block_pool.blocks = {block_id: MagicMock(block_id=block_id) for block_id in range(1, 13)}
+        manager = make_save_manager(0, 0, 0)
+        scheduler.bind_kv_cache_manager(manager)
         # Group 1 has three speculative scratch blocks; group 2 has none even
         # though speculative decoding is enabled globally.
         req_meta = ReqMeta(
@@ -664,8 +665,7 @@ class TestKVPoolScheduler(unittest.TestCase):
         )
         scheduler.retain_blocks_for_save(req_meta)
 
-        touched = [block.block_id for block in scheduler._block_pool.touch.call_args[0][0]]
-        self.assertEqual(touched, [6, 12])
+        manager.touch_block_ids.assert_called_once_with([6, 12])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_swa_save_retains_live_blocks_until_all_workers_finish(self, mock_client_cls):
@@ -683,15 +683,14 @@ class TestKVPoolScheduler(unittest.TestCase):
             kv_cache_config=MagicMock(kv_cache_groups=groups, hash_block_size=16, cache_hit_alignment_tokens=16),
         )
         self.assertEqual(scheduler.swa_group_ids, {0})
-        pool = MagicMock()
-        pool.blocks = [object(), object(), object()]
-        scheduler.bind_gpu_block_pool(pool)
+        manager = make_save_manager(0, 0)
+        scheduler.bind_kv_cache_manager(manager)
         # A compact request table may omit a configured group.
         scheduler.swa_group_ids.add(1)
         empty = ReqMeta("empty", token_len_chunk=32, block_ids_by_group=[[0]], can_save=True)
         scheduler.retain_blocks_for_save(empty)
         self.assertIsNone(empty.event_id)
-        pool.touch.assert_not_called()
+        manager.touch_block_ids.assert_not_called()
 
         tracker_table = [[0, 1, 2]]
         request = ReqMeta("r1", token_len_chunk=48, can_save=True)
@@ -702,15 +701,15 @@ class TestKVPoolScheduler(unittest.TestCase):
         scheduler.retain_blocks_for_save(request)
         tracker_table[0][:] = [0, 0, 3]
         self.assertEqual(request.block_ids_by_group, [[0, 1, 2]])
-        pool.touch.assert_called_once_with(pool.blocks[1:])
+        manager.touch_block_ids.assert_called_once_with([1, 2])
         assert request.event_id is not None
 
         output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({request.event_id: 1}))
         scheduler.update_connector_output(output)
-        pool.free_blocks.assert_not_called()
+        manager.free_block_ids.assert_not_called()
         scheduler.update_connector_output(output)
-        pool.free_blocks.assert_called_once()
-        self.assertCountEqual(pool.free_blocks.call_args.args[0], pool.blocks[1:])
+        manager.free_block_ids.assert_called_once()
+        self.assertEqual(list(manager.free_block_ids.call_args.args[0]), [2, 1])
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config.infer_cacheable_group_ids")
@@ -1216,7 +1215,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 core = Scheduler.__new__(Scheduler)
                 core.connector = AscendStoreConnector.__new__(AscendStoreConnector)
                 core.connector.connector_scheduler = scheduler
-                manager = SimpleNamespace(get_computed_blocks=local_lookup, block_pool=None)
+                manager = SimpleNamespace(get_computed_blocks=local_lookup)
                 core.kv_cache_manager = manager
                 core.connector.bind_kv_cache_manager(manager)
                 # Binding the same manager a second time must be a no-op.
@@ -1548,7 +1547,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
             use_eagle=False,
         )
         scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(expected_worker_count=1)
-        scheduler._block_pool = SimpleNamespace(blocks=[MagicMock() for _ in range(4)], touch=MagicMock())
+        scheduler.bind_kv_cache_manager(make_save_manager(0, 0))
         scheduler._finished_partial_tail_metas = {}
         scheduler._request_trackers = {}
         scheduler._request_trackers["turn-2"] = RequestTracker(
@@ -2128,14 +2127,16 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         scheduler.client.reset.return_value = True
         scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(1)
         scheduler._async_loading_req_ids = set()
-        scheduler._block_pool = None
+        scheduler._kv_cache_manager = None
+        scheduler._block_ops = None
         return scheduler
 
-    def _bind_pool(self, scheduler, used: int):
-        pool = MagicMock()
-        pool.num_gpu_blocks = used + 10
-        pool.get_num_free_blocks.return_value = 10
-        scheduler._block_pool = pool
+    def _bind_manager(self, scheduler, used: int, pool_ids=(0,)):
+        manager = make_save_manager(*pool_ids)
+        manager.kv_cache_config.num_blocks = used + 10
+        manager.get_num_free_blocks.return_value = 10
+        scheduler.kv_cache_config = manager.kv_cache_config
+        scheduler.bind_kv_cache_manager(manager)
 
     def test_reset_store_acks(self):
         scheduler = self._scheduler()
@@ -2157,32 +2158,48 @@ class TestKVPoolSchedulerResetStore(unittest.TestCase):
         tracker = scheduler._in_flight_save_blocks
         event_id = uuid4().int
         tracker.sending_events = {event_id: 0}
-        tracker.sending_blocks = {event_id: [10, 11]}
+        tracker.sending_blocks = {event_id: [(0, 10), (0, 11)]}
         self.assertFalse(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
         self.assertEqual(tracker.sending_events, {event_id: 0})
-        self.assertEqual(tracker.sending_blocks, {event_id: [10, 11]})
+        self.assertEqual(tracker.sending_blocks, {event_id: [(0, 10), (0, 11)]})
 
     def test_reset_store_rejects_loading_while_blocks_held(self):
         scheduler = self._scheduler()
         scheduler._async_loading_req_ids = {"req"}
-        self._bind_pool(scheduler, used=21)
+        self._bind_manager(scheduler, used=21)
         self.assertFalse(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
         self.assertEqual(scheduler._async_loading_req_ids, {"req"})
 
     def test_reset_store_clears_stale_ids_when_blocks_free(self):
+        for pool_ids in ((0,), (0, 0)):
+            with self.subTest(pool_ids=pool_ids):
+                scheduler = self._scheduler()
+                scheduler._async_loading_req_ids = {"loading"}
+                self._bind_manager(scheduler, used=1, pool_ids=pool_ids)
+                self.assertTrue(scheduler.reset_store())
+                scheduler.client.reset.assert_called_once_with()
+                self.assertEqual(scheduler._async_loading_req_ids, set())
+
+    def test_reset_store_waits_for_all_receives_across_pools(self):
         scheduler = self._scheduler()
-        scheduler._async_loading_req_ids = {"loading"}
-        self._bind_pool(scheduler, used=1)
+        scheduler._async_loading_req_ids = {"r1", "r2"}
+        # Only the null block remains in pool 0. Pool 1 may still be loading.
+        self._bind_manager(scheduler, used=1, pool_ids=(0, 1))
+        scheduler.update_connector_output(KVConnectorOutput(finished_recving={"r1"}))
+        self.assertFalse(scheduler.reset_store())
+        self.assertEqual(scheduler._async_loading_req_ids, {"r2"})
+        scheduler.client.reset.assert_not_called()
+
+        scheduler.update_connector_output(KVConnectorOutput(finished_recving={"r2"}))
         self.assertTrue(scheduler.reset_store())
         scheduler.client.reset.assert_called_once_with()
-        self.assertEqual(scheduler._async_loading_req_ids, set())
 
-    def test_reset_store_rejects_loading_without_block_pool(self):
+    def test_reset_store_rejects_loading_without_manager(self):
         scheduler = self._scheduler()
         scheduler._async_loading_req_ids = {"req"}
-        self.assertIsNone(scheduler._block_pool)
+        self.assertIsNone(scheduler._kv_cache_manager)
         self.assertFalse(scheduler.reset_store())
         scheduler.client.reset.assert_not_called()
 
@@ -2360,8 +2377,24 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         config.parallel_config.prefill_context_parallel_size = pcp_size
         config.parallel_config.world_size = 2 * pcp_size
         scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
-        scheduler.bind_gpu_block_pool(MagicMock())
+        scheduler.bind_kv_cache_manager(make_save_manager(0))
         return scheduler
+
+    def test_multi_connector_binds_manager_without_pool_access(self):
+        scheduler = self._make_scheduler()
+        connector = object.__new__(AscendStoreConnector)
+        connector.connector_scheduler = scheduler
+        peer = MagicMock()
+        multi = object.__new__(MultiConnector)
+        multi._connectors = [peer, connector]
+        manager = SimpleNamespace(touch_block_ids=MagicMock(), free_block_ids=MagicMock())
+
+        multi.bind_kv_cache_manager(manager)
+
+        peer.bind_kv_cache_manager.assert_called_once_with(manager)
+        self.assertIs(connector._kv_cache_manager, manager)
+        self.assertIs(scheduler._kv_cache_manager, manager)
+        self.assertFalse(connector.has_pending_block_frees())
 
     def test_completed_event_frees_blocks(self):
         for pcp_size in (1, 2, 4):
@@ -2370,20 +2403,20 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
                 tracker = scheduler._in_flight_save_blocks
                 event_id = uuid4().int
                 tracker.sending_events = {event_id: 0}
-                tracker.sending_blocks = {event_id: [10, 20]}
+                tracker.sending_blocks = {event_id: [(0, 10), (0, 20)]}
                 output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({event_id: 1}))
                 for _ in range(2 * pcp_size - 1):
                     scheduler.update_connector_output(output)
-                    scheduler._block_pool.free_blocks.assert_not_called()
+                    scheduler._kv_cache_manager.free_block_ids.assert_not_called()
                     self.assertIn(event_id, tracker.sending_blocks)
                 scheduler.update_connector_output(output)
-                scheduler._block_pool.free_blocks.assert_called_once()
+                scheduler._kv_cache_manager.free_block_ids.assert_called_once()
+                self.assertEqual(list(scheduler._kv_cache_manager.free_block_ids.call_args.args[0]), [20, 10])
                 self.assertNotIn(event_id, tracker.sending_blocks)
 
     def test_sync_swa_blocks_uses_current_request_table(self):
         scheduler = self._make_scheduler()
         scheduler.swa_group_ids = {0}
-        scheduler._kv_cache_manager = MagicMock()
         scheduler._kv_cache_manager.get_block_ids.return_value = ([0, 2, 3],)
         tracker = RequestTracker("r1", token_len=48, allocated_block_ids_by_group=[[1, 2, 3]])
 
@@ -2397,20 +2430,18 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler.use_hybrid = False
         scheduler.enable_partial_hash_hits = False
         scheduler.num_mamba_speculative_blocks_by_group = {0: 1}
-        scheduler._block_pool.blocks = [MagicMock() for _ in range(4)]
         req_meta = ReqMeta(
             "r1", block_ids_by_group=[[0, 1, 2, 3]], can_save=True, boundary_puts=[BoundaryPut(0, 2, 16)]
         )
 
         scheduler.retain_blocks_for_save(req_meta)
 
-        scheduler._block_pool.touch.assert_called_once_with(scheduler._block_pool.blocks[2:3])
+        scheduler._kv_cache_manager.touch_block_ids.assert_called_once_with([2])
 
     def test_store_job_pins_mamba_blocks_until_all_workers_finish(self):
         scheduler = self._make_scheduler()
         scheduler.use_hybrid = True
         scheduler.num_mamba_speculative_blocks_by_group = {0: 1}
-        scheduler._block_pool.blocks = [MagicMock() for _ in range(4)]
         req_meta = ReqMeta(
             "r1",
             token_len_chunk=16,
@@ -2427,25 +2458,68 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         self.assertGreaterEqual(event_id, 0)
         self.assertLess(event_id, 1 << 128)
         # Neither the null block nor speculative scratch may be pinned.
-        pinned_blocks = scheduler._block_pool.blocks[2:3]
-        scheduler._block_pool.touch.assert_called_once_with(pinned_blocks)
-        self.assertEqual(scheduler._in_flight_save_blocks.sending_blocks, {event_id: [2]})
+        scheduler._kv_cache_manager.touch_block_ids.assert_called_once_with([2])
+        self.assertEqual(scheduler._in_flight_save_blocks.sending_blocks, {event_id: [(0, 2)]})
         self.assertTrue(scheduler.has_pending_push_work())
 
         output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({event_id: 1}))
         scheduler.update_connector_output(output)
-        scheduler._block_pool.free_blocks.assert_not_called()
+        scheduler._kv_cache_manager.free_block_ids.assert_not_called()
         self.assertTrue(scheduler.has_pending_push_work())
         scheduler.update_connector_output(output)
         self.assertFalse(scheduler.has_pending_push_work())
-        scheduler._block_pool.free_blocks.assert_called_once_with(list(reversed(pinned_blocks)))
+        scheduler._kv_cache_manager.free_block_ids.assert_called_once()
+        self.assertEqual(list(scheduler._kv_cache_manager.free_block_ids.call_args.args[0]), [2])
+
+    def test_retire_pending_save_events_releases_each_pin_once(self):
+        scheduler = self._make_scheduler()
+        events = []
+        for req_id in ("r1", "r2"):
+            meta = ReqMeta(req_id, can_save=True, boundary_puts=[BoundaryPut(0, 2, 16)])
+            scheduler.retain_blocks_for_save(meta)
+            assert meta.event_id is not None
+            events.append(meta.event_id)
+
+        # Only one event has a partial worker acknowledgement when I/O stops.
+        output = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({events[0]: 1}))
+        scheduler.update_connector_output(output)
+        free = scheduler._kv_cache_manager.free_block_ids
+        free.assert_not_called()
+
+        scheduler.retire_pending_save_events()
+        scheduler.retire_pending_save_events()
+        scheduler.update_connector_output(output)
+
+        self.assertFalse(scheduler.has_pending_push_work())
+        self.assertEqual([list(ack.args[0]) for ack in free.call_args_list], [[2], [2]])
+
+    def test_retire_pending_save_events_preserves_pins_on_release_error(self):
+        scheduler = self._make_scheduler()
+        meta = ReqMeta("r1", can_save=True, boundary_puts=[BoundaryPut(0, 2, 16)])
+        scheduler.retain_blocks_for_save(meta)
+        scheduler._kv_cache_manager.free_block_ids.side_effect = RuntimeError("release failed")
+
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            scheduler.retire_pending_save_events()
+
+        self.assertTrue(scheduler.has_pending_push_work())
+        self.assertFalse(scheduler.reset_store())
 
     def test_pending_block_frees_require_saves_to_hold_all_references(self):
         scheduler = self._make_scheduler()
         connector = object.__new__(AscendStoreConnector)
         connector.connector_scheduler = scheduler
-        pool = BlockPool(num_gpu_blocks=2, enable_caching=False, hash_block_size=16)
-        scheduler.bind_gpu_block_pool(pool)
+        manager = KVCacheManager(
+            kv_cache_config=KVCacheConfig(
+                num_blocks=2, kv_cache_groups=scheduler.kv_cache_config.kv_cache_groups, kv_cache_tensors=[]
+            ),
+            max_model_len=64,
+            scheduler_block_size=16,
+            hash_block_size=16,
+            enable_caching=False,
+        )
+        connector.bind_kv_cache_manager(manager)
+        pool = manager.block_pool
         blocks = pool.get_new_blocks(1)
         block_id = blocks[0].block_id
         events = {}
@@ -2476,7 +2550,6 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         scheduler = self._make_scheduler()
         scheduler.use_hybrid = True
         scheduler.num_speculative_blocks_by_group = {0: 1}
-        scheduler._block_pool.blocks = [MagicMock() for _ in range(5)]
         first = ReqMeta("r1", block_ids_by_group=[[1, 2]], can_save=True, boundary_puts=[BoundaryPut(0, 1, 16)])
         second = ReqMeta("r1", block_ids_by_group=[[3, 4]], can_save=True, boundary_puts=[BoundaryPut(0, 3, 32)])
         first_uuid = UUID("ffffffff-5566-4788-99aa-bbccddeeff01")
@@ -2497,8 +2570,9 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
             KVConnectorOutput(kv_connector_worker_meta=worker_meta.aggregate(worker_meta))
         )
 
-        scheduler._block_pool.free_blocks.assert_called_once_with([scheduler._block_pool.blocks[3]])
-        self.assertEqual(scheduler._in_flight_save_blocks.sending_blocks, {first_event_id: [1]})
+        scheduler._kv_cache_manager.free_block_ids.assert_called_once()
+        self.assertEqual(list(scheduler._kv_cache_manager.free_block_ids.call_args.args[0]), [3])
+        self.assertEqual(scheduler._in_flight_save_blocks.sending_blocks, {first_event_id: [(0, 1)]})
         self.assertTrue(scheduler.has_pending_push_work())
 
     def test_invalid_event_id(self):
@@ -2511,18 +2585,19 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         output.kv_connector_worker_meta = meta
         scheduler.update_connector_output(output)
         # No crash, no free
-        scheduler._block_pool.free_blocks.assert_not_called()
+        scheduler._kv_cache_manager.free_block_ids.assert_not_called()
 
     def test_non_ascend_meta_ignored(self):
         scheduler = self._make_scheduler()
         output = MagicMock()
         output.kv_connector_worker_meta = MagicMock()  # Not AscendStoreKVConnectorWorkerMetadata
         scheduler.update_connector_output(output)
-        scheduler._block_pool.free_blocks.assert_not_called()
+        scheduler._kv_cache_manager.free_block_ids.assert_not_called()
 
     def test_finished_request_keeps_receive_registration_until_completion(self):
         scheduler = self._make_scheduler()
-        scheduler._block_pool = None
+        scheduler._kv_cache_manager = None
+        scheduler._block_ops = None
         scheduler._async_loading_req_ids = {"r1", "other"}
         request = SimpleNamespace(request_id="r1")
         self.assertEqual(scheduler.request_finished(request, [1]), (False, None))
@@ -2544,7 +2619,8 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         for completed in (None, set(), {"r1"}, {"r1", "r2"}):
             with self.subTest(completed=completed):
                 scheduler = self._make_scheduler()
-                scheduler._block_pool = None
+                scheduler._kv_cache_manager = None
+                scheduler._block_ops = None
                 scheduler._async_loading_req_ids = {"r1", "r2"}
                 scheduler.update_connector_output(KVConnectorOutput(finished_recving=completed))
                 self.assertEqual(scheduler._async_loading_req_ids, {"r1", "r2"} - (completed or set()))
@@ -2566,12 +2642,12 @@ class TestKVPoolSchedulerUpdateConnectorOutput(unittest.TestCase):
         tracker = scheduler._in_flight_save_blocks
         event_id = uuid4().int
         tracker.sending_events = {event_id: 1}
-        tracker.sending_blocks = {event_id: [1, 2, 3]}
+        tracker.sending_blocks = {event_id: [(0, 1), (0, 2), (0, 3)]}
         scheduler.update_connector_output(KVConnectorOutput(finished_recving={"r1"}))
         self.assertFalse(scheduler._async_loading_req_ids)
         self.assertEqual(tracker.sending_events, {event_id: 1})
-        self.assertEqual(tracker.sending_blocks, {event_id: [1, 2, 3]})
-        scheduler._block_pool.free_blocks.assert_not_called()
+        self.assertEqual(tracker.sending_blocks, {event_id: [(0, 1), (0, 2), (0, 3)]})
+        scheduler._kv_cache_manager.free_block_ids.assert_not_called()
 
 
 class TestKVPoolSchedulerRequestFinishedAllGroups(unittest.TestCase):

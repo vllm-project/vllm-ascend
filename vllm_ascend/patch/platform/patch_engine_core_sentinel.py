@@ -102,12 +102,9 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
         """Release save-event pins only after workers stopped I/O and outputs drained."""
         for child in getattr(connector, "sub_connectors", (connector,)):
             state = getattr(child, "connector_scheduler", None)
-            tracker = getattr(state, "_in_flight_save_blocks", None)
-            if state is not None and tracker is not None:
-                # Retire ownership, not a successful save; never publish cache hits.
-                tracker.complete(
-                    {event: tracker.expected_worker_count for event in tracker.sending_events}, state._block_pool
-                )
+            retire = getattr(state, "retire_pending_save_events", None)
+            if retire is not None:
+                retire()
 
     def _clear_connector_request_tracking(self, connector):
         """Retire scheduler-side PD leases, notifications and pending submissions."""
@@ -115,7 +112,7 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
             state = getattr(child, "connector_scheduler", None)
             if state is None:
                 continue
-            if hasattr(state, "_in_flight_save_blocks"):
+            if hasattr(state, "retire_pending_save_events"):
                 for name in ("_finished_partial_tail_metas", "_async_loading_req_ids", "load_specs"):
                     pending = getattr(state, name, None)
                     if pending is not None:

@@ -12,6 +12,7 @@ from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import KVConnectorBlockState
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_save_manager
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store import coordinator, metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import InFlightSaveBlockTracker
@@ -225,8 +226,8 @@ def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
         store_job_id=store_job_id,
     )
     tracker = InFlightSaveBlockTracker(1)
-    pool = SimpleNamespace(blocks=list(range(4)), touch=Mock(), free_blocks=Mock())
-    tracker.retain(req, pool)
+    manager = make_save_manager(0, 0)
+    tracker.retain(req, manager)
     assert req.store_job_id == store_job_id
     req.current_event = Mock()
     send.add_save_batch([req])
@@ -235,8 +236,9 @@ def test_boundary_save_lookup_and_physical_page_replay(store_job_id):
     req.current_event.synchronize.assert_called_once()
     completed = send.get_completed_events()
     assert completed == {req.event_id: 1}
-    tracker.complete(completed, pool)
-    pool.free_blocks.assert_called_once_with([3, 1])
+    tracker.complete(completed, manager)
+    manager.free_block_ids.assert_called_once()
+    assert list(manager.free_block_ids.call_args.args[0]) == [3, 1]
     assert not tracker.has_pending_work()
     result = bare_worker(coord, db, store)._lookup_with_coordinator(13, hashes, [0, 1], True)
     assert result.hit_length == 8
@@ -354,7 +356,7 @@ def finishing_tail():
     scheduler._request_trackers = {"tail": SimpleNamespace(prefill_end_tokens=65, num_prompt_tokens=65)}
     scheduler._finished_partial_tail_metas = {}
     scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(2)
-    scheduler._block_pool = SimpleNamespace(blocks=list(range(100)), touch=Mock(), free_blocks=Mock())
+    scheduler.bind_kv_cache_manager(make_save_manager(0, 0))
     request = SimpleNamespace(
         request_id="tail",
         num_prompt_tokens=49,
@@ -375,7 +377,7 @@ def test_finished_partial_tail_pins_exact_sources_through_next_step(finishing_ta
     assert req_meta.num_prompt_tokens == 49
     assert req_meta.token_len_chunk == 0 and req_meta.can_save
     assert req_meta.boundary_puts == [(0, 3, 44), (1, 50, 44), (1, 50, 44)]
-    scheduler._block_pool.touch.assert_called_once_with([3, 50])
+    scheduler._kv_cache_manager.touch_block_ids.assert_called_once_with([3, 50])
     # Core may now clear the request's containers. The queued save has its own
     # snapshots and references and requires no current block table next step.
     tables[0].clear()
@@ -394,12 +396,13 @@ def test_finished_partial_tail_pins_exact_sources_through_next_step(finishing_ta
     assert meta.requests == [req_meta]
     assert not scheduler._finished_partial_tail_metas
     scheduler.retain_blocks_for_save(req_meta)
-    scheduler._block_pool.touch.assert_called_once_with([3, 50])
+    scheduler._kv_cache_manager.touch_block_ids.assert_called_once_with([3, 50])
     tracker = scheduler._in_flight_save_blocks
-    tracker.complete({req_meta.event_id: 1}, scheduler._block_pool)
-    scheduler._block_pool.free_blocks.assert_not_called()
-    tracker.complete({req_meta.event_id: 1}, scheduler._block_pool)
-    scheduler._block_pool.free_blocks.assert_called_once_with([50, 3])
+    tracker.complete({req_meta.event_id: 1}, scheduler._block_ops)
+    scheduler._kv_cache_manager.free_block_ids.assert_not_called()
+    tracker.complete({req_meta.event_id: 1}, scheduler._block_ops)
+    scheduler._kv_cache_manager.free_block_ids.assert_called_once()
+    assert list(scheduler._kv_cache_manager.free_block_ids.call_args.args[0]) == [50, 3]
     assert not tracker.has_pending_work()
 
 
@@ -408,7 +411,7 @@ def test_finished_partial_tail_rejects_unusable_handoff(finishing_tail, offloads
     scheduler, request = finishing_tail
     assert scheduler.register_finished_partial_tail(request, ([1, 2, 3], [50]), offloads) is False
     assert not scheduler._finished_partial_tail_metas
-    scheduler._block_pool.touch.assert_not_called()
+    scheduler._kv_cache_manager.touch_block_ids.assert_not_called()
 
 
 def test_current_save_tables_are_refreshed_without_mamba_offloads():
@@ -432,7 +435,7 @@ def test_finished_partial_tail_requires_common_boundary(finishing_tail):
     scheduler, request = finishing_tail
     with pytest.raises(ValueError, match="must share a boundary"):
         scheduler.register_finished_partial_tail(request, ([1, 2, 3], [50]), [(1, 50, 44), (1, 51, 40)])
-    scheduler._block_pool.touch.assert_not_called()
+    scheduler._kv_cache_manager.touch_block_ids.assert_not_called()
 
 
 @pytest.mark.parametrize("partial_hits", [False, True])
@@ -466,9 +469,9 @@ def test_core_boundary_offload_is_not_positional_recurrent_table(partial_hits):
     assert meta.requests[0].boundary_puts == [(1, 9, 8)]
     assert meta.requests[0].block_ids_by_group == [[1], [2]]
     tracker = InFlightSaveBlockTracker(1)
-    pool = SimpleNamespace(blocks=list(range(20)), touch=Mock(), free_blocks=Mock())
-    tracker.retain(meta.requests[0], pool)
-    pool.touch.assert_called_once_with([9])
+    manager = make_save_manager(0, 0)
+    tracker.retain(meta.requests[0], manager)
+    manager.touch_block_ids.assert_called_once_with([9])
 
 
 def test_failed_save_acknowledges_without_advancing_saved_offset():

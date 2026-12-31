@@ -4,6 +4,7 @@
 from copy import copy
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import torch
 from transformers import PretrainedConfig
@@ -12,6 +13,27 @@ from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+from vllm_ascend.utils import vllm_version_is
+
+
+def make_save_manager(*pool_ids: int):
+    """Expose the ID calls directly and model v0.36.0 pool calls with integer stand-ins."""
+    manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(block_pool_ids=pool_ids),
+        get_block_ids=Mock(),
+        get_num_free_blocks=Mock(),
+        touch_block_ids=Mock(),
+        free_block_ids=Mock(),
+    )
+    if vllm_version_is("0.36.0"):
+        manager.block_pool = SimpleNamespace(
+            blocks=range(1024),
+            touch=manager.touch_block_ids,
+            free_blocks=manager.free_block_ids,
+            get_num_free_blocks=manager.get_num_free_blocks,
+        )
+    return manager
 
 
 def make_vllm_config(
@@ -97,6 +119,9 @@ def make_resolved_cache_config(config, cache=None):
     # EngineCore resolves the scheduler representation, then publishes the same
     # metadata to worker plans (whose UniformType containers remain intact).
     scheduler_cache = copy(cache)
+    # These test configs have no per-group DCP overrides.
+    if isinstance(config.parallel_config, Mock):
+        config.parallel_config.max_dcp_size = config.parallel_config.decode_context_parallel_size
     scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(scheduler_cache, config)
     if not isinstance(getattr(cache, "hash_block_size", None), int):
         cache.hash_block_size = hash_block_size

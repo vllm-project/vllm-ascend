@@ -104,20 +104,37 @@ def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
     warm = prompt("warm")
     assert manager.allocate_slots(warm, num_new_tokens=len(tokens)) is not None
     manager.cache_blocks(warm, len(tokens))
-    tracker = None
+    store = None
     if pool_recovered is not None:
-        from .test_hbm_recovery_contract import load_method
+        # Load the store only for recovery cases that own save pins.
+        from vllm.v1.outputs import KVConnectorOutput
 
-        complete = load_method(
-            "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/in_flight_save_blocks.py",
-            "InFlightSaveBlockTracker",
-            "complete",
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.in_flight_save_blocks import (
+            InFlightSaveBlockTracker,
         )
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+            AscendStoreKVConnectorWorkerMetadata,
+            BoundaryPut,
+            ReqMeta,
+        )
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+
         pinned = [block for block in manager.block_pool.blocks if not block.is_null and block.ref_cnt > 0]
-        manager.block_pool.touch(pinned)
-        tracker = NS(expected_worker_count=2, sending_events={7: 1}, sending_blocks={7: [b.block_id for b in pinned]})
-        tracker.complete = lambda events, pool: complete(tracker, events, pool)
-        manager.connector = NS(connector_scheduler=NS(_in_flight_save_blocks=tracker, _block_pool=manager.block_pool))
+        store = object.__new__(KVPoolScheduler)
+        store.cache_coordinator = None
+        store._in_flight_save_blocks = InFlightSaveBlockTracker(expected_worker_count=2)
+        store.bind_kv_cache_manager(manager)
+        meta = ReqMeta(
+            warm.request_id,
+            can_save=True,
+            boundary_puts=[BoundaryPut(0, block.block_id, (i + 1) * block_size) for i, block in enumerate(pinned)],
+        )
+        store.retain_blocks_for_save(meta)
+        assert meta.event_id is not None
+        ack = KVConnectorOutput(kv_connector_worker_meta=AscendStoreKVConnectorWorkerMetadata({meta.event_id: 1}))
+        store.update_connector_output(ack)
+        assert store.has_pending_push_work()
+        manager.connector = NS(connector_scheduler=store)
         manager.requests = {} if hbm else {warm.request_id: warm}
         manager._aborted_kv_loads = set()
         manager.finished_recving_kv_req_ids = set()
@@ -127,7 +144,7 @@ def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
     cached, num_cached, *_ = manager.get_computed_blocks(prompt("before"))
     assert num_cached == 2 * block_size
     sentinel = sentinel_for(manager, [False, hbm], [])
-    if tracker is not None:
+    if store is not None:
         original_rpc = sentinel.engine.model_executor.collective_rpc
 
         def rpc(method, **kwargs):
@@ -139,12 +156,13 @@ def test_warmed_prompt_recomputed_after_recovery(pool_recovered, hbm):
         if not pool_recovered:
             with pytest.raises(RuntimeError, match="Failed to reset"):
                 sentinel._recover_and_vote(request(), False)
+            assert store.has_pending_push_work()
             assert all(block.ref_cnt == 1 for block in pinned)
             return
     sentinel._recover_and_vote(request(abort=hbm), False)
-    if tracker is not None:
-        assert not tracker.sending_events and not tracker.sending_blocks
-        tracker.complete({7: 1}, manager.block_pool)  # A late completion cannot free twice.
+    if store is not None:
+        assert not store.has_pending_push_work()
+        store.update_connector_output(ack)  # A late completion cannot free twice.
         assert all(block.ref_cnt == (0 if hbm else 1) for block in pinned)
 
     assert manager.get_computed_blocks(prompt("after"))[1] == (0 if hbm else 2 * block_size)
