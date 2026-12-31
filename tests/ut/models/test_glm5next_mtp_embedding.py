@@ -82,37 +82,42 @@ def test_embedding_does_not_hide_missing_mtp_layer(mtp):
         mtp.load_weights([("model.embed_tokens.weight", torch.ones(8, 4))])
 
 
-@pytest.mark.parametrize(
-    ("reload_mode", "use_draft_embedding"),
-    [("direct", False), ("layerwise", False), ("direct", True), ("layerwise", True)],
-    ids=["direct-shared", "layerwise-shared", "direct-draft-first", "layerwise-draft-first"],
-)
-def test_reload_accepts_embedding_before_draft_layer(mtp, monkeypatch, reload_mode, use_draft_embedding):
+@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
+@pytest.mark.parametrize("case", ["shared", "draft-first", "extra-layer"])
+def test_reload_accepts_embedding_before_draft_layer(mtp, monkeypatch, reload_mode, case):
     monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
     model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
     device = torch.device("cpu")
     shared = "model.embed_tokens.weight"
-    embedding_name = "model.layers.45.embed_tokens.weight" if use_draft_embedding else shared
+    embedding_name = "model.layers.45.embed_tokens.weight" if case == "draft-first" else shared
     initial_embedding = torch.ones(8, 4)
-    layer_name, initial_layer = _mtp_weight()
+    layers = [_mtp_weight()]
+    extra = []
+    if case == "extra-layer":
+        mtp.config.num_nextn_predict_layers = mtp.model.num_mtp_layers = 2
+        mtp.model.layers["46"] = nn.ModuleDict({"enorm": nn.LayerNorm(4, bias=False)})
+        extra = [("model.layers.46.embed_tokens.weight", torch.full((8, 4), 9.0))]
+        layers.append(("model.layers.46.enorm.weight", torch.ones(4)))
     record_metadata_for_reloading(mtp)
     if reload_mode == "direct" and hasattr(direct, "track_loaded_params"):
         direct.track_loaded_params(mtp)
-    mtp.load_weights([(embedding_name, initial_embedding), (layer_name, initial_layer)])
+    inv_freq = ("model.layers.45.self_attn.rotary_emb.inv_freq", torch.zeros(4))
+    loaded = mtp.load_weights([inv_freq, *extra, (embedding_name, initial_embedding), *layers])
     process_weights_after_loading(mtp, model_config, device)
-    embedding_ptr = mtp.model.embed_tokens.weight.data_ptr()
+    assert inv_freq[0] not in loaded
+    assert mtp._checkpoint_has_layer_embedding is (case == "draft-first")
 
-    embedding = initial_embedding * 2
-    layer = initial_layer * 3
+    embedding_ptr = mtp.model.embed_tokens.weight.data_ptr()
+    updated_embedding = initial_embedding * 2
     start_reload(mtp)
-    mtp.load_weights([(embedding_name, embedding)])
-    if use_draft_embedding:
-        mtp.load_weights([(shared, torch.zeros_like(embedding))])
-    mtp.load_weights([(layer_name, layer)])
+    mtp.load_weights([inv_freq, *extra, (embedding_name, updated_embedding)])
+    if case == "draft-first":
+        mtp.load_weights([(shared, torch.zeros_like(updated_embedding))])
+    mtp.load_weights([(name, weight * 3) for name, weight in layers])
     finish_reload(mtp, model_config, device)
 
-    torch.testing.assert_close(mtp.model.embed_tokens.weight, embedding)
-    torch.testing.assert_close(mtp.model.layers["45"].enorm.weight, layer)
+    torch.testing.assert_close(mtp.model.embed_tokens.weight, updated_embedding)
+    torch.testing.assert_close(mtp.model.layers["45"].enorm.weight, layers[0][1] * 3)
     assert mtp.model.embed_tokens.weight.data_ptr() == embedding_ptr
     assert mtp.has_own_embed_tokens
 
@@ -121,59 +126,3 @@ def test_cold_load_rejects_unpaired_fp8_indexer_weight(mtp):
     weight = "model.layers.45.self_attn.indexer.wk.weight", torch.empty(1, dtype=torch.float8_e4m3fn)
     with pytest.raises(ValueError, match=r"indexer\.wk\.weight_scale_inv"):
         mtp.load_weights([_mtp_weight(), weight])
-
-
-@pytest.mark.parametrize("reload_mode", ["direct", "layerwise"])
-def test_non_first_layer_embedding_does_not_suppress_shared_embedding(monkeypatch, reload_mode):
-    monkeypatch.setenv("VLLM_RELOAD_MODE", reload_mode)
-    model = mtp_module.Glm5NextMTP.__new__(mtp_module.Glm5NextMTP)
-    nn.Module.__init__(model)
-    model.config = SimpleNamespace(num_hidden_layers=45, num_nextn_predict_layers=2, n_routed_experts=0)
-    model.is_rot_weight_used = False
-    model.model = nn.Module()
-    model.model.mtp_start_layer_idx = 45
-    model.model.num_mtp_layers = 2
-    model.model.embed_tokens = nn.Embedding(8, 4)
-    model.model.embed_tokens.weight.data.fill_(-1.0)
-    layers = {}
-    for layer_idx in ("45", "46"):
-        layer = nn.Module()
-        layer.enorm = nn.LayerNorm(4, bias=False)
-        layers[layer_idx] = layer
-    model.model.layers = nn.ModuleDict(layers)
-
-    model_config = SimpleNamespace(word_embeddings_untied_by_checkpoint=False, quantization=None)
-    device = torch.device("cpu")
-    layer46_embedding = ("model.layers.46.embed_tokens.weight", torch.full((8, 4), 9.0))
-    initial_shared = torch.ones(8, 4)
-    layer45_weight = ("model.layers.45.enorm.weight", torch.ones(4))
-    layer46_weight = ("model.layers.46.enorm.weight", torch.ones(4))
-    inv_freq = ("model.layers.45.self_attn.rotary_emb.inv_freq", torch.zeros(4))
-    record_metadata_for_reloading(model)
-    if reload_mode == "direct" and hasattr(direct, "track_loaded_params"):
-        direct.track_loaded_params(model)
-    with patch.object(mtp_module, "fused_moe_make_expert_params_mapping", return_value=[]):
-        loaded = model.load_weights(
-            [
-                inv_freq,
-                layer46_embedding,
-                ("model.embed_tokens.weight", initial_shared),
-                layer45_weight,
-                layer46_weight,
-            ]
-        )
-        process_weights_after_loading(model, model_config, device)
-        assert inv_freq[0] not in loaded
-        torch.testing.assert_close(model.model.embed_tokens.weight, initial_shared)
-        assert not model._checkpoint_has_layer_embedding
-        assert model.has_own_embed_tokens
-
-        updated_shared = initial_shared * 2
-        start_reload(model)
-        model.load_weights([inv_freq, layer46_embedding])
-        model.load_weights([("model.embed_tokens.weight", updated_shared)])
-        model.load_weights([layer45_weight, layer46_weight])
-        finish_reload(model, model_config, device)
-
-    torch.testing.assert_close(model.model.embed_tokens.weight, updated_shared)
-    assert not model._checkpoint_has_layer_embedding
