@@ -340,7 +340,12 @@ class ExternalDPMemcacheManager(ExternalDPKVPoolManager):
             )
         self._write_text_atomic(self.meta_config_path, format_memcache_config(meta_config))
         self._write_text_atomic(self.local_config_path, format_memcache_config(local_config))
-        self.server_envs = {"MMC_LOCAL_CONFIG_PATH": str(self.local_config_path)}
+        self.server_envs = {
+            "MMC_LOCAL_CONFIG_PATH": str(self.local_config_path),
+            # The scheduler reads the MetaService config to detect the SSD
+            # prefetch flag; point it at this node's rendered copy.
+            "MMC_META_CONFIG_PATH": str(self.meta_config_path),
+        }
         logger.info("Generated Memcache configs for node %d", self.current_node_index)
 
     def _start_service(self) -> None:

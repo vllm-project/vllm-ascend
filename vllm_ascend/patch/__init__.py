@@ -89,25 +89,7 @@
 # ==========#
 # Entries are listed in alphabetical order by file name.
 #
-# ** 1. File: platform/patch_balance_schedule.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.sched.scheduler.Scheduler`
-#   2. `vllm.v1.engine.core.DPEngineCoreProc` (class provided only; the swap
-#      is performed by patch_engine_core.py when balance scheduling is enabled)
-#    Why:
-#       vLLM v1 scheduling currently enables chunkedprefill by default, which processes prefill and decode
-#       requests simultaneously in a single scheduling session. This can impact the overall system throughput
-#       and performance in some scenarios.
-#    How：
-#       Use the scheduler's native local prefix lookup before connector loads.
-#       Set --additional-config '{"enable_balance_scheduling": true}' or
-#       set environmental variable VLLM_ASCEND_BALANCE_SCHEDULING=1 (deprecated).
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/29721
-#    Future Plan:
-#       Remove this patch when vLLM merge the PR.
-#
-# ** 2. File: platform/patch_distributed.py**
+# ** 1. File: platform/patch_distributed.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `torch.distributed.all_reduce`, `torch.distributed.broadcast`
 #    Why:
@@ -119,7 +101,7 @@
 #    Future Plan:
 #       Find a better way to support tensor alignment for 310p without this patch.
 #
-# ** 4. File: platform/patch_dyntra_lb_core.py**
+# ** 2. File: platform/patch_dyntra_lb_core.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.DPEngineCoreProc` (class provided only; the swap
 #      is performed by patch_engine_core.py when dyntra-lb is enabled)
@@ -142,23 +124,21 @@
 #       engine-core plugin interfaces, or equivalent dynamic intra-decoder DP
 #       load balancing that vllm-ascend can use without monkey-patching.
 #
-# ** 5a. File: platform/patch_engine_core.py**
+# ** 3. File: platform/patch_engine_core.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCoreProc.run_engine_core`
 #   2. `vllm.v1.engine.core.DPEngineCoreProc` (deferred, selected inside the
 #      wrapper)
 #    Why:
-#       Previously patch_balance_schedule and patch_dyntra_lb_core
-#       each wrapped `EngineCoreProc.run_engine_core` independently, forming
-#       an implicit wrapper chain whose correctness depended on import order.
+#       Ascend config must be initialized before selecting the DyntraLB DP
+#       engine core. Upstream does not expose a hook for this runtime selection.
 #    How：
 #       Install the single `run_engine_core` wrapper: initialize the ascend
-#       config, select `DyntraLBDPEngineCoreProc` (dyntra-lb enabled) or
-#       `BalanceDPEngineCoreProc` (balance enabled) at runtime via an explicit
-#       if/elif, then delegate to the pristine upstream entry point stashed at
-#       import. In `spawn` children, unpickling this wrapper imports this
-#       module, deterministically re-applying all engine-core-level patches
-#       before any `EngineCore` is instantiated.
+#       config, select `DyntraLBDPEngineCoreProc` when DyntraLB is enabled,
+#       then delegate to the upstream entry point stashed at import. Otherwise,
+#       leave the upstream DP engine core unchanged. In `spawn` children,
+#       unpickling this wrapper imports this module and installs the entry-point
+#       hook before any `EngineCore` is instantiated.
 #    Related PR (if no, explain why):
 #       No, vllm-ascend internal refactor of its own platform patches.
 #    Future Plan:
@@ -166,7 +146,7 @@
 #       engine-core-level customization, or when the feature modules no longer
 #       need an entry-point hook.
 #
-# ** 5b. File: platform/patch_metrics_level.py**
+# ** 4. File: platform/patch_metrics_level.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.engine.core.EngineCore.set_metrics_level`
 #   2. `vllm.entrypoints.serve.register_vllm_serve_api_routers`
@@ -183,7 +163,7 @@
 #    Future Plan:
 #       Drop the monkeypatch if upstream grows a generic runtime-config RPC.
 #
-# ** 6. File: platform/patch_engram_config.py**
+# ** 5. File: platform/patch_engram_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.engram.EngramConfig.verify_parallel_config`
 #    Why:
@@ -222,7 +202,7 @@
 #       overrides have been retired.
 #       Track staged removal in https://github.com/vllm-project/vllm-ascend/issues/25860.
 #
-# ** 7. File: platform/patch_eplb.py**
+# ** 6. File: platform/patch_eplb.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
@@ -244,7 +224,7 @@
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
 #
-# ** 8. File: platform/patch_fused_moe.py**
+# ** 7. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.__post_init__`
 #    Why:
@@ -262,13 +242,13 @@
 #    Future Plan:
 #       Remove this patch once v0.36.0 support ends.
 #
-# ** 9. File: platform/patch_kv_cache_coordinator.py**
+# ** 8. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Use the native coordinator and manager grouping for prefix lookups.
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
 #
-# ** 9a. File: platform/patch_single_type_kv_cache_manager.py**
+# ** 9. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.
 #   Why: Partial draft hits need window-aware lookup and a common attention boundary.
@@ -276,7 +256,7 @@
 #   Related PR: https://github.com/vllm-project/vllm/pull/67547 and vllm-project/vllm#66132
 #   Future plan: Drop the connector fix once all supported versions include #66132 and the window patch after #67547.
 #
-# ** 10a. File: platform/patch_mamba_config.py**
+# ** 10. File: platform/patch_mamba_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
 #    Why:
@@ -288,7 +268,7 @@
 #    Future Plan:
 #       Remove this patch when vLLM merges the PR.
 #
-# ** 12. File: platform/patch_mamba_config_310.py**
+# ** 11. File: platform/patch_mamba_config_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.config.HybridAttentionMambaModelConfig.verify_and_update_config`
 #    Why:
@@ -305,31 +285,17 @@
 #    Future Plan:
 #       Remove this patch once upstream supports 310P-aligned mamba block sizing.
 #
-# ** 13. File: platform/patch_mamba_manager.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
-#    Why:
-#       1. Upstream MambaManager#get_num_blocks_to_allocate give the
-#          wrong number of blocks when an external cache hit occurred
-#    How:
-#       1. Override the get_num_blocks_to_allocate method to fix the number of blocks
-#          when hitting the external cache and loading synchronously
-#    Related PR (if no, explain why):
-#       1. https://github.com/vllm-project/vllm/pull/46892
-#    Future Plan:
-#       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
-#
-# ** 18. File: platform/patch_speculative_config.py**
+# ** 12. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
 #    Why:
 #       Upstream vLLM remaps most MTP/DSpark draft model_types/architectures
 #       natively (including MiniMax DSpark subfolder discovery and architecture
-#       preservation in vllm#64111). The remaining Ascend deltas are legacy
-#       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
-#       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
-#       with checkpoint layer numbers instead of expanded loop slots.
+#       preservation in vllm#64111, and Qwen3 DSpark remapping). The remaining
+#       Ascend deltas are legacy checkpoint normalizations upstream does not
+#       cover (Kimi K2.5 DFlash YaRN amplitude and the VL glm5_next_text
+#       wrapper). GLM Loop also needs a text-only draft with checkpoint layer
+#       numbers instead of expanded loop slots.
 #    How：
 #       Build the GLM Loop draft from the text config before architecture
 #       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
@@ -395,7 +361,7 @@
 # ========#
 # Entries are listed in alphabetical order by file name.
 #
-# ** File: worker/patch_deepseek_mtp.py**
+# ** 1. File: worker/patch_deepseek_mtp.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: vllm.model_executor.models.deepseek_mtp.fused_moe_make_expert_params_mapping
 #   Why: The inherited MTP checkpoint loader omits the draft's redundant expert count.
@@ -496,7 +462,7 @@
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
 #
-# ** 7. File: worker/patch_idex_310.py**
+# ** 4. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Model and attention-backend level patches are listed below.
 #   1. `vllm.model_executor.layers.fla.ops.index.prepare_chunk_indices`
@@ -531,7 +497,7 @@
 #       chunk metadata, spec-decode input layout, backend selection, and
 #       vision rot_pos_emb that does not race on 310P RC.
 #
-# ** 9. File: worker/patch_mamba_utils.py**
+# ** 5. File: worker/patch_mamba_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Both overrides below are read by the V2 Mamba-Hybrid state at call time:
 #   `_TEMPORAL_TILES` by the preprocess/precopy kernels (the precopy kernel
@@ -563,7 +529,7 @@
 #      Route NPU inputs to the Ascend gather using the context's table pointers
 #      and output. Remove when the upstream method and kernel support NPU.
 #
-# ** 12. File: worker/patch_ascend_ops.py**
+# ** 6. File: worker/patch_ascend_ops.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_update`,
 #      `vllm.model_executor.layers.mamba.ops.causal_conv1d.causal_conv1d_fn`
@@ -600,7 +566,7 @@
 #    Future Plan:
 #       Remove this patch once the torch mHC kernels honour norm_weight/norm_eps.
 #
-# ** 14. File: worker/patch_qwen3_5.py**
+# ** 7. File: worker/patch_qwen3_5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_5.Qwen3_5GatedDeltaNet._forward_core`
 #    Why:
@@ -657,7 +623,7 @@
 #    Future Plan:
 #       Remove the override when upstream supports the fused Ascend attention preparation.
 #
-# ** 15. File: worker/patch_qwen3_dflash.py**
+# ** 8. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
 #   2. `vllm.model_executor.models.lilicorr.DFlash2Qwen3DecoderLayer`
@@ -692,7 +658,7 @@
 #       Remove the mask file wrapper when vLLM handles ModelScope's absence error.
 #       Remove the compile bypass when Ascend SDPA supports the head's dynamic batch.
 #
-# ** 16. File: worker/patch_spec_decode_310.py**
+# ** 9. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
@@ -719,7 +685,7 @@
 #    Future Plan:
 #       Remove the override when the shared MTP implementation supports 310P.
 #
-# ** 18. File: worker/patch_bind_kv_cache.py**
+# ** 10. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
 #   `worker/patch_attn_utils.py` installs it onto
@@ -729,7 +695,7 @@
 #   Other layers use a registered `kv_cache_adapter` or receive the views
 #   by direct assignment.
 #
-# ** 17. File: worker/patch_qwen3vl.py**
+# ** 11. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`
 #   2. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
@@ -742,7 +708,7 @@
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for this fused kernel.
 #
-# ** 20. File: worker/patch_step3p5.py**
+# ** 12. File: worker/patch_step3p5.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.step3p5.Step3p5Attention.forward`
 #    Why:
@@ -769,7 +735,7 @@
 #    Future Plan:
 #       Remove this patch once upstream SP completes refactor.
 #
-# ** 22. File: worker/patch_attn_utils.py**
+# ** 13. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
 #    Why:
@@ -846,7 +812,7 @@
 #    Future Plan:
 #       Remove when 310P target and draft paths supply manager block IDs.
 #
-# ** 23. File: worker/patch_block_table.py**
+# ** 14. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.block_table.BlockTables`
 #    Why:
@@ -859,7 +825,7 @@
 #       remove this patch when vLLM-ascend's BlockTables can initialize
 #       slot mapping as torch.int64 dtype.
 #
-# ** 24. File: worker/patch_dflash_speculator.py**
+# ** 15. File: worker/patch_dflash_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashCudaGraphManager`
 #    Why:
@@ -896,7 +862,7 @@
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
 #
-# ** 25. File: worker/patch_eagle_speculator.py**
+# ** 16. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.SpeculatorCudaGraphManager`
 #   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.SpeculatorCudaGraphManager`
@@ -913,7 +879,7 @@
 #       Remove this patch once upstream exposes a backend-dispatchable spec-decode
 #       graph manager abstraction.
 #
-# ** 26. File: worker/patch_input_batch.py**
+# ** 17. File: worker/patch_input_batch.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.input_batch.InputBatch`
 #    Why:
@@ -924,7 +890,7 @@
 #    Future Plan:
 #       remove this patch when vLLM-ascend's make_dummy behavior aligns with vLLM.
 #
-# ** 27. File: worker/patch_model_state.py**
+# ** 18. File: worker/patch_model_state.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_states.default.init_model_state`
 #    Why:
@@ -935,7 +901,7 @@
 #    Future Plan:
 #       remove this when vllm-ascend's attention metadata is align with vllm.
 #
-# ** 29. File: worker/patch_uva.py**
+# ** 19. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
 #    Why:
@@ -963,7 +929,7 @@
 #       Remove this override when upstream uses platform-specific device views
 #       and supports an explicit copy if mapping fails.
 #
-# ** 30. File: worker/patch_dspark.py**
+# ** 20. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.spec_decode.dspark.utils.load_dspark_model`,
 #      `vllm.v1.worker.gpu.spec_decode.dspark.speculator.load_dspark_model`
@@ -993,7 +959,7 @@
 #       Remove the draft scope when upstream exposes draft construction context
 #       to the platform validation hook.
 #
-# ** 32. File: worker/patch_model_runner.py**
+# ** 21. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache`
 #    Why:
@@ -1043,7 +1009,7 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** 35. File: platform/patch_parallel_config.py**
+# ** File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
 #    Why:
@@ -1133,7 +1099,7 @@
 # Related PR: vllm-project/vllm#60050.
 # Future Plan: remove this initialization hook when a shared backend extension supports it.
 
-# ** 36. File: worker/patch_staged_writes.py**
+# ** 22. File: worker/patch_staged_writes.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.block_table.BlockTables.__init__`,
 #      `vllm.v1.worker.gpu.block_table.BlockTables.append_block_ids`
@@ -1155,7 +1121,7 @@
 #      Remove when the 0.36.0 release lane is dropped.
 #
 
-# ** 37. File: worker/patch_external_weight_filter.py**
+# ** 23. File: worker/patch_external_weight_filter.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.model_loader.default_loader.DefaultModelLoader.get_all_weights`
 #    Why:
@@ -1223,7 +1189,7 @@
 #       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
 #       as its depth on all supported versions.
 #
-# ** File: worker/patch_dummy_weight.py **
+# ** 24. File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Targets:
 #       `vllm.model_executor.model_loader.weight_utils.initialize_single_dummy_weight`
@@ -1260,68 +1226,6 @@
 #       for regular and online-quantized loading, migrate parameter producers
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
-#
-# ** File: platform/patch_qwen4_config.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
-#   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
-#   3. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
-#   4. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
-#      `ToolParserManager` (`"qwen4"`)
-#    Why:
-#       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
-#       `Qwen4MoeForConditionalGeneration`, and native Qwen4 chat/parser rules
-#       while the paired vLLM revisions predate upstream PR #71659.
-#    How:
-#       Apply narrow compatibility registrations via `setdefault` / existence
-#       checks without overriding upstream entries: normalize `qwen4_moe` to
-#       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
-#       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"` during ModelConfig construction, register `ple_layer_ids`
-#       in `_NGRAM_LAYER_FIELDS`, and lazily
-#       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
-#       and `patch_qwen4_parser.py`.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       After all supported vLLM versions include PR #71659, verify each native
-#       coverage item and remove `patch_qwen4_config.py` while retaining Ascend
-#       model binding validation.
-#
-# ** File: platform/patch_qwen4_renderer.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `Qwen4Renderer` (lazily registered under `RENDERER_REGISTRY["qwen4"]`)
-#   2. `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
-#    Why:
-#       Paired vLLM revisions predate upstream PR #71659 and lack both the native
-#       Qwen4 chat renderer and the `validate_request_chat_template_kwargs` hook.
-#    How:
-#       Backport `Qwen4Renderer` from vLLM PR #71659. When the base renderer does
-#       not provide `validate_request_chat_template_kwargs`, wrap
-#       `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
-#       to reject server-owned tokenizer kwargs on Qwen4 requests before server
-#       defaults are merged.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       Remove `patch_qwen4_renderer.py` once all supported vLLM versions include
-#       PR #71659 natively.
-#
-# ** File: platform/patch_qwen4_parser.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `Qwen4Parser`, `Qwen4ParserReasoningAdapter`, `Qwen4EngineToolParser`
-#      (lazily registered under `ReasoningParserManager` / `ToolParserManager` `"qwen4"`)
-#    Why:
-#       Paired vLLM revisions predate upstream PR #71659 and lack Qwen4's native
-#       thinking-toggle and `<tool_call>`-gated parser rules.
-#    How:
-#       Backport `qwen4_config`, `Qwen4Parser`, and its reasoning/tool adapters
-#       from vLLM PR #71659.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
-#       PR #71659 natively.
 #
 # ** File: platform/patch_deepseek_v41_encoding.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

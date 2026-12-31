@@ -269,7 +269,7 @@ tests, we chose values that represent typical daily averages.
 
 For performance benchmarks, modify the standard
 [1P1D launch commands in Section 5.3](#53-1p1d-pd-disaggregated-deployment)
-as follows.
+as follows:
 
 - **Prefill** — Remove `--enable-eplb` and `--eplb-config`. Add
   `"enable_force_eplb": true` and `"force_eplb_peak_to_mean": 1.1` to
@@ -2581,7 +2581,7 @@ Select the tab for the target hardware.
 
         Use a dedicated cache device: `force_new_disk: true` clears its contents
         whenever the service starts. The eight LocalServices allocate another
-        40 GiB per node for UBS IO in addition to the 200 GiB DRAM pool. Check node
+        40 GiB per node for UBS I/O in addition to the 200 GiB DRAM pool. Check node
         memory and disk capacity before enabling this tier. See the
         [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
         for supported limits. Each LocalService contributes `25GB` of DRAM even
@@ -4263,7 +4263,7 @@ For common environment, installation, and parameter issues, refer to the
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}
 
-### 10.4 Why does vllm serve reject --swa-bounded-replay or --no-swa-bounded-replay?
+### 10.4 Why does vLLM serve reject --swa-bounded-replay or --no-swa-bounded-replay?
 
 An `unrecognized arguments` error can occur when the installed vLLM version
 predates these flags. Run `vllm serve --help=all` in the same environment.
@@ -4278,7 +4278,7 @@ for your vLLM Ascend release. For example, the v0.30.0 commands omit both flags.
   server in 1P1D mode with an Ascend W4A8 checkpoint, or two servers in
   DP4/TP1/PCP4 colocated mode. The A2 two-node colocated configuration has
   been validated with W4A8 weights for 1M deployment (KV 4.31x a 1M request),
-  smoke requests, and PD-128K-1K-PC90; 1M long-context serving performance
+  smoke requests, and PD-128K-1K-PC90. 1M long-context serving performance
   remains unqualified. The A2 Memcache KV Cache Pool variant has been validated
   with W4A8 weights for 1M deployment, smoke requests, and a
   PD-128K-1K-PC90 run with four Prefill engines; other high-concurrency and
