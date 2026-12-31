@@ -17,18 +17,20 @@ from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.ut.worker.draft_metadata_utils import draft_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
-from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.multi_module_mtp import speculator as speculator_module
 from vllm_ascend.worker.v2.spec_decode.multi_module_mtp.speculator import (
     AscendMultiModuleMTPSpeculator,
 )
 
 
-@pytest.fixture
-def speculator(monkeypatch):
-    return AscendMultiModuleMTPSpeculator(draft_config(monkeypatch), torch.device("cpu"))
+def _make_speculator(**attrs):
+    """Build a speculator without running the heavy upstream __init__."""
+    speculator = AscendMultiModuleMTPSpeculator.__new__(AscendMultiModuleMTPSpeculator)
+    for name, value in attrs.items():
+        setattr(speculator, name, value)
+    return speculator
 
 
 @pytest.mark.parametrize(
@@ -40,13 +42,20 @@ def speculator(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("query_len", [4, 1])
-def test_init_cudagraph_manager_uses_target_query_shapes(speculator, mode, expected_mode, query_len):
+def test_init_cudagraph_manager_uses_target_query_shapes(mode, expected_mode, query_len):
     query_shapes = {query_len: 8}
-    config = speculator.vllm_config
-    config.uniform_decode_query_len = query_len
-    config.get_decode_cudagraph_query_lens = MagicMock(return_value=query_shapes)
-    speculator.update_stream = object()
-    speculator.attn_groups = []
+    config = SimpleNamespace(
+        uniform_decode_query_len=query_len,
+        get_decode_cudagraph_query_lens=MagicMock(return_value=query_shapes),
+    )
+    speculator = _make_speculator(
+        vllm_config=config,
+        device="cpu",
+        num_speculative_steps=3,
+        speculative_config=SimpleNamespace(enforce_eager=False),
+        update_stream=object(),
+        attn_groups=[],
+    )
 
     with (
         patch.object(speculator_module, "AutoRegressiveAclGraphManager") as mock_manager,
@@ -54,9 +63,7 @@ def test_init_cudagraph_manager_uses_target_query_shapes(speculator, mode, expec
     ):
         speculator.init_cudagraph_manager(mode)
 
-    mock_manager.assert_called_once_with(
-        config, speculator.device, expected_mode, query_shapes, is_draft_model_prefill=True
-    )
+    mock_manager.assert_called_once_with(config, "cpu", expected_mode, query_shapes, is_draft_model_prefill=True)
     config.get_decode_cudagraph_query_lens.assert_called_once_with(query_len)
     assert mock_manager.call_args.args[3] is query_shapes
     assert speculator.cudagraph_manager is mock_manager.return_value
@@ -74,7 +81,7 @@ def test_init_cudagraph_manager_uses_target_query_shapes(speculator, mode, expec
     ],
 )
 def test_build_attn_metadata_selects_state_by_prefill(
-    speculator, monkeypatch, any_prefilling, expected_state, graph_reqs, graph_tokens
+    monkeypatch, any_prefilling, expected_state, graph_reqs, graph_tokens
 ):
     """The build hook must work even without a proposal-wide override."""
 
@@ -83,15 +90,22 @@ def test_build_attn_metadata_selects_state_by_prefill(
             return common_attn_metadata
 
     monkeypatch.setattr("vllm_ascend.worker.v2.input_batch.update_cos_sin", lambda _: None)
-    batch = AscendInputBatch.make_dummy(2, 8, speculator.input_buffers)
+    buffers = AscendInputBuffers(4, 16, torch.device("cpu"))
+    batch = AscendInputBatch.make_dummy(2, 8, buffers)
     batch.is_prefilling_np[:] = [any_prefilling, False]
-    speculator.input_batch = batch
-    speculator.draft_attn_layer_names = {"draft"}
-    speculator.block_tables = SimpleNamespace(
-        input_block_tables=[torch.zeros((4, 1), dtype=torch.int32)],
-        slot_mappings=torch.zeros((1, 16), dtype=torch.int64),
+    speculator = _make_speculator(
+        input_batch=batch,
+        input_buffers=buffers,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64), parallel_config=object()),
+        dcp_size=1,
+        draft_is_prefilling=torch.zeros(4, dtype=torch.bool),
+        draft_attn_layer_names={"draft"},
+        block_tables=SimpleNamespace(
+            input_block_tables=[torch.zeros((4, 1), dtype=torch.int32)],
+            slot_mappings=torch.zeros((1, 16), dtype=torch.int64),
+        ),
+        kv_cache_config=KVCacheConfig(1, [], [KVCacheGroup({}, FullAttentionManager.config(), 16)]),
     )
-    speculator.kv_cache_config = KVCacheConfig(1, [], [KVCacheGroup({}, FullAttentionManager.config(), 16)])
     group = AttentionGroup(
         backend=AscendAttentionBackend,
         layer_names=["draft", "target"],
@@ -114,12 +128,12 @@ def test_build_attn_metadata_selects_state_by_prefill(
     assert common.is_prefilling.tolist() == [any_prefilling, False]
     torch.testing.assert_close(common.seq_lens_cpu, bounds[:2])
     assert common.positions.shape == (graph_tokens,)
-    assert common.positions.data_ptr() == speculator.input_buffers.positions.data_ptr()
+    assert common.positions.data_ptr() == buffers.positions.data_ptr()
 
 
-def test_propose_clears_stale_metadata_before_parent(speculator):
-    """A new proposal clears the previous batch's cache without rebinding the builder."""
-    speculator.draft_graph_replay_metadata = {"previous": object()}
+def test_propose_clears_stale_metadata_before_parent():
+    """A new proposal clears the previous batch's cache before delegation."""
+    speculator = _make_speculator(draft_graph_replay_metadata={"previous": object()})
     batch, result = object(), object()
     original = upstream.build_attn_metadata
 

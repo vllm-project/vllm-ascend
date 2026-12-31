@@ -23,7 +23,6 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
-from tests.ut.worker.draft_metadata_utils import draft_config
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.ascend_forward_context import get_mrv2_draft_routing_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
@@ -39,7 +38,6 @@ from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
-from vllm_ascend.worker.v2.spec_decode.target_dependent_ar import speculator as ar_module
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
     gather,
@@ -898,21 +896,19 @@ def test_set_attn_detects_architecture():
     "verification_width,supports_update",
     [(0, True), (1, False), (3, False), (3, True)],
 )
-def test_capture_respects_target_verification(monkeypatch, verification_width, supports_update):
+def test_capture_respects_target_verification(verification_width, supports_update):
     """Only a draft metadata build inside capture may rebind the upstream builder."""
-    config = draft_config(monkeypatch, steps=1 if verification_width == 1 else 3)
-    config.num_spec_tokens_for_verification = verification_width
-    monkeypatch.setattr(AscendTargetDependentARSpeculator, "_create_draft_vllm_config", lambda self: self.vllm_config)
-    monkeypatch.setattr(
-        ar_module, "get_ascend_config", lambda: SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
-    )
-    speculator = AscendTargetDependentARSpeculator(config, torch.device("cpu"))
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.vllm_config = SimpleNamespace(num_spec_tokens_for_verification=verification_width)
     speculator.supports_decode_metadata_update = supports_update
-    speculator.last_token_indices.fill_(7)
-    speculator.idx_mapping.fill_(1)
+    speculator.max_num_reqs = 2
+    speculator.last_token_indices = torch.ones(2, dtype=torch.int64)
+    speculator.idx_mapping = torch.ones(2, dtype=torch.int32)
     speculator.model = object()
     speculator.model_state = object()
     speculator.target_input_buffers = object()
+    speculator.input_buffers = object()
+    speculator.pcp_manager = None
     speculator.block_tables = object()
     speculator.target_attn_groups = []
     speculator.attn_groups = []

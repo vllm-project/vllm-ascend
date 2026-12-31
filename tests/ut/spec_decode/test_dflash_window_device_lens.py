@@ -17,18 +17,16 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode import speculator as upstream
-from vllm.v1.worker.gpu.spec_decode.dflash import speculator as upstream_dflash
-from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.worker.v2.spec_decode.dflash.speculator as dflash_speculator_module
-from tests.ut.worker.draft_metadata_utils import draft_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.mla_cp import AscendMlaDCPImpl
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
@@ -59,7 +57,9 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
     full.sliding_window = None
     layers["full"] = SimpleNamespace(impl=full, get_attn_backend=lambda: AscendMLABackend)
 
-    spec = _spec(monkeypatch, [0])
+    spec = _spec([0])
+    spec.context_kv_only = False
+    spec.device = torch.device("cpu")
     spec.max_num_tokens = 8
     spec.draft_kv_cache_group_ids = [0]
     spec.draft_attn_layer_names = set(layers)
@@ -95,25 +95,21 @@ def test_windowed_mla_draft_layers(monkeypatch, impl_cls, causal, provider, erro
         assert spec._windowed_flashmla_builders == ((states["window"],) if band else ())
 
 
-def _spec(monkeypatch, lengths):
-    config = draft_config(monkeypatch, steps=7)
-    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    config.model_config.max_model_len = 4096
-    config.scheduler_config.max_num_batched_tokens = 64
-    draft = config.speculative_config
-    draft.method = "dflash"
-    draft.prefill_context_kv_only = False
-    draft.speculator_config = MagicMock(spec=DFlashSpeculatorConfig, sample_from_anchor=False, num_query_tokens=8)
-    draft.draft_model_config.dtype = torch.float32
-    draft.draft_model_config.hf_config = SimpleNamespace()
-    monkeypatch.setattr(upstream_dflash, "get_parallel_drafting_token_id", lambda _: 0)
-    monkeypatch.setattr(upstream_dflash, "get_eagle3_aux_layers_from_config", lambda _: None)
-    monkeypatch.setattr("vllm.model_executor.models.qwen3_dflash.dflash_has_any_non_causal", lambda _: True)
-    spec = AscendDFlashSpeculator(config, torch.device("cpu"))
+def _spec(lengths):
+    spec = AscendDFlashSpeculator.__new__(AscendDFlashSpeculator)
     spec.attn_architecture = "MLA"
     spec.use_flashmla = False
     spec.attn_backends = {"draft.0": AscendMLABackend}
-    spec.input_buffers.seq_lens = torch.tensor(lengths, dtype=torch.int32)
+    spec.input_buffers = SimpleNamespace(
+        seq_lens=torch.tensor(lengths, dtype=torch.int32),
+        positions=torch.zeros(64),
+    )
+    spec.input_batch = SimpleNamespace(num_reqs=2)
+    spec.draft_is_prefilling = torch.zeros(8, dtype=torch.bool)
+    spec.num_query_per_req = 8
+    spec.arange_np = np.arange(65, dtype=np.int32)
+    spec._group_causal = True
+    spec.vllm_config = SimpleNamespace(parallel_config=object())
     return spec
 
 
@@ -128,7 +124,7 @@ def _capture_factory(monkeypatch, supplied):
 
 def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
     monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
-    spec = _spec(monkeypatch, [1034, 1040, 7, 9])
+    spec = _spec([1034, 1040, 7, 9])
     supplied: list[dict[str, Any]] = []
     _capture_factory(monkeypatch, supplied)
     upper_bound = torch.tensor([1040, 1048], dtype=torch.int32)
@@ -168,7 +164,7 @@ def test_mla_draft_eager_and_acl_get_exact_lengths(monkeypatch):
 
 
 def test_full_proposal_builds_current_metadata(monkeypatch):
-    spec = _spec(monkeypatch, [1034, 1040, 0, 0])
+    spec = _spec([1034, 1040, 0, 0])
     built = {"draft.0": SimpleNamespace(decode=SimpleNamespace(actual_seq_lengths_q=[]))}
     calls = []
 
@@ -212,10 +208,13 @@ def test_full_proposal_builds_current_metadata(monkeypatch):
 def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
     # Only four queries of request 0 fit. Request 1 has room for all eight.
     num_rows = 3 if mode == CUDAGraphMode.FULL else 2
-    spec = _spec(monkeypatch, [4096, 2048, 0][:num_rows])
+    spec = _spec([4096, 2048, 0][:num_rows])
     original = upstream.build_attn_metadata
     spec._windowed_fia_layers = ("window",)
     spec.attn_backends = dict.fromkeys(("window", "full"), AscendMLABackend)
+    monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
+    spec.draft_max_seq_len = 4096
+    spec.num_speculative_steps = 7
     spec.sample_pos = torch.tensor([*range(4093, 4100), *range(2041, 2048)])
     positions = torch.tensor([*range(4092, 4100), *range(2040, 2048)] + [0] * (8 * num_rows - 16)).clamp_max(4095)
     spec.input_buffers.positions = positions
@@ -305,7 +304,7 @@ def test_window_at_model_limit_preserves_valid_draft_rows(monkeypatch, mode):
 
 @pytest.mark.parametrize("a3_sink", [False, True], ids=["a5", "a3"])
 def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink):
-    spec = _spec(monkeypatch, [4096, 4096, 2048, 0])
+    spec = _spec([4096, 4096, 2048, 0])
     original = upstream.build_attn_metadata
     spec.use_flashmla = not a3_sink
     spec.use_a3_mla_sink = a3_sink
@@ -320,7 +319,10 @@ def test_flashmla_window_supplies_unclipped_first_positions(monkeypatch, a3_sink
         bounds.pop()
 
     spec._windowed_flashmla_builders = (SimpleNamespace(limit_query_positions=limit_query_positions),)
+    spec.num_speculative_steps = 7
+    spec.sample_pos = torch.zeros(28, dtype=torch.int64)
     spec.sample_pos[::7] = torch.tensor([4093, 4097, 2041, 0])
+    monkeypatch.setattr(AscendDFlashSpeculator, "max_model_len", 4096, raising=False)
     monkeypatch.setattr(AscendDFlashSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
     supplied: list[dict[str, Any]] = []
     _capture_factory(monkeypatch, supplied)
