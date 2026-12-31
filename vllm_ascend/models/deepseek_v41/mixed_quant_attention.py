@@ -294,6 +294,20 @@ def qsmla(
         raise RuntimeError(f"A5 MLA plan c{ratio} was not prepared by the metadata builder")
     else:
         task_metadata = metadata.swa.smla_metadata
+    plan_lengths = getattr(metadata.swa, "a5_smla_plan_lengths", None)
+    if explicit_contract and plan_lengths is not None and ratio in plan_lengths:
+        # The plan's task geometry is computed from these lengths while the
+        # reader bounds each row by the lengths passed here. Give the reader the
+        # plan's lengths instead of recounting the index list: a shorter
+        # recounted row would leave offsets for a planned candidate tile
+        # uninitialized. Unused index lanes are already clamped to slot 0.
+        # TODO: Remove once metadata preparation receives the final per-row
+        # candidate counts instead of predicting them from positions and
+        # sequence lengths.
+        plan_ori, plan_cmp = plan_lengths[ratio]
+        ori_lengths = plan_ori[: q.shape[0]]
+        if has_cmp:
+            cmp_lengths = plan_cmp[: q.shape[0]]
     wait_for_device_metadata(DeviceMetadataStage.ATTENTION, id(task_metadata))
     attention_kwargs = dict(
         ori_kv=ori_kv,

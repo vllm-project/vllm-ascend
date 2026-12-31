@@ -222,6 +222,10 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    # Per-row (ori, cmp) lengths each A5 SMLA plan was built from. The reader
+    # must receive exactly these lengths so every planned candidate tile has
+    # initialized offsets even when a row's selected index list is shorter.
+    a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -1957,6 +1961,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             ):
                 raise ValueError("A5 shared MLA planning requires candidate coverage >= index_topk")
             req.a5_smla_plans = {}
+            req.a5_smla_plan_lengths = {}
             # Noncausal/replay masks may differ even at equal Q shapes.
             mask_key = (
                 id(req.ori_topk_length)
@@ -1969,9 +1974,14 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             visible_submission = None
             for plan_ratio in ratios:
                 plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
+                lengths_key = f"{plan_key}:lengths"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
+                    shared_lengths = self.common_v41_smla_metadata.get(lengths_key)
+                    if shared_lengths is None:
+                        raise RuntimeError(f"A5 MLA plan {plan_key} was published without its lengths")
                     req.a5_smla_plans[plan_ratio] = shared_plan
+                    req.a5_smla_plan_lengths[plan_ratio] = shared_lengths
                     continue
                 if plan_ratio not in self._a5_smla_plans:
                     self._a5_smla_plans[plan_ratio] = (
@@ -1982,7 +1992,10 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         torch.empty_like(self._a5_smla_length_rows),
                     )
                 plan_buffer = self._a5_smla_plans[plan_ratio]
-                plan_ori, plan_cmp = self._a5_smla_plan_lengths[plan_ratio]
+                plan_lengths = self._a5_smla_plan_lengths[plan_ratio]
+                self.common_v41_smla_metadata[lengths_key] = plan_lengths
+                req.a5_smla_plan_lengths[plan_ratio] = plan_lengths
+                plan_ori, plan_cmp = plan_lengths
 
                 def build_a5_smla_metadata(
                     plan_ratio=plan_ratio,
@@ -1993,13 +2006,15 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                     nonlocal visible, visible_submission
                     if metadata_tokens == 0 or req.num_reqs == 0 or (quant_mode != 1 and req.positions is None):
                         plan_buffer.zero_()
+                        plan_ori.zero_()
+                        plan_cmp.zero_()
                         return
                     positions = req.positions
                     ori = plan_ori[:metadata_tokens]
                     cmp = plan_cmp[:metadata_tokens]
                     if req.ori_topk_length is not None:
                         lengths = req.ori_topk_length[:metadata_tokens]
-                        ori[: lengths.shape[0]].copy_(lengths.reshape(-1, 1))
+                        ori[: lengths.shape[0]].copy_(lengths.clamp(0, ori_topk).reshape(-1, 1))
                         # Full draft graphs can contain rows beyond the live mask.
                         if lengths.shape[0] < metadata_tokens:
                             ori[lengths.shape[0] :].zero_()

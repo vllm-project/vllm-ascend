@@ -91,5 +91,15 @@ def test_replay_plans_follow_visibility_not_physical_cache_group(
         assert value.smla_metadata is value.a5_smla_plans.get(0)
     for ratio in plan_ratios:
         assert (results[0].a5_smla_plans[ratio] is results[1].a5_smla_plans[ratio]) == share_plan
+    for value in results:
+        assert tuple(value.a5_smla_plan_lengths) == plan_ratios
+        for pair in value.a5_smla_plan_lengths.values():
+            assert len(pair) == 2
+    for ratio in plan_ratios:
+        shared_lengths = all(
+            first is second
+            for first, second in zip(results[0].a5_smla_plan_lengths[ratio], results[1].a5_smla_plan_lengths[ratio])
+        )
+        assert shared_lengths == share_plan
     if not different_floor:
         torch.testing.assert_close(results[0].ori_topk_length, results[1].ori_topk_length)
