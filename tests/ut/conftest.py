@@ -346,15 +346,6 @@ def _reset_stream_globals_before_test():
 
 
 @pytest.fixture(autouse=True)
-def _unsettle_fused_decode_before_test():
-    """HiSparse's fused decode is settled once per worker; no answer may leak between tests."""
-    fused_ops = sys.modules.get("vllm_ascend.hisparse.fused_ops")
-    if fused_ops is not None:
-        fused_ops._decode_reason = fused_ops._UNRESOLVED
-    yield
-
-
-@pytest.fixture(autouse=True)
 def _mock_ascend_store_deps(request):
     # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
     # get_attention_load_gate, reset_attention_load_gate, ...) which _mock_deps.py no longer

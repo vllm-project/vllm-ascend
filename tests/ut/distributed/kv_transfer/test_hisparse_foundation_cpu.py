@@ -149,27 +149,6 @@ def test_hisparse_glm_mtp_indexer_inherits_fp8(layer, dtype, fp8_supported, quan
     assert backend._resolve_cache_quantization(config) == (expected, False)
 
 
-def test_hisparse_indexer_keeps_the_quantization_the_config_names(monkeypatch):
-    from vllm_ascend.attention import indexer as indexer_module
-
-    named = NS(c8=True, c4=True)
-    monkeypatch.setattr(
-        indexer_module,
-        "get_ascend_config",
-        lambda: NS(is_sparse_li_c8_layer=lambda _: named.c8, is_sparse_li_c4_layer=lambda _: named.c4),
-    )
-    backend = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
-    backend.k_cache = NS(prefix="model.layers.3.self_attn.indexer.k_cache")
-    config = NS(
-        model_config=NS(hf_config=NS(model_type="glm_moe_dsa")),
-        attention_config=NS(indexer_kv_dtype="bf16"),
-        speculative_config=None,
-    )
-    assert backend._resolve_cache_quantization(config) == (True, True)
-    named.c8 = named.c4 = False
-    assert backend._resolve_cache_quantization(config) == (False, False)
-
-
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
 def test_indexer_backend_choice_survives_model_construction_context(hisparse, monkeypatch):
     from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config

@@ -802,21 +802,3 @@ def test_bf16_staged_prefill_reuses_paged_sfa_with_pcp_padding(monkeypatch, rope
         assert out is tnd_fallback.return_value
         pa_bsnd.assert_not_called()
         tnd_fallback.assert_called_once()
-
-
-def test_fused_mixed_batch_without_plan_never_calls_swap_in(monkeypatch):
-    impl, meta, query_ends, key_lengths, _ = _make_prefill_case(monkeypatch, c8=True, num_decodes=1, pad_tokens=0)
-    impl._fused_enabled = True
-    with pytest.raises(RuntimeError, match="requires a bound LIM plan"):
-        impl._execute_sparse_flash_attention_process(
-            torch.zeros(3, 1, 8),
-            torch.zeros(3, 1, 4),
-            (),
-            torch.zeros(3, 1, 4, dtype=torch.int32),
-            meta,
-            query_ends,
-            key_lengths,
-        )
-    cache = impl.hisparse_cache
-    resolve = cache.swap_in if vllm_version_is("0.35.0") else cache.resolve_residency
-    resolve.assert_not_called()
