@@ -1,3 +1,4 @@
+import struct
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -81,6 +82,23 @@ class TestHCLLLibrary(TestBase):
         fake_path = "/definitely/not/exist/libhccl.so"
         with self.assertRaises(OSError):
             HCCLLibrary(fake_path)
+
+    def test_comm_buffer_config(self):
+        lib = HCCLLibrary.__new__(HCCLLibrary)
+        lib.lib = MagicMock()
+        default = MagicMock(return_value=0)
+        lib._funcs = {"HcclCommInitRootInfo": default}
+        init = lib.lib.HcclCommInitRootInfoConfig
+        init.return_value = 0
+        lib.lib.HcclGetCommConfigCapability.return_value = 12
+        lib.hcclCommInitRank(2, hcclUniqueId(), 0, buffer_mib=8)
+        config = init.call_args.args[3]
+        self.assertEqual(struct.unpack_from("@NIIQII", config), (300, 0xF0F0F0F0, 5, 0, 8, 0xFFFFFFFF))
+        default.assert_not_called()
+
+        del lib.lib.HcclCommInitRootInfoConfig
+        lib.hcclCommInitRank(2, hcclUniqueId(), 0, buffer_mib=8)
+        default.assert_called_once()
 
     def test_hccl_check(self):
         lib = HCCLLibrary.__new__(HCCLLibrary)

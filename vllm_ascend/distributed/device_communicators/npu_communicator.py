@@ -239,7 +239,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
     def init_stream_all_reduce(self, hidden_size: int) -> None:
         if self._stream_comm is not None or self.quantized_ar is not None or self.world_size == 1:
             return
-        comm = PyHcclCommunicator(self.cpu_group, self.device)
+        comm = PyHcclCommunicator(self.cpu_group, self.device, buffer_mib=8)
         if comm.disabled:
             raise RuntimeError("Stream all-reduce requires HCCL")
         self._stream_hidden_size = hidden_size
@@ -265,9 +265,9 @@ class NPUCommunicator(DeviceCommunicatorBase):
             self._stream_comm is not None
             and _decode_capture.get()
             and input_.dtype == torch.float16
-            and input_.ndim == 2
-            and 0 < input_.shape[0] <= 128
-            and input_.shape[1] == self._stream_hidden_size
+            and (input_.ndim == 2 or (input_.ndim == 3 and input_.shape[0] == 1))
+            and 0 < input_.shape[-2] <= 128
+            and input_.shape[-1] == self._stream_hidden_size
             and input_.is_contiguous()
             and torch.npu.is_current_stream_capturing()
         ):

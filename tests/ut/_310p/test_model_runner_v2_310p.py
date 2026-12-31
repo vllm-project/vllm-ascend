@@ -977,7 +977,7 @@ def test_stream_reduce_lifetime(stream_tp):
     comm.quantized_ar = None
     comm.init_stream_all_reduce(16)
     comm.init_stream_all_reduce(16)
-    factory.assert_called_once_with(comm.cpu_group, 0)
+    factory.assert_called_once_with(comm.cpu_group, 0, buffer_mib=8)
     factory.return_value.close.side_effect = RuntimeError("device unavailable")
     comm.destroy()
     comm.destroy()
@@ -985,14 +985,15 @@ def test_stream_reduce_lifetime(stream_tp):
     assert comm._stream_comm is None
 
 
+@pytest.mark.parametrize("shape", [(128, 16), (1, 128, 16)])
 @pytest.mark.parametrize("inplace", [False, True])
-def test_stream_reduce_only_during_decoder_capture(stream_tp, monkeypatch, inplace):
+def test_stream_reduce_only_during_decoder_capture(stream_tp, monkeypatch, inplace, shape):
     comm, factory = stream_tp
     comm.init_stream_all_reduce(16)
     manager = object.__new__(model_runner_module.ModelAclGraphManager310)
     manager.vllm_config = SimpleNamespace(speculative_config=None)
     manager.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    x = torch.ones(128, 16, dtype=torch.float16)
+    x = torch.ones(shape, dtype=torch.float16)
     stream = object()
     monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
     reduce = factory.return_value.all_reduce
@@ -1014,7 +1015,16 @@ def test_stream_reduce_fallback(stream_tp, monkeypatch):
     comm.init_stream_all_reduce(16)
     x = torch.ones(1, 16, dtype=torch.float16)
     with npu_communicator.decode_capture_scope():
-        for other in (x[:0], x.expand(129, 16).contiguous(), x[0], x.float(), x[:, :8], x.T.expand(16, 16)):
+        for other in (
+            x[:0],
+            x.expand(129, 16).contiguous(),
+            x[0],
+            x.float(),
+            x[:, :8],
+            x.T.expand(16, 16),
+            x.repeat(2, 1, 1),
+            x.repeat(1, 129, 1),
+        ):
             comm.all_reduce(other)
         monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
         comm.all_reduce(x)

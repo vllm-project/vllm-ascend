@@ -52,6 +52,8 @@ class PyHcclCommunicator:
         group: ProcessGroup | StatelessProcessGroup,
         device: int | str | torch.device,
         library_path: str | None = None,
+        *,
+        buffer_mib: int | None = None,
     ):
         """
         Args:
@@ -61,6 +63,7 @@ class PyHcclCommunicator:
                 it will be bind to f"npu:{local_rank}".
             library_path: the path to the HCCL library. If None, it will
                 use the default library path.
+            buffer_mib: optional per-communicator HCCL buffer size in MiB.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -130,7 +133,7 @@ class PyHcclCommunicator:
         # `torch.npu.device` is a context manager that changes the
         # current npu device to the specified one
         with torch.npu.device(device):
-            self.comm: hcclComm_t = self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank)
+            self.comm: hcclComm_t = self.hccl.hcclCommInitRank(self.world_size, self.unique_id, self.rank, buffer_mib)
 
             try:
                 stream = torch.npu.current_stream()
