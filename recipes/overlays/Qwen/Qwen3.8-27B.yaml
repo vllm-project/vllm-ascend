@@ -991,7 +991,7 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     export VLLM_USE_MODELSCOPE=true
-    export ASCEND_RT_VISIBLE_DEVICES=4,5
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
     export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
     vllm serve Eco-Tech/Qwen3.8-27B-w8a8c8 \
       --served-model-name qwen3.8 \
