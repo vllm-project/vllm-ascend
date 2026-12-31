@@ -3,6 +3,8 @@ import math
 from dataclasses import replace
 from typing import Any
 
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic.dataclasses import rebuild_dataclass
 from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
@@ -182,11 +184,77 @@ def _normalize_deepseek_dspark_draft(draft_model_config) -> None:
     draft_model_config._architecture = architecture
 
 
+def _validate_suffix_cascade_config(self) -> None:
+    """Validate suffix -> draft-model cascade fields (backport of vllm#76995)."""
+    from vllm.v1.worker.gpu.spec_decode.speculator_config import DraftModelSpeculatorConfig
+
+    min_match = getattr(self, "suffix_cascade_min_match", 0)
+    min_valid = getattr(self, "suffix_cascade_min_valid", 4)
+    neural_tokens = getattr(self, "suffix_cascade_neural_tokens", None)
+
+    if min_match < 0:
+        raise ValueError(f"suffix_cascade_min_match must be >= 0, got {min_match}.")
+    if min_valid < 1:
+        raise ValueError(f"suffix_cascade_min_valid must be >= 1, got {min_valid}.")
+    if min_match == 0:
+        if neural_tokens is not None:
+            raise ValueError("suffix_cascade_neural_tokens requires suffix_cascade_min_match > 0.")
+        return
+
+    config_cls = type(self.speculator_config)
+    if not issubclass(config_cls, DraftModelSpeculatorConfig):
+        raise ValueError(
+            "suffix_cascade_min_match > 0 requires a draft-model speculative method "
+            f"(e.g. 'dflash', 'eagle', 'eagle3', 'mtp', 'draft_model'), got method={self.method!r}."
+        )
+    if getattr(self, "draft_early_exit", False):
+        raise ValueError("suffix_cascade_min_match > 0 is not supported with draft_early_exit.")
+    if self.suffix_decoding_max_tree_depth < 1:
+        raise ValueError(f"suffix_decoding_max_tree_depth must be >= 1, got {self.suffix_decoding_max_tree_depth}.")
+    if min_match > self.suffix_decoding_max_tree_depth:
+        raise ValueError(
+            f"suffix_cascade_min_match ({min_match}) must be <= "
+            f"suffix_decoding_max_tree_depth ({self.suffix_decoding_max_tree_depth})."
+        )
+    if self.num_speculative_tokens is not None and min_valid > self.num_speculative_tokens:
+        raise ValueError(
+            f"suffix_cascade_min_valid ({min_valid}) must be <= num_speculative_tokens ({self.num_speculative_tokens})."
+        )
+    if not (0 <= self.suffix_decoding_corpus_tokens < (1 << 31)):
+        raise ValueError(
+            f"suffix_decoding_corpus_tokens must be in [0, 2^31), got {self.suffix_decoding_corpus_tokens}."
+        )
+    if self.suffix_decoding_max_cached_requests < 0:
+        raise ValueError(
+            f"suffix_decoding_max_cached_requests must be >= 0, got {self.suffix_decoding_max_cached_requests}."
+        )
+
+    if neural_tokens is None and self.num_speculative_tokens is not None:
+        draft_cfg = getattr(self, "draft_model_config", None)
+        hf_cfg = getattr(draft_cfg, "hf_config", None)
+        dflash_cfg = getattr(hf_cfg, "dflash_config", None)
+        if isinstance(dflash_cfg, dict):
+            block_size = dflash_cfg.get("block_size")
+            if isinstance(block_size, int) and block_size > 1 and self.num_speculative_tokens > block_size - 1:
+                self.suffix_cascade_neural_tokens = block_size - 1
+                neural_tokens = self.suffix_cascade_neural_tokens
+
+    if neural_tokens is not None:
+        if neural_tokens < 1 or (
+            self.num_speculative_tokens is not None and neural_tokens > self.num_speculative_tokens
+        ):
+            raise ValueError(
+                f"suffix_cascade_neural_tokens ({neural_tokens}) must be in [1, {self.num_speculative_tokens}]."
+            )
+
+
 def _dspark_post_init(self):
     _orig_post_init(self)
     if self.use_dspark():
         _normalize_deepseek_dspark_draft(getattr(self, "draft_model_config", None))
         _normalize_glm_mla_dspark(self)
+    if _INSTALL_SUFFIX_CASCADE_SHIM:
+        _validate_suffix_cascade_config(self)
 
 
 def _normalize_glm_mla_dspark(self):
@@ -282,6 +350,96 @@ def _install_draft_aux_hidden_state_forwarding() -> None:
 
     setattr(_ascend_select_draft_hf_overrides, _SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK, True)
     SpeculativeConfig._select_draft_hf_overrides = staticmethod(_ascend_select_draft_hf_overrides)
+
+
+_INSTALL_SUFFIX_CASCADE_SHIM = "suffix_cascade_min_match" not in getattr(SpeculativeConfig, "__dataclass_fields__", {})
+
+
+def _install_suffix_cascade_config_shim() -> None:
+    """Backport vllm#76995 config fields & hooks on pre-#76995 vLLM builds.
+
+    Automatically skipped once upstream SpeculativeConfig defines
+    ``suffix_cascade_min_match``.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.suffix.config import SuffixSpeculatorConfig
+
+    SpeculativeConfig.__annotations__["suffix_cascade_min_match"] = int
+    SpeculativeConfig.suffix_cascade_min_match = 0  # type: ignore[attr-defined]
+    SpeculativeConfig.__annotations__["suffix_cascade_min_valid"] = int
+    SpeculativeConfig.suffix_cascade_min_valid = 4  # type: ignore[attr-defined]
+    SpeculativeConfig.__annotations__["suffix_cascade_neural_tokens"] = int | None
+    SpeculativeConfig.suffix_cascade_neural_tokens = None  # type: ignore[attr-defined]
+    pydantic_dataclass(SpeculativeConfig)
+    rebuild_dataclass(SpeculativeConfig, force=True)
+
+    orig_compile_factors = SpeculativeConfig.compile_factors
+
+    def _compile_factors_with_suffix_cascade(self):
+        factors = orig_compile_factors(self)
+        for key in (
+            "suffix_cascade_min_match",
+            "suffix_cascade_min_valid",
+            "suffix_cascade_neural_tokens",
+        ):
+            factors.pop(key, None)
+        return factors
+
+    SpeculativeConfig.compile_factors = _compile_factors_with_suffix_cascade  # type: ignore[method-assign]
+
+    orig_speculator_config = SpeculativeConfig.speculator_config.fget
+
+    @property  # type: ignore[misc]
+    def _speculator_config_with_suffix_cascade(self):
+        cfg = orig_speculator_config(self)
+        if getattr(self, "suffix_cascade_min_match", 0) > 0:
+            cfg.prefer_dense_token_history = True
+        return cfg
+
+    SpeculativeConfig.speculator_config = _speculator_config_with_suffix_cascade  # type: ignore[assignment]
+
+    @property  # type: ignore[misc]
+    def _dflash_num_query_tokens(self) -> int:
+        k = self.num_speculative_tokens
+        if (
+            getattr(self.spec_config, "suffix_cascade_min_match", 0) > 0
+            and getattr(self.spec_config, "suffix_cascade_neural_tokens", None) is not None
+        ):
+            k = self.spec_config.suffix_cascade_neural_tokens
+        return k + (0 if self.sample_from_anchor else 1)
+
+    @property  # type: ignore[misc]
+    def _dflash_num_lookahead_tokens(self) -> int:
+        if not self.num_scheduled_spec_tokens:
+            return 0
+        return max(self.num_speculative_tokens, self.num_query_tokens)
+
+    def _dflash_max_num_draft_seqs(self, max_num_batched_tokens: int) -> int | None:
+        num_queries = self.num_query_tokens if self.num_scheduled_spec_tokens else 0
+        return max_num_batched_tokens // num_queries if num_queries else None
+
+    DFlashSpeculatorConfig.num_query_tokens = _dflash_num_query_tokens  # type: ignore[assignment]
+    DFlashSpeculatorConfig.num_lookahead_tokens = _dflash_num_lookahead_tokens  # type: ignore[assignment]
+    DFlashSpeculatorConfig.max_num_draft_seqs = _dflash_max_num_draft_seqs  # type: ignore[method-assign]
+
+    orig_suffix_configure = SuffixSpeculatorConfig.configure
+
+    @classmethod  # type: ignore[misc]
+    def _suffix_configure_with_cascade_hint(cls, spec):
+        if spec.model is not None and spec.model != cls.base_method:
+            raise ValueError(
+                "method='suffix' does not accept a draft model directly. "
+                "To cascade GPU suffix decoding ahead of a draft model, set method to the "
+                "draft-model method (e.g. 'dflash', 'eagle3', 'mtp', 'draft_model') "
+                "together with `model` and `suffix_cascade_min_match > 0`."
+            )
+        return orig_suffix_configure.__func__(cls, spec)
+
+    SuffixSpeculatorConfig.configure = _suffix_configure_with_cascade_hint  # type: ignore[method-assign]
+
+
+if _INSTALL_SUFFIX_CASCADE_SHIM:
+    _install_suffix_cascade_config_shim()
 
 
 if vllm_version_is("0.36.0"):

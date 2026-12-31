@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Draft selection and adaptive confidence for MRV2 suffix decoding.
 
-Adapted from vLLM #60339, merge 190df0b90007eead441d97d3abf6270f84f2c63e.
+Adapted from vLLM #60339 (merge 190df0b90007eead441d97d3abf6270f84f2c63e)
+and vLLM #76995 (suffix -> draft-model cascade match_len output).
 """
+
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -13,6 +17,23 @@ from vllm_ascend.ops.triton.spec_decode.suffix_observe import _len_bucket
 
 # A5 cannot lower the corpus boolean gather with a single internal draft lane.
 _MIN_VOTING_WIDTH = 2
+
+# Pre-#76995 upstream SuffixSpeculator.propose calls _suffix_finalize_kernel
+# without match_len_ptr. AscendSuffixSpeculator binds its match_len buffer here
+# so launch_suffix_finalize populates it without duplicating propose().
+_ACTIVE_MATCH_LEN_OUT: ContextVar[torch.Tensor | None] = ContextVar(
+    "_ACTIVE_MATCH_LEN_OUT",
+    default=None,
+)
+
+
+@contextmanager
+def capture_suffix_match_len(match_len: torch.Tensor):
+    token = _ACTIVE_MATCH_LEN_OUT.set(match_len)
+    try:
+        yield
+    finally:
+        _ACTIVE_MATCH_LEN_OUT.reset(token)
 
 
 @triton.jit
@@ -32,6 +53,7 @@ def _suffix_finalize_kernel(
     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
     drafts_ptr,  # *int64  [B, K]  (output)
     num_valid_ptr,  # *int32  [B]  (output)
+    match_len_ptr,  # *int32  [B]  (output; dummy when WRITE_MATCH_LEN is False)
     stats_ptr,  # *int64  [18, K, 2]  (accepted, observed)
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
     last_valid_ptr,  # *int32  [max_num_reqs]  (output)
@@ -46,6 +68,7 @@ def _suffix_finalize_kernel(
     K: tl.constexpr,
     K_PO2: tl.constexpr,
     NB_PO2: tl.constexpr,
+    WRITE_MATCH_LEN: tl.constexpr,
 ):
     NUM_LEN_BUCKETS = 9  # Six exact-length and three coarse buckets, matching upstream.
     STAT_FIELDS = 2  # Statistics entries contain (accepted, observed).
@@ -107,6 +130,8 @@ def _suffix_finalize_kernel(
     out = tl.where(draft_ok, draft, last_tok)
     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_mask)
     tl.store(num_valid_ptr + b, num_valid)
+    if WRITE_MATCH_LEN:
+        tl.store(match_len_ptr + b, tl.where(num_sampled > 0, match_len, 0).to(tl.int32))
 
     if ADAPTIVE:
         # Filler slots receive zero confidence.
@@ -147,23 +172,81 @@ def launch_suffix_finalize(
     table_ptr: torch.Tensor,
     drafts_ptr: torch.Tensor,
     num_valid_ptr: torch.Tensor,
-    stats_ptr: torch.Tensor,
-    last_bucket_ptr: torch.Tensor,
-    last_valid_ptr: torch.Tensor,
-    conf_ptr: torch.Tensor,
-    HAS_CORPUS: bool,
-    ADAPTIVE: bool,
-    HASH_MUL: int,
-    NUM_BUCKETS: int,
-    SLOTS: int,
-    MAX_DEPTH: int,
-    DEPTH_PO2: int,
-    K: int,
-    K_PO2: int,
-    NB_PO2: int,
+    match_len_ptr: torch.Tensor | None = None,
+    stats_ptr: torch.Tensor | None = None,
+    last_bucket_ptr: torch.Tensor | None = None,
+    last_valid_ptr: torch.Tensor | None = None,
+    conf_ptr: torch.Tensor | None = None,
+    HAS_CORPUS: bool | None = None,
+    ADAPTIVE: bool | None = None,
+    HASH_MUL: int | None = None,
+    NUM_BUCKETS: int | None = None,
+    SLOTS: int | None = None,
+    MAX_DEPTH: int | None = None,
+    DEPTH_PO2: int | None = None,
+    K: int | None = None,
+    K_PO2: int | None = None,
+    NB_PO2: int | None = None,
     **launch_options,
 ) -> None:
-    """Select history/corpus drafts and emit confidence with NPU kernels."""
+    """Select history/corpus drafts and emit confidence with NPU kernels.
+
+    Supports both the 19-argument pre-vllm#76995 ABI (without ``match_len_ptr``)
+    and the 20-argument vllm#76995 ABI (with ``match_len_ptr`` immediately after
+    ``num_valid_ptr``), whether invoked with mixed positional/keyword arguments
+    or fully positionally by the Triton dispatcher.
+    """
+    if NB_PO2 is None and isinstance(conf_ptr, bool):
+        # 29-argument all-positional dispatch from pre-vllm#76995 warmup:
+        # match_len_ptr was omitted so every argument from stats_ptr..NB_PO2
+        # shifted left by one slot.
+        (
+            stats_ptr,
+            last_bucket_ptr,
+            last_valid_ptr,
+            conf_ptr,
+            HAS_CORPUS,
+            ADAPTIVE,
+            HASH_MUL,
+            NUM_BUCKETS,
+            SLOTS,
+            MAX_DEPTH,
+            DEPTH_PO2,
+            K,
+            K_PO2,
+            NB_PO2,
+        ) = (
+            match_len_ptr,
+            stats_ptr,
+            last_bucket_ptr,
+            last_valid_ptr,
+            conf_ptr,
+            HAS_CORPUS,
+            ADAPTIVE,
+            HASH_MUL,
+            NUM_BUCKETS,
+            SLOTS,
+            MAX_DEPTH,
+            DEPTH_PO2,
+            K,
+            K_PO2,
+        )
+        match_len_ptr = _ACTIVE_MATCH_LEN_OUT.get()
+    elif conf_ptr is None:
+        # 19-argument pre-vllm#76995 positional call with constexpr kwargs.
+        conf_ptr = last_valid_ptr
+        last_valid_ptr = last_bucket_ptr
+        last_bucket_ptr = stats_ptr
+        stats_ptr = match_len_ptr
+        match_len_ptr = _ACTIVE_MATCH_LEN_OUT.get()
+    elif match_len_ptr is None:
+        match_len_ptr = _ACTIVE_MATCH_LEN_OUT.get()
+
+    num_reqs = idx_mapping_ptr.shape[0]
+    if num_reqs == 0:
+        return
+
+    write_match_len = match_len_ptr is not None
     launch_options.update(
         HAS_CORPUS=HAS_CORPUS,
         ADAPTIVE=ADAPTIVE,
@@ -175,8 +258,8 @@ def launch_suffix_finalize(
         K=K,
         K_PO2=K_PO2,
         NB_PO2=NB_PO2,
+        WRITE_MATCH_LEN=write_match_len,
     )
-    num_reqs = idx_mapping_ptr.shape[0]
     launch_options["K_PO2"] = max(_MIN_VOTING_WIDTH, triton.next_power_of_2(launch_options["K"]))
     launch_options["DEPTH_PO2"] = triton.next_power_of_2(launch_options["MAX_DEPTH"])
     launch_options["NB_PO2"] = triton.next_power_of_2(num_blocks)
@@ -196,6 +279,7 @@ def launch_suffix_finalize(
         table_ptr,
         drafts_ptr,
         num_valid_ptr,
+        match_len_ptr if write_match_len else num_valid_ptr,
         stats_ptr,
         last_bucket_ptr,
         last_valid_ptr,
