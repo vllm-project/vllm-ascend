@@ -1,0 +1,7 @@
+pr: 3
+entries:
+  - category: feature
+    text: >-
+      AVSG decode now reuses the native HiSparse Resident cache and interleaved
+      Hot pages with stock vLLM Core. Install the matching CANN extension
+      with npu_avsg_match.resident and npu_avsg_copy on the decode nodes.

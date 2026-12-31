@@ -61,7 +61,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 layer_obj = static_forward_context[layer_name]
                 kv_cache = layer_obj.kv_cache
                 if hasattr(layer_obj, "hisparse_block_stride"):
-                    # Indexer attention uses dense kernel IDs; the zeroer receives logical block IDs.
                     kv_cache = hisparse_indexer_transfer_views(kv_cache, layer_obj)
                 layer_dtype = getattr(layer_obj, "kv_cache_dtype", None) or cache_dtype
                 if layer_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:

@@ -9,8 +9,11 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+from importlib.machinery import PathFinder
+from importlib.util import find_spec
 
 import torch
+import torch_npu
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
@@ -456,6 +459,78 @@ class HiSparseNPUOps:
             BLOCK=tile,
             multibuffer=False,
         )
+
+
+def _load_avsg():
+    if not hasattr(torch.ops.custom, "npu_avsg_match"):
+        # custom_ops.__init__ replaces torch_npu's native indexer. Register only the library.
+        pkg = find_spec("custom_ops")
+        lib = pkg and PathFinder.find_spec("custom_ops.custom_ops_lib", pkg.submodule_search_locations)
+        if lib and lib.origin:
+            torch.ops.load_library(lib.origin)
+    match = getattr(torch.ops.custom, "npu_avsg_match", None)
+    if not hasattr(match, "resident") or not hasattr(torch.ops.custom, "npu_avsg_copy"):
+        raise RuntimeError("Install the CANN npu_avsg_match.resident and strided Copy extension")
+    return match.resident
+
+
+class AVSGOps(HiSparseNPUOps):
+    """One Match per index group, one strided Host refill per layer."""
+
+    uses_avsg = True
+
+    def bind(self, handle, status):
+        rt = handle.runtime
+        if rt.kv_dtype != torch.int8 or self.attention_block_stride is None:
+            raise ValueError("AVSG requires packed INT8 C8")
+        page, cap = rt.hot.block_size, rt.region_stride
+        if rt.is_group_leader:
+            g = self.workspace
+            # Core sizes max_union_rows for all speculative queries and rejects undersized pools.
+            k = g.max_topk
+            if not (0 < k <= 2048 and k % 64 == 0 and g.max_union_rows <= 4 * k):
+                raise ValueError("AVSG requires TopK aligned to 64 and <= 2048, MTP0-3")
+            if cap > 8192 or cap & (cap - 1) or cap % k or cap != rt.hot_block_table.size(1) * page:
+                raise ValueError("AVSG requires power-of-two Hot capacity <= 8192, divisible by TopK and page size")
+            g.match = _load_avsg()
+            if status.shape != (rt.max_num_reqs, 2 * cap):
+                raise ValueError("AVSG requires one pair of hash words per logical Hot slot")
+            g.status = status
+        pages = rt.host_cache.view(-1, page, rt.row_width)
+        reg = self.host_mapping
+        storage = torch_npu._C._construct_storage_from_data_pointer(reg.address_of(pages), reg.device, pages.nbytes)
+        self.source = rt.hot.cache.new_empty(0).set_(storage, 0, pages.size(), pages.stride())
+        self.empty_source = self.source[:, :, :0]
+
+    def _resolve(self, group, arguments):
+        page = arguments["source_block_size"]
+        if arguments["valid_counts"] is not None or page != arguments["resident_block_size"]:
+            raise ValueError("AVSG C8 expects one common page size and mapped attention indices")
+        lengths, ends, n = self.decode_lengths
+        group.step = group.match(
+            arguments["hot_block_table"][:n],
+            group.status,
+            arguments["attention_indices"].unsqueeze(1),
+            arguments["source_block_table"][:n],
+            lengths[:n],
+            ends[:n],
+            arguments["global_indices"],
+            arguments["resident_block_table"],
+            arguments["request_state_indices"],
+            arguments["num_valid_rows"],
+            self.attention_block_stride,
+            page,
+        )
+        group.query_end = group.step[0][-1:]
+
+    def hisparse_gather_compact(self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts):
+        torch.ops.custom.npu_avsg_copy(
+            hot_cache[:, :, :0], hot_cache, self.empty_source, self.source, *self.workspace.step
+        )
+
+    def hisparse_invalidate_written_slots(self, *args):
+        # Current writes are Resident. Match discards speculative tags before reuse.
+        pass
 
 
 def gather_resident_rows(source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor) -> None:

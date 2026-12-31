@@ -7,6 +7,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
+from vllm_ascend.device import device_config
 from vllm_ascend.hisparse import host_pool
 
 
@@ -20,7 +21,6 @@ def config():
     from vllm.config import KVTransferConfig
 
     return NS(
-        attention_config=NS(hisparse_config=None),
         kv_transfer_config=KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_both",
@@ -82,6 +82,12 @@ def test_registered_connector_factory_does_not_replace_core_methods(monkeypatch)
     ) == before
 
 
+@pytest.fixture
+def memfabric_device(monkeypatch):
+    monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: device_config.AscendDeviceType.A3)
+
+
+@pytest.mark.usefixtures("memfabric_device")
 @pytest.mark.parametrize("tp_size,rank", [(1, 0), (2, 0), (2, 1)])
 def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     import vllm.distributed as distributed
@@ -95,8 +101,7 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
 
-    def allocate(sizes, *, group, a2_pd, place_pages):
-        assert not a2_pd and not place_pages
+    def allocate(sizes, *, group):
         assert sizes == [64] and group is expected_group
         return region
 
@@ -132,6 +137,7 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
         ("ascendstore_memfabric", 2, False),
     ],
 )
+@pytest.mark.usefixtures("memfabric_device")
 def test_core_pool_plan_selects_memfabric_allocator(
     monkeypatch, config, core_hisparse_backend, connector, tp_size, shared
 ):
@@ -183,8 +189,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
 
-    def allocate_shared(sizes, *, group, a2_pd, place_pages):
-        assert not a2_pd and not place_pages
+    def allocate_shared(sizes, *, group):
         assert shared or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
@@ -242,7 +247,7 @@ def test_memfabric_requires_hisparse_connector(monkeypatch, config):
 
 
 @pytest.mark.usefixtures("core_hisparse_backend")
-def test_external_connector_constructs_own_worker(monkeypatch, config):
+def test_external_connector_constructs_own_worker(monkeypatch):
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorRole
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as core_worker
 
@@ -252,7 +257,7 @@ def test_external_connector_constructs_own_worker(monkeypatch, config):
     monkeypatch.setattr(KVConnectorBase_V1, "__init__", lambda *args: None)
     monkeypatch.setattr(core_worker, "get_hisparse_backend", lambda: object())
     cache_config = NS(hisparse_host_num_blocks=64)
-    connector = HiSparseConnector(config, KVConnectorRole.WORKER, cache_config)
+    connector = HiSparseConnector(NS(), KVConnectorRole.WORKER, cache_config)
     assert type(connector.connector_worker) is AscendHiSparseConnectorWorker
     assert connector.connector_worker.kv_cache_config is cache_config
     assert connector.connector_scheduler is None

@@ -234,8 +234,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
 
 @pytest.mark.parametrize("use_c8", [False, True])
 @pytest.mark.parametrize("is_leader", [False, True])
-@pytest.mark.parametrize("avsg", [False, True])
-def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c8, is_leader, avsg):
+def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c8, is_leader):
     from vllm.v1.worker.utils import customize_attention_spec
 
     from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -253,10 +252,7 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     impl.enable_sparse_sfa_c8 = use_c8
     impl.c8_cache_dtype = torch.int8
     layer = _make_owner(impl, AscendSFABackend)
-    if avsg:
-        impl.avsg_layer = SimpleNamespace(is_group_leader=is_leader)
-    else:
-        layer.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(is_group_leader=is_leader))
+    layer.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(is_group_leader=is_leader))
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=SimpleNamespace()),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v3")),

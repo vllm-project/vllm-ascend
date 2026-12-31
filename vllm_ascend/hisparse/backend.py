@@ -13,6 +13,8 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.hisparse.host_pool import avsg_enabled
+
 if TYPE_CHECKING:
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -104,9 +106,6 @@ class AscendHiSparseBackend(HiSparseBackend):
         finally:
             self._dma_restore.reset(token)
 
-    def direct_hot_handle(self, layer: Any) -> Any:
-        return getattr(getattr(layer, "impl", None), "avsg_layer", None)
-
     def check_available(self) -> None:
         from vllm.config import get_current_vllm_config_or_none
 
@@ -143,7 +142,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         del tensor._hisparse_registration
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
-        from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+        from vllm_ascend.hisparse.cache_ops import AVSGOps, HiSparseNPUOps
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
@@ -181,7 +180,9 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths = prepared[1] if prepared is not None else _allocate_attention_lengths(runtime)
             assert attention_lengths is not None
             attention_lengths[1].fill_(attention_view.shape[0])
-        ops = HiSparseNPUOps(
+        config = getattr(getattr(runtime, "host_pool", None), "vllm_config", None)
+        ops_cls = AVSGOps if avsg_enabled(config) else HiSparseNPUOps
+        ops = ops_cls(
             mapping,
             workspace,
             attention_capacity=attention_capacity,

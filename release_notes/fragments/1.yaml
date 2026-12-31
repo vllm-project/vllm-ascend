@@ -2,6 +2,6 @@ pr: 1
 entries:
   - category: feature
     text: >-
-      On A2, disaggregated decode can use AVSG to gather selected Host KV rows
-      into an HBM hot cache for sparse attention. Install the paired Core patch
-      and AVSG operators, then set attention_config.hisparse_config.enable_avsg=true.
+      On A2 and A3, AVSG can gather selected Host KV rows into native HiSparse
+      Hot pages during disaggregated decode. Install AVSG Match and Copy and
+      set enable_avsg to true in the HiSparse connector's kv_connector_extra_config.

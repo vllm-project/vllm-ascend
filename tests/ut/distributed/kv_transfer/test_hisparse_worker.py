@@ -224,6 +224,7 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
 
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
 
+    from vllm_ascend.hisparse.host_pool import MemFabricSharedHostRegion
     from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
     submit = Mock()
@@ -245,7 +246,7 @@ def test_follower_restores_from_local_device_mapping(monkeypatch, device_base, d
     worker.backend = AscendHiSparseBackend()
     worker.is_host_writer = False
     mapping = NS(host_address=4096, device_ptr=device_base, device=torch.device("cpu"))
-    worker.shared_host_region = NS(base_tensor=NS(_hisparse_registration=mapping))
+    worker.shared_host_region = Mock(spec=MemFabricSharedHostRegion, base_tensor=NS(_hisparse_registration=mapping))
 
     worker._restore_pages([object()])
 

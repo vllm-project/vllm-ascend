@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.config.attention import HiSparseConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnectorScheduler
 from vllm.v1.hisparse import runtime
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
@@ -14,14 +13,11 @@ from vllm_ascend.hisparse import host_pool
 from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
 
-@pytest.mark.parametrize("resident", [False, True])
-def test_scheduler_keeps_host_copies_and_source_ids(resident):
-    if not resident and not hasattr(HiSparseConfig(), "enable_avsg"):
-        pytest.skip("Resident-free scheduling requires the companion AVSG Core patch")
+def test_scheduler_keeps_host_copies_and_source_ids():
     scheduler = HiSparseConnectorScheduler(async_speculative=False)
     coordinator = Mock(spec=HiSparseCoordinator)
     coordinator.host_group_id = 0
-    coordinator.resident_managers = (object(),) if resident else ()
+    coordinator.resident_managers = ()
     coordinator.take_host_block_copies.return_value = (object(),)
     scheduler.bind_coordinator(coordinator)
     scheduler.requests = {"r": SimpleNamespace(num_tokens=12)}
@@ -33,13 +29,17 @@ def test_scheduler_keeps_host_copies_and_source_ids(resident):
     metadata = scheduler.build_connector_meta(output)
     assert metadata.host_block_copies == coordinator.take_host_block_copies.return_value
     assert metadata.source_block_ids == (1, 2, 3)
-    assert coordinator.build_row_mirrors.call_count == int(resident)
-    assert coordinator.take_residency_updates.call_count == int(resident)
 
 
-@pytest.mark.parametrize("sparse_config", [SimpleNamespace(), SimpleNamespace(enable_avsg=False)])
-def test_native_shared_pool_does_not_request_avsg_hugepages(sparse_config):
-    cfg = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=sparse_config), kv_transfer_config=None)
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_shared_pool_uses_avsg_host_policy_only_when_enabled(enabled):
+    extra = {} if enabled is None else {"enable_avsg": enabled}
+    child = {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": extra}
+    cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [child]}
+        )
+    )
     pool = SimpleNamespace(
         backing=None, kv_cache_config=SimpleNamespace(hisparse_shared_host_pool=True), vllm_config=cfg
     )
@@ -55,5 +55,5 @@ def test_native_shared_pool_does_not_request_avsg_hugepages(sparse_config):
         registered = torch.empty(16, dtype=torch.int8)
         manager.return_value.source._hisparse_registration.tensor = registered
         view = runtime.HiSparseHostPool.allocate(pool, 16)
-    manager.assert_called_once_with(16, shared=True, a2_pd=False, place_pages=False)
+    manager.assert_called_once_with(16, shared=True, prefer_memfd=enabled is True)
     assert view.data_ptr() == registered.data_ptr()

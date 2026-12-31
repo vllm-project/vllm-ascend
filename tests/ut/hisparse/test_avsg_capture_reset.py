@@ -1,82 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 from types import SimpleNamespace as NS
-from unittest.mock import patch
 
 import pytest
 import torch
-import torch_npu  # noqa: F401 - registers torch.npu
+import torch_npu
 
-from vllm_ascend.hisparse.avsg import runner
-from vllm_ascend.hisparse.avsg.worker import AVSGConnectorWorker
+from vllm_ascend.hisparse import cache_ops as avsg
+from vllm_ascend.hisparse.worker import AVSGConnectorWorker
 
 
 @pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
 @pytest.mark.parametrize("replay", [False, True], ids=["eager", "graph"])
 def test_capture_reset_survives_small_then_large_batch(replay):
-    size, page = 8, 128
-    states = torch.arange(size, dtype=torch.int32, device="npu")
-    table = states[:, None].contiguous()
-    hot = torch.empty((size, page, 1), dtype=torch.int8, device="npu")
-    handle = runner.DirectLayer(object(), True, size, page, 1, torch.int8)
-    handle.hot = hot
-    handle.hot_block_table = handle.source_block_table = table
-    handle.request_state_indices = states
-    handle.host_pool = NS(registered=NS(_hisparse_registration=None))
-    handle.avsg_host_rows = torch.empty((size * page, 1), dtype=torch.int8)
-    impl = NS(
-        avsg_layer=handle,
-        _attention_hot_pages=lambda *args: None,
-        enable_sparse_sfa_c8=True,
-        preprocess_type=runner.PreprocessType.PROLOG_V3,
-        pcp_enabled=False,
-        topk=1,
-    )
-    config = NS(
-        speculative_config=None,
-        model_config=NS(enforce_eager=True),
-        parallel_config=NS(tensor_parallel_size=1),
-        compilation_config=NS(),
-    )
-    worker = object.__new__(AVSGConnectorWorker)
-    with patch.object(runner, "max_decode_query_len", return_value=1):
-        worker.runtime = runner.configure_direct([handle], [impl], config)
-    worker._group_leaders = [("layer", handle)]
-    observed = []
-    seen = torch.empty_like(states)
-    lengths = {n: torch.full_like(states[:n], 15) for n in (2, 8)}
+    if not hasattr(torch.ops.custom, "npu_avsg_match") and avsg.find_spec("custom_ops") is None:
+        pytest.skip("requires the CANN AVSG decode extension")
+    indexer = torch_npu.npu_quant_lightning_indexer
+    sfa = torch_npu.npu_kv_quant_sparse_flash_attention
+    match = avsg._load_avsg()
+    assert torch_npu.npu_quant_lightning_indexer is indexer
+    assert torch_npu.npu_kv_quant_sparse_flash_attention is sfa
 
-    def match(table, status, selected, *args, **kwargs):
-        seen[: status.size(0)].copy_(status[:, 0])
-        status.fill_(37)
-        return None, None, selected.new_zeros((selected.size(0), 1))
+    size, page, pages, width = 8, 128, 64, 2048
+    states = torch.arange(size, dtype=torch.int32, device="npu")
+    source = torch.arange(size * pages, dtype=torch.int32, device="npu").view(size, pages) + 1
+    hot = source + size * pages
+    hot[7, 0] = 0  # Page 0 remains valid when this request moves to the first batch row.
+    worker = object.__new__(AVSGConnectorWorker)
+    worker.request_state_indices = states
+    worker.status = states.new_full((2, size, 2 * page * pages), -1)
+    group = NS(status=worker.status[1], match=match)
+    ops = avsg.AVSGOps(None, group, attention_block_stride=536)
+    topk = states.new_full((size, width), -1)
+    topk[:, 0] = 0
+    resident = torch.zeros_like(source)
+    selected = torch.empty_like(topk)
+    lengths = torch.full_like(states, 15)
+    ends = states + 1
 
     def step(n):
-        owners = states[:n]
-        meta = NS(num_prefills=0, num_actual_tokens=n, req_id_per_token=owners)
-        runner.run(impl, hot[:n, :1], None, owners.new_zeros((n, 1)), meta, owners + 1, lengths[n])
+        ops.decode_lengths = lengths[:n], ends[:n], n
+        ops._resolve(
+            group,
+            dict(
+                source_block_size=page,
+                resident_block_size=page,
+                valid_counts=None,
+                global_indices=topk[:n],
+                attention_indices=selected[:n],
+                request_state_indices=states,
+                source_block_table=source,
+                hot_block_table=hot,
+                resident_block_table=resident,
+                num_valid_rows=ends[n - 1 : n],
+            ),
+        )
+        return group.step[2].flatten()
 
-    with (
-        patch.object(torch.ops, "load_library"),
-        patch.object(runner, "get_tp_group", return_value=NS(rank_in_group=0, world_size=1)),
-        patch("vllm_ascend.hisparse.avsg.kv.mapped_source", return_value=hot),
-        patch.object(torch.ops.custom, "npu_avsg_match", match, create=True),
-        patch.object(torch.ops.custom, "npu_avsg_copy", create=True),
-    ):
-        graphs = {}
-        if replay:
-            step(8)
-            for n in (8, 2):
-                graphs[n] = torch.npu.NPUGraph()
-                with torch.npu.graph(graphs[n]):
-                    step(n)
+    graphs = {}
+    counts = {}
+    if replay:
+        step(size)
+        for n in (size, 2):
+            graphs[n] = torch.npu.NPUGraph()
+            with torch.npu.graph(graphs[n]):
+                counts[n] = step(n)
+        worker.reset_hot_state()
+
+    observed = []
+    for n, length in ((8, 16), (2, 17), (8, 18)):
+        if length == 17:
             worker.reset_hot_state()
-        for n, length in ((8, 16), (2, 17), (8, 18)):
-            if length == 17:
-                worker.reset_hot_state()
-            lengths[n].fill_(length)
-            if replay:
-                graphs[n].replay()
-            else:
-                step(n)
-            observed.append(seen[:n].tolist())
+        lengths.fill_(length)
+        if replay:
+            graphs[n].replay()
+            misses = counts[n]
+        else:
+            misses = step(n)
+        observed.append(misses.tolist())
+        assert torch.equal(selected[:n, 0], hot[:n, 0] * 536)
+        assert (selected[:n, 1:] == -1).all()
+    assert observed == [[1] * 8, [1] * 2, [0, 0] + [1] * 6]
 
-    assert observed == [[-1] * 8, [-1] * 2, [37, 37] + [-1] * 6]
+    # Keep request 0 and its old pages intact. Each of the next four rows
+    # independently changes a different part of the binding.
+    lengths.add_(1)
+    source[1, 0] += 100
+    hot[2, 0] += 900
+    worker.reset_admissions(
+        NS(scheduled_new_reqs=[NS(req_id=str(i)) for i in (1, 2, 3)]), [str(i) for i in range(size)]
+    )
+    states[4] = -1
+    source[5, -1] += 1  # Extending an unused suffix cannot invalidate a hit.
+    if replay:
+        graphs[size].replay()
+        misses = counts[size]
+    else:
+        misses = step(size)
+    assert misses.tolist() == [0, 1, 1, 1, 0, 0, 0, 0]
+    assert (selected[4] == -1).all()
+    states[4] = 4
+    worker.reset_hot_state(states[4:5])
+    lengths.add_(1)
+    if replay:
+        graphs[size].replay()
+        misses = counts[size]
+    else:
+        misses = step(size)
+    assert misses.tolist() == [0, 0, 0, 0, 1, 0, 0, 0]
+
+    # Batch compaction retains the two high-numbered states and their Hot data.
+    states[:2].copy_(states.new_tensor([7, 5]))
+    source[:2].copy_(source[[7, 5]])
+    hot[:2].copy_(hot[[7, 5]])
+    lengths.add_(1)
+    if replay:
+        graphs[2].replay()
+        misses = counts[2]
+    else:
+        misses = step(2)
+    assert misses.tolist() == [0, 0]
+    assert torch.equal(selected[:2, 0], hot[:2, 0] * 536)
