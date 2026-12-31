@@ -19,7 +19,7 @@ from functools import partial
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
-from vllm.distributed import get_pcp_group
+from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -43,7 +43,7 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba.gdn_prepare import prepare_gdn
-from vllm_ascend.utils import get_mamba_cache_mode, vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 
 _GDN_CHUNK_SIZE = 64
 _GDN_CHUNK32_SIZE = 32
@@ -301,7 +301,7 @@ def _build_non_spec_chunked_prefill_metadata(
     build_device_metadata: bool = True,
 ) -> GDNChunkedPrefillMetadata:
     chunk_indices_chunk64 = prepare_chunk_indices(cu_seqlens_cpu, _GDN_CHUNK_SIZE)
-    head_sharded_pcp = isinstance(builder, AscendGDNPCPMetadataBuilder)
+    head_sharded_pcp = isinstance(builder, (AscendGDNPCPMetadataBuilder, AscendGDNPCPHostMetadataBuilder))
     if build_device_metadata:
         parallel = builder.vllm_config.parallel_config
         head_shards = parallel.tensor_parallel_size
@@ -430,8 +430,6 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         spec_config = vllm_config.speculative_config
         if spec_config is None or not spec_config.enable_adaptive_verification:
             return None
-        if vllm_version_is("0.35.0"):
-            return 1 + spec_config.num_speculative_tokens
         return 1 + vllm_config.num_spec_tokens_for_verification
 
     def __init__(
@@ -538,13 +536,12 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     continue
 
                 config = layer.vllm_config
-                pcp = getattr(layer.out_proj, "pcp_group", None)
+                pcp_group = getattr(layer.out_proj, "pcp_group", None)
+                pcp_size = pcp_group.world_size if pcp_group is not None else 1
                 maximum = max(
                     config.scheduler_config.max_num_batched_tokens,
                     max(getattr(config.compilation_config, "cudagraph_capture_sizes", None) or [], default=0),
                 )
-                if pcp is not None:
-                    maximum *= pcp.world_size
                 dtype = config.model_config.dtype
                 descriptor = GdnPrepareWarmupDescriptor(
                     width=(2 * layer.key_dim + layer.value_dim) // layer.tp_size,
@@ -552,12 +549,23 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                     dim=layer.head_v_dim,
                     dtype=dtype,
                     ba_dtype=getattr(layer.in_proj_ba, "params_dtype", dtype),
-                    max_tokens=maximum,
+                    max_tokens=maximum * pcp_size,
                 )
                 if getattr(layer, "use_packed_gdn", False):
                     from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import register_packed_gdn_prepare_warmup
 
-                    register_packed_gdn_prepare_warmup(descriptor)
+                    pure_pcp = pcp_size > 1 and config.parallel_config.tensor_parallel_size == 1
+                    register_packed_gdn_prepare_warmup(descriptor, pcp=pure_pcp)
+                    if pure_pcp:
+                        from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import GDN_NORM_SCATTER_KERNEL
+
+                        GDN_NORM_SCATTER_KERNEL.register_warmup(
+                            descriptor,
+                            max_logical_rows=maximum,
+                            weight_dtype=layer.norm.weight.dtype,
+                            activation=layer.norm.activation,
+                            eps=layer.norm.eps,
+                        )
                 else:
                     register_gdn_prepare_warmup(descriptor)
 
@@ -581,8 +589,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 # base token plus N speculative tokens. DSpark's
                 # sample_from_anchor only makes the draft-model forward use N
                 # queries; it must not change target batch reordering.
-                if not vllm_version_is("0.35.0"):
-                    num_spec = self.vllm_config.num_spec_tokens_for_verification
+                num_spec = self.vllm_config.num_spec_tokens_for_verification
                 self.reorder_batch_threshold = 1 + num_spec
 
     def _copy_sequence_indices_to_device(
@@ -1288,7 +1295,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    valid_state_mask = checkpoint.state_indices != NULL_BLOCK_ID
+                    checkpoint.checkpoint_offsets.masked_fill_(~valid_state_mask, 0)
+                    checkpoint.valid_state_mask = valid_state_mask
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
@@ -1685,14 +1694,7 @@ class AscendGDNAttentionBackend(GDNAttentionBackend):
 
 
 class AscendGDNPCPMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNAttentionMetadataBuilder):
-    def _attach_pcp(self, metadata, context):
-        metadata = super()._attach_pcp(metadata, context)
-        if context is not None and self.pcp_size > 1 and self._is_pcp_decode_sharded:
-            # Qwen HC sequence parallelism can fold the decoder TP scatter into
-            # the PCP reduction. Each live row has one owner in this layout.
-            metadata.pcp_local_idx = metadata.pcp_local_output_indices
-            metadata.pcp_scatter_idx = metadata.pcp_output_indices
-        return metadata
+    pass
 
 
 class AscendGDNPCPBackend(AscendGDNAttentionBackend):
@@ -1701,7 +1703,20 @@ class AscendGDNPCPBackend(AscendGDNAttentionBackend):
         return True
 
     @staticmethod
-    def get_builder_cls() -> type[AscendGDNPCPMetadataBuilder]:
+    def get_builder_cls() -> type[AscendGDNAttentionMetadataBuilder]:
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        # Only BF16 can use fused prefill. The Triton fallback needs device
+        # chunk indices shared across layers even when the fused op is installed.
+        config = get_current_vllm_config_or_none()
+        if (
+            config is not None
+            and config.model_config is not None
+            and config.model_config.dtype == torch.bfloat16
+            and get_tp_group().world_size == 1
+            and AscendGatedDeltaNetAttention._supports_host_metadata_prefill()
+        ):
+            return AscendGDNPCPHostMetadataBuilder
         return AscendGDNPCPMetadataBuilder
 
 
@@ -2021,6 +2036,10 @@ class AscendGDNHostMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             prepared = self._prepare_conv_indices(source.cache_indices, self._non_spec_conv_indices)
             for conv in conv_metadata:
                 conv.cache_indices = prepared[: conv.cache_indices.shape[0]]
+
+
+class AscendGDNPCPHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
+    """Build host-only GDN descriptors and PCP permutations for fused prefill."""
 
 
 class AscendGDNHostMetadataBackend(AscendGDNAttentionBackend):

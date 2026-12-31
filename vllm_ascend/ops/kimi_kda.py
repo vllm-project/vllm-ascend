@@ -52,7 +52,7 @@ from vllm_ascend.ops.head_parallel import (
 from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
-from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, gather_recurrent_input, projection_metadata
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,
@@ -485,11 +485,10 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         self.o_proj = HeadParallelRowLinear(
             self.projection_size,
             self.hidden_size,
+            pcp_output_layer_name=prefix,
             bias=False,
             quant_config=self.quant_config,
             prefix=f"{prefix}.o_proj",
-            pcp_output_layer_name=prefix,
-            pcp_shard_decode_requests=vllm_config.parallel_config.pcp_shard_decode_requests,
         )
 
     def _head_weight_loader(self, param, loaded_weight) -> None:
@@ -524,7 +523,9 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
         if self.qkv_layout is not None:
             return self._forward_local_tp(hidden_states)
         if self.pcp_size > 1:
-            hidden_states = torch.ops.vllm.pcp_gather_tokens(hidden_states, self.pcp_size, self.prefix)
+            hidden_states = gather_recurrent_input(
+                hidden_states, self.o_proj.pcp_group, self.prefix, projection_metadata(self.prefix)
+            )
         return self._forward_projections(hidden_states, positions)
 
     def _forward_local_tp(self, hidden: torch.Tensor) -> torch.Tensor:

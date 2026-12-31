@@ -55,7 +55,7 @@ class AscendRMSNorm(RMSNorm):
         enforce_enable: bool = False,
     ) -> None:
         kwargs = {}
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             kwargs["enforce_enable"] = enforce_enable
         super().__init__(hidden_size, eps, var_hidden_size, has_weight, dtype, **kwargs)
 

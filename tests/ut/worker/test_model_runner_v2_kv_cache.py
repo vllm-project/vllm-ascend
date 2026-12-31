@@ -26,9 +26,6 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
-    if mode == "skip-verify" and vllm_version_is("0.35.0"):
-        pytest.skip("prefill_skip_draft_verification requires vLLM main")
-
     class Builder(AttentionMetadataBuilder):
         def __init__(self, *args):
             super().__init__(*args)
@@ -56,7 +53,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 
     runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
     runner.parallel_config = SimpleNamespace(
-        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
+        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1, max_dcp_size=1
     )
     runner.vllm_config.parallel_config = runner.parallel_config
     runner.vllm_config.speculative_config = spec
@@ -151,7 +148,11 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.vllm_config.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.BLHNC
     runner.vllm_config.aux_output_config.enabled = False
     runner.vllm_config.attention_config.hisparse_config = None
-    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name == "AscendStoreConnector"
+    runner.vllm_config.kv_transfer_config.kv_role = "kv_both"
+    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name in (
+        "HiSparseConnector",
+        "AscendStoreConnector",
+    )
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)
@@ -207,9 +208,9 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     host_pool.allocate.assert_called_once_with(3 * page)
     assert config.kv_cache_tensors is tensors
     assert [tensor.size for tensor in runner.kv_cache_config.kv_cache_tensors] == [3 * page, size]
-    views = register.call_args.args[1 if vllm_version_is("0.35.0") else 2]
+    views = register.call_args.args[2]
     assert views["source"].data_ptr() == host.data_ptr()
-    if not vllm_version_is("0.35.0"):
+    if not vllm_version_is("0.36.0"):
         assert views.memory.registration_tensors[1][0] is host
     assert views["source"].shape == (3, 1, 128, 128)
     (view,) = views["indexer"]
@@ -281,7 +282,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     k, v, conv, ssm, single = [torch.empty(3, 4) for _ in range(5)]
     other = torch.empty(3, 4, device="meta")
     mamba_states = [conv, ssm]
-    if has_trackers and not vllm_version_is("0.35.0"):
+    if has_trackers and not vllm_version_is("0.36.0"):
         mamba_states.append(torch.zeros((3, 2), dtype=torch.int32))
     caches = {"attention": (k, None, v), "mamba": mamba_states, "single": single, "other": other}
     expected_runner_cache_ids = [id(tensor) for tensor in (k, v, *mamba_states, single)]
@@ -296,8 +297,6 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
-    if vllm_version_is("0.35.0"):
-        runner.replayssm_block_copy_tensors = [torch.empty(3, dtype=torch.int32)]
     trackers = [torch.zeros(3, dtype=torch.int32), torch.ones(3, dtype=torch.int32)] if has_trackers else []
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     persistent_tables = MagicMock(name="persistent_block_tables")
@@ -332,7 +331,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         upstream,
         "get_replayssm_block_copy_tensors",
         side_effect=collect_initialized_trackers,
-        create=not vllm_version_is("0.35.0"),
+        create=True,
     )
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -351,13 +350,8 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
     assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
-    if vllm_version_is("0.35.0"):
-        collect_trackers.assert_called_once_with(runner.compilation_config.static_forward_context)
-        assert runner.replayssm_block_copy_tensors is trackers
-        assert type(runner.replayssm_block_copy_tensors) is list
-    else:
-        collect_trackers.assert_not_called()
-        assert "replayssm_block_copy_tensors" not in vars(runner)
+    collect_trackers.assert_not_called()
+    assert "replayssm_block_copy_tensors" not in vars(runner)
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
     runner.model_state.initialize_kv_cache.assert_called_once_with(runner.kv_cache_config, persistent_tables)
     if is_profiling:
@@ -366,13 +360,8 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         assert runner.kv_connector is upstream.NO_OP_KV_CONNECTOR
     else:
         assert registration_order == ["allocate", "offload", "model_state", "connector"]
-        if vllm_version_is("0.35.0"):
-            connector.assert_called_once_with(runner.vllm_config, caches)
-        else:
-            connector.assert_called_once_with(
-                runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream
-            )
-        assert connector.call_args.args[1 if vllm_version_is("0.35.0") else 2] is caches
+        connector.assert_called_once_with(runner.vllm_config, runner.kv_cache_config, caches, runner.output_copy_stream)
+        assert connector.call_args.args[2] is caches
         assert type(caches["attention"]) is tuple
         assert type(caches["mamba"]) is list
         assert caches["attention"][2] is v
@@ -396,7 +385,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     runner.aux_output_connector = None
     runner.jit_warmup_registry.activate.side_effect = nullcontext
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
-    aux_symbol = "get_aux_output_connector" if vllm_version_is("0.35.0") else "attach_aux_output_connector"
+    aux_symbol = "get_aux_output_connector" if vllm_version_is("0.36.0") else "attach_aux_output_connector"
 
     with (
         patch.object(upstream, "init_attn_backend", return_value=([], MagicMock(), [])),
@@ -418,7 +407,7 @@ def test_initialize_builds_aux_output_connector_when_enabled():
     # (identity shortcut) instead of comparing the original object by value.
     # Main creates the connector without the KV-cache config and
     # initializes its storage once the layout is resolved.
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         aux_attach.assert_called_once_with(runner.model, runner.vllm_config)
         assert runner.aux_output_connector is connector
     else:

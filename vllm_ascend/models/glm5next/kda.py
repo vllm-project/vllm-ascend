@@ -47,11 +47,7 @@ from vllm_ascend.ops.head_parallel import (
     get_projection_parallel_size,
     load_head_shard,
 )
-from vllm_ascend.ops.recurrent_pcp import (
-    PCPRecurrentMetadataBuilderMixin,
-    gather_recurrent_pcp_tokens,
-    select_recurrent_pcp_tokens,
-)
+from vllm_ascend.ops.recurrent_pcp import finish_pcp_projection, select_pcp_rows
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -72,17 +68,6 @@ if TYPE_CHECKING:
         Glm5NextGDNHostMetadataBuilder as Glm5NextGDNHostMetadataBuilder,
     )
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
-
-
-class Glm5NextPCPMetadataMixin(PCPRecurrentMetadataBuilderMixin):
-    """GLM uses only the scheduled token rows in eager mode."""
-
-    _skip_replicated_decode_gather = True
-    _uses_scatter_op = False
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._uses_fixed_restore = vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
 
 
 @cache
@@ -118,37 +103,6 @@ def __getattr__(name: str):
 
         return getattr(gdn_metadata, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def _finish_pcp_projection(
-    output: torch.Tensor,
-    metadata,
-    local_tokens: int,
-    *,
-    select_rows: bool,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Write the padded local extent without resizing the caller's graph buffer."""
-    if out is not None:
-        if out.shape[0] < local_tokens:
-            raise ValueError("Recurrent PCP output buffer is smaller than the padded local token count")
-        out = out[:local_tokens]
-    indices = getattr(metadata, "pcp_local_output_indices", None)
-    if select_rows and indices is not None:
-        if indices.numel() != local_tokens:
-            raise ValueError("Recurrent PCP local permutation does not match the output extent")
-        output = torch.index_select(output, 0, indices, out=out)
-    else:
-        output = output[:local_tokens]
-        if out is not None:
-            out.copy_(output)
-            output = out
-    padding = getattr(metadata, "pcp_local_padding", None)
-    if padding is not None:
-        if out is None:
-            return output.masked_fill(padding[:, None], 0)
-        output.masked_fill_(padding[:, None], 0)
-    return output
 
 
 def _make_kda_input_projection(
@@ -487,7 +441,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self._finish_input_projection(projected)
 
     def _pcp_input_projection(
-        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor, restore_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         projection = self.in_proj_qkvbfg_a
         projected = None
@@ -497,12 +451,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             projected = try_pcp_all_gather_matmul(projection, hidden_states, self.pcp_group)
         # Restore request order on every rank before recurrent state updates.
         if projected is None:
-            gathered = gather_recurrent_pcp_tokens(hidden_states, self.pcp_group, restore_idx)
+            gathered = select_pcp_rows(self.pcp_group.all_gather(hidden_states, dim=0), restore_idx, restore_mask)
             result = projection(gathered)
             del gathered
             projected = result[0] if isinstance(result, tuple) else result
         else:
-            projected = select_recurrent_pcp_tokens(projected, restore_idx.clamp_min(0), restore_idx >= 0)
+            projected = select_pcp_rows(projected, restore_idx, restore_mask)
         return self._finish_input_projection(projected)
 
     def _finish_input_projection(
@@ -540,14 +494,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         attn_metadata_raw = forward_context.attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         local_num_tokens = hidden_states.size(0)
-        gather = getattr(attn_metadata, "pcp_needs_token_gather", False)
+        gather = getattr(attn_metadata, "pcp_context", None) is not None and not attn_metadata.pcp_replicated
+        restore_mask = None
         if gather:
             assert attn_metadata is not None
             if forward_context.cudagraph_runtime_mode == CUDAGraphMode.NONE:
                 context = attn_metadata.pcp_context
                 restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
             else:
-                restore = attn_metadata.pcp_fixed_hidden_restore_idx
+                restore = attn_metadata.pcp_restore_idx
+                restore_mask = attn_metadata.pcp_restore_mask
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -559,7 +515,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
             if gather:
-                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, restore)
+                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, restore, restore_mask)
             else:
                 qkv, g1, beta, g2 = self._input_projection(hidden_states)
             # Recurrence only writes live tokens, while the norm covers the captured extent.
@@ -614,11 +570,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-        local_output = _finish_pcp_projection(
+        local_output = finish_pcp_projection(
             output,
             metadata,
             local_num_tokens,
-            select_rows=getattr(metadata, "pcp_needs_token_gather", False) and indices is None,
+            select_rows=getattr(metadata, "pcp_context", None) is not None
+            and not metadata.pcp_replicated
+            and indices is None,
             out=output_buffer,
         )
         return local_output if output_buffer is None else None

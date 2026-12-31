@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
     group_concurrent_contiguous,
@@ -158,6 +159,8 @@ def make_thread(*, thread_cls=MooncakePullRecvingThread, **overrides: object) ->
     thread.can_report_invalid_block_ids = True
     thread.invalid_block_ids = set()
     thread.invalid_block_ids_lock = threading.Lock()
+    thread.transfer_stats = MooncakeKVConnectorStats()
+    thread.transfer_stats_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():
@@ -1055,12 +1058,13 @@ def test_compute_circular_blocks_rejects_partial_or_mismatched_pages() -> None:
         )
 
 
+@pytest.mark.parametrize("remote_blocks", [[10], [8, 9, 10]])
 @pytest.mark.parametrize(
     "num_speculative_tokens,num_speculative_blocks,local_blocks,checkpoint",
     [(2, 2, [1, 2, 3, 4], 2), (5, 0, [7], 7)],
 )
 def test_compute_mamba_state_selects_pre_speculative_local_block(
-    num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint
+    num_speculative_tokens, num_speculative_blocks, local_blocks, checkpoint, remote_blocks
 ) -> None:
     thread = make_thread(num_speculative_tokens=num_speculative_tokens)
     spec = make_mamba_spec()
@@ -1077,7 +1081,7 @@ def test_compute_mamba_state_selects_pre_speculative_local_block(
         16,
         local_blocks,
         local_blocks,
-        [8, 9, 10],
+        remote_blocks,
         32,
         31,
         0,

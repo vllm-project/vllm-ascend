@@ -16,7 +16,6 @@ from tests.ut.ops.test_gdn_attn_builder import (
 from vllm_ascend.attention import gdn_attn_builder
 from vllm_ascend.ops import recurrent_pcp
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBuilder
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
 @pytest.mark.parametrize("rank", range(8))
@@ -41,16 +40,12 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         )
         # Rank-major all-gather of cyclic shards must restore causal order.
         restore = torch.tensor([2 * (i % 8) + i // 8 for i in range(15)])
-        layout = torch.tensor([token if token < 15 else 0 for r in range(8) for token in (r, r + 8)])
-        context = AscendPCPAttentionContext(
+        local_indices = torch.arange(rank, 15, 8)
+        context = SimpleNamespace(
             local_num_tokens=2,
-            global_batch=SimpleNamespace(num_tokens=15, has_prefill=True),
-            global_block_tables=(),
-            global_slot_mappings=torch.empty(0),
+            global_batch=SimpleNamespace(num_tokens=15),
             hidden_restore_idx=restore,
-            padded_gather_idx=layout,
-            gathered_kv_write_mask=None if for_capture else torch.arange(16) < 15,
-            local_token_indices=torch.arange(rank, 15, 8),
+            local_token_indices=local_indices,
         )
         common.pcp_context = context
         if for_capture:
@@ -58,22 +53,22 @@ def test_real_builder_pcp8_context_restores_and_scatters(rank, for_capture, monk
         else:
             metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
 
+    def masked_select(input_, indices, valid):
+        return input_.index_select(0, indices).masked_fill(~valid[:, None], 0)
+
+    monkeypatch.setattr(recurrent_pcp, "pcp_index_mask", masked_select)
+
     gathered = torch.tensor([[r, r + 8 if r < 7 else -1] for r in range(8)]).float().reshape(-1, 1)
     group.all_gather = lambda x, dim: gathered
-
-    group.reduce_scatter = lambda values, dim: values.chunk(8, dim=dim)[rank]
     forward = SimpleNamespace(attn_metadata={"kda": metadata})
     with (
         patch.object(recurrent_pcp, "get_pcp_group", return_value=group),
         patch.object(recurrent_pcp, "get_forward_context", return_value=forward),
     ):
-        local = gathered[2 * rank : 2 * rank + 2]
-        hidden = recurrent_pcp.pcp_gather_tokens(local, 8, "kda")
-        torch.testing.assert_close(hidden[:15, 0], torch.arange(15).float())
-        assert hidden[15, 0] == 0
-        packed = recurrent_pcp.pcp_scatter_tokens(hidden * 10 + 1, 8, "kda", packed=True)
-        output = group.reduce_scatter(packed, dim=0)
-    expected = layout.chunk(8)[rank].float() * 10 + 1
-    if rank == 7:
-        expected[1] = 0
+        restored = recurrent_pcp.pcp_gather_tokens(gathered[2 * rank : 2 * rank + 2], 8, "kda")
+        torch.testing.assert_close(restored[:15, 0], torch.arange(15).float())
+        assert restored[15, 0] == 0
+        output = recurrent_pcp.pcp_scatter_tokens(restored * 10 + 1, 8, "kda")
+    expected = torch.zeros(2)
+    expected[: len(local_indices)] = local_indices.float() * 10 + 1
     torch.testing.assert_close(output[:, 0], expected)

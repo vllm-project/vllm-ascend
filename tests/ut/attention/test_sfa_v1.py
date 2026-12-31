@@ -40,6 +40,7 @@ from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.lora.utils import AscendLoRAValidation
+from vllm_ascend.ops.tilelang.qsfa import packed_fp8_attention as qsfa
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
     AscendW8A8LinearMethod,
@@ -1136,6 +1137,50 @@ class TestAscendSFAImpl(TestBase):
         self.assertIs(self.impl.q_proj, wrapper)
         self.assertIs(self.impl.o_proj, self.impl_kwargs["o_proj"])
 
+    @patch.object(DeviceOperator, "execute_sparse_flash_attention_process")
+    def test_tilelang_qsfa_dispatch(self, native_qsfa):
+        config = self.impl.vllm_config
+        config.cache_config.cache_dtype = "fp8"
+        config.model_config.dtype = torch.bfloat16
+        config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+        config.parallel_config.tensor_parallel_size = 1
+        config.kernel_config.enable_jit_warmup = True
+        config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+        kwargs = dict(self.impl_kwargs, num_heads=64, num_kv_heads=1, qk_rope_head_dim=0, kv_lora_rank=512)
+        query = torch.zeros(2, 64, 512, dtype=torch.bfloat16)
+        output = torch.ones_like(query)
+        tilelang = MagicMock(side_effect=[None, output])
+        with (
+            patch.multiple(
+                "vllm_ascend.attention.sfa_v1",
+                get_current_vllm_config=lambda: config,
+                get_ascend_config=lambda: self.mock_ascend_config,
+                get_tensor_model_parallel_world_size=lambda: 1,
+                kv_cache_dtype_str_to_dtype=lambda dtype, model: torch.float8_e4m3fn,
+                enable_sp=lambda: False,
+            ),
+            patch.object(qsfa, "is_ascend_tilelang_available", lambda: True),
+            patch.object(qsfa, "_bind_qsfa", return_value=tilelang) as bind,
+        ):
+            self.assertIsNone(AscendSFAImpl(**kwargs).tilelang_qsfa)
+            config.model_config.hf_text_config.index_kpool = 4
+            impl = AscendSFAImpl(**kwargs)
+
+        bind.assert_called_once_with(impl.scale, decode=True)
+        cache = torch.zeros(2, 128, 1, 528, dtype=torch.float8_e4m3fn)
+        indices = torch.zeros(2, 1, 2051, dtype=torch.int32)
+        table = torch.tensor([[1], [0]], dtype=torch.int32)
+        metadata = SimpleNamespace(block_size=128, block_table=table.flip(0))
+        ends = torch.tensor([1, 2], dtype=torch.int32)
+        lengths = torch.tensor([64, 128], dtype=torch.int32)
+        args = query, None, (cache,), indices, metadata, ends, lengths
+        run = impl._execute_sparse_flash_attention_process
+        self.assertIs(run(*args, block_table=table), native_qsfa.return_value)
+        tilelang.assert_called_once_with(query, cache, indices, table, ends, lengths, impl.scale, metadata)
+        self.assertIs(run(*args), output)
+        tilelang.assert_called_with(query, cache, indices, metadata.block_table, ends, lengths, impl.scale, metadata)
+        native_qsfa.assert_called_once_with(impl, *args, block_table=table)
+
     def test_custom_qsfa_dispatch_for_a3_glm_int8(self):
         config = self.impl.vllm_config
         impl_kwargs = dict(self.impl_kwargs, kv_lora_rank=512, qk_rope_head_dim=64, qk_head_dim=128)
@@ -1795,6 +1840,18 @@ class TestAscendSFAImpl(TestBase):
                 torch.testing.assert_close(result[2], tail)
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
+                self.assertTrue(call["query_norm_flag"])
+
+        # A later pass reuses the anchor's indices and needs only the attention query.
+        impl._prolog_v3_op.return_value = (query, tail, None, None, None)
+        with patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)):
+            result = impl._sfa_preprocess_prolog_v3(
+                hidden, cache, cos, sin, slots, attn_metadata=metadata, use_indexer=False
+            )
+        self.assertFalse(impl._prolog_v3_op.call_args.kwargs["query_norm_flag"])
+        torch.testing.assert_close(result[1], query)
+        torch.testing.assert_close(result[2], tail)
+        self.assertIsNone(result[3])
 
 
 class TestAscendSFATurboQuantLatentCache(TestBase):

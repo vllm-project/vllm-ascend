@@ -346,7 +346,7 @@ class EngramModelState(AscendModelState):
         return self._engram_inputs is not None
 
     def prepare_engram(self) -> dict[str, Any]:
-        """Refresh buffers once inside eager forward or before FULL replay."""
+        """Refresh buffers once inside eager forward or before graph replay."""
         assert self._engram_inputs is not None
         model_inputs = self.model.prepare_engram_inputs(**self._engram_inputs)
         self._engram_inputs = None

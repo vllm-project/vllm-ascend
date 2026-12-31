@@ -179,9 +179,10 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     local_valid = torch.tensor(gathered_rows).chunk(2)[pcp_rank] >= 0
     metadata = SimpleNamespace(
         pcp_context=pcp_context if pcp_size > 1 else None,
-        pcp_needs_token_gather=gathers_pcp,
-        pcp_fixed_hidden_restore_idx=torch.tensor(restore + [-1] * (len(mapping) - len(restore))),
-        pcp_local_output_indices=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
+        pcp_replicated=not gathers_pcp,
+        pcp_restore_idx=torch.tensor(restore + [0] * (len(mapping) - len(restore))),
+        pcp_restore_mask=torch.arange(len(mapping)) < len(restore),
+        pcp_local_idx=pcp_context.padded_gather_idx.chunk(2)[pcp_rank],
         pcp_local_padding=~local_valid if gathers_pcp else None,
         pcp_output_indices=pcp_context.padded_gather_idx if use_reduce_scatter else None,
     )
@@ -249,7 +250,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     layer.f_b_proj = layer.g_b_proj = lambda x: (torch.zeros(x.shape[0], 2), None)
     layer.o_norm = lambda output, gate: output
     layer.o_proj = lambda x: (x, None)
-    metadata = SimpleNamespace(pcp_needs_token_gather=True, pcp_output_indices=None)
+    metadata = SimpleNamespace(pcp_replicated=False, pcp_output_indices=None)
     context = SimpleNamespace(attn_metadata={"layer": metadata}, cudagraph_runtime_mode=model_kda.CUDAGraphMode.NONE)
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
@@ -280,7 +281,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
             hidden_restore_idx=torch.tensor(restore),
             padded_gather_idx=torch.tensor(mapping),
         )
-        metadata.pcp_local_output_indices = torch.tensor(mapping).chunk(2)[rank]
+        metadata.pcp_local_idx = torch.tensor(mapping).chunk(2)[rank]
         global_hidden = torch.tensor([[value, 0] for value in values], dtype=torch.float32)
         gathered = global_hidden[mapping]
         layer.pcp_group = SimpleNamespace(all_gather=Mock(return_value=gathered))

@@ -5,10 +5,10 @@ import torch
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
 from vllm_ascend.hisparse.utils import is_hisparse_enabled
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin
+from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 
 
-class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
+class Glm5NextGDNHostMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendGDNHostMetadataBuilder):
     @staticmethod
     def finalize_followers(followers: list) -> None:
         """Finalize follower metadata and batch output-buffer zeroing."""

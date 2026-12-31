@@ -62,6 +62,7 @@ class TestPPSequenceParallelTransport(unittest.TestCase):
                     output = IntermediateTensors({"hidden_states": torch.ones(2, 4)})
                     output.kv_connector_output = None
                     worker.model_runner = MagicMock()
+                    worker.model_runner.is_pooling_model = False
                     worker.model_runner.execute_model.return_value = output
                     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=int(forward_pass))
 
@@ -201,6 +202,9 @@ class TestNPUWorker(TestBase):
         transfer.has_connector.return_value = False
         self.assertEqual(reserve(budget), budget)
         transfer.has_connector.return_value = True
+        transfer.kv_role = "kv_consumer"
+        self.assertEqual(reserve(budget), budget)
+        transfer.kv_role = "kv_both"
         self.assertEqual(reserve(budget), budget - DEVICE_BUFFER_ALIGNMENT + 1)
         self.assertEqual(reserve(256), 0)
         transfer.has_connector.assert_called_with("AscendStoreConnector")
@@ -469,16 +473,20 @@ class TestNPUWorker(TestBase):
             worker.parallel_config.enable_fault_tolerance = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.kv_transfer_config = None
-            worker.cache_config = MagicMock()
-            worker.cache_config.gpu_memory_utilization = 0.5
+            worker.load_config = SimpleNamespace(load_format="auto", model_loader_extra_config={})
+            worker.cache_config = CacheConfig(gpu_memory_utilization=0.5)
 
-            # Test _init_device
+            # Freeze startup objects before taking the baseline for weight loading.
+            startup = MagicMock()
+            startup.attach_mock(mock_snapshot_cls, "snapshot")
             with (
                 patch("vllm_ascend.worker.worker.setup_ascend_local_comm_res") as setup_endpoint,
                 patch("vllm_ascend.worker.worker.set_random_seed") as seed,
+                patch.object(worker_module, "freeze_gc_heap", startup.freeze),
             ):
                 result = worker._init_device()
 
+            self.assertEqual(startup.mock_calls, [call.freeze(), call.snapshot(device=result)])
             # Both calls must use the mapped visible ordinal, not local_rank.
             mock_set_device.assert_called_once_with(torch.device("npu:1"))
             setup_endpoint.assert_called_once_with(1, worker.vllm_config.kv_transfer_config)
@@ -518,6 +526,7 @@ class TestNPUWorker(TestBase):
             worker = NPUWorker()
             worker.vllm_config = SimpleNamespace(is_mm_encoder_only=True)
             worker.rank = 1
+            worker.local_rank = 0
 
             worker.init_device()
 
@@ -861,16 +870,15 @@ class TestNPUWorker(TestBase):
         from requested memory, and a negative profile result is returned as-is."""
         from vllm_ascend.worker.worker import NPUWorker
 
-        is_release = vllm_version_is("0.35.0")
         cases = (
             # (name, non_torch, resident_torch, tracked_peak, raw_peak, gpu_util, init_free, expected)
             ("normal", 1000, 500, 2500, 2500, 0.8, 8000, 4500),
             ("non_torch_allocations", 4000, 500, 1500, 1500, 0.9, 8500, 3500),
             ("negative_result", 1500, 5000, 9000, 9000, 0.8, 8500, -2500),
-            # AOT compilation resets the raw peak on main, but the tracker retains the earlier peak.
-            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 4500 if is_release else 3300),
+            # Core tracks peaks across compilation on both supported lanes.
+            ("pre_compile_peak", 1000, 500, 3700, 2500, 0.8, 8000, 3300),
             # Of 2400 resident bytes, only 500 were measured during weight loading.
-            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 4700 if is_release else 3700),
+            ("resident_buffers", 500, 2400, 3800, 2800, 0.8, 8000, 3700),
         )
         for name, non_torch, resident, tracked_peak, raw_peak, gpu_util, init_free, expected in cases:
             with self.subTest(case=name):
@@ -911,7 +919,7 @@ class TestNPUWorker(TestBase):
                     result = worker.determine_available_memory()
 
                 worker.model_runner.profile_run.assert_called_once()
-                self.assertEqual(worker.peak_activation_memory, (raw_peak if is_release else tracked_peak) - resident)
+                self.assertEqual(worker.peak_activation_memory, tracked_peak - resident)
                 self.assertEqual(result, expected)
                 self.assertEqual(worker._profiled_non_kv_memory, worker.requested_memory - expected)
                 worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(expected)
@@ -1028,6 +1036,7 @@ class TestNPUWorker(TestBase):
         with patch.object(NPUWorker, "__init__", lambda x, **kwargs: None):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.is_pooling_model = False
             worker.vllm_config = MagicMock()
             worker.vllm_config.parallel_config = MagicMock()
             worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
@@ -1143,16 +1152,11 @@ class TestNPUWorker(TestBase):
 
             # Verify calls
             mock_allocator_class.get_instance.assert_called_once()
-            if vllm_version_is("0.35.0"):
-                mock_allocator.use_memory_pool.assert_called_once_with(tag="weights")
-                mock_context.__enter__.assert_called_once()
-                worker.model_runner.load_model.assert_called_once_with()
-            else:
-                assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
-                mock_context.__enter__.assert_not_called()
-                worker.model_runner.load_model.assert_called_once_with(
-                    weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
-                )
+            assert mock_allocator.use_memory_pool.call_args_list == [call(tag="weights"), call(tag="runtime")]
+            mock_context.__enter__.assert_not_called()
+            worker.model_runner.load_model.assert_called_once_with(
+                weights_allocation_context=mock_context, runtime_allocation_context=runtime_context
+            )
 
     @patch("vllm_ascend.worker.worker.shared_expert_tp_enable", return_value=False)
     def test_load_model_leaves_prewarm_join_to_model_runner(self, _mock_shared_tp):
@@ -1682,7 +1686,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker._weight_update_active = False
         worker._static_kernel_runtime_initialized = False
         worker._weight_update_is_draft = False
-        worker._incomplete_weight_updates = set()
+        if vllm_version_is("0.36.0"):
+            worker._incomplete_weight_updates = set()
+        else:
+            worker._weight_update_states = {}
         worker._kv_cache_reclaimable = False
         worker._weight_update_kv_cache_loan = ExitStack()
         worker.vllm_config = SimpleNamespace(
@@ -1746,7 +1753,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.start_weight_update.assert_not_called()
         self.assertFalse(worker._weight_update_active)
-        self.assertFalse(worker._incomplete_weight_updates)
+        self.assertFalse(worker.has_incomplete_weight_update())
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_reentry(self, mock_get_ascend_config):
@@ -1755,10 +1762,14 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = self._make_worker(engine=engine)
         worker.start_weight_update()
 
-        with self.assertRaisesRegex(RuntimeError, "already active"):
+        if vllm_version_is("0.36.0"):
+            with self.assertRaisesRegex(RuntimeError, "already active"):
+                worker.start_weight_update()
+            engine.start_weight_update.assert_called_once_with()
+        else:
             worker.start_weight_update()
-
-        engine.start_weight_update.assert_called_once_with()
+            self.assertEqual(engine.start_weight_update.call_count, 2)
+            self.assertTrue(worker._weight_update_active)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_rejects_nz(self, mock_get_ascend_config):
@@ -1930,8 +1941,10 @@ class TestNPUWorkerWeightUpdate(TestBase):
         worker = self._make_worker(engine=engine)
         worker.profiler = None
 
-        worker.shutdown()
+        with patch("gc.unfreeze") as unfreeze_gc:
+            worker.shutdown()
 
+        unfreeze_gc.assert_called_once_with()
         mock_kv_shutdown.assert_called_once_with()
         mock_ec_shutdown.assert_called_once_with()
         engine.shutdown.assert_called_once()

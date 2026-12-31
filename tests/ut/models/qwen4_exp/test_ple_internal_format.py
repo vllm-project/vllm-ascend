@@ -207,73 +207,9 @@ def _ple_pcp_batches(monkeypatch, layer, lengths, pcp, dcp=1):
         _partition_batch(manager, batch)
         common.pcp_context = manager.build_attention_context()
         group = SimpleNamespace(rank_in_group=rank)
-        monkeypatch.setattr(ple, "get_pcp_group", Mock(return_value=group))
+        monkeypatch.setattr("vllm_ascend.models.qwen4_exp.ple.get_pcp_group", Mock(return_value=group))
         builder = ple.AscendPCPPLEMetadataBuilder(spec, [layer.prefix], cfg, device)
         yield common.pcp_context, builder.build(0, common)
-
-
-def _pcp_ple_forward(monkeypatch, metadata):
-    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
-    monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
-    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
-    monkeypatch.setattr("vllm.model_executor.layers.mamba.mamba_utils.is_conv_state_dim_first", lambda: False)
-    forward = SimpleNamespace(attn_metadata=metadata)
-    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: forward)
-    return ple._wrap_ple_short_conv(Mock())
-
-
-@pytest.mark.parametrize("mode", [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
-def test_pcp_ple_reuses_global_convolution_layout_on_replay(monkeypatch, mode):
-    device = torch.device("cpu")
-    config = _make_vllm_config(cudagraph_mode=mode)
-    config.cache_config.replayssm_buffer_len = 0
-    config.parallel_config.prefill_context_parallel_size = 2
-    config.compilation_config.max_cudagraph_capture_size = 2
-    spec = MambaSpec(block_size=16, shapes=((12, 4),), dtypes=(torch.float32,))
-    group = Mock(rank_in_group=1)
-    monkeypatch.setattr(ple, "get_pcp_group", lambda: group)
-    builder = ple.AscendPCPPLEMetadataBuilder(spec, ["layers.1.ple"], config, device)
-    assert builder.decode_cudagraph_max_bs == 4
-    assert config.compilation_config.max_cudagraph_capture_size == 2
-    assert not hasattr(builder, "_pcp_gather_indices")
-
-    def batch(restore, local):
-        size = len(restore)
-        common = create_common_attn_metadata(BatchSpec([8] * size, [1] * size), 16, device)
-        common.pcp_context = SimpleNamespace(
-            segments_by_rank=None,
-            local_num_tokens=2,
-            global_batch=SimpleNamespace(num_tokens=size),
-            hidden_restore_idx=torch.tensor(restore),
-            local_token_indices=local,
-        )
-        return common
-
-    dummy = batch([0, 1, 2, 3], None)
-    if mode == CUDAGraphMode.FULL_DECODE_ONLY:
-        captured = builder.build_for_cudagraph_capture(dummy)
-    else:
-        captured = builder.build(0, dummy)
-    assert captured.pcp_local_idx.tolist() == [2, 3]
-    assert not hasattr(captured, "pcp_output_indices")
-
-    replay = builder.build(0, batch([0, 2, 1], torch.tensor([1])))
-    for field in ("pcp_restore_idx", "pcp_restore_mask", "pcp_local_idx", "pcp_local_mask"):
-        assert getattr(captured, field).data_ptr() == getattr(replay, field).data_ptr()
-    assert captured.pcp_restore_idx.tolist() == [0, 2, 1, 0]
-    assert captured.pcp_restore_mask.tolist() == [True, True, True, False]
-
-    def dispatch(inputs, residual, **kwargs):
-        torch.testing.assert_close(inputs, torch.tensor([[10.0], [20.0], [30.0], [0.0]]).expand(-1, 4))
-        residual.copy_(inputs + 1)
-
-    layer = _make_ple_layer(torch.empty(4, 12, 4), dispatch)
-    wrapped = _pcp_ple_forward(monkeypatch, {layer.prefix: captured})
-    gathered = torch.tensor([[10.0], [30.0], [20.0], [float("nan")]]).expand(-1, 4).contiguous()
-    group.all_gather.return_value = gathered
-    output = torch.zeros_like(gathered[2:])
-    wrapped(layer, gathered[2:], output, torch.ones_like(output))
-    torch.testing.assert_close(output, torch.tensor([[22.0], [1.0]]).expand(-1, 4))
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
@@ -308,8 +244,13 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
 
     monkeypatch.setattr("vllm.models.qwen4_exp.amd.ple_layer.ple_conv", ple._ple_conv_ascend)
     monkeypatch.setattr(ple, "ple_conv_prefill", prefill)
-    metadata_by_layer = {}
-    wrapped = _pcp_ple_forward(monkeypatch, metadata_by_layer)
+    monkeypatch.setattr(ple, "_get_allow_internal_format", lambda: True)
+    monkeypatch.setattr(ple, "_set_allow_internal_format", Mock())
+    monkeypatch.setattr(ple, "wait_for_kv_layer_from_connector", Mock())
+    monkeypatch.setattr("vllm.model_executor.layers.mamba.mamba_utils.is_conv_state_dim_first", lambda: False)
+    forward = SimpleNamespace(attn_metadata={})
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: forward)
+    wrapped = ple._wrap_ple_short_conv(Mock())
     batches = list(_ple_pcp_batches(monkeypatch, layer, lengths, 2, dcp))
     # Run the upstream dispatcher once on the original, unpartitioned batch.
     expected = torch.zeros_like(inputs)
@@ -330,7 +271,7 @@ def test_pcp_prefill_matches_global_convolution(monkeypatch, dcp):
     monkeypatch.setattr(ple, "get_pcp_group", lambda: group)
     for (context, metadata), local, send in zip(batches, local_inputs, sends, strict=True):
         layer.kv_cache[0].copy_(state)
-        metadata_by_layer[layer.prefix] = metadata
+        forward.attn_metadata[layer.prefix] = metadata
         output, outer = torch.randn_like(local), torch.randn_like(local)
         reference = output.clone()
         ids = context.local_token_indices
@@ -415,6 +356,20 @@ def test_ple_wrap_transposes_dim_first_state(monkeypatch: pytest.MonkeyPatch) ->
     conv_state = calls[0]["conv_state"]
     assert conv_state.shape == (3, 12, 4)
     assert conv_state.untyped_storage().data_ptr() == state.untyped_storage().data_ptr()
+
+
+def test_ple_checkpoint_uses_channel_first_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.models.qwen4_exp.amd import ple_layer
+
+    ple.patch_upstream_ple_short_conv()
+    export = Mock()
+    monkeypatch.setattr(ple.MambaPrefillCheckpointExporter, "export", export)
+    state = torch.zeros(3, 14, 4)[:, -12:]
+    ple_layer.MambaPrefillCheckpointExporter(state_len=9).export(Mock(), conv_state=state)
+    view = export.call_args.kwargs["conv_state"]
+    assert view.shape == (3, 4, 12)
+    view[1, 2, 8] = 1
+    assert state[1, 8, 2] == 1
 
 
 def test_ple_wrap_is_a_noop_without_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -512,3 +467,36 @@ def test_legacy_prefill_patch_skips_removed_upstream_method() -> None:
         "_ascend_original_short_conv_dilated_prefill_batched",
     )
     assert not hasattr(FusedPLELayer, "_short_conv_dilated_prefill_batched")
+
+
+@pytest.mark.parametrize("with_outer", [False, True])
+@pytest.mark.parametrize("backend_name", ["eager", "aot_eager"])
+def test_short_conv_fullgraph_resolves_layer_at_runtime(
+    monkeypatch: pytest.MonkeyPatch, with_outer: bool, backend_name: str
+) -> None:
+    # A runtime layer lookup must survive tracing and graph reuse.
+    layer = SimpleNamespace(prefix="test.ple")
+    context = SimpleNamespace(no_compile_layers={})
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: context)
+
+    def forward(x, residual, outer):
+        ple._ascend_ple_short_conv(layer, x, residual, outer)
+        return residual.clone()
+
+    lib = torch.library.Library("vllm", "IMPL", "CPU")
+    lib.impl("qwen4_exp_ascend_ple_short_conv_", ple._ascend_ple_short_conv_op)
+    compiled = torch.compile(forward, backend=backend_name, fullgraph=True)
+    x = torch.ones(1, 4)
+    outer = x * 3 if with_outer else None
+    for scale in (1, 2):
+
+        def update(inputs, residual, outer_residual, factor=scale):
+            residual.add_(inputs, alpha=factor)
+            if outer_residual is not None:
+                residual.add_(outer_residual)
+
+        context.no_compile_layers[layer.prefix] = SimpleNamespace(_ascend_short_conv_impl=update)
+        residual = torch.zeros_like(x)
+        expected = x * (scale + (3 if with_outer else 0))
+        torch.testing.assert_close(compiled(x, residual, outer), expected)
+        torch.testing.assert_close(residual, expected)

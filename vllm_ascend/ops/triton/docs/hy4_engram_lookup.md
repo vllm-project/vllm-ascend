@@ -74,10 +74,10 @@ There is no new standalone warmup registration in this file. Use the same public
 
 ## Test Cases
 
-The existing [NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_lookup.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. Review qualification includes the public-wrapper tests; full-model results must be reported separately with their execution SHA.
+The existing [NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_lookup.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. Review qualification includes the public-wrapper tests; full-model results must be reported separately with their execution SHA.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_engram_lookup.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_engram_lookup.py
 ```
 
 Host/model regression entry:

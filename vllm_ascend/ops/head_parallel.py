@@ -5,14 +5,13 @@
 from copy import copy
 
 import torch
-from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture, eager_break_during_capture
-from vllm.config import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.distributed.parallel_state import GroupCoordinator, get_world_group, init_model_parallel_group
-from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ColumnParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+
+from vllm_ascend.ops.recurrent_pcp import finish_pcp_projection, projection_metadata
 
 
 def create_head_parallel_group() -> GroupCoordinator:
@@ -131,11 +130,8 @@ class HeadParallelRowLinear(RowParallelLinear):
         *,
         head_parallel_group: GroupCoordinator | None = None,
         pcp_output_layer_name: str | None = None,
-        pcp_shard_decode_requests: bool = False,
         **kwargs,
     ) -> None:
-        self.pcp_output_layer_name = pcp_output_layer_name
-        self.pcp_shard_decode_requests = pcp_shard_decode_requests
         self.pcp_group = get_pcp_group()
         self.tp_group = get_tp_group()
         size = self.tp_group.world_size * self.pcp_group.world_size
@@ -147,9 +143,10 @@ class HeadParallelRowLinear(RowParallelLinear):
         self.tp_rank = _head_parallel_rank(self.tp_group, self.pcp_group)
         self.update_param_tp_status()
         self.head_parallel_group = head_parallel_group
+        self.pcp_output_layer_name = pcp_output_layer_name
 
     def can_reduce_scatter_rows(self, num_rows: int) -> bool:
-        """Whether the combined TP x PCP group can split this row extent."""
+        """Whether the head shards can reduce-scatter this row extent."""
         group = self.head_parallel_group
         return group is not None and num_rows % group.world_size == 0
 
@@ -173,50 +170,23 @@ class HeadParallelRowLinear(RowParallelLinear):
                 if not self.can_reduce_scatter_rows(scatter_idx.numel()):
                     raise ValueError(
                         "Head-parallel reduce-scatter token count must be divisible "
-                        f"by the combined group size: {scatter_idx.numel()} vs {group.world_size}"
+                        f"by the group size: {scatter_idx.numel()} vs {group.world_size}"
                     )
                 output = pcp_index_mask(output, scatter_idx, scatter_mask)
             elif not self.can_reduce_scatter_rows(output.shape[0]):
                 raise ValueError(
                     "Pre-scattered head-parallel token count must be divisible "
-                    f"by the combined group size: {output.shape[0]} vs {group.world_size}"
+                    f"by the group size: {output.shape[0]} vs {group.world_size}"
                 )
             return group.reduce_scatter(output, dim=0)
 
         layer_name = self.pcp_output_layer_name
-        if layer_name is None:
-            return self._reduce_rows(output, pcp_output_indices)
-        if self.pcp_shard_decode_requests:
-            packed = torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name, True)
-            return self._reduce_rows(packed, slice(None))
+        metadata = projection_metadata(layer_name) if layer_name is not None else None
+        if metadata is not None:
+            pcp_output_indices = metadata.pcp_output_indices
 
-        # Compiled pieces and FULL decode must replay the same collective for every batch.
-        if not torch.compiler.is_compiling():
-            mode = get_forward_context().cudagraph_runtime_mode
-            if mode == CUDAGraphMode.NONE:
-                return self._reduce_dcp_rows(output, layer_name)
-            if mode == CUDAGraphMode.PIECEWISE and BreakableCUDAGraphCapture.is_active():
-                local = output.new_empty((output.shape[0] // self.pcp_group.world_size, output.shape[1]))
-                self._reduce_dcp_into(output, local, layer_name)
-                return local
-        return self._reduce_dcp_rows(output, layer_name, use_live_layout=False)
-
-    @eager_break_during_capture
-    def _reduce_dcp_into(self, partial: torch.Tensor, local: torch.Tensor, layer_name: str) -> None:
-        # Replay reads the current layout and writes into the next graph segment's fixed input.
-        local.copy_(self._reduce_dcp_rows(partial, layer_name))
-
-    def _reduce_dcp_rows(self, partial: torch.Tensor, layer_name: str, *, use_live_layout: bool = True) -> torch.Tensor:
-        if use_live_layout:
-            metadata = (get_forward_context().attn_metadata or {}).get(layer_name)
-            if metadata is not None and metadata.pcp_output_indices is not None:
-                local = self._reduce_rows(partial, metadata.pcp_output_indices)
-                return local.masked_fill_(metadata.pcp_local_padding[:, None], 0)
-        reduced = self._reduce_rows(partial, None)
-        return torch.ops.vllm.pcp_scatter_tokens(reduced, self.pcp_group.world_size, layer_name)
-
-    def _reduce_rows(self, output: torch.Tensor, pcp_output_indices: torch.Tensor | slice | None) -> torch.Tensor:
-        # Sequence parallelism defers only TP reduction to the decoder.
+        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
+        # It does not reduce over PCP, so always combine those shards here.
         if self.pcp_group.world_size > 1:
             if pcp_output_indices is not None:
                 output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -224,7 +194,16 @@ class HeadParallelRowLinear(RowParallelLinear):
                 output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
-        return output
+        if layer_name is None:
+            return output
+        if metadata is None:
+            return torch.ops.vllm.pcp_scatter_tokens(output, self.pcp_group.world_size, layer_name)
+        return finish_pcp_projection(
+            output,
+            metadata,
+            metadata.pcp_local_idx.numel(),
+            select_rows=not metadata.pcp_replicated and pcp_output_indices is None,
+        )
 
     def forward(
         self,
@@ -232,6 +211,7 @@ class HeadParallelRowLinear(RowParallelLinear):
         scatter_idx=None,
         scatter_mask=None,
         input_is_scatter_ordered: bool = False,
+        skip_reduce: bool = False,
         *,
         pcp_output_indices=None,
     ):
@@ -241,7 +221,10 @@ class HeadParallelRowLinear(RowParallelLinear):
             raise ValueError("Pre-scattered head-parallel input must not provide scatter metadata")
         bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
         output = self.quant_method.apply(self, input_, bias)
-        output = self._reduce_output(output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_output_indices)
+        if not skip_reduce:
+            output = self._reduce_output(
+                output, scatter_idx, scatter_mask, input_is_scatter_ordered, pcp_output_indices
+            )
         if not self.return_bias:
             return output
         return output, self.bias if self.skip_bias_add else None

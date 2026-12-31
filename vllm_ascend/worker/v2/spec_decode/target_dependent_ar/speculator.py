@@ -44,14 +44,16 @@ from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.ascend_forward_context import mrv2_draft_routing_context
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadata
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.utils import model_supports_dcp, vllm_version_is
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
+from vllm_ascend.utils import model_supports_dcp
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -182,6 +184,30 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if draft_vocab_size == target_vocab_size:
             draft_model.draft_id_to_target_id = None
 
+    @staticmethod
+    def _restore_draft_attention_output_width(model: torch.nn.Module) -> None:
+        """Restore full attention output width for drafts using OProj TP.
+
+        Upstream derives Attention.num_output_heads from o_proj.tp_size for
+        replicated-Q support. OProjRowParallelOp still expects all local heads and
+        shards them across the OTP group itself.
+        """
+        for module in model.modules():
+            o_proj = getattr(module, "o_proj", None)
+            attn = getattr(module, "attn", None)
+            if o_proj is None or attn is None:
+                continue
+            if not isinstance(getattr(o_proj, "custom_op", None), OProjRowParallelOp):
+                continue
+            if not hasattr(attn, "num_output_heads") or not hasattr(attn, "num_heads"):
+                continue
+            head_size = getattr(attn, "head_size_v", getattr(attn, "head_size", None))
+            if head_size is None:
+                continue
+            if attn.num_heads * head_size != o_proj.input_size:
+                continue
+            attn.num_output_heads = attn.num_heads
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
@@ -209,6 +235,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 )
         finally:
             self.vllm_config = target_config
+        if getattr(self, "method", None) in ("eagle", "eagle3"):
+            self._restore_draft_attention_output_width(draft_model)
         # Weight post-processing can determine the final quantization type.
         self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = {
             layer.layer_name: layer.quant_type
@@ -355,16 +383,36 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
 
     @staticmethod
     def _get_draft_prefill_metadata(attn_metadata: dict[str, Any]) -> dict[str, Any]:
-        """Keep eager draft MLA queries within the target's real decode rows.
+        """Keep draft MLA and DSA queries within the target's real decode rows.
 
-        FULL target graphs include query offsets for padded requests. The
-        draft prefill runs outside FULL graphs and MLA slices its query to
-        num_decode_tokens, so padding requests must have zero query length.
+        FULL target graphs include query offsets for padded requests. Outside
+        FULL graphs, draft attention slices its query to the real token count,
+        so padding requests must have zero query length.
         Copy only the changed metadata: target graph updates still need the
         original padded offsets, while KV slots and sequence lengths stay shared.
         """
         draft_metadata = attn_metadata.copy()
         for name, metadata in attn_metadata.items():
+            if isinstance(metadata, AscendDSAMetadata):
+                # FULL target padding can give an empty PCP rank nonzero offsets and valid req_metadata.
+                if metadata.num_prefills or metadata.num_actual_tokens == 0:
+                    continue
+                # A local decode shard can still belong to a global prefill.
+                if isinstance(metadata, AscendDSAPCPMetadata) and metadata.pcp_has_global_prefill:
+                    continue
+                req = metadata.req_metadata
+                # In decode-only batches, num_decodes includes padding. Compare host counts to avoid an NPU sync.
+                if req is None or req.num_actual_reqs == metadata.num_decodes:
+                    continue
+                # DSA MTP uses SWA only. Padded requests have zero KV length, so
+                # keep the SAS tiling and prevent zeroing beyond the real Q rows.
+                draft_metadata[name] = copy(metadata)
+                draft_metadata[name].req_metadata = copy(req)
+                draft_metadata[name].req_metadata.query_start_loc = req.query_start_loc.clamp(
+                    max=metadata.num_actual_tokens
+                )
+                continue
+
             if not isinstance(metadata, AscendMLAMetadata) or metadata.decode is None:
                 continue
             query_ends = metadata.decode.actual_seq_lengths_q
@@ -396,6 +444,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 target_attn_groups,
                 kernel_block_sizes=kernel_block_sizes,
             )
+            # Share the stable buffer updated in place for each proposal, including graph padding.
+            model_state.draft_idx_mapping = self.idx_mapping
 
             # Use the first executable draft attention layer as the architecture
             # discriminator and cache it for ACL graph parameter updates.
@@ -455,11 +505,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         self.on_prefill_end(self.max_num_reqs)
 
         # A prefill producer can keep a multi-step drafter but verify no drafts.
-        verification_width = (
-            self.num_speculative_steps
-            if vllm_version_is("0.35.0")
-            else self.vllm_config.num_spec_tokens_for_verification
-        )
+        verification_width = self.vllm_config.num_spec_tokens_for_verification
         if verification_width <= 1:
             return
 
@@ -573,14 +619,15 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         attn_metadata, slot_mappings = super()._build_drafter_attn_metadata(
             input_batch, attn_metadata, slot_mappings, cg_mode, for_capture
         )
+        # Avoid clamping offsets for target-only DSA layers.
+        draft_metadata = {
+            name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
+        }
         if cg_mode == CUDAGraphMode.FULL:
             # Preserve the target's padded query offsets for FULL replay.
-            # Only the non-FULL forward applies the MLA query-tail adjustment.
-            self.draft_graph_replay_metadata = {
-                name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
-            }
+            self.draft_graph_replay_metadata = draft_metadata
         else:
-            attn_metadata = self._get_draft_prefill_metadata(attn_metadata)
+            attn_metadata = self._get_draft_prefill_metadata(draft_metadata)
         return attn_metadata, slot_mappings
 
     def _prefill(
