@@ -1,30 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import pytest
 import torch
-from vllm.config import CompilationConfig, CUDAGraphMode
-from vllm.v1.worker.gpu import cudagraph_utils
 
-import vllm_ascend.compilation.breakable_aclgraph as breakable_mod
-from vllm_ascend.models.deepseek_v41 import decoder_replay_aclgraph as acl_mod
 from vllm_ascend.models.deepseek_v41.decoder_replay_aclgraph import (
     ReplayInputBuffers,
     replay_bucket,
     replay_capture_sizes,
 )
-
-
-@pytest.fixture(autouse=True)
-def _graph_manager_env(monkeypatch):
-    monkeypatch.setattr(
-        cudagraph_utils,
-        "get_pp_group",
-        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
-    )
-    monkeypatch.setattr(cudagraph_utils.current_platform, "get_global_graph_pool", lambda: None)
 
 
 def _sizes(**overrides):
@@ -102,58 +86,3 @@ def test_replay_buffers_reject_invalid_bucket_widths():
     large = _buffers(bucket=8)
     with pytest.raises(ValueError, match="exceeds the shared 8-row buffer"):
         ReplayInputBuffers.slices_of(large, 16)
-
-
-def _manager_config(dtype=None):
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(hc_mult=2, hidden_size=3),
-            dtype=dtype or torch.float32,
-            max_model_len=8192,
-        ),
-        compilation_config=CompilationConfig(
-            cudagraph_mode=CUDAGraphMode.PIECEWISE,
-            use_breakable_cudagraph=True,
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=16),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        attention_config=SimpleNamespace(hisparse_config=None),
-    )
-
-
-def test_graph_manager_run_uses_the_prepared_bucket_width(monkeypatch):
-    calls = []
-
-    class FakeWrapper:
-        def __init__(self, runnable, vllm_config):
-            pass
-
-        def __call__(self, *inputs):
-            calls.append([t.shape[0] for t in inputs])
-            return inputs[0].clone(), inputs[1].clone()
-
-    monkeypatch.setattr(breakable_mod, "BreakableACLGraphWrapper", FakeWrapper)
-    layers = SimpleNamespace(window=2, run_layers=lambda *states: states)
-    manager = acl_mod.DecoderReplayAclGraphManager(
-        _manager_config(), torch.device("cpu"), layers, [4, 8], ids_dtype=torch.int32
-    )
-
-    hidden = torch.arange(6 * 2 * 3, dtype=torch.float32).reshape(6, 2, 3)
-    pre_mix = torch.arange(6 * 2, dtype=torch.float32).reshape(6, 2)
-    positions = torch.arange(6, dtype=torch.int64)
-    input_ids = torch.arange(100, 106, dtype=torch.int32)
-    rows = torch.tensor([4, 5, 0])
-
-    # Without an explicit bucket the graph is picked from the kept row count.
-    outputs = manager.run(rows, hidden, pre_mix, positions, input_ids)
-    assert calls == [[4, 4, 4, 4]]
-    assert [out.shape[0] for out in outputs] == [3, 3]
-    assert not manager.buffers[4].hidden_states[3:].count_nonzero()
-
-    # The metadata was built for the prepared bucket, so the graph must replay
-    # at that width even though the step has fewer kept rows.
-    calls.clear()
-    outputs = manager.run(rows, hidden, pre_mix, positions, input_ids, bucket=8)
-    assert calls == [[8, 8, 8, 8]]
-    assert [out.shape[0] for out in outputs] == [3, 3]
-    assert not manager.buffers[8].hidden_states[3:].count_nonzero()

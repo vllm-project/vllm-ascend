@@ -11,6 +11,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
 from vllm_ascend.models.deepseek_v41.engram import model_state as deepseek_v41
 from vllm_ascend.ops.triton import engram_lookback
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
@@ -265,16 +266,11 @@ def test_decoder_replay_upload_skips_initialized_full_graph_steps(monkeypatch):
             self.copy_count += 1
             self.gpu[:count].copy_(torch.from_numpy(self.np[:count]))
 
-    class StubLayers:
-        trim_threshold = 8
-
-        def graph_uses_replay_batch(self, num_tokens):
-            return self.trim_threshold is not None and num_tokens >= self.trim_threshold
-
     class StubDecoderReplayState:
         def __init__(self):
             self.slots = None
-            self.layers = StubLayers()
+            self.layers = AscendDecoderReplayLayers(2, lambda *states: states, [])
+            self.layers.trim_threshold = 8
             self.calls = []
 
         def prepare(self, inputs, mode, *, for_capture=False):

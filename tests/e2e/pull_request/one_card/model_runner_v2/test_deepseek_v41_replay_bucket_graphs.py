@@ -44,7 +44,7 @@ def _run_layers(hidden_states, pre_mix, positions, input_ids):
     # Elementwise per row, so padding rows cannot change the kept rows.
     positions_f = positions.to(hidden_states.dtype).view(-1, 1, 1)
     ids_f = input_ids.to(pre_mix.dtype).view(-1, 1)
-    return hidden_states * 2.0 + positions_f, pre_mix + ids_f
+    return hidden_states * 2.0 + positions_f + hidden_states.sum(dim=0, keepdim=True), pre_mix + ids_f
 
 
 def _graph_context(num_tokens, mode=CUDAGraphMode.PIECEWISE):
@@ -356,6 +356,8 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
         assert manager.capture_stream is not outer_stream
         assert set(prepared_buckets) == set(SIZES)
 
+        # Runtime setup: route the real State through the Manager and observe
+        # which explicit bucket each replayed step requests.
         original_run = manager.run
         run_calls = []
 
@@ -373,23 +375,26 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             torch.npu.synchronize()
             return hidden, pre_mix, positions, input_ids, outputs
 
-        # Replay phase. Each case computes its own rows, bucket and metadata
-        # width; State output is compared with these independent expectations.
+        # Replay and output validation. Each case computes its own rows, bucket
+        # and metadata width; a None query list is the dummy PIECEWISE case.
         scenarios = [
-            ([480], False),
-            ([480, 100], False),
-            ([480, 480, 150, 50], False),
-            ([480], False),
-            ([100], True),
-            ([600], True),
+            ([480], False, False),
+            ([480, 100], False, False),
+            ([480, 480, 150, 50], False, False),
+            ([480], False, False),
+            ([100], True, False),
+            ([600], True, False),
+            (None, None, True),
         ]
-        step = 0
-        for query_lens, keeps_rows in scenarios:
-            step += 1
-            kept_lens, expected_rows = _expected_replay(query_lens, keeps_rows=keeps_rows)
+        for step, (query_lens, keeps_rows, is_dummy) in enumerate(scenarios, start=1):
+            if is_dummy:
+                batch = AscendInputBatch.make_dummy(MAX_REQS, OUTER_ROWS, input_buffers)
+                kept_lens, expected_rows, expected_bucket = [], None, None
+            else:
+                kept_lens, expected_rows = _expected_replay(query_lens, keeps_rows=keeps_rows)
+                expected_bucket = _expected_bucket(sum(kept_lens))
+                batch = _replay_batch(input_buffers, query_lens, device)
             kept_total = sum(kept_lens)
-            expected_bucket = _expected_bucket(kept_total)
-            batch = _replay_batch(input_buffers, query_lens, device)
             state.keeps_rows.fill(False)
             if keeps_rows:
                 state.keeps_rows[: len(query_lens)] = True
@@ -424,24 +429,42 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 for name in BUFFER_NAMES:
                     assert not getattr(buffers, name)[kept_total:].count_nonzero()
 
-        # A dummy PIECEWISE batch must keep the outer graph on its captured
-        # eager path and must not call a replay graph or build replay metadata.
-        step += 1
-        dummy_batch = AscendInputBatch.make_dummy(MAX_REQS, OUTER_ROWS, input_buffers)
-        run_calls.clear()
-        metadata_before = len(recorder.calls)
-        state.prepare(replay_inputs(dummy_batch, OUTER_ROWS), CUDAGraphMode.PIECEWISE)
-        assert state.layers.rows is None
-        assert state.layers.run_graph is None
-        assert state.layers.num_padded_rows is None
-        assert len(recorder.calls) == metadata_before
-        hidden, pre_mix, positions, input_ids, outputs = run_outer(step)
-        assert run_calls == []
-        _assert_outputs_match_eager(outputs, hidden, pre_mix, positions, input_ids, None)
+        # Reuse the captured buckets to cover Manager auto/explicit selection.
+        # Markers injected after clear_padding() are summed by the captured
+        # layers, so the returned valid rows expose the executed graph width.
+        original_runner = manager.breakable_cg_runner
+        padding_marker = None
 
+        def run_graph_runner(*inputs):
+            if padding_marker is not None:
+                num_rows, marker = padding_marker
+                inputs[0][num_rows:].fill_(marker)
+            return original_runner(*inputs)
+
+        manager.breakable_cg_runner = run_graph_runner
+        rows = torch.tensor([4, 5, 0], dtype=torch.int64, device=device)
+        hidden = torch.arange(6 * HC * HIDDEN, dtype=torch.float32, device=device).reshape(6, HC, HIDDEN)
+        pre_mix = torch.arange(6 * HC, dtype=torch.float32, device=device).reshape(6, HC)
+        positions = torch.arange(6, dtype=torch.int64, device=device)
+        input_ids = torch.arange(100, 106, dtype=torch.int32, device=device)
+        reference_hidden, reference_pre_mix = _run_layers(hidden[rows], pre_mix[rows], positions[rows], input_ids[rows])
+        for requested_bucket, executed_bucket in ((None, _expected_bucket(rows.numel())), (256, 256)):
+            marker = 7.0
+            padding_marker = (rows.numel(), marker)
+            outputs = manager.run(rows, hidden, pre_mix, positions, input_ids, bucket=requested_bucket)
+            extra = (executed_bucket - rows.numel()) * marker
+            torch.testing.assert_close(outputs[0], reference_hidden + extra)
+            torch.testing.assert_close(outputs[1], reference_pre_mix)
+            assert [out.shape[0] for out in outputs] == [3, 3]
+        padding_marker = None
+        manager.breakable_cg_runner = original_runner
+
+        # Statistics cover five graph hits, one eager fallback, and no hit for
+        # the dummy step.
         assert state.replay_stats["break_hit"] == 5
         assert state.replay_stats["fallback"] == 1
 
+        # Cleanup every graph owned by the outer wrapper and replay Manager.
         outer.clear_graphs()
         manager.breakable_cg_runner.clear_graphs()
         torch.npu.synchronize()

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.forward_context import BatchDescriptor, ForwardContext, override_forward_context
 
 import vllm_ascend.ascend_config as ascend_config
 from vllm_ascend.ascend_forward_context import MoECommType
@@ -451,44 +452,46 @@ def test_model_replays_only_layers_after_kv_sources(
         torch.testing.assert_close(actual[rows], reference[rows])
 
 
-def test_piecewise_replay_batch_follows_the_graph_token_count(monkeypatch):
-    graph_tokens = [2048]
-    replay = replay_mod.AscendDecoderReplayLayers(2, lambda *states: states, [])
-    monkeypatch.setattr(replay_mod, "in_piecewise_cudagraph", lambda: True)
-    monkeypatch.setattr(
-        replay_mod,
-        "get_forward_context",
-        lambda: SimpleNamespace(batch_descriptor=SimpleNamespace(num_tokens=graph_tokens[0])),
+def _graph_context(num_tokens, mode=CUDAGraphMode.PIECEWISE):
+    return ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        cudagraph_runtime_mode=mode,
+        batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
     )
+
+
+def test_piecewise_replay_batch_follows_the_graph_token_count():
+    replay = replay_mod.AscendDecoderReplayLayers(2, lambda *states: states, [])
 
     # Capture and replay agree on the graph's size, not on the live replay batch.
     replay.trim_threshold = 768
-    assert replay.uses_replay_batch()
-    graph_tokens[0] = 768
-    assert replay.uses_replay_batch()
-    graph_tokens[0] = 767
-    assert not replay.uses_replay_batch()
-    graph_tokens[0] = 512
-    assert not replay.uses_replay_batch()
+    for num_tokens, expected in ((2048, True), (768, True), (767, False), (512, False)):
+        with override_forward_context(_graph_context(num_tokens)):
+            assert replay.uses_replay_batch() is expected
     replay.trim_threshold = None
-    assert not replay.uses_replay_batch()
+    with override_forward_context(_graph_context(2048)):
+        assert not replay.uses_replay_batch()
 
     # Outside a graph the answer follows the replay batch the model state set.
-    monkeypatch.setattr(replay_mod, "in_piecewise_cudagraph", lambda: False)
-    assert not replay.uses_replay_batch()
+    with override_forward_context(_graph_context(2048, CUDAGraphMode.NONE)):
+        assert not replay.uses_replay_batch()
     replay.rows = torch.tensor([0, 1])
-    assert replay.uses_replay_batch()
+    with override_forward_context(None):
+        assert replay.uses_replay_batch()
 
 
-def test_piecewise_break_writes_fixed_output_buffers():
+def test_piecewise_break_fixed_outputs_skip_and_eager_fallback():
     calls = []
 
     def run_layers(hidden, pre_mix, positions, input_ids):
-        calls.append(1)
+        calls.append(input_ids)
         return hidden + 1, pre_mix + 2
 
     replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
     replay.context_factory = nullcontext
+    replay.run_graph = lambda *args, **kwargs: pytest.fail("replay graph must not run without input_ids")
     hidden = torch.arange(8).float().reshape(4, 2)
     pre_mix = torch.zeros(4, 1)
     positions = torch.arange(4)
@@ -505,6 +508,7 @@ def test_piecewise_break_writes_fixed_output_buffers():
     second = replay._run_in_graph_break(hidden, pre_mix, positions, None)
     assert [out.data_ptr() for out in second] == addresses
     torch.testing.assert_close(second[0], torch.tensor([[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]))
+    assert calls == [None, None]
 
     # A skip decided at replay time must also stay inside the break: the layers
     # do not run, and the fixed buffers are zeroed in place.
@@ -512,7 +516,7 @@ def test_piecewise_break_writes_fixed_output_buffers():
     third = replay._run_in_graph_break(hidden, pre_mix, positions, None)
     assert [out.data_ptr() for out in third] == addresses
     assert all(not out.count_nonzero() for out in third)
-    assert len(calls) == 2
+    assert calls == [None, None]
 
 
 def _piecewise_replay_inputs(breakable: bool):
@@ -583,9 +587,23 @@ def _gate_state(**overrides):
             lambda state, layers: setattr(layers, "image_token_mask_replay", True), None, id="image-token-mask"
         ),
         pytest.param(lambda state, layers: setattr(state, "model", SimpleNamespace()), None, id="no-raw-input-tokens"),
+        # Breakable PIECEWISE refreshes pending Engram lookups before replay,
+        # so an uncapturable producer must not disable decoder replay trimming.
+        pytest.param(
+            lambda state, layers: setattr(
+                state,
+                "model",
+                SimpleNamespace(
+                    model=SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False),
+                    requires_raw_input_tokens=True,
+                ),
+            ),
+            768,
+            id="uncapturable-engram-lookup",
+        ),
     ],
 )
-def test_trim_threshold_gate_basic_exclusions(mutate, expected):
+def test_trim_threshold_gate_layouts_and_engram(mutate, expected):
     state = _gate_state()
     layers = SimpleNamespace(window=128, trim_threshold=None)
     mutate(state, layers)
@@ -659,18 +677,6 @@ def test_trim_threshold_gate_uses_prefill_capture_range_for_expert_parallel(monk
     assert seen_widths == [1024]
 
 
-def test_trim_threshold_gate_allows_uncapturable_engram_lookups():
-    # Breakable PIECEWISE refreshes pending Engram lookups before replay, so an
-    # uncapturable producer must not disable decoder replay trimming.
-    inner = SimpleNamespace(has_engram=True, can_capture_engram_producer=lambda: False)
-    state = _gate_state(model=SimpleNamespace(model=inner, requires_raw_input_tokens=True))
-    layers = SimpleNamespace(window=128, trim_threshold=None)
-
-    EngramModelState._initialize_replay_trim_threshold(state, layers)
-
-    assert layers.trim_threshold == 768
-
-
 @pytest.mark.parametrize("num_late_aux", [0, 3])
 def test_skip_decoder_writes_cut_kv_and_zeros_late_aux(monkeypatch, num_late_aux):
     selected = tuple(range(num_late_aux))
@@ -709,30 +715,6 @@ def test_trim_threshold_must_exceed_the_replay_window():
 
     with pytest.raises(ValueError, match="must exceed the replay window"):
         EngramModelState._initialize_replay_trim_threshold(state, layers)
-
-
-def test_replay_graph_is_not_used_without_input_ids():
-    calls = []
-
-    def run_layers(hidden, pre_mix, positions, input_ids):
-        calls.append(input_ids)
-        return hidden + 1, pre_mix + 2
-
-    replay = replay_mod.AscendDecoderReplayLayers(2, run_layers, [])
-    replay.context_factory = nullcontext
-    replay.rows = torch.tensor([0, 1])
-    replay.num_actual_rows = 2
-    replay.num_padded_rows = 2
-    replay.run_graph = Mock()
-    hidden = torch.zeros(2, 2)
-    pre_mix = torch.zeros(2, 1)
-    positions = torch.arange(2)
-
-    outputs = replay._run_replay((hidden, pre_mix, positions, None))
-
-    replay.run_graph.assert_not_called()
-    assert calls == [None]
-    torch.testing.assert_close(outputs[0], torch.ones(2, 2))
 
 
 @pytest.mark.parametrize(
