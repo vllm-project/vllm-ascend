@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -321,10 +321,21 @@ def test_post_send_sync_only_when_npu_available(available):
 
 def test_non_sender_drains_source_without_validating_placeholder_tensors():
     engine = _trainer(False)
+    engine.device = torch.device("cpu")
     seen = []
+    active_device = None
+
+    @contextmanager
+    def fake_device(dev):
+        nonlocal active_device
+        prev, active_device = active_device, dev
+        try:
+            yield
+        finally:
+            active_device = prev
 
     def source():
-        seen.append(True)
+        seen.append(active_device)
         yield "w", None
 
     iter_source = MagicMock()
@@ -336,12 +347,13 @@ def test_non_sender_drains_source_without_validating_placeholder_tensors():
     iter_source.metadata = []
     engine.rank = 1
     with (
-        patch.object(torch, "npu", SimpleNamespace(device=lambda _: nullcontext()), create=True),
+        patch.object(torch, "npu", SimpleNamespace(device=fake_device), create=True),
         patch.object(engine, "_post_send_sync"),
     ):
         engine.send_weights()
-    assert seen == [True]
-    engine.client.start_weight_update.assert_not_called()
+    assert seen == [engine.device]
+    assert active_device is None
+    assert engine.client.method_calls == []
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -900,18 +912,17 @@ def test_trainer_broadcast_and_discard_multi_source(packed, group_rank, src, is_
 def test_trainer_discard_packed_reuses_single_buffer_and_skips_empty_chunks():
     engine = _trainer(sender=False)
     engine.device = torch.device("cpu")
-    engine.model_update_group = MagicMock(rank=1)
     engine.packed = True
     engine.packed_buffer_size_bytes = 32
     stream = MagicMock()
     recorded: list[tuple[int, int, int, int, Any]] = []
 
     def record_broadcast(tensor, *, src, stream):
-        # Record metadata/pointers only so the mock does not extend tensor lifetime.
+        # Record metadata/pointers only so the stub does not extend tensor lifetime.
         storage = tensor.untyped_storage()
         recorded.append((tensor.numel(), storage.nbytes(), storage.data_ptr(), src, stream))
 
-    engine.model_update_group.broadcast.side_effect = record_broadcast
+    engine.model_update_group = SimpleNamespace(rank=1, broadcast=record_broadcast)
     npu_stub = SimpleNamespace(device=lambda _: nullcontext(), current_stream=lambda: stream)
 
     # 1. Equal-size cross-chunk split with leading empty tensor.

@@ -176,14 +176,16 @@ Use layerwise reload with fused MC2 or MegaMoE.
 The dense `hccl` backend supports multi-source broadcast when parameters are
 owned by disjoint groups of trainer ranks (for example, pipeline stages).
 Declare each parameter's `owners` in `WeightSource.metadata` and pass each
-trainer rank's `rank` along with `world_size = num_broadcasters + num_workers`
-to `HCCLTrainerInitInfo`:
+trainer rank's `rank` to `HCCLTrainerInitInfo`:
 
-- Only the first owner of each parameter group joins the HCCL transfer group
-  as a broadcaster rank (`[0, num_broadcasters)`); other trainer ranks stay
-  outside the transfer group and only participate in trainer-side gathering.
-- Inference workers join at `rank_offset = num_broadcasters`, receive each
-  broadcaster's slice by `src`, and cache metadata per `(model, src)`.
+- Rank 0 always joins the transfer group even when it owns no parameters. Let
+  `first_owners = {0 if m.owners is None else m.owners[0] for m in metadata}` and
+  `group_ranks = sorted({0, *first_owners})`.
+- Set `rank_offset = len(group_ranks)` and `world_size = rank_offset + num_workers`.
+  Other trainer ranks stay outside the transfer group and only participate in
+  trainer-side gathering.
+- Inference workers receive each broadcaster's slice by `src` (its index in
+  sorted `group_ranks`) and cache metadata per `(model, src)`.
 - Multi-source broadcast applies to dense `hccl` only; `sparse_hccl` remains
   single-source (`rank_offset=1`).
 

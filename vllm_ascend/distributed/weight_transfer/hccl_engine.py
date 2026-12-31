@@ -329,7 +329,8 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         if self._state != "ready":
             raise RuntimeError(f"HCCL trainer is {self._state}; create a new engine before sending again")
         try:
-            super().send_weights()
+            with torch.npu.device(self.device):
+                super().send_weights()
         except BaseException:
             self._state = "failed"
             self._release_group()

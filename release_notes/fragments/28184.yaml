@@ -8,5 +8,6 @@ entries:
       trainer-side all-gather aggregation for disjointly sharded parameters.
       Enable it on the trainer by setting `ParamMeta.owners` in
       `WeightSource.metadata` and setting `world_size` to
-      `num_broadcasters + num_workers`; single-source broadcast remains the
-      default.
+      `len(sorted({0, *first_owners})) + num_workers` (rank 0 always joins the
+      transfer group even if it owns no parameters); single-source broadcast
+      remains the default.
