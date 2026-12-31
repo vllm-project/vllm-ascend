@@ -1,5 +1,5 @@
 test_name: Kimi-K3.1-Pro-W4A8-E256-A5-1P1D-PureD-Perf
-model: &model /mnt/share/g30086705/weights/Kimi-K3.1-Pro-w4a8-mxfp-EP256
+model: &model /root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-w4a8-mxfp-EP256
 num_nodes: 2
 npu_per_node: 8
 dp_load_balancing: external
@@ -121,7 +121,7 @@ templates:
   - '{"enable_mlapo": false, "enable_flashcomm1": true, "enable_shared_expert_dp": true, "multistream_overlap_shared_expert": true, "enable_fused_mc2":
     0, "enable_force_eplb": false}'
   - --speculative-config
-  - '{"method": "dspark", "model": "/mnt/share/z00977769/dspark-c8-quant-20261113/k-latent-v2/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
+  - '{"method": "dspark", "model": "/root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
     3, "draft_tensor_parallel_size": 4, "draft_sample_method": "greedy", "enforce_eager": false, "kv_cache_dtype": "bfloat16", "rejection_sample_method":
     "standard", "quantization": "ascend"}'
   - --kv-transfer-config
@@ -197,7 +197,7 @@ templates:
   - '{"enable_mlapo": true, "multistream_overlap_shared_expert": true, "scheduler_config": {"recompute_scheduler_enable": true}, "enable_shared_expert_dp":
     true}'
   - --speculative-config
-  - '{"method": "dspark", "model": "/mnt/share/z00977769/dspark-c8-quant-20261113/k-latent-v2/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
+  - '{"method": "dspark", "model": "/root/.cache/modelscope/hub/models/g30086705/Kimi-K3.1-Pro-DSpark-preview-C8-KLatent", "num_speculative_tokens":
     3, "draft_tensor_parallel_size": 8, "draft_sample_method": "greedy", "enforce_eager": false, "kv_cache_dtype": "bfloat16", "rejection_sample_method":
     "standard", "quantization": "ascend"}'
   - --kv-transfer-config
@@ -238,7 +238,7 @@ benchmarks:
         marker = "generation_kwargs=dict("
         if base.count(marker) != 1:
             raise ValueError("Unexpected AISBench completions template")
-        root = Path("/mnt/share/g30086705/datasets/kimi31-a5-pured-v1")
+        root = Path("/root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1")
         for size in (16384, 131072):
             folder = root / str(size)
             ids = json.loads((folder / "prompt_ids.json").read_text())
@@ -297,7 +297,7 @@ benchmarks:
   warmup_pured_16k: &pured_16k
     case_type: performance
     model_path: *model
-    dataset_path_local: /mnt/share/g30086705/datasets/kimi31-a5-pured-v1/16384
+    dataset_path_local: /root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1/16384
     dataset_conf: gsm8k/gsm8k_gen_0_shot_cot_str_perf
     request_conf: vllm_api_k31_a5_16384
     num_prompts: 100
@@ -328,7 +328,7 @@ benchmarks:
 
   warmup_pured_128k: &pured_128k
     <<: *pured_16k
-    dataset_path_local: /mnt/share/g30086705/datasets/kimi31-a5-pured-v1/131072
+    dataset_path_local: /root/.cache/modelscope/hub/models/g30086705/kimi31-a5-pured-v1/131072
     request_conf: vllm_api_k31_a5_131072
     batch_size: 40
   cache_128k_before:
@@ -370,7 +370,7 @@ benchmarks:
                 rows = csv.reader(stream)
                 header = next(rows)
                 col, = [i for i, name in enumerate(header)
-                        if re.fullmatch(r"(p|percentile)?90([.]0)?%?(percentile|th)?", name.lower().replace(" ", ""))]
+                        if re.fullmatch(r"(p|percentile)?90([.]0)?%?(th)?(percentile)?", name.lower().replace(" ", ""))]
                 row, = [r for r in rows if r and r[0].strip() == "TPOT"]
                 ms = float(row[col].strip().removesuffix("ms"))
                 print(size, "TPOT P90 (ms)", ms)
