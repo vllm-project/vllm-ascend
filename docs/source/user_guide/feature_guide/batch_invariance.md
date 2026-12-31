@@ -23,7 +23,7 @@ Batch invariance is crucial for several use cases:
 
 ## Hardware Requirements
 
-Batch invariance supports Atlas A2, A3, and 950PR&950DT Products.
+Batch invariance supports Atlas A2, A3, and 950PR&950DT Products. [DeepSeek Sparse Attention (DSA)](#deepseek-v32-sparse-operators) currently supports batch invariance only on Atlas A2 and A3.
 
 ## Software Requirements
 
@@ -208,6 +208,18 @@ Batch invariance has been tested and verified on the following models:
 | `Qwen/Qwen3.5-35B-A3B` | ✅ | ✅ | ❌ |
 
 Other models may also work, but these have been explicitly validated. If you encounter issues with a specific model, please report them on the [GitHub issue tracker](https://github.com/vllm-project/vllm-ascend/issues/new/choose).
+
+## DeepSeek-V3.2 sparse operators
+
+On Atlas A2 and A3, install Triton and enable `VLLM_BATCH_INVARIANT=1` to use the batch-invariant Lightning Indexer and sparse attention for prefill and decode. Use BF16 weights and KV cache, disable prefix caching and chunked prefill, and use a block size of 128 as described in [Scheduling Limitations](#scheduling-limitations).
+
+On Ascend A5 (950PR/950DT), enabling batch invariance for a DSA model that uses the Lightning Indexer raises `NotImplementedError` during configuration. To use native DSA on A5, set `VLLM_BATCH_INVARIANT=0` and leave `rl_config.enable_batch_invariant` disabled. This restriction does not change batch invariance for other models.
+
+- The Triton path uses packed queries (`TND`) and paged keys (`PA_BSND`). The Indexer selects 2,048 indices without returning scores. Sparse attention uses shared KV with separate RoPE and accepts 1–64 or 128 query heads, including 96-head groups padded to 128 by the caller.
+- Unsupported calls, including quantized caches, retain the native path. They are not covered by the Triton batch-invariance guarantee. The switch does not force a particular MoE communication policy or synchronize Vup.
+- A2 and A3 use a fixed KV tile of 32 across batch sizes. Batch invariance on one device does not imply bitwise equality across device families.
+
+The four-card regression for `deepseek-ai/DeepSeek-V3.2` uses the first four layers with BF16 dummy weights. It compares generated token IDs and the selected token's FP32 logprob at every step across 32 individual requests and one batch of 32. It does not measure full-model accuracy.
 
 ## Implementation Details
 

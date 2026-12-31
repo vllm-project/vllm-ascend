@@ -25,7 +25,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from tests.ut.base import TestBase
 from tests.ut.graph_dispatch_fixture import CudagraphDispatcher
 from vllm_ascend import platform
-from vllm_ascend.ascend_config import EplbConfig, KVPPConfig
+from vllm_ascend.ascend_config import EplbConfig, KVPPConfig, RlConfig
 from vllm_ascend.ascend_forward_context import MoECommType, mrv2_draft_routing_context, override_mrv2_in_profile_run
 from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
@@ -40,12 +40,14 @@ from vllm_ascend.feature_validation import (
     _validate_adaptive_verification_config,
     _validate_draft_decode_context_parallel_config,
     _validate_draft_early_exit_config,
+    _validate_dsa_batch_invariance,
     _validate_eplb_config,
     _validate_full_graph_ep_lora,
     _validate_kv_load_failure_policy,
     _validate_parallel_config,
     _validate_speculative_watermarking,
     _validate_target_dcp_config,
+    validate_features,
 )
 from vllm_ascend.models.config import (
     _normalize_mistral_large4_kv_cache_dtype,
@@ -122,6 +124,53 @@ def test_int8_long_kv_validates_effective_block_size():
     for block_size in (16, 48, 80, 112, 256):
         with pytest.raises(ValueError, match=rf"int8_swa_bf16 requires --block-size .*got {block_size}"):
             resolve(block_size)
+
+
+@pytest.mark.parametrize("via_rl_config", [False, True], ids=["env", "rl-config"])
+def test_a5_dsa_batch_invariance_rejected_at_config_validation(via_rl_config):
+    model = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="deepseek_v32", index_topk=2048))
+    profile = get_hardware_profile(AscendDeviceType.A5)
+    with (
+        patch.dict(os.environ, {"VLLM_BATCH_INVARIANT": "0" if via_rl_config else "1"}),
+        patch("vllm_ascend.feature_validation.get_current_hardware_profile", return_value=profile),
+    ):
+        ascend_config = SimpleNamespace(weight_nz_mode=0)
+        if via_rl_config:
+            RlConfig(enabled=True, enable_batch_invariant=True).apply(ascend_config)
+        # Read this case's environment even if a previous test cached or shadowed the lazy vLLM flag.
+        enabled = envs_vllm.environment_variables["VLLM_BATCH_INVARIANT"]()
+        assert enabled
+        with (
+            patch.object(envs_vllm, "VLLM_BATCH_INVARIANT", enabled),
+            pytest.raises(NotImplementedError, match=r"DSA.*Ascend A5.*VLLM_BATCH_INVARIANT=0"),
+        ):
+            validate_features(SimpleNamespace(model_config=model), ascend_config)
+
+
+@pytest.mark.parametrize(
+    "device,enabled,text,outer",
+    [
+        pytest.param(AscendDeviceType.A2, True, {"index_topk": 2048}, {}, id="a2-dsa"),
+        pytest.param(AscendDeviceType.A3, True, {"index_topk": 2048}, {}, id="a3-dsa"),
+        pytest.param(AscendDeviceType._310P, True, {"index_topk": 2048}, {}, id="310p-unchanged"),
+        pytest.param(AscendDeviceType.A5, False, {"index_topk": 2048}, {}, id="a5-native-dsa"),
+        pytest.param(AscendDeviceType.A5, True, {"model_type": "qwen3"}, {}, id="a5-dense"),
+        pytest.param(AscendDeviceType.A5, True, {"model_type": "deepseek_v3"}, {}, id="a5-mla"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": None}, {}, id="a5-indexer-disabled"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": 0}, {}, id="a5-zero-topk"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": 2048, "index_kpool": 2}, {}, id="a5-kpool"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": 2048}, {"index_kpool": 2}, id="a5-outer-kpool"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": 2048, "compress_ratios": [4]}, {}, id="a5-v4"),
+        pytest.param(AscendDeviceType.A5, True, {"index_topk": 2048}, {"compress_ratios": [4]}, id="a5-outer-v4"),
+    ],
+)
+def test_dsa_batch_invariance_allows_unaffected_configs(device, enabled, text, outer):
+    model = SimpleNamespace(hf_text_config=SimpleNamespace(**text), hf_config=SimpleNamespace(**outer))
+    with (
+        patch.object(envs_vllm, "VLLM_BATCH_INVARIANT", enabled),
+        patch("vllm_ascend.feature_validation.get_current_hardware_profile", return_value=get_hardware_profile(device)),
+    ):
+        _validate_dsa_batch_invariance(SimpleNamespace(model_config=model))
 
 
 def _dcp_kv_transfer_config(

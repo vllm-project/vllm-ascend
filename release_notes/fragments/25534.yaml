@@ -1,0 +1,8 @@
+pr: 25534
+entries:
+  - category: feature
+    text: >-
+      DeepSeek-V3.2 can use batch-invariant Triton Lightning Indexer and sparse attention
+      for BF16 inference on Ascend A2 and A3 with VLLM_BATCH_INVARIANT=1.
+      On Ascend A5, enabling batch invariance for Lightning Indexer DSA models raises
+      NotImplementedError at startup. Other models retain their existing behavior.

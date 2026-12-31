@@ -259,6 +259,8 @@ class HardwareCapability(Enum):
     GMM1_SITU_QUANT_MSD = auto()
     # Enable the custom QSFA route for GLM DSA packed INT8 attention.
     GLM_DSA_PACKED_INT8_QSFA = auto()
+    # Triton batch-invariant Lightning Indexer and sparse attention.
+    TRITON_BI_DSA = auto()
 
 
 class WeightFormat(Enum):
@@ -411,6 +413,8 @@ class HardwareProfile:
     # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
     # microbatch SDMA pipelining. None disables the pipeline.
     moe_allgather_microbatch_min_tokens: int | None = None
+    # Reject DSA workloads at configuration time only when native fallback cannot provide BI.
+    bi_dsa_unsupported_reason: str | None = None
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -515,6 +519,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
+                HardwareCapability.TRITON_BI_DSA,
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
                 HardwareCapability.NATIVE_INT8_SPARSE,
@@ -561,6 +566,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             capabilities=_A3_CAPABILITIES
             | {
                 HardwareCapability.KIMI_DECODE_FUSED_OPS,
+                HardwareCapability.TRITON_BI_DSA,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
@@ -599,6 +605,11 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            # TODO(#25534): Remove this restriction once A5 DSA passes UB and batch-invariance tests.
+            bi_dsa_unsupported_reason=(
+                "Batch-invariant DSA is unsupported on Ascend A5. Set VLLM_BATCH_INVARIANT=0 "
+                "and disable rl_config.enable_batch_invariant if configured."
+            ),
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception

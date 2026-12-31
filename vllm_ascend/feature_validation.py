@@ -16,6 +16,7 @@ from vllm_ascend.utils import (
     enable_sp,
     is_moe_model,
     model_supports_dcp,
+    model_uses_sfa_sparse,
     vllm_version_is,
 )
 
@@ -23,6 +24,19 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_ascend.ascend_config import AscendConfig, KVPPConfig
+
+
+def _validate_dsa_batch_invariance(vllm_config: VllmConfig) -> None:
+    # Global BI registration also serves non-DSA models, so reject only the affected workload here.
+    if not envs_vllm.VLLM_BATCH_INVARIANT or not model_uses_sfa_sparse(vllm_config.model_config):
+        return
+    # Some dense MLA configurations expose index_topk even with the indexer disabled.
+    topk = vllm_config.model_config.hf_text_config.index_topk
+    if not isinstance(topk, int) or topk <= 0:
+        return
+    reason = get_current_hardware_profile().bi_dsa_unsupported_reason
+    if reason is not None:
+        raise NotImplementedError(reason)
 
 
 def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
@@ -312,6 +326,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
         DeepSeek V4.1 producer-DCP validation records ``cache_config.kv_cache_layout``
         through upstream vLLM when the layout is unset.
     """
+    _validate_dsa_batch_invariance(vllm_config)
     _validate_target_dcp_config(vllm_config)
     _validate_speculative_watermarking(vllm_config)
     _validate_draft_early_exit_config(vllm_config)

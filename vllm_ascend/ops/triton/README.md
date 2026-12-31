@@ -93,6 +93,9 @@ calls shared normalization, activation and attention-gate operators directly.
 | [dcp/dcp_jit.py](dcp/dcp_jit.py) | DCP compile-only JIT owners |
 | [dcp/dcp_warmup.py](dcp/dcp_warmup.py) | SFA/MLA DCP owner registration and key coverage |
 | [attention_update.py](attention_update.py) | Model/attention primitive or shared utility |
+| [batch_invariant/dsa/attention_kernel.py](batch_invariant/dsa/attention_kernel.py) | [Batch-invariant sparse attention](docs/batch_invariant_dsa.md) |
+| [batch_invariant/dsa/indexer_kernel.py](batch_invariant/dsa/indexer_kernel.py) | [Batch-invariant Lightning Indexer](docs/batch_invariant_dsa.md) |
+| [batch_invariant/dsa/metadata.py](batch_invariant/dsa/metadata.py) | [Packed query metadata](docs/batch_invariant_dsa.md) |
 | [batch_invariant/matmul.py](batch_invariant/matmul.py) | Batch-invariant operations |
 | [batch_invariant/mean.py](batch_invariant/mean.py) | Batch-invariant operations |
 | [batch_invariant/rmsnorm.py](batch_invariant/rmsnorm.py) | Batch-invariant operations |
