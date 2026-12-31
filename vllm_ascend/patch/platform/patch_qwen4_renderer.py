@@ -196,7 +196,15 @@ class Qwen4Renderer(_BaseQwen4Renderer[HfTokenizer]):  # type: ignore[misc]
             if supports_kw(tokenizer_cls.apply_chat_template, key, allow_var_kwargs=False)
         }
         kwargs["tokenize"] = True
-        return tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        token_ids = tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
+        # Start reasoning on a new line only when the generation prompt ends with an open think block.
+        if (
+            kwargs.get("add_generation_prompt", True)
+            and token_ids
+            and token_ids[-1] == tokenizer.convert_tokens_to_ids("<think>")
+        ):
+            return [*token_ids, *tokenizer.encode("\n", add_special_tokens=False)]
+        return token_ids
 
     def render_messages(
         self,

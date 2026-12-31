@@ -62,6 +62,14 @@ class StubTokenizer:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
         self.conversations: list[Any] = []
+        self.token_ids = [7, 8, 9]
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return _VOCAB[token]
+
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        assert not add_special_tokens
+        return list(text.encode())
 
     def apply_chat_template(
         self,
@@ -84,7 +92,7 @@ class StubTokenizer:
                 reasoning_effort=reasoning_effort,
             )
         )
-        return [7, 8, 9]
+        return self.token_ids
 
 
 class PooledStubTokenizer(StubTokenizer, ThreadSafeHFTokenizerMixin):
@@ -278,6 +286,24 @@ def test_apply_chat_template_normalizes_and_filters_kwargs(tok_cls, chat_kwargs,
         assert recorded[key] == val
     for forbidden in ("chat_template", "continue_final_message", "thinking", "documents", "unsupported"):
         assert forbidden not in recorded
+
+
+@pytest.mark.parametrize(
+    ("chat_kwargs", "suffix", "append_newline"),
+    [
+        ({}, [_VOCAB["<think>"]], True),
+        ({"reasoning_effort": "off"}, [_VOCAB["<think>"], _VOCAB["</think>"]], False),
+        ({"add_generation_prompt": False}, [_VOCAB["<think>"]], False),
+        ({}, [_VOCAB["<think>"], ord("\n")], False),
+    ],
+)
+def test_newline_only_for_open_generation_prompt(chat_kwargs, suffix, append_newline) -> None:
+    tok = StubTokenizer()
+    tok.token_ids = [7, *suffix]
+    token_ids = _make_renderer(tok)._apply_chat_template(
+        [{"role": "user", "content": "hi"}], ChatParams(chat_template_kwargs=chat_kwargs)
+    )
+    assert token_ids == [7, *suffix] + ([ord("\n")] if append_newline else [])
 
 
 @pytest.mark.parametrize(
