@@ -161,10 +161,6 @@ def _config(tp, max_len):
     ],
 )
 def test_minimax_msa_component_layout(monkeypatch, cache_dtype, dtype, cache_format):
-    monkeypatch.setattr(
-        "vllm_ascend.models.minimax_m3.msa_m3.get_current_hardware_profile",
-        lambda: get_hardware_profile(AscendDeviceType.A3),
-    )
     layer = SimpleNamespace(
         num_kv_heads=1,
         head_dim=128,

@@ -643,11 +643,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             else:
                 k_insert = _cast_for_cache(k_insert, key_cache)
                 v_insert = _cast_for_cache(v_insert, value_cache)
-            use_bnsd = self.main_kv_cache_format == "fp8_bnbd"
-            if use_bnsd:
+            use_bnsd = key_cache.dtype == torch.int8 or self.main_kv_cache_format == "fp8_bnbd"
+            if self.main_kv_cache_format == "fp8_bnbd":
                 key_cache, value_cache = fp8_bnbd_views(self.kv_cache)
-            elif key_cache.dtype == torch.int8:
-                use_bnsd = key_cache.shape[1] == self.num_kv_heads
             DeviceOperator.reshape_and_cache(k_insert, v_insert, key_cache, value_cache, slots, use_bnsd=use_bnsd)
 
         idx_caches = self.indexer.index_cache.kv_cache
@@ -803,7 +801,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             # The fused kernel addresses token and head strides independently.
             k, v = fp8_bnbd_views(self.kv_cache)
             key_cache, value_cache = k.transpose(1, 2), v.transpose(1, 2)
-        elif key_cache.dtype == torch.int8 and key_cache.shape[1] == self.num_kv_heads:
+        elif key_cache.dtype == torch.int8:
             # The writer takes token-major views and uses their strides to write BNBD directly.
             key_cache, value_cache = key_cache.transpose(1, 2), value_cache.transpose(1, 2)
         index_pair = self.indexer.index_cache.kv_cache

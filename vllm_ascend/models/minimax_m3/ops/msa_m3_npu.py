@@ -167,9 +167,7 @@ def _decode_gbsa_metadata_key(
 
 
 def _gbsa_kv_layout(quant_mode: int, fp8_bnbd: bool) -> str:
-    if quant_mode == _GBSA_INT8_FULL_QUANT:
-        return "PA_BNBD" if get_current_hardware_profile().minimax_m3_int8_bnbd else "PA_BBND"
-    return "PA_BNBD" if quant_mode == _GBSA_Q_FP8_KV_FP4 or fp8_bnbd else "PA_BBND"
+    return "PA_BNBD" if quant_mode in (_GBSA_INT8_FULL_QUANT, _GBSA_Q_FP8_KV_FP4) or fp8_bnbd else "PA_BBND"
 
 
 def _build_generic_block_sparse_attention_metadata(

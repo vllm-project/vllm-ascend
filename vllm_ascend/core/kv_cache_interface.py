@@ -382,10 +382,9 @@ class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
         return super().state_content_size_bytes + get_dtype_size(torch.float32)
 
     def get_packed_cache_layout(
-        self, kernel_block_size: int, *, head_major: bool = False
+        self, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        axes = (self.num_kv_heads, kernel_block_size) if head_major else (kernel_block_size, self.num_kv_heads)
-        kv_shape = (*axes, self.head_size)
+        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
         # The singleton scale lane gives Mooncake the usual HND block axes.
         scale_shape = (self.num_kv_heads, kernel_block_size, 1)
         return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)

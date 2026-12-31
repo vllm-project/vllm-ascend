@@ -1039,10 +1039,11 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
             raise ValueError("MiniMax attention kernel block size must divide the manager block size.")
         blocks = num_blocks * (spec.block_size // block_size)
         if isinstance(spec, AscendMiniMaxM3Int8CacheSpec):
-            shapes, dtypes = spec.get_packed_cache_layout(
-                block_size, head_major=get_current_hardware_profile().minimax_m3_int8_bnbd
-            )
-            return tuple((blocks, *shape) for shape in shapes), dtypes
+            # INT8 GBSA uses head-major K/V pages. The packed K scale is already head-major.
+            (kv_shape, _, scale_shape), dtypes = spec.get_packed_cache_layout(block_size)
+            tokens, heads, dim = kv_shape
+            page = (blocks, heads, tokens, dim)
+            return (page, page, (blocks, *scale_shape)), dtypes
         key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)[1:]
         return (key_shape, (*key_shape[:-1], spec.head_size_v)), (spec.dtype, spec.dtype)
 
