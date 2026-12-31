@@ -178,11 +178,14 @@ def test_last_shared_hook_submits_writes_once():
         metadata=SimpleNamespace(num_computed_tokens=16, num_scheduled_tokens=16),
         consumer_engine_id="d",
         expected_ranks={target},
+        resolved_metadata=None,
         error=None,
     )
     obj._reqs_send_state = {"r": state}
-    obj._pending_sends = []
-    obj._sending_futures = {"d": [Future()]}
+    obj._pending_sends = {}
+    obj._write_results = queue.SimpleQueue()
+    obj._shared_writes = {}
+    obj._inflight_writes = {"d": 1}
     obj._sender_executor = SimpleNamespace(submit=Mock(side_effect=[resident_write, shared_write]))
     obj._execute_layer_transfer = Mock()
     obj._build_layer_transfer_request = Mock(return_value=(SimpleNamespace(request_id="r"), event))
@@ -202,12 +205,12 @@ def test_last_shared_hook_submits_writes_once():
     obj._process_sending_requests.assert_called_once_with(layer_hook=True, force=True, wait_for_metadata=True)
     obj._send_completions.assert_called_once_with()
     metadata_future.result.assert_called_once()
-    assert {batch.layer_name: future for batch, future in obj._pending_sends} == {
+    assert {batch.layer_name: future for future, (_, batch) in obj._pending_sends.items()} == {
         resident: resident_write,
         shared: shared_write,
     }
     assert state.available_layers == {resident: (32, event)}
-    obj._pending_sends.append((SimpleNamespace(layer_name=other_shared), Future()))
+    obj._shared_writes[1] = {Future()}
     waited: list[Future[str | None]] = []
     wait_futures = Mock(side_effect=waited.extend)
     wait = load(PUSH, "wait_for_layer_reuse", {"wait_futures": wait_futures}, OWNER)
