@@ -1,8 +1,0 @@
-pr: 29634
-entries:
-  - category: bugfix
-    text: >-
-      W4A8 MXFP4 and W8A8 MXFP8 checkpoint updates now reject unsafe
-      `--sleep-preserve-parameter-names` rules that could silently corrupt frozen
-      weights or scales after level-2 sleep. Remove the matching rule and resend
-      the affected parameters, or preserve the entire layer for Layerwise updates.
