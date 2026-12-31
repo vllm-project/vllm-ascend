@@ -205,12 +205,8 @@ class TreeRecurrentKernel(AscendTritonJitKernel["TreeRecurrentKernel.CompileKey"
             ),
             out=TritonWarmupTensor(compile_key.dtype, shape=(compile_key.dv,)),
             offsets=TritonWarmupTensor(torch.int32, shape=(2,)),
-            pages=TritonWarmupTensor(
-                torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
-            ),
-            columns=TritonWarmupTensor(
-                torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
-            ),
+            pages=TritonWarmupTensor(torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)),
+            columns=TritonWarmupTensor(torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)),
             # B is grid-only; the kernel reads the batch from program ids.
             page_stride=compile_key.slots,
             slots=compile_key.slots,

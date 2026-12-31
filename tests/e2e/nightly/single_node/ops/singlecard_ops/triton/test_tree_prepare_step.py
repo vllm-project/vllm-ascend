@@ -66,7 +66,9 @@ def test_prepare_step_builds_topology_for_decode_rows():
             prior = history[request].tolist()
             if node == 0:
                 expected_prefix[group] = torch.tensor(prior)
-            expected_columns[group, node] = max(prior[width - 2] - (width - 2), 0) if node == 0 else parents_np[row][node]
+            expected_columns[group, node] = (
+                max(prior[width - 2] - (width - 2), 0) if node == 0 else parents_np[row][node]
+            )
             ancestor = node
             for dist in range(width):
                 expected_windows[offset + node, width - 1 - dist] = offset + ancestor if ancestor >= 0 else ancestor

@@ -101,9 +101,7 @@ CASES = [
 @pytest.mark.parametrize(("heads", "nv", "dk", "dv", "row_tokens", "slots", "exact"), CASES)
 def test_tree_recurrent_matches_reference(decay, heads, nv, dk, dv, row_tokens, slots, exact):
     rng = torch.Generator().manual_seed(29328)
-    q, k, v, g, beta, state, offsets, pages, columns = _tree_inputs(
-        rng, decay, heads, nv, dk, dv, row_tokens, slots
-    )
+    q, k, v, g, beta, state, offsets, pages, columns = _tree_inputs(rng, decay, heads, nv, dk, dv, row_tokens, slots)
     expected, expected_state = _reference(q, k, v, g, beta, state.clone(), offsets, pages, columns)
     device_state = state.npu()
     out = tree_recurrent(

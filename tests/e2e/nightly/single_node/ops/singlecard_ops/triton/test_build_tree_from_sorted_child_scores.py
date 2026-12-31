@@ -20,9 +20,7 @@ def sorted_candidates():
     ranks = torch.arange(candidates).view(1, 1, 1, candidates)
     # Distinct parent-slot offsets per request keep the two rows' rankings
     # from tying, so the smallest-parent tie rule is exercised by the walk.
-    parent_slots = torch.arange(candidates).view(1, 1, candidates, 1) + torch.tensor(
-        [0, 7]
-    ).view(2, 1, 1, 1)
+    parent_slots = torch.arange(candidates).view(1, 1, candidates, 1) + torch.tensor([0, 7]).view(2, 1, 1, 1)
     levels = torch.arange(depth).view(1, depth, 1, 1)
     # Sorted negative edge scores keep cumulative scores exact in FP32.
     scores = (-1024 * (ranks + 1) - 8 * parent_slots - levels).float().expand(requests, depth, candidates, candidates)
@@ -52,12 +50,10 @@ def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
 
     # Slice the innermost (ranked children) axis to match the device call.
     sliced_scores = [
-        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows]
-        for request_rows in scores
+        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows] for request_rows in scores
     ]
     sliced_slots = [
-        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows]
-        for request_rows in slots
+        [[row[:child_count] for row in depth_rows] for depth_rows in request_rows] for request_rows in slots
     ]
     for row in range(len(ids)):
         expected = reference_tree(ids[row], sliced_scores[row], sliced_slots[row], budget, child_count)

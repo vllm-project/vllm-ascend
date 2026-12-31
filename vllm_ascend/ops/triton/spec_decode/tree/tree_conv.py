@@ -88,10 +88,7 @@ def _supports_tensor_layout(
         or bias.device != x.device
     ):
         return False
-    if any(
-        t.device != x.device
-        for t in (weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src)
-    ):
+    if any(t.device != x.device for t in (weight, conv_state, cache_indices, query_start_loc, window_rows, prefix_src)):
         return False
     if not 1 <= width - 1 <= MAX_HISTORY_COLUMNS:
         return False
@@ -319,7 +316,7 @@ class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
         with_activation: bool,
         dtype: torch.dtype,
         dim_first: bool,
-    ) -> "TreeConvKernel.CompileKey":
+    ) -> TreeConvKernel.CompileKey:
         return self.CompileKey(conv_dim, width, columns, slots, has_bias, with_activation, dtype, dim_first)
 
     def get_warmup_keys(
@@ -332,7 +329,7 @@ class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
         has_bias: bool,
         with_activation: bool,
         dtype: torch.dtype,
-    ) -> list["TreeConvKernel.CompileKey"]:
+    ) -> list[TreeConvKernel.CompileKey]:
         # token_last and nodes are do_not_specialize, so only dtypes, the
         # constexprs and the page-layout strides key the compilation.
         return self._trace_dispatch(self.dispatch)(
@@ -346,7 +343,7 @@ class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
             dim_first=is_conv_state_dim_first(),
         )
 
-    def warmup_inputs(self, compile_key: "TreeConvKernel.CompileKey") -> dict[str, Any]:
+    def warmup_inputs(self, compile_key: TreeConvKernel.CompileKey) -> dict[str, Any]:
         conv_dim, width, columns = compile_key.conv_dim, compile_key.width, compile_key.columns
         dtype = compile_key.dtype
         if compile_key.dim_first:
@@ -361,9 +358,7 @@ class TreeConvKernel(AscendTritonJitKernel["TreeConvKernel.CompileKey"]):
             x=TritonWarmupTensor(dtype, shape=(1, conv_dim)),
             out=TritonWarmupTensor(dtype, shape=(1, conv_dim)),
             conv_state=conv_state,
-            cache=TritonWarmupTensor(
-                torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)
-            ),
+            cache=TritonWarmupTensor(torch.int32, shape=(1, compile_key.slots), strides=(compile_key.slots, 1)),
             query_start_loc=TritonWarmupTensor(torch.int32, shape=(2,)),
             window_rows=TritonWarmupTensor(torch.int32, shape=(1, width)),
             prefix_src=TritonWarmupTensor(torch.int32, shape=(1, width - 1)),

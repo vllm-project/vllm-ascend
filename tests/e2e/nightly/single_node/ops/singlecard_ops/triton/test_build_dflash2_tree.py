@@ -32,9 +32,7 @@ def test_dflash2_transition_scores_and_expansion(budget, unary_dtype):
     succ = factors(vocab, rank)
     hidden = factors(batch, depth, rank)
     tokens, parents = empty_layout(batch, budget)
-    build_dflash2_tree(
-        ids.npu(), unary.npu(), hidden.npu(), roots.npu(), pred.npu(), succ.npu(), tokens, parents
-    )
+    build_dflash2_tree(ids.npu(), unary.npu(), hidden.npu(), roots.npu(), pred.npu(), succ.npu(), tokens, parents)
     # The operator ranks min(candidates, budget) children per parent row.
     width = min(candidates, budget)
     for row in range(batch):

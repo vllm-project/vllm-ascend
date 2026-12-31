@@ -69,7 +69,7 @@ RUNNER_KWARGS: dict[str, Any] = dict(
 # The serving recipe's measured acceptance length. The band keeps head room
 # until the first A5 CI run calibrates the value (see the PR description).
 ACCEPTANCE_LENGTH = 9.5
-ACCEPTANCE_RTOL = 0.5
+ACCEPTANCE_RTOL = 0.15
 
 
 @pytest.mark.e2e_coverage(

@@ -56,9 +56,7 @@ def _pack_dflash2_score_operands_kernel(
     tl.store(right + offsets, succ_panel)
 
 
-class PackDflash2ScoreOperandsKernel(
-    AscendTritonJitKernel["PackDflash2ScoreOperandsKernel.CompileKey"]
-):
+class PackDflash2ScoreOperandsKernel(AscendTritonJitKernel["PackDflash2ScoreOperandsKernel.CompileKey"]):
     kernel = _pack_dflash2_score_operands_kernel
 
     @dataclass(frozen=True)
@@ -302,9 +300,7 @@ class BuildTreeBestFirstKernel(AscendTritonJitKernel["BuildTreeBestFirstKernel.C
             slot_ids=TritonWarmupTensor(
                 compile_key.slots_dtype, shape=(compile_key.depth, compile_key.candidates, compile_key.width)
             ),
-            out_tokens=TritonWarmupTensor(
-                torch.int32, shape=(1, compile_key.width), strides=(compile_key.width, 1)
-            ),
+            out_tokens=TritonWarmupTensor(torch.int32, shape=(1, compile_key.width), strides=(compile_key.width, 1)),
             out_parents=TritonWarmupTensor(torch.int32, shape=(1, 2)),
             budget=1,
             token_stride=1,

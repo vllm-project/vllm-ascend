@@ -52,9 +52,7 @@ def reference_tree(ids, values, slots, budget: int, width: int):
         tokens.append(ids[depth_i][slot])
         parents.append(parent)
         child_row = (depth_i + 1) * candidates + slot
-        pending[node] = (
-            add_edge(best, flat_values[child_row * width]) if depth_i + 1 < depth else float("-inf")
-        )
+        pending[node] = add_edge(best, flat_values[child_row * width]) if depth_i + 1 < depth else float("-inf")
         cursors[node] = child_row * width
         prefixes[node] = best
         if cursor % width < width - 1:
