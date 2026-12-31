@@ -1,0 +1,7 @@
+pr: 29580
+entries:
+  - category: bugfix
+    text: >-
+      Users no longer encounter EZ0026 during startup on Ascend 950 when both
+      shared-expert projections use offline W8A8_DYNAMIC quantization with
+      standard SwiGLU and clipping disabled.
