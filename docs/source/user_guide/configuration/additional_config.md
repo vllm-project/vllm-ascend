@@ -759,7 +759,6 @@ created with a different ring capacity. The reservation increases raw-ring memor
 and can affect attention block-size alignment; measure these effects separately
 from speculative decoding benefits.
 
-
 ## DFlash PD auxiliary tails
 
 `dflash_aux_config` is an explicit opt-in for independent target auxiliary
@@ -797,7 +796,6 @@ copy-on-write alone does not make the entire imported history exclusive.
 The shared directory holds immutable request-incarnation objects; deployment
 owners must retain objects until all readers finish and clean up expired data.
 
-
 ## Experimental fused target-tree PLE convolution
 
 `tree_spec_config.ple_fused_convolution` is a strict boolean, default `false`.
@@ -816,7 +814,6 @@ This caller option is preparation for validation: the kernel's complete planned
 validation and whole-model lifecycle/performance checks must finish before use.
 Default-off requests keep the existing Torch tree path.
 
-
 The target model state must explicitly advertise the corresponding
 `supports_fused_tree_ple` or `supports_fused_tree_gdn` capability. These options
 are independent of whether the proposer is MTP or DFlash2; general DFlash tree,
@@ -824,7 +821,6 @@ APC and eager-execution requirements still apply. Qwen4 provides the capability,
 but standalone MTP-operator evidence does not establish DFlash model accuracy or
 PD auxiliary-tail coverage. Missing auxiliary objects, incomplete spans, private
 slot violations and incomplete device events remain errors.
-
 
 `tree_spec_config.qsa_strided_row_copy=true` selects the existing strided row-copy
 wrappers for QSA main KV, raw key, raw RoPE-position and compressed-indexer

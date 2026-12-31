@@ -1,7 +1,9 @@
 # Deferred QSA state for Qwen4 DFlash tree verification
 
-This opt-in optimization applies to the experimental Qwen4 tree-verification
-framework. It is not standalone DFlash or Qwen4 enablement on upstream main.
+Status: experimental draft; latest-main device validation is pending.
+
+This draft includes the prerequisite Qwen4 tree-verification and DFlash PD
+framework. The optimization described here is the separate opt-in QSA change.
 
 ## State representation
 
