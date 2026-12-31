@@ -82,6 +82,7 @@ from vllm_ascend.core.kv_cache_interface import (
     UNIFIED_BLNHC_MODEL_TYPES,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    nz_mixed_plane_shapes,
     supports_unified_kv_cache_layout,
 )
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
@@ -1742,11 +1743,7 @@ def _reshape_kv_cache_v2(
 
                 if getattr(kv_cache_spec, "mla_cache_layout", None) == "nz_mixed":
                     # arch22 reads two contiguous PA_NZ planes (INT8 NoPE + BF16 RoPE) back to back across the layer.
-                    blocks, tokens = component_shape[0], component_shape[1]
-                    shapes = (
-                        (blocks, 1, nope_dim // 32, tokens, 32),
-                        (blocks, 1, rope_dim // 16, tokens, 16),
-                    )
+                    shapes = nz_mixed_plane_shapes(component_shape[0], component_shape[1], nope_dim, rope_dim)
                     kv_caches[layer_name] = create_contiguous_cache_component_views(
                         single_raw_mla_cache, shapes, (kv_cache_spec.dtype, kv_cache_spec.rope_dtype)
                     )
@@ -1839,10 +1836,8 @@ def _reshape_kv_cache_v2(
                     # plane followed by a BF16 RoPE plane across the layer.
                     if not isinstance(raw_cache, torch.Tensor):
                         raise ValueError(f"The nz_mixed MLA cache for {layer_name} must use one raw tensor.")
-                    blocks, tokens = k_shape[0], k_shape[1]
-                    shapes = (
-                        (blocks, 1, kv_cache_spec.kv_lora_rank // 32, tokens, 32),
-                        (blocks, 1, kv_cache_spec.qk_rope_head_dim // 16, tokens, 16),
+                    shapes = nz_mixed_plane_shapes(
+                        k_shape[0], k_shape[1], kv_cache_spec.kv_lora_rank, kv_cache_spec.qk_rope_head_dim
                     )
                     kv_caches[layer_name] = create_contiguous_cache_component_views(
                         raw_cache, shapes, (kv_cache_spec.dtype, kv_cache_spec.rope_dtype)

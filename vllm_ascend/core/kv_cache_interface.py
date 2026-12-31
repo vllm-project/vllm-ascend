@@ -234,6 +234,27 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     return connector == "MooncakePullConnector"
 
 
+def nz_mixed_plane_shapes(
+    blocks: int,
+    tokens: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return the contiguous arch22 PA_NZ plane shapes: INT8 NoPE, then BF16 RoPE.
+
+    Each plane is ``[blocks, 1, D // fragment, tokens, fragment]``; both fragments are 32 bytes wide.
+    """
+    if kv_lora_rank % 32 or qk_rope_head_dim % 16:
+        raise ValueError(
+            "The nz_mixed MLA layout requires kv_lora_rank and qk_rope_head_dim "
+            "to be multiples of the 32-byte PA_NZ fragment."
+        )
+    return (
+        (blocks, 1, kv_lora_rank // 32, tokens, 32),
+        (blocks, 1, qk_rope_head_dim // 16, tokens, 16),
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class AscendMLAAttentionSpec(MLAAttentionSpec):
     """MLA cache spec with Ascend-specific layout metadata.

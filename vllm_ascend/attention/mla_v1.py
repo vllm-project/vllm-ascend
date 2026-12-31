@@ -81,7 +81,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, nz_mixed_plane_shapes
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -213,21 +213,12 @@ class AscendMLABackend(AttentionBackend):
             raise ValueError("The nz_mixed MLA layout requires a mixed-dtype RoPE plane.")
         if spec.kv_lora_rank is None or spec.qk_rope_head_dim is None:
             raise ValueError("The nz_mixed MLA layout requires component dimensions in the cache spec.")
-        if spec.kv_lora_rank % 32 or spec.qk_rope_head_dim % 16:
-            raise ValueError(
-                "The nz_mixed MLA layout requires kv_lora_rank and qk_rope_head_dim "
-                "to be multiples of the 32-byte PA_NZ fragment."
-            )
         # vLLM returns (blocks, num_heads, num_kernel_states, state_content_bytes).
         blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
         if heads != 1:
             raise ValueError("The nz_mixed MLA layout requires one KV head.")
-        # arch22 addresses a cache block as blockId * block_size * head_dim,
-        # so each plane must be one contiguous PA_NZ tensor with the singleton
-        # head axis at dim 1: [blocks, 1, D//32, block_size, 32].
-        nope_shape = (blocks, 1, spec.kv_lora_rank // 32, states, 32)
-        rope_shape = (blocks, 1, spec.qk_rope_head_dim // 16, states, 16)
-        return (nope_shape, rope_shape), (spec.dtype, spec.rope_dtype)
+        shapes = nz_mixed_plane_shapes(blocks, states, spec.kv_lora_rank, spec.qk_rope_head_dim)
+        return shapes, (spec.dtype, spec.rope_dtype)
 
     @staticmethod
     def get_impl_cls() -> type["MLAAttentionImpl"]:
@@ -1482,6 +1473,12 @@ class AscendMLAImpl(MLAAttentionImpl):
             raise ValueError(
                 "Quantized MLA layers require QuantFlashMLA. Quantized FIA fallback is unsupported." + int8_detail
             )
+        # Fixed at construction: the cache dtype and hardware profile never change per layer.
+        self.use_quant_flashmla_int8: bool = (
+            self.use_quant_flashmla
+            and self.dtype == torch.int8
+            and get_current_hardware_profile().supports(HardwareCapability.QUANT_FLASHMLA_INT8)
+        )
         if self.use_quant_flashmla_int8 and self.enable_mlapo:
             # arch22 reads the mixed-dtype planes through the standard
             # projections. MLAPO's fused prolog cannot serve that cache, and its
@@ -1536,15 +1533,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self.qk_rope_head_dim == FLASHMLA_QK_DIM - FLASHMLA_V_DIM
             and not self.use_pcp
             and use_component_major_mla_pd_layout(self.vllm_config)
-        )
-
-    @property
-    def use_quant_flashmla_int8(self) -> bool:
-        """Whether this layer runs the arch22 INT8 full-quant adapter."""
-        return (
-            self.use_quant_flashmla
-            and self.dtype == torch.int8
-            and get_current_hardware_profile().supports(HardwareCapability.QUANT_FLASHMLA_INT8)
         )
 
     def _quant_flashmla_quant_mode(self) -> int | None:

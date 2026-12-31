@@ -25,6 +25,7 @@ from vllm_ascend.attention.utils import (
     get_flashmla_ops,
     get_quant_flashmla_ops,
 )
+from vllm_ascend.core.kv_cache_interface import nz_mixed_plane_shapes
 from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
 
 from .a3_mla_sink import A3MLAAdapter
@@ -171,20 +172,20 @@ def _check_int8_attention_inputs(
     tokens = q.shape[0]
     _check_tensor("q", q, (tokens, config.num_heads, config.INT8_HEAD_DIM_QK), torch.int8)
     _check_tensor("q_rope", q_rope, (tokens, config.num_heads, config.ROPE_DIM), torch.bfloat16)
-    # PA_NZ stores the NoPE plane as (pages, 1, D//32, block_size, 32).
-    nope_tail = (config.NUM_KV_HEADS, config.INT8_HEAD_DIM_QK // 32, FLASHMLA_BLOCK_SIZE, 32)
-    if k_cache.ndim != len(nope_tail) + 1 or tuple(k_cache.shape[1:]) != nope_tail or k_cache.shape[0] == 0:
-        raise ValueError(f"QuantFlashMLA INT8 k_cache must have shape (pages, {nope_tail})")
+    pages = k_cache.shape[0] if k_cache.ndim else 0
+    nope_shape, rope_shape = nz_mixed_plane_shapes(
+        pages, FLASHMLA_BLOCK_SIZE, config.INT8_HEAD_DIM_QK, config.ROPE_DIM
+    )
+    if pages == 0 or tuple(k_cache.shape) != nope_shape:
+        raise ValueError(f"QuantFlashMLA INT8 k_cache must have shape (pages, {nope_shape[1:]})")
     if k_cache.dtype != torch.int8:
         raise ValueError("QuantFlashMLA INT8 requires an int8 k_cache")
     if not k_cache.is_contiguous() or not k_rope.is_contiguous():
         # arch22 derives block addresses from the plane shape and ignores
         # view strides, so a strided plane would read the wrong cache blocks.
         raise ValueError("QuantFlashMLA INT8 requires contiguous PA_NZ planes")
-    # The RoPE plane keeps its own 16-wide NZ fragment: (pages, 1, 4, block_size, 16).
-    rope_tail = (config.NUM_KV_HEADS, config.ROPE_DIM // 16, FLASHMLA_BLOCK_SIZE, 16)
-    if k_rope.ndim != len(rope_tail) + 1 or tuple(k_rope.shape[1:]) != rope_tail:
-        raise ValueError(f"QuantFlashMLA INT8 k_rope must have shape (pages, {rope_tail})")
+    if k_rope.shape[1:] != rope_shape[1:]:
+        raise ValueError(f"QuantFlashMLA INT8 k_rope must have shape (pages, {rope_shape[1:]})")
     if k_rope.dtype != torch.bfloat16:
         raise ValueError("QuantFlashMLA INT8 requires a bfloat16 k_rope")
     if k_rope.shape[0] != k_cache.shape[0]:
