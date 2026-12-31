@@ -8,11 +8,13 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.config.utils import hash_config_cached
 from vllm.model_executor.model_loader.utils import get_model_cls
 from vllm.model_executor.models import ModelRegistry
 from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
 import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
+from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.models import register_model
 from vllm_ascend.models.quarot_utils import process_weight
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
@@ -126,6 +128,51 @@ def test_dspark_draft_migration_warning(monkeypatch, case):
         assert config.enable_fused_mc2 == 1
     else:
         assert not warnings
+
+
+def test_dspark_allgather_ignores_dummy_queries_and_restores_real_rows(monkeypatch):
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec.model_state = SimpleNamespace(force_draft=False)
+    config = SimpleNamespace(compute_hash=lambda: "draft", compile_factors=lambda: {"identity": "draft"})
+    spec.speculative_config = SimpleNamespace(draft_model_config=config)
+    padding = torch.tensor([False, True, False, False, True, True])
+    spec.input_buffers = SimpleNamespace(is_padding=padding.clone())
+    layer = SimpleNamespace(eplb_state=SimpleNamespace(allgather_source_is_padding=None))
+    state = SimpleNamespace(
+        allgather_record_tensor=torch.tensor(-1),
+        model_states={hash_config_cached(config): SimpleNamespace(model=SimpleNamespace(moe_layers=[layer]))},
+        prepare_forward=MagicMock(),
+    )
+    spec.set_eplb_state(state)
+    captured_mask = layer.eplb_state.allgather_source_is_padding
+
+    def query_forward(self, *args, **kwargs):
+        # Idle ranks can enter the same query graph with a positive token count.
+        self._prepare_eplb_forward(query_tokens)
+        mask = captured_mask if captured_mask is not None else self.input_buffers.is_padding
+        return make_allgather_mask(6, torch.tensor(query_tokens), torch.tensor(True), is_padding=mask)
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", query_forward)
+    for dummy, query_tokens, expected in (
+        (False, 4, [True, False, True, True, False, False]),
+        (True, 4, [False] * 6),
+        (False, 2, [True, False, False, False, False, False]),
+    ):
+        valid = spec.propose(*([None] * 11), dummy_run=dummy)
+        assert valid.tolist() == expected
+        assert layer.eplb_state.allgather_source_is_padding is captured_mask
+        assert torch.equal(spec.input_buffers.is_padding, padding)
+        state.prepare_forward.assert_called_with(config, query_tokens)
+
+
+def test_dspark_without_allgather_keeps_upstream_eplb():
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.speculative_config = SimpleNamespace(draft_model_config=object())
+    state = SimpleNamespace(allgather_record_tensor=None, prepare_forward=MagicMock())
+    spec.set_eplb_state(state)
+    spec._prepare_eplb_forward(4)
+    state.prepare_forward.assert_called_once_with(spec.speculative_config.draft_model_config, 4)
 
 
 def test_process_weight_preserves_the_unrotated_projection():

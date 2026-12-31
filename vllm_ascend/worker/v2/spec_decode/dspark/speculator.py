@@ -23,6 +23,7 @@ import torch
 from vllm.compilation.backends import set_model_tag
 from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_dcp_group
 from vllm.logger import logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -60,6 +61,8 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
+    _eplb_source_is_padding: torch.Tensor | None = None
+    _eplb_dummy_run = False
 
     _speculator_name = "DSpark"
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -371,6 +374,30 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     _update_draft_attn_metadata = update_draft_attn_metadata
 
+    def set_eplb_state(self, eplb_state: Any) -> None:
+        super().set_eplb_state(eplb_state)
+        if eplb_state.allgather_record_tensor is None:
+            return
+        # The captured graph reads this address. Keep it separate from attention padding.
+        if self._eplb_source_is_padding is None:
+            self._eplb_source_is_padding = torch.ones_like(self.input_buffers.is_padding)
+        draft = eplb_state.model_states[hash_config_cached(self.speculative_config.draft_model_config)]
+        for layer in draft.model.moe_layers:
+            layer.eplb_state.allgather_source_is_padding = self._eplb_source_is_padding
+
+    def _prepare_eplb_forward(self, num_unpadded_tokens: int) -> None:
+        super()._prepare_eplb_forward(num_unpadded_tokens)
+        mask = self._eplb_source_is_padding
+        if mask is None:
+            return
+        # Idle ranks can have nonempty DSpark queries. Exclude only their source
+        # rows before replay so local experts still count real routes from peers.
+        if self._eplb_dummy_run:
+            mask.fill_(True)
+        else:
+            mask[:num_unpadded_tokens].copy_(self.input_buffers.is_padding[:num_unpadded_tokens])
+            mask[num_unpadded_tokens:].fill_(True)
+
     def propose(
         self,
         input_batch: InputBatch,
@@ -410,6 +437,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # The runner still masks drafts using the local K.
             num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
+        self._eplb_dummy_run = dummy_run
         return super().propose(
             input_batch,
             attn_metadata,

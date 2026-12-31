@@ -8,6 +8,10 @@ entries:
       On A3 with a W4A8 target and dynamic draft EPLB, set `enable_fused_mc2`
       to 0 in `--additional-config` to avoid lower draft token acceptance after
       expert migration unless your build includes the fix from #27565.
+  - category: bugfix
+    text: >-
+      On A5 with AllGather, DSpark draft EPLB now excludes dummy queries from
+      idle data-parallel ranks when balancing expert load.
   - category: breaking
     text: >-
       DeepSeek V4.1 Flash with DSpark previously accepted target-only static
