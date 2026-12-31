@@ -326,9 +326,9 @@ class TestDSAMetadataBuilders(TestCase):
         self.sas_op.assert_not_called()
         self.indices_op.assert_not_called()
 
-    def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
+    def _assert_indexer_uses_packaged_metadata_operator(self, indexer_kv_format, expected_quant_mode):
         builder = make_builder(dsa_v1.AscendDSAIndexerMetadataBuilder, ratio=4)
-        self.indexer_kv_format = "mxfp4"
+        self.indexer_kv_format = indexer_kv_format
         builder.kv_cache_spec = SimpleNamespace(
             dtype=torch.bfloat16, scale_dtype=torch.bfloat16, scale_dim=1, head_size=8
         )
@@ -356,10 +356,16 @@ class TestDSAMetadataBuilders(TestCase):
         self.qli_op.assert_not_called()
         packaged_op.assert_called_once()
         kwargs = packaged_op.call_args.kwargs
-        self.assertEqual(kwargs["quant_mode"], 5)
+        self.assertEqual(kwargs["quant_mode"], expected_quant_mode)
         self.assertEqual(kwargs["cmp_ratio"], 4)
         torch.testing.assert_close(kwargs["seqused_k"], torch.tensor([2], dtype=torch.int32))
         torch.testing.assert_close(kwargs["cmp_residual_k"], torch.tensor([1], dtype=torch.int32))
+
+    def test_mxfp4_indexer_uses_the_packaged_metadata_operator(self):
+        self._assert_indexer_uses_packaged_metadata_operator("mxfp4", 5)
+
+    def test_hif4_indexer_uses_mode6_packaged_metadata_operator(self):
+        self._assert_indexer_uses_packaged_metadata_operator("hif4", 6)
 
     def test_compressed_attention_skips_qli_and_shares_start_positions(self):
         first_builder = make_builder(dsa_v1.AscendDSAAttentionMetadataBuilder, ratio=4)

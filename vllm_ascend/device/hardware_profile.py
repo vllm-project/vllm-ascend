@@ -177,6 +177,10 @@ class HardwareCapability(Enum):
     INPLACE_PARTIAL_ROTARY_MUL_NEGATE_SIN = auto()
     # CANN FP8 indexer quantization plus separate page-strided K/scale writes.
     INDEXER_QUANT_CACHE = auto()
+    # HiFloat4 (4-bit) indexer K cache with per-64 float32 scales; A6 only.
+    # V4 uses the compressed-cache ABI and V4.1 additionally requires the
+    # packed-cache ABI (``DSV41_PACKED_CACHE``).
+    HIF4_INDEXER_CACHE = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
     # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
@@ -705,6 +709,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSA_C128_STATE_SMALL_BLOCK_SIZES,
                     HardwareCapability.DSV4_COMPRESSED_CACHE,
                     HardwareCapability.DSV41_PACKED_CACHE,
+                    HardwareCapability.HIF4_INDEXER_CACHE,
                     HardwareCapability.CROSS_DP_HBM_ENGRAM,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,

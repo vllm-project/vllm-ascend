@@ -58,9 +58,11 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, wait_for_device_metadata
 
 INDEX_HEAD_DIM = 128
-# mxfp4 packs two E2M1 values per byte and stores four E8M0 scale bytes per row.
-MXFP4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
+# C4 formats pack two 4-bit values per byte.
+C4_INDEX_HEAD_DIM = INDEX_HEAD_DIM // 2  # 64
+# mxfp4 stores four E8M0 scale bytes per row; hif4 stores two FP32 scales.
 MXFP4_SCALE_DIM = INDEX_HEAD_DIM // 32  # 4
+HIF4_SCALE_DIM = INDEX_HEAD_DIM // 64  # 2
 
 
 def hadamard_linear(x: torch.Tensor, hadamard: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...], int]:
@@ -107,14 +109,17 @@ def _is_mxfp8_dynamic(linear) -> bool:
 def get_indexer_kv_format(vllm_config: VllmConfig) -> str:
     """Resolve the validated DeepSeek V4 indexer KV cache format string.
 
-    ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on A5, int8
-    elsewhere). ``mxfp4`` is the opt-in A5 format and requires the compressed
-    cache flow.
+    ``indexer_kv_dtype="auto"`` keeps the historical default (fp8 on the
+    compressed-cache profile, int8 elsewhere). ``mxfp4`` and ``hif4`` are
+    opt-in formats that require the compressed cache flow; HiF4 is supported
+    on A6 hardware only.
     """
     profile = get_current_hardware_profile()
     supported: tuple[str, ...]
     if profile.supports(HardwareCapability.DSV4_COMPRESSED_CACHE):
-        supported = ("fp8", "mxfp4")
+        supported = (
+            ("fp8", "mxfp4", "hif4") if profile.supports(HardwareCapability.HIF4_INDEXER_CACHE) else ("fp8", "mxfp4")
+        )
         default = "fp8"
     else:
         supported = ("int8",)
@@ -147,10 +152,15 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
         indexer_k_dtype = DeviceOperator.get_dsa_indexer_kv_dtype(indexer_kv_format)
         block_sizes = DSV4_BLOCK_SIZES[vllm_config.cache_config.block_size]
         num_states = block_sizes[0][0]
-        if indexer_kv_format == "mxfp4":
-            data_head_size, scale_dim, scale_dtype = MXFP4_INDEX_HEAD_DIM, MXFP4_SCALE_DIM, torch.uint8
-            # Pad the compact MXFP4 page back to the C4 state page bucket so the
-            # hybrid manager keeps one KV group; rows stay 68 B wide.
+        if indexer_kv_format in ("mxfp4", "hif4"):
+            data_head_size = C4_INDEX_HEAD_DIM
+            if indexer_kv_format == "mxfp4":
+                scale_dim, scale_dtype = MXFP4_SCALE_DIM, torch.uint8
+            else:
+                scale_dim, scale_dtype = HIF4_SCALE_DIM, torch.float32
+            # Pad the compact C4 page back to the C4 state page bucket so the
+            # hybrid manager keeps one KV group; MXFP4 rows are 68 B and
+            # HiFloat4 rows are 72 B wide.
             padded_page = block_sizes[1][0]
         elif indexer_kv_format == "fp8":
             data_head_size = INDEX_HEAD_DIM
@@ -261,7 +271,9 @@ class AscendIndexerOps:
             key=key_cache,
             weights=self.device_operator.prepare_dsa_indexer_weights(weights),
             query_dequant_scale=query_scale,
-            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(scale_cache),
+            key_dequant_scale=self.device_operator.prepare_dsa_indexer_key_scale(
+                scale_cache, indexer_kv_format=self.indexer_kv_format
+            ),
             topk=self.index_topk,
             quant_mode=self.quant_mode,
             cu_seqlens_q=metadata.qli_cu_seqlens_q,
@@ -362,7 +374,7 @@ class DeepseekV4Indexer(nn.Module):
 
         if self.compress_ratio == 4:
             self.k_cache = AscendDeepseekV4IndexerCache(
-                head_dim=MXFP4_INDEX_HEAD_DIM if self.indexer_kv_format == "mxfp4" else INDEX_HEAD_DIM,
+                head_dim=C4_INDEX_HEAD_DIM if self.indexer_kv_format in ("mxfp4", "hif4") else INDEX_HEAD_DIM,
                 dtype=self.indexer_k_dtype,
                 prefix=f"{prefix}.k_cache",
                 cache_config=cache_config,
@@ -610,9 +622,9 @@ class DeepseekV4Indexer(nn.Module):
         e_rope_done = main_stream.record_event()
 
         # ===== Part3: q_hadamard[C] ∥ scatter_scale_cache[AIV] =====
-        # Note: On A5, indexer_quant_cache in Part1 handles both k_cache
-        # and scale_cache in one fused operation, so Part3 is skipped
-        # (kv_scale is None on A5 from indexer_quant_scatter_part1).
+        # Note: Packed FP8/MXFP4 writes both k_cache and scale_cache in Part1
+        # (kv_scale is None), so Part3 is skipped. HiFloat4 (A6) writes the
+        # packed values in Part1 and returns the scales for Part3 to scatter.
         if kv is not None and kv_scale is not None:
             aux_stream.wait_event(e_rope_done)
             with npu_stream_switch(aux_stream, enabled=True):
