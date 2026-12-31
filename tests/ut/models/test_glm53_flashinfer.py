@@ -10,13 +10,13 @@ import pytest
 import torch
 
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
-from vllm_ascend.models import glm53
-from vllm_ascend.models.glm53 import indexer, sfa
-from vllm_ascend.models.glm53 import mla_prolog as mla
-from vllm_ascend.models.glm53 import mx_cache as mx
-from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
-from vllm_ascend.models.glm53.qsfa import FlashInferQSFA, supports_qsfa
-from vllm_ascend.models.glm53.sfa import Glm53SFABackend
+from vllm_ascend.models import glm5
+from vllm_ascend.models.glm5 import indexer, sfa
+from vllm_ascend.models.glm5 import mla_prolog as mla
+from vllm_ascend.models.glm5 import mx_cache as mx
+from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
+from vllm_ascend.models.glm5.qsfa import FlashInferQSFA, supports_qsfa
+from vllm_ascend.models.glm5.sfa import Glm53SFABackend
 
 pytestmark = pytest.mark.cpu_test
 
@@ -37,7 +37,10 @@ def config(monkeypatch):
     ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False))
     monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: ascend)
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_text_config=hf, enforce_eager=True, dtype=torch.bfloat16),
+        model_config=SimpleNamespace(
+            hf_text_config=hf, enforce_eager=True, enable_sleep_mode=False, dtype=torch.bfloat16
+        ),
+        lora_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=8
         ),
@@ -82,6 +85,10 @@ def test_mx_requires_consistent_cache_and_parallel_layout(config):
     config.attention_config.indexer_kv_dtype = "fp8"
     config.parallel_config.decode_context_parallel_size = 2
     with pytest.raises(ValueError, match="DCP1"):
+        A5DeviceAdaptor.get_sparse_mla_backends(config)
+    config.parallel_config.decode_context_parallel_size = 1
+    config.model_config.enable_sleep_mode = True
+    with pytest.raises(ValueError, match="sleep mode"):
         A5DeviceAdaptor.get_sparse_mla_backends(config)
 
 
@@ -133,12 +140,20 @@ def test_mla_casts_native_int64_slots_without_forward_context(monkeypatch):
     torch.testing.assert_close(mla._int32_slots(None, slots), slots.int())
 
 
-def test_mla_rejects_replaced_scale_storage_before_launch():
+@pytest.mark.parametrize("stage", ["replaced_scale", "cold_capture", "launch"])
+def test_mla_only_falls_back_before_launch(stage, monkeypatch):
     scales = tuple(torch.zeros(1) for _ in mla.SCALE_NAMES)
     layer = SimpleNamespace(**dict(zip(mla.SCALE_NAMES, scales)))
-    op = Mock()
-    adapter = mla.Adapter(op, "P", (), scales, False)
-    layer.weight_dq_scale = layer.weight_dq_scale.clone()
+    layer.weight_dq = layer.weight_uq_qr = layer.W_UK_T = layer.weight_dkv_kr = torch.empty(1)
+    layer.q_a_layernorm = layer.kv_a_layernorm = SimpleNamespace(weight=torch.empty(1))
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: stage == "cold_capture"), raising=False
+    )
+    monkeypatch.setattr(mla, "is_forward_context_available", lambda: False)
+    op = Mock(side_effect=RuntimeError("kernel launch failed"))
+    adapter = mla.Adapter(op, "D", (), scales, stage == "cold_capture")
+    if stage == "replaced_scale":
+        layer.weight_dq_scale = layer.weight_dq_scale.clone()
     rope = torch.empty(1, 64)
     native = Mock()
     kwargs = dict(
@@ -149,7 +164,18 @@ def test_mla_rejects_replaced_scale_storage_before_launch():
         cache_index=torch.zeros(1, dtype=torch.int64),
         rope_sin=rope,
         rope_cos=rope,
+        rmsnorm_epsilon_cq=1e-6,
+        rmsnorm_epsilon_ckv=1e-6,
+        qc_qr_scale=1.0,
+        kc_scale=1.0,
+        query_norm_flag=True,
     )
+    if stage == "launch":
+        with pytest.raises(RuntimeError, match="kernel launch failed"):
+            adapter(layer, native, **kwargs)
+        op.assert_called_once()
+        native.assert_not_called()
+        return
     assert adapter(layer, native, **kwargs) is native.return_value
     native.assert_called_once_with(**kwargs)
     assert native.call_args.kwargs["cache_index"] is kwargs["cache_index"]
@@ -235,11 +261,11 @@ def test_glm_target_does_not_opt_an_unrelated_draft_into_mx_cache():
     draft = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_k31"))
     spec = SimpleNamespace(method="mtp", target_model_config=target, draft_model_config=draft)
     vc = SimpleNamespace(model_config=draft, speculative_config=spec)
-    assert not glm53.matches_model(vc)
+    assert not glm5.matches_model(vc)
     draft.hf_text_config.model_type = "deepseek_mtp"
-    assert glm53.matches_model(vc)
+    assert glm5.matches_model(vc)
     spec.method = "dflash"
-    assert not glm53.matches_model(vc)
+    assert not glm5.matches_model(vc)
 
 
 @pytest.mark.parametrize("offsets,uniform", [([0, 2, 4], True), ([0, 1, 4], False)])
@@ -251,10 +277,21 @@ def test_qsfa_uses_offsets_only_for_nonuniform_queries(offsets, uniform):
         query_start_loc=cu,
         num_actual_tokens=4,
     )
-    plan = FlashInferQSFA.prepare(meta, cu)
+    kernel = Mock(return_value=(torch.ones(4, 64, 512, dtype=torch.bfloat16), None))
+    plan = FlashInferQSFA.prepare(meta, cu, kernel)
     assert plan is not None
     if uniform:
         assert plan.offsets is None
     else:
         assert torch.equal(plan.offsets, cu)
-    assert FlashInferQSFA.prepare(meta, cu[:-1]) is None
+    assert FlashInferQSFA.prepare(meta, cu[:-1], kernel) is None
+
+    # A packed query with one PCP padding row should only need a view.
+    query = torch.empty(5, 64, 576, dtype=torch.bfloat16)
+    indices = torch.zeros(5, 1, 2048, dtype=torch.int32)
+    output = plan.run(query[..., :512], query[..., 512:], Mock(), indices, 1.0)
+    kernel.assert_called_once()
+    packed, _, trimmed = kernel.call_args.args[:3]
+    assert packed.data_ptr() == query.data_ptr() and packed.shape == (4, 64, 576)
+    assert trimmed.shape[0] == 4 and kernel.call_args.kwargs["cu_seqlens_q"] is plan.offsets
+    assert output.shape == (5, 64, 512) and not output[-1].count_nonzero()

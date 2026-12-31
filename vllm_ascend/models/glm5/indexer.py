@@ -7,13 +7,11 @@ from dataclasses import dataclass, replace
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
 from vllm.logger import logger
-from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.models.glm53 import mx_cache, qli_prolog
+from vllm_ascend.models.glm5 import mx_cache, qli_prolog
 
 
 class Glm53IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
@@ -21,12 +19,7 @@ class Glm53IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if (
-            self.kernel_block_size != 128
-            or kv_cache_spec.scale_dtype != mx_cache.MX
-            or kv_cache_spec.scale_dim != 4
-            or self.use_sharded_dcp
-        ):
+        if self.kernel_block_size != 128 or kv_cache_spec.scale_dtype != mx_cache.MX or kv_cache_spec.scale_dim != 4:
             raise ValueError("Incompatible MX indexer cache metadata")
         # Never pass grouped MX scales to the native per-token C8 selector.
         self._qli_metadata_buffers = None
@@ -99,9 +92,7 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
 
     def process_weights_after_loading(self):
         super().process_weights_after_loading()
-        self.prolog = qli_prolog.prepare(self, get_current_vllm_config())
-        if self.prolog is None:
-            raise RuntimeError("Cannot initialize QLIProlog for the shared MX indexer cache")
+        self.prolog = qli_prolog.prepare(self)
 
     def can_overlap_pcp(self, metadata, rows: int) -> bool:
         plan = metadata.topk_selector
@@ -116,12 +107,13 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
 
     def forward(self, hidden_states, q_c, k_hidden_states, indexer_metadata, compute_topk=True):
         selector = indexer_metadata.topk_selector
-        if compute_topk and indexer_metadata.num_actual_tokens and not isinstance(selector, mx_cache.MXPlan):
+        has_plan = isinstance(selector, mx_cache.MXPlan)
+        if compute_topk and indexer_metadata.num_actual_tokens and not has_plan:
             raise RuntimeError("MX indexer selection requires the matching FlashInfer plan")
         projected = None
         if self.prolog is not None and compute_topk:
             projected = self.prolog.run(self, hidden_states, q_c, k_hidden_states, indexer_metadata)
-        overlap = pcp_overlap.get() if isinstance(selector, mx_cache.MXPlan) and selector.pcp_prefill else None
+        overlap = pcp_overlap.get() if has_plan and selector.pcp_prefill else None
         scatter = overlap.wait() if overlap is not None and overlap.indexer is self else None
         if projected is None:
             if scatter is not None:
@@ -146,13 +138,15 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
     def _build_cache_spec(self, source, vllm_config):
         spec = super()._build_cache_spec(source, vllm_config)
         if (
-            not HAS_TRITON
-            or not spec.cache_sparse_li_c8
+            not spec.cache_sparse_li_c8
             or spec.cache_sparse_li_c4
             or spec.dtype != mx_cache.FP8
-            or (self.n_head, self.head_dim, self.topk_tokens) != (32, 128, 2048)
+            or (self.n_head, self.head_dim, self.qk_rope_head_dim, self.q_lora_rank, self.topk_tokens)
+            != (32, 128, 64, 2048, 2048)
         ):
-            raise ValueError("GLM-5.3 MX cache requires the FP8 PA128 indexer and Triton")
+            raise ValueError(
+                "GLM-5.3 MX cache requires an FP8 indexer with 32 heads of width 128, RoPE 64, Q rank and top-k 2048"
+            )
         self.c8_k_scale_cache_dtype = mx_cache.MX
         return replace(spec, scale_dim=4, scale_dtype=mx_cache.MX)
 

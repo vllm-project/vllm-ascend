@@ -1503,7 +1503,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if not (use_sfa or use_mx):
             return None, None
 
-        from vllm_ascend.models.glm53 import matches_model
+        from vllm_ascend.models.glm5 import matches_model, supports_prepacked_weights
 
         if not matches_model(vllm_config):
             return None, None
@@ -1522,14 +1522,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
         sfa = indexer = None
         if use_sfa:
-            from vllm_ascend.models.glm53.sfa import Glm53SFABackend
+            from vllm_ascend.models.glm5.sfa import Glm53SFABackend
 
             if vllm_config.cache_config.cache_dtype != "fp8":
                 raise ValueError("GLM-5.3 FlashInfer sparse MLA requires an FP8 attention cache")
             sfa = Glm53SFABackend
         if use_mx:
-            from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
+            from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
 
+            if not supports_prepacked_weights(vllm_config):
+                raise ValueError("GLM-5.3 FlashInfer indexer requires BF16 activations without LoRA or sleep mode")
             if (
                 attention.indexer_kv_dtype != "fp8"
                 or pc.tensor_parallel_size != 1

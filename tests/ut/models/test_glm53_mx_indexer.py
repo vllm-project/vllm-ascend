@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm_ascend.models.glm53 import mx_cache as mx
-from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
+from vllm_ascend.models.glm5 import mx_cache as mx
+from vllm_ascend.models.glm5 import qli_prolog
+from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
 
 pytestmark = pytest.mark.cpu_test
 
@@ -32,6 +33,8 @@ def test_store_preserves_four_scale_bytes_and_shared_page_stride():
         mx.store_mx((keys, scales), k, bits.view(mx.MX).view(2, 2, 2), slots)
         with pytest.raises(RuntimeError):
             mx.store_mx((keys, scales), k, torch.ones(2, 1), slots)
+        with pytest.raises(RuntimeError, match="non-overlapping"):
+            mx.store_mx((keys[:1].expand_as(keys), scales), k, bits.view(mx.MX), slots)
     store.assert_called_once()
     (_, packed, indices, dst_key, dst_scale), strides = store.call_args
     assert torch.equal(indices, slots)
@@ -116,6 +119,31 @@ def test_decode_reuses_buffers_per_slot_and_clears_stale_rows():
     assert draft.used.tolist() == [25] and draft.table.tolist() == [[3]]
     with pytest.raises(RuntimeError, match="width"):
         build("main", [129], [[7, 9]])
+
+
+@pytest.mark.parametrize("change", ["in_place", "rebind", "transpose"])
+def test_qli_prolog_skips_stale_packed_weights(change, monkeypatch):
+    weight = torch.zeros(2048, 4096, dtype=mx.FP8)
+    layer = SimpleNamespace(
+        wq_b=SimpleNamespace(weight=weight, weight_scale=torch.empty(32, 4096, 2, dtype=torch.uint8)),
+        wk_weights_proj=SimpleNamespace(weight=torch.empty(6144, 160, dtype=torch.bfloat16)),
+        k_norm=torch.nn.LayerNorm(128),
+        q_hadamard=torch.eye(128, dtype=torch.bfloat16),
+    )
+    op = Mock()
+    monkeypatch.setitem(sys.modules, "flashinfer.glm_v5", SimpleNamespace(qli_prolog=op))
+    adapter = qli_prolog.prepare(layer)
+    if change == "in_place":
+        weight.view(torch.uint8)[0, 0] = 1
+    elif change == "transpose":
+        layer.q_hadamard.data = layer.q_hadamard.t()
+    else:
+        weight.data = weight.clone()
+    hidden = torch.empty(1, 6144, dtype=torch.bfloat16)
+    q_c = torch.empty(1, 2048, dtype=mx.FP8), torch.empty(1, 64, dtype=mx.MX)
+    meta = SimpleNamespace(num_actual_tokens=1, kv_gather_block_ids=None)
+    assert adapter.run(layer, hidden, q_c, hidden, meta) is None
+    op.assert_not_called()
 
 
 def test_mx_rejects_missing_plan_before_projection_or_write():

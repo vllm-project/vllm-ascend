@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Eager GLM-5.3 adapter for FlashInfer's paged FP8 attention."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import pairwise
@@ -8,7 +9,7 @@ from itertools import pairwise
 import torch
 from vllm.logger import logger
 
-from vllm_ascend.models.glm53 import is_glm53
+from vllm_ascend.models.glm5 import is_glm53
 
 
 @lru_cache(maxsize=1)
@@ -34,9 +35,7 @@ def supports_qsfa(config, block_size: int) -> bool:
         and model.enforce_eager
         and not getattr(getattr(config, "kv_transfer_config", None), "is_kv_consumer", False)
         and model.dtype == torch.bfloat16
-        and config.cache_config.cache_dtype == "fp8"
         and config.parallel_config.tensor_parallel_size == 1
-        and config.parallel_config.decode_context_parallel_size == 1
         and block_size == 128
         and getattr(hf, "num_attention_heads", None) == 64
         and getattr(hf, "kv_lora_rank", None) == 512
@@ -54,9 +53,10 @@ class FlashInferQSFA:
     table: torch.Tensor
     lengths: torch.Tensor
     offsets: torch.Tensor | None
+    kernel: Callable
 
     @classmethod
-    def prepare(cls, metadata, query_start_loc_cpu: torch.Tensor):
+    def prepare(cls, metadata, query_start_loc_cpu: torch.Tensor, kernel: Callable):
         table, lengths, cu = metadata.block_table, metadata.seq_lens, metadata.query_start_loc
         rows = metadata.num_actual_tokens
         if not rows or table.ndim != 2 or not 1 <= table.shape[1] <= 8192:
@@ -80,34 +80,20 @@ class FlashInferQSFA:
         if any(b < a for a, b in pairwise(starts)):
             return None
         uniform = all(b - a == starts[1] for a, b in pairwise(starts))
-        return cls(rows, table.contiguous(), lengths.contiguous(), None if uniform else cu.contiguous())
+        return cls(rows, table.contiguous(), lengths.contiguous(), None if uniform else cu.contiguous(), kernel)
 
     def run(self, nope, rope, kv, indices, scale):
         rows = self.rows
+        # FlashInfer validates the packed inputs. Check the split and padded
+        # rows here, before joining the views and trimming the PCP padding.
         if (
             rope is None
-            or nope.ndim != 3
             or nope.shape[1:] != (64, 512)
-            or nope.shape[0] < rows
             or rope.shape != (nope.shape[0], 64, 64)
-            or nope.dtype != torch.bfloat16
-            or rope.dtype != torch.bfloat16
-            or kv.dtype != torch.float8_e4m3fn
-            or kv.ndim != 4
-            or kv.shape[1:] != (128, 1, 656)
-            or not 0 < kv.shape[0] < (1 << 25)
-            or kv.stride(3) != 1
-            or kv.stride(1) != 656
-            or (kv.shape[0] > 1 and kv.stride(0) < 128 * 656)
-            or indices.dtype != torch.int32
-            or indices.shape[1:] not in ((2048,), (1, 2048))
+            or nope.dtype != rope.dtype
+            or nope.shape[0] < rows
             or indices.shape[0] < rows
-            or any(t.device != self.table.device or t.requires_grad for t in (nope, rope, kv, indices))
         ):
-            return None
-
-        quant_sparse_flash_attention = get_qsfa_kernel()
-        if quant_sparse_flash_attention is None:
             return None
 
         # query_layout=1 from MLA Prolog can be split into two views by SFA.
@@ -123,7 +109,7 @@ class FlashInferQSFA:
 
         # The main cache already contains FP8 latent, BF16 RoPE and FP32
         # group scales in the required order. Keep any inter-page pitch.
-        output, _ = quant_sparse_flash_attention(
+        output, _ = self.kernel(
             query,
             kv,
             indices[:rows].contiguous(),

@@ -1,5 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Select optional GLM-5.3 backends at layer construction, before cache allocation."""
+"""GLM-5 attention adapters. Only eligible GLM-5.3 checkpoints opt in."""
+
+import torch
+
+
+def tensor_signature(t: torch.Tensor) -> tuple:
+    # Views can change layout without changing the address or version.
+    # Inference tensors have no version counter and require fixed weights.
+    return t.data_ptr(), t.device, t.dtype, t.shape, t.stride(), None if torch.is_inference(t) else t._version
+
+
+def supports_prepacked_weights(vc) -> bool:
+    model = vc.model_config
+    return model.dtype == torch.bfloat16 and vc.lora_config is None and not model.enable_sleep_mode
 
 
 def is_glm53(hf) -> bool:

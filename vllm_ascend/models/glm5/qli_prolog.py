@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Project into rank-local MX buffers before the standard PCP gather and cache write."""
 
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 import torch_npu
 from vllm.logger import logger
+
+from vllm_ascend.models.glm5 import tensor_signature
 
 MAX_ROWS = 4096
 
@@ -44,9 +45,9 @@ def _rope_hadamard(had):
     return torch.cat((had[:64:2], had[1:64:2], had[64:]), dim=0).contiguous()
 
 
-def _signature(layer):
+def _weight_versions(layer):
     return tuple(
-        (t.data_ptr(), t.device, t.dtype, t.shape, t.stride(), None if torch.is_inference(t) else t._version)
+        (id(t), tensor_signature(t))
         for t in (
             layer.wq_b.weight,
             layer.wq_b.weight_scale,
@@ -58,29 +59,14 @@ def _signature(layer):
     )
 
 
-def prepare(layer, vc):
-    mc, pc = vc.model_config, vc.parallel_config
-    if (
-        mc.dtype != torch.bfloat16
-        or getattr(mc, "enable_sleep_mode", False)
-        or vc.lora_config is not None
-        or pc.decode_context_parallel_size != 1
-        or layer._sharded_dcp
-        or layer.is_rope_neox_style
-        or not layer.enable_sparse_li_c8
-        or layer.enable_sparse_li_c4
-        or layer.c8_k_cache_dtype != torch.float8_e4m3fn
-        or layer.c8_k_scale_cache_dtype != torch.float8_e8m0fnu
-        or (layer.n_head, layer.head_dim, layer.qk_rope_head_dim, layer.q_lora_rank, layer.topk_tokens)
-        != (32, 128, 64, 2048, 2048)
-    ):
-        return _fallback("requires compatible GLM-5.3 non-DCP FP8 indexer")
+def prepare(layer):
+    """Validate the source layout before converting it to the FlashInfer ABI."""
+    from flashinfer.glm_v5 import qli_prolog
+
     wk, wq, ln = layer.wk_weights_proj, layer.wq_b, layer.k_norm
     scale = getattr(wq, "weight_scale", None)
-    eps = getattr(ln, "eps", None)
     if (
         wk is None
-        or wq is None
         or scale is None
         or getattr(ln, "bias", None) is None
         or getattr(wk, "bias", None) is not None
@@ -91,37 +77,23 @@ def prepare(layer, vc):
         or wq.weight.dtype != torch.float8_e4m3fn
         or scale.shape != (32, 4096, 2)
         or scale.dtype not in (torch.float8_e8m0fnu, torch.uint8)
-        or ln.weight.shape != (128,)
-        or ln.bias.shape != (128,)
-        or not isinstance(eps, (float, int))
-        or not math.isfinite(eps)
-        or eps <= 0
-        or layer.q_hadamard.shape != (128, 128)
-        or layer.q_hadamard.dtype != torch.bfloat16
     ):
-        return _fallback("projection, LayerNorm or MX scale layout")
-    from flashinfer.glm_v5 import qli_prolog
+        raise ValueError("GLM-5.3 QLIProlog requires bias-free projections, LayerNorm bias and MXFP8 Q weights")
 
-    return _prepare(layer, qli_prolog)
-
-
-def _prepare(layer, op):
-    dev = layer.wq_b.weight.device
-    wk = _nd(layer.wk_weights_proj.weight.detach())
-    if wk.shape == (160, 6144):
-        wk = wk.t()
-    ln = layer.k_norm
+    wk_weight = _nd(wk.weight.detach())
+    if wk_weight.shape == (160, 6144):
+        wk_weight = wk_weight.t()
     return Adapter(
-        op,
-        _signature(layer),
-        wk.contiguous(),
-        _pack_q(layer.wq_b.weight.detach()),
-        layer.wq_b.weight_scale.detach().contiguous().view(torch.uint8),
+        qli_prolog,
+        _weight_versions(layer),
+        wk_weight.contiguous(),
+        _pack_q(wq.weight.detach()),
+        scale.detach().contiguous().view(torch.uint8),
         ln.weight.detach().float().contiguous(),
         ln.bias.detach().float().contiguous(),
         float(ln.eps),
         _rope_hadamard(layer.q_hadamard),
-        torch.arange(MAX_ROWS, device=dev, dtype=torch.int32),
+        torch.arange(MAX_ROWS, device=wq.weight.device, dtype=torch.int32),
     )
 
 
@@ -143,24 +115,20 @@ class Adapter:
         if (
             hidden is not k_hidden
             or not isinstance(q_c, tuple)
-            or len(q_c) != 2
             or not 1 <= metadata.num_actual_tokens <= t <= MAX_ROWS
             or metadata.kv_gather_block_ids is not None
-            or hidden.shape != (t, 6144)
-            or hidden.dtype != torch.bfloat16
-            or hidden.device != self.wq.device
-            or self.sources != _signature(layer)
+            or self.sources != _weight_versions(layer)
         ):
-            return _fallback("unsupported rows, activation, graph or changed weights")
+            return _fallback("split projection, unsupported rows or changed weights")
         q, sq = q_c
         sin, cos = metadata.sin, metadata.cos
+        # Native projections can supply non-MX inputs. Reject those before
+        # viewing scale bytes or reshaping the native RoPE and scale layouts.
         if (
-            q.shape != (t, 2048)
-            or q.dtype != torch.float8_e4m3fn
+            q.dtype != torch.float8_e4m3fn
             or sq.dtype not in (torch.uint8, torch.float8_e8m0fnu)
             or sq.shape not in ((t, 64), (t, 32, 2), (t * 32, 2))
-            or any(x is None or x.dtype != torch.bfloat16 or x.shape[0] != t or x.numel() != t * 64 for x in (sin, cos))
-            or any(x.device != hidden.device for x in (q, sq, sin, cos))
+            or any(x is None or x.shape[0] != t or x.numel() != t * 64 for x in (sin, cos))
         ):
             return _fallback("unsupported MX query or RoPE layout")
         # Never pass global paged slots to a rank-local scratch tensor. All
@@ -185,13 +153,4 @@ class Adapter:
             ln_eps=self.eps,
             backend="catlass_dsl",
         )
-        if (
-            query.shape != (t, 32, 128)
-            or query.dtype != torch.float8_e4m3fn
-            or sq.shape != (t, 32, 2, 2)
-            or sq.dtype != torch.float8_e8m0fnu
-            or weights.shape != (t, 32)
-            or weights.dtype != torch.float32
-        ):
-            raise RuntimeError("Unexpected FlashInfer QLIProlog outputs")
         return query, sq, key.view(torch.float8_e4m3fn), sk.view(torch.float8_e8m0fnu), weights

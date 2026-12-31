@@ -19,9 +19,9 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import PreprocessType
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm53 import mla_prolog
-from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend, PCPOverlap, pcp_overlap
-from vllm_ascend.models.glm53.qsfa import FlashInferQSFA, get_qsfa_kernel, supports_qsfa
+from vllm_ascend.models.glm5 import mla_prolog
+from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend, PCPOverlap, pcp_overlap
+from vllm_ascend.models.glm5.qsfa import FlashInferQSFA, get_qsfa_kernel, supports_qsfa
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import AscendW8A8MXFP8DynamicLinearMethod
 
@@ -48,20 +48,20 @@ class Glm53SFAMetadata(AscendSFAMetadata):
 class Glm53SFAMetadataBuilder(AscendSFAMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=Glm53SFAMetadata, **kwargs)
-        self.use_qsfa = supports_qsfa(vllm_config, self.kernel_block_size) and get_qsfa_kernel() is not None
+        self.qsfa_kernel = get_qsfa_kernel() if supports_qsfa(vllm_config, self.kernel_block_size) else None
 
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = cast(Glm53SFAMetadata, super()._build(common_attn_metadata, draft_index))
         # Only pure prefill has the contiguous query spans expected by QSFA.
         if (
-            self.use_qsfa
+            self.qsfa_kernel is not None
             and draft_index is None
             and common_attn_metadata.copy_sfa_draft_index is None
             and metadata.num_prefills > 0
             and not metadata.num_decodes
             and not metadata.num_decode_tokens
         ):
-            metadata.qsfa = FlashInferQSFA.prepare(metadata, common_attn_metadata.query_start_loc_cpu)
+            metadata.qsfa = FlashInferQSFA.prepare(metadata, common_attn_metadata.query_start_loc_cpu, self.qsfa_kernel)
             if metadata.qsfa is None and metadata.num_actual_tokens:
                 logger.warning_once("FlashInfer QSFA received incompatible step metadata. Using native SFA.")
         return metadata

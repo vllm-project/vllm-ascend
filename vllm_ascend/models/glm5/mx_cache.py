@@ -48,41 +48,40 @@ def _short_kv_bound(upper: torch.Tensor | None, offsets: torch.Tensor, columns: 
 
 def store_mx(cache, k, scale, slots):
     """Write all four E8M0 bytes together. Strides of the Triton op are in elements."""
-    key, sk = cache
     n = slots.numel()
-    if (
-        key.dtype != FP8
-        or key.shape[1:] != (128, 1, 128)
-        or sk.dtype != MX
-        or sk.shape != (*key.shape[:3], 4)
-        or key.stride(-1) != 1
-        or key.stride(1) != 128
-        or sk.stride(-1) != 1
-        or sk.stride(1) != 4
-        or sk.stride(0) % 4
-        or sk.storage_offset() % 4
-        or k.dtype != FP8
-        or k.numel() != n * 128
-        or scale is None
-        or scale.dtype != MX
-        or scale.numel() != n * 4
-    ):
-        raise RuntimeError("Indexer cache must contain one E4M3[128] and four E8M0 bytes per slot")
     if not n:
         return
-    # These are bitwise int32 views, never FP32 scale values. Preserve page
-    # strides even when a shared slab backs both component planes.
+    key, sk = cache
+    if key.dtype != FP8 or sk.dtype != MX or k.dtype != FP8 or scale is None or scale.dtype != MX:
+        raise RuntimeError("MX indexer writes require E4M3 keys and E8M0 scales")
+
+    # The int32 view checks four-byte alignment and preserves the slab pitch.
+    # Triton addresses tokens densely within each page and trusts both pitches.
     dst = sk.view(torch.uint8).view(torch.int32)
-    src = scale.view(torch.uint8).contiguous().view(n, 4).view(torch.int32)
+    pages = key.shape[0]
+    key_pitch = key.stride(0)
+    scale_pitch = dst.stride(0)
+    if (
+        not pages
+        or key.shape != (pages, 128, 1, 128)
+        or dst.shape != (pages, 128, 1, 1)
+        or key_pitch < 128 * 128
+        or key_pitch % 4
+        or scale_pitch < 128
+        or key.stride(-1) != 1
+        or key.stride(1) != 128
+        or dst.stride(1) != 1
+    ):
+        raise RuntimeError("MX indexer requires non-overlapping PA128 key and scale pages")
     store_indexer_key_scale(
         k.view(torch.uint8).contiguous().view(n, 128),
-        src,
+        scale.view(torch.uint8).contiguous().view(n, 4).view(torch.int32),
         slots.contiguous(),
         key.view(torch.uint8),
         dst,
         block_size=128,
-        key_block_stride=key.stride(0),
-        scale_block_stride=dst.stride(0),
+        key_block_stride=key_pitch,
+        scale_block_stride=scale_pitch,
     )
 
 
@@ -175,24 +174,13 @@ class MXPlans:
         )
 
 
-def select_mx(plan, query, sq, weights, cache):
+def select_mx(plan: MXPlan, query, sq, weights, cache):
     from flashinfer import quant_lightning_indexer
 
     key, sk = cache
     rows = query.shape[0]
-    if (
-        not isinstance(plan, MXPlan)
-        or not 0 < plan.live <= rows
-        or query.shape != (rows, 32, 128)
-        or query.dtype != FP8
-        or sq is None
-        or sq.dtype != MX
-        or sq.shape != (rows, 32, 2, 2)
-        or key.dtype != FP8
-        or sk.dtype != MX
-        or sk.shape != (*key.shape[:3], 4)
-    ):
-        raise RuntimeError("Cannot dispatch a non-MX tensor with the MX indexer ABI")
+    if not 0 < plan.live <= rows:
+        raise RuntimeError(f"Invalid MX indexer live token count {plan.live} for {rows} query rows")
 
     # The worker owns a flat four-byte scale component. Only the kernel needs pairs.
     sk = sk.unflatten(-1, (2, 2))
