@@ -17,7 +17,7 @@
 | Grouped QKV | Output | New allocation used through recurrence or native fallback | BF16 | [3, T, HD] |
 | `q`, `k`, `v`, `raw_gate`, `beta` | Input | Grouped projections, gate and raw update logits | BF16 | [1, T, H, D], beta [1, T, H] |
 | `a_log`, `dt_bias`, `lower_bound` | Input | Gate parameters. An absent lower bound selects native recurrence | FP32, FP32, Float | H values, HD values, scalar |
-| `cache` | Input/Output | Caller-owned recurrent state retained until page reuse. Registration defaults to FP32 if state dtype is omitted | FP32 or BF16 | [P, H, D, D] |
+| `cache` | Input/Output | Caller-owned recurrent state retained until page reuse. Registration uses the bound cache dtype | FP32 or BF16 | [P, H, D, D] |
 | `state_indices`, `has_initial_state`, `cu_tokens` | Input | Physical pages, read flags and compact device offsets | INT32, Boolean, INT32 | [B], [B], [B+1] |
 | `cu_seqlens_host`, `chunk_indices_host` | Input | GDN host offsets and chunk64 indices. A single request needs neither operand in CANN Prepare | Integer metadata | B+1 offsets, chunk schedule |
 | `output_buffer` | Output | Optional caller-owned contiguous buffer, valid until reuse. Missing or incompatible storage yields a new tensor | BF16 | [1, T, H, D] |
@@ -26,7 +26,7 @@
 
 The GLM layer owns projection, PCP communication and the split between ordinary
 decode, speculative verification and prefill. It binds
-[`KdaPrefillKernels`](../../kda.py) when the worker installs the materialized
+[`KdaPrefillKernels`](../kda/prefill_policy.py) when the worker installs the materialized
 cache. Binding and fallback are independent for the two prefill stages.
 For example, a missing CANN Prepare entry point still permits TileLang
 convolution. A recurrence miss consumes the completed convolution output
@@ -45,9 +45,10 @@ tiling. The GLM-5.3-Flash adapter enables direct recurrence for
 four-tap convolution if their group width is a multiple of 256.
 The [offset checks](../kda/prefill_policy.py) use positive request lengths
 after PCP gather and compaction. Both GLM builders use
-[`KdaPrefillBuffers`](../../../attention/kda_prefill.py) to stage the GDN
-schedule. For batches with empty rows GDN computes the active indices once.
-The builder transfers the compact offsets and row indices in one copy.
+[`KdaPrefillBuffers`](../../../models/glm5next/gdn_metadata.py) to stage the
+chunk64 schedule. For batches with empty rows, GLM derives the active rows
+from the GDN mask on the CPU and transfers them with the compact offsets
+in one copy. Other GDN builders keep their existing device mask and chunk32 behavior.
 HiSparse followers share the schedule and initial-state
 flags but refresh the state page indices from their own block tables. Each layer
 checks its actual prefill row count against the last offset. Standalone calls

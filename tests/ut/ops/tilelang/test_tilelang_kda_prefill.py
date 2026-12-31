@@ -80,7 +80,7 @@ def test_direct_state_selects_warmed_recurrence(jit_runtime, monkeypatch, heads,
     _, jit = jit_runtime
     starts = (0, *accumulate(lengths))
     chunk = _build_non_spec_chunked_prefill_metadata(
-        SimpleNamespace(build_chunk32_host_metadata=False),
+        SimpleNamespace(host_chunk64_only=True),
         torch.tensor(starts, dtype=torch.int32),
         torch.device("cpu"),
         build_device_metadata=False,

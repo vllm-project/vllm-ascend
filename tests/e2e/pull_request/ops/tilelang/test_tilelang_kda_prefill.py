@@ -32,8 +32,8 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
 
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
-    from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
     from vllm_ascend.compilation.acl_graph import UpdatableGraph
+    from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillBuffers
     from vllm_ascend.models.glm5next.ops import kda as kda_ops
     from vllm_ascend.ops.tilelang.kda.prefill import register_kda_prefill_warmup
     from vllm_ascend.utils import weak_ref_tensor
@@ -110,7 +110,7 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     for batch_idx, (starts, slots, flags) in enumerate(batches):
         offsets = torch.tensor(starts, dtype=torch.int32)
         chunk = _build_non_spec_chunked_prefill_metadata(
-            SimpleNamespace(build_chunk32_host_metadata=False, use_prefill_row_indices=True),
+            SimpleNamespace(host_chunk64_only=True),
             offsets,
             device,
             build_device_metadata=False,

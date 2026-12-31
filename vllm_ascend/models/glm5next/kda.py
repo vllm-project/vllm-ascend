@@ -49,8 +49,8 @@ from vllm_ascend.ops.head_parallel import (
     get_projection_parallel_size,
     load_head_shard,
 )
-from vllm_ascend.ops.kda import KdaPrefillKernels
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang.kda.prefill_policy import KdaPrefillKernels
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -83,9 +83,6 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
-    build_chunk32_host_metadata = False
-    use_prefill_row_indices = True
-
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
         self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests

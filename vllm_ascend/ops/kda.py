@@ -1,65 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Shared KDA operators and prefill kernel binding on Ascend."""
+"""Shared fla_npu KDA execution; callers own projections and cache updates."""
 
-from collections.abc import Callable, Sequence
-from typing import NamedTuple
+from collections.abc import Sequence
 
 import torch
 
 # KDA operators from the flashserve/flash-linear-attention-npu ecosystem repository.
 # https://github.com/flashserve/flash-linear-attention-npu
 from fla_npu.ops.ascendc import chunk_kda_fwd, recurrent_kda
-from vllm.logger import logger
-
-from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
-from vllm_ascend.ops.tilelang.kda.prefill_policy import KdaPrefillOffsets, has_kda_prefill_state_rows
 
 KDA_CHUNK_SIZE = 64
-
-
-class KdaPrefillKernels(NamedTuple):
-    """Optional prefill stages for one bound cache. Neither retains cache tensors."""
-
-    conv: Callable | None = None
-    recurrence: Callable | None = None
-
-    @classmethod
-    def bind(
-        cls,
-        conv_state: torch.Tensor | None,
-        state: torch.Tensor | None,
-        *,
-        heads: int,
-        head_dim: int,
-        kernel_size: int,
-        dtype: torch.dtype,
-    ) -> "KdaPrefillKernels":
-        if dtype != torch.bfloat16 or not is_ascend_tilelang_available():
-            return cls()
-
-        conv = recurrence = None
-        if conv_state is not None and conv_state.dtype == dtype:
-            try:
-                from vllm_ascend.ops.tilelang.kda.causal_conv1d import register_kda_conv_warmup
-
-                conv = register_kda_conv_warmup(conv_state.device, heads * head_dim, kernel_size)
-            except (ImportError, OSError) as exc:
-                logger.warning_once("Using CANN for KDA convolution because TileLang could not load (%s).", str(exc))
-
-        if state is not None and has_kda_prefill_state_rows(state, heads, head_dim):
-            try:
-                from vllm_ascend.ops.tilelang.kda.prefill import register_kda_prefill_warmup
-
-                recurrence = register_kda_prefill_warmup(state.device, heads, head_dim, state.stride(0), state.dtype)
-            except (ImportError, OSError) as exc:
-                logger.warning_once(
-                    "Using CANN for KDA recurrence because Prepare or TileLang could not load (%s).", str(exc)
-                )
-        return cls(conv, recurrence)
-
-    def for_batch(self, offsets: KdaPrefillOffsets | None, tokens: int) -> "KdaPrefillKernels":
-        return self if offsets is not None and offsets.starts[-1] == tokens else KdaPrefillKernels()
 
 
 def run_recurrent_kda(

@@ -12,7 +12,7 @@ from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.kda_prefill import KdaPrefillMetadata
+    from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillMetadata
 
 KDA_MAX_RECURRENT_TOKENS = 8
 _MAX_QUEUED_CHUNKS = 64

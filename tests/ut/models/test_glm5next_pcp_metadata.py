@@ -11,7 +11,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNHostMetadataBuilder,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
+from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillBuffers
 from vllm_ascend.models.glm5next.kda import (
     Glm5NextGDNHostMetadataBuilder,
     Glm5NextPCPMetadataMixin,
@@ -134,7 +134,9 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls):
         starts = torch.tensor(bounds, dtype=torch.int32)
         slots = torch.arange(10, 10 + len(bounds) - 1, dtype=torch.int32)
         flags = slots % 2 == 1
-        chunk = _build_non_spec_chunked_prefill_metadata(builder, starts, device, build_device_metadata=False)
+        chunk = _build_non_spec_chunked_prefill_metadata(
+            builder, starts, torch.device("meta"), build_device_metadata=False
+        )
         parent_metadata = SimpleNamespace(
             pcp_context=context,
             prefill_query_start_loc=starts,
@@ -155,7 +157,8 @@ def test_glm_build_attaches_permutation_and_kda_offsets(builder_cls, base_cls):
             assert prefill.state_indices is slots
             assert prefill.has_initial_state is flags
         else:
-            assert chunk.keep_meta is None and chunk.active_rows_host == tuple(rows)
+            assert chunk.keep_meta.device.type == "cpu"
+            assert prefill.active_rows.tolist() == rows
             assert prefill.query_start_loc.data_ptr() == buffers.offsets.data_ptr()
             assert prefill.state_indices.data_ptr() == buffers.state_indices.data_ptr()
             assert prefill.has_initial_state.data_ptr() == buffers.has_initial_state.data_ptr()

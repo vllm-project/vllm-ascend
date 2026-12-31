@@ -13,8 +13,9 @@ import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
 from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
 from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
-from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers, KdaPrefillMetadata
 from vllm_ascend.models.glm5next import kda as model_kda
+from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillBuffers, KdaPrefillMetadata
+from vllm_ascend.ops.tilelang.kda import prefill_policy
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 
 
@@ -33,7 +34,7 @@ def test_glm_cache_binding_registers_only_the_serving_layout(prefill_warmup, con
     layer.pcp_size, layer.projection_tp = 8, None
     layer.conv_size = 4
     layer.kernel_config = SimpleNamespace(enable_jit_warmup=False)
-    monkeypatch.setattr(kda_ops, "is_ascend_tilelang_available", lambda: True)
+    monkeypatch.setattr(prefill_policy, "is_ascend_tilelang_available", lambda: True)
 
     def bind(kv_cache):
         bind_kv_cache_to_layers({"kda": kv_cache}, {"kda": layer})
@@ -54,29 +55,29 @@ def test_glm_cache_binding_registers_only_the_serving_layout(prefill_warmup, con
     assert layer.prefill_kernels.conv is conv_warmup.return_value
     prefill_warmup.side_effect = ImportError("Prepare unavailable")
     bind(cache)
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels(conv_warmup.return_value, None)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
     prefill_warmup.side_effect = None
     conv_warmup.side_effect = OSError("Conv unavailable")
     bind(cache)
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels(None, prefill_warmup.return_value)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(None, prefill_warmup.return_value)
     conv_warmup.side_effect = None
     bind((cache[0], state.transpose(-1, -2)))
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels(conv_warmup.return_value, None)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
     layer.local_num_heads = 6
     bind((cache[0][:, :, : 6 * 128 * 3], state[:, :6]))
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels(conv_warmup.return_value, None)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
     conv_warmup.assert_called_with(state.device, 6 * 128, layer.conv_size)
     layer.local_num_heads = 8
     layer.projection_tp = object()
     bind(cache)
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels(None, prefill_warmup.return_value)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(None, prefill_warmup.return_value)
     bind(profiling_cache)
     prefill_warmup.assert_called_with(state.device, 8, 128, profiling_cache[1].stride(0), torch.float32)
     assert layer.prefill_kernels.conv is None
     clear_layer_kv_caches([layer])
     assert layer.kv_cache == []
     bind([])
-    assert layer.prefill_kernels == kda_ops.KdaPrefillKernels()
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels()
     layer.kernel_config.enable_jit_warmup = False
     bind(cache)
     assert layer.prefill_kernels.recurrence is None and layer.prefill_kernels.conv is None
@@ -243,7 +244,7 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
 
 def _chunk_metadata(starts):
     return _build_non_spec_chunked_prefill_metadata(
-        SimpleNamespace(build_chunk32_host_metadata=False, use_prefill_row_indices=True),
+        SimpleNamespace(host_chunk64_only=True),
         torch.tensor(starts, dtype=torch.int32),
         torch.device("cpu"),
         build_device_metadata=False,
@@ -324,7 +325,7 @@ def test_prefill_stages_update_history_and_vk_once(monkeypatch, tokens, capturin
     monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: capturing))
     monkeypatch.setattr("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn", native_conv)
     monkeypatch.setattr(kda_ops, "chunk_kda_fwd", native)
-    kernels = kda_ops.KdaPrefillKernels(convolve, None if recurrence == "disabled" else direct)
+    kernels = prefill_policy.KdaPrefillKernels(convolve, None if recurrence == "disabled" else direct)
     qkv = model_kda.prefill_qkv(x, None, history, batch, kernels, pure_prefill=True)
     q, k, v = (part.view(1, tokens, heads, dim) for part in qkv)
     destination = torch.empty_like(q)

@@ -12,8 +12,8 @@ from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 
 if TYPE_CHECKING:
-    from vllm_ascend.attention.kda_prefill import KdaPrefillMetadata
-    from vllm_ascend.ops.kda import KdaPrefillKernels
+    from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillMetadata
+    from vllm_ascend.ops.tilelang.kda.prefill_policy import KdaPrefillKernels
 
 _QKV_GROUPS = 3
 

@@ -20,7 +20,7 @@ from vllm_ascend.attention.gdn_attn_builder import (
     _build_actual_seq_lengths,
     _build_non_spec_chunked_prefill_metadata,
 )
-from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
+from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillBuffers
 from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import KDARecoverSSMCommitContext
 from vllm_ascend.utils import get_mamba_cache_mode
@@ -197,6 +197,7 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
 
 
 class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecoverSSMMetadataBuilder):
+    host_chunk64_only = True
     recoverssm_context: KDARecoverSSMCommitContext | None
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
