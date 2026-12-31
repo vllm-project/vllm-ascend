@@ -21,6 +21,7 @@ from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts, DeepGem
 from vllm_ascend.ops.fused_moe.mega_moe_backend import (
     MegaMoEBackend,
     build_mega_moe_experts,
+    get_out_of_tree_mega_moe_backends,
     get_registered_mega_moe_backends,
     resolve_mega_moe_backend_for_layer,
 )
@@ -63,6 +64,7 @@ class _DummyMegaMoEBackend(MegaMoEBackend):
 
 def test_registered_mega_moe_backends_keeps_in_tree_backend_out_of_platform():
     platform_backends = NPUPlatform.get_moe_backends()
+    assert platform_backends == get_out_of_tree_mega_moe_backends()
     assert DEEPGEMM_MEGA_MOE_BACKEND not in platform_backends
     assert platform_backends[DEEPGEMM_MEGA_MOE_OPT_BACKEND] is DeepGemmExperts
     assert platform_backends[DEEPEP_MEGA_MOE_BACKEND] is DeepEpMegaMoEExperts
@@ -191,10 +193,19 @@ def test_custom_mega_moe_backend_end_to_end_dispatch():
     assert _DummyMegaMoEBackend.created_layers == [w4_layer, w8_layer]
 
 
-def test_build_mega_moe_experts_falls_back_to_deepgemm_when_cls_unset():
+def test_build_mega_moe_experts_resolves_requested_backend_and_legacy_fallback():
     layer = SimpleNamespace(moe_config=SimpleNamespace(deepgemm_mega_moe=True))
-    with patch.object(deepgemm_mega_moe, "DeepGemmExperts", return_value="fallback-dg") as dg_cls:
-        result = build_mega_moe_experts(layer)
+    with (
+        patch("vllm.platforms.current_platform", NPUPlatform),
+        patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value=DEEPEP_MEGA_MOE_BACKEND),
+        patch.object(DeepEpMegaMoEExperts, "__new__", return_value="resolved-deepep") as de_new,
+    ):
+        assert build_mega_moe_experts(layer) == "resolved-deepep"
+    de_new.assert_called_once_with(DeepEpMegaMoEExperts, layer)
+
+    with (
+        patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value=None),
+        patch.object(deepgemm_mega_moe, "DeepGemmExperts", return_value="fallback-dg") as dg_cls,
+    ):
+        assert build_mega_moe_experts(layer) == "fallback-dg"
     dg_cls.assert_called_once_with(layer)
-    assert result == "fallback-dg"
-    assert mega_moe_backend.build_mega_moe_experts is build_mega_moe_experts

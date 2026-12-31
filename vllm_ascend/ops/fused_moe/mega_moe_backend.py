@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Pluggable backend interface and registry for self-dispatching MegaMoE experts."""
+"""Pluggable backend contract and registry for self-dispatching MegaMoE experts."""
 
 from __future__ import annotations
 
@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.config import VllmConfig
 
-from vllm_ascend.ascend_config import DEEPGEMM_MEGA_MOE_BACKEND, _get_requested_moe_backend
+from vllm_ascend.ascend_config import (
+    DEEPEP_MEGA_MOE_BACKEND,
+    DEEPEP_MEGA_MOE_OPT_BACKEND,
+    DEEPGEMM_MEGA_MOE_BACKEND,
+    DEEPGEMM_MEGA_MOE_OPT_BACKEND,
+    _get_requested_moe_backend,
+)
 from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
@@ -18,22 +24,13 @@ if TYPE_CHECKING:
 
 
 class MegaMoEBackend(ABC):
-    """Abstract runtime contract for self-dispatching MegaMoE expert backends.
+    """Runtime contract for self-dispatching MegaMoE expert backends."""
 
-    Subclasses own backend-specific layer admission (``is_supported``), weight
-    packing and symmetric buffer setup (``__init__``), optional fused gate /
-    mHC direct-write hooks, and fused dispatch-GEMM-combine execution
-    (``apply``).
-
-    Out-of-tree backends register themselves in
-    ``NPUPlatform.get_moe_backends()``; in-tree vLLM backend names (such as
-    ``deep_gemm_mega_moe``) are mapped here so ``NPUPlatform.get_moe_backends``
-    never collides with vLLM's ``InTreeMoEBackend`` allowlist.
-    """
+    topk_ids: torch.Tensor
 
     @abstractmethod
     def __init__(self, layer: torch.nn.Module) -> None:
-        """Initialize backend state and pack layer weights after checkpoint loading."""
+        """Pack weights and allocate symmetric buffers for ``layer``."""
 
     @classmethod
     @abstractmethod
@@ -55,11 +52,7 @@ class MegaMoEBackend(ABC):
         hidden_states: torch.Tensor,
         image_token_mask: torch.Tensor | None = None,
     ) -> bool:
-        """Return whether this backend can fuse routing with ``gate``.
-
-        Backends returning ``True`` must populate ``self.topk_ids`` during
-        ``apply(..., gate=...)`` so EPLB load recording can slice it.
-        """
+        """Return whether routing can fuse with ``gate`` (populates ``self.topk_ids``)."""
 
     @abstractmethod
     def mx_activation_output(self, x: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
@@ -80,12 +73,26 @@ class MegaMoEBackend(ABC):
         """Run fused dispatch, grouped GEMM, and combine for one MoE layer."""
 
 
+def get_out_of_tree_mega_moe_backends() -> dict[str, type[MegaMoEBackend]]:
+    """Return Ascend out-of-tree MegaMoE backends registered on ``NPUPlatform``."""
+    from vllm_ascend.ops.fused_moe.deepep_mega_moe import DeepEpMegaMoEExperts
+    from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+
+    return {
+        DEEPGEMM_MEGA_MOE_OPT_BACKEND: DeepGemmExperts,
+        DEEPEP_MEGA_MOE_BACKEND: DeepEpMegaMoEExperts,
+        DEEPEP_MEGA_MOE_OPT_BACKEND: DeepEpMegaMoEExperts,
+    }
+
+
 def get_registered_mega_moe_backends() -> dict[str, type[MegaMoEBackend]]:
-    """Return all Ascend MegaMoE backends keyed by ``kernel_config.moe_backend``."""
+    """Return all MegaMoE backends (in-tree + platform out-of-tree) keyed by name."""
     from vllm.platforms import current_platform
 
     from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 
+    # Keep in-tree ``deep_gemm_mega_moe`` out of NPUPlatform.get_moe_backends()
+    # so vLLM's InTreeMoEBackend allowlist check never rejects it.
     backends: dict[str, type[MegaMoEBackend]] = {
         DEEPGEMM_MEGA_MOE_BACKEND: DeepGemmExperts,
     }
@@ -97,19 +104,6 @@ def get_registered_mega_moe_backends() -> dict[str, type[MegaMoEBackend]]:
     return backends
 
 
-def resolve_requested_mega_moe_backend(
-    vllm_config: VllmConfig | None = None,
-) -> tuple[str, type[MegaMoEBackend]] | None:
-    """Resolve the requested ``--moe-backend`` name to a registered ``MegaMoEBackend`` class."""
-    moe_backend = _get_requested_moe_backend(vllm_config)
-    if not moe_backend:
-        return None
-    backend_cls = get_registered_mega_moe_backends().get(moe_backend)
-    if backend_cls is None:
-        return None
-    return moe_backend, backend_cls
-
-
 def resolve_mega_moe_backend_for_layer(
     moe_config: Any,
     quant_type: QuantType,
@@ -117,11 +111,11 @@ def resolve_mega_moe_backend_for_layer(
     vllm_config: VllmConfig | None = None,
 ) -> type[MegaMoEBackend] | None:
     """Return the active ``MegaMoEBackend`` class for a layer, or ``None`` if unsupported."""
-    resolved = resolve_requested_mega_moe_backend(vllm_config)
-    if resolved is None:
+    backend_name = _get_requested_moe_backend(vllm_config)
+    if not backend_name:
         return None
-    backend_name, backend_cls = resolved
-    if not backend_cls.is_supported(
+    backend_cls = get_registered_mega_moe_backends().get(backend_name)
+    if backend_cls is None or not backend_cls.is_supported(
         moe_config,
         quant_type,
         packed_weights,
@@ -136,8 +130,12 @@ def build_mega_moe_experts(layer: torch.nn.Module) -> MegaMoEBackend:
     moe_config = getattr(layer, "moe_config", None)
     backend_cls: type[MegaMoEBackend] | None = getattr(moe_config, "mega_moe_backend_cls", None)
     if backend_cls is None:
-        # Fallback for callers/tests that set moe_config.deepgemm_mega_moe=True
-        # without running setup_moe_comm_method().
+        backend_name = _get_requested_moe_backend()
+        if backend_name:
+            backend_cls = get_registered_mega_moe_backends().get(backend_name)
+    if backend_cls is None:
+        # Legacy fallback when tests set moe_config.deepgemm_mega_moe=True
+        # without configuring kernel_config.moe_backend or setup_moe_comm_method().
         from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
 
         backend_cls = DeepGemmExperts
