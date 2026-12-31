@@ -43,8 +43,8 @@
 
 - **Origin**: Developed for Split-KV Tree Attention on `vllm-ascend`.
 - **Differences**:
-  - Replaces `reshape_and_cache` (which would write all rejected tree tokens and require post-accept compaction) with a deferred, accepted-only 1-launch commit across all full-attention layers.
-  - Zero host synchronization; directly consumes device-side `greedy_accept_tree_device` outputs.
+    - Replaces `reshape_and_cache` (which would write all rejected tree tokens and require post-accept compaction) with a deferred, accepted-only 1-launch commit across all full-attention layers.
+    - Zero host synchronization; directly consumes device-side `greedy_accept_tree_device` outputs.
 
 ## Test Cases
 

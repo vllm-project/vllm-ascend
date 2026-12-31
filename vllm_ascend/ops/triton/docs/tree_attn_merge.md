@@ -44,8 +44,8 @@
 
 - **Origin**: Developed for Ascend NPUs to bypass `aclnnFusedInferAttentionScoreV5` error `561002` on custom `sparse_mode=0` masks with TND paged KV caches.
 - **Differences**:
-  - Eliminates paged KV-cache compaction completely: rejected draft branches are never written to paged KV cache.
-  - Fuses local tree attention + online-softmax LSE merge into 1 Cube-accelerated Triton launch per layer.
+    - Eliminates paged KV-cache compaction completely: rejected draft branches are never written to paged KV cache.
+    - Fuses local tree attention + online-softmax LSE merge into 1 Cube-accelerated Triton launch per layer.
 
 ## Test Cases
 
