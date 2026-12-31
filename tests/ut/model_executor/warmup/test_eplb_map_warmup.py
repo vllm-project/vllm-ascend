@@ -3,15 +3,17 @@
 
 import inspect
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from torch import nn
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
 
 from tests.ut.model_executor.warmup.helpers import make_registry
+from vllm_ascend.ops.fused_moe import fused_moe as fused_moe_module
 from vllm_ascend.ops.triton import eplb
-from vllm_ascend.patch.platform import patch_fused_moe as owner
+from vllm_ascend.quantization.methods.base import QuantType
 
 
 @pytest.fixture
@@ -26,22 +28,48 @@ def map_kernel(monkeypatch):
     return wrapper
 
 
-def test_factory_registers_eplb_map_in_active_window(map_kernel):
+def test_runner_registers_eplb_map_in_active_window(monkeypatch, map_kernel):
     registry = make_registry()
-    router = Mock()
-    factory = Mock(return_value=SimpleNamespace(router=router))
-    with (
-        patch.object(owner, "_original_FusedMoE", factory),
-        patch.object(owner, "_adapt_eplb_router"),
-        patch.object(owner, "vllm_version_is", return_value=True),
-    ):
-        owner._ascend_FusedMoE(128, 8, router=router, enable_eplb=True)
+    moe_config = SimpleNamespace(
+        hidden_dim=16,
+        ep_size=1,
+        deepgemm_mega_moe=False,
+        num_logical_experts=128,
+        experts_per_token=8,
+    )
+    routed_experts = SimpleNamespace(
+        quant_type=QuantType.NONE,
+        quant_method=object(),
+        return_with_event=False,
+        router=None,
+    )
+
+    def init_base_runner(runner, layer_name, config, router, experts, *_args, **_kwargs):
+        nn.Module.__init__(runner)
+        runner.layer_name = layer_name
+        runner.moe_config = config
+        runner.router = router
+        runner.routed_experts = experts
+        runner.routed_output_transform = None
+        runner.routed_scaling_factor = 1.0
+
+    monkeypatch.setattr(fused_moe_module.MoERunner, "__init__", init_base_runner)
+    monkeypatch.setattr(fused_moe_module, "get_tp_group", MagicMock(return_value=object()))
+    monkeypatch.setattr(fused_moe_module, "get_dp_group", MagicMock(return_value=object()))
+    monkeypatch.setattr(fused_moe_module, "setup_moe_comm_method", MagicMock())
+    monkeypatch.setattr(fused_moe_module, "get_moe_comm_method", MagicMock(return_value=None))
+
+    def build_runner(enable_eplb: bool):
+        router = SimpleNamespace(eplb_state=object() if enable_eplb else None)
+        fused_moe_module.AscendMoERunner("layer.0.mlp", moe_config, router=router, routed_experts=routed_experts)
+
+    build_runner(enable_eplb=True)
+    assert len(registry) == 0
+    with registry.activate():
+        build_runner(enable_eplb=False)
         assert len(registry) == 0
-        with registry.activate():
-            owner._ascend_FusedMoE(128, 8, router=router, enable_eplb=False)
-            assert len(registry) == 0
-            owner._ascend_FusedMoE(128, 8, router=router, enable_eplb=True)
-            owner._ascend_FusedMoE(128, 8, router=router, enable_eplb=True)
+        build_runner(enable_eplb=True)
+        build_runner(enable_eplb=True)
 
     assert registry._registrations[map_kernel] == [((128, 8), {})]
     map_kernel.kernel.warmup.assert_not_called()

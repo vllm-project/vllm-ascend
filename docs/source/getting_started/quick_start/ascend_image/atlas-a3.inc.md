@@ -22,11 +22,11 @@
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-a3-container }
+    #### Start the Container {: #quick-start-atlas-a3-container }
 
     ???+ warning "A3 container startup requirements"
 
-        A3 uses a dual-DIE design: one NPU appears as two DIE devices, so `ASCEND_VISIBLE_DEVICES=0-1` selects one NPU.
+        A3 uses a dual-die design: one NPU appears as two die devices, so `ASCEND_VISIBLE_DEVICES=0-1` selects one NPU.
 
     === "Ubuntu"
 

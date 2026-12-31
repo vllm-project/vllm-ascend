@@ -1,21 +1,18 @@
+import copy
 import math
 from dataclasses import replace
-from typing import Any, Literal, get_args
+from typing import Any
 
-import vllm.config.speculative as speculative_config
 from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.model_executor.models.config import Qwen4ExpForConditionalGenerationConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.models.glm54.config import GLM54_TARGET_TYPES, get_glm54_mtp_config
+from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
-
-# Standalone MiniMax DSpark draft architecture. The adapter, its checkpoint
-# contract and ``draft_hf_override`` live in
-# ``vllm_ascend.models.minimax_m3.minimax_m3_dspark``.
-_MINIMAX_DRAFT_ARCHITECTURE = "DSparkMiniMaxDraftModel"
 
 
 # Transformers 5.14 inherited a hidden_size % num_heads check from Llama in
@@ -86,13 +83,7 @@ def _normalize_kimi_dflash_rope(hf_config: PretrainedConfig) -> None:
     setattr(hf_config, rope_field, {**rope_params, "attention_factor": legacy_attention_factor})
 
 
-def _is_minimax_dspark_draft_config(hf_config: PretrainedConfig) -> bool:
-    return hf_config.model_type in ("minimax_m3_vl", "minimax_m3_text") and _MINIMAX_DRAFT_ARCHITECTURE in (
-        getattr(hf_config, "architectures", None) or ()
-    )
-
-
-def _normalize_legacy_qwen3_dspark_config(
+def _ascend_hf_config_override(
     hf_config: PretrainedConfig,
     transformers_mtp_overrides: dict[str, Any] | None = None,
 ) -> PretrainedConfig:
@@ -102,18 +93,10 @@ def _normalize_legacy_qwen3_dspark_config(
         return _orig_hf_config_override(  # type: ignore[call-arg]
             hf_config, transformers_mtp_overrides
         )
-    if _is_minimax_dspark_draft_config(hf_config):
-        # The MiniMax-M3 DSpark draft loads from its own ``dspark/``
-        # subfolder checkpoint; normalize it here, before the generic
-        # override, which rewrites every minimax_m3_vl config into an MTP
-        # draft. The lazy import keeps this picklable callable light: riding
-        # on hf_overrides into spawned workers, it must not import the model
-        # package when this patch module itself is imported.
-        from vllm_ascend.models.minimax_m3.minimax_m3_dspark import draft_hf_override
-
-        return draft_hf_override(hf_config)
-    # #63205 renames this legacy architecture before returning to our hook.
-    legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
+    # Remove this branch once all supported vLLM versions build text-only GLM Loop MTP
+    # drafts with physical layer IDs and matching quantization exclusions (vLLM #77220).
+    if hf_config.model_type in GLM54_TARGET_TYPES:
+        return get_glm54_mtp_config(hf_config)
     hf_config = _orig_hf_config_override(hf_config)
     _normalize_kimi_dflash_rope(hf_config)
     # Plain glm5_next MTP remapping is handled natively by upstream
@@ -126,15 +109,6 @@ def _normalize_legacy_qwen3_dspark_config(
             {
                 "n_predict": n_predict,
                 "architectures": ["Glm5NextMTPModel"],
-            }
-        )
-    if legacy_qwen3_dspark:
-        dflash_config = hf_config.dflash_config
-        hf_config.update(
-            {
-                "architectures": ["Qwen3DSparkModel"],
-                "mask_token_id": dflash_config["mask_token_id"],
-                "target_layer_ids": dflash_config["target_layer_ids"],
             }
         )
     return hf_config
@@ -211,15 +185,7 @@ def _normalize_deepseek_dspark_draft(draft_model_config) -> None:
 def _dspark_post_init(self):
     _orig_post_init(self)
     if self.use_dspark():
-        draft_model_config = getattr(self, "draft_model_config", None)
-        draft_hf_config = getattr(draft_model_config, "hf_config", None)
-        _normalize_deepseek_dspark_draft(draft_model_config)
-        # deepseek v4 dspark
-        if getattr(draft_hf_config, "ptd_token_id", None) is None:  # type: ignore
-            draft_hf_config.ptd_token_id = getattr(draft_hf_config, "dspark_noise_token_id", None)  # type: ignore
-        # gqa backend dspark
-        if getattr(draft_hf_config, "ptd_token_id", None) is None:  # type: ignore
-            draft_hf_config.ptd_token_id = getattr(draft_hf_config, "mask_token_id", None)  # type: ignore
+        _normalize_deepseek_dspark_draft(getattr(self, "draft_model_config", None))
         _normalize_glm_mla_dspark(self)
 
 
@@ -233,7 +199,7 @@ def _normalize_glm_mla_dspark(self):
     config = getattr(draft, "hf_config", None)
     if draft is None or not isinstance(config, SpeculatorsConfig):
         return
-    source, _ = SpeculatorsConfig.get_config_dict(draft.model)
+    source, _ = SpeculatorsConfig.get_config_dict(draft.model, revision=getattr(draft, "revision", None))
     if "Glm5DSparkForCausalLM" not in (source.get("architectures") or ()):
         return
     mla_fields = ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim")
@@ -244,8 +210,80 @@ def _normalize_glm_mla_dspark(self):
     draft.model_arch_config = replace(draft.model_arch_config, is_deepseek_mla=True)
 
 
-SpeculativeConfig.hf_config_override = staticmethod(_normalize_legacy_qwen3_dspark_config)
+SpeculativeConfig.hf_config_override = staticmethod(_ascend_hf_config_override)
 SpeculativeConfig.__post_init__ = _dspark_post_init
 
-if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
-    speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
+
+_QWEN4_EXP_SPECULATIVE_METHOD_ERROR = (
+    "Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers"
+)
+_QWEN4_EXP_PATCH_MARK = "_ascend_qwen4_exp_speculative_patch"
+
+
+def _install_qwen4_exp_speculative_patch() -> None:
+    """Relax the Qwen4Exp draft gate exactly once.
+
+    The installed wrapper resolves the upstream callable through its closure
+    instead of a module global, so re-executing this module cannot turn the
+    wrapper into its own upstream (RecursionError). The attribute mark makes
+    repeated installs a no-op.
+    """
+
+    current = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if getattr(current, _QWEN4_EXP_PATCH_MARK, False):
+        return
+
+    def _ascend_qwen4_exp_verify_and_update_config(vllm_config, _upstream=current) -> None:
+        spec_config = getattr(vllm_config, "speculative_config", None)
+        draft_model_config = getattr(spec_config, "draft_model_config", None)
+        draft_architectures = getattr(draft_model_config, "architectures", None) or ()
+        is_dflash2 = getattr(spec_config, "method", None) == "dflash" and "DFlash2DraftModel" in draft_architectures
+        if not is_dflash2:
+            _upstream(vllm_config)
+            return
+
+        try:
+            _upstream(vllm_config)
+        except NotImplementedError as exc:
+            # This is the final check in the pinned upstream implementation. Match
+            # its full message so newer or unrelated validation failures still fail.
+            if str(exc) != _QWEN4_EXP_SPECULATIVE_METHOD_ERROR:
+                raise
+
+    setattr(_ascend_qwen4_exp_verify_and_update_config, _QWEN4_EXP_PATCH_MARK, True)
+    Qwen4ExpForConditionalGenerationConfig.verify_and_update_config = staticmethod(
+        _ascend_qwen4_exp_verify_and_update_config
+    )
+
+
+_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY = "aux_hidden_state"
+_SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK = "_ascend_select_draft_hf_overrides_patch"
+
+
+def _install_draft_aux_hidden_state_forwarding() -> None:
+    """Forward ``aux_hidden_state`` to the draft on v0.36.0.
+
+    v0.36.0's ``_select_draft_hf_overrides`` keeps only RoPE keys, so a DFlash2
+    checkpoint that selects its aux tap through ``--hf-overrides`` never sees
+    the value. Pinned main forwards the key as part of vllm-project/vllm#72364;
+    mirror only that forwarding here and leave every other key upstream-owned.
+    """
+
+    current = SpeculativeConfig._select_draft_hf_overrides
+    if getattr(current, _SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK, False):
+        return
+
+    def _ascend_select_draft_hf_overrides(overrides, _upstream=current):
+        selected = _upstream(overrides)
+        value = overrides.get(_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY)
+        if value is not None:
+            selected[_DRAFT_AUX_HIDDEN_STATE_OVERRIDE_KEY] = copy.deepcopy(value)
+        return selected
+
+    setattr(_ascend_select_draft_hf_overrides, _SELECT_DRAFT_HF_OVERRIDES_PATCH_MARK, True)
+    SpeculativeConfig._select_draft_hf_overrides = staticmethod(_ascend_select_draft_hf_overrides)
+
+
+if vllm_version_is("0.36.0"):
+    _install_qwen4_exp_speculative_patch()
+    _install_draft_aux_hidden_state_forwarding()

@@ -58,12 +58,6 @@ msgstr "满足替换规则的算子组合可被替换为对应的融合算子。
 msgid "## Custom fusion pass"
 msgstr "## 自定义融合优化"
 
-msgid ""
-"Users can register a custom graph fusion pass in npugraph_ex to modify "
-"PyTorch FX graphs. The registration relies on the register_replacement API."
-msgstr ""
-"用户可在npugraph_ex中注册自定义图融合优化，以修改PyTorch FX图。注册依赖于register_replacement API。"
-
 msgid "Below is the declaration of this API and a demo of its usage."
 msgstr "以下是该API的声明及使用示例。"
 
@@ -158,3 +152,11 @@ msgid ""
 msgstr ""
 "你可以获取默认的 [融合 pass "
 "列表](https://www.hiascend.com/document/detail/zh/Pytorch/latest/modthirdparty/torchairuseguide/docs/zh/npugraph_ex/basic/pattern_fusion_pass.md#功能简介)。"
+
+msgid ""
+"Users can register a custom graph fusion pass in npugraph_ex to modify "
+"PyTorch FX graphs. The registration relies on the `register_replacement` "
+"API."
+msgstr ""
+"用户可以在 npugraph_ex 中注册自定义图融合 pass，以修改 PyTorch FX 图。该注册依赖 "
+"`register_replacement` API。"

@@ -74,6 +74,8 @@ class HardwareCapability(Enum):
     CANN_MEGAMOE = auto()
     # Allow A5 MegaMoe's MXFP-only path and its A5-specific calling conventions.
     CANN_MEGAMOE_MXFP = auto()
+    # Allow the bundled Ascend DeepGEMM MegaMoE kernel for MXFP4 routed experts.
+    DEEPGEMM_MEGA_MOE = auto()
     # Fuse the shared expert into the MegaMoe operator (enable_fused_mc2=3).
     # The capability states that the platform can run the shared expert inside
     # the operator; which weight/scale family that payload uses is a property of
@@ -88,6 +90,9 @@ class HardwareCapability(Enum):
     # Optional flash_attn_npu_3 device-tiling ABI on A2/A3/A5.
     # Model eligibility is checked separately by the attention selector.
     FLASH_ATTN_NPU_3 = auto()
+    # QFA INT8 paged attention (quant_flash_attn, quant_mode=12): the fused
+    # INT8 GQA operator only ships kernels for the A2/A3 arches.
+    QFA_INT8_PAGED_ATTENTION = auto()
     # Build CPU-affinity pools from the cluster-aware CPU topology.
     CLUSTER_CPU_TOPOLOGY = auto()
     # Legacy implementation selector: install the 310P-specific operator overrides.
@@ -102,10 +107,12 @@ class HardwareCapability(Enum):
     DSV41_PACKED_CACHE = auto()
     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
     ENGRAM_UNROTATED_GATE = auto()
-    # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
+    # Separate inverse-rotation MatMul (BF16 for BF16 hidden) followed by the chunked fused gate.
     ENGRAM_ROTATED_GATE = auto()
     # Decode native FP8 codes and E8M0 group scales in Engram table lookups.
     ENGRAM_MXFP8 = auto()
+    # Enable the DeepGEMM MegaMHC integration on supported devices.
+    DEEPGEMM_MEGA_MHC = auto()
     # Node-local shared INT8 Engram tables can use the A3 Host VMM backend.
     ENGRAM_LOCAL_HOST_VMM = auto()
     # Enable dynamic-MX norm fusion and the associated ``wo_a`` weight-layout contract.
@@ -114,18 +121,44 @@ class HardwareCapability(Enum):
     DYNAMIC_MX_QUANT_SCALE_ALG_ONE = auto()
     # Allow GDN prefill to use the external FLA NPU fused operator.
     FLA_GDN_PREFILL = auto()
+    # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
+    FLA_GDN_RECURRENT_FUSION = auto()
+    # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_SHORT_WINDOW = auto()
+    # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_WIDE_TILES = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
     # This is not a general statement that every FP8 operation is supported.
     FP8_ATTENTION = auto()
+    # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
+    HISPARSE_C8_OVERLAP = auto()
+    # Fused multi-core bitmap residency planning inside HisparseResolveResidency
+    # (requires Ascend 950 SIMT+Vector execution and 256 KiB UB budget).
+    HISPARSE_FAST_RESIDENCY = auto()
+    CROSS_DP_HBM_ENGRAM = auto()
+    # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.
+    HISPARSE_URMA_PREFETCH = auto()
     # Prepare and reuse the fixed CANN GBSA schedule across supported M3 decode layers.
     # Callers must also check block size, dtype, and uniform query length.
     MINIMAX_M3_GBSA_METADATA_REUSE = auto()
+    # CANN GBSA INT8 full-quantization for MiniMax-M3 sparse attention.
+    MINIMAX_M3_INT8_SPARSE_ATTENTION = auto()
     # Select the compatibility grouped-top-k router used by the fused-MoE path.
     FUSED_MOE_COMPATIBILITY = auto()
+    # Use the single-kernel categorical sampler when its vocabulary bound passes.
+    # TODO: A5 performance is pending validation because A5 hardware is unavailable;
+    # add A5 performance results and enable this capability once hardware is available.
+    FUSED_CATEGORICAL_SAMPLING = auto()
     # Use npu_rotary_mul with adjacent pairs (rotary_mode="interleave").
     FUSED_ROTARY_MUL_INTERLEAVE = auto()
+    # The fused dequant-SwiGLU-quant V2 operator rejects a zero clamp limit (EZ0026).
+    FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP = auto()
     # Pass ``glu_alpha`` and ``glu_bias`` to the fused dequant-SwiGLU-quant operator.
     FUSED_SWIGLU_TUNING_ARGS = auto()
     # Select the compatibility GatedDeltaNet core and state-dtype implementation.
@@ -146,6 +179,17 @@ class HardwareCapability(Enum):
     INDEXER_QUANT_CACHE = auto()
     # Prepare per-token INT8 KDA projection inputs before the BFG stream wait.
     KDA_INT8_QUANT_OVERLAP = auto()
+    # ACLNN package includes the Kimi decode concat, gated RMSNorm and post-SFA gate.
+    KIMI_DECODE_FUSED_OPS = auto()
+    # GLM RecoverSSM can use the Triton chunked verification path.
+    KDA_CHUNKED_VERIFY = auto()
+    # GLM KDA RMSNorm emits PCP rank-packed rows, consumed directly by o_proj
+    # without a second token reorder.
+    # TODO: Validate indexed gated RMSNorm on A5 before enabling packed PCP output (#27515).
+    KDA_PCP_PACKED_OUTPUT = auto()
+    # BF16 AllGather + MatMul for GLM KDA PCP input projections.
+    # TODO: Validate PCP AGMM on A5 before enabling it (#27515).
+    KDA_PCP_AGMM = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -181,6 +225,9 @@ class HardwareCapability(Enum):
     NPU_TOP_K_TOP_P = auto()
     # Allow shared paged-attention decode when graph mode, shape, and model checks pass.
     PAGED_ATTENTION = auto()
+    # Enable the preload weight-cache Tensor IPC path on supported A2/A3 stacks.
+    # This is the preload support scope, not a general hardware IPC capability.
+    PRELOAD_WEIGHT_CACHE = auto()
     # Use eight-row Qwen4Exp HC gate-mix tiles for large prefill batches.
     # A2, A3, and A5 validated parity and a performance benefit at the
     # family-specific dispatch threshold; other profiles retain one-row dispatch.
@@ -200,6 +247,8 @@ class HardwareCapability(Enum):
     STANDARD_MAMBA_PATCH = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
+    # Hardware support for TileLang kernels. Check package availability separately.
+    SUPPORT_TILELANG = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
     TRITON_BATCH_MEMCPY = auto()
     # Native TurboQuant 4-bit non-causal MLA cache and SFA kernels.
@@ -208,6 +257,8 @@ class HardwareCapability(Enum):
     UNRESTRICTED_MLAPO = auto()
     # The device OPP provides the A8W4 GroupedMatmulSituQuantMsd operator.
     GMM1_SITU_QUANT_MSD = auto()
+    # Enable the custom QSFA route for GLM DSA packed INT8 attention.
+    GLM_DSA_PACKED_INT8_QSFA = auto()
 
 
 class WeightFormat(Enum):
@@ -256,6 +307,9 @@ class FlashAttentionNpu3Model(Enum):
     MINIMAX = auto()
     STEP5 = auto()
     QWEN = auto()
+    QWEN3 = auto()
+    DFLASH = auto()
+    GEMMA4 = auto()
 
 
 class CPUBindingMode(Enum):
@@ -335,6 +389,12 @@ class HardwareProfile:
 
     # NZ mm/addmm is supported, but batched matmul rejects NZ weights.
     requires_2d_nz_linear_input: bool = False
+    # HCCS IPC registration can reject suballocated HBM receive buffers.
+    hixl_reader_requires_device_roce: bool = False
+    # The MemCache KV pool must own its capacity in a separate LocalService.
+    memcache_requires_standalone: bool = False
+    # Use uniform token counts and MC2 active masks when MegaMoE is enabled.
+    megamoe_requires_dp_sync: bool = False
     # A5 uses mixed softmax for compatibility with CANN GBSA packages that
     # reject BF16 precision 0. A3 retains FP32 online softmax.
     minimax_m3_gbsa_bf16_softmax_precision: int = 0
@@ -345,6 +405,12 @@ class HardwareProfile:
     # First row count where the integrated Qwen4Exp HC gate-mix wrapper is
     # faster than the one-row kernel on this hardware family.
     qwen4exp_hc_gate_mix_row_block_min_rows: int = 2048
+    # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
+    # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
+    w4a8_gmm2_tuning_min_rows: int | None = None
+    # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
+    # microbatch SDMA pipelining. None disables the pipeline.
+    moe_allgather_microbatch_min_tokens: int | None = None
 
     def supports(self, capability: HardwareCapability) -> bool:
         """Return whether the exact documented ``capability`` contract is available."""
@@ -383,6 +449,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.ATB_WARMUP,
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
+        HardwareCapability.FLA_GDN_RECURRENT_FUSION,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
@@ -396,6 +463,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.MOE_GATING_TOP_K_HASH_VISION,
         HardwareCapability.NPUGRAPH_EX,
         HardwareCapability.PAGED_ATTENTION,
+        HardwareCapability.PRELOAD_WEIGHT_CACHE,
         HardwareCapability.RUNTIME_CUSTOM_OPS,
         HardwareCapability.SFA_NOPE_PROLOG_V3,
         HardwareCapability.SCATTER_ND_CACHE_STORE,
@@ -408,11 +476,16 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
+    HardwareCapability.KDA_CHUNKED_VERIFY,
+    HardwareCapability.KDA_PCP_PACKED_OUTPUT,
+    HardwareCapability.KDA_PCP_AGMM,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
+    HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
     HardwareCapability.RMS_NORM_DYNAMIC_QUANT,
     HardwareCapability.MC2_FULLMESH_V2_COMM,
     HardwareCapability.MM_REDUCE_SCATTER_BF16,
@@ -424,7 +497,12 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
     {
         AscendDeviceType.A2: HardwareProfile(
             _device_type=AscendDeviceType.A2,
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            hixl_reader_requires_device_roce=True,
+            flash_attn_npu_3_models=frozenset(
+                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.GEMMA4}
+            ),
+            w4a8_gmm2_tuning_min_rows=6145,
+            moe_allgather_microbatch_min_tokens=2048,
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -432,15 +510,22 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             device_addressing_mode=DeviceAddressingMode.DIRECT,
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.CAPACITY_AND_EXPERT_DENSITY,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_STANDARD_CAPABILITIES
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+                HardwareCapability.NATIVE_INT8_SPARSE,
+                HardwareCapability.ENGRAM_ROTATED_GATE,
+                HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
+                HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MM_REDUCE_SCATTER_BF16,
                 HardwareCapability.QWEN4EXP_HC_GATE_MIX_ROW_BLOCK,
                 HardwareCapability.RMS_NORM_CAST,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.QFA_INT8_PAGED_ATTENTION,
                 # Atlas A2 provides the CANN MegaMoe operator for the INT
                 # quant paths (arch22 kernel, e.g.
                 # mega_moe_kernel_a2_bf16_w4a8.hpp). CANN_MEGAMOE_MXFP is
@@ -448,11 +533,20 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 # x_active_mask handling to a convention the A2 operator does
                 # not implement.
                 HardwareCapability.CANN_MEGAMOE,
+                HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
             },
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            flash_attn_npu_3_models=frozenset(
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                    FlashAttentionNpu3Model.GEMMA4,
+                }
+            ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
             default_worker_cls=_DEFAULT_WORKER_CLS,
@@ -460,15 +554,21 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             device_addressing_mode=DeviceAddressingMode.DUAL_CHIP_CARD,
             weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
             moe_comm_policy=MoECommPolicy.FUSED_OR_CAPACITY,
+            memcache_requires_standalone=True,
+            megamoe_requires_dp_sync=True,
             quantization_backend_family=QuantizationBackendFamily.STANDARD,
             native_weight_formats=_INT4_WEIGHT_FORMATS,
             capabilities=_A3_CAPABILITIES
             | {
+                HardwareCapability.KIMI_DECODE_FUSED_OPS,
                 HardwareCapability.CANN_MEGAMOE,
                 HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                 HardwareCapability.FLASH_ATTN_NPU_3,
+                HardwareCapability.GLM_DSA_PACKED_INT8_QSFA,
+                HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.QFA_INT8_PAGED_ATTENTION,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(
@@ -490,6 +590,8 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
                     HardwareCapability.GDN_COMPATIBILITY,
                     HardwareCapability.IRQ_CPU_RESERVATION,
+                    HardwareCapability.LORA_CUSTOM_OPS,
+                    HardwareCapability.NPU_TOP_K_TOP_P,
                     HardwareCapability.RC_DEVICE_DISCOVERY,
                     HardwareCapability.RUNTIME_CUSTOM_OPS,
                 }
@@ -522,6 +624,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.SCATTER_ND_FP8_CACHE_STORE,
                     HardwareCapability.CANN_MEGAMOE,
                     HardwareCapability.CANN_MEGAMOE_MXFP,
+                    HardwareCapability.DEEPGEMM_MEGA_MOE,
                     HardwareCapability.CANN_MEGAMOE_SHARED_EXPERT_FUSION,
                     HardwareCapability.DEVICE_LENGTH_FLASH_ATTN,
                     HardwareCapability.FLASH_ATTN_NPU_3,
@@ -532,18 +635,28 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DSV41_PACKED_CACHE,
                     HardwareCapability.ENGRAM_UNROTATED_GATE,
                     HardwareCapability.ENGRAM_MXFP8,
+                    HardwareCapability.DEEPGEMM_MEGA_MHC,
+                    HardwareCapability.KIMI_DECODE_FUSED_OPS,
                     HardwareCapability.DYNAMIC_MX_QUANT_FUSION,
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
+                    HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+                    HardwareCapability.GDN_RECOVERSSM_WIDE_TILES,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
+                    HardwareCapability.HISPARSE_C8_OVERLAP,
+                    HardwareCapability.HISPARSE_FAST_RESIDENCY,
+                    HardwareCapability.CROSS_DP_HBM_ENGRAM,
+                    HardwareCapability.HISPARSE_URMA_PREFETCH,
                     HardwareCapability.INDEXER_QUANT_CACHE,
                     HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+                    HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,
                     HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,
                     HardwareCapability.GRAPH_MULS_ADD_FUSION,
                     HardwareCapability.GRAPH_NORM_QUANT_FUSION,
                     HardwareCapability.LOCAL_KV_COMM_RESOURCE,
                     HardwareCapability.LORA_CUSTOM_OPS,
+                    HardwareCapability.MC2_HIERARCHY_COMM,
                     HardwareCapability.MLA_FLASH,
                     HardwareCapability.MLAPO_NATIVE_WEIGHTS,
                     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
@@ -558,6 +671,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.STANDARD_MAMBA_PATCH,
                     HardwareCapability.STANDARD_WORKER_PATCHES,
                     HardwareCapability.SWIGLU_OAI_MX_QUANT,
+                    HardwareCapability.SUPPORT_TILELANG,
                     HardwareCapability.TRITON_BATCH_MEMCPY,
                     HardwareCapability.UNRESTRICTED_MLAPO,
                     HardwareCapability.NPU_TOP_K_TOP_P,

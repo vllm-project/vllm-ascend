@@ -7,7 +7,7 @@ vLLM Ascend supports multiple quantization methods. This guide provides instruct
 > **Note**
 >
 > You can choose to convert the model yourself or use the quantized model we uploaded.
-> See <https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8>.
+> See [Kimi-K2-Instruct-W8A8](https://www.modelscope.cn/models/vllm-ascend/Kimi-K2-Instruct-W8A8).
 > Before you quantize a model, ensure sufficient RAM is available.
 
 ## Quantization Tools
@@ -111,18 +111,68 @@ vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code
 vllm serve /path/to/GLM-5.3-Flash --tensor-parallel-size 8 --trust-remote-code
 ```
 
-How the weights are executed depends on the hardware:
+How the weights are executed is selected by `fp8_mode` in `--additional-config`:
 
-- **950PR&950DT Products**: the block scales are re-grouped into MXFP8 at load time, so weights stay at one Byte per element and the native FP8 matmul is used.
-- **Other Ascend generations**: A2/A3 and Atlas 300I Duo have no FP8 matmul, so such a checkpoint is rejected at startup. Dequantizing it into the model dtype instead would double the weight footprint to run an unquantized GEMM, which is not what the checkpoint promises. Serve the BF16 release of the model there, or re-quantize it with ModelSlim or LLM-Compressor.
+| `fp8_mode` | Weight layout kept on device | Matmul used on 950PR&950DT |
+| --- | --- | --- |
+| `mxfp8` (default) | re-quantized to MXFP8, one E8M0 scale per 32 elements | MXFP8 matmul / grouped matmul |
+| `native` | checkpoint values kept, one `float32` scale per 128x128 tile | block-wise FP8 (G-B) matmul / grouped matmul |
+
+```bash
+# Keep the checkpoint layout: no re-quantization of the weights at load time.
+vllm serve /path/to/Qwen3.8-27B-FP8 --trust-remote-code \
+    --additional-config '{"fp8_mode": "native"}'
+```
+
+`mxfp8` stays the default because it is currently the faster of the two; `native` keeps the checkpoint layout but its performance is still being optimized. Once that gap closes, `native` is expected to become the only path, and both `fp8_mode` and the MXFP8 implementation will be deprecated and removed, so no mode selection will be needed.
+
+`native` needs `weight_block_size` `[128, 128]` and an 950PR&950DT device. A block scale cannot describe a shard smaller than one 128x128 tile, so every per-rank (and every replicated) dimension must span whole 128-wide tiles: checkpoints with narrow fused layers, such as a shared-expert `gate_up_proj`, must use a smaller `--tensor-parallel-size`. A fused projection may still end in a partial tile, which is how a DeepSeek/GLM-style `fused_qkv_a_proj` keeps its 576-wide `kv_a` half loadable, as long as every sub-matrix boundary inside it falls on a 128-wide tile boundary. Dynamic EPLB and the fused MC2 / MegaMoe path have no block-wise FP8 support. Since `native` is an explicit opt-in, any of these conditions fails at startup with an explanatory error instead of silently changing the numbers.
+
+Either mode needs an FP8 matmul, so A2/A3 and Atlas 300I Duo reject such a checkpoint at startup. Dequantizing it into the model dtype there would double the weight footprint to run an unquantized GEMM, which is not what the checkpoint promises: serve the BF16 release of the model on those devices, or re-quantize it with ModelSlim or LLM-Compressor.
 
 Layers the checkpoint left unquantized, such as `visual.merger.*` on multimodal models, are listed in `ignored_layers` or `modules_to_not_convert` and are served unquantized.
 
 Only the block-wise flavour is supported. A native FP8 checkpoint without `weight_block_size` (per-tensor or per-channel scales) has no Ascend execution path yet; re-quantize it with ModelSlim or LLM-Compressor instead.
 
+### 4. Online INT8 quantization from BF16 weights
+
+Use `--quantization int8_per_channel` with a BF16 checkpoint and BF16 compute on A2, A3 or Ascend 950. The loader quantizes each selected weight to INT8 with one scale per output channel. The existing W8A8 kernels quantize activations dynamically per token. You do not need a calibration dataset or a second checkpoint.
+
+!!! warning "Experimental"
+
+    This path supports initial layerwise loading of Linear layers and gated routed experts without expert bias. It does not support FP16 compute, online LM heads, pre-quantized inputs, direct reload or training-time weight updates. The peak memory during loading depends on the order of the checkpoint tensors.
+
+The Ascend shorthand selects both Linear layers and routed experts. The following commands select the same recipe.
+
+```bash
+vllm serve /path/to/Qwen3-30B-A3B --quantization int8_per_channel
+
+vllm serve /path/to/Qwen3-30B-A3B --quantization online \
+    --quantization-config '{"linear":"int8_per_channel_static","moe":"int8_per_channel_static"}'
+```
+
+To select only Linear layers, use `--quantization online` and set only `linear`. Use `moe` alone for routed experts. Leave the activation field unset for dynamic per-token INT8. Weight-only quantization and explicit `"activation": null` are unsupported. Avoid the `int8_per_channel_weight_only` shorthand, which some vLLM versions normalize to W8A8.
+
+```bash
+vllm serve /path/to/Qwen3-8B --quantization online \
+    --quantization-config '{"linear":"int8_per_channel_static"}'
+```
+
+Use `ignore` to skip layers or `targets` to select individual projections. Explicit `targets` replace the shorthand's defaults. Use a weight specification inside `targets` and reserve `int8_per_channel` for the top-level `--quantization` option. All shards of a fused layer must use the same recipe. MLA/SFA consumes `kv_b_proj` in floating point. Broad recipes skip it and explicit requests to quantize it are rejected. The following example selects only the routed experts.
+
+```bash
+vllm serve /path/to/Qwen3-30B-A3B --quantization online \
+    --quantization-config '{"targets":{"*mlp.experts*":{"weight":"int8_per_channel_static"}}}'
+```
+
+For tensor-parallel INT8, ranks that split the input dimension reduce the row maxima during loading. Tensor-sharded experts spanning data or prefill context parallel groups are unsupported. Each model must also support the requested compute dtype.
+
 ## Running Quantized Models
 
 Once you have a quantized model which is generated by **ModelSlim**, you can use vLLM Ascend for inference by specifying the `--quantization ascend` parameter to enable quantization features, while for models quantized by **LLM-Compressor**, it is not necessary to add this parameter.
+
+On Atlas 300I Duo, the ModelSlim backend does not support W4A4 or W4A8.
+For Qwen3-14B, see the [W8A8SC-310 example](../../tutorials/models/Qwen3-Dense.md#51-single-node-online-deployment).
 
 ### Offline Inference
 

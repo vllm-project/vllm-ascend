@@ -16,20 +16,16 @@
 #
 """xlite worker subclass for `vllm-ascend`"""
 
-from vllm.logger import logger
-
 from vllm_ascend.worker.worker import NPUWorker
-from vllm_ascend.xlite.xlite_model_runner import XliteModelRunnerV2
+from vllm_ascend.xlite.xlite_model_runner import XliteModelRunner
 
 
 class XliteWorker(NPUWorker):
     """Xlite worker bases on NPUWorker. Only xlite specified code should be added in this class."""
 
-    def _make_model_runner(self) -> XliteModelRunnerV2:
-        logger.warning_once("xlite: npu model runner v2 is in developing, some features doesn't work for now.")
-        logger.info_once("XliteModelRunner: using xlite model runner class `%s`", XliteModelRunnerV2.__name__)
-        self.xlite_runner = runner = XliteModelRunnerV2(self.vllm_config, self.device)
-        return runner
+    def _make_model_runner(self) -> XliteModelRunner:
+        self.xlite_runner = XliteModelRunner(self.vllm_config, self.device)
+        return self.xlite_runner
 
     def compile_or_warm_up_model(self):
         # Currently, the xlite runner does not need explicit compilation or warmup

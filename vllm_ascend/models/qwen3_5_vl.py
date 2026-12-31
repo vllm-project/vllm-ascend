@@ -189,6 +189,13 @@ class AscendQwen3_5MoeProcessingInfo(_AscendProcessorMixin, Qwen3_5MoeProcessing
 
 
 class AscendQwen3_5VLProcessor(Qwen3VLMultiModalProcessor):
+    def __init__(self, info, dummy_inputs):
+        super().__init__(info, dummy_inputs)
+        # Pruned frames carry their own markers. Opt into upstream's wrapper-first
+        # matching (with bare-token fallback) on Transformers < 5.25 only.
+        if getattr(self, "_expands_only_video_token", False) and info.ctx.get_mm_config().get_video_pruning_spec():
+            self._expands_only_video_token = False
+
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         config = dict(super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs))
         if "image_hw" not in hf_inputs:
@@ -414,6 +421,16 @@ class AscendQwen3_5ForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5For
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen3_5MoeForConditionalGeneration(_AscendVLPreprocessMixin, Qwen3_5MoeForConditionalGeneration):
+    def process_weights_after_loading(self) -> None:
+        # vLLM finalizes the model after W4A8 packing and before the first profile.
+        parent_hook = getattr(super(), "process_weights_after_loading", None)
+        if callable(parent_hook):
+            parent_hook()
+
+        from vllm_ascend.ops.fused_moe.qwen_add_rms_norm_moe import initialize_qwen_moe_adapters
+
+        initialize_qwen_moe_adapters(self, getattr(self.language_model, "vllm_config", None))
+
     @classmethod
     def get_mamba_state_shape_from_config(cls, config):
         return gdn_mamba_state_shape_from_config(config)

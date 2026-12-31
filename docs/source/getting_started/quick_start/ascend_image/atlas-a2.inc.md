@@ -9,6 +9,7 @@
         <span id="quick-start-atlas-a2-ubuntu"></span>
 
         <!-- doctest: quickstart-image-a2-ubuntu -->
+
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}
         docker pull "$IMAGE"
@@ -19,12 +20,17 @@
         <span id="quick-start-atlas-a2-openeuler"></span>
 
         <!-- doctest: quickstart-image-a2-openeuler -->
+
         ```bash
         export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-openeuler
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-a2-container }
+    #### Start the Container {: #quick-start-atlas-a2-container }
+
+    !!! note "Container shared memory"
+
+        The examples below use `--shm-size=1g` for lightweight verification. Larger models and production workloads can require more shared memory. Set `--shm-size` to the value recommended by the selected model guide, and increase it if worker startup or memory profiling fails with host memory allocation or HCCL errors.
 
     === "Ubuntu"
 

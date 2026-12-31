@@ -54,7 +54,7 @@ class RForkPlannerClient:
         self.last_advertisement: SeedAdvertisement | None = None
         self._advertisement_lock = threading.Lock()
         # None requires evidence from this endpoint before a 404 can acknowledge withdrawal.
-        self._seed_removal_supported: bool | None = getattr(config, "seed_removal_supported", False)
+        self._seed_removal_supported: bool | None = config.seed_removal_supported
         self._rejected_seed_lease: SeedLease | None = None
         compatibility_fingerprint = identity.compatibility_fingerprint
         if compatibility_fingerprint is None:
@@ -66,7 +66,7 @@ class RForkPlannerClient:
         self._is_draft_model = identity.is_draft_model
         self._pp_rank = identity.pp_rank
         self._ep_rank = identity.ep_rank
-        self._sharded_dp_rank = getattr(identity, "sharded_dp_rank", None)
+        self._sharded_dp_rank = identity.sharded_dp_rank
         self._structural_digest: str | None = None
         self._seed_key: str | None = None
 

@@ -28,3 +28,5 @@ This plugin is the recommended approach for supporting the Ascend backend within
 By using vLLM Ascend Plugin, popular open-source models, including Transformer-like, Mixture-of-Experts, Embedding, and Multi-modal LLMs can run seamlessly on the Ascend NPU.
 
 Welcome to [**DeepWiki**](https://deepwiki.com/vllm-project/vllm-ascend), a dynamic knowledge base collaboratively maintained by the community and AI, designed to provide you with deeper technical insights beyond conventional documentation. If official documentation serves as a "quick start" guide to help you get going, the DeepWiki is your technical companion for "deep understanding". Here, you can explore: core architecture and design principles, key source code interpretations, technical context, and decision-making logic.
+
+The [**vLLM Ascend Blog**](https://vllm-ascend.github.io/blog/) features engineering practices, performance analysis, and community articles on inference with Ascend NPUs.
