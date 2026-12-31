@@ -610,34 +610,6 @@ strategy_overrides:
       tp:
         ascend_910b: 2
 presets:
-  ascend_a3_w8a8_tp16:
-    label: 1 node Colocated 130K
-    description: >-
-      One 910C host (64GB × 16 NPUs), colocated Prefill and Decode.
-    hardware: ascend_910c
-    strategy: single_node_tp
-    variants:
-    - ascend_w8a8_mtp
-    default: true
-    source:
-      label: Qwen3.5-397B-A17B, section 5.1
-      href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#51-single-node-online-deployment
-    select:
-      frontend: python
-      features:
-        tool_calling: false
-        reasoning: false
-        encoder_parallel: false
-    runbook: |
-      ## Deployment
-
-      Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1-a3`.
-
-      Start the service on Atlas 800I A3 with `vllm serve` and the preset args; the API listens on port 8000. Wait for the HTTP health check to answer before sending requests.
-
-      ## Config rationale
-
-      Prefill and decode share one node: TP16 x DP1. `--max-model-len` is 133000.
   ascend_a2_w4a8_mtp_pd:
     label: 2 nodes PD 130K
     description: >-
