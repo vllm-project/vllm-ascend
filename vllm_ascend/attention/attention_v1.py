@@ -937,6 +937,22 @@ class AscendAttentionBackendImpl(AttentionImpl):
             num_block = key.shape[0]
             key = key.view(num_block, block_size, -1)
             value = value.view(num_block, block_size, -1)
+        elif (
+            self.sliding_window is not None
+            and self.sinks is None
+            and key.ndim == value.ndim == 4
+            and key.shape[1] == value.shape[1] == 1
+            and key.dtype == value.dtype
+            and key.dtype in (torch.float16, torch.bfloat16)
+            and not key.is_contiguous()
+            and not value.is_contiguous()
+        ):
+            # MiniMax DSpark falls back from FA3 to FIA when use_batch_invariant=True.
+            # On A2/A3, CANN FIA rejects strided 4D HND views even when H == 1.
+            # Squeezing that singleton head preserves the data pointer and page stride.
+            # TODO: Remove when FIA accepts these views or is retired.
+            key = key.squeeze(1)
+            value = value.squeeze(1)
         return key, value, block_size
 
     def _get_fia_params(self, key: torch.Tensor, value: torch.Tensor, attn_metadata: AscendMetadata, kv_cache=None):

@@ -73,6 +73,9 @@ both outputs and all cache bytes against native quantization and scatter.
 - `NUM_SLOTS` and `NUM_TOKENS` are runtime scalars with `do_not_specialize`, so varying the actual token count or loop bound does not create a specialization for each value.
 - `num_blocks` is the runtime cache capacity. It is not hardcoded and is not a kernel compile parameter. Main and index block sizes may differ.
 - Cache writes use the actual tensor strides, including block padding.
+  On A3, tiled BF16 writes allow interleaved K/V pages. For multi-page
+  caches, K and V must share strides `(S, D, D, 1)` with `S >= page_size * D`,
+  so rows stay contiguous within each page. `D` is the head dimension.
 - Slots outside `num_actual_tokens`, and negative slots, do not update a cache. The caller must keep valid slots in range and must not write the same destination twice in one call.
 - Normalization accumulates in FP32 and rounds back to BF16 before RoPE. Main K is rounded to the model dtype before the cache store. FP8 E4M3 caches are clamped to ±448 before the store.
 - FP8 main-query output preserves the former post-RoPE BF16 rounding, then clamps to ±448 before the E4M3 store. Union prefill uses FP8 Q on all FP8-backed layers, including compact A8C4 and the eight FP8 fallback layers. For decode-only batches, compact A8C4 and native FP8 layers use FP8 Q while the eight FP8 fallback layers keep BF16 Q. Other prefill backends retain BF16 queries. Index-query dtype and all cache writes are independent of this option.
