@@ -651,7 +651,7 @@ class AscendModelSlimConfig(QuantizationConfig):
         static_mxfp_v = self.enable_mxfp_c8_quant or (
             use_mxfp4
             and any(
-                key.endswith(".quant_type") and value in (_MXFP_C4_LAYER_QUANT_TYPE, "V_MXFP4_PER_CHANNEL")
+                key.endswith(".quant_type") and value == _MXFP_C4_LAYER_QUANT_TYPE
                 for key, value in self.quant_description.items()
             )
         )
@@ -659,8 +659,6 @@ class AscendModelSlimConfig(QuantizationConfig):
             from ..methods.kv_cache.mxfp_c4 import C4_CACHE_SUFFIX_MAP
 
             suffix_map.update(C4_CACHE_SUFFIX_MAP)
-            # Match ModelSlim FP4 before the generic ModelOpt v_scale rule.
-            regex_map[re.compile(r"\.self_attn\.v_proj\.v_scale$")] = ".self_attn.attn.v_cache_scale"
         if self._has_mxfp_c8_recipe and not self.enable_mxfp_c8_quant:
             logger.warning_once(
                 "[quantization] The checkpoint carries an MXFP8 KV recipe, but "

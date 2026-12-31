@@ -10,7 +10,6 @@ from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_pa
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.models.config import supports_c4_mtp
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.utils import C4_MXFP_KV_CACHE_DTYPE, is_c4_mxfp_kv_quant
 
@@ -19,17 +18,32 @@ from .mxfp_c8 import AscendC8MXFPKVCacheAttentionMethod
 C4_HEAD_SIZES = (128, 256)
 _C4_ROTATION_PAIRS = {"qk": ("q_rot", "k_rot"), "v": ("v_rot", "o_rot")}
 C4_CACHE_SUFFIX_MAP = {
-    ".self_attn.v_proj.kv_cache_scale": ".self_attn.attn.v_cache_scale",
-    ".self_attn.v_proj.kv_cache_offset": None,
     **{f".self_attn.{name}": f".self_attn.attn._mxfp_{name}" for pair in _C4_ROTATION_PAIRS.values() for name in pair},
 }
+
+
+_C4_MTP_PAIRS = frozenset(
+    {
+        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP"),
+        ("Qwen3_5ForCausalLM", "Qwen3_5MTP"),
+        ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeMTP"),
+        ("Qwen3_5MoeForCausalLM", "Qwen3_5MoeMTP"),
+    }
+)
+
+
+def _supports_c4_mtp(spec) -> bool:
+    """Match the resolved target and draft for the C4 cache recipe."""
+    target = getattr(spec.target_model_config, "architecture", None)
+    draft = getattr(spec.draft_model_config, "architecture", None)
+    return (target, draft) in _C4_MTP_PAIRS
 
 
 def _validate_mxfp4_mtp(speculative) -> None:
     if speculative is None:
         return
     # SpeculativeConfig normalizes model-specific MTP aliases before loading.
-    if speculative.method != "mtp" or not supports_c4_mtp(speculative):
+    if speculative.method != "mtp" or not _supports_c4_mtp(speculative):
         raise NotImplementedError("ModelSlim C4 requires a supported native MTP target and draft pair")
     if speculative.kv_cache_dtype not in (None, C4_MXFP_KV_CACHE_DTYPE):
         raise ValueError("ModelSlim C4 MTP requires speculative_config.kv_cache_dtype to be omitted or set to mxfp4")
@@ -55,18 +69,7 @@ def _c4_scale_loader(param: torch.Tensor, loaded_weight: torch.Tensor, *, head_s
             raise ValueError(f"C4 V scale rank expects {local_heads} heads for {global_heads} heads at TP={tp_size}")
         replicas = max(1, tp_size // global_heads)
         scales = scales.narrow(0, (tp_rank // replicas) * local_heads, local_heads)
-    param.data.copy_(scales.view_as(param))
-
-
-def _c4_fp32_scale_loader(param: torch.Tensor, loaded_weight: torch.Tensor, *, head_size: int = 256) -> None:
-    """Round ModelSlim's per-channel FP32 scales once, before TP slicing and reciprocal computation."""
-    if loaded_weight.dtype != torch.float32:
-        raise ValueError("C4 v_proj.v_scale must be FP32")
-    values = loaded_weight.detach().cpu()
-    if not (torch.isfinite(values) & (values > 0)).all():
-        raise ValueError("C4 FP32 V scales must be positive and finite")
-    # A numeric cast to uint8 would truncate fractional scales. Preserve the E8M0 bit pattern.
-    _c4_scale_loader(param, values.to(torch.float8_e8m0fnu).view(torch.uint8), head_size=head_size)
+    param.data.copy_(scales.reshape_as(param))
 
 
 def _unexpected_v_scale(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
@@ -92,28 +95,9 @@ class AscendC4MXFPKVCacheAttentionMethod(AscendC8MXFPKVCacheAttentionMethod):
     def __init__(self, quant_description: dict, prefix: str):
         super().__init__(quant_description, prefix)
         parent = prefix.removesuffix(".attn")
-        scale_key = parent + ".v_proj.kv_cache_scale"
-        fp32_key = parent + ".v_proj.v_scale"
         fa_key = parent + ".fa_v.scale"
-        declared = [key for key in (scale_key, fp32_key, fa_key) if key in quant_description]
-        if len(declared) > 1:
-            raise ValueError(f"Ambiguous C4 V scale for {prefix}: {declared}")
-        self.has_v_scale = bool(declared)
+        self.has_v_scale = fa_key in quant_description
         self.scale_loader = _c4_scale_loader
-        recipe = quant_description.get(parent + ".quant_type")
-        if recipe == "V_MXFP4_PER_CHANNEL" and fa_key not in quant_description:
-            raise ValueError(f"Missing C4 V scale declaration for {fa_key}")
-        if fa_key in quant_description:
-            if recipe != "V_MXFP4_PER_CHANNEL" or quant_description[fa_key] != "FAQuant":
-                raise ValueError(f"Expected V_MXFP4_PER_CHANNEL and FAQuant for {fa_key}")
-        if fp32_key in quant_description:
-            if quant_description[fp32_key] != "FP4_E2M1_PER_CHANNEL":
-                raise ValueError(f"Expected FP4_E2M1_PER_CHANNEL for {fp32_key}")
-            self.scale_loader = _c4_fp32_scale_loader
-        elif recipe == "V_FP4_E2M1_PER_CHANNEL":
-            raise ValueError(f"Missing C4 V scale declaration for {fp32_key}")
-        if quant_description.get("kv_cache_type", "V4") != "V4" or quant_description.get(scale_key, "V4") != "V4":
-            raise ValueError(f"MXFP4 requires ModelSlim V4 for the V scale of {prefix}")
         self.rotation_pairs = {}
         for group, (first, second) in _C4_ROTATION_PAIRS.items():
             present = f"{parent}.{first}" in quant_description

@@ -1610,12 +1610,6 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if isinstance(kv_cache_spec, AscendPackedAttentionSpec):
-                kv_caches[layer_name] = _reshape_packed_attention_cache(
-                    kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size
-                )
-                continue
-
             if group.backend is AscendC4MXFPAttentionBackend:
                 kv_caches[layer_name] = mxfp4_cache_views_for_spec(
                     kv_cache_raw_tensors[layer_name], kv_cache_spec, kernel_block_size

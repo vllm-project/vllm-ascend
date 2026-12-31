@@ -13,7 +13,7 @@ from vllm_ascend.models.mistral5 import NANO_ARCHITECTURES
 from vllm_ascend.utils import dsv4_skips_indexer_topk, get_dsv4_compress_ratio, vllm_version_is
 
 if TYPE_CHECKING:
-    from vllm.config import ModelConfig, SpeculativeConfig, VllmConfig
+    from vllm.config import ModelConfig, VllmConfig
 
     from vllm_ascend.ascend_config import AscendConfig
 
@@ -37,25 +37,6 @@ def register_model_configs() -> None:
         # Remove this registration and AscendGlmMoeDsaConfig once upstream skips
         # that default on unsupported paths and preserves explicit Q_PROJ overrides.
         register_model_config("GlmMoeDsaForCausalLM", AscendGlmMoeDsaConfig)
-
-
-# Only native pairs share the C4 cache recipe. Each layer uses its own
-# checkpoint scales and rotations, including an unrotated draft.
-_C4_MTP_PAIRS = frozenset(
-    {
-        ("Qwen3_5ForConditionalGeneration", "Qwen3_5MTP"),
-        ("Qwen3_5ForCausalLM", "Qwen3_5MTP"),
-        ("Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeMTP"),
-        ("Qwen3_5MoeForCausalLM", "Qwen3_5MoeMTP"),
-    }
-)
-
-
-def supports_c4_mtp(spec: SpeculativeConfig) -> bool:
-    """Match the resolved target and draft, even when V2 loads the draft under the target config."""
-    target = getattr(spec.target_model_config, "architecture", None)
-    draft = getattr(spec.draft_model_config, "architecture", None)
-    return (target, draft) in _C4_MTP_PAIRS
 
 
 def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
