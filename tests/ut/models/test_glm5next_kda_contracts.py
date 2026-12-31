@@ -166,7 +166,9 @@ def _canonical_chunk_indices(cu_seqlens, chunk_size):
 @pytest.mark.parametrize("chunk32", [False, True])
 def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact, chunk32):
     q = torch.ones(1, _CHUNK_TEST_TOKENS, 1, 128, dtype=torch.bfloat16)
-    raw_beta = torch.zeros(1, _CHUNK_TEST_TOKENS, 1, dtype=torch.bfloat16)
+    # Straddle zero at the chunk boundary so a shift or broadcast changes the expected beta.
+    raw_beta = (torch.arange(_CHUNK_TEST_TOKENS, dtype=torch.bfloat16) - 31.5).view(1, -1, 1) / 16
+    expected_beta = raw_beta.clone() if chunk32 else raw_beta.float().sigmoid()
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
     indices = torch.tensor([3, 1], dtype=torch.int32)
@@ -207,7 +209,6 @@ def test_chunk_dispatch_and_preserves_vk_cache(monkeypatch, state_dtype, compact
         torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
-        expected_beta = raw_beta if chunk32 else raw_beta.float().sigmoid()
         torch.testing.assert_close(beta, expected_beta)
         assert beta.dtype == expected_beta.dtype
         return v, torch.full_like(kwargs["initial_state"], 17)
