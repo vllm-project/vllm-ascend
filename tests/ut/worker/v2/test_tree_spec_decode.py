@@ -84,10 +84,10 @@ def test_comb_tree_shapes_and_ancestors():
     validate_tree(p16, q16)
     assert c16[6] == 3 and c16[8] == 2 and c16[10] == 1 and c16[13] == 0
 
-    anc, depth = ancestor_table(p16, q16)
+    ancestors, depth = ancestor_table(p16, q16)
     assert depth.tolist() == [0, 1, 2, 3, 4, 5, 4, 5, 3, 4, 2, 3, 4, 1, 2, 3]
     # Node 7 is the 2nd token of the depth-3 side branch: 0 -> 1 -> 2 -> 3 -> 6 -> 7
-    assert anc[7].tolist() == [0, 1, 2, 3, 6, 7]
+    assert ancestors[7].tolist() == [0, 1, 2, 3, 6, 7]
 
     with pytest.raises(ValueError, match="t_max"):
         comb_tree(5, (4, 4, 4, 4))
@@ -169,10 +169,10 @@ def test_tree_accept_branches_ties_and_edge_cases():
     assert pos_e.shape == (0, D_MAX) and n_e.shape == (0,) and b_e.shape == (0,)
 
     # Empty ancestor_table preserves 2D shape (0, D_MAX)
-    anc_e, depth_e = ancestor_table(torch.empty((0,), dtype=torch.int32), torch.zeros((1,), dtype=torch.int32))
-    assert anc_e.shape == (0, D_MAX) and depth_e.shape == (0,)
+    ancestors_e, depth_e = ancestor_table(torch.empty((0,), dtype=torch.int32), torch.zeros((1,), dtype=torch.int32))
+    assert ancestors_e.shape == (0, D_MAX) and depth_e.shape == (0,)
 
-    # Non-CPU device without precomputed anc/depth raises ValueError to prevent silent host sync
+    # Non-CPU device without precomputed ancestors/depth raises ValueError to prevent silent host sync
     with pytest.raises(ValueError, match="non-CPU"):
         greedy_accept_tree_device(
             torch.empty((2,), dtype=torch.long, device="meta"),
@@ -227,7 +227,7 @@ def test_batch_global_zero_extra_token_reallocation_and_errors():
     tgt[0], tgt[6], tgt[7], tgt[8] = 20, 21, 22, 999
     tgt[9], tgt[10], tgt[11] = 30, 31, 888
     pos_d, n_d, bon_d = greedy_accept_tree_device(
-        plan.draft_tokens, plan.parent, tgt, plan.query_start_loc, anc=plan.anc, depth=plan.depth
+        plan.draft_tokens, plan.parent, tgt, plan.query_start_loc, ancestors=plan.ancestors, depth=plan.depth
     )
     pos_r, n_r, bon_r = greedy_accept_tree(plan.draft_tokens, plan.parent, tgt, plan.query_start_loc)
     assert torch.equal(pos_d, pos_r) and torch.equal(n_d, n_r) and torch.equal(bon_d, bon_r)
@@ -244,14 +244,14 @@ def test_custom_max_depth_and_duplicate_cand_ids():
         m_budget=3,
         max_depth=3,
     )
-    assert plan3.anc.shape == (3, 3)
+    assert plan3.ancestors.shape == (3, 3)
     tgt3 = torch.tensor([10, 11, 777], dtype=torch.long)
     pos_d, n_d, bon_d = greedy_accept_tree_device(
         plan3.draft_tokens,
         plan3.parent,
         tgt3,
         plan3.query_start_loc,
-        anc=plan3.anc,
+        ancestors=plan3.ancestors,
         depth=plan3.depth,
     )
     pos_r, n_r, bon_r = greedy_accept_tree(
