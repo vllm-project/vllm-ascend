@@ -1,9 +1,9 @@
-﻿# Source: https://github.com/vllm-project/vllm/blob/db6f004d7f6b3438aae17f4b006af7d11aa0d8e3/recipes/models/Qwen/Qwen3.8-27B.yaml
+# Source: https://github.com/vllm-project/vllm/blob/db6f004d7f6b3438aae17f4b006af7d11aa0d8e3/recipes/models/Qwen/Qwen3.8-27B.yaml
 # Ascend lane extracted from a measured vLLM-Ascend deployment (hardware-scoped overrides only).
 # Source: https://github.com/vllm-project/vllm-ascend/blob/a201a3291b3fb925d58f099c480f2f969a763f9a/docs/source/tutorials/models/Qwen3.8-27B.md#51-single-node-online-deployment
 meta:
   default_variant:
-    ascend_910b: ascend_w8a8
+    ascend_910b: ascend_w8a8c8
     ascend_910c: ascend_w8a8c8
     ascend_950pr: ascend_w8a8c8_mxfp8
     ascend_950pr_8x: ascend_w8a8c8_mxfp8
@@ -823,22 +823,23 @@ presets:
       Prefill: 4 instances, topo TP1; Decode on the same host. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 262144.
     default: true
   pd_measured:
-    label: 2 nodes PD (P 128K / D 256K)
+    label: 1 node PD 256K
     hardware: ascend_910b
     strategy: pd_cluster
     shared_node: false
     default: true
     variants:
-    - ascend_w8a8
+    - ascend_w8a8c8
     select:
       pd_connector: mooncake_ascend
       pd_router: ascend
       features:
         tool_calling: true
-    router_port: 8080
+    router_port: 8199
     description: >-
-      Two 910B hosts (8 NPUs each), TP2 per role and four MTP draft tokens.
-      Prefill supports 128K tokens and Decode supports 256K tokens.
+      Measured 1P1D on one A2 host: Prefill TP2 on NPU 4-5 (port 18081),
+      Decode TP2 on NPU 0-1 (port 18088); MooncakeConnectorV1 kv ports 58010/58080 with
+      engine_id 0/7; both roles keep prefix caching and mtp x4.
     env:
       PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
       HCCL_BUFFSIZE: '1024'
@@ -852,24 +853,21 @@ presets:
     args:
     - --quantization
     - ascend
-    - --data-parallel-size-local
-    - '1'
     - --enable-prefix-caching
     - --async-scheduling
     - --allowed-local-media-path
     - /
-    - --mm-encoder-tp-mode
-    - data
     - --distributed-executor-backend
     - mp
     - --no-disable-hybrid-kv-cache-manager
     json_args:
       --speculative-config:
         num_speculative_tokens: 4
+        method: mtp
     roles:
       prefill:
         tp: 2
-        devices: [0, 1]
+        devices: [4, 5]
         nodes: 1
         parallelism: tp
         remove_args:
@@ -879,11 +877,12 @@ presets:
         - HCCL_OP_EXPANSION_MODE
         env:
           TASK_QUEUE_ENABLE: '2'
+          HCCL_NPU_SOCKET_PORT_RANGE: 61400-61499
         args:
         - --port
         - '18081'
         - --max-model-len
-        - '131072'
+        - '262144'
         - --max-num-batched-tokens
         - '16384'
         - --max-num-seqs
@@ -896,7 +895,7 @@ presets:
             enable_cpu_binding: true
             gdn_prefill_backend: fla_npu
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV2
+            kv_connector: MooncakeConnectorV1
             kv_buffer_device: npu
             kv_role: kv_producer
             kv_port: '58010'
@@ -905,27 +904,30 @@ presets:
               prefill:
                 tp_size: 2
                 dp_size: 1
+                pp_size: null
               decode:
                 dp_size: 1
                 tp_size: 2
+                pp_size: null
       decode:
         tp: 2
-        devices: [4, 5]
+        devices: [0, 1]
         nodes: 1
         parallelism: tp
         env:
           TASK_QUEUE_ENABLE: '1'
+          HCCL_NPU_SOCKET_PORT_RANGE: 61500-61599
         args:
         - --port
-        - '18188'
+        - '18088'
         - --max-model-len
         - '262144'
         - --max-num-batched-tokens
         - '512'
         - --max-num-seqs
-        - '12'
+        - '32'
         - --gpu-memory-utilization
-        - '0.92'
+        - '0.90'
         json_args:
           --compilation-config:
             cudagraph_capture_sizes: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150, 155, 160, 180, 200]
@@ -934,49 +936,48 @@ presets:
             enable_cpu_binding: true
             recompute_scheduler_enable: true
           --kv-transfer-config:
-            kv_connector: MooncakeConnectorV2
+            kv_connector: MooncakeConnectorV1
             kv_buffer_device: npu
             kv_role: kv_consumer
-            kv_port: '58180'
-            engine_id: '100'
+            kv_port: '58080'
+            engine_id: '7'
             kv_connector_extra_config:
               prefill:
                 tp_size: 2
                 dp_size: 1
+                pp_size: null
               decode:
                 dp_size: 1
                 tp_size: 2
+                pp_size: null
     runbook: |
       ## Deployment
 
       Container image: `quay.io/ascend/vllm-ascend:v0.34.0rc1`.
 
-      Use separate hosts for Prefill and Decode. Prefill HTTP port: 18081. Decode HTTP port: 18188. Once the workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` on the proxy host and start the proxy on port 8080.
+      Run Prefill and Decode on one host in separate terminals: Prefill on NPUs 4-5 (HTTP port 18081), Decode on NPUs 0-1 (HTTP port 18088). Once both workers are ready, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` and start the proxy on port 8199 pointing at `127.0.0.1`.
 
       ## Config rationale
 
-      Prefill runs TP2 on P0 with `--max-model-len 131072`.
-      Decode runs TP2 on D0 with `--max-model-len 262144`.
-      Both roles use four MTP draft tokens.
-      The 256K Decode limit does not imply 256K prompt support.
+      Prefill runs TP2 on NPUs 4-5 with `--max-model-len 262144`.
+      Decode runs TP2 on NPUs 0-1 with `--max-model-len 262144`.
+      Both roles use four MTP draft tokens and MooncakeConnectorV1 (KV ports 58010 / 58080, engine IDs 0 / 7).
 guide_sections:
   ascend: |
-    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8 (vLLM Ascend)
+    ### Huawei Atlas 800I A2 (Ascend 910B) w8a8c8 (vLLM Ascend)
 
     Verified with `vllm-ascend:nightly-ci-releases-v0.34.0-a2-openeuler-cann9.3.0_20261203200000-20261209-r271` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
 
-    Served W8A8 checkpoint: [Eco-Tech/Qwen3.8-27B-w8a8](https://modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8).
+    Served W8A8C8 checkpoint: [Eco-Tech/Qwen3.8-27B-w8a8c8](https://modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8).
 
     Weights are published on ModelScope (not Hugging Face): either set `VLLM_USE_MODELSCOPE=true`
     (as exported in the runbook below), or pre-download the checkpoint and pass a local
     model path to `vllm serve`.
 
-    #### Prefill role — run on every prefill node
+    #### Prefill role — run in one terminal on NPUs 4 and 5
 
-    The prefill pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    Run Prefill and Decode in two terminals on the same host. Start Prefill first; it
+    uses NPUs 4 and 5 with DP1 / TP2 and listens on port 18081.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -990,37 +991,37 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     export VLLM_USE_MODELSCOPE=true
-    vllm serve Eco-Tech/Qwen3.8-27B-w8a8 \
-      --data-parallel-size-local 1 \
+    export ASCEND_RT_VISIBLE_DEVICES=4,5
+    export HCCL_NPU_SOCKET_PORT_RANGE=61400-61499
+    vllm serve Eco-Tech/Qwen3.8-27B-w8a8c8 \
       --served-model-name qwen3.8 \
-      --data-parallel-size 1 \
       --tensor-parallel-size 2 \
-      --max-model-len 131072 \
+      --port 18081 \
+      --max-model-len 262144 \
       --max-num-batched-tokens 16384 \
       --max-num-seqs 32 \
       --gpu-memory-utilization 0.90 \
       --enforce-eager \
       --enable-prefix-caching \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
       --trust-remote-code \
       --async-scheduling \
       --allowed-local-media-path / \
       --quantization ascend \
+      --kv-cache-dtype int8 \
       --mm-processor-cache-gb 0 \
-      --mm-encoder-tp-mode data \
       --mm-processor-cache-type shm \
       --additional-config '{"enable_cpu_binding":true,"gdn_prefill_backend":"fla_npu"}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_producer", "kv_port": "58010", "engine_id": "0", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
-    #### Decode role — run on every decode node
+    #### Decode role — run in a second terminal on NPUs 0 and 1
 
-    The decode pool runs 1 engine(s) in total; every engine needs a distinct
-    `--data-parallel-rank` (the measured script below carries rank <n>), plus the pool's
-    `--data-parallel-address` / `--data-parallel-rpc-port` of the rendezvous node — these
-    site-specific values are stripped from the published command.
+    Start Decode in a second terminal on the same host after Prefill is up; it uses
+    NPUs 0 and 1 with DP1 / TP2 and listens on port 18088. MooncakeConnectorV1 uses
+    KV port 58080 with engine ID 7.
 
     ```bash
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
@@ -1035,43 +1036,44 @@ guide_sections:
     export GLOO_SOCKET_IFNAME="$IFACE_NAME"
     export TP_SOCKET_IFNAME="$IFACE_NAME"
     export VLLM_USE_MODELSCOPE=true
-    vllm serve Eco-Tech/Qwen3.8-27B-w8a8 \
-      --data-parallel-size-local 1 \
+    export ASCEND_RT_VISIBLE_DEVICES=0,1
+    export HCCL_NPU_SOCKET_PORT_RANGE=61500-61599
+    vllm serve Eco-Tech/Qwen3.8-27B-w8a8c8 \
       --served-model-name qwen3.8 \
-      --data-parallel-size 1 \
       --tensor-parallel-size 2 \
+      --port 18088 \
       --max-model-len 262144 \
       --max-num-batched-tokens 512 \
-      --max-num-seqs 12 \
-      --gpu-memory-utilization 0.92 \
+      --max-num-seqs 32 \
+      --gpu-memory-utilization 0.90 \
       --compilation-config '{"cudagraph_capture_sizes":[5,10,15,20,25,30,35,40,45,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,135,140,145,150,155,160,180,200],"cudagraph_mode":"FULL_DECODE_ONLY"}' \
       --enable-prefix-caching \
-      --speculative-config '{"method":"qwen3_5_mtp","num_speculative_tokens":4}' \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":4}' \
       --trust-remote-code \
       --async-scheduling \
       --allowed-local-media-path / \
       --quantization ascend \
       --dtype bfloat16 \
+      --kv-cache-dtype int8 \
       --mm-processor-cache-gb 0 \
-      --mm-encoder-tp-mode data \
       --mm-processor-cache-type shm \
       --additional-config '{"enable_cpu_binding":true,"recompute_scheduler_enable":true}' \
       --distributed-executor-backend mp \
       --no-disable-hybrid-kv-cache-manager \
-      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV2", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58180", "engine_id": "100", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
+      --kv-transfer-config '{ "kv_connector": "MooncakeConnectorV1", "kv_buffer_device": "npu", "kv_role": "kv_consumer", "kv_port": "58080", "engine_id": "7", "kv_connector_extra_config": { "prefill": { "tp_size": 2, "dp_size": 1 }, "decode": { "dp_size": 1, "tp_size": 2 } } }'
     ```
 
     #### Router — single client entry in front of the pools
 
-    Recommended defaults below (`round_robin`, per the vLLM PD guide). Add one `--prefill` / `--decode`
-    flag per engine endpoint — the measured topology implies 1 prefill and 1 decode endpoints;
-    replace `<...>` placeholders with the real host:port (vLLM default port 8000).
+    This preset uses the Ascend Pull proxy. Start it after both backends pass their health
+    checks. It forwards to the Prefill and Decode workers on the same host and serves
+    clients on port 8199.
 
     ```bash
-    vllm-router --policy round_robin --vllm-pd-disaggregation \
-      --prefill http://<prefill-host-1>:8000 \
-      --decode http://<decode-host-1>:8000 \
-      --host 0.0.0.0 --port 8080
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+      --host 0.0.0.0 --port 8199 \
+      --prefiller-hosts 127.0.0.1 --prefiller-ports 18081 \
+      --decoder-hosts 127.0.0.1 --decoder-ports 18088
     ```
 
     ### Single-node serving with vLLM Ascend 0.34
@@ -1081,10 +1083,12 @@ guide_sections:
     For local media, mount a trusted directory and set `--allowed-local-media-path`
     to that directory only.
 
-    On A2, the default checkpoint is [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
-    with TP2 and AIV on RC1; for long prompts, select **W8A8C8 INT8** and follow
+    On A2, the default checkpoint is **W8A8C8 INT8**
+    ([Eco-Tech/Qwen3.8-27B-w8a8c8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8c8)),
+    with TP2 and AIV on RC1; follow
     the [single-node INT8 KV cache section](https://docs.vllm.ai/projects/ascend/en/latest/tutorials/models/Qwen3.8-27B.html#51-single-node-online-deployment)
-    in the matching single-node preset. On A3, the default is **W8A8C8 INT8**
+    in the matching single-node preset. Select [W8A8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8)
+    when you need the plain W8A8 checkpoint. On A3, the default is **W8A8C8 INT8**
     (`W8A8C8 INT8 (A2 / A3, single node)`), which follows the same section and
     matching single-node preset. W8A8C8 uses a later 0.34 build and requires
     separate W8A8C8 weights. The A3 3P1D preset uses the same W8A8C8 INT8 weights.
@@ -1126,7 +1130,7 @@ guide_sections:
       port 8090 and the section 4.1 Docker mounts listed in the runbook.
 hardware_notes:
   ascend_910b:
-    title: W8A8 prefill/decode disaggregation on Ascend 910B
+    title: W8A8C8 prefill/decode disaggregation on Ascend 910B
     body: |-
       Pin quay.io/ascend/vllm-ascend:v0.34.0rc1 - the NVIDIA pip wheel cannot run on Ascend NPU.
       Validated on 1 nodes x 4 NPU (4x Ascend 910B, 64 GB HBM each).
