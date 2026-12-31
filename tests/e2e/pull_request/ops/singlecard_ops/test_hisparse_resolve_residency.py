@@ -2482,13 +2482,13 @@ def test_hisparse_resolve_residency_a5_unified_cached_tokens(block, topk, hot_si
 
 
 @_a5_only
-@pytest.mark.parametrize("by_request", [True, False])
-def test_hisparse_a5_unified_urma_c8_split(by_request):
+@pytest.mark.parametrize("by_request,limit", [(True, 3072), (False, 3072), (False, 2048)])
+def test_hisparse_a5_unified_urma_c8_split(by_request, limit):
     """Consume native MTP3 swap outputs and distinguish exact and request-aligned budgets."""
     from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
     from vllm_ascend.ops.triton.hisparse import build_urma_c8_residual, build_urma_descriptors
 
-    topk, limit, width = 2048, 3072, 656
+    topk, width = 2048, 656
     # B64 / DP8 with MTP3. All four queries of each request share the same tokens.
     requests, queries = 8, 4
     logical = torch.arange(topk, dtype=torch.int32).repeat(requests * queries, 1)

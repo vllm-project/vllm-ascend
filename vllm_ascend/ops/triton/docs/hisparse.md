@@ -455,6 +455,9 @@ build_urma_descriptors(source, destination, counts, bank, bindings, layouts)
 
 The private controls in `vllm_ascend/hisparse/urma/prefetch.py` are read at
 profiling time. Restart workers and recapture graphs for each setting.
+With URMA enabled, eligible MemFabric Decode groups default to S with
+K = 2048 per follower. This budget counts unique missing rows across requests
+on one rank. It is independent of the per-query TopK.
 
 | Mode | `_C8_SPLIT_LIMIT` | `_C8_SPLIT_BY_REQUEST` | URMA work per follower |
 | --- | --- | --- | --- |
@@ -463,9 +466,9 @@ profiling time. Restart workers and recapture graphs for each setting.
 | R | K | `True` | Longest complete request prefix fitting K |
 | S | K | `False` | First min(total misses, K) compact rows |
 
-With 1000, 1200 and 1500 unique misses in three requests and K = 3072,
-R prefetches 2200 rows and S prefetches 3072. Each follower refills its
-remaining destinations in C8. The runtime skips batches beyond K and keeps
+With 1000, 1200 and 1500 unique misses in three requests and K = 2048,
+R prefetches 1000 rows and S prefetches 2048. Each follower refills the
+remaining 2700 or 1652 rows in C8. The runtime skips batches beyond K and keeps
 one empty batch at K = 0. Enable `_C8_REQUEST_TRACE` only for a separate
 diagnostic run of R or P. Normal shutdown logs the last 1024 samples per group.
 

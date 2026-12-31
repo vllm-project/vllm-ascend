@@ -97,8 +97,8 @@ _urma_resources: weakref.WeakSet[UrmaPrefetchResources] = weakref.WeakSet()
 
 MAX_URMA_ROWS = 1024
 
-# Private experiment. Keep the shipping path and its memory footprint unchanged.
-_C8_SPLIT_LIMIT: int | None = None
+# Per-follower URMA row budget for eligible C8 groups. None restores full prefetch.
+_C8_SPLIT_LIMIT: int | None = 2048
 _C8_SPLIT_BY_REQUEST = False
 _C8_REQUEST_TRACE = False
 # Each worker records diagnostics on its serialized producer stream and
