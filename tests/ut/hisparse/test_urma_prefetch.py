@@ -166,6 +166,24 @@ class DevicePrefetchTest(unittest.TestCase):
         ):
             fs.capture_device_waits(producer, bank)
 
+    def test_c8_residual_rejects_invalid_buffers_before_launch(self):
+        from vllm_ascend.ops.triton.hisparse import build_urma_c8_residual
+
+        # Contiguous, differently offset views can still share most of a plan row.
+        storage = torch.full((3, 2056), -1, dtype=torch.int32)
+        plan = storage[:2]
+        mapped = torch.zeros((2, 2048), dtype=torch.int32)
+        owner = torch.zeros(256, dtype=torch.int32)
+        output = torch.empty_like(plan)
+        for indices, table, target, reason in (
+            (mapped, owner, storage[1:], "Overlapping"),
+            (mapped, owner[:-1], output, "owner table"),
+            (mapped.long(), owner, output, "C8 plan"),
+            (mapped, owner, output[:, :-1], "C8 plan"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                build_urma_c8_residual(plan, indices, table, target, 256, 144, 128)
+
     def test_default_urma_descriptor_lanes_scales_with_vector_cores(self):
         from vllm_ascend.ops.triton import hisparse as triton_hisparse
         from vllm_ascend.ops.triton import triton_utils

@@ -147,7 +147,6 @@ calls shared normalization, activation and attention-gate operators directly.
 | [kda/solve_tril.py](kda/solve_tril.py) | KDA computation |
 | [kda/utils.py](kda/utils.py) | KDA computation |
 | [hisparse.py](hisparse.py) | HiSparse mapped-Host refill, URMA descriptor generation, Resident gather, KV packing, invalidation and cached-token fallback sync; see [operator documentation](docs/hisparse.md). |
-| [urma_c8_split.py](urma_c8_split.py) | [Experimental HiSparse URMA and C8 refill partition](docs/urma_c8_split.md) |
 | [layernorm_gated.py](layernorm_gated.py) | Model/attention primitive or shared utility |
 | [linearnorm/fused_eh_norm.py](linearnorm/fused_eh_norm.py) | Normalization/rotary fusion |
 | [linearnorm/qsa_rmsnorm_mrope.py](linearnorm/qsa_rmsnorm_mrope.py) | Model/attention primitive or shared utility |

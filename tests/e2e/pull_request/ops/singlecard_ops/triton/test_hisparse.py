@@ -23,6 +23,7 @@ from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descrip
 from vllm_ascend.hisparse.urma_layout import MAX_BATCH
 from vllm_ascend.ops.triton.hisparse import (
     _sync_cached_tokens_kernel,
+    build_urma_c8_residual,
     build_urma_descriptors,
     sync_cached_tokens,
 )
@@ -45,8 +46,6 @@ def _set_host_bitmap(plan):
 @pytest.mark.parametrize("limit", [0, 1, 2, 3, 3072])
 def test_urma_c8_split_replay(limit):
     """Exercise two queries, a duplicate and a second request with the same Host ID."""
-    from vllm_ascend.ops.triton.urma_c8_split import build_residual
-
     rows, topk, page, stride, width = 4, 2048, 128, 544, 656
     bindings = _synthetic_urma_bindings()
     layouts = [(32, 256, width, page, stride * width)] * 3
@@ -54,20 +53,22 @@ def test_urma_c8_split_replay(limit):
     src = torch.full((rows, topk), -1, dtype=torch.int32)
     dst = torch.full_like(src, -1)
     mapped = torch.full_like(src, -1)
-    plan = torch.full((rows, topk + 8), -1, dtype=torch.int32)
+    plan = torch.full((rows, topk + HOST_PLAN_BITMAP_WORDS), -1, dtype=torch.int32)
     plan[:, topk:] = 0
     src[0, 0], src[0, 1], src[2, 0] = 7, 3, 7
     dst[0, 0], dst[0, 1], dst[2, 0] = 129, 130, 131
     # Reverse the first request's order to exercise a change of owner on replay.
     source, dest = src.npu(), dst.npu()
     refs, indices = plan.npu(), mapped.npu()
-    owner = torch.full((256,), -1, device="npu", dtype=torch.int32)
+    # Untouched destinations must retain the sentinel or their previous replay's owner.
+    expected_owner = torch.full((256,), -2, dtype=torch.int32)
+    owner = expected_owner.npu()
     counts = torch.zeros(rows, device="npu", dtype=torch.int32)
     residual = torch.empty_like(refs)
 
     def forward():
         build_urma_descriptors(source, dest, counts, bank, bindings, layouts, row_split=(owner, limit))
-        build_residual(refs, indices, owner, residual, 256, stride, page)
+        build_urma_c8_residual(refs, indices, owner, residual, owner.numel(), stride, page)
 
     forward()
     torch.npu.synchronize()
@@ -88,6 +89,7 @@ def test_urma_c8_split_replay(limit):
         # Layout includes page gaps. The duplicate can be in a different bitmap word.
         compact = order + [(7, 131)]
         for pos, (host, d) in enumerate(compact[:n]):
+            expected_owner[d] = host if pos < taken else -1
             row, col = [(0, 31), (0, 32), (2, 0)][pos]
             for q, j, ref in ((row, col, host), (row + 1, 2047 - col, -2 - host)):
                 mapped[q, j] = stride + d % page
@@ -101,6 +103,8 @@ def test_urma_c8_split_replay(limit):
         graph.replay()
         hosts, targets = torch.tensor(compact, dtype=torch.int64)[:taken].T
         _assert_urma_packets(bank, bindings, layouts, src.numel(), hosts, targets)
+        assert torch.equal(owner.cpu(), expected_owner)
+        assert torch.equal(refs.cpu(), plan)
         assert torch.equal(residual.cpu(), expected)
 
 

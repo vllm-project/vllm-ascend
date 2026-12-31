@@ -169,7 +169,7 @@ def shutdown():
 def prefetch_followers(runtime, followers, source, destination, counts, copy_stream, *, c8_inputs=None):
     """Capture Triton descriptor build and single-stream URMA sparse_copy for three followers."""
     from vllm_ascend.hisparse.cache_ops import _cache_layout, _check_tensor
-    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+    from vllm_ascend.ops.triton.hisparse import build_urma_c8_residual, build_urma_descriptors
 
     ws = runtime.cache_ops.urma_prefetch_workspace
     pool = ws.pool
@@ -178,8 +178,8 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
     rows, topk = source.shape
     if len(followers) != 3 or topk != ws.topk or copy_stream.device != pool.device:
         raise ValueError("URMA plan differs from the bound three-follower index group")
-    for tensor, shape in ((source, (rows, topk)), (destination, (rows, topk)), (counts, (rows,))):
-        _check_tensor(tensor, "URMA plan", pool.device, (torch.int32,), shape=shape)
+    if source.device != pool.device:
+        raise ValueError("URMA plan must be on the local pool's device")
     if rows * topk > ws.capacity:
         raise ValueError("URMA workspace is too small for this plan")
     layouts = []
@@ -255,10 +255,8 @@ def prefetch_followers(runtime, followers, source, destination, counts, copy_str
     if split.owner is None:
         logger.info_once("HiSparse request split captured (budget=%d, rows=%d).", limit, rows, scope="process")
     else:
-        from vllm_ascend.ops.triton.urma_c8_split import build_residual
-
         # Exact-row mode finishes the shared plan concurrently with F1.
-        build_residual(original, mapped, split.owner, residual, dr, stride, page)
+        build_urma_c8_residual(original, mapped, split.owner, residual, dr, stride, page)
         ready = torch.npu.Event()
         ready.record(producer)
         assert ticket.payload_events is not None
