@@ -742,8 +742,10 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_offload.config import OffloadAccessMode
 
     offloading_scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    offloading_scheduler.access_mode = OffloadAccessMode.READWRITE
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
     offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
@@ -1202,3 +1204,33 @@ def test_decode_capacity_store_failure_does_not_skip_other_children(fail_init):
         pd.return_value.shutdown.assert_not_called()
     else:
         pd.return_value.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_lookahead_requires_every_child(role, layerwise):
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "MooncakeConnectorV2", "kv_role": role},
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": layerwise},
+                },
+            ]
+        },
+    )
+    with patch.object(
+        KVConnectorFactory, "get_connector_class", side_effect=[MooncakePullConnector, AscendStoreConnector] * 2
+    ):
+        assert AscendMultiConnector.supports_lookahead_block_hashes(transfer)
+        transfer.kv_connector_extra_config["connectors"][1]["kv_connector_extra_config"]["backend"] = "unknown"
+        assert not AscendMultiConnector.supports_lookahead_block_hashes(transfer)

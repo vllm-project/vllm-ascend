@@ -804,6 +804,8 @@ class TestKVCacheRecvingLayerThread(unittest.TestCase):
 
 
 class MockVllmConfig:
+    num_hash_lookahead_tokens = 0
+
     def __init__(self):
         self.model_config = MagicMock()
         self.parallel_config = MagicMock()
@@ -839,6 +841,8 @@ class MockVllmConfig:
 
 
 class MockKVCacheConfig:
+    hash_block_size = 16
+
     def __init__(self, block_size=16):
         kv_cache_spec = MagicMock()
         kv_cache_spec.block_size = block_size
@@ -851,6 +855,9 @@ class MockKVCacheConfig:
 
 
 class MockRequest:
+    def truncate_block_hashes(self, size, lookahead):
+        del self.block_hashes[max(0, self.num_prompt_tokens - lookahead) // size :]
+
     def __init__(self, request_id, prompt_token_ids=None, kv_transfer_params=None, status=None):
         self.request_id = request_id
         self.prompt_token_ids = prompt_token_ids or [1, 2, 3, 4]
@@ -864,6 +871,7 @@ class MockRequest:
 
         self.all_token_ids = list(self.prompt_token_ids)
         self._all_token_ids = list(self.prompt_token_ids)
+        self.block_hashes = []
 
 
 class TestMooncakeLayerwiseConnectorMetadata(unittest.TestCase):
@@ -918,6 +926,18 @@ class TestMooncakeLayerwiseConnectorSchedulerMatchedTokens(unittest.TestCase):
 
         self.assertEqual(tokens, 16)
         self.assertTrue(async_flag)
+
+    def test_on_new_request_drops_unproven_hash_before_local_lookup(self):
+        self.scheduler.need_truncate = True
+        self.scheduler.vllm_config.num_hash_lookahead_tokens = 1
+        request = MockRequest("p", prompt_token_ids=list(range(33)), kv_transfer_params={"do_remote_decode": True})
+        request.block_hashes = [b"first", b"tail"]
+        self.scheduler.on_new_request(request)
+        self.scheduler.on_new_request(request)
+        self.assertEqual(request.num_prompt_tokens, 32)
+        self.assertEqual(request.block_hashes, [b"first"])
+        self.assertEqual(self.scheduler.get_num_new_matched_tokens(request, 0), (0, False))
+        self.assertEqual(request.num_prompt_tokens, 32)
 
     def test_get_num_new_matched_tokens_hybrid_truncates_prefill_request(self):
         self.scheduler.need_truncate = True
@@ -1014,6 +1034,20 @@ class TestMooncakeLayerwiseConnectorScheduler_More(unittest.TestCase):
         tokens, async_flag = self.scheduler.get_num_new_matched_tokens(req, num_computed_tokens=16)
         self.assertEqual(tokens, 16)
         self.assertTrue(async_flag)
+
+    def test_replay_reports_no_transfer_without_receive(self):
+        req = MockRequest(
+            "cmpl-parent-0-12345678",
+            prompt_token_ids=list(range(17)),
+            kv_transfer_params={"do_remote_prefill": True, "_ascend_defer_mtp_tail_cache": True, "metaserver": "proxy"},
+        )
+        with patch.object(self.scheduler.executor, "submit") as submit:
+            self.scheduler.update_state_after_alloc(req, None, 0)
+            self.assertEqual(submit.call_count, 1)
+            message = submit.call_args.kwargs["message"]
+            self.assertEqual(message["request_id"], "cmpl-parent-0")
+            self.assertFalse(message["do_remote_decode"])
+            self.assertNotIn(req.request_id, self.scheduler._reqs_need_recv)
 
     def test_update_state_after_alloc_prefill_records_and_resets_flag(self):
         req = MockRequest("req_u1", prompt_token_ids=list(range(24)), kv_transfer_params={"do_remote_prefill": True})

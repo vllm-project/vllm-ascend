@@ -15,7 +15,7 @@ from vllm.v1.core.kv_cache_utils import generate_block_hash_extra_keys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata
 
 POOL_PD_PROTOCOL = "ascend_shared_softpin_v1"
-POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v2"
+POOL_PD_MTP_PROTOCOL = "ascend_shared_mtp_softpin_v3"
 
 
 def _encode_prompt_tokens(tokens: list[int]) -> bytes:
@@ -70,6 +70,7 @@ class PoolPDRequest:
     handoff_id: str | None = None
     store_tp: int | None = None
     handoff_schema: str | None = None
+    hash_lookahead: int = 0
 
 
 @dataclass

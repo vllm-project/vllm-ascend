@@ -315,3 +315,24 @@ def test_multi_connector_uses_public_stats_key_for_hisparse(monkeypatch, layerwi
         )
     metrics.observe(payload)
     recorder.observe.assert_called_once_with(transfer_stats.to_dict(), 0)
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_push_observes_sibling_hits_only_on_producer(role):
+    config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role, engine_id="test")
+    )
+    with patch.object(connector_module, "MooncakePushConnectorScheduler") as factory:
+        push = MooncakePushConnector(config, KVConnectorRole.SCHEDULER, MagicMock())
+    store = MagicMock()
+    multi = object.__new__(AscendMultiConnector)
+    multi._range_load = False
+    multi._connectors = [push, store]
+    multi._requests_to_connector = {"r": 1}
+    request = SimpleNamespace(request_id="r", kv_transfer_params={"_ascend_defer_mtp_tail_cache": True})
+    blocks = MagicMock()
+    multi.update_state_after_alloc(request, blocks, 128)
+    store.update_state_after_alloc.assert_called_once_with(request, blocks, 128)
+    factory.return_value.update_state_after_alloc.assert_called_once_with(
+        request, blocks, 128 if role == "kv_producer" else 0
+    )

@@ -3,14 +3,88 @@
 from __future__ import annotations
 
 import sys
+from copy import copy
 from math import lcm
 
 import vllm.v1.core.kv_cache_coordinator as upstream
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator as _native_factory
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.request import Request
 
 
-class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
+def _verified_prefix(request: Request, scheduled: int, lookahead: int, page_size: int) -> int:
+    params = request.kv_transfer_params
+    if not lookahead or not params:
+        return scheduled
+    limit = params.get("_ascend_mtp_cache_limit")
+    if params.get("_ascend_defer_mtp_tail_cache"):
+        # A retry can import a private tail after an earlier replay decision.
+        # Finishing the in-flight work cannot lift that publication limit.
+        processed = request.num_computed_tokens - request.num_in_flight_tokens
+        ready = max(0, processed - lookahead)
+        limit = ready if limit is None else min(limit, ready)
+    if limit is None:
+        return scheduled
+    if scheduled <= limit:
+        return scheduled
+    # A publication limit is not a computed Mamba checkpoint. Passing a
+    # synthetic partial boundary to cache_blocks would schedule a copy of
+    # a state that has already advanced, possibly even after its page retired.
+    return limit // page_size * page_size
+
+
+def _release_request(request: Request, lookahead: int, hash_size: int) -> Request:
+    # Sparse Mamba retention may register the last decode boundary before
+    # connector save or on free. Limit the hash chain without changing the request's
+    # progress, shared hash list or the block tables used for cleanup.
+    if not lookahead or not request.kv_transfer_params:
+        return request
+    hashed = len(request.block_hashes) * hash_size
+    verified = _verified_prefix(request, hashed, lookahead, hash_size)
+    if verified == hashed:
+        return request
+    view = copy(request)
+    view.block_hashes = request.block_hashes[: verified // hash_size]
+    return view
+
+
+class _ReleaseGuard(upstream.KVCacheCoordinator):
+    def _release_view(self, request: Request) -> Request:
+        pool = self.block_pool
+        return _release_request(request, pool.num_hash_lookahead_tokens, pool.hash_block_size)
+
+    # v0.36.0 publishes retained Mamba states on free. Core main also
+    # publishes them before connector save while the request still owns the blocks.
+    if hasattr(upstream.KVCacheCoordinator, "cache_retained_blocks"):
+
+        def cache_retained_blocks(self, request: Request) -> None:
+            super().cache_retained_blocks(self._release_view(request))
+
+    def free(self, request: Request) -> None:
+        super().free(self._release_view(request))
+
+    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+        return super().pop_blocks_for_free(self._release_view(request))
+
+
+class _AscendUnitaryKVCacheCoordinator(_ReleaseGuard, upstream.UnitaryKVCacheCoordinator):
+    """Guard single-group draft pages that can cross a boundary on decode."""
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request, num_computed_tokens, self.block_pool.num_hash_lookahead_tokens, self.block_size
+        )
+        super().cache_blocks(request, verified)
+
+
+class AscendHybridKVCacheCoordinator(_ReleaseGuard, upstream.HybridKVCacheCoordinator):
     """Use native cache managers with Ascend's prefix lookup policy."""
+
+    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        verified = _verified_prefix(
+            request, num_computed_tokens, self.block_pool.num_hash_lookahead_tokens, self.scheduler_block_size
+        )
+        super().cache_blocks(request, verified)
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:
@@ -60,4 +134,5 @@ upstream.get_kv_cache_coordinator = get_kv_cache_coordinator
 _kv_cache_manager = sys.modules.get("vllm.v1.core.kv_cache_manager")
 if _kv_cache_manager is not None:
     _kv_cache_manager.get_kv_cache_coordinator = get_kv_cache_coordinator  # type: ignore[attr-defined]
+upstream.UnitaryKVCacheCoordinator = _AscendUnitaryKVCacheCoordinator
 upstream.HybridKVCacheCoordinator = AscendHybridKVCacheCoordinator

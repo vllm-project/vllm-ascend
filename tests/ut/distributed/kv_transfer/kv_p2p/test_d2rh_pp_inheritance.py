@@ -6,16 +6,36 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
+from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as v1
 from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_d2rh_connector as d2rh
+
+
+def test_mamba_handoff_uses_final_state_after_two_cached_pages():
+    worker = object.__new__(d2rh.MooncakeConnectorWorker)
+    spec = LegacyMambaSpec(block_size=640, shapes=((4,),), dtypes=(torch.float32,))
+    cache_group = KVCacheGroup.from_layers({"state": MambaManager.layer_config(spec)})
+    group = worker._serialize_kv_group_spec(cache_group, kv_cache_group_id=0)
+    meta = SimpleNamespace(
+        num_computed_tokens=1280,
+        num_external_tokens=1,
+        local_block_ids=([9, 10],),
+        local_full_block_ids=([0, 0, 9, 10],),
+        remote_block_ids=([22],),
+        remote_block_size=640,
+    )
+    assert group["kv_cache_spec_type"] == "MambaSpec"
+    assert worker._get_kernel_block_ids([0], meta, 0, group) == ([9, 10], [22])
 
 
 @pytest.mark.parametrize("module", [v1, d2rh])
 @pytest.mark.parametrize("role", [v1.KVConnectorRole.SCHEDULER, v1.KVConnectorRole.WORKER])
 def test_facade_inherits_dispatch_and_selects_correct_implementation(module, role):
     config = SimpleNamespace(kv_transfer_config=SimpleNamespace(engine_id="engine"))
-    cache = object()
+    cache = SimpleNamespace(transfer_group_ids=(0, 2))
     with (
         patch.object(module, "MooncakeConnectorScheduler") as scheduler,
         patch.object(module, "MooncakeConnectorWorker") as worker,
@@ -24,6 +44,8 @@ def test_facade_inherits_dispatch_and_selects_correct_implementation(module, rol
         if role == v1.KVConnectorRole.SCHEDULER:
             scheduler.assert_called_once_with(config, "engine", cache)
             worker.assert_not_called()
+            # Core asks which groups the external load restored before replay.
+            assert connector.get_loaded_kv_cache_group_ids("request") == (0, 2)
             connector.get_num_new_matched_tokens("request", 128)
             scheduler.return_value.get_num_new_matched_tokens.assert_called_once_with("request", 128)
         else:

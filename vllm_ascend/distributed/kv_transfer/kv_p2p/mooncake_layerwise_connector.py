@@ -24,7 +24,7 @@ import torch
 import torch_npu
 import zmq
 from mooncake.engine import TransferEngine  # type: ignore
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -58,6 +58,10 @@ from vllm_ascend.core.kv_cache_compat import (
     UniformTypeKVCacheSpecs,
     get_group_layout,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
+    select_batch_transfer_params,
+    truncate_request_for_prefill,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import GET_META_MSG
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
@@ -71,6 +75,8 @@ from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
     inject_qos,
     kv_alltoall_and_rearrange,
+    match_remote_prefix,
+    no_transfer_message,
     parallel_info,
     validate_register_region_count,
 )
@@ -747,7 +753,10 @@ class MooncakeLayerwiseConnectorMetadata(KVConnectorMetadata):
 
 
 class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
-    requires_full_blocks_on_update_after_alloc = True
+    @classmethod
+    def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return True
+
     supports_layerwise_buffer_reuse = True
 
     def __init__(self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig | None = None):
@@ -755,6 +764,7 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         assert vllm_config.kv_transfer_config is not None
         self._is_kv_producer = vllm_config.kv_transfer_config.is_kv_producer
         self.is_producer = self._is_kv_producer
+        self.requires_full_blocks_on_update_after_alloc = role == KVConnectorRole.SCHEDULER and self.is_producer
         self.engine_id = vllm_config.kv_transfer_config.engine_id
         self._connector_metadata = MooncakeLayerwiseConnectorMetadata()
 
@@ -776,6 +786,10 @@ class MooncakeLayerwiseConnector(KVConnectorBase_V1, SupportsHMA):
         # the DSV4.1 SWA replay-window check; a P/D transfer restores the
         # request's own blocks, i.e. every transfer group.
         return self._kv_cache_config.transfer_group_ids
+
+    def on_new_request(self, request: "Request") -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
 
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
@@ -939,27 +953,16 @@ class MooncakeLayerwiseConnectorScheduler:
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
-    def _truncate_request_for_hybrid_prefill(self, request: "Request") -> None:
+    def on_new_request(self, request: "Request") -> None:
+        select_batch_transfer_params(request)
+        # P's local lookup and all pool children must see the shortened chain.
         params = request.kv_transfer_params
-        if (
-            params is None
-            or not self.need_truncate
-            or params.get("_p_side_truncated")
-            or getattr(request, "num_prompt_tokens", len(request.prompt_token_ids or [])) <= 1
-        ):
-            return
-
-        if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
-        elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
-        else:
-            return
-
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        request.max_tokens = 1
-        params["_p_side_truncated"] = True
+        if self.need_truncate and params is not None and params.get("do_remote_decode"):
+            truncate_request_for_prefill(
+                request,
+                hash_block_size=self.kv_cache_config.hash_block_size,
+                lookahead=self.vllm_config.num_hash_lookahead_tokens,
+            )
 
     def _trim_hybrid_remote_block_ids(self, block_ids: tuple[list[int], ...], prompt_len: int) -> tuple[list[int], ...]:
         if not self.need_truncate or prompt_len <= 1:
@@ -999,11 +1002,11 @@ class MooncakeLayerwiseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             assert num_computed_tokens % min(self.block_size) == 0
-            count = max(self._hybrid_prefill_token_count(len(request.prompt_token_ids)) - num_computed_tokens, 0)
-            return count, count > 0
+            actual = self._hybrid_prefill_token_count(len(request.prompt_token_ids or []))
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
 
         if params is not None and params.get("do_remote_decode"):
-            self._truncate_request_for_hybrid_prefill(request)
+            self.on_new_request(request)
 
         # No remote prefill for this request.
         return 0, False
@@ -1017,6 +1020,15 @@ class MooncakeLayerwiseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
+            if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
+                params["do_remote_prefill"] = False
+                if params.get("metaserver") and not params.get("do_virtual"):
+                    self.executor.submit(
+                        self._access_metaserver,
+                        url=params["metaserver"],
+                        message=no_transfer_message(get_external_request_id(request.request_id)),
+                    )
+                return
             do_virtual = params.get("do_virtual", False)
             local_block_ids = (blocks.get_block_ids()) if num_external_tokens > 0 else []
             remote_block_ids = self._trim_hybrid_remote_block_ids(local_block_ids, len(request.prompt_token_ids))

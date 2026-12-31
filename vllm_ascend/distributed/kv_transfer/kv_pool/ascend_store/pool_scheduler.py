@@ -516,6 +516,16 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             return self._floor_to_cache_transfer_granularity(len(prompt_token_ids))
         return len(prompt_token_ids)
 
+    def _store_block_hashes(self, request: Request) -> list[BlockHash]:
+        # With save_decode_cache, D can finish a page whose draft was
+        # imported without a matching proof. HBM and Store must agree.
+        hashes = request.block_hashes
+        if self.num_hash_lookahead_tokens:
+            params = request.kv_transfer_params
+            if params and (limit := params.get("_ascend_mtp_cache_limit")) is not None:
+                return hashes[: limit // self.hash_block_size]
+        return hashes
+
     def _build_req_meta(
         self,
         request_tracker: RequestTracker,
@@ -536,7 +546,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             self.cache_transfer_granularity,
             load_spec=load_spec,
             skip_save=skip_save,
-            block_hashes=request.block_hashes,
+            block_hashes=self._store_block_hashes(request),
             is_last_chunk=request_tracker.token_len >= last_chunk_tokens_num,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
@@ -740,7 +750,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             # This path only dispatches an in-flight load; the request is not
             # scheduled, so Core cannot expose a block table for a save job.
             skip_save=True,
-            block_hashes=request.block_hashes,
+            block_hashes=self._store_block_hashes(request),
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
             hash_block_size=self.hash_block_size,

@@ -38,9 +38,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     get_global_kv_cache_groups,
     get_group_distinct_specs,
     get_spec_dcp_size,
+    select_batch_transfer_params,
     truncate_request_for_prefill,
     zmq_ctx,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import match_remote_prefix
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -551,6 +553,7 @@ class MooncakeBaseConnectorScheduler:
         return num_prompt_tokens
 
     def on_new_request(self, request: "Request") -> None:
+        select_batch_transfer_params(request)
         # Truncate before local prefix-cache lookup so its hit count stays
         # consistent with the prompt length used by the scheduler.
         params = request.kv_transfer_params
@@ -580,12 +583,13 @@ class MooncakeBaseConnectorScheduler:
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            token_ids = request.prompt_token_ids or []
-            actual = self._state_prefill_token_count(len(token_ids))
+            actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
             params["num_computed_tokens"] = num_computed_tokens
-            count = max(actual - num_computed_tokens, 0)
-            if count > 0:
-                return count, True
+            if params.get("do_virtual"):
+                # Virtual prefill imports no draft KV and has no producer proof.
+                count = max(actual - num_computed_tokens, 0)
+                return count, count > 0
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
 
         return 0, False
 

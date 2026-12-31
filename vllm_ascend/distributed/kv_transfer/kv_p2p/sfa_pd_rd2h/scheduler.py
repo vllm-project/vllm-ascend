@@ -43,6 +43,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots i
     copy_sfa_pool_capacity,
     copy_sfa_prefill_dest_geometry,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import match_remote_prefix, no_transfer_message
 from vllm_ascend.worker.dspark_utils import get_dspark_aux_layer_ids
 
 if TYPE_CHECKING:
@@ -118,7 +119,7 @@ class SFAPDRD2HProducerScheduler:
         num_external_tokens: int,
     ) -> None:
         params = request.kv_transfer_params
-        if params is None or not params.get("do_remote_decode"):
+        if params is None:
             return
 
         batch_params = params.get(BATCH_KV_TRANSFER_PARAMS)
@@ -130,6 +131,8 @@ class SFAPDRD2HProducerScheduler:
             # Each vLLM child request must retain only its own D-side endpoint
             # and cache state after a batched OpenAI completion is expanded.
             request.kv_transfer_params = params
+        if not params.get("do_remote_decode"):
+            return
 
         local_block_ids = self._normalize_block_ids(blocks.get_block_ids())
         remote_cache_tokens = params["remote_cached_tokens"]
@@ -352,8 +355,8 @@ class SFAPDRD2HScheduler:
                 # allocation/rendezvous until an existing owner finishes.
                 return None, False
             assert num_computed_tokens % min(self.block_size) == 0
-            count = max(len(request.prompt_token_ids) - num_computed_tokens, 0)
-            return count, count > 0
+            actual = len(request.prompt_token_ids)
+            return match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
         return 0, False
 
     def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
@@ -382,6 +385,18 @@ class SFAPDRD2HScheduler:
         if params is None or not params.get("do_remote_prefill"):
             return
 
+        if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
+            params["do_remote_prefill"] = False
+            if params.get("metaserver") and not params.get("do_virtual"):
+                # Keep the batch rendezvous without reserving a destination slot.
+                with self._metaserver_lock:
+                    self._cancelled_metaserver_requests.discard(request.request_id)
+                self._submit_metaserver_request(
+                    request_id=request.request_id,
+                    url=params["metaserver"],
+                    message=no_transfer_message(get_external_request_id(request.request_id)),
+                )
+            return
         block_ids_by_group = SFAPDRD2HProducerScheduler._normalize_block_ids(blocks.get_block_ids())
         required_group = max(self.main_group_idx, self.indexer_group_idx)
         if len(block_ids_by_group) <= required_group:

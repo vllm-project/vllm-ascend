@@ -32,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMe
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import no_transfer_message
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -226,7 +227,16 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 )
             params["do_remote_prefill"] = False
             if params.get("do_virtual", False):
-                # Health probes complete locally without dispatching P through the proxy.
+                return
+            if not num_external_tokens and params.get("_ascend_defer_mtp_tail_cache"):
+                # A real child's proxy barrier still needs the no-transfer decision.
+                if params.get("metaserver"):
+                    assert self.metaserver_client is not None
+                    self.metaserver_client.submit(
+                        request.request_id,
+                        params["metaserver"],
+                        no_transfer_message(request.request_id[:-9]),
+                    )
                 return
             assert self.metaserver_client is not None
             # The proxy matches external IDs; workers retain the full D ID.

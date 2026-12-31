@@ -395,6 +395,7 @@ class TestKVCacheRecvingThreadHop2:
     def _thread(block_map_by_req):
         thread = object.__new__(d2rh.KVCacheRecvingThread)
         thread.remote_local_block_map = block_map_by_req
+        thread._host_page_scales = {}
         thread.cpu_host = "127.0.0.1"
         # Match the worker state used by the full-block-map diagnostic path.
         thread.log_full_block_map = False
@@ -429,6 +430,21 @@ class TestKVCacheRecvingThreadHop2:
         assert transferred_meta["remote_engine_id"] == d2rh.CPU_STAGING_ENGINE_ID
         assert transferred_meta["remote_handshake_port"] == d2rh.CPU_STAGING_HANDSHAKE_PORT
         assert transferred_meta["remote_host"] == "127.0.0.1"
+
+    def test_hop2_preserves_offsets_across_noncontiguous_host_pages(self):
+        thread = self._thread({"remote-req": {(0, 7, 0): 3, (0, 8, 0): 1, (1, 7): 9, (2, 7): 4}})
+        thread._host_page_scales = thread._get_host_page_scales(
+            {
+                0: ({"kv_cache_spec_type": "AttentionSpec"}, [0]),
+                1: ({"kv_cache_spec_type": "MambaSpec"}, [1]),
+                2: ({"kv_cache_spec_type": "AttentionSpec", "is_circular": True}, [2]),
+            },
+            [[5], [2], [3]],
+        )
+        meta = self._req_meta(remote_block_ids=([35, 38, 39, 40, 41], [7], [7]))
+        with patch.object(thread, "_transfer_staged_kv_cache_all_groups") as transfer:
+            thread._transfer_kv_cache_all_groups(meta)
+        assert transfer.call_args.args[0]["remote_block_ids"] == ([15, 18, 19, 5, 6], [9], [4])
 
     def test_prefers_offset_qualified_keys_over_legacy(self):
         thread = self._thread({"remote-req": {(0, 10, 2): 7, (0, 10): 3}})
@@ -502,6 +518,21 @@ class TestKVCacheRecvingThreadHop2:
         assert list(manager.free_queue) == [1, 2, 3]
 
 
+def _lookahead_scheduler(block_size=2, dcp=1, *, cacheable=(True,), sharded=(True,)):
+    scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=block_size)
+    scheduler.need_truncate = True
+    scheduler.pcp_size = 1
+    scheduler.dcp_size = dcp
+    scheduler.kv_cache_groups = [SimpleNamespace(prefix_cacheable=value) for value in cacheable]
+    scheduler.group_transfer_info = [
+        SimpleNamespace(is_state_group=False, tokens_per_block=block_size, blocks_per_window=0, dcp_sharded=flag)
+        for flag in sharded
+    ]
+    return scheduler
+
+
 class TestPrefixFingerprint:
     @staticmethod
     def _scheduler(hash_block_size: int | None = 2):
@@ -516,6 +547,17 @@ class TestPrefixFingerprint:
     @staticmethod
     def _request(block_hashes, token_ids):
         return SimpleNamespace(block_hashes=block_hashes, prompt_token_ids=token_ids)
+
+    def test_lookahead_host_cache_uses_only_proven_producer_hashes(self):
+        scheduler = _lookahead_scheduler()
+        ids = ([7, 8],)
+        producer = self._request([b"proof-a"], [1, 2, 3, 4])
+        consumer = self._request([b"proof-a", b"unproven"], [1, 2, 3, 4, 5])
+        keys = scheduler._d2rh_get_transfer_block_hashes(producer, ids, ids)
+        assert keys == scheduler._d2rh_get_decode_block_hashes(consumer, ids)
+        assert keys[0][0] is not None and keys[0][1] is None
+        consumer.block_hashes[0] = b"proof-b"
+        assert keys != scheduler._d2rh_get_decode_block_hashes(consumer, ids)
 
     def test_is_deterministic_and_token_sensitive(self):
         scheduler = self._scheduler()
@@ -551,10 +593,13 @@ class TestGetNumNewMatchedTokens:
     def _scheduler(ready: bool = True):
         scheduler = object.__new__(d2rh.MooncakeConnectorScheduler)
         scheduler.host_cache_hash_source = "prefill"
+        scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
+        scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.all_requests = set()
         scheduler.listeningthread = SimpleNamespace(
             ready_lock=threading.Lock(),
             ready_request={"req1"} if ready else set(),
+            failed_requests=set(),
             ready_count={"req1": 1},
         )
         scheduler._state_prefill_token_count = lambda num_prompt_tokens: num_prompt_tokens
@@ -568,6 +613,22 @@ class TestGetNumNewMatchedTokens:
             block_hashes=[b"\x01"],
             prompt_token_ids=list(range(100)),
         )
+
+    @pytest.mark.parametrize("failure", ["eviction", "scale"])
+    def test_retry_replays_when_hop1_cannot_supply_the_requested_range(self, failure):
+        scheduler = self._scheduler(ready=False)
+        scheduler._decode_tp_size = 1
+        scheduler._build_start_pull_params = MagicMock(return_value={})
+        scheduler._send_start_pull = MagicMock(return_value=b"ACK")
+        request = self._request()
+        with patch.object(d2rh, "get_d2rh_zmq_port", return_value=38100):
+            assert scheduler.get_num_new_matched_tokens(request, 32) == (None, False)
+            scheduler.listeningthread.ready_request.add(request.request_id)
+            if failure == "scale":
+                scheduler.listeningthread.failed_requests.add(request.request_id)
+            assert scheduler.get_num_new_matched_tokens(request, 0 if failure == "eviction" else 32) == (0, False)
+            assert scheduler.get_num_new_matched_tokens(request, 32) == (0, False)
+        scheduler._send_start_pull.assert_called_once()
 
     def test_ready_request_returns_remaining_tokens_and_publishes_count(self):
         scheduler = self._scheduler()
@@ -598,7 +659,6 @@ class TestGetNumNewMatchedTokens:
         scheduler.use_sparse = False
         scheduler.tp_size = 2
         scheduler.kv_cache_groups = []
-        scheduler.vllm_config = SimpleNamespace()
         scheduler._send_start_pull = lambda request_id, params, port: b"ACK"
         request = self._request(
             {
@@ -637,7 +697,6 @@ class TestGetNumNewMatchedTokens:
         scheduler.use_sparse = False
         scheduler.tp_size = 2
         scheduler.kv_cache_groups = []
-        scheduler.vllm_config = SimpleNamespace()
         scheduler._send_start_pull = lambda request_id, params, port: d2rh.STAGING_FULL
         request = self._request(
             {
@@ -716,6 +775,7 @@ class TestUpdateStateAfterAlloc:
         scheduler.listeningthread = SimpleNamespace(
             ready_lock=threading.Lock(),
             ready_request={"req1"},
+            failed_requests=set(),
             ready_count={"req1": 3},
         )
         request = SimpleNamespace(request_id="req1")
@@ -870,3 +930,95 @@ class TestRegisterKvCaches:
         assert kwargs["handshake_port"] == 30007
         assert kwargs["engine_id"] == "engine"
         assert worker.xfer_handshake_metadata is mock_metadata.return_value
+
+
+@pytest.mark.parametrize(("producer_k", "local_hit"), [(1, 0), (2, 0), (2, 4)])
+@pytest.mark.parametrize("source", ["decode", "prefill"])
+def test_window_checked_before_host_staging(producer_k, local_hit, source):
+    s = _lookahead_scheduler()
+    s._decode_tp_size = 1
+    s.host_cache_hash_source = source
+    s.all_requests = set()
+    s.listeningthread = SimpleNamespace(ready_lock=threading.Lock(), ready_request=set(), failed_requests=set())
+    s._build_start_pull_params = lambda rid, params, rank: params.copy()
+    sent = []
+
+    def ack(rid, params, port):
+        sent.append(params)
+        s.listeningthread.ready_request.add(rid)
+        return b"ACK"
+
+    s._send_start_pull = ack
+    params = {
+        "do_remote_prefill": True,
+        "remote_hash_lookahead": producer_k,
+        "remote_block_ids": ([7, 8],),
+        "last_token_id": 5,
+        "d2rh_block_hashes": (["a", None],),
+    }
+    req = SimpleNamespace(
+        request_id="r",
+        prompt_token_ids=[1, 2, 3, 4, 5],
+        block_hashes=[b"A", b"B"],
+        kv_transfer_params=params,
+        prompt_embeds=None,
+        mm_features=None,
+    )
+    with patch.object(d2rh, "get_d2rh_zmq_port", return_value=38100):
+        result = s.get_num_new_matched_tokens(req, local_hit)
+        assert s.get_num_new_matched_tokens(req, 0) == result
+    assert len(sent) == 1
+    cacheable = any(key for call in sent for group in call["d2rh_block_hashes"] for key in group)
+
+    if producer_k == 1:
+        assert result == (4, True) and cacheable
+    else:
+        assert result == (0, False)
+        assert not cacheable and not sent[0]["remote_block_ids"]
+
+
+def test_release_only_pull_acknowledges_each_producer_without_copy():
+    sender = object.__new__(d2rh.D2RHThread)
+    sender.remote_local_block_map = {"remote-req": {}, "req": {}}
+    sender.log_full_block_map = False
+    meta = TestKVCacheRecvingThreadHop2._req_meta(remote_block_ids=())
+    meta.update(
+        remote_port=30000,
+        remote_handshake_ports=[30000, 30001],
+        remote_multi_nodes_meta_mapping={"1": {"host": "second"}},
+        group_pulls_by_port=[[], []],
+        local_block_ids=[],
+    )
+    sender.cpu_kvcache_manager = d2rh.D2RHCPUCacheManager(4)
+    sender.send_pull_done = MagicMock()
+    with patch.object(sender, "_send_done_recv_signal", side_effect=[TimeoutError(), None]) as done:
+        sender._handle_request(meta)
+        sender.send_pull_done.assert_called_once_with("req")
+        assert done.call_count == 2
+        done.assert_any_call("remote-req", "p-host", 30000, None)
+        done.assert_any_call("remote-req", "second", 30001, None)
+    receiver = TestKVCacheRecvingThreadHop2._thread(sender.remote_local_block_map)
+    with patch.object(receiver, "_transfer_staged_kv_cache_all_groups") as transfer:
+        receiver._transfer_kv_cache_all_groups(meta)
+        transfer.assert_not_called()
+
+
+def test_lookahead_host_keys_exclude_private_state_and_respect_replicated_dcp():
+    scheduler = _lookahead_scheduler(128, dcp=2, cacheable=(False, True, True), sharded=(False, False, True))
+    keys = scheduler._d2rh_lookahead_hashes(SimpleNamespace(block_hashes=[b"h"]), ([1], [2], [3]), 129)
+    assert keys[0] == [None]
+    assert keys[1][0] is not None
+    assert keys[2] == [None]
+
+
+def test_release_timeout_discards_unfinished_req_socket():
+    sender = object.__new__(d2rh.D2RHThread)
+    sock = MagicMock()
+    sender._get_remote_socket = MagicMock(return_value=sock)
+    sender._return_remote_socket = MagicMock()
+    sender._recv_from_socket = MagicMock(side_effect=TimeoutError())
+    sender.encoder = d2rh.msgspec.msgpack.Encoder()
+    with patch.object(d2rh, "ensure_zmq_send"), pytest.raises(TimeoutError):
+        sender._send_done_recv_signal("req", "127.0.0.1", 1234)
+    sock.close.assert_called_once_with(linger=0)
+    sender._return_remote_socket.assert_not_called()

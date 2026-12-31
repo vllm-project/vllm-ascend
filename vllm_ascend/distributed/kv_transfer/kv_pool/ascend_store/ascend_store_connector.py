@@ -34,6 +34,7 @@ from vllm.v1.request import Request
 
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
+    backend_map,
     get_backend_class,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
@@ -180,11 +181,9 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def supports_lookahead_block_hashes(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        extra_config = kv_transfer_config.kv_connector_extra_config
-        return extra_config.get("backend", "mooncake").lower() in {
-            "memcache",
-            "mooncake",
-        } and not extra_config.get("use_layerwise", False)
+        # Bulk and layerwise use the same Core hashes and proof window.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return str(extra_config.get("backend", "mooncake")).lower() in backend_map
 
     @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:

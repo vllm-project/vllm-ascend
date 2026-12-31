@@ -103,6 +103,8 @@ def test_tp1_nhd_handshake_preserves_kvpp_layer_union():
 
 def make_pull_scheduler(*, scheduler_cls=MooncakePullConnectorScheduler) -> MooncakePullConnectorScheduler:
     scheduler = scheduler_cls.__new__(scheduler_cls)
+    scheduler.kv_cache_config = SimpleNamespace(hash_block_size=16)
+    scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
@@ -768,6 +770,7 @@ def make_checkpoint_producer():
     scheduler = make_pull_scheduler()
     scheduler.ascend_config.gdn_internal_prefill_checkpoints = True
     scheduler.vllm_config = SimpleNamespace(
+        num_hash_lookahead_tokens=1,
         cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_cache_retention_interval=0),
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1, decode_context_parallel_size=1, use_ubatching=False
@@ -818,6 +821,7 @@ def test_checkpoint_producer_exposes_only_terminal_state(prompt_len, speculative
 
     assert delay_free and params is not None
     assert params["remote_num_prompt_tokens"] == prompt_len
+    assert params["remote_hash_lookahead"] == 1
     assert params["remote_block_ids"] == (attention, [42], [52])
     scheduler._sending_thread.add_delayed_request.assert_called_once_with(request.request_id)
 
@@ -845,6 +849,7 @@ def test_checkpoint_producer_uses_prompt_embed_length() -> None:
 
     assert delay_free and params is not None
     assert params["remote_num_prompt_tokens"] == prompt_len
+    assert params["remote_hash_lookahead"] == 1
 
 
 @pytest.mark.parametrize(

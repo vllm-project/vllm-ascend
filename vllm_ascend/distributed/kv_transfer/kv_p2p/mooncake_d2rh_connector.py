@@ -66,7 +66,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_connector import (
     group_concurrent_contiguous as base_group_concurrent_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
-from vllm_ascend.distributed.kv_transfer.utils.utils import RegisterRegions, validate_register_region_count
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    RegisterRegions,
+    match_remote_prefix,
+    validate_register_region_count,
+)
 from vllm_ascend.utils import enable_sfa_dcp_replicated_indexer, refresh_block_size
 
 # isort: off
@@ -79,6 +83,7 @@ GET_META_MSG = b"get_meta_msg"
 DONE_RECVING_MSG = b"done_recving_msg"
 READY_SCHEDULER = b"ready_scheduler"
 STAGING_FULL = b"staging_full"
+STAGING_FAILED = b"staging_failed"
 START_PULL = b"START_PULL"
 
 # Ascend D2H registration requires 2 MiB-aligned host ranges so UBMem can use
@@ -202,6 +207,7 @@ class HostListeningThread(threading.Thread):
 
         self.task_tracker = KVCacheTaskTracker()
         self.ready_request: set[str] = set()
+        self.failed_requests: set[str] = set()
         self.ready_lock = threading.Lock()
         self.host_ip = get_ip()
         self.encoder = msgspec.msgpack.Encoder()
@@ -252,10 +258,12 @@ class HostListeningThread(threading.Thread):
                     continue
 
                 msg = decoder.decode(payload[0])
-                if msg[0] == READY_SCHEDULER:
+                if msg[0] in (READY_SCHEDULER, STAGING_FAILED):
                     logger.debug("Got READY_SCHEDULER for request %s", msg[1])
                     request_id = msg[1]
                     with self.ready_lock:
+                        if msg[0] == STAGING_FAILED:
+                            self.failed_requests.add(request_id)
                         self.ready_count[request_id] += 1
                         if self.ready_count[request_id] >= self.decode_tp_size:
                             self.ready_request.add(request_id)
@@ -719,6 +727,10 @@ class D2RHCPUCacheManager:
             )
 
 
+class _PageScaleMismatch(ValueError):
+    """Hop 2 cannot address a staging page using a different producer scale."""
+
+
 class D2RHThread(threading.Thread):
     def __init__(
         self,
@@ -832,6 +844,12 @@ class D2RHThread(threading.Thread):
         queue_ms = (started_at - req_meta.get("d2rh_enqueued_at", started_at)) * 1000
         try:
             self._handle_request(req_meta)
+        except _PageScaleMismatch as exc:
+            # Preflight failed before any READ or producer release. Let all
+            # ranks drain before the scheduler falls back to local compute.
+            logger.error("D2RH handoff rejected: %s", exc)
+            self._release_producers(req_meta)
+            self.send_pull_done(req_meta["request_id"], failed=True)
         except Exception as e:
             logger.exception("D2RH request processing failed: %s", e)
         finally:
@@ -972,6 +990,24 @@ class D2RHThread(threading.Thread):
                 self.cpu_kvcache_manager.free_block_map(block_map)
             raise
 
+    def _release_producers(self, req_meta: dict[str, Any]) -> None:
+        # A missing producer ACK must not prevent other peers from releasing
+        # their pages or leave D waiting forever for a no-transfer request.
+        for port in req_meta["remote_handshake_ports"]:
+            try:
+                host, _ = resolve_remote_host_for_handshake_port(
+                    req_meta["remote_port"],
+                    port,
+                    req_meta["remote_host"],
+                    req_meta["remote_engine_id"],
+                    req_meta.get("remote_multi_nodes_meta_mapping"),
+                )
+                self._send_done_recv_signal(
+                    req_meta["remote_request_id"], host, port, req_meta.get("remote_port_send_num")
+                )
+            except Exception:
+                logger.exception("D2RH release failed for request %s at port %s", req_meta["request_id"], port)
+
     def _get_hop1_layer_pairs(
         self,
         group_spec: dict[str, Any],
@@ -1022,6 +1058,7 @@ class D2RHThread(threading.Thread):
             logger.debug("[D2RH Thread] block_map entries=%d", len(block_map))
 
         if not any(remote_block_ids):
+            self._release_producers(req_meta)
             return
 
         # Validate the complete PP plan before any transfer/producer release.
@@ -1052,7 +1089,7 @@ class D2RHThread(threading.Thread):
                 spec, indices = self.kv_group2layeridx[group_id]
                 pairs = self._get_hop1_layer_pairs(spec, indices, remote_names)
                 for local_idx, remote_idx in pairs:
-                    resolve_group_cache_slot_pairs(
+                    slots = resolve_group_cache_slot_pairs(
                         spec,
                         indices,
                         local_idx,
@@ -1060,6 +1097,15 @@ class D2RHThread(threading.Thread):
                         len(self.cpu_kv_caches_base_addr[local_idx]),
                         len(self.kv_caches_base_addr[engine_id][handshake_port][remote_idx]),
                     )
+                    # Hop 1 maps logical pages one-to-one. Validate every
+                    # stage before a cache hit or an early PP write can hide a mismatch.
+                    for local_slot, remote_slot in slots:
+                        local_scale = self.cpu_block_size_scale[local_idx][local_slot]
+                        remote_scale = self.remote_block_size_scale[engine_id][handshake_port][remote_idx][remote_slot]
+                        if remote_scale != local_scale:
+                            raise _PageScaleMismatch(
+                                f"group {group_id} P scale {remote_scale} differs from host scale {local_scale}"
+                            )
                 port_pairs[group_id] = pairs
                 covered_layers[group_id, offset].update(idx for idx, _ in pairs)
         for (group_id, offset), covered in covered_layers.items():
@@ -1267,16 +1313,21 @@ class D2RHThread(threading.Thread):
             resp = self._recv_from_socket(sock, remote_path)
             if resp != b"ACK":
                 raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
-        finally:
+        except Exception:
+            # A timed-out REQ still expects a reply and cannot serve the next request.
             if sock is not None:
-                self._return_remote_socket(sock, remote_host, remote_handshake_port)
+                sock.close(linger=0)
+            raise
+        else:
+            self._return_remote_socket(sock, remote_host, remote_handshake_port)
 
-    def send_pull_done(self, request_id: str) -> None:
+    def send_pull_done(self, request_id: str, *, failed: bool = False) -> None:
         sock: zmq.Socket | None = None  # type: ignore[name-defined]
         try:
             sock = self._get_remote_socket(self.host_ip, self.scheduler_ready_port)
             scheduler_path = f"{self.host_ip}:{self.scheduler_ready_port}"
-            ensure_zmq_send(sock, self.encoder.encode((READY_SCHEDULER, request_id)), scheduler_path)
+            status = STAGING_FAILED if failed else READY_SCHEDULER
+            ensure_zmq_send(sock, self.encoder.encode((status, request_id)), scheduler_path)
             resp = self._recv_from_socket(sock, scheduler_path)
             if resp != b"ACK":
                 raise RuntimeError(f"Failed to receive ACK, resp: {resp.decode('utf-8')}")
@@ -1341,16 +1392,35 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
             self.vllm_config.kv_transfer_config.get_from_extra_config("d2rh_log_full_block_map", True)
         )
         self.cpu_host = get_ip()
+        self._host_page_scales = self._get_host_page_scales(self.kv_group2layeridx, cpu_block_size_scale)
         self.kv_caches_base_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_kv_caches_base_addr
         self.remote_te_port[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_te_rpc_port
         self.remote_block_size_scale[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_size_scale
         self.remote_block_stride_per_addr[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = cpu_block_stride_per_addr
         self.remote_kv_group2layeridx[CPU_STAGING_ENGINE_ID][CPU_STAGING_HANDSHAKE_PORT] = self.kv_group2layeridx
 
+    @staticmethod
+    def _get_host_page_scales(
+        groups: dict[int, tuple[dict[str, Any], list[int]]], scales: list[list[int]]
+    ) -> dict[int, int]:
+        # Mirror V1's _get_kernel_block_ids. Mamba and circular groups keep
+        # physical IDs even when their underlying tensors have multiple slots.
+        return {
+            group_id: scales[layers[0]][0]
+            for group_id, (spec, layers) in groups.items()
+            if layers and spec["kv_cache_spec_type"] != "MambaSpec" and not spec.get("is_circular", False)
+        }
+
     def _transfer_kv_cache_all_groups(self, req_meta: dict[str, Any]) -> None:
         request_id = req_meta["request_id"]
         remote_request_id = req_meta["remote_request_id"]
         block_map = self.remote_local_block_map.get(remote_request_id) or self.remote_local_block_map.get(request_id)
+        if (
+            "local_block_ids" in req_meta
+            and not any(req_meta["local_block_ids"])
+            and not any(req_meta.get("local_block_ids_replicate_k", ()))
+        ):
+            return
         if block_map is None:
             raise RuntimeError(f"CPU staging block map missing for request {remote_request_id}.")
         if self.log_full_block_map:
@@ -1366,18 +1436,21 @@ class KVCacheRecvingThread(BaseKVCacheRecvingThread):
         cpu_remote_block_ids_groups: list[list[int]] = []
         for group_id, group_block_ids in enumerate(remote_block_ids):
             group_remote_tp_offset = offset_by_group.get(group_id, 0)
+            scale = self._host_page_scales.get(group_id, 1)
             mapped_group_block_ids: list[int] = []
-            for block_id in group_block_ids:
+            for kernel_id in group_block_ids:
+                block_id, offset = divmod(kernel_id, scale)
                 key_with_offset = (group_id, block_id, group_remote_tp_offset)
                 key_legacy = (group_id, block_id)
                 if key_with_offset in block_map:
-                    mapped_group_block_ids.append(block_map[key_with_offset])
+                    host_page = block_map[key_with_offset]
                 elif key_legacy in block_map:
-                    mapped_group_block_ids.append(block_map[key_legacy])
+                    host_page = block_map[key_legacy]
                 else:
                     raise RuntimeError(
                         f"CPU staging block map missing key {(group_id, block_id)} for request {remote_request_id}."
                     )
+                mapped_group_block_ids.append(host_page * scale + offset)
             cpu_remote_block_ids_groups.append(mapped_group_block_ids)
         cpu_remote_block_ids: BlockIds = tuple(cpu_remote_block_ids_groups)
         cpu_req_meta = dict(req_meta)
@@ -1808,6 +1881,36 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             )
         return super()._get_group_transfer_info(group)
 
+    def _d2rh_lookahead_hashes(
+        self, request: "Request", remote_block_ids: BlockIds, prefill_tokens: int
+    ) -> tuple[list[str | None], ...]:
+        """Use the same proven Core endpoints on P and D, including salt and side inputs.
+
+        Staging is still possible without an identity. Never fall back to a
+        token-only digest for unproven, private, or holey sliding-window pages.
+        """
+        size = self.kv_cache_config.hash_block_size
+        assert size is not None
+        limit = prefill_tokens - self.vllm_config.num_hash_lookahead_tokens
+        result: list[list[str | None]] = []
+        for gid, (ids, info) in enumerate(zip(remote_block_ids, self.group_transfer_info)):
+            keys: list[str | None] = [None] * len(ids)
+            # Circular state is request-tail data even if the first page
+            # shares an endpoint with another request.
+            if self.kv_cache_groups[gid].prefix_cacheable and not info.is_state_group and not info.blocks_per_window:
+                span = info.tokens_per_block * self.pcp_size * (self.dcp_size if info.dcp_sharded else 1)
+                for i in range(len(ids)):
+                    end = (i + 1) * span
+                    index = end // size - 1
+                    if end > limit or index >= len(request.block_hashes):
+                        break
+                    if end % size == 0:
+                        digest = hashlib.sha256(b"d2rh-lookahead-v1" + struct.pack(">IQ", gid, end))
+                        digest.update(bytes(request.block_hashes[index]))
+                        keys[i] = digest.hexdigest()
+            result.append(keys)
+        return tuple(result)
+
     def _d2rh_prefix_fingerprint(self, request: "Request", end_token: int) -> bytes:
         """Stable-within-engine fingerprint for KV content through end_token.
 
@@ -1835,6 +1938,8 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
     ) -> tuple[list[str | None], ...]:
         """Build hashes aligned exactly with request_finished remote blocks."""
         prompt_len = len(request.prompt_token_ids or [])
+        if self.vllm_config.num_hash_lookahead_tokens:
+            return self._d2rh_lookahead_hashes(request, remote_block_ids, prompt_len)
         cp_size = max(1, self.pcp_size * self.dcp_size)
         result: list[list[str | None]] = []
         for group_id, (blocks, group_info) in enumerate(zip(block_ids, self.group_transfer_info)):
@@ -1934,6 +2039,9 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
         response. The chained digest preserves correctness: a block can only
         hit when every token through that block endpoint is identical.
         """
+        if self.vllm_config.num_hash_lookahead_tokens:
+            prefill_tokens = self._state_prefill_token_count(len(request.prompt_token_ids or []))
+            return self._d2rh_lookahead_hashes(request, remote_block_ids, prefill_tokens)
         endpoint_hashes = self._d2rh_get_decode_endpoint_hashes(request, remote_block_ids)
         if endpoint_hashes is not None:
             return endpoint_hashes
@@ -2161,6 +2269,16 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             # START_PULL serializes a copy of params. Publish the D-local
             # prefix hit before that message is built and sent.
             params["num_computed_tokens"] = num_computed_tokens
+            actual = self._state_prefill_token_count(len(request.prompt_token_ids or []))
+            count, _ = match_remote_prefix(request, actual, num_computed_tokens, self.kv_cache_config, self.vllm_config)
+            # A delayed retry must not turn a release-only pull into a hit.
+            # A previously staged suffix cannot fill a newly evicted prefix.
+            # P may have released its source blocks already, so replay locally.
+            staged_start = params.get("_d2rh_staged_start", 0)
+            release_only = not count or params.get("_d2rh_release_only", False) or num_computed_tokens < staged_start
+            if release_only:
+                params["_d2rh_release_only"] = True
+                count = 0
             if request.request_id not in self.all_requests:
                 block_hashes = request.block_hashes
                 first_hash = bytes(block_hashes[0]).hex()[:16] if block_hashes else "none"
@@ -2176,7 +2294,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                 )
                 got_staging_full = False
                 decode_block_hashes = None
-                if self.host_cache_hash_source == "decode":
+                if not release_only and self.host_cache_hash_source == "decode":
                     decode_block_hashes = self._d2rh_get_decode_block_hashes(
                         request,
                         tuple(params.get("remote_block_ids") or ()),
@@ -2184,7 +2302,10 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                 for decode_tp_rank in range(self._decode_tp_size):
                     d2rh_port = get_d2rh_zmq_port(self.vllm_config, decode_tp_rank)
                     pull_params = self._build_start_pull_params(request.request_id, params, decode_tp_rank)
-                    if decode_block_hashes is not None:
+                    if release_only:
+                        pull_params["remote_block_ids"] = ()
+                        pull_params["d2rh_block_hashes"] = ()
+                    elif decode_block_hashes is not None:
                         pull_params["d2rh_block_hashes"] = decode_block_hashes
                     resp = self._send_start_pull(request.request_id, pull_params, d2rh_port)
                     if resp == STAGING_FULL:
@@ -2197,15 +2318,15 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
                         self.all_requests.discard(request.request_id)
                         self.listeningthread.ready_count.pop(request.request_id, None)
                     return None, False  # type: ignore[return-value]
+                params["_d2rh_staged_start"] = num_computed_tokens
                 self.all_requests.add(request.request_id)
 
             with self.listeningthread.ready_lock:
                 if request.request_id not in self.listeningthread.ready_request:
                     return None, False  # type: ignore[return-value]
-                token_ids = request.prompt_token_ids or []
-                actual = self._state_prefill_token_count(len(token_ids))
-                params["num_computed_tokens"] = num_computed_tokens
-                count = max(actual - num_computed_tokens, 0)
+                if request.request_id in self.listeningthread.failed_requests:
+                    params["_d2rh_release_only"] = True
+                    return 0, False
                 return count, count > 0
 
         if params is not None and params.get("do_remote_decode") and self.need_truncate:
@@ -2217,6 +2338,7 @@ class MooncakeConnectorScheduler(BaseMooncakeConnectorScheduler):
             with self.listeningthread.ready_lock:
                 self.all_requests.discard(request.request_id)
                 self.listeningthread.ready_request.discard(request.request_id)
+                self.listeningthread.failed_requests.discard(request.request_id)
                 self.listeningthread.ready_count.pop(request.request_id, None)
         super().update_state_after_alloc(request, blocks, num_external_tokens)
 
@@ -2564,6 +2686,7 @@ class MooncakeD2RHConnectorV1(BaseMooncakeConnector):
     ):
         assert vllm_config.kv_transfer_config is not None
         self._kv_transfer_config = vllm_config.kv_transfer_config
+        self._kv_cache_config = kv_cache_config
         self.engine_id = self._kv_transfer_config.engine_id
         self._connector_metadata = MooncakeConnectorMetadata()
         self.connector_scheduler: MooncakeConnectorScheduler | None

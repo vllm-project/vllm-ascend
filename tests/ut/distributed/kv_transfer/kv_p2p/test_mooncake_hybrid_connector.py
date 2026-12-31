@@ -66,22 +66,32 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
         thread.peer_request_queues_lock = threading.Lock()
         thread.request_task_counts = defaultdict(int)
         thread.finished_request_markers = set()
+        thread.failed_recv_requests = set()
         thread.request_task_counts_lock = threading.Lock()
         return thread
 
-    def test_group_transfer_and_completion(self):
+    def _make_receiver(self):
         thread = self._make_thread()
         self.addCleanup(thread.executor.shutdown, wait=True)
         thread.use_hybrid = True
-        thread.tp_rank = 0
-        thread._prefill_pp_size = 1
-        thread.hma_group_size = 2
-        thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
         thread.task_tracker = KVCacheTaskTracker()
         thread.request_queue = queue.Queue()
         thread.proc_not_transfer_request = {}
         thread.proc_not_transfer_request_lock = threading.Lock()
         thread.side_channel_port = thread.local_handshake_port = 32000
+        thread._send_done_recv_signal = MagicMock()
+        worker = object.__new__(MooncakeConnectorWorker)
+        worker.kv_role = "kv_consumer"
+        worker.tp_rank = 0
+        worker.kv_recv_thread = thread
+        return thread, worker
+
+    def test_group_transfer_and_completion(self):
+        thread, worker = self._make_receiver()
+        thread.tp_rank = 0
+        thread._prefill_pp_size = 1
+        thread.hma_group_size = 2
+        thread.kv_cache_specs = [MagicMock(), MagicMock(spec=MambaSpec)]
         thread.local_engine_id = "decode"
         thread.remote_metadata_lock = threading.Lock()
         thread.kv_caches_base_addr = {
@@ -89,26 +99,28 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
             "prefill": {31002: [0x4000, 0x5000, 0x6000]},
         }
         thread.remote_te_port = {"prefill": {31002: 7777}}
+        thread.remote_block_lens = {"prefill": {31002: [16, 8, 32]}}
+        thread.remote_block_strides = {"prefill": {31002: [48, 32, 96]}}
         # Two buffers share the first group's blocks; the state group has its own stride.
         thread.addr_group_idx = [[0], [0], [1]]
         thread.block_len_per_addr = [16, 8, 32]
         thread.block_stride_per_addr = [32, 16, 64]
         thread.engine = MagicMock()
-        thread._send_done_recv_signal = MagicMock()
 
-        for outcome in ("success", "empty", "failure"):
+        for outcome in ("success", "empty", "failure", "geometry"):
             with self.subTest(outcome=outcome):
                 request_id = f"decode-{outcome}"
                 remote_request_id = f"prefill-{outcome}"
                 thread.engine.reset_mock()
+                thread.remote_block_lens["prefill"][31002][0] = 17 if outcome == "geometry" else 16
                 thread.engine.batch_transfer_sync_read.return_value = -1 if outcome == "failure" else 0
                 thread._send_done_recv_signal.reset_mock()
                 thread.task_tracker.add_req_to_process(request_id)
                 thread.add_request(
                     request_id=request_id,
                     remote_request_id=remote_request_id,
-                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4]),
-                    remote_block_ids=([1, 2], [3]),
+                    local_block_ids=([], []) if outcome == "empty" else ([2, 3], [4, 5]),
+                    remote_block_ids=([1, 2], [0, 3]),
                     remote_engine_id="prefill",
                     remote_host="192.0.2.1",
                     remote_handshake_port=31002,
@@ -122,24 +134,59 @@ class TestHybridKVCacheRecvingThreadDispatch(unittest.TestCase):
                     "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"
                 ) as log_exception:
                     thread._handle_request(req_meta)
-                self.assertEqual(log_exception.call_count, int(outcome == "failure"))
-                if outcome == "empty":
+                failed = outcome in ("failure", "geometry")
+                self.assertEqual(log_exception.call_count, int(failed))
+                if outcome in ("empty", "geometry"):
                     thread.engine.batch_transfer_sync_read.assert_not_called()
                 else:
                     thread.engine.batch_transfer_sync_read.assert_called_once_with(
                         "192.0.2.1:7777",
-                        [0x1040, 0x2020, 0x3100],
-                        [0x4020, 0x5010, 0x60C0],
-                        [32, 16, 32],
+                        [0x1040, 0x1060, 0x2020, 0x2030, 0x3100],
+                        [0x4030, 0x4060, 0x5020, 0x5040, 0x6120],
+                        [16, 16, 8, 8, 32],
                     )
                 thread._send_done_recv_signal.assert_called_once_with(remote_request_id, "192.0.2.1", 31002, {})
-                self.assertEqual(thread.get_and_clear_finished_requests(), {request_id})
-                self.assertEqual(thread.get_and_clear_finished_requests(), set())
+                facade = object.__new__(MooncakeConnector)
+                facade.connector_worker = worker
+                result = facade.get_transfer_results(set())
+                self.assertEqual(result.finished_recving, {request_id})
+                self.assertEqual(result.failed_recving, {request_id} if failed else set())
+                self.assertFalse(facade.get_transfer_results(set()).failed_recving)
+                self.assertFalse(thread.get_and_clear_finished_requests())
                 self.assertFalse(thread.task_tracker.reqs_to_process)
                 self.assertFalse(thread.request_task_counts)
                 self.assertFalse(thread.finished_request_markers)
                 self.assertFalse(thread.proc_not_transfer_request)
                 self.assertEqual(thread.request_queue.unfinished_tasks, 0)
+
+    def test_pp_receive_failure_is_reported_once_after_all_shards(self):
+        thread, worker = self._make_receiver()
+        for failed_port in (10, 11):
+            for order in ((10, 11), (11, 10)):
+                rid = f"{failed_port}-{order}"
+                thread.task_tracker.add_req_to_process(rid)
+                tasks = {}
+                for port in (10, 11):
+                    thread.add_request(
+                        rid, "producer", ([1],), ([2],), "p", "host", port, 0, 1, all_task_done=port == 11
+                    )
+                    tasks[port] = thread.request_queue.get_nowait()
+                    thread._mark_request_task_submitted(tasks[port])
+                with (
+                    patch.object(thread, "_transfer_kv_cache_all_groups") as transfer,
+                    patch("vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector.logger.exception"),
+                ):
+                    for port in order:
+                        pending = worker.get_transfer_results()
+                        self.assertFalse(pending.failed_recving or pending.finished_recving)
+                        transfer.side_effect = ValueError("geometry") if port == failed_port else None
+                        thread._handle_request(tasks[port])
+                result = worker.get_transfer_results()
+                self.assertEqual(result.finished_recving, {rid})
+                self.assertEqual(result.failed_recving, {rid})
+                self.assertFalse(thread.failed_recv_requests)
+                self.assertEqual(thread._send_done_recv_signal.call_count, 2)
+                thread._send_done_recv_signal.reset_mock()
 
     def test_executor_workers_bind_kv_cache_device_before_handling_requests(self):
         expected_device_index = 5
@@ -354,6 +401,7 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
             "decode": {"tp_size": decode_tp_size, "dp_size": 1},
         }
         config = types.SimpleNamespace(
+            num_hash_lookahead_tokens=0,
             parallel_config=types.SimpleNamespace(
                 tensor_parallel_size=tp_size,
                 prefill_context_parallel_size=pcp_size,
@@ -537,6 +585,22 @@ class TestMooncakeHybridConnectorWorker(unittest.TestCase):
 
 
 class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
+    def test_mamba_interleaved_attention_and_aliased_state_ranges(self):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_hybrid_connector import _mamba_transfer_regions
+
+        pages = torch.empty((4, 24), dtype=torch.uint8)
+        interleaved = pages.view(12, 2, 4)
+        attention = (interleaved[:, 0], interleaved[:, 1])
+        state = (pages[:, :2], pages[:, 4:20])
+        caches = {"attention": attention, "linear_a": state, "linear_b": state}
+        groups = {"attention": 0, "linear_a": 1, "linear_b": 2}
+        base = pages.data_ptr()
+
+        self.assertEqual(
+            _mamba_transfer_regions(list(caches), caches, groups, num_blocks=4),
+            {(base, 24, 24): [0], (base, 2, 24): [1, 2], (base + 4, 16, 24): [1, 2]},
+        )
+
     def test_dense_registration_preserves_logical_views_and_registers_storage_once(self):
         alignment = 2 * 1024 * 1024
         num_blocks = 4
@@ -1157,6 +1221,7 @@ class TestMooncakeHybridConnectorRegistration(unittest.TestCase):
 class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
     def _make_scheduler(self):
         scheduler = object.__new__(MooncakeConnectorScheduler)
+        scheduler.vllm_config = types.SimpleNamespace(num_hash_lookahead_tokens=1)
         scheduler.use_hybrid = True
         scheduler.use_compress = True
         scheduler.num_swa_blocks = [0, 2]
@@ -1172,6 +1237,22 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
         scheduler.pcp_size = 1
         scheduler.multi_nodes_meta_mapping = {}
         return scheduler
+
+    def test_draft_hash_proof_fork_replays_from_local_checkpoint(self):
+        scheduler = MooncakeConnectorScheduler.__new__(MooncakeConnectorScheduler)
+        scheduler.need_truncate = True
+        scheduler.vllm_config = types.SimpleNamespace(num_hash_lookahead_tokens=1)
+        scheduler.kv_cache_config = types.SimpleNamespace(hash_block_size=128)
+        self.assertTrue(MooncakeConnector.supports_lookahead_block_hashes(MagicMock()))
+        for proof, expected in [(256, (128, True)), (257, (0, False))]:
+            request = types.SimpleNamespace(
+                request_id="fork",
+                prompt_token_ids=[*range(256), proof],
+                prompt_embeds=None,
+                kv_transfer_params={"do_remote_prefill": True, "last_token_id": 256},
+            )
+            self.assertEqual(scheduler.get_num_new_matched_tokens(request, 128), expected)
+            self.assertEqual(request.kv_transfer_params.get("_ascend_defer_mtp_tail_cache", False), proof != 256)
 
     def test_compute_transfer_block_ids_trims_swa_groups(self):
         scheduler = self._make_scheduler()
@@ -1212,6 +1293,7 @@ class TestMooncakeHybridConnectorScheduler(unittest.TestCase):
                 self.assertTrue(delay_free)
                 self.assertIsNotNone(params)
                 assert params is not None
+                self.assertEqual(params["remote_hash_lookahead"], 1)
                 self.assertEqual(params["remote_block_ids"], ([10, 11], [20], [33, 34]))
                 self.assertEqual(params["remote_pcp_size"], pcp_size)
                 self.assertEqual(params["remote_ptp_size"], scheduler.tp_size)

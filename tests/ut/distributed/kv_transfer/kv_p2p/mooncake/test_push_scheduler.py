@@ -748,3 +748,36 @@ def test_swa_destination_table_ends_before_replayed_token(scheduler, cp):
     # Window clipping preserves the boundary null page for the worker to skip.
     assert message["remote_block_ids"] == ((0, 108),)
     assert message["remote_num_computed_tokens"] + message["remote_num_external_tokens"] == 128
+
+
+def test_mixed_replay_batch_announces_every_child_and_only_receives_selected(scheduler):
+    scheduler.metaserver_client = Mock()
+    parent = {}
+    for i, accepted in enumerate((False, True)):
+        req = SimpleNamespace(
+            request_id=f"cmpl-batch-{i}-12345678",
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "num_computed_tokens": 0,
+                "metaserver": "http://proxy",
+                "_ascend_defer_mtp_tail_cache": not accepted,
+            },
+        )
+        scheduler.update_state_after_alloc(
+            req, SimpleNamespace(get_block_ids=lambda: ([1], [2])), 16 if accepted else 0
+        )
+        message = scheduler.metaserver_client.submit.call_args.args[2]
+        assert message["remote_num_external_tokens"] == (16 if accepted else 0)
+        parent[message["request_id"]] = message
+    assert scheduler.metaserver_client.submit.call_count == 2
+    assert list(scheduler._reqs_pending_recv) == ["cmpl-batch-1-12345678"]
+    scheduler.need_truncate = False
+    scheduler.kv_transfer_config.is_kv_producer = True
+    for i in (0, 1):
+        req = SimpleNamespace(
+            request_id=f"cmpl-batch-{i}-12345678",
+            kv_transfer_params={**parent["cmpl-batch-0"], "batch_kv_transfer_params": parent},
+        )
+        scheduler.on_new_request(req)
+        scheduler.update_state_after_alloc(req, SimpleNamespace(get_block_ids=lambda: ([1], [2])), 0)
+    assert list(scheduler._reqs_need_send_layerwise) == ["cmpl-batch-1-12345678"]

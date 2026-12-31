@@ -15,6 +15,8 @@ from vllm.logger import logger
 from vllm_ascend.distributed.parallel_state import get_p_tp_group
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 
@@ -24,6 +26,79 @@ REGISTER_MERGE_GAP_BYTES = 4096
 QOS_KEY = "comm_resource_config.qos"
 QOS_MAX = 7
 QOS_WARNING_THRESHOLD = 4
+
+
+def no_transfer_message(external_id: str) -> dict[str, Any]:
+    """Complete a proxy batch child without requesting any KV transfer."""
+    return dict(request_id=external_id, do_remote_prefill=False, do_remote_decode=False, remote_num_external_tokens=0)
+
+
+def match_remote_prefix(
+    request: "Request", prefill_tokens: int, local_tokens: int, cache: "KVCacheConfig", config: "VllmConfig"
+) -> tuple[int, bool]:
+    count = remote_prefix_tokens(
+        request, prefill_tokens, local_tokens, cache.hash_block_size, config.num_hash_lookahead_tokens
+    )
+    return count, count > 0
+
+
+def remote_prefix_tokens(
+    request: "Request",
+    prefill_tokens: int,
+    local_tokens: int,
+    hash_block_size: int | None,
+    lookahead: int,
+) -> int:
+    """Only import a draft page when its proof agrees with the Decode prompt."""
+    count = max(0, prefill_tokens - local_tokens)
+    if not count:
+        return 0
+
+    params = request.kv_transfer_params
+    if params is None:
+        return 0
+    # Older peers do not advertise the window. For them the proof check
+    # below still applies. Never import a known incompatible draft.
+    remote = params.get("remote_hash_lookahead", lookahead)
+    if type(remote) is not int or remote != lookahead:
+        params["_ascend_defer_mtp_tail_cache"] = True
+        return 0
+    if not lookahead:
+        return count
+    # P may have left the final prompt token for D. In that case the last
+    # draft position used P's sample, not necessarily D's actual token.
+    tokens = request.prompt_token_ids
+    prompt_len = len(tokens) if tokens is not None else request.num_prompt_tokens
+    if prefill_tokens == prompt_len and lookahead == 1:
+        return count  # D will overwrite the final position itself.
+    if not hash_block_size:
+        params["_ascend_defer_mtp_tail_cache"] = True
+        return 0
+    end = min(prefill_tokens, prompt_len - 1)
+    boundary = end // hash_block_size * hash_block_size
+    if (
+        lookahead == 1
+        and tokens is not None
+        and prefill_tokens < prompt_len
+        and request.prompt_embeds is None
+        and not getattr(request, "mm_features", None)
+        and params.get("last_token_id") == tokens[prefill_tokens]
+    ):
+        return count
+
+    if boundary <= local_tokens or boundary + lookahead <= prefill_tokens:
+        # No current hash covers the unproven draft. D may complete this
+        # page during generation, but the imported draft stays private.
+        proven = max(0, prefill_tokens - lookahead)
+        limit = max(local_tokens, proven // hash_block_size * hash_block_size)
+        previous = params.get("_ascend_mtp_cache_limit")
+        params["_ascend_mtp_cache_limit"] = limit if previous is None else min(previous, limit)
+        return count
+
+    # The final recurrent state cannot rewind to an earlier checkpoint.
+    # Let D replay from its verified local prefix (or a matching pool hit).
+    params["_ascend_defer_mtp_tail_cache"] = True
+    return 0
 
 
 def truncate_block_hashes_fallback(request: "Request", hash_block_size: int, num_hash_lookahead_tokens: int) -> None:
