@@ -403,11 +403,184 @@ def test_cpu_spec_uses_v027_blocks_per_chunk(
     assert "mmap_region" not in captured
 
 
-def test_only_tiering_spec_overrides_shared_region_capability() -> None:
+def test_shared_region_capability_gating() -> None:
     tiering_spec = npu_mod.NPUTieringOffloadingSpec.__new__(npu_mod.NPUTieringOffloadingSpec)
-
-    assert "_uses_shared_region" not in npu_mod.NPUOffloadingSpec.__dict__
     assert tiering_spec._uses_shared_region()
+
+    cpu_spec = npu_mod.NPUOffloadingSpec.__new__(npu_mod.NPUOffloadingSpec)
+    cpu_spec.config = SimpleNamespace(replicated_layout=True)
+    cpu_spec.extra_config = {}
+    assert not cpu_spec._uses_shared_region()
+
+    cpu_spec.extra_config = {"pin_shared_mmap": False}
+    assert not cpu_spec._uses_shared_region()
+
+    cpu_spec.extra_config = {"pin_shared_mmap": True}
+    assert cpu_spec._uses_shared_region()
+
+    cpu_spec.config = SimpleNamespace(replicated_layout=False)
+    assert not cpu_spec._uses_shared_region()
+
+
+def test_cpu_spec_replicated_layout_single_copy_budget_and_config_validation() -> None:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import validate_extra_config
+    from vllm.v1.kv_offload.config import (
+        OffloadingCacheConfig,
+        OffloadingConfig,
+        OffloadingGroupConfig,
+        OffloadingModelConfig,
+        OffloadingParallelConfig,
+    )
+
+    page_size = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+
+    def _make_mla_config(extra_config: dict[str, Any], *, replicated: bool) -> OffloadingConfig:
+        return OffloadingConfig(
+            groups=(
+                OffloadingGroupConfig(
+                    tokens_per_block=16,
+                    layer_names=("model.layers.0.self_attn",),
+                    group_id=0,
+                ),
+            ),
+            worker_kv_bytes_per_block=page_size,
+            enable_kv_cache_events=False,
+            extra_config=extra_config,
+            engine_id="mla-tp8",
+            model=OffloadingModelConfig(name="deepseek-mla", dtype="bfloat16"),
+            cache=OffloadingCacheConfig(tokens_per_hash=16, blocks_per_chunk=1),
+            parallel=OffloadingParallelConfig(
+                rank=0,
+                world_size=8,
+                local_world_size=8,
+                tp_size=8,
+                pp_size=1,
+                pcp_size=1,
+                dcp_size=1,
+                data_parallel_index=0,
+                data_parallel_size=1,
+                data_parallel_rank_local=None,
+                is_parallelism_agnostic=False,
+            ),
+            replicated_layout=replicated,
+        )
+
+    budget = 16 * page_size
+    opt_in_extra = {
+        "spec_name": "NPUOffloadingSpec",
+        "spec_module_path": "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu",
+        "cpu_bytes_to_use": budget,
+        "pin_shared_mmap": True,
+    }
+    opt_in_cfg = _make_mla_config(opt_in_extra, replicated=True)
+    validate_extra_config(opt_in_cfg)
+    with pytest.raises(ValueError, match="pin_shared_typo"):
+        validate_extra_config(_make_mla_config({**opt_in_extra, "pin_shared_typo": True}, replicated=True))
+
+    replicated_spec = npu_mod.NPUOffloadingSpec(opt_in_cfg)
+    default_spec = npu_mod.NPUOffloadingSpec(_make_mla_config({"cpu_bytes_to_use": budget}, replicated=True))
+    non_replicated_spec = npu_mod.NPUOffloadingSpec(_make_mla_config(opt_in_extra, replicated=False))
+
+    assert replicated_spec.replicated_layout is True
+    assert replicated_spec.num_chunks == 16
+    assert default_spec.replicated_layout is False
+    assert default_spec.num_chunks == 2
+    assert non_replicated_spec.replicated_layout is False
+    assert non_replicated_spec.num_chunks == 2
+
+
+@pytest.mark.parametrize(
+    ("world_size", "local_world_size", "worker_rank", "expected_shard", "expected_unlink_owner"),
+    [
+        (8, 8, 0, (0, 8), True),
+        (8, 8, 5, (5, 8), False),
+        (8, 4, 4, (0, 4), True),
+        (8, 4, 6, (2, 4), False),
+        (1, 1, 0, None, True),
+    ],
+)
+def test_cpu_spec_replicated_create_worker_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    world_size: int,
+    local_world_size: int,
+    worker_rank: int,
+    expected_shard: tuple[int, int] | None,
+    expected_unlink_owner: bool,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeRegion:
+        def __init__(self, **kwargs):
+            inspect.signature(SharedOffloadRegion.__init__).bind(self, **kwargs)
+            captured.update(kwargs)
+            captured["region"] = self
+
+    sentinel_worker = object()
+
+    def fake_worker(**kwargs):
+        captured["worker_kwargs"] = kwargs
+        return sentinel_worker
+
+    monkeypatch.setattr(npu_mod, "SharedOffloadRegion", FakeRegion)
+    monkeypatch.setattr(npu_mod, "NPUOffloadingWorker", fake_worker)
+
+    spec = npu_mod.NPUOffloadingSpec.__new__(npu_mod.NPUOffloadingSpec)
+    spec.config = SimpleNamespace(
+        engine_id="engine-mla",
+        parallel=SimpleNamespace(world_size=world_size, local_world_size=local_world_size, rank=worker_rank),
+    )
+    spec.extra_config = {"pin_shared_mmap": True}
+    spec.replicated_layout = True
+    spec.cpu_page_size_per_worker = 4096
+    spec.kv_bytes_per_chunk = 4096
+    spec.num_chunks = 10
+    spec.blocks_per_chunk = 2
+    kv_caches = object()
+
+    result = spec.create_worker(kv_caches=kv_caches)
+
+    assert result is sentinel_worker
+    assert captured["engine_id"] == "engine-mla"
+    assert captured["num_chunks"] == 10
+    assert captured["rank"] == 0
+    assert captured["kv_bytes_per_chunk"] == 4096
+    assert captured["cpu_page_size"] == 4096
+    assert captured["barrier"] is npu_mod.cpu_spec._all_workers_barrier
+    num_segments = getattr(npu_mod.cpu_spec, "REGION_SEGMENTS", getattr(npu_mod.cpu_spec, "_REGION_SEGMENTS", None))
+    if num_segments is not None:
+        assert captured["num_segments"] == num_segments
+        assert captured["populate_shard"] == expected_shard
+    if not npu_mod.vllm_version_is("0.36.0"):
+        assert captured["unlink_owner"] is expected_unlink_owner
+    assert captured["worker_kwargs"] == {
+        "kv_caches": kv_caches,
+        "blocks_per_chunk": 2,
+        "num_cpu_blocks": 10,
+        "mmap_region": captured["region"],
+        "pin_shared_mmap": True,
+        "worker_slot_only": False,
+        "require_pinned_mmap": True,
+    }
+
+
+def test_cpu_spec_replicated_zero_chunks_falls_back_to_tensor_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    region_calls: list[Any] = []
+    monkeypatch.setattr(npu_mod, "SharedOffloadRegion", lambda **kwargs: region_calls.append(kwargs))
+    monkeypatch.setattr(npu_mod, "NPUOffloadingWorker", lambda **kwargs: captured.update(kwargs) or object())
+
+    spec = npu_mod.NPUOffloadingSpec.__new__(npu_mod.NPUOffloadingSpec)
+    spec.replicated_layout = True
+    spec.blocks_per_chunk = 2
+    spec.num_chunks = 0
+
+    spec.create_worker(object())
+
+    assert region_calls == []
+    assert "mmap_region" not in captured
+    assert captured["num_cpu_blocks"] == 0
 
 
 @pytest.mark.parametrize(

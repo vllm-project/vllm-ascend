@@ -376,6 +376,7 @@ class NPUOffloadingWorker(OffloadingWorker):
         mmap_region: SharedOffloadRegion | None = None,
         pin_shared_mmap: bool = False,
         worker_slot_only: bool = False,
+        require_pinned_mmap: bool = False,
     ) -> None:
         self._mmap_region = mmap_region
         self._mmap_pinned = False
@@ -426,7 +427,11 @@ class NPUOffloadingWorker(OffloadingWorker):
                 npu_tensors.append(npu_tensor)
                 cpu_tensors.append(cpu_tensor)
 
-            self._pin_shared_region(pin_shared_mmap, worker_slot_only)
+            self._pin_shared_region(
+                pin_shared_mmap,
+                worker_slot_only,
+                require_pinned_mmap=require_pinned_mmap,
+            )
             if mmap_region is None and pin_memory and cpu_tensors:
                 # PyTorch's pinned allocator registered host memory too. A
                 # later process-wide migratepages must skip it as well.
@@ -476,18 +481,33 @@ class NPUOffloadingWorker(OffloadingWorker):
                 self._mmap_region = None
             raise
 
-    def _pin_shared_region(self, pin_shared_mmap: bool, worker_slot_only: bool) -> None:
+    def _pin_shared_region(
+        self,
+        pin_shared_mmap: bool,
+        worker_slot_only: bool,
+        require_pinned_mmap: bool = False,
+    ) -> None:
         if self._mmap_region is None or not pin_shared_mmap:
             return
         try:
             supported = torch.ops._C_ascend.supports_eccpu_offload()
-        except Exception:
+        except Exception as exc:
+            if require_pinned_mmap:
+                raise RuntimeError(
+                    "KV offload shared mmap pinning is unavailable; disable pin_shared_mmap "
+                    "to use per-rank pinned host tensors"
+                ) from exc
             logger.warning(
                 "KV offload shared mmap pinning is unavailable; using pageable mmap",
                 exc_info=True,
             )
             return
         if not supported:
+            if require_pinned_mmap:
+                raise RuntimeError(
+                    "KV offload shared mmap pinning requires aclrtMemcpyBatchAsync "
+                    "and aclrtHostRegisterV2; disable pin_shared_mmap to use per-rank pinned host tensors"
+                )
             logger.warning(
                 "KV offload shared mmap pinning requires aclrtMemcpyBatchAsync "
                 "and aclrtHostRegisterV2; using pageable mmap"
@@ -521,12 +541,17 @@ class NPUOffloadingWorker(OffloadingWorker):
                 # Retain each registered view until unregister succeeds.
                 self._pinned_tensors.append(tensor)
                 self._mmap_pinned = True
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "Failed to pin shared offload mmap; rolling back registrations",
                 exc_info=True,
             )
             self._unpin_shared_region()
+            if require_pinned_mmap:
+                raise RuntimeError(
+                    "Failed to pin shared offload mmap for single-copy CPU offloading; "
+                    "disable pin_shared_mmap to use per-rank pinned host tensors"
+                ) from exc
             return
 
         # The shared mmap is pinned now: a later process-wide migratepages must

@@ -10,7 +10,7 @@ This feature is built on vLLM's `OffloadingConnector` framework. The upstream `C
 
 ## Key Concepts
 
-- **CPU Block Pool**: A pre-allocated pool of CPU memory blocks. The CPU-only spec uses pinned tensors when available; the multi-tier spec uses a shared mmap region so the scheduler and secondary tiers can access the same bytes.
+- **CPU Block Pool**: A pre-allocated pool of CPU memory blocks. The CPU-only spec uses pinned tensors by default (and can opt into a single-copy pinned shared mmap region for replicated MLA topologies when `pin_shared_mmap` is enabled); the multi-tier spec uses a shared mmap region so the scheduler and secondary tiers can access the same bytes.
 - **Asynchronous Transfer**: NPU-to-CPU (D2H) and CPU-to-NPU (H2D) transfers are performed on separate NPU streams, overlapping with computation to minimize latency impact.
 - **LRU Eviction**: The CPU-side block pool uses an LRU (Least Recently Used) eviction policy to manage limited CPU memory efficiently.
 - **Multi-tier Offload**: `TieringOffloadingSpec` reuses vLLM's tiering manager and supports a CPU primary tier with optional secondary tiers such as filesystem storage.
@@ -90,7 +90,7 @@ kv_transfer_config = KVTransferConfig(
 - `cpu_bytes_to_use`: Total bytes reserved for the CPU tier across all workers. This is required by the vLLM offloading specs.
 - `blocks_per_chunk`: Number of NPU KV-cache blocks in one offloaded chunk. It must be greater than zero. Alternatively, `block_size` can specify the chunk size in tokens when all KV-cache groups use the same block size; the two options are mutually exclusive.
 - `spec_name`: Use the upstream names `"CPUOffloadingSpec"` for CPU-only offload or `"TieringOffloadingSpec"` for multi-tier offload. vLLM Ascend transparently maps them to the NPU implementations.
-- `pin_shared_mmap`: Boolean, defaults to `false`. Applies to `TieringOffloadingSpec`; set to `true` to register its shared CPU mapping as pinned host memory.
+- `pin_shared_mmap`: Boolean, defaults to `false`. For `TieringOffloadingSpec`, set to `true` to register its shared CPU mapping as pinned host memory. For `CPUOffloadingSpec`, set to `true` on supported replicated MLA TP topologies to share a single pinned host copy across TP ranks on each host (failing fast if pinned shared-memory registration is unavailable); non-replicated layouts continue to use private PyTorch pinned tensors.
 - `secondary_tiers`: Optional list of vLLM tiering backends used by `TieringOffloadingSpec`. Each entry is a dict; common keys:
     - `type`: Backend type. Use `"fs"` for filesystem storage.
     - `root_dir`: Directory the tier writes block files into.
@@ -135,8 +135,14 @@ supported vLLM versions, segmented mappings and disjoint MLA population shards
 reduce this cost. Population is required even when `pin_shared_mmap` is
 `false`; benchmark startup time separately from KV-transfer bandwidth.
 
-`CPUOffloadingSpec` uses PyTorch's pinned tensor allocator and does not use this
-option.
+For `CPUOffloadingSpec`, setting `pin_shared_mmap` to `true` on a replicated MLA
+TP topology enables a single-copy pinned shared mmap region across TP ranks on
+each host, increasing reusable host KV capacity under a fixed `cpu_bytes_to_use`
+budget (for example, up to 8× for TP=8). Because CPU-only offloading expects
+pinned DMA throughput, `CPUOffloadingSpec` fails fast if host pinning is
+unavailable or fails instead of silently falling back to pageable mmap.
+Non-replicated layouts and default configurations (`pin_shared_mmap: false`)
+keep PyTorch's private pinned tensor allocator.
 
 ### Tuning the filesystem (SSD / 3FS) secondary tier
 
