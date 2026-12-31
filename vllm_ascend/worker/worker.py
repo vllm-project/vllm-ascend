@@ -1271,11 +1271,18 @@ class NPUWorker(GPUWorker):
                         self.model_runner.max_num_tokens,
                         original_max_num_tokens,
                     )
+                aux_producer = getattr(self.model_runner, "_dflash_aux_producer", None)
+                aux_consumer = getattr(getattr(self.model_runner, "speculator", None), "_dflash_aux_consumer", None)
                 try:
                     torch.npu.empty_cache()
                     with (
                         eplb.suppress() if eplb is not None else nullcontext(),
                         offload_manager.suppress_cache_observation() if offload_manager is not None else nullcontext(),
+                        # TODO: Drop these scopes when upstream warmup marks its
+                        # scheduler-realistic requests synthetic for auxiliary owners.
+                        # dummy_run stays false so native PP/sampler paths still warm.
+                        aux_producer.suspend_capture() if aux_producer is not None else nullcontext(),
+                        aux_consumer.suspend_import() if aux_consumer is not None else nullcontext(),
                     ):
                         warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
                 except torch.OutOfMemoryError:

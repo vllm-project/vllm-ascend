@@ -13,10 +13,11 @@ if TYPE_CHECKING:
 class MegaTreeHead:
     """Ascend counterpart of vLLM's ``TreeHead``."""
 
-    def __init__(self, model: "DFlash2Qwen3ForCausalLM", candidate_size: int) -> None:
+    def __init__(self, model: "DFlash2Qwen3ForCausalLM", candidate_size: int, score_temperature: float = 1.0) -> None:
         selector = model.model.candidate_selector
         self.compute_candidates = model.compute_candidates
         self.candidate_size = candidate_size
+        self.score_temperature = score_temperature
         self.predecessor_codebook = selector.predecessor_codebook
         self.successor_codebook = selector.successor_codebook
         self.hidden_projection = selector.hidden_projection
@@ -73,4 +74,5 @@ class MegaTreeHead:
             self.successor_codebook,
             drafts,
             parent,
+            score_temperature=self.score_temperature,
         )

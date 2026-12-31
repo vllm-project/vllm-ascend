@@ -3048,6 +3048,26 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_dflash_aux_explicit_schema_survives_factory(self, mock_fix):
+        vc = VllmConfig()
+        vc.additional_config = {
+            "dflash_aux_config": {
+                "enabled": True,
+                "source": "hc_mix",
+                "layer_ids": [2, 4],
+                "hidden_size": 2,
+                "window": 4,
+                "shared_directory": "/tmp/dflash-aux-cpu",
+                "namespace": "test-aux",
+            }
+        }
+        config = init_ascend_config(vc)
+        self.assertTrue(config.dflash_aux_config.enabled)
+        self.assertEqual(config.dflash_aux_config.schema().layer_ids, (2, 4))
+        self.assertEqual(config.dflash_aux_config.source, "hc_mix")
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_unknown_top_level_key_is_rejected(self, mock_fix):
         # A typo'd top-level key (not a declared field, not a bypass key) flows
         # into kwargs and extra="forbid" catches it. Previously the factory

@@ -119,6 +119,14 @@ def init_speculator(
 
             return AscendDFlash2TreeSpeculator(vllm_config, device)
 
+    if qualname == "vllm.v1.worker.gpu.spec_decode.mtp.speculator.MTPSpeculator":
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        if get_tree_spec_config(vllm_config) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.mtp_speculator import AscendMTPTreeSpeculator
+
+            return AscendMTPTreeSpeculator(vllm_config, device)
+
     target_qualname = _UPSTREAM_TO_ASCEND_SPECULATOR.get(qualname)
     if target_qualname is not None:
         factory = cast(Callable[..., Any], resolve_obj_by_qualname(target_qualname))

@@ -674,7 +674,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 raise RuntimeError("Mooncake scheduler metadata has not been initialized")
             self._sending_thread.add_delayed_request(request.request_id)
 
-        return delay_free_blocks, {
+        transfer_params = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_block_ids": computed_block_ids,
@@ -686,6 +686,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             "remote_kv_lease_duration": self._kv_lease_duration,
             "last_token_id": request.output_token_ids[-1],
         }
+        aux_config = getattr(self, "_dflash_aux_config", None)
+        if aux_config is not None and aux_config.enabled:
+            from vllm_ascend.distributed.kv_transfer.dflash_aux_protocol import attach_producer_transfer
+
+            attach_producer_transfer(request, transfer_params)
+        return delay_free_blocks, transfer_params
 
     def update_connector_output(
         self,

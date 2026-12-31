@@ -382,6 +382,55 @@ def _normalize_causal_cache_indices(cache_indices: torch.Tensor) -> torch.Tensor
     raise ValueError(f"GDN causal cache_indices must be 1D or 2D, got shape={tuple(cache_indices.shape)}")
 
 
+def _tree_gdn_fusion_kwargs(layer, tree, mixed_qkv, state, use_upstream_recurrent):
+    """Opt in only target tree rows; ordinary fused recurrent is independent."""
+    if tree is None:
+        return {}
+    from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+    cfg = get_tree_spec_config()
+    if cfg is None or not cfg.gdn_fused_preprocessing:
+        return {}
+    bias = getattr(layer, "_recurrent_dt_bias_fp32", layer.dt_bias)
+    if (
+        use_upstream_recurrent
+        or mixed_qkv.dtype != torch.bfloat16
+        or state.dtype != torch.float32
+        or layer.head_k_dim != 128
+        or layer.head_v_dim != 128
+        or layer.A_log.dtype != torch.float32
+        or bias is None
+        or bias.dtype != torch.float32
+    ):
+        raise ValueError("Fused tree GDN requires BF16 QKV, FP32 state/constants and 128-wide heads")
+    return dict(
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
+        A_log=layer.A_log,
+        dt_bias=bias,
+        norm_epsilon=cfg.gdn_norm_epsilon,
+    )
+
+
+def _tree_gdn_raw_gates(a, b, spec_token_indx, non_spec_token_indx, is_mixed_batch, A_log, dt_bias):
+    """Preserve packed spec order while preprocessing only non-spec rows."""
+    if not is_mixed_batch:
+        return a.unsqueeze(0), b.unsqueeze(0), None, None
+    g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
+        A_log,
+        a.index_select(0, non_spec_token_indx),
+        b.index_select(0, non_spec_token_indx),
+        dt_bias,
+    )
+    return (
+        a.index_select(0, spec_token_indx).unsqueeze(0),
+        b.index_select(0, spec_token_indx).unsqueeze(0),
+        g_non_spec,
+        beta_non_spec,
+    )
+
+
 @lru_cache(maxsize=1)
 def _supports_fused_recurrent_gdn() -> bool:
     """Probe the installed FLA API once, without reading NPU tensor values."""
@@ -934,6 +983,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         has_non_spec_tokens = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
         is_mixed_batch = has_spec_decode and has_non_spec_tokens
+        tree_fusion_kwargs = _tree_gdn_fusion_kwargs(self, tree, mixed_qkv, ssm_state, use_upstream_recurrent)
 
         # 1. Convolution sequence transformation
         conv_weights_T = _get_packed_conv_weights(self)
@@ -1219,6 +1269,16 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     b.index_select(0, non_spec_token_indx),
                     self.dt_bias,
                 )
+        elif tree_fusion_kwargs:
+            g_spec, beta_spec, g_non_spec, beta_non_spec = _tree_gdn_raw_gates(
+                a,
+                b,
+                spec_token_indx,
+                non_spec_token_indx,
+                is_mixed_batch,
+                self.A_log,
+                self.dt_bias,
+            )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
             if fuse_recurrent:
                 g, beta = a.unsqueeze(0), b.unsqueeze(0)
@@ -1266,7 +1326,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 assert g_spec is not None
                 assert beta_spec is not None
-                if not fuse_recurrent:
+                if not fuse_recurrent and not tree_fusion_kwargs:
                     query_spec = l2norm_fwd(query_spec)
                     key_spec = l2norm_fwd(key_spec)
                 if tree is not None:
@@ -1282,6 +1342,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                         spec_causal_conv1d_meta.query_start_loc,
                         spec_state_indices_tensor,
                         tree.columns,
+                        **tree_fusion_kwargs,
                     )
                 elif use_upstream_recurrent:
                     # The native packed-index API bounds accepted_prev by the

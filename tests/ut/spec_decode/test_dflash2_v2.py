@@ -18,10 +18,12 @@
 #
 """Unit tests for the DFlash2 speculator."""
 
+import importlib.util
 import sys
 from contextlib import nullcontext
 from dataclasses import make_dataclass
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -54,6 +56,151 @@ from vllm_ascend.worker.v2.spec_decode.lilicorr.speculator import AscendLiLiCorr
 
 def _loader_config(**fields):
     return make_dataclass("LoaderConfig", [(name, object) for name in fields])(**fields)
+
+
+@pytest.fixture
+def tree_fa3_loader_contract(monkeypatch):
+    """Load the real factory with CPU-only parents, without optional FA3 kernels."""
+    from vllm.compilation import backends
+    from vllm.v1.attention.selector import AttentionSelectorConfig
+
+    from vllm_ascend.attention import backend_selector
+    from vllm_ascend.device.hardware import AscendDeviceType
+    from vllm_ascend.device.hardware_profile import get_hardware_profile
+
+    parent = ModuleType("vllm_ascend.attention.flash_attention_v3")
+    for name in (
+        "AscendFlashAttentionBackend",
+        "AscendFlashAttentionImpl",
+        "AscendFlashAttentionMetadata",
+        "AscendFlashAttentionMetadataBuilder",
+    ):
+        setattr(parent, name, type(name, (), {}))
+    parent.AscendFlashAttentionMetadataBuilder.requires_block_table_width = False
+    parent.AscendFlashAttentionMetadataBuilder.__init__ = lambda *args, **kwargs: None
+    path = Path(backend_selector.__file__).parent / "tree_attention" / "fa3_tree.py"
+    spec = importlib.util.spec_from_file_location("_tree_fa3_loader_contract", path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {parent.__name__: parent}):
+        spec.loader.exec_module(module)
+
+    optional = ModuleType("flash_attn_npu_3")
+    optional.__path__ = []
+    monkeypatch.setitem(sys.modules, "flash_attn_npu_3", optional)
+    monkeypatch.setitem(sys.modules, "flash_attn_npu_3.custom_mask", None)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(enable_adaptive_verification=False, enforce_eager=True),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        additional_config={"tree_spec_config": {"budget": 7}},
+        quant_config=None,
+    )
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setattr(backend_selector, "tree_spec_enabled", lambda _: True)
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr(
+        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    return SimpleNamespace(
+        module=module,
+        parent=parent,
+        config=config,
+        selector=selector,
+        backend_selector=backend_selector,
+        backends=backends,
+        dense="vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
+    )
+
+
+@pytest.mark.parametrize("order", [("dflash_head", "backbone"), ("backbone", "dflash_head")])
+def test_tree_fa3_backend_roles_survive_delayed_builder_creation(monkeypatch, tree_fa3_loader_contract, order):
+    from vllm.v1.attention import selector as selector_module
+
+    setup = tree_fa3_loader_contract
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform",
+        SimpleNamespace(
+            get_attn_backend_cls=lambda backend, *, attn_selector_config, num_heads: (
+                setup.backend_selector._resolve_tree_fa3_backend(setup.dense, attn_selector_config)
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        selector_module, "resolve_obj_by_qualname", lambda path: getattr(setup.module, path.rsplit(".", 1)[1])
+    )
+    select = selector_module._cached_get_attn_backend
+    select.cache_clear()
+    try:
+        selected = {}
+        for tag in order:
+            monkeypatch.setattr(setup.backends, "model_tag", tag)
+            selected[tag] = select(None, setup.selector, num_heads=16)
+        draft = selected["dflash_head"]
+        target = selected["backbone"]
+        assert draft is setup.module.AscendTreeDraftFA3AttentionBackend
+        assert target is setup.module.AscendTreeVerifyFA3AttentionBackend
+        assert draft is not target
+
+        # initialize_kv_cache builds groups after the draft loader scope exits.
+        monkeypatch.setattr(setup.backends, "model_tag", "backbone")
+        group = AttentionGroup(draft, ["draft.0"], SimpleNamespace(block_size=128), 0)
+        group.create_metadata_builders(setup.config, torch.device("cpu"))
+        assert type(group.metadata_builders[0]) is setup.module.AscendTreeDraftFA3AttentionMetadataBuilder
+        assert not group.metadata_builders[0].use_graph_buffers
+        assert draft.get_impl_cls() is setup.parent.AscendFlashAttentionImpl
+        for factory in (target.get_impl_cls, target.get_builder_cls):
+            with pytest.raises(ValueError, match="callable.*fa3_custom_mask"):
+                factory()
+
+        mask = ModuleType("flash_attn_npu_3.custom_mask")
+        mask.fa3_custom_mask = lambda _: nullcontext()
+        monkeypatch.setitem(sys.modules, mask.__name__, mask)
+        monkeypatch.setattr(setup.backends, "model_tag", "dflash_head")
+        assert target.get_impl_cls() is setup.module.AscendTreeVerifyFA3AttentionImpl
+        assert target.get_builder_cls() is setup.module.AscendTreeVerifyFA3AttentionMetadataBuilder
+        assert draft.get_builder_cls() is setup.module.AscendTreeDraftFA3AttentionMetadataBuilder
+    finally:
+        select.cache_clear()
+
+
+def test_tree_fa3_target_rejects_noncallable_mask(monkeypatch, tree_fa3_loader_contract):
+    setup = tree_fa3_loader_contract
+    monkeypatch.setattr(setup.backends, "model_tag", "backbone")
+    mask = ModuleType("flash_attn_npu_3.custom_mask")
+    mask.fa3_custom_mask = None
+    monkeypatch.setitem(sys.modules, mask.__name__, mask)
+    pair = setup.module.AscendTreeVerifyFA3AttentionBackend
+    for factory in (pair.get_impl_cls, pair.get_builder_cls):
+        with pytest.raises(ValueError, match="callable.*fa3_custom_mask"):
+            factory()
+
+
+@pytest.mark.parametrize("invalid", ["backend", "dtype", "pcp", "parallel", "c8", "adaptive", "hardware", "wheel"])
+def test_tree_fa3_draft_retains_backend_constraints(monkeypatch, tree_fa3_loader_contract, invalid):
+    setup = tree_fa3_loader_contract
+    monkeypatch.setattr(setup.backends, "model_tag", "dflash_head")
+    backend, selector = setup.dense, setup.selector
+    if invalid == "backend":
+        backend = "other.Backend"
+    elif invalid == "dtype":
+        selector = selector._replace(dtype=torch.float32)
+    elif invalid == "pcp":
+        selector = selector._replace(use_pcp=True)
+    elif invalid == "parallel":
+        setup.config.parallel_config.pipeline_parallel_size = 2
+    elif invalid == "c8":
+        setup.config.quant_config = SimpleNamespace(enable_c8_quant=True)
+    elif invalid == "adaptive":
+        setup.config.speculative_config.enable_adaptive_verification = True
+    elif invalid == "hardware":
+        monkeypatch.setattr(
+            setup.backend_selector, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False)
+        )
+    else:
+        monkeypatch.setattr(setup.backend_selector, "util", SimpleNamespace(find_spec=lambda _: None))
+    with pytest.raises(ValueError, match="MegaTree requires"):
+        setup.backend_selector._resolve_tree_fa3_backend(backend, selector)
 
 
 @pytest.mark.parametrize(

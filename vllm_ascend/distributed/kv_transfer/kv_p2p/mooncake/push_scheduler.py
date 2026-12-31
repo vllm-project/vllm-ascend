@@ -28,7 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient, is_kv_transfer_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_backing_bytes,
 )
@@ -65,6 +65,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        if self._dflash_aux_config is not None and self._dflash_aux_config.enabled:
+            raise ValueError("DFlash auxiliary handoff currently requires the Mooncake pull connector")
         self._window_alignment, self._retained_window_groups = self._resolve_retained_window_groups()
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}
@@ -119,11 +121,14 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             return 0, ()
         from vllm_ascend.hisparse.layout import get_hisparse_prefix_alignment
 
-        alignment = get_hisparse_prefix_alignment(self.kv_cache_groups, self.dcp_size)
+        alignment = get_hisparse_prefix_alignment(
+            [group for group in self.kv_cache_groups if is_kv_transfer_group(group)], self.dcp_size
+        )
         retained = tuple(
             (index, group.block_size)
             for index, group in enumerate(self.kv_cache_groups)
-            if group.prefix_cacheable
+            if is_kv_transfer_group(group)
+            and group.prefix_cacheable
             and isinstance(params := group.manager_config.params, SlidingWindowManager.Params)
             and group.block_size * (self.dcp_size if group.dcp_sharded else 1)
             < alignment
@@ -310,7 +315,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     # Keep absolute indices for chunked Window sends. Other groups
                     # still use the normal speculative-tail clipping.
                     for index, group in enumerate(self.kv_cache_groups):
-                        if isinstance(group.manager_config.params, SlidingWindowManager.Params):
+                        if is_kv_transfer_group(group) and isinstance(
+                            group.manager_config.params, SlidingWindowManager.Params
+                        ):
                             local_blocks[index][:] = block_ids[index]
                 meta.add_new_push_send_req(
                     request_id=req_id,

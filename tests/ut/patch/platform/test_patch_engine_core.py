@@ -108,7 +108,15 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
         return expected
 
     monkeypatch.setattr(_engine_core_patch, "_OriginalRunEngineCore", original)
-    init_ascend = MagicMock()
+    startup_order = []
+    plugin_loader = MagicMock(side_effect=lambda: startup_order.append("plugins"))
+    monkeypatch.setattr(_engine_core_patch, "load_general_plugins", plugin_loader)
+
+    def initialize(config):
+        assert startup_order == ["plugins"], "model registrations must precede capability validation"
+        startup_order.append("config")
+
+    init_ascend = MagicMock(side_effect=initialize)
     monkeypatch.setattr(_engine_core_patch, "init_ascend_config", init_ascend)
     dp_proc_patch = MagicMock()
     monkeypatch.setattr(_engine_core_patch, "_patch_dp_engine_core_proc", dp_proc_patch)
@@ -130,5 +138,6 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
             {"vllm_config": vllm_config},
         )
     ]
+    plugin_loader.assert_called_once_with()
     init_ascend.assert_called_once_with(vllm_config)
     dp_proc_patch.assert_called_once_with(vllm_config, 1)

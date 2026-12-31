@@ -235,9 +235,31 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     _update_draft_attn_metadata = update_draft_attn_metadata
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        self._dflash_aux_consumer = None
         super().__init__(vllm_config, device)
+        from vllm_ascend.worker.v2.spec_decode.dflash.aux_consumer import create_dflash_aux_consumer
+
+        self._dflash_aux_consumer = create_dflash_aux_consumer(vllm_config, device)
         if not self.context_kv_only:
             self._lmhead_tp_validate_draft_sampling()
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        if self._dflash_aux_consumer is not None:
+            self._dflash_aux_consumer.add_request(req_index, new_req_data)
+
+    def on_requests_finished(self, finished_req_ids):
+        # Both owners must see the same values even for a one-shot iterator.
+        if self._dflash_aux_consumer is not None:
+            finished_req_ids = tuple(finished_req_ids)
+        super().on_requests_finished(finished_req_ids)
+        if self._dflash_aux_consumer is not None:
+            self._dflash_aux_consumer.finish(finished_req_ids)
+
+    def reset_state(self):
+        super().reset_state()
+        if self._dflash_aux_consumer is not None:
+            self._dflash_aux_consumer.reset()
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         if self.speculative_config.enforce_eager:
@@ -258,6 +280,15 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         target_attn_groups: Any,
         kernel_block_sizes: list[int],
     ) -> None:
+        from vllm_ascend.models.qwen4_exp.dflash_pd import validate_qwen4_dflash_pd_cache
+
+        validate_qwen4_dflash_pd_cache(self.vllm_config, kv_cache_config, self.draft_attn_layer_names)
+        if self._dflash_aux_consumer is not None:
+            from vllm_ascend.worker.v2.spec_decode.dflash.aux_consumer import validate_private_aux_groups
+
+            validate_private_aux_groups(
+                kv_cache_config, self.draft_attn_layer_names, self._dflash_aux_consumer.schema.window
+            )
         # Model loading has already restored the backbone tag. Reapply the draft
         # tag so builder selection accounts for replicated queries even when PCP > 1.
         with set_model_tag("dflash_head"):
@@ -340,6 +371,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
+        if not dummy_run and not is_profile and self._dflash_aux_consumer is not None:
+            # Runner native private-block zeroing/COW and target forward precede
+            # this entry. Import before upstream prepares/projects replay aux.
+            self._dflash_aux_consumer.import_batch(self, input_batch)
         sync_state = dp_sync_state
         if self.pcp_manager is not None:
             # The target's DP sync describes PCP-local requests. The replicated

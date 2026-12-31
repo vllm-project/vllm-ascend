@@ -51,6 +51,19 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     (UpdatableGraph task resolution reads model_state.attn_metadata).
     """
 
+    # Eager reference support; performance and graph support require separate validation.
+    supports_mtp_tree = True
+    # A development capability gate; device/APC correctness is validated separately.
+    supports_mtp_tree_prefix_caching = True
+    # The method-specific QSA backend is checked before constructing this state.
+    supports_dflash_tree = True
+    supports_dflash_tree_prefix_caching = True
+    supports_qsa_chain_segments = True
+    supports_qsa_canonical_no_journal = True
+    supports_fused_tree_gdn = True
+    supports_fused_tree_ple = True
+    supports_strided_tree_qsa_rows = True
+
     _skip_spec_cpu_length_sync: bool
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
@@ -86,6 +99,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 (capacity, self.ngram_context_len), self.ngram_eos_token_id
             )
             self.ple_query_start_loc = self.ple_query_start_loc.new_zeros(capacity + 1)
+        self.tree = None
+        from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+        tree_config = get_tree_spec_config(vllm_config)
+        if tree_config is not None:
+            self._initialize_qwen4_tree(vllm_config, model, device, tree_config)
         self._remote_ple_layers = []
         from .ple_embedding import AscendPLEHostEmbedding, shared_ple_config
 
@@ -99,6 +118,12 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        # Memory/idle dummy forwards may skip prepare_attn entirely, so no
+        # tree step has been recorded (or the previous real step is stale).
+        # Preserve upstream dummy PLE shapes; fixed tree buffers were already
+        # allocated in __init__. Eager real forwards still use tree ancestry.
+        if not input_batch.is_dummy and self.tree is not None and input_batch.spec_tree_parents is not None:
+            self._prepare_tree_ngram_inputs(input_batch, model_inputs)
         # Qwen4Exp expands text positions to three MRoPE axes. Prepare the
         # same positions passed to forward to avoid a replay-unsafe QSA gather.
         positions = model_inputs.get("positions", input_batch.positions)
@@ -188,6 +213,21 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
                 model_specific_attn_metadata=model_specific_attn_metadata,
             )
         self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
+        if self.tree is not None and self.tree.prefix_caching:
+            self.tree.gdn_metadata = metadata
+            accepted = self.tree.spec_accepted_before
+            if accepted is not None and accepted.numel():
+                for transaction in self.tree.ple_transactions:
+                    entry = metadata.get(transaction.layer_prefix)
+                    if entry is not None and entry.spec_sequence_masks is not None:
+                        if entry.num_spec_decodes != accepted.numel():
+                            raise ValueError("PLE speculative metadata does not match tree request ordering")
+                        if (
+                            entry.spec_state_indices_tensor is None
+                            or entry.spec_state_indices_tensor.shape[0] < accepted.numel()
+                        ):
+                            raise ValueError("PLE speculative metadata is missing request state slots")
+                        entry.num_accepted_tokens = accepted
         return metadata
 
     def _uses_global_mamba_pcp(self) -> bool:
@@ -260,6 +300,153 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     def can_skip_spec_cpu_length_sync(self) -> bool:
         """Keep the D2H producer and consumer on the same stable decision."""
         return getattr(self, "_skip_spec_cpu_length_sync", False) is True
+
+    def _initialize_qwen4_tree(self, config, model, device, tree_config):
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention
+        from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+
+        from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+        from .ple import AscendPLELayer
+        from .qsa import AscendQwen4ExpQSAAttention
+        from .tree_ple_state import Qwen4PLETreeTransaction
+        from .tree_state import Qwen4TreeState
+
+        if not config.model_config.enforce_eager:
+            raise ValueError("Qwen4 tree reference verification requires enforce_eager=True")
+        method = config.speculative_config.method
+        if method not in ("mtp", "dflash"):
+            raise ValueError("Qwen4 tree verification requires MTP or DFlash")
+        # Only MTP binds static topology. DFlash keeps the live GPU parents.
+        depth = config.speculative_config.num_speculative_tokens
+        slots = config.num_speculative_tokens + 1
+        if depth < 1 or depth >= slots:
+            raise ValueError("invalid Qwen4 tree draft depth or node budget")
+        qsa = [layer for layer in model.modules() if isinstance(layer, AscendQwen4ExpQSAAttention)]
+        capability = "supports_mtp_tree" if method == "mtp" else "supports_dflash_tree"
+        if any(not getattr(layer, capability, False) for layer in qsa):
+            raise ValueError(f"Qwen4 QSA {method} tree cache transactions are not available")
+        self.tree = Qwen4TreeState(config, device, slots, depth)
+        self._mtp_tree_topology_bound = False
+        self.tree.qsa_layers = qsa
+        for layer in qsa:
+            layer.tree_state = self.tree
+        for layer in model.modules():
+            if isinstance(layer, Qwen4ExpPLELayer) and not isinstance(layer, AscendPLELayer):
+                raise ValueError("Qwen4 tree verification requires the Ascend PLE transaction backend")
+            if isinstance(layer, (AscendGatedDeltaNetAttention, QwenGatedDeltaNetAttention)):
+                # The standard worker patches methods onto the upstream Qwen
+                # class; its instances do not become Ascend subclass instances.
+                # Require both known ancestry and the actual Ascend methods.
+                if (
+                    type(layer)._forward_core is not AscendGatedDeltaNetAttention._forward_core
+                    or type(layer).get_attn_backend is not AscendGatedDeltaNetAttention.get_attn_backend
+                ):
+                    raise ValueError("Qwen4 tree GDN requires the Ascend patched core and attention backend")
+                if any(existing.prefix == layer.prefix for existing in self.tree.gdn_layers):
+                    raise ValueError("Qwen4 tree GDN layer prefixes must be unique")
+                layer.tree_state = self.tree
+                self.tree.gdn_layers.append(layer)
+            elif isinstance(layer, AscendPLELayer):
+                if tree_config.ple_fused_convolution:
+                    taps = layer.conv1d.weight.shape[-1]
+                    dilation = layer.short_conv_dilation
+                    if not 2 <= taps <= 4 or type(dilation) is not int or not 1 <= dilation <= 3:
+                        raise ValueError("Fused tree PLE requires kernel2..4 and dilation1..3")
+                transaction = Qwen4PLETreeTransaction(
+                    self.tree,
+                    use_fused_convolution=tree_config.ple_fused_convolution,
+                )
+                transaction.layer_prefix = layer.prefix
+                layer.tree_transaction = transaction
+                self.tree.ple_transactions.append(transaction)
+        if not self.tree.gdn_layers:
+            raise ValueError("Qwen4 tree verification requires registered Ascend GDN target layers")
+        if self.uses_ngram_embedding:
+            self._tree_ngram_context = self.ngram_context.new_empty((self.max_num_tokens, self.ngram_context_len))
+            self._tree_ple_query_start_loc = torch.arange(
+                self.max_num_tokens + 1, device=device, dtype=self.ple_query_start_loc.dtype
+            )
+
+    def bind_mtp_tree_topology(self, parents, depths):
+        if self.tree is None or self.tree.mode != "mtp":
+            raise ValueError("static MTP topology cannot be bound to a dynamic DFlash tree")
+        if len(parents) != self.tree.slots or len(depths) != self.tree.slots:
+            raise ValueError("MTP topology must match the allocated Qwen4 tree budget")
+        self.tree.parents_host = tuple(parents)
+        self.tree.depths_host = tuple(depths)
+        self.tree.max_depth = max(depths)
+        self._mtp_tree_topology_bound = True
+
+    def bind_dflash_tree_depth(self, depth):
+        """Optionally bound QSA journals using the actual draft's step count.
+
+        Target config num_speculative_tokens is B after target_config, so it
+        must never be treated as the original draft depth K. The speculator
+        may pass its real K; otherwise slots-1 remains a safe upper bound.
+        """
+        if self.tree is None or self.tree.mode != "dflash":
+            raise ValueError("DFlash depth requires a dynamic DFlash tree state")
+        if type(depth) is not int or not 1 <= depth < self.tree.slots:
+            raise ValueError("DFlash depth must fit the allocated tree budget")
+        self.tree.max_depth = depth
+
+    def record_tree_step(self, batch, prefill, num_reqs, capture, slots):
+        if self.tree is None:
+            raise ValueError("Qwen4 tree state has not been initialized")
+        if self.tree.mode == "mtp" and not getattr(self, "_mtp_tree_topology_bound", False) and not batch.is_dummy:
+            raise ValueError("Qwen4 MTP tree topology must be bound before verification")
+        if self.tree.prefix_caching:
+            # The pre-copy may have reset acceptance to the neutral offset.
+            mapping = batch.idx_mapping[: batch.num_reqs].long()
+            accepted = self.num_accepted_tokens_gpu.index_select(0, mapping)
+            self.tree.history[mapping] = accepted[:, None] - 1 + self.tree.initial
+        result = self.tree.record(batch, prefill, num_reqs, capture, slots)
+        if self.tree.prefix_caching:
+            from .tree_apc import gather_tree_accepted
+
+            self.tree.accepted_before, self.tree.spec_accepted_before = gather_tree_accepted(
+                self.num_accepted_tokens_gpu, batch.idx_mapping, self.tree.counts_host
+            )
+        return result
+
+    def commit_tree_step(self, input_batch, num_sampled):
+        if self.tree is not None:
+            self.tree.commit(input_batch, num_sampled)
+
+    def add_request(self, req_index, new_req_data):
+        super().add_request(req_index, new_req_data)
+        if self.tree is not None:
+            self.tree.history[req_index].copy_(self.tree.initial)
+
+    def _prepare_tree_ngram_inputs(self, batch, model_inputs):
+        if not self.uses_ngram_embedding:
+            return
+        from .tree_metadata import fill_tree_ngram_context
+
+        n = batch.num_tokens_after_padding
+        out = self._tree_ngram_context[:n]
+        out.fill_(self.ngram_eos_token_id)
+        prefix = model_inputs["ngram_context"]
+        starts = batch.query_start_loc_np
+        for row in range(batch.num_reqs):
+            start, stop = int(starts[row]), int(starts[row + 1])
+            count = stop - start
+            if not count:
+                continue
+            if self.tree.counts_host[row] >= 0:
+                parents = batch.spec_tree_parents[row : row + 1, :count]
+            else:
+                parents = torch.arange(-1, count - 1, device=out.device, dtype=torch.int32).unsqueeze(0)
+            fill_tree_ngram_context(
+                batch.input_ids[start:stop].unsqueeze(0),
+                parents,
+                prefix[row : row + 1],
+                out[start:stop].unsqueeze(0),
+            )
+        model_inputs["ngram_context"] = out
+        # Singleton n-grams consume the explicitly prepared parent history.
+        model_inputs["query_start_loc"] = self._tree_ple_query_start_loc[: n + 1]
 
 
 __all__ = ["AscendQwen4ExpModelState"]

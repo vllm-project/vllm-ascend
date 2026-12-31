@@ -21,6 +21,10 @@ def _walk(
     path,
     sampled,
     sizes,
+    positions,
+    logits_indices,
+    idx_mapping,
+    prefill_lengths,
     slots: tl.constexpr,
     width: tl.constexpr,
     block: tl.constexpr,
@@ -29,12 +33,21 @@ def _walk(
     start = tl.load(cu + row)
     n = tl.load(cu + row + 1) - start
     ids = tl.arange(0, block)
-    valid = (ids > 0) & (ids < n) & (ids < slots)
+    # Ascend may load bool storage as i8; masked loads require an i1 predicate.
+    active_row = tl.load(active + row) != 0
+    has_root = (n > 0) & active_row
+    # Native gather_draft_sampled masks every child while its root is still
+    # inside the prompt. Use actual GPU logit position, never CPU bounds.
+    root_row = tl.load(logits_indices + start, has_root, other=0)
+    root_position = tl.load(positions + root_row, has_root, other=0)
+    req_index = tl.load(idx_mapping + row)
+    prefill_length = tl.load(prefill_lengths + req_index, has_root & (req_index >= 0), other=0)
+    valid = (ids > 0) & (ids < n) & (ids < slots) & (req_index >= 0) & (root_position >= prefill_length)
     parent = tl.load(parents + row * slots + ids, valid, other=-1)
     token = tl.load(tokens + start + ids, valid, other=-1)
     count = tl.full((), 0, tl.int32)
     node = tl.full((), 0, tl.int32)
-    if tl.load(active + row):
+    if active_row:
         while (count < width) & (node < n):
             target = tl.load(targets + start + node)
             tl.store(sampled + row * width + count, target)
@@ -111,6 +124,10 @@ class TreeRejectionSampler:
             path,
             sampled,
             num_sampled,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.idx_mapping,
+            self.sampler.req_states.prefill_len.gpu,
             slots,
             width,
             triton.next_power_of_2(slots),

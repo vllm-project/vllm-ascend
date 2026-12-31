@@ -42,6 +42,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
     MooncakeTransferAddressMixin,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.canonical_conv import clear_loaded_scratch
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -104,9 +105,11 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         dcp_size: int,
         device: Any,
         ready_event: threading.Event,
+        canonical_conv_scratch: dict[str, torch.Tensor] | None = None,
     ) -> None:
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
+        self.canonical_conv_scratch = canonical_conv_scratch or {}
         self.vllm_config = vllm_config
         self.pull_transfer_mode = self._get_pull_transfer_mode(vllm_config)
         self._process_next = (
@@ -119,6 +122,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.layer_name_to_spec_index = layer_name_to_spec_index
         self.local_metadata = local_metadata
         self.nhd_layers = local_metadata.nhd_layers
+        self.canonical_conv_layers = local_metadata.canonical_conv_layers
 
         self.block_size = local_metadata.block_size
         self.layer_names = local_metadata.layer_names
@@ -1230,6 +1234,21 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 src_list.append(as_uint64_transfer_array(mamba_src))
                 dst_list.append(as_uint64_transfer_array(mamba_dst))
                 length_list.append(as_uint64_transfer_array(mamba_lengths))
+            scratch_by_name = getattr(self, "canonical_conv_scratch", {})
+            jobs = []
+            for (local_layer_index, _), entries in transfer_entries_by_layer.items():
+                scratch = scratch_by_name.get(self.layer_names[local_layer_index])
+                if scratch is not None:
+                    if (remote_pcp_size, remote_tp_size, remote_dcp_size) != (1, 1, 1):
+                        raise ValueError("Canonical Qwen4 history requires remote TP=PCP=DCP=1")
+                    jobs.append((scratch, [block for _, local, _ in entries for block in local]))
+            if jobs:
+
+                def finish_canonical_import():
+                    for scratch, block_ids in jobs:
+                        clear_loaded_scratch(scratch, block_ids)
+
+                return finish_canonical_import
             return None
 
         block_ids_by_request: dict[str, tuple[list[int], list[int]]] = {}
@@ -1758,6 +1777,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             dcp_size=self.dcp_size,
             device=torch.npu.current_device(),
             ready_event=ready_event,
+            canonical_conv_scratch=getattr(self, "canonical_conv_scratch", None),
             **kwargs,
         )
 

@@ -37,6 +37,7 @@ from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.canonical_conv import canonical_binding, canonical_components
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakePPTransferMetadata,
@@ -51,6 +52,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
     collect_configured_register_regions,
     get_spec_dcp_size,
+    is_kv_transfer_group,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
@@ -179,6 +181,13 @@ class MooncakeTransferAddressMixin:
                 raise ValueError(f"Mooncake Mamba local TP {local_rank} does not belong to remote TP {remote_rank}")
 
         for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():
+            name = self.layer_names[local_layer_index]
+            local_canonical = name in getattr(self, "canonical_conv_layers", ())
+            remote_canonical = name in getattr(remote_metadata, "canonical_conv_layers", ())
+            if local_canonical != remote_canonical:
+                raise ValueError(f"Mooncake canonical history contract mismatch for layer {name!r}")
+            if local_canonical and (local_size != 1 or remote_size != 1):
+                raise ValueError("Canonical Qwen4 history requires local/remote TP=PCP=1")
             local_base_addrs = self.kv_caches_base_addr[local_layer_index]
             remote_base_addrs = remote_tp_metadata.kv_caches_base_addr[remote_layer_index]
             local_shapes = self.block_shapes[local_layer_index]
@@ -657,6 +666,8 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
         executor = self.transform_executor
         if executor is not None:
             executor.layers.clear()
+        canonical_components(self.vllm_config)
+        self.canonical_conv_scratch = {}
         self.kvpp_layer_owners = (
             map_kvpp_layers_to_owners(self.vllm_config, kv_caches.keys())
             if self.ascend_config.kvpp_config.size > 1
@@ -691,11 +702,17 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 if layer_name not in self.layer_name_to_group_index:
                     raise ValueError(f"Configured KV cache layer {layer_name!r} does not belong to a KV cache group.")
 
+                configured_layer_names.add(layer_name)
+                group_index = self.layer_name_to_group_index[layer_name]
+                group = self.kv_cache_config.kv_cache_groups[group_index]
+                if not is_kv_transfer_group(group):
+                    # Keep its allocator slot/mapping for local execution, but
+                    # never advertise a private draft cache to the peer.
+                    continue
                 cache_or_caches = kv_caches.get(layer_name)
                 if cache_or_caches is None:
                     raise ValueError(f"No KV cache was registered for configured layer {layer_name!r}.")
 
-                configured_layer_names.add(layer_name)
                 # Foreign target layers alias scratch. Publish persistent owners
                 # only; MTP caches are absent from owners and remain replicated.
                 owner = self.kvpp_layer_owners.get(layer_name)
@@ -708,8 +725,6 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                 block_shapes: list[tuple[int, ...]] = []
                 block_size_scales: list[int] = []
 
-                group_index = self.layer_name_to_group_index[layer_name]
-                group = self.kv_cache_config.kv_cache_groups[group_index]
                 is_circular = issubclass(group.manager_cls, CircularBufferManager)
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
@@ -721,6 +736,10 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
                         conv, checkpoint, _replay = caches
                         caches = (conv, checkpoint)
                         transfer_specs[spec_index] = wire_spec
+                    wire_spec, caches, scratch = canonical_binding(self.vllm_config, layer_name, wire_spec, caches)
+                    if scratch is not None:
+                        transfer_specs[spec_index] = wire_spec
+                        self.canonical_conv_scratch[layer_name] = scratch
                 # KVPP and layerwise reuse can store indexer K and scales in
                 # separate buffers on the peer. Always advertise per-component
                 # indexer addresses even when packed into one local page.
@@ -824,10 +843,12 @@ class MooncakeBaseConnectorWorker(MooncakeTransferAddressMixin):
             handshake_port=self.handshake_port,
             nhd_layers=tuple(nhd_layers),
             kv_transforms=kv_transforms,
+            canonical_conv_layers=tuple(self.canonical_conv_scratch),
         )
         self.kv_cache_specs = transfer_specs
         self.transfer_metadata = transfer_metadata
         self.nhd_layers = transfer_metadata.nhd_layers
+        self.canonical_conv_layers = transfer_metadata.canonical_conv_layers
         self.xfer_handshake_metadata = transfer_metadata
 
         logger.info(

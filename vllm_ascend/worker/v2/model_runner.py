@@ -390,6 +390,17 @@ class NPUModelRunner(GPUModelRunner):
                     self._shared_engram_shutdown_pending = pending
                     raise
             self.pd_dspark_aux_layer_ids = aux_layers
+            self._dflash_aux_producer = None
+            aux_config = getattr(self.ascend_config, "dflash_aux_config", None)
+            transfer = self.vllm_config.kv_transfer_config
+            if aux_config is not None and aux_config.enabled and transfer is not None and transfer.is_kv_producer:
+                from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+                from vllm_ascend.worker.v2.dflash_aux_producer import DFlashAuxProducer
+
+                self._dflash_aux_producer = DFlashAuxProducer(
+                    aux_config, get_eagle_decoder(self.model), is_last_pp_rank=self.is_last_pp_rank
+                )
         finally:
             # Join even when weight loading fails: these threads touch the NPU
             # device and must not outlive this call. Joining here is also before
@@ -715,6 +726,13 @@ class NPUModelRunner(GPUModelRunner):
     def shutdown(self) -> None:
         from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 
+        aux_close_error = None
+        aux_producer = getattr(self, "_dflash_aux_producer", None)
+        if aux_producer is not None:
+            try:
+                aux_producer.close()
+            except Exception as exc:
+                aux_close_error = exc
         expert_offload.shutdown(self)
         cow_page_views = getattr(self, "_cow_page_views", None)
         if cow_page_views is not None:
@@ -739,7 +757,7 @@ class NPUModelRunner(GPUModelRunner):
         if not getattr(self, "_shared_engram_parent_stopped", False):
             super().shutdown()
             self._shared_engram_parent_stopped = True
-        first_error = None
+        first_error = aux_close_error
         for embedding in shared_embeddings:
             if getattr(embedding, "local_vmm", False) is True:
                 continue
@@ -856,6 +874,9 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        aux_producer = getattr(self, "_dflash_aux_producer", None)
+        if aux_producer is not None:
+            aux_producer.abort_step()
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.begin_execution(not dummy_run and not is_profile)
 
@@ -917,7 +938,11 @@ class NPUModelRunner(GPUModelRunner):
                 finish_execution = getattr(self.model_state, "finish_execution", None)
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
+                if forward_failed and aux_producer is not None:
+                    aux_producer.abort_step()
         if not dummy_run and not is_profile:
+            if aux_producer is not None:
+                aux_producer.publish()
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:
@@ -1402,7 +1427,23 @@ class NPUModelRunner(GPUModelRunner):
         if self.spec_tree is not None:
             self.spec_tree.apply(input_batch, dummy_run=False)
         update_cos_sin(input_batch.positions)
+        aux_producer = getattr(self, "_dflash_aux_producer", None)
+        if aux_producer is not None and not self.model_state.kvpp_is_dummy_run:
+            aux_producer.prepare(input_batch)
         return result
+
+    def add_requests(self, scheduler_output):
+        super().add_requests(scheduler_output)
+        aux_producer = getattr(self, "_dflash_aux_producer", None)
+        if aux_producer is not None:
+            for data in scheduler_output.scheduled_new_reqs:
+                aux_producer.add_request(data)
+
+    def _remove_request(self, req_id):
+        aux_producer = getattr(self, "_dflash_aux_producer", None)
+        if aux_producer is not None:
+            aux_producer.remove_request(req_id)
+        return super()._remove_request(req_id)
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:

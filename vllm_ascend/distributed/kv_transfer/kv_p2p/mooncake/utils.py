@@ -77,7 +77,9 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
-def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
+def truncate_request_for_prefill(
+    request, *, hash_block_size: int | None = None, lookahead: int = 0, preserve_mtp: bool = False
+) -> None:
     """Leave the last prompt token to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the
@@ -86,6 +88,10 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params = request.kv_transfer_params
     if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
         return
+    if preserve_mtp:
+        from vllm_ascend.distributed.kv_transfer.mtp_held_token import preserve_mtp_held_token
+
+        preserve_mtp_held_token(request)
     if request.prompt_token_ids is not None:
         request.prompt_token_ids.pop()
     elif request.prompt_embeds is not None:
@@ -113,6 +119,15 @@ def get_global_kv_cache_groups(kv_cache_config: "KVCacheConfig") -> Sequence["KV
     if isinstance(global_groups, (tuple, list)) and global_groups:
         return global_groups
     return kv_cache_config.kv_cache_groups
+
+
+def is_kv_transfer_group(group: "KVCacheGroup") -> bool:
+    """Honor the allocator's group policy, including private native drafts.
+
+    Older group definitions omit this bit and retain their previous behavior.
+    Group IDs are never compacted: PP stage projections preserve empty slots.
+    """
+    return bool(getattr(group, "enable_kv_transfer", True))
 
 
 def get_group_distinct_specs(group: "KVCacheGroup") -> tuple["KVCacheSpec", ...]:
@@ -323,8 +338,16 @@ def collect_configured_register_regions(
                 max(previous_range[1], register_end),
             )
 
+    groups = getattr(kv_cache_config, "kv_cache_groups", None)
+    transferable_layers = (
+        {name for group in groups if is_kv_transfer_group(group) for name in group.kv_cache_specs}
+        if isinstance(groups, (list, tuple))
+        else None
+    )
     for tensor_config in kv_cache_config.kv_cache_tensors:
         layer_names = get_kv_cache_tensor_layers(tensor_config)
+        if transferable_layers is not None:
+            layer_names = [name for name in layer_names if name in transferable_layers]
         if not layer_names:
             continue
 
@@ -572,6 +595,7 @@ __all__ = [
     "ensure_zmq_send",
     "get_global_kv_cache_groups",
     "get_group_distinct_specs",
+    "is_kv_transfer_group",
     "group_concurrent_contiguous",
     "split_if_not_byte_contiguous",
     "string_to_int64_hash",

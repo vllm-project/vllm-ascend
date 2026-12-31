@@ -193,17 +193,17 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, allow_p
 
 # TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
 def _resolve_tree_fa3_backend(backend: str, selector) -> str:
-    """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
+    """Bind a persistent draft or target FA3 role while loading the model."""
     # Model configuration imports platforms during initialization.
+    from vllm.compilation import backends
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import AttentionType
 
     config = get_current_vllm_config_or_none()
     if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
-    mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:
-        raise ValueError(mask_error)
+        raise ValueError("MegaTree requires flash_attn_npu_3 for dense decoder attention")
     dense_backends = (
         "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
         "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
@@ -216,13 +216,10 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
         or not _validate_fa3_global_constraints(config, allow_local_draft=False)
     ):
         raise ValueError(f"MegaTree requires a compatible dense FA3 decoder, got {backend} with {selector}")
-    try:
-        from flash_attn_npu_3.custom_mask import fa3_custom_mask
-    except ImportError as exc:
-        raise ValueError(mask_error) from exc
-    if not callable(fa3_custom_mask):
-        raise ValueError(mask_error)
-    return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
+    # Metadata builders are created after the temporary loader tag is restored.
+    # Save the role in the backend class instead of re-reading that tag later.
+    role = "Draft" if backends.model_tag == "dflash_head" else "Verify"
+    return f"vllm_ascend.attention.tree_attention.fa3_tree.AscendTree{role}FA3AttentionBackend"
 
 
 def _validate_flash_attn_npu_3(backend_key, selector) -> bool:

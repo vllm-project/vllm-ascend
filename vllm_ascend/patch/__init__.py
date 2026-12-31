@@ -133,6 +133,8 @@
 #       Ascend config must be initialized before selecting the DyntraLB DP
 #       engine core. Upstream does not expose a hook for this runtime selection.
 #    How：
+#       Load native general plugins before Ascend config resolves model
+#       capabilities.
 #       Install the single `run_engine_core` wrapper: initialize the ascend
 #       config, select `DyntraLBDPEngineCoreProc` when DyntraLB is enabled,
 #       then delegate to the upstream entry point stashed at import. Otherwise,
@@ -854,6 +856,9 @@
 #       Preserve physical `prefill_context_parallel_size` during
 #       `DFlashSpeculator.__init__`, and clear `use_pcp=False` before backend
 #       cache lookup when `model_tag in ("dflash_head", "dspark_head")`.
+#       Tree decoding bypasses the loader-agnostic selector cache during model
+#       initialization, preserving distinct draft/target backend classes for
+#       metadata builders created after the loader scope has exited.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/65643
 #    Future Plan:
@@ -861,6 +866,8 @@
 #       vLLM merges #65643 and all supported vLLM versions preserve physical
 #       `prefill_context_parallel_size` in `DFlashSpeculator.__init__` and
 #       clear `use_pcp` for `dflash_head`/`dspark_head` in `selector.py`.
+#       Remove the tree-only cache bypass when upstream #71940 includes the
+#       loader role in backend selection/cache identity.
 #
 # ** 16. File: worker/patch_eagle_speculator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
