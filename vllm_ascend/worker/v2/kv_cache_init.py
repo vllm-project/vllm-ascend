@@ -85,6 +85,13 @@ def ascend_kv_cache_init(vllm_model_runner: Any, vllm_config: VllmConfig, kv_cac
                 vllm_model_runner.init_kv_cache = init.original
 
 
+def _page_slot_region(page: torch.Tensor) -> CacheRegion:
+    start = page.data_ptr()
+    if page.ndim and page.numel():
+        return CacheRegion(page.device, start, start + page.shape[0] * page.stride(0) * page.element_size())
+    return CacheRegion.of(page)
+
+
 def resolve_copy_pages_by_allocation(
     pages: list[torch.Tensor],
     manager_pages: dict[str, torch.Tensor],
@@ -105,7 +112,7 @@ def resolve_copy_pages_by_allocation(
             raise RuntimeError(f"Missing or stale manager page for block-copy views of {name}.")
         if num_blocks and any(not t.ndim or t.shape[0] % num_blocks for t in planes):
             raise RuntimeError(f"Incompatible block-copy geometry for {name} and {num_blocks} manager blocks.")
-        key = CacheRegion.of(manager)
+        key = _page_slot_region(manager)
         owner, previous = by_span.setdefault(key, (name, planes))
         if tuple(t.nbytes for t in previous) != tuple(t.nbytes for t in planes):
             raise RuntimeError(f"Conflicting block-copy planes for {owner} and {name}.")
@@ -113,7 +120,7 @@ def resolve_copy_pages_by_allocation(
     result = []
     matched = set()
     for page in pages:
-        key = CacheRegion.of(page)
+        key = _page_slot_region(page)
         if key not in by_span:
             result.append(page)
             continue
@@ -123,7 +130,7 @@ def resolve_copy_pages_by_allocation(
         if key not in matched:
             result.extend(planes)
             matched.add(key)
-    missing = sorted(name for name in by_layer if CacheRegion.of(manager_pages[name]) not in matched)
+    missing = sorted(name for name in by_layer if _page_slot_region(manager_pages[name]) not in matched)
     if missing:
         raise RuntimeError(f"Missing runner pages for block-copy views of {missing}.")
     return result

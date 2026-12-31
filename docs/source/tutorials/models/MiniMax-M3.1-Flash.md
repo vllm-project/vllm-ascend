@@ -544,6 +544,18 @@ For the capture limit, A2 and A3 explicitly set it to 512 tokens per DP engine. 
 
 Capturing larger decode shapes can increase HBM usage and reduce the memory available for KV cache. CPU dispatch tests verified graph selection at the two caps. These tests do not quantify the HBM or throughput impact of changing only the capture limit.
 
+**Decode batch size tuning with fine-grained Embedding TP**
+
+For decode-only instances with fine-grained Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`), consider the following recommendations to reduce decode latency.
+
+1. When using DSpark speculative decoding, use the following formula as a starting point for `MAX_BATCHED_TOKENS`. Set `NUM_SPECULATIVE_TOKENS` to the value of `num_speculative_tokens` in `--speculative-config`.
+
+    ```bash
+    MAX_BATCHED_TOKENS=$((MAX_NUM_SEQS * (1 + NUM_SPECULATIVE_TOKENS)))
+    ```
+
+2. Since `MAX_BATCHED_TOKENS` scales with `MAX_NUM_SEQS` in this formula, set `MAX_NUM_SEQS` close to the expected concurrency per DP rank, allowing for traffic spikes and uneven load across ranks. At low concurrency, an oversized batch token budget may still increase decode latency.
+
 Start all Prefill and Decode hosts within a few seconds of each other. Waiting for one role to become ready before starting the next can cause the distributed rendezvous to time out. Start the proxy or, on 950DT, the Coordinator after every HTTP-serving instance prints `Application startup complete`.
 
 Monitor the role logs while weights load and graph capture completes. Startup duration depends on storage, hardware, and the selected configuration; use continuing log progress to monitor initialization, and wait for `Application startup complete` on every HTTP-serving instance to judge readiness. If logs stop progressing or report an error, follow [Startup Troubleshooting](#102-model-loading-is-still-in-progress-or-startup-fails) before starting the proxy or Coordinator.

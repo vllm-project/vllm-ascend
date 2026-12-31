@@ -495,7 +495,7 @@ The authoritative decision is made by the gate evaluator (`.github/workflows/scr
 
 ### /ci skip
 
-Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, no protected `.github/` paths touched, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
+Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces the old `skip_ci` label triggers: adding the label alone neither starts a workflow run nor grants the waiver — a maintainer (write access or above) must explicitly comment `/ci skip`. The gate re-verifies all conditions live (revert title, `skip_ci` label applied by a write+ user, and an active `write+` `/ci skip` comment) before writing `ci-gate` as waived.
 
 **Usage:**
 
@@ -517,7 +517,7 @@ Grant or revoke the CI waiver for an eligible `[Revert]` pull request. Replaces 
 Semantics:
 
 - Only users with **write** permission or above can use it (the `skip_ci` label itself must also be applied by a user with write access or higher).
-- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form), carries the `skip_ci` label, and does not touch protected `.github/` paths — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
+- An eligible revert PR is one whose title is `[Revert] ...` (or GitHub's auto-generated `Revert "..."` form) and carries the `skip_ci` label — a verified waiver lets the PR merge without any CI run, but a failed `/ci nightly` still blocks it.
 - The gate re-verifies every condition live before writing the `ci-gate` status: the command cannot grant a waiver the PR does not qualify for, and a later label removal or PR edit re-fails the gate on the next evaluation.
 - `/ci skip revoke` removes the `skip_ci` label and re-evaluates the gate, which then shows the regular CI requirement: comment `/ci run` to test the latest commit.
 

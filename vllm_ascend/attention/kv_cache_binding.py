@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bind Core pages to Ascend attention layers and resolve their transfer views."""
 
+import math
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
@@ -72,24 +73,24 @@ def _first_block_end(view: torch.Tensor) -> int:
 
 
 def planes_match_page(bound: tuple[torch.Tensor, ...], page: torch.Tensor) -> bool:
-    if len(bound) < 2:
+    if len(bound) < 2 or page.ndim != 4 or not page.numel():
         return False
-    # Core exposes BHNC even for physical BNHC. Validate the pitch and range
-    # to reject stale bindings without inferring the layout from the strides.
-    if page.ndim != 4 or page.stride(0) * page.shape[0] != page.numel():
+    # Core exposes BHNC even for physical BNHC, and padded pages advance by a
+    # larger block stride while keeping each block's payload contiguous.
+    block_elems = math.prod(page.shape[1:])
+    if page.stride(0) < block_elems or byte_span(page, first_block=True) != block_elems * page.element_size():
         return False
-    region = CacheRegion.of(page)
-    offset = region.start
+    offset = page.data_ptr()
     for part in bound:
         if (
             not isinstance(part, torch.Tensor)
-            or part.device != region.device
+            or part.device != page.device
             or not part.is_contiguous()
             or part.data_ptr() != offset
         ):
             return False
         offset += part.nbytes
-    return offset == region.end and region.end - region.start == page.nbytes
+    return offset - page.data_ptr() == page.nbytes
 
 
 def _matches_block_mapping(view: torch.Tensor, page: torch.Tensor) -> bool:

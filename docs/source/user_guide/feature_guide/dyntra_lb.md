@@ -46,7 +46,7 @@ When both `dyntra_lb_config.enabled` and `recompute_scheduler_enable` are `true`
 the Decode node uses the combined DyntraLB recompute scheduler.
 
 Add the following arguments to an existing, working single-node Decode command.
-This fragment enables dynamic mode by default, which is recommended for production scenario:
+This fragment enables dynamic mode by default, which is recommended for production scenarios:
 
 ```bash
   --additional-config '{
@@ -132,7 +132,7 @@ DyntraLB pipelines each load-balancing decision across two engine steps:
 2. all DP ranks synchronize their wave/idle state
 3. each active rank prepares the local waiting requests whose remote KV cache
    is ready
-4. the ranks all-gather the KV-block counts of running and admissible waiting
+4. the ranks all-gather the KV-cache block counts of running and admissible waiting
    requests across the Decode DP group
 5. the planner generates a per-rank plan that can pause local running requests,
    admit selected local waiting requests, or freeze new admission
@@ -156,7 +156,7 @@ parameters, concurrency, and P/D topology.
 
 1. Set `start_step=0`, `mode="static"`, and
    `enable_diagnostics=true` for a short troubleshooting or functional run.
-2. Confirm that every Decode rank enters the same workload-collection steps
+2. Confirm that every DP rank enters the same workload-collection steps
    and that requests complete without persistent KV-waiting states.
 3. Compare throughput and latency with DyntraLB disabled.
 4. Turn diagnostics off for performance measurement.

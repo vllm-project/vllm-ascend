@@ -33,9 +33,9 @@ def create_contiguous_cache_component_views(
         math.prod(shape) * get_dtype_size(dtype) for shape, dtype in zip(cache_shapes, cache_dtypes, strict=True)
     )
     if expected_size is not None and (
-        size != expected_size or raw_tensor.nbytes != expected_size or not raw_tensor.is_contiguous()
+        size > expected_size or raw_tensor.nbytes != expected_size or not raw_tensor.is_contiguous()
     ):
-        raise ValueError("Contiguous cache components require dense unpadded layer blocks.")
+        raise ValueError("Contiguous cache components require dense layer blocks.")
     return KVCacheComponentPlanes(
         view[0] for view in create_cache_component_views(raw_tensor, shapes, cache_dtypes, size)
     )
