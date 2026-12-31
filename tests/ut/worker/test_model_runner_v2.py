@@ -3054,6 +3054,30 @@ def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, k
         assert runner._can_skip_spec_cpu_length_sync() is expected
 
 
+@pytest.mark.parametrize("head_size,window,expected", [(512, None, True), (256, None, False), (512, 1024, False)])
+@patch("vllm_ascend.attention.backend_selector.get_current_hardware_profile")
+def test_gemma4_draft_cpu_length_sync(profile, head_size, window, expected):
+    from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model
+
+    profile.return_value.flash_attn_npu_3_models = {FlashAttentionNpu3Model.GEMMA4}
+    runner, _, _ = _device_length_runner("gemma4_text")
+    runner.model_config.hf_config.architectures = ["Gemma4ForCausalLM"]
+    runner.speculative_config.target_model_config = runner.model_config
+    config = SimpleNamespace(model_config=runner.model_config, speculative_config=runner.speculative_config)
+    layers = {
+        "full": SimpleNamespace(head_size=512, sliding_window=None),
+        "other": SimpleNamespace(head_size=head_size, sliding_window=window),
+    }
+    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    fa3 = Mock()
+    fa3.full_cls_name.return_value = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+    runner.speculator = SimpleNamespace(
+        vllm_config=config, draft_attn_layer_names=set(layers), attn_groups=[[SimpleNamespace(backend=fa3)]]
+    )
+    runner.initialize_spec_cpu_length_sync()
+    assert runner._can_skip_spec_cpu_length_sync() is expected
+
+
 @pytest.mark.parametrize(
     "unsupported",
     ["no_spec_config", "no_speculator", "method", "no_draft_config", "draft_arch", "target_arch"],

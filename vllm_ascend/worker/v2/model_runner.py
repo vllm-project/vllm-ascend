@@ -1571,7 +1571,9 @@ class NPUModelRunner(GPUModelRunner):
             return
         model_tag = f"{spec.method}_head"
         if self._skip_fa3_cpu_length_sync:
-            self._skip_fa3_cpu_length_sync = supports_fa3_device_lengths(draft_config, model_tag)
+            self._skip_fa3_cpu_length_sync = supports_fa3_device_lengths(
+                draft_config, model_tag, draft_layer_names=getattr(self.speculator, "draft_attn_layer_names", None)
+            )
         elif callable(initialize_cpu_lengths) and all(
             backend is AscendFlashAttentionBackend for backend in draft_backends
         ):

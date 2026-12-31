@@ -222,8 +222,10 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     return "vllm_ascend.attention.tree_attention.fa3_tree.AscendTreeDraftFA3AttentionBackend"
 
 
-def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None) -> bool:
-    """Keep the existing model-level FA3 policy separate from draft kernel eligibility."""
+def supports_fa3_device_lengths(
+    config: VllmConfig, model_tag: str | None, *, draft_layer_names: set[str] | None = None
+) -> bool:
+    """Preserve the original FA3 length policy when more draft layers can use FA3."""
     spec = config.speculative_config
     if config.model_config is None or getattr(spec, "enable_adaptive_verification", False):
         return False
@@ -248,7 +250,11 @@ def supports_fa3_device_lengths(config: VllmConfig, model_tag: str | None) -> bo
 
     local_dflash = spec.method == "dflash" and _is_supported_flash_attn_draft(spec, model_tag)
     if not (local_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config, model_tag)):
-        return False
+        # Every draft layer must match the original Gemma 4 full-attention route.
+        if not draft_layer_names:
+            return False
+        layers = config.compilation_config.static_forward_context
+        return all(_uses_gemma4_fa3(config, layers.get(name)) for name in draft_layer_names)
 
     cache_dtype = config.cache_config.cache_dtype
     draft = is_flash_attn_draft(spec, model_tag)
@@ -316,14 +322,16 @@ def _select_flash_attn_backend(backend_key, selector) -> str | None:
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
-    """Select FA3 for A2/A3 Gemma 4 512-dim full-attention decoder layers."""
+    """Match A2/A3 Gemma 4 full attention at selection time or on a bound layer."""
     from vllm.v1.attention.backend import AttentionType
 
     if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
         return False
+    # The selector exposes a flag, while a bound layer stores the window size.
     if (
         getattr(selector, "head_size", None) != 512
         or getattr(selector, "has_sliding_window", False)
+        or getattr(selector, "sliding_window", None) is not None
         or getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
     ):
         return False
