@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
-from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
+from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul, SwigluOAIAndMul
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
@@ -1739,24 +1739,25 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
 
 
 @pytest.mark.parametrize(
-    ("device", "online_gate", "online_down", "limit", "alpha", "beta", "mode", "clamp"),
+    ("device", "online_gate", "online_down", "act_cls", "limit", "alpha", "beta", "mode", "clamp"),
     [
-        (AscendDeviceType.A2, True, True, 0.0, 1.702, 1.0, 1, 0.0),
-        (AscendDeviceType.A3, True, True, None, None, None, 1, 0.0),
-        (AscendDeviceType.A5, True, True, None, None, None, 0, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, True, True, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0),
-        (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0),
-        (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0),
-        (AscendDeviceType.A3, False, False, None, None, None, 1, 0.0),
-        (AscendDeviceType.A5, False, False, None, None, None, 0, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, False, False, 0.0, None, None, 0, torch.finfo(torch.float32).max),
-        (AscendDeviceType.A5, False, False, 7.0, None, None, 1, 7.0),
-        (AscendDeviceType.A5, False, False, 0.0, 1.702, 1.0, None, None),
+        (AscendDeviceType.A2, True, True, SiluAndMul, 0.0, 1.702, 1.0, 1, 0.0),
+        (AscendDeviceType.A3, True, True, SiluAndMul, None, None, None, 1, 0.0),
+        (AscendDeviceType.A5, True, True, SiluAndMul, None, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, SiluAndMul, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, SiluAndMul, 7.0, None, None, 1, 7.0),
+        (AscendDeviceType.A5, True, False, SiluAndMul, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, True, SiluAndMul, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A3, False, False, SiluAndMul, None, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, False, SiluAndMul, None, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, False, False, SiluAndMul, 0.0, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, False, False, SiluAndMul, 7.0, None, None, 1, 7.0),
+        (AscendDeviceType.A5, False, False, SiluAndMul, 0.0, 1.702, 1.0, None, None),
+        (AscendDeviceType.A5, False, False, SwigluOAIAndMul, 0.0, None, None, None, None),
     ],
 )
 def test_shared_int_swiglu_uses_both_shared_loaders(
-    monkeypatch, device, online_gate, online_down, limit, alpha, beta, mode, clamp
+    monkeypatch, device, online_gate, online_down, act_cls, limit, alpha, beta, mode, clamp
 ):
     from vllm_ascend.quantization.method_adapters import AscendLinearMethod
     from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
@@ -1767,7 +1768,11 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
             AscendInt8PerChannelOnlineLinearMethod() if online else AscendLinearMethod(AscendW8A8DynamicLinearMethod())
         )
         return SimpleNamespace(
-            quant_method=method, weight=None, weight_scale=None, weight_scale_fp32=None, output_size_per_partition=128
+            quant_method=method,
+            weight=torch.empty((128, 128), dtype=torch.int8),
+            weight_scale=torch.ones(128, dtype=torch.bfloat16),
+            weight_scale_fp32=torch.ones(128, dtype=torch.float32),
+            output_size_per_partition=128,
         )
 
     config = SimpleNamespace(
@@ -1780,7 +1785,7 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
     )
     with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
         layer = SimpleNamespace(
-            gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=MagicMock(spec=SiluAndMul)
+            gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=MagicMock(spec=act_cls)
         )
     settings = SimpleNamespace(multistream_overlap_shared_expert=False, enable_shared_expert_dp=False)
     monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
