@@ -28,7 +28,6 @@ from vllm import SamplingParams
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
-from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
@@ -66,6 +65,8 @@ MEMCACHE_DRAM_SIZE = "16GB"
 UBSIO_MEM_SIZE_GB = 10
 TIER3_DRAIN_TIMEOUT_S = 120
 METRICS_PORT = get_open_port()
+CONTAINER_KEYWORDS = ("kubepods", "containerd", "docker", "crio", "lxc")
+DOCKERENV_FILE = Path("/.dockerenv")
 
 POOL_KV_TRANSFER_CONFIG = {
     "kv_connector": "AscendStoreConnector",
@@ -82,13 +83,29 @@ POOL_KV_TRANSFER_CONFIG = {
 }
 
 
+def _running_in_container() -> bool:
+    try:
+        with open("/proc/1/cgroup", encoding="utf-8") as cgroup:
+            if any(keyword in cgroup.read() for keyword in CONTAINER_KEYWORDS):
+                return True
+    except OSError:
+        pass
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as mountinfo:
+            root_mount = next(line.split() for line in mountinfo if line.split()[4] == "/")
+    except (OSError, StopIteration):
+        return False
+    return root_mount[root_mount.index("-") + 1] == "overlay"
+
+
 def _prepare_a5_memcache_runtime() -> None:
     """Make the nightly runner able to start MemCache on A5.
 
     The e2e workflow pre-provisions these through run_selected_tests.sh, while
     the nightly single-node workflow runs pytest directly.
     """
-    ensure_dockerenv_file()
+    if not DOCKERENV_FILE.exists() and _running_in_container():
+        DOCKERENV_FILE.touch()
 
     lib_dir = Path("/usr/lib/aarch64-linux-gnu")
     if not (lib_dir / "libcrypto.so").exists() and (lib_dir / "libcrypto.so.3").is_file():
