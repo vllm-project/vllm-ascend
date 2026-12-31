@@ -1,5 +1,7 @@
 # Non-Contiguous KV Cache
 
+This document introduces the non-contiguous KV cache layout, which keeps the logical block table unchanged and builds strided tensor views over the existing physical allocation. The layout applies to hybrid Attention + Mamba models and supported pure GQA Attention models.
+
 ## 1. Overview
 
 vLLM normally exposes a logical KV-cache block as a regular tensor view. On
