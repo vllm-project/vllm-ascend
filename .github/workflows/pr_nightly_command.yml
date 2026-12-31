@@ -16,6 +16,10 @@
 #
 
 name: Handle /nightly Command
+run-name: >-
+  ${{ github.event.action }} ·
+  PR #${{ github.event.client_payload.github.payload.issue.number }} ·
+  Comment ${{ github.event.client_payload.github.payload.comment.id }}
 
 on:
   repository_dispatch:
