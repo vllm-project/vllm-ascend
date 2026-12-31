@@ -49,7 +49,7 @@ import regex as re
 
 RELEASE_TAG_FILE = ".github/vllm-release-tag.commit"
 MAIN_COMMIT_FILE = ".github/vllm-main-verified.commit"
-TAG_PATTERN = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$")
+TAG_PATTERN = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?([.-].*)?$")
 SHA_PATTERN = re.compile(r"^[0-9a-f]{7,40}$")
 
 

@@ -57,7 +57,7 @@ jobs:
     # Only a completed relay run ships a payload; a cancelled relay (a newer
     # review replaced it) is covered by the replacing run.
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: linux-amd64-cpu-2-hk
+    runs-on: linux-cpu-2
     # Purely API-bound and fast (refresh_ci_gate.py never waits for CI); the
     # short timeout keeps a hung runner call from pinning a pool machine.
     timeout-minutes: 15

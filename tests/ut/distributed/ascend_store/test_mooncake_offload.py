@@ -424,6 +424,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_hbm_hit_still_prepares_a_store_load_without_new_blocks(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.enable_lookup = True
@@ -453,6 +454,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_full_prompt_queries_the_aligned_restart_boundary(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
         scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=0)
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
@@ -467,6 +469,7 @@ class TestMooncakeOffload(unittest.TestCase):
 
     def test_explicit_reuse_limit_bounds_offload_lookup(self):
         scheduler = LayerwiseKVPoolScheduler.__new__(LayerwiseKVPoolScheduler)
+        scheduler._prefetched_external_hit = None
         scheduler.use_block_key_layerwise = True
         scheduler.layerwise_offload = True
         scheduler.cache_transfer_granularity = 16
@@ -568,6 +571,7 @@ def test_missing_required_compressed_page_fails_closed():
         group_uses_align_state=[False],
         grouped_block_size=[128],
         use_eagle=False,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(sliding_window_reach=0)]),
         _group_reuses_buffer=lambda group: True,
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
@@ -656,6 +660,7 @@ def test_transfer_suffix_snapshots_match_next_step_keys(endpoint, size, hash_lag
         grouped_block_size=[size],
         group_uses_align_state=[False],
         cache_transfer_granularity=4096,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[SimpleNamespace(sliding_window_reach=0)]),
         _reused_layers_by_group={0: {0}},
         _is_layerwise_save_owner=lambda group: True,
         _layerwise_save_mask=lambda *_: None,

@@ -146,28 +146,55 @@ The fastest way to get a test environment is a container image. The container ne
         -it $IMAGE bash
     ```
 
-After an NPU container starts, install the development packages for your checkout. The nightly image already contains vLLM and vLLM Ascend:
+### Check a nightly image before running unit tests
+
+The `nightly-main` tag moves independently of your local checkout. A version mismatch can cause an import error before pytest collects any tests. Inside the container, compare the **vLLM** commit in the [image build information](./nightly_ci_test.md#inspecting-image-build-versions) with the commit verified for your vLLM Ascend `main` checkout.
 
 ```bash
+# Use your mounted checkout instead if you are testing local changes.
 cd /vllm-workspace/vllm-ascend/
-python3 -m pip install -r requirements-dev.txt
+cat .github/vllm-main-verified.commit
+python3 -c 'import json, sys; print(json.load(sys.stdin)["components"]["vllm"]["commit_sha"])' \
+    < /usr/share/vllm-ascend/build-info.json
 ```
 
-??? note "Mirrors that speed up downloads in mainland China"
+If the commits differ or the image does not record a commit, use a matching image or follow [Run CI locally](#run-ci-locally) to install the verified vLLM revision. The build information describes the original image and does not change when you reinstall packages.
 
-    The following mirrors are optional.
+The image includes the runtime packages. Install the test dependencies from the same checkout before running pytest, especially if pytest reports a missing plugin such as `pytest-mock`:
+
+```bash
+python3 -m pip install -r requirements-dev.txt
+python3 -m pip check
+```
+
+??? note "Retry a failed pip download or use a mirror in mainland China"
+
+    If a PyPI mirror returns HTTP 403 or stalls while downloading a wheel, retry with a different index for this command only. For example, if you can reach PyPI:
 
     ```bash
-    # APT and PyPI inside the container.
-    sed -i 's|ports.ubuntu.com|mirrors.huaweicloud.com|g' /etc/apt/sources.list
-    pip config set global.index-url https://mirrors.huaweicloud.com/repository/pypi/simple/
-
-    # PyTorch CPU wheels and the Ascend PyPI repository, for a TorchNPU development build or an x86 machine.
-    export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cpu/ https://repo.huaweicloud.com/ascend/repos/pypi"
-
-    # PyPI mirror for the NPU images.
-    pip config set global.index-url https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
+    python3 -m pip install -r requirements-dev.txt \
+        --index-url https://pypi.org/simple \
+        --extra-index-url https://download.pytorch.org/whl/cpu/ \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi \
+        --extra-index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly
     ```
+
+    Keep the extra indexes for CPU and Ascend wheels. To use a mirror, replace `https://pypi.org/simple` with one of the following URLs:
+
+    - Huawei Cloud: `https://mirrors.huaweicloud.com/repository/pypi/simple/`
+    - Alibaba Cloud: `https://mirrors.aliyun.com/pypi/simple/`
+    - Tsinghua University: `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`
+
+    ```bash
+    # Optional APT mirror inside the Ubuntu container.
+    sed -i 's|ports.ubuntu.com|mirrors.huaweicloud.com|g' /etc/apt/sources.list
+    ```
+
+??? note "Triton downloads in nightly NPU images"
+
+    Before removing any packages, run `python3 -m pip show triton-ascend triton` and compare the Triton Ascend version with `requirements.txt` in your checkout. If it matches and Triton works, leave both packages installed. Uninstalling them can force pip to download the large Triton wheel again.
+
+    If reinstalling community Triton overwrote Triton Ascend files, follow the [installation guide](../../getting_started/installation.md#installation-software-environment) to reinstall both packages with the version pinned by your checkout. Avoid `--no-deps` on a clean install because it skips required dependencies.
 
 Go to [Write and run tests](./testing.md) for the test commands.
 

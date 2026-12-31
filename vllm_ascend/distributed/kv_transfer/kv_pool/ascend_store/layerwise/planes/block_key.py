@@ -21,8 +21,8 @@ from typing import TYPE_CHECKING
 
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, RSWASpec, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -58,16 +58,9 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
     @staticmethod
     def _can_retain_running_prefix(worker: LayerwiseKVPoolWorker) -> bool:
-        if not (
-            worker.kv_role == "kv_producer"
-            and worker.backend_name == "mooncake"
-            and worker.kv_cache_config is not None
-            and worker.cacheable_group_ids
-        ):
+        if not (worker.kv_role == "kv_producer" and worker.backend_name == "mooncake" and worker.cacheable_group_ids):
             return False
         if not worker.block_key_hybrid:
-            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
             return (
                 worker.num_kv_cache_groups == 1
                 and worker.kv_cache_config.kv_cache_groups[0].manager_cls is FullAttentionManager
@@ -75,13 +68,13 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         if not supports_bounded_replay(worker.vllm_config.model_config):
             return False
         for group_id in worker.cacheable_group_ids:
-            specs = get_group_layer_layouts(worker.kv_cache_config.kv_cache_groups[group_id]).values()
-            if not all(
-                isinstance(layer_spec, FullAttentionSpec) and not isinstance(layer_spec, RSWASpec)
-                for layer_spec in specs
-            ):
+            manager_cls = worker.kv_cache_config.kv_cache_groups[group_id].manager_cls
+            if not (issubclass(manager_cls, FullAttentionManager) and not issubclass(manager_cls, RSWAManager)):
                 return False
         return True
+
+    def group_object_layout(self, group_id: int) -> tuple[int, int]:
+        return sum(self._worker.group_block_len[group_id]), 0
 
     # --- step entry points -----------------------------------------------------
 

@@ -160,9 +160,10 @@ class FlashGateLinear(GateLinear):
         logits = []
         for tile in x.split(ROUTER_TILE_ROWS, dim=0):
             rows = tile.shape[0]
-            padded = torch.nn.functional.pad(tile, (0, 0, 0, ROUTER_TILE_ROWS - rows))
-            scores, bias = super().forward(padded)
-            logits.append(scores[:rows])
+            if rows < ROUTER_TILE_ROWS or not tile.is_contiguous():
+                tile = torch.nn.functional.pad(tile, (0, 0, 0, ROUTER_TILE_ROWS - rows))
+            scores, bias = super().forward(tile)
+            logits.append(scores if rows == ROUTER_TILE_ROWS else scores[:rows])
         return (logits[0] if len(logits) == 1 else torch.cat(logits, dim=0)), bias
 
 

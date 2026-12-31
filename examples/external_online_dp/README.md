@@ -35,12 +35,24 @@ All the arguments that can be set by users are:
 8. `--pcp-size`: prefill context parallel size, default 1
 9. `--pp-size`: pipeline parallel size, default 1
 10. `--template` (alias `--script`): shell template path, default `./run_dp_template.sh`
+11. `--device-ids`: comma-separated local NPU IDs in allocation order, e.g. `2,4,6,7`
 
-Each local DP rank uses `TP × PCP × PP` consecutive devices. Device numbering starts
-at 0 on each node, independent of `--dp-rank-start`. This launcher requires each
+Each local DP rank takes the next `TP × PCP × PP` IDs from the list. Provide at
+least `dp_size_local × TP × PCP × PP` distinct non-negative IDs. Extra IDs are
+unused. By default, the launcher assigns consecutive IDs starting at 0 on each
+node, independent of `--dp-rank-start`. This launcher requires each
 rank's TP/PCP/PP workers to fit on one node; multi-node DP uses the rank offsets
 shown below. DCP reuses existing workers and is configured in the template rather
 than multiplied into the device count.
+
+**On shared servers, specify the local NPU IDs assigned to you.** The launcher
+uses the IDs directly. The supplied `run_dp_template.sh` overwrites the inherited
+`ASCEND_RT_VISIBLE_DEVICES` with each rank's IDs, even when you omit `--device-ids`.
+
+For example, if the parent shell sets `ASCEND_RT_VISIBLE_DEVICES=4,5,6,7`,
+`vllm serve --device-ids 0,1` selects devices `4,5` by indexing into that list.
+With `launch_online_dp.py`, the same option selects `0,1`. To use devices `4,5`
+for one TP2 instance, pass `--device-ids 4,5` to the launcher.
 
 Template paths and paths used inside the template are relative to the current
 working directory. Templates should run vLLM in the foreground. The launcher

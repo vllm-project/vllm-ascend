@@ -1,0 +1,11 @@
+pr: 26934
+entries:
+  - category: performance
+    text: >-
+      GLM-5.3-Flash on Ascend A3 with PCP=8 achieved 1.77% higher input
+      throughput in an AISBench comparison with 4,096 input tokens and one
+      output token per request. At 12.8438 req/s for the baseline and 13.0481
+      req/s for the optimized version, both kept mean TTFT below one second.
+      No configuration changes are required.
+    model: glm-5.3-flash
+    hardware: [A3]

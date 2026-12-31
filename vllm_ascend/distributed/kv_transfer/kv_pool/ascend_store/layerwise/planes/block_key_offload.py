@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, NamedTuple
 from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     BatchResultShapeError,
     require_aligned_batch_results,
@@ -50,15 +49,11 @@ def _make_snapshot(
     return BlockKeySnapshot(key, endpoint)
 
 
-def _num_retained_tokens(worker, group: int) -> int | None:
-    config = getattr(worker, "kv_cache_config", None)
-    if config is None or group not in worker._reused_layers_by_group:
+def _num_retained_tokens(worker: LayerwiseKVPoolWorker, group: int) -> int | None:
+    if group not in worker._reused_layers_by_group:
         return None
-    cache_group = config.kv_cache_groups[group]
-    spec = get_group_layout(cache_group)
-    if isinstance(spec, UniformTypeKVCacheSpecs):
-        spec = spec.kv_cache_specs[cache_group.layer_names[0]]
-    return getattr(spec, "num_retained_tokens", None)
+    reach = worker.kv_cache_config.kv_cache_groups[group].sliding_window_reach
+    return reach if reach > 0 else None
 
 
 def _continuation_window(worker, group, endpoint, page_tokens, request) -> slice | None:

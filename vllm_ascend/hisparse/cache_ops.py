@@ -14,6 +14,7 @@ import torch
 from vllm.triton_utils import triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.fast_residency import HOST_PLAN_BITMAP_WORDS, FastResidencyResolver
 from vllm_ascend.hisparse.host_pool import MappedHostTensor
 from vllm_ascend.ops.triton.hisparse import (
     gather_resident_rows_kernel,
@@ -28,11 +29,12 @@ from vllm_ascend.ops.triton.hisparse import (
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
-# Bound sequential writes per tile on the arch22 decode path.
-_BATCH_INVALIDATE_MAX_WRITES = 64
 _BATCH_INVALIDATE_TILE = 2048
-# Reserve an aligned record for the compact attention bitmap in each plan row.
-HOST_PLAN_BITMAP_WORDS = 8
+
+
+def gather_plan_width(topk: int) -> int:
+    # Contiguous bitmap plan, source, target and miss counts (not interleaved).
+    return topk + HOST_PLAN_BITMAP_WORDS + 2 * topk + 1
 
 
 def _load_resolver():
@@ -56,6 +58,9 @@ class ResolverWorkspace:
         *,
         max_topk: int | None = None,
         overlap: bool = False,
+        gather: bool = False,
+        cached_tokens_requests: int = 0,
+        cached_tokens: torch.Tensor | None = None,
     ) -> None:
         if not 0 < max_union_rows <= hot_size <= 32768 or max_rows <= 0:
             raise ValueError("HiSparse requires 0 < union <= hot_size <= 32768 and positive max_rows")
@@ -65,12 +70,28 @@ class ResolverWorkspace:
         self.max_topk = hot_size if max_topk is None else max_topk
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
+        self.fast_residency_resolver = None
+        if cached_tokens is not None or cached_tokens_requests > 0:
+            if cached_tokens is not None and (
+                cached_tokens.device != device or cached_tokens.ndim != 2 or cached_tokens.size(1) != hot_size
+            ):
+                raise ValueError("HiSparse shared cached_tokens must match workspace device and hot_size")
+            self.fast_residency_resolver = FastResidencyResolver(
+                cached_tokens_requests,
+                hot_size,
+                device,
+                cached_tokens=cached_tokens,
+            )
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # One resolved Host row per selected token, not per Hot-cache slot.
-        width = self.max_topk + (HOST_PLAN_BITMAP_WORDS if overlap else 0)
+        self.gather = gather
+        width = self.plan_width(self.max_topk) if overlap or gather else self.max_topk
         self.first_refs = torch.empty(max_rows * width, dtype=torch.int32, device=device)
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
+
+    def plan_width(self, topk: int) -> int:
+        return gather_plan_width(topk) if self.gather else topk + HOST_PLAN_BITMAP_WORDS
 
 
 def _cache_layout(host_cache: torch.Tensor, hot_cache: torch.Tensor) -> tuple[int, int, int, int]:
@@ -135,13 +156,18 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        logical_attention_capacity: int = 0,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
+        self.fast_residency_inputs: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.logical_attention_capacity = logical_attention_capacity
         self.overlap_host_cache: torch.Tensor | None = None
+        self.urma_group = None
+        self.urma_prefetch_workspace = None
 
     def hisparse_resolve_residency(
         self,
@@ -258,8 +284,8 @@ class HiSparseNPUOps:
             _check_tensor(stats, "stats", device, (torch.int64,), shape=(2,))
         if overlap_plan is not None:
             _check_tensor(overlap_plan, "overlap_plan", device, (torch.int32,), ndim=2)
-            if topk > 2048 or topk % 8 or overlap_plan.shape != (rows, topk + HOST_PLAN_BITMAP_WORDS):
-                raise ValueError("HiSparse overlap requires aligned TopK <= 2048 and a TopK + 8 bitmap plan")
+            if topk > 2048 or topk % 8 or overlap_plan.shape != (rows, workspace.plan_width(topk)):
+                raise ValueError("HiSparse overlap requires aligned TopK <= 2048 and a matching resolver plan")
         if (
             len({tensor is not None for tensor in (swap_counts, swap_host_physical_rows, swap_device_physical_rows)})
             != 1
@@ -279,6 +305,27 @@ class HiSparseNPUOps:
         resolve = workspace.native.hisparse_resolve_residency
         if plan is not None:
             resolve = resolve.c8
+        attention_stride = self.attention_block_stride
+        if attention_stride is None:
+            attention_stride = arguments["attention_block_stride"]
+        # Native overlap consumes dense rows and its refill plan in one launch.
+        logical_capacity = self.logical_attention_capacity if plan is None else 0
+        if logical_capacity:
+            # The resolver still compacts the output and plans swaps.
+            attention_stride = arguments["hot_cache"].shape[1]
+        attention_capacity = logical_capacity or self.attention_capacity
+        fast_inputs, self.fast_residency_inputs = self.fast_residency_inputs, None
+        if fast_inputs is not None and workspace.fast_residency_resolver is not None:
+            if workspace.fast_residency_resolver.try_resolve(
+                resolve,
+                arguments,
+                resolved,
+                attention_stride,
+                attention_capacity,
+                workspace.errors,
+                *fast_inputs,
+            ):
+                return
         resolve(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -304,14 +351,20 @@ class HiSparseNPUOps:
             arguments["source_block_size"],
             arguments["resident_block_size"],
             arguments["resident_null_block"],
-            arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
+            attention_stride,
             arguments["max_union_rows"],
-            self.attention_capacity,
+            logical_capacity or self.attention_capacity,
         )
+        if workspace.fast_residency_resolver is not None:
+            workspace.fast_residency_resolver.sync_after_fallback(arguments)
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
+        if self.urma_group is not None and self.urma_group.gather_follower(
+            self, miss_global_indices, miss_hot_indices, miss_counts
+        ):
+            return
         self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(
@@ -414,7 +467,7 @@ class HiSparseNPUOps:
             return
         if region_stride == 0 or num_state_rows == 0 or groups == 0:
             return
-        if not is_950() and num_tokens <= _BATCH_INVALIDATE_MAX_WRITES:
+        if not is_950():
             invalidate_written_slots_batched[(triton.cdiv(region_stride, _BATCH_INVALIDATE_TILE), groups)](
                 group_table,
                 request_state_indices,

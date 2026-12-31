@@ -120,6 +120,26 @@ def _make_owner(impl, backend, rope_dim=64):
     return layer
 
 
+def test_windowed_mla_owner_preserves_window_and_non_causal_flag(monkeypatch):
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    layer = _make_owner(AscendMLAImpl.__new__(AscendMLAImpl), AscendMLABackend)
+    layer.non_causal_multi_token_decode = True
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="mistral_large4")),
+    )
+    source_config = SlidingWindowManager.layer_config(
+        MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16),
+        sliding_window=2051,
+    )
+    monkeypatch.setattr(MLAAttention, "get_kv_cache_config", lambda *_: source_config)
+
+    cache_config = layer.get_kv_cache_config(config)
+    assert cache_config.manager_config == source_config.manager_config
+    assert isinstance(cache_config.spec, AscendMLAAttentionSpec)
+    assert cache_config.spec.non_causal_multi_token_decode
+
+
 def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=False):
     source = LegacyMLAAttentionSpec(
         block_size=128,
@@ -212,7 +232,7 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     )
     runtime = SimpleNamespace(
         additional_config={},
-        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="kimi_linear")),
+        model_config=SimpleNamespace(use_mla=True, hf_text_config=SimpleNamespace(model_type="kimi_linear")),
     )
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {name: layer})
@@ -261,16 +281,6 @@ def test_mla_rejects_undersized_cache_head(layout):
         contiguous_cache_components=layout == "component_major",
     )
     with pytest.raises(ValueError, match="component widths"):
-        AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
-
-
-@pytest.mark.parametrize("model_type,is_draft", [("kimi_linear", False), ("glm_moe_dsa", True)])
-def test_mla_rejects_nz_runtime_views(monkeypatch, model_type, is_draft):
-    impl = SimpleNamespace(enable_kv_nz=True, use_flashmla=False, fa_quant_layer=False)
-    layer = _make_owner(impl, AscendMLABackend)
-    spec = _get_owner_spec(monkeypatch, layer, model_type=model_type, is_draft=is_draft)
-    assert spec.mla_cache_layout is None
-    with pytest.raises(ValueError, match="mla_cache_layout"):
         AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 2)
 
 

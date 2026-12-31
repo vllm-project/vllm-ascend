@@ -188,6 +188,7 @@ class TestGLM53Store(unittest.TestCase):
                 self.assertEqual(worker.cacheable_group_ids, [0, 2, 3, 4])
                 self.assertEqual(scheduler.kv_cache_group_ids, [0, 1, 2, 3, 4])
                 self.assertEqual(worker.cache_transfer_granularity, 512)
+                scheduler._lookup_prefixes = None  # Exercise the worker RPC path.
                 for prompt_len, expected in ((512, 0), (1024, 512), (1025, 1024)):
                     scheduler.client = MagicMock()
                     scheduler.client.closed = False
@@ -443,7 +444,7 @@ class TestGLM53Store(unittest.TestCase):
             True,
             make_resolved_cache_config(workers[0][0].vllm_config, workers[0][0].kv_cache_config),
         )
-        scheduler.store_scheduler.batch_is_readable.side_effect = lambda keys: [key in readable for key in keys]
+        scheduler.store_scheduler.exists.side_effect = lambda keys: [int(key in readable) for key in keys]
         hit_request = SimpleNamespace(
             request_id="hit", prompt_token_ids=[1] * 513, num_tokens=513, block_hashes=[block_hash]
         )

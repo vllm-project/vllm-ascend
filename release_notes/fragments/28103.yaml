@@ -1,0 +1,6 @@
+pr: 28103
+entries:
+  - category: dependency
+    text: >-
+      Users of the A5 Ubuntu and openEuler Docker images now get FlashInfer
+      Ascend 0.1.0.dev20261223+master without a separate installation.

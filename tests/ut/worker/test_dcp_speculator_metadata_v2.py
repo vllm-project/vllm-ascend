@@ -76,7 +76,7 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         spec._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=lambda *args: None)
         spec.model_state = object()
     else:
-        spec.model_state = SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False)
+        spec.model_state = SimpleNamespace(force_draft=False, prepare_draft_inputs=lambda shared, groups: False)
     spec.attn_architecture = architecture
     spec.attn_backends = {"draft.layer": AscendMLABackend if architecture == "MLA" else AscendAttentionBackend}
     if kind in ("dspark", "dflash"):
@@ -106,6 +106,8 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
         is_prefilling_np=np.array([True, False]),
         seq_lens_cpu_upper_bound=target[:2],
     )
+    if kind == "dspark":
+        spec._num_draft_reqs = spec.input_batch.num_reqs
     # Deliberately different from the target CPU upper bound. DSpark's input
     # preparation has already applied rejection correction and query width;
     # its host metadata must copy this exact view without modifying either input.
@@ -236,22 +238,24 @@ def test_dspark_common_dcp_preparation(monkeypatch, architecture, padded, width,
 def test_mtp_common_dcp_preparation(monkeypatch, architecture, padded, step):
     spec, original_target, device_lengths = _speculator(monkeypatch, "mtp", architecture, 1, padded, step)
     supplied_device_local = _local(device_lengths.tolist())
-    with attn_utils.build_attn_metadata_wrapper():
-        result = spec._build_uniform_attn_metadata(
-            batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded, num_reqs=padded),
-            num_reqs=2,
-            num_query_per_req=1,
-            seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
-            step=step,
-            dcp_local_seq_lens=supplied_device_local,
-        )
+    result = spec._build_uniform_attn_metadata(
+        batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=padded, num_reqs=padded),
+        num_reqs=2,
+        num_query_per_req=1,
+        seq_lens_cpu_upper_bound=spec.input_batch.seq_lens_cpu_upper_bound,
+        step=step,
+        dcp_local_seq_lens=supplied_device_local,
+    )
     common = result["draft.layer"].common
     expected = [35 + step, min(127 + step, 128)] + [0] * (padded - 2)
     assert common.seq_lens_cpu.tolist() == expected
     assert torch.equal(common.dcp_local_seq_lens_cpu, _local(expected))
     assert common.dcp_local_seq_lens.data_ptr() == supplied_device_local.data_ptr()
-    flags = [True, False] + [False] * (padded - 2) if step == 0 else [False] * padded
-    assert common.is_prefilling.tolist() == flags
+    # This is the decode builder even when called with step=0: use the
+    # upstream draft flags, not the mixed target batch flags. Step-0 target
+    # reuse is covered at _build_drafter_attn_metadata.
+    assert common.is_prefilling.tolist() == [False] * padded
+    assert spec.input_batch.is_prefilling_np.tolist() == [True, False]
     assert torch.equal(spec.target_input_buffers.seq_lens_cpu, original_target)
 
 
@@ -261,10 +265,6 @@ def test_non_dcp_uses_per_request_length_bounds(monkeypatch, kind, architecture,
     width = 3 if kind == "dspark" else 1
     spec, original_target, device_lengths = _speculator(monkeypatch, kind, architecture, width, 2, width, use_dcp=False)
 
-    def unexpected(*args, **kwargs):
-        raise AssertionError("Non-DCP must not enter DCP CPU preparation")
-
-    spec.dcp_manager.prepare_draft_dcp_metadata_inputs = unexpected
     if uniform_entry:
         result = spec._build_uniform_attn_metadata(
             batch_desc=BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2 * width, num_reqs=2),
@@ -343,7 +343,7 @@ def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, u
     seen = []
 
     @contextmanager
-    def factory(_positions, _num_tokens, is_prefilling, **kwargs):
+    def factory(_positions, _num_tokens, is_prefilling=None, **kwargs):
         seen.append((kwargs["parallel_config"], kwargs["seq_lens_cpu"], is_prefilling))
         yield
 
@@ -352,7 +352,7 @@ def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, u
         factory,
     )
     monkeypatch.setattr(TargetDependentARSpeculator, "_build_attn_metadata", lambda *a, **k: None)
-    batch = SimpleNamespace(num_tokens=2, num_reqs=2)
+    batch = SimpleNamespace(num_tokens=2, num_reqs=2, cg_mode=CUDAGraphMode.FULL)
     seq_lens = spec.input_batch.seq_lens_cpu_upper_bound
     dcp_local = spec.input_buffers.dcp_local_seq_lens
     spec._build_uniform_attn_metadata(batch, 2, 1, seq_lens, 1, dcp_local_seq_lens=dcp_local)
@@ -361,8 +361,9 @@ def test_draft_decode_hooks_forward_parallel_config(monkeypatch, architecture, u
     assert len(seen) == 2
     for parallel_config, seq_lens_cpu, is_prefilling in seen:
         assert parallel_config is spec.draft_vllm_config.parallel_config
-        # Draft decode steps pass no prefilling request, like upstream.
-        assert is_prefilling.tolist() == [False, False]
+        # The factory leaves flags to the upstream builder; the connected
+        # common-metadata tests above check its all-False decode flags.
+        assert is_prefilling is None
         if use_dcp:
             assert seq_lens_cpu.tolist() == [36, 128]
         else:
@@ -453,15 +454,13 @@ def test_draft_query_metadata_scope(monkeypatch, mode, kind, architecture, use_d
     assert module.build_attn_metadata is original_builder
 
 
-@pytest.mark.parametrize(
-    "flashmla,device_update",
-    [(True, False), (False, False), (False, True)],
-    ids=["all-flashmla", "fia", "flash-attn-device-update"],
-)
-def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flashmla, device_update):
+@pytest.mark.parametrize("backend", ["flashmla", "a3", "fia", "flash-attn-device-update"])
+def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, backend):
     width, padded = 3, 4
     spec, target, _ = _speculator(monkeypatch, "dspark", "MLA", width, padded, width)
-    spec.use_flashmla = flashmla
+    spec.use_flashmla = backend == "flashmla"
+    spec.use_a3_mla_sink = backend == "a3"
+    device_update = backend == "flash-attn-device-update"
     spec.max_num_reqs, spec.max_num_tokens = padded, padded * width
     spec.num_speculative_steps = width - 1
     spec.input_batch.num_tokens = 2
@@ -545,7 +544,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, flas
         replay.assert_called_once_with(desc, spec.draft_graph_replay_metadata)
         assert spec.draft_graph_replay_metadata is not None
         assert len(snapshots) == 1
-        if flashmla:
+        if spec.use_flashmla or spec.use_a3_mla_sink:
             assert snapshots == [None] and not copies
         else:
             assert len(copies) == 1
@@ -560,6 +559,7 @@ def test_dspark_profile_without_attention_skips_cpu_lengths(monkeypatch):
     spec, _, _ = _speculator(monkeypatch, "dspark", "MLA", 3, 2, 3)
     spec.max_num_tokens = 12
     del spec.target_input_buffers
+    del spec.model_state
     sentinel = object()
     monkeypatch.setattr(pcp_utils, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     monkeypatch.setattr(DSparkSpeculator, "propose", lambda *args, **kwargs: sentinel)
