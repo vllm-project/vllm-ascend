@@ -27,6 +27,8 @@ class _TestMambaLayer(MambaBase):
 class _TensorOnlyAttentionLayer:
     """Models upstream attention hooks that only accept canonical tensors."""
 
+    binds_materialized_kv_cache: bool
+
     def __init__(self) -> None:
         self.kv_cache: object = torch.empty(0)
         self.bind_called = False
@@ -49,7 +51,7 @@ def test_glm_tail_binding_keeps_registered_tensor_and_wraps_model_cache():
 
 
 @pytest.mark.parametrize("use_binding", [False, True])
-def test_bind_kv_cache_to_layers_honors_layer_opt_in(use_binding) -> None:
+def test_bind_kv_cache_to_layers_honors_layer_opt_in(use_binding: bool) -> None:
     layer_name = "model.layers.0.self_attn"
     layer = _TensorOnlyAttentionLayer()
     layer.binds_materialized_kv_cache = use_binding
@@ -61,6 +63,7 @@ def test_bind_kv_cache_to_layers_honors_layer_opt_in(use_binding) -> None:
     assert registered[layer_name] is allocated
     assert layer.bind_called is use_binding
     if use_binding:
+        assert isinstance(layer.kv_cache, torch.Tensor)
         assert layer.kv_cache.shape == (2, 4)
         assert layer.kv_cache.data_ptr() == allocated.data_ptr()
     else:
