@@ -210,6 +210,7 @@ def test_non_first_rank_continues_deferred_mhc_state(monkeypatch, has_state):
     if post is None:
         assert layer.incoming[0] is None
     else:
+        assert layer.incoming[0] is not None
         torch.testing.assert_close(layer.incoming[0], post.squeeze(-1))
         assert layer.incoming[0].data_ptr() == post.data_ptr()
     assert layer.incoming[1] is comb
