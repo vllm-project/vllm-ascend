@@ -268,8 +268,12 @@ def _validate_indexer_spec(spec: AscendSFAIndexerCacheSpec) -> None:
         raise ValueError("HiSparse indexer C4 is not supported by this adapter.")
     if spec.cache_sparse_li_c8:
         if not (
-            (spec.dtype, spec.scale_dtype) in ((torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32))
-            and spec.scale_dim == 1
+            (spec.dtype, spec.scale_dtype, spec.scale_dim)
+            in (
+                (torch.int8, torch.float16, 1),
+                (torch.float8_e4m3fn, torch.float32, 1),
+                (torch.float8_e4m3fn, torch.float8_e8m0fnu, 4),
+            )
             and spec.num_kv_heads == 1
             and spec.head_size == 128
             and spec.block_size > 0
@@ -294,7 +298,8 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     width = spec.head_size
     key_bytes = block * heads * width
     scale_size = spec.scale_dtype.itemsize
-    scale_bytes = block * heads * scale_size
+    scale_dim = 4 if spec.scale_dtype == torch.float8_e8m0fnu else 1
+    scale_bytes = block * heads * scale_size * scale_dim
     offset = cache.storage_offset()
     # Core's view covers all bytes reserved for each token. The Indexer
     # kernels use a page with contiguous K followed by contiguous scales.
@@ -306,7 +311,7 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
         or pages <= 0
         or stride < manager_size * row_bytes
         or stride % width
-        or (offset + key_bytes) % scale_size
+        or (offset + key_bytes) % (scale_size * scale_dim)
         or stride % scale_size
         or offset + (pages - 1) * stride + manager_size * row_bytes > cache.untyped_storage().nbytes()
     ):
@@ -327,8 +332,8 @@ def _quantized_indexer_views(cache: torch.Tensor, spec: AscendSFAIndexerCacheSpe
     raw = torch.as_strided(cache, (0,), (1,), storage_offset=0).view(spec.scale_dtype)
     scale = torch.as_strided(
         raw,
-        (pages, block, heads, 1),
-        (stride // scale_size, 1, 1, 1),
+        (pages, block, heads, scale_dim),
+        (stride // scale_size, scale_dim, scale_dim, 1),
         storage_offset=(offset + key_bytes) // scale_size,
     )
     return key, scale
@@ -344,6 +349,31 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
 
     block, width = key.shape[1], key.shape[-1]
     count = slots.numel()
+    if scale.dtype == torch.float8_e8m0fnu:
+        if (
+            values.dtype != key.dtype
+            or key.dtype != torch.float8_e4m3fn
+            or scales.dtype != scale.dtype
+            or scale.shape != (*key.shape[:-1], 4)
+            or scales.numel() != 4 * count
+            or values.numel() != count * width
+        ):
+            raise ValueError("Invalid HiSparse MXFP8 indexer key or scale geometry.")
+        if not count:
+            return
+        # Copy four exponent bytes as one word, preserving their bits and the page stride.
+        packed = scale.view(torch.int32)
+        store_indexer_key_scale(
+            values.contiguous().view(torch.int8).reshape(count, width),
+            scales.contiguous().reshape(count, 4).view(torch.int32).reshape(-1),
+            slots.reshape(-1),
+            key.view(torch.int8),
+            packed,
+            block_size=block,
+            key_block_stride=key.stride(0),
+            scale_block_stride=packed.stride(0),
+        )
+        return
     if values.numel() != count * width or scales.numel() != count:
         raise ValueError("HiSparse C8 indexer writes require matching token/slot counts.")
     if (

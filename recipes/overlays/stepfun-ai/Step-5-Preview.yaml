@@ -8,7 +8,7 @@ meta:
     ascend_950dt_8x: [ascend_w8a8_mxfp8]
   hardware:
     # The tutorial uses a different image tag for this topology.
-    ascend_950dt_8x: supported
+    ascend_950dt_8x: verified
 strategy_hardware:
   single_node_tp:
     npu: unsupported

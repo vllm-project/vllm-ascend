@@ -137,6 +137,60 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     torch.testing.assert_close(raw, original, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("padding", [0, 384])
+def test_hisparse_mxfp8_indexer_writes_four_scale_bytes_per_key(monkeypatch, padding):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.hisparse.binding import _quantized_indexer_views
+    from vllm_ascend.models.glm54.attention import Glm54HiSparseIndexerBackend
+    from vllm_ascend.ops.triton import sfa_indexer_store
+
+    source = AscendSFAIndexerCacheSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, cache_role=SparseCacheRole.INDEXER
+    )
+    monkeypatch.setattr(AscendSFAIndexerBackend, "_build_cache_spec", lambda self, spec, cfg: spec)
+    backend = Glm54HiSparseIndexerBackend.__new__(Glm54HiSparseIndexerBackend)
+    backend.head_dim = 128
+    backend.enable_sparse_li_c8 = False
+    cfg = NS(attention_config=NS(indexer_kv_dtype="mxfp8"))
+    spec = backend._build_cache_spec(source, cfg)
+    spec = align_hisparse_indexer_specs({"indexer": spec})["indexer"]
+    assert spec.cache_sparse_li_c8 and spec.state_content_size_bytes == 132
+
+    # Leave a guard before the first page and between pages to catch incorrect offsets or strides.
+    pitch = 128 * 132 + padding
+    slab = torch.full((128 + 2 * pitch,), 83, dtype=torch.uint8)
+    cache = slab[128:].view(spec.dtype).as_strided((2, 1, 128, 132), (pitch, 128 * 132, 132, 1))
+    key, scale = _quantized_indexer_views(cache, spec)
+    assert scale.shape == (2, 128, 1, 4) and scale.dtype == torch.float8_e8m0fnu
+    backend.k_cache = NS(kv_cache=(key, scale))
+
+    def store(values, words, slots, keys, scales, *, block_size, key_block_stride, scale_block_stride):
+        assert words.dtype == scales.dtype == torch.int32
+        assert key_block_stride == pitch and scale_block_stride * 4 == pitch
+        for row, slot in enumerate(slots.tolist()):
+            page, token = divmod(slot, block_size)
+            keys[page, token, 0].copy_(values[row])
+            scales[page, token, 0, 0] = words[row]
+
+    monkeypatch.setattr(sfa_indexer_store, "store_indexer_key_scale", store)
+    values = torch.arange(256, dtype=torch.uint8).reshape(2, 128)
+    exponents = torch.tensor([[0, 1, 254, 255], [129, 141, 5, 6]], dtype=torch.uint8)
+    slots = torch.tensor([127, 128])
+    expected = slab.clone()
+    for row, (page, token) in enumerate(((0, 127), (1, 0))):
+        start = 128 + page * pitch
+        k = start + token * 128
+        s = start + 128 * 128 + token * 4
+        expected[k : k + 128] = values[row]
+        expected[s : s + 4] = exponents[row]
+
+    scales = exponents.view(torch.float8_e8m0fnu).reshape(2, 2, 2)
+    backend.write_cache(values.view(torch.float8_e4m3fn), scales, slots)
+    assert torch.equal(slab, expected)
+    with pytest.raises(ValueError, match="MXFP8"):
+        backend.write_cache(values.view(torch.float8_e4m3fn), scales[:, 0], slots)
+
+
 def test_hisparse_preserves_glm54_indexer_math(monkeypatch):
     from vllm_ascend.attention import indexer
     from vllm_ascend.ops.mla import IndexerWrapper
@@ -329,6 +383,32 @@ def test_hisparse_configuration_retains_transfer_boundary():
     value.kv_transfer_config.kv_connector = "MultiConnector"
     with pytest.raises(ValueError, match="local HiSparse"):
         validate_glm54_config(value)
+
+
+def test_hisparse_window_config_keeps_whole_page_alignment():
+    source_impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
+    source_impl.c8_cache_dtype = torch.int8
+    source_spec = AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        cache_dtype_str="int8",
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        cache_sparse_sfa_c8=True,
+        block_stride_alignment=16 * 656,
+    )
+    source = NS(impl=source_impl, layer_name="main", get_kv_cache_spec=lambda _: source_spec)
+    layer = loop.LoopKVCache.__new__(loop.LoopKVCache)
+    torch.nn.Module.__init__(layer)
+    layer.impl = loop.HiSparseLoopAttentionImpl(source, 128)
+    layer.kv_lora_rank = 512
+    layer.qk_rope_head_dim = 64
+    window = layer.get_kv_cache_config(NS(parallel_config=NS(decode_context_parallel_size=1)))
+    assert window.spec.get_block_stride_alignment() == 128 * 656
+    assert window.spec.uses_packed_sfa_main_cache
+    assert not window.spec.dcp_sharded
 
 
 def test_hisparse_planner_keeps_source_hot_and_window_owners():
