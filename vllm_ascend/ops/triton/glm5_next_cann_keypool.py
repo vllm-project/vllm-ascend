@@ -6,6 +6,12 @@ from types import SimpleNamespace
 
 from vllm.triton_utils import tl, triton
 
+from vllm_ascend.ops.direct_meta_aiv import (
+    is_direct_meta_aiv_enabled,
+    try_direct_keypool_meta,
+    try_direct_keypool_tail,
+)
+
 
 @triton.jit(do_not_specialize=["tail_rows", "tail_blocks", "cache_blocks", "INPUT_STRIDE", "INPUT_WIDTH"])
 def _write_keypool_caches_kernel(
@@ -299,6 +305,43 @@ def build_keypool_metadata(common, buffers, tokens, source, logical, ratio, *, q
     # pointers backed by allocated storage without adding a device operation.
     source_positions = common.positions if source else buffers.positions
     source_slots = common.slot_mapping if source else buffers.slot_mapping
+    if (
+        query_metadata is None
+        and is_direct_meta_aiv_enabled()
+        and try_direct_keypool_meta(
+            common.query_start_loc,
+            common.seq_lens,
+            source_positions,
+            source_slots,
+            buffers.positions,
+            buffers.slot_mapping,
+            buffers.seq_lens,
+            buffers.raw_seq_lens,
+            buffers.query_start_loc,
+            buffers.cum_query_lens,
+            buffers.start_pos,
+            buffers.pool_tail,
+            buffers.start_offsets,
+            buffers.pooled_slot_mapping,
+            n=n,
+            tokens=tokens,
+            source=source,
+            actual=common.num_actual_tokens,
+            pooled_rows=pooled,
+            logical=logical,
+            ratio=ratio,
+        )
+    ):
+        return (
+            buffers.positions[:tokens],
+            buffers.slot_mapping[:tokens],
+            buffers.seq_lens[:n],
+            buffers.raw_seq_lens[:n],
+            buffers.query_start_loc[: n + 1],
+            buffers.cum_query_lens[:n],
+            buffers.start_pos[:n],
+            buffers.pool_tail[:n],
+        )
     block = min(
         METADATA_BLOCK,
         max(METADATA_MIN_BLOCK, triton.next_power_of_2(triton.cdiv(max(tokens, n + 1), METADATA_PROGRAMS))),
@@ -369,6 +412,31 @@ def build_tail_inputs(common, pool, capacity, page_rows, retained_width, buffers
     writes = buffers["writes"].view(-1)[: n * width].view(n, width)
     state = buffers["state"].view(-1)[: n * width].view(n, width)
     retained = buffers["retained"].view(-1)[: n * width].view(n, width) if retained_width else None
+    if is_direct_meta_aiv_enabled() and try_direct_keypool_tail(
+        common.query_start_loc,
+        common.seq_lens,
+        common.positions,
+        common.slot_mapping,
+        common.block_table_tensor,
+        history,
+        writes,
+        state,
+        retained,
+        n=n,
+        actual=common.num_actual_tokens,
+        pool=pool,
+        capacity=capacity,
+        page_rows=page_rows,
+        width=width,
+        speculative=retained_width > 0,
+    ):
+        return SimpleNamespace(
+            history_indices=history,
+            write_indices=writes,
+            state_indices=state,
+            retained_indices=retained,
+            page_rows=page_rows,
+        )
     _build_keypool_metadata_kernel[(triton.cdiv(n + 1, METADATA_MIN_BLOCK),)](
         common.query_start_loc,
         common.seq_lens,
