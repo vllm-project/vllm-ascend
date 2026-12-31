@@ -780,7 +780,9 @@ def _make_vllm_config(
             use_eagle_block_drop=lambda: False,
         )
 
-    model_config = SimpleNamespace(max_model_len=max_model_len, hf_text_config=SimpleNamespace(), dtype=torch.float32)
+    model_config = SimpleNamespace(
+        max_model_len=max_model_len, hf_text_config=SimpleNamespace(linear_num_heads=num_heads), dtype=torch.float32
+    )
     model_config.get_num_attention_heads = lambda parallel_config: num_heads
 
     return SimpleNamespace(
