@@ -49,7 +49,7 @@ DP_SIZE = 8
 BLOCK_SIZE = 128
 PROMPT_TOKENS = 64 * 1024 + 4
 # The readback prompt stays small enough that its rewarm fits the free headroom
-# of the 1GB-per-rank DRAM tier without transient allocation failures.
+# of the 4GB-per-rank DRAM tier without transient allocation failures.
 TIER3_PROMPT_TOKENS = 6 * 1024 + 4
 PERF_PROMPT_TOKENS = 64 * 1024
 PERF_SHARED_TOKENS = 461 * BLOCK_SIZE
@@ -62,19 +62,22 @@ SECRET = "7391"
 # --- Storage tier -----------------------------------------------------------
 # UBS IO memory buffer in front of the UnderFS local-directory file backend.
 SSD_BUFFER_GB = 10
-# Memcache aligns the DRAM tier to whole GB and rejects a disabled tier together
-# with the storage tier, so one GB per rank is the smallest working tier.
-MEMCACHE_DRAM_SIZE = "1GB"
+# Sized so the fixed 64K perf working set fits the DRAM headroom between the
+# eviction watermarks: a 1GB tier thrashes during perf and the pool leg loses
+# ~44% throughput to UnderFS rewarm. 4GB keeps the perf phase DRAM-resident so
+# the A/B throughput gate is fair, while the scaled load below still overflows
+# the tier and exercises the SSD path.
+MEMCACHE_DRAM_SIZE = "4GB"
 # Eviction starts above 65% of the DRAM tier and stops at 55%. With the
 # documented 70/60 the load below leaves the tier exactly at the high
 # watermark without any eviction, so the storage tier is never read back.
 MEMCACHE_EVICT_THRESHOLD_HIGH = 65
 MEMCACHE_EVICT_THRESHOLD_LOW = 55
-# 256 prefixes of 16K tokens store more than the whole DRAM tier (8 GB) holds,
-# and every wave requests each prefix once at an in-flight concurrency of 256.
+# 1024 prefixes of 16K tokens store more than the whole DRAM tier (32 GB) holds,
+# and every wave requests each prefix once at an in-flight concurrency of 1024.
 LOAD_PROMPT_TOKENS = 16 * 1024
-LOAD_PREFIXES = 256
-LOAD_REQUESTS = 1024
+LOAD_PREFIXES = 1024
+LOAD_REQUESTS = 4096
 LOAD_MAX_OUTPUT_TOKENS = 8
 # Spilled pages reload through the storage tier, which costs throughput without
 # being a pool defect, so the three-tier gate is looser than the DRAM-only one.
@@ -392,6 +395,14 @@ def test_dsv41_flash_fp8_memcache_ssd_dp8(tmp_path: Path) -> None:
             f"rewarm_bytes+{rewarm_bytes:.0f} ssd_hits+{ssd_hits:.0f} answers={answers} eviction=confirmed",
             flush=True,
         )
+        # Informational DRAM/SSD recall statistics for analysis (no assertion).
+        dram_hits = _delta(before_memcache, after_memcache, "memcache_get_hits_dram_total")
+        print(
+            f"[kv_pool_tier3] case={CASE_NAME} recall stats readback_hit_tokens={hits:.0f} "
+            f"dram_hits+{dram_hits:.0f} ssd_hits+{ssd_hits:.0f} rewarm+{rewarm_delta:.0f} "
+            f"rewarm_bytes+{rewarm_bytes:.0f}",
+            flush=True,
+        )
 
     try:
         run_pool_ab(
@@ -408,12 +419,6 @@ def test_dsv41_flash_fp8_memcache_ssd_dp8(tmp_path: Path) -> None:
             perf_seed_block_tokens=BLOCK_SIZE,
             perf_assert_equal_hits=True,
             throughput_ratio=TIER3_THROUGHPUT_RATIO,
-            # The 1GB-per-rank DRAM tier is sized to force eviction during the
-            # load, so it thrashes during the 64K perf waves and the pool leg
-            # pays UnderFS rewarm overhead. The A/B throughput gate is not
-            # meaningful here: tier-3 correctness is enforced by verify_tier3
-            # and load throughput by the separate ssd-perf case.
-            gate=False,
             after_perf=verify_tier3,
         )
     finally:
