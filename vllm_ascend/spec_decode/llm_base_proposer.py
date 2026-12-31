@@ -1235,6 +1235,24 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             next_step_seq_lens = self.seq_lens_group[1][: common_attn_metadata.seq_lens.shape[0]]
             next_step_seq_lens.copy_(common_attn_metadata.seq_lens)
             next_step_seq_lens[:batch_size].sub_(num_rejected_tokens_gpu[:batch_size])
+            if (
+                self.method == "mtp"
+                and self.num_speculative_tokens == 2
+                and not getattr(self, "constant_draft_positions", False)
+                and not self.draft_model_config.use_mla
+                and not self.use_compress
+                and len(self.draft_attn_groups) == 1
+                and self.dcp_size == 1
+                and dcp_manager is None
+                and self.vllm_config.parallel_config.prefill_context_parallel_size == 1
+            ):
+                # For serial MTP2 the host mirrors still include rejected slots.
+                # Drop them only on the decode copy, as in multi-group MTP.
+                # _select_seq_lens will read back the advanced, bounded device
+                # lengths once for FIA. Keep the target and step 0 mirrors intact.
+                common_attn_metadata = self.shallow_copy_metadata(common_attn_metadata)
+                common_attn_metadata.seq_lens_cpu = common_attn_metadata._seq_lens_cpu = None
+                common_attn_metadata.num_computed_tokens_cpu = common_attn_metadata._num_computed_tokens_cpu = None
             common_attn_metadata.seq_lens = next_step_seq_lens
 
         if self.uses_mrope:
