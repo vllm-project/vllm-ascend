@@ -77,6 +77,51 @@ def test_backend_selection_is_opt_in_and_model_scoped(config, model_type, monkey
         probe.assert_not_called()
 
 
+@pytest.mark.parametrize("use_sfa", [False, True])
+@pytest.mark.parametrize("use_mx", [False, True])
+def test_hisparse_keeps_native_residency_with_optional_mx(config, monkeypatch, use_sfa, use_mx):
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerMetadataBuilder
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
+    from vllm_ascend.models.glm5.hisparse import Glm53HiSparseSFABackend
+
+    config.kv_transfer_config.is_kv_consumer = True
+    config.parallel_config.prefill_context_parallel_size = 1
+    config.attention_config.hisparse_config = SimpleNamespace(device_buffer_size=14336)
+    config.model_config.enforce_eager = False
+    config.compilation_config = SimpleNamespace(cudagraph_mode=SimpleNamespace(name="FULL_DECODE_ONLY"))
+    if use_sfa:
+        config.attention_config.backend_per_kind["mla_attention"] = SimpleNamespace(name="FLASHINFER_MLA_SPARSE")
+    if use_mx:
+        config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
+    probe = Mock()
+    monkeypatch.setattr(A5DeviceAdaptor, "_check_flashinfer_indexer", probe)
+    attention, index = A5DeviceAdaptor.get_sparse_mla_backends(config)
+    assert attention is (Glm53HiSparseSFABackend if use_sfa else None)
+    assert index is (indexer.Glm53HiSparseMXIndexerBackend if use_mx else None)
+    assert probe.call_count == int(use_mx)
+    if use_sfa:
+        assert attention.get_builder_cls() is AscendHiSparseMetadataBuilder
+        impl = attention.get_impl_cls()
+        assert issubclass(impl, AscendHiSparseImpl)
+        assert impl._sfa_preprocess_prolog_v3 is AscendHiSparseImpl._sfa_preprocess_prolog_v3
+        assert (
+            impl._execute_sparse_flash_attention_process is AscendHiSparseImpl._execute_sparse_flash_attention_process
+        )
+        assert impl._process_weights_for_fused_prolog_v3 is sfa.Glm53SFAImpl._process_weights_for_fused_prolog_v3
+    if use_mx:
+        assert issubclass(index.get_builder_cls(), AscendHiSparseIndexerMetadataBuilder)
+        assert index.write_cache is Glm53MXIndexerBackend.write_cache
+
+
+def test_hisparse_does_not_enable_separate_sparse_kv_offload(config, monkeypatch):
+    config.attention_config.hisparse_config = SimpleNamespace()
+    config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
+    ascend = SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=True))
+    monkeypatch.setattr("vllm_ascend.ascend_config.get_ascend_config", lambda: ascend)
+    with pytest.raises(ValueError, match="sparse KV offload"):
+        A5DeviceAdaptor.get_sparse_mla_backends(config)
+
+
 def test_mx_requires_consistent_cache_and_parallel_layout(config):
     config.kernel_config.sparse_indexer_topk_backend = "flashinfer"
     config.attention_config.indexer_kv_dtype = "int8"

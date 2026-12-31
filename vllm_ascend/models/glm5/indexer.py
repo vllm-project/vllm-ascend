@@ -9,7 +9,12 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
+from vllm_ascend.attention.indexer import (
+    AscendHiSparseIndexerBackend,
+    AscendHiSparseIndexerMetadataBuilder,
+    AscendSFAIndexerBackend,
+    AscendSFAIndexerMetadataBuilder,
+)
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
 from vllm_ascend.models.glm5 import mx_cache, qli_prolog
 
@@ -165,3 +170,15 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
 
     def write_cache(self, k_li, k_li_scale, slot_mapping, cache_scatter_indices=None):
         mx_cache.store_mx(self.k_cache.kv_cache, k_li.view(mx_cache.FP8), k_li_scale.view(mx_cache.MX), slot_mapping)
+
+
+class Glm53HiSparseIndexerMetadataBuilder(Glm53IndexerMetadataBuilder, AscendHiSparseIndexerMetadataBuilder):
+    """Run HiSparse's slot and page remap before the MX plan snapshots the table."""
+
+
+class Glm53HiSparseMXIndexerBackend(Glm53MXIndexerBackend, AscendHiSparseIndexerBackend):
+    """Use MX writes on the HiSparse slab. Top-k stays in logical token coordinates."""
+
+    @staticmethod
+    def get_builder_cls():
+        return Glm53HiSparseIndexerMetadataBuilder

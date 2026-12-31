@@ -1508,6 +1508,64 @@ def test_bf16_hisparse_indexer_passes_through_page_scatter_indices(monkeypatch):
     assert len(calls) == 1 and calls[0] is scatter_indices
 
 
+@pytest.mark.parametrize(
+    "dtype,scale_dtype,scale_dim",
+    [
+        (torch.float8_e4m3fn, torch.float32, 4),
+        (torch.float8_e4m3fn, torch.float8_e8m0fnu, 1),
+        (torch.int8, torch.float8_e8m0fnu, 4),
+    ],
+)
+def test_hisparse_rejects_mismatched_indexer_scales(indexer_spec, dtype, scale_dtype, scale_dim):
+    spec = replace(
+        indexer_spec,
+        block_size=128,
+        head_size=128,
+        dtype=dtype,
+        scale_dtype=scale_dtype,
+        scale_dim=scale_dim,
+        cache_sparse_li_c8=True,
+    )
+    with pytest.raises(ValueError, match="supported K128 scales"):
+        align_hisparse_indexer_specs({"indexer": spec})
+
+
+@pytest.mark.parametrize("manager_size,padding", [(128, 0), (128, 256), (256, 3 * 128 * 132)])
+def test_hisparse_mx_scale_views_preserve_shared_slab_bytes(indexer_spec, manager_size, padding):
+    spec = replace(
+        indexer_spec,
+        block_size=manager_size,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=4,
+        scale_dtype=torch.float8_e8m0fnu,
+        cache_sparse_li_c8=True,
+    )
+    spec = align_hisparse_indexer_specs({"indexer": spec})["indexer"]
+    assert spec.page_size_padded == manager_size * 132
+    offset, stride = 256, manager_size * 132 + padding
+    raw = torch.full((offset + 2 * stride,), 165, dtype=torch.uint8)
+    cache = raw.view(spec.dtype).as_strided((2, 1, manager_size, 132), (stride, manager_size * 132, 132, 1), offset)
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+    key, scale = caches["indexer"]
+    assert scale.shape == (*key.shape[:3], 4) and scale.dtype == torch.float8_e8m0fnu
+    assert scale.stride(0) == key.stride(0)
+    # Write all four distinct scale bytes on both sides of each 128-token page.
+    expected = raw.clone()
+    for manager in range(2):
+        for subpage in range(manager_size // 128):
+            page = manager * layer.hisparse_block_stride + subpage
+            start = offset + manager * stride + subpage * 128 * 132
+            for row in (0, 127):
+                values = torch.arange(4, dtype=torch.uint8) + row + page
+                scale.view(torch.uint8)[page, row, 0].copy_(values)
+                pos = start + 128 * 128 + row * 4
+                expected[pos : pos + 4] = values
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("padding", [0, 256])
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
 def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(

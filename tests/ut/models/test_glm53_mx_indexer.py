@@ -9,9 +9,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.models.glm5 import mx_cache as mx
 from vllm_ascend.models.glm5 import qli_prolog
-from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
+from vllm_ascend.models.glm5.indexer import Glm53HiSparseMXIndexerBackend, Glm53MXIndexerBackend
 
 pytestmark = pytest.mark.cpu_test
 
@@ -121,6 +122,44 @@ def test_decode_reuses_buffers_per_slot_and_clears_stale_rows():
         build("main", [129], [[7, 9]])
 
 
+def test_hisparse_mx_plan_uses_remapped_pages_and_write_slots():
+    # Each manager block holds two PA128 pages with three intervening pages
+    # owned by other layers. Graph replay must refresh the same physical views.
+    cls = Glm53HiSparseMXIndexerBackend.get_builder_cls()
+    builder = cls.__new__(cls)
+    builder.kernel_block_size = 128
+    builder.device = torch.device("cpu")
+    builder._cache_layers = [SimpleNamespace(hisparse_manager_block_size=256, hisparse_block_stride=5)]
+    builder._physical_metadata_buffers = {}
+    builder._table_capacity = (2, 2)
+    builder._slot_capacity = 3
+    builder.mx_plans = _plans(decode=True)
+    builder.short_kv = False
+    common = SimpleNamespace(num_reqs=1, num_input_tokens=3, slot_mapping=torch.tensor([256, 511, -1]))
+    logical = torch.tensor([[2, 3]], dtype=torch.int32)
+
+    def base_metadata(*args, **kwargs):
+        return SimpleNamespace(
+            query_start_loc=torch.tensor([0, 2], dtype=torch.int32),
+            actual_seq_lengths_key=torch.tensor([256], dtype=torch.int32),
+            block_table=logical,
+            slot_mapping=common.slot_mapping,
+        )
+
+    with patch.object(AscendSFAIndexerMetadataBuilder, "_build", base_metadata):
+        first = builder.build_for_graph_capture(common)
+        assert first.topk_selector.table.tolist() == [[5, 6]]
+        assert first.slot_mapping.tolist() == [640, 895, -1]
+        assert logical.tolist() == [[2, 3]] and common.slot_mapping.tolist() == [256, 511, -1]
+        logical.add_(2)
+        common.slot_mapping[:2].add_(256)
+        replay = builder.build_for_drafting(common, draft_index=0)
+    assert replay.topk_selector.table.data_ptr() == first.topk_selector.table.data_ptr()
+    assert replay.slot_mapping.data_ptr() == first.slot_mapping.data_ptr()
+    assert replay.topk_selector.table.tolist() == [[10, 11]]
+    assert replay.slot_mapping.tolist() == [1280, 1535, -1]
+
+
 @pytest.mark.parametrize("change", ["in_place", "rebind", "transpose"])
 def test_qli_prolog_skips_stale_packed_weights(change, monkeypatch):
     weight = torch.zeros(2048, 4096, dtype=mx.FP8)
@@ -158,8 +197,9 @@ def test_mx_rejects_missing_plan_before_projection_or_write():
     backend.write_cache.assert_not_called()
 
 
-def test_mx_fused_projection_gathers_and_writes_once_before_selection(monkeypatch):
-    backend = Glm53MXIndexerBackend.__new__(Glm53MXIndexerBackend)
+@pytest.mark.parametrize("backend_cls", [Glm53MXIndexerBackend, Glm53HiSparseMXIndexerBackend])
+def test_mx_fused_projection_gathers_and_writes_once_before_selection(monkeypatch, backend_cls):
+    backend = backend_cls.__new__(backend_cls)
     torch.nn.Module.__init__(backend)
     backend.n_head, backend.head_dim = 32, 128
     backend.k_cache = SimpleNamespace(kv_cache=(Mock(), Mock()))
@@ -167,20 +207,25 @@ def test_mx_fused_projection_gathers_and_writes_once_before_selection(monkeypatc
     query = torch.empty(1, 32, 128, dtype=mx.FP8)
     scales = torch.empty(1, 32, 2, 2, dtype=mx.MX)
     weights = torch.empty(1, 32)
-    key, key_scale, slots = Mock(), Mock(), Mock()
+    key, key_scale, slots = torch.empty(1, 128, dtype=mx.FP8), torch.empty(1, 4, dtype=mx.MX), torch.tensor([3])
     backend.prolog.run.return_value = (query, scales, key, key_scale, weights)
     events = []
 
     def finish():
         events.append("wait")
-        return key, key_scale, slots
+        return key.view(torch.uint8), key_scale.view(torch.uint8), slots
 
     backend._gather_cache_inputs = Mock(return_value=finish)
-    backend.write_cache = Mock(side_effect=lambda *_: events.append("write"))
+    store = Mock(side_effect=lambda *_: events.append("write"))
+    monkeypatch.setattr(mx, "store_mx", store)
     plan = mx.MXPlan(torch.tensor([0, 1]), torch.tensor([1]), torch.tensor([[0]]), 1)
     meta = SimpleNamespace(topk_selector=plan, num_actual_tokens=1, cache_scatter_indices=None)
     monkeypatch.setattr(mx, "select_mx", lambda *_: events.append("select"))
     backend.forward(None, None, None, meta)
     backend._gather_cache_inputs.assert_called_once_with(key, key_scale, meta)
-    backend.write_cache.assert_called_once_with(key, key_scale, slots, None)
+    store.assert_called_once()
+    cache, written, scales_out, written_slots = store.call_args.args
+    assert cache is backend.k_cache.kv_cache and written_slots is slots
+    assert written.dtype == mx.FP8 and written.data_ptr() == key.data_ptr()
+    assert scales_out.dtype == mx.MX and scales_out.data_ptr() == key_scale.data_ptr()
     assert events == ["wait", "write", "select"]

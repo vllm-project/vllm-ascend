@@ -67,7 +67,9 @@ class Glm53SFAMetadataBuilder(AscendSFAMetadataBuilder):
         return metadata
 
 
-class Glm53SFAImpl(AscendSFAImpl):
+class Glm53MLAPrologMixin(AscendSFAImpl):
+    """Share weight preparation without overriding the selected backend's KV lifecycle."""
+
     _mla: mla_prolog.Adapter | None = None
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
@@ -90,6 +92,8 @@ class Glm53SFAImpl(AscendSFAImpl):
             # Keep the native operator as fallback without retaining the layer.
             self._prolog_v3_op = partial(self._mla, proxy(self), self._prolog_v3_op)
 
+
+class Glm53SFAImpl(Glm53MLAPrologMixin):
     def _forward_impl(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
         args = layer_name, hidden_states, kv_cache, attn_metadata, output
         if (

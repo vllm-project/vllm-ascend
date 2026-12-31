@@ -1513,22 +1513,24 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         from vllm_ascend.ascend_config import get_ascend_config
 
         pc = vllm_config.parallel_config
-        if (
-            pc.decode_context_parallel_size != 1
-            or attention.hisparse_config is not None
-            or get_ascend_config().sparse_kv_offload_config.enabled
-        ):
-            raise ValueError("GLM-5.3 FlashInfer requires DCP1 without HiSparse or sparse KV offload")
+        if pc.decode_context_parallel_size != 1 or get_ascend_config().sparse_kv_offload_config.enabled:
+            raise ValueError("GLM-5.3 FlashInfer requires DCP1 without sparse KV offload")
 
+        hisparse = attention.hisparse_config is not None
         sfa = indexer = None
         if use_sfa:
-            from vllm_ascend.models.glm5.sfa import Glm53SFABackend
-
             if vllm_config.cache_config.cache_dtype != "fp8":
                 raise ValueError("GLM-5.3 FlashInfer sparse MLA requires an FP8 attention cache")
-            sfa = Glm53SFABackend
+            if hisparse:
+                from vllm_ascend.models.glm5.hisparse import Glm53HiSparseSFABackend
+
+                sfa = Glm53HiSparseSFABackend
+            else:
+                from vllm_ascend.models.glm5.sfa import Glm53SFABackend
+
+                sfa = Glm53SFABackend
         if use_mx:
-            from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend
+            from vllm_ascend.models.glm5.indexer import Glm53HiSparseMXIndexerBackend, Glm53MXIndexerBackend
 
             if not supports_prepacked_weights(vllm_config):
                 raise ValueError("GLM-5.3 FlashInfer indexer requires BF16 activations without LoRA or sleep mode")
@@ -1544,7 +1546,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             ):
                 raise ValueError("Use eager or FULL_DECODE_ONLY for the MX indexer cache")
             A5DeviceAdaptor._check_flashinfer_indexer()
-            indexer = Glm53MXIndexerBackend
+            indexer = Glm53HiSparseMXIndexerBackend if hisparse else Glm53MXIndexerBackend
         return sfa, indexer
 
     @staticmethod
