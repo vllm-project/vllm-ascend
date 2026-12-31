@@ -184,6 +184,105 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
+if vllm_version_is("0.35.0"):
+
+    @pytest.mark.parametrize(
+        "source,overrides,pp_size,use_mix",
+        [
+            (None, {}, 1, False),
+            ("", {}, 1, False),
+            ("hc_mix", {}, 1, True),
+            ("hc_mean", {}, 1, False),
+            (None, {"aux_hidden_state": "hc_mix"}, 1, True),
+            ("hc_mean", {"aux_hidden_state": "hc_mix"}, 1, True),
+            ("hc_mix", {"aux_hidden_state": "hc_mean"}, 1, False),
+            ("hc_mix", {"rope_theta": 10000}, 1, True),
+            ("hc_mix", lambda config: config, 1, True),
+            (None, {"aux_hidden_state": "hc_mix"}, 2, False),
+            ("block_input", {}, 1, None),
+            ("block_input", {}, 2, None),
+            ("hc_mix", {"aux_hidden_state": "typo"}, 1, None),
+        ],
+    )
+    def test_qwen4_exp_dflash2_capture(monkeypatch, source, overrides, pp_size, use_mix):
+        from vllm_ascend.models.qwen4_exp import model
+
+        hf_config = SimpleNamespace(specforge_artifact={"format": "sglang"})
+        if source is not None:
+            hf_config.aux_hidden_state = source
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_overrides=overrides),
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=pp_size, prefill_context_parallel_size=1, use_ubatching=False
+            ),
+            speculative_config=SimpleNamespace(
+                method="dflash",
+                draft_model_config=SimpleNamespace(architectures=["DFlash2DraftModel"], hf_config=hf_config),
+            ),
+        )
+        base = model.AscendQwen4ExpModel.__mro__[1]
+
+        class Attention(torch.nn.Module):
+            def forward(self, *, hidden_states, **kwargs):
+                return hidden_states
+
+        def init_layers(self, **kwargs):
+            torch.nn.Module.__init__(self)
+            self.config = SimpleNamespace(num_hidden_layers=2)
+            self.start_layer, self.end_layer = 0, 2
+            self.use_hc_sequence_parallel = False
+            self.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+            self.layers[0].linear_attn = Attention()
+            self.layers[1].self_attn = Attention()
+
+        def forward(self, input_ids, positions, **kwargs):
+            first = self.layers[0].linear_attn(hidden_states=input_ids + 1)
+            second = self.layers[1].self_attn(hidden_states=first + 2, positions=positions)
+            return second + 4
+
+        monkeypatch.setattr(base, "__init__", init_layers)
+        monkeypatch.setattr(base, "forward", forward)
+        monkeypatch.setattr(model, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+        if use_mix is None:
+            with pytest.raises(ValueError, match="aux_hidden_state"):
+                model.AscendQwen4ExpModel(vllm_config=config)
+            return
+        with patch.object(model.logger, "info_once") as info:
+            net = model.AscendQwen4ExpModel(vllm_config=config)
+        if not source and not overrides:
+            info.assert_called_once()
+            assert "hc_mean" in info.call_args.args[0]
+            assert "--hf-overrides" in info.call_args.args[0]
+        else:
+            info.assert_not_called()
+        net._set_aux_hidden_state_layers((0, 1, 2))
+        x = torch.ones(1, 1)
+        if not use_mix:
+            mean = (x, [x])
+            monkeypatch.setattr(net, "_forward_with_dflash2_aux", lambda *args, **kwargs: mean)
+            assert net.forward(x, torch.arange(1)) is mean
+            return
+        with pytest.raises(ValueError, match="layer index"):
+            net._set_aux_hidden_state_layers((3,))
+        net._set_aux_hidden_state_layers((0, 1, 2))
+        sample, aux = net.forward(x, torch.arange(1))
+        torch.testing.assert_close(aux, [x + 1, x + 3, sample])
+        torch.testing.assert_close(sample, x + 7)
+        net._set_aux_hidden_state_layers(())
+        torch.testing.assert_close(net.forward(x, torch.arange(1)), sample)
+
+    def test_qwen4_exp_incomplete_draft_config():
+        from vllm_ascend.models.qwen4_exp import model
+
+        assert not model._uses_dflash2_hc_mix(SimpleNamespace())
+        draft = SimpleNamespace(architectures=["DFlash2DraftModel"])
+        config = SimpleNamespace(
+            speculative_config=SimpleNamespace(method="dflash", draft_model_config=draft),
+            parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        )
+        assert not model._uses_dflash2_hc_mix(config)
+
+
 if not vllm_version_is("0.35.0"):
 
     def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
