@@ -332,12 +332,10 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
         self.gbsa_region_size = impl.region_size
         self.gbsa_topk = impl.topk_regions
         self.gbsa_block_size = kv_cache_spec.block_size
-        self.capture_sizes = set(vllm_config.compilation_config.cudagraph_capture_sizes or [])
-        # Graph-replay metadata buffers: on capture-sized steps the AICPU
-        # tensor must live at a stable address (baked into the captured
-        # graph) and be refreshed in place each step -- the FA3
-        # scheduler_buffers pattern.
-        self.gbsa_meta_buffers: dict[tuple, torch.Tensor] = {}
+        # Only retain schedules actually bound during capture. Layer geometry
+        # is fixed for this builder, so (request rows, query width) identifies
+        # the decode schedule, including its token and request dimensions.
+        self.gbsa_meta_buffers: dict[tuple[int, int], torch.Tensor] = {}
         # Persistent int64 staging for query_start_loc: the aclnn
         # GenericBlockSparseAttention operator requires cu_seqlens_q in
         # int64. build() refreshes it in place so captured verify graphs
@@ -348,6 +346,13 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
             device=device,
         )
 
+    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendStep5DSAMetadata:
+        metadata = self.build(0, common_attn_metadata)
+        decode = metadata.decode
+        if decode is not None and decode.gbsa_metadata is not None:
+            self.gbsa_meta_buffers[(metadata.num_decodes, decode.query_len)] = decode.gbsa_metadata
+        return metadata
+
     def _build_gbsa_metadata(
         self,
         positions: torch.Tensor,
@@ -355,16 +360,8 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
         seqused_kv: torch.Tensor,
         block_table: torch.Tensor,
         max_query_len: int,
-        *,
-        path: str,
-        use_graph_shape: bool,
     ) -> torch.Tensor:
-        """One AICPU scheduling pass per step for these query positions.
-
-        On capture-sized shapes the fresh tensor is copied into a persistent
-        buffer keyed by the shape signature, so a captured graph replays
-        against a stable address whose content is refreshed every step.
-        """
+        """Refresh a captured schedule in place when the decode layout matches."""
         counts = gbsa_expected_counts(
             positions,
             groups=self.gbsa_num_kv_groups,
@@ -384,17 +381,8 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
             max_pages=int(block_table.shape[1]),
             page_size=self.gbsa_block_size,
         )
-        if not use_graph_shape:
-            return metadata
-        buffer_key = (
-            path,
-            tuple(counts.shape),
-            int(cu_seqlens_q.shape[0]) - 1,
-            max_query_len,
-        )
-        buffer = self.gbsa_meta_buffers.get(buffer_key)
+        buffer = self.gbsa_meta_buffers.get((seqused_kv.shape[0], max_query_len))
         if buffer is None:
-            self.gbsa_meta_buffers[buffer_key] = metadata
             return metadata
         buffer.copy_(metadata)
         return buffer
@@ -420,7 +408,6 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
             decode_threshold=self.reorder_batch_threshold,
             require_uniform=True,
         )
-        use_graph_shape = num_input_tokens in self.capture_sizes and num_prefills == 0
 
         prefill_metadata: AscendStep5DSAPrefillMetadata | None = None
         active_prefills = 0
@@ -485,47 +472,23 @@ class AscendStep5DSAMetadataBuilder(AttentionMetadataBuilder[AscendStep5DSAMetad
             active_decodes = _active_decode_num_reqs(num_decodes, num_decode_tokens, decode_query_len)
             gbsa_metadata = None
             if active_decodes > 0:
-                decode_seq_lens = seq_lens[:active_decodes]
-                if use_graph_shape:
-                    rows = num_input_tokens // decode_query_len
-                    gbsa_seq_lens = seq_lens[:rows]
-                    total = rows * decode_query_len
-                    row_base = (gbsa_seq_lens.to(torch.int64) - decode_query_len).clamp_min(0)
-                    positions = row_base.repeat_interleave(decode_query_len) + (
-                        torch.arange(total, device=seq_lens.device, dtype=torch.int64) % decode_query_len
-                    )
-                    cu_seq_lens = query_start_loc[: rows + 1]
-                    seqused_kv = gbsa_seq_lens
-                    max_query_len = decode_query_len
-                elif decode_query_len == 1:
-                    # Plain decode: one query per request at its own position.
-                    positions = decode_seq_lens.to(torch.int64) - 1
-                    cu_seq_lens = torch.arange(active_decodes + 1, device=seq_lens.device, dtype=torch.int64)
-                    seqused_kv = decode_seq_lens
-                    max_query_len = 1
+                # The runner already pads num_reqs for FULL. Schedule those
+                # rows even when only a prefix is live. A mixed batch must
+                # exclude prefill tokens from the decode extent.
+                rows = active_decodes if num_prefills else min(num_decodes, num_input_tokens // decode_query_len)
+                gbsa_seq_lens = seq_lens[:rows]
+                row_base = (gbsa_seq_lens.to(torch.int64) - decode_query_len).clamp_min(0)
+                if decode_query_len == 1:
+                    positions = row_base
                 else:
-                    # MTP verify multi-token varlen: each request stays one
-                    # query_len=K+1 request spanning kv positions ctx..ctx+K
-                    # (ctx = seq_len - q_len). The per-token positions drive
-                    # the scheduled counts; the request-level start-loc head
-                    # (decode rows lead the batch) and the full seq lens
-                    # anchor the right-aligned causal bound.
-                    total = active_decodes * decode_query_len
-                    row_base = (decode_seq_lens.to(torch.int64) - decode_query_len).repeat_interleave(decode_query_len)
-                    positions = row_base + (
-                        torch.arange(total, device=seq_lens.device, dtype=torch.int64) % decode_query_len
-                    )
-                    cu_seq_lens = query_start_loc[: active_decodes + 1]
-                    seqused_kv = decode_seq_lens
-                    max_query_len = decode_query_len
+                    offsets = torch.arange(decode_query_len, device=seq_lens.device, dtype=torch.int64)
+                    positions = (row_base[:, None] + offsets).reshape(-1)
                 gbsa_metadata = self._build_gbsa_metadata(
                     positions,
-                    cu_seq_lens,
-                    seqused_kv,
+                    query_start_loc[: rows + 1],
+                    gbsa_seq_lens,
                     block_table,
-                    max_query_len,
-                    path="decode",
-                    use_graph_shape=use_graph_shape,
+                    decode_query_len,
                 )
             decode_metadata = AscendStep5DSADecodeMetadata(
                 seq_lens=seq_lens[:active_decodes],
