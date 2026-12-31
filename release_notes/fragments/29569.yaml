@@ -1,0 +1,7 @@
+pr: 29569
+entries:
+  - category: feature
+    text: >-
+      DeepSeek V4.1 users on Ascend 950 can enable experimental DSpark tree decoding
+      in Model Runner V2 by setting `budget` and `topk` in `tree_spec_config` under
+      `--additional-config`. Use greedy sampling with prefix caching disabled.
