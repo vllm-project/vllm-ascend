@@ -13,11 +13,11 @@ import pytest
 import requests
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.common import mindie_coordinator as motor
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig, MooncakeKVPoolConfig
 from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
 from tests.e2e.common.multi_node.external_dp.pool_ab import _PDWatchClient
-from tests.e2e.common.multi_node.external_dp.runtime import build_motor_cmd, wait_motor_ready
-from tests.e2e.common.multi_node.external_dp.utils import start_logged_process, terminate_process_tree
+from tests.e2e.common.multi_node.external_dp.utils import terminate_process_tree
 from tests.e2e.common.multi_node.utils import ProxyServer
 from tests.e2e.common.prefix_cache_probe import APCProbeClient, cache_geometry
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager, SingleNodeMooncakeManager
@@ -130,24 +130,17 @@ def _pd_leg(config: SingleNodeConfig, backend: str, use_pool: bool, case_name: s
             )
         )
         prefill = ProxyServer("127.0.0.1", prefill_port)
-        coordinator = ProxyServer(prefill.host, config.proxy_port)
-        cmd = build_motor_cmd(
-            coordinator.host,
-            coordinator.port,
-            f"{prefill.host}:{prefill_port}",
-            f"{prefill.host}:{decode_port}",
-            "cpcd",
-        )
-        # Use separate logs for each leg so a previous registration cannot satisfy the readiness check.
-        motor_dir = log_dir / case_name
-        motor_dir.mkdir(parents=True)
-        log_file = motor_dir / "coordinator.log"
-        process = start_logged_process(cmd, {"MOTOR_LOG_PATH": str(motor_dir)}, log_file)
+        decode = ProxyServer(prefill.host, decode_port)
+        cmd = motor.build_command(prefill.host, config.proxy_port, [prefill], [decode], "cpcd")
+        log_file = log_dir / case_name / "coordinator.log"
+        process, offset = motor.start(cmd, log_file)
         stack.callback(terminate_process_tree, process.pid, kill_group=True)
-        wait_motor_ready(process, log_file, coordinator.url_for("v1", "models"), timeout=600)
+        motor.wait_ready(
+            process, log_file, motor.health_url(prefill.host, config.proxy_port), timeout=600, log_offset=offset
+        )
         yield _PDWatchClient(
-            proxy_host=coordinator.host,
-            proxy_port=coordinator.port,
+            proxy_host=prefill.host,
+            proxy_port=config.proxy_port,
             served_model_name=config.model,
             metrics_prefill=[prefill],
             reset_ranks=[prefill],
