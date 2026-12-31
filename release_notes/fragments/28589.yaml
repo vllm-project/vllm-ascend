@@ -1,0 +1,9 @@
+pr: 28589
+entries:
+  - category: config
+    text: >-
+      Qwen4-35B-A3B DFlash2 on vLLM 0.35.0 keeps `hc_mean` by default.
+      With pipeline parallelism disabled, pass `--hf-overrides '{"aux_hidden_state":"hc_mix"}'`
+      to capture post-HC attention inputs. The command-line value takes precedence
+      over the draft's `aux_hidden_state`. Valid sources are `hc_mean` and `hc_mix`.
+    model: Qwen4-35B-A3B
