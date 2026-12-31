@@ -22,6 +22,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import select_common_block_size
 
+from vllm_ascend import envs as ascend_envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -902,6 +903,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.enable_mlapo = bool(get_ascend_config().enable_mlapo)
 
         self.enable_sp = enable_sp()
+        if (
+            ascend_envs.VLLM_ASCEND_SFA_KPOOL_INDEX_STREAM
+            and type(self) is AscendSFAImpl
+            and self.qk_rope_head_dim == 0
+            and self.enable_sparse_sfa_c8
+            and not self.enable_sparse_sfa_turboquant
+            and self.has_indexer
+        ):
+            from vllm_ascend.attention.glm53_index_stream import bind_kpool_index_stream
+
+            bind_kpool_index_stream(self)
 
     @property
     def uses_packed_sfa_main_cache(self) -> bool:
