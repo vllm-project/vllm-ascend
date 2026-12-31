@@ -3635,3 +3635,69 @@ def test_mla_runtime_pcp_paths_follow_metadata_layout() -> None:
     assert dcp_impl.get_context_block_table(metadata) is local_table
     metadata.pcp_partitioned = True
     assert dcp_impl.get_context_block_table(metadata) is global_table
+
+
+def test_mla_preprocess_applies_llama_4_scaling() -> None:
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.num_heads = 2
+    impl.q_projection_heads = 2
+    impl.num_kv_heads = 1
+    impl.qk_nope_head_dim = 4
+    impl.qk_rope_head_dim = 4
+    impl.qk_head_dim = 8
+    impl.v_head_dim = 4
+    impl.kv_lora_rank = 4
+    impl.dcp_q_replicate_enabled = False
+    impl.fa_quant_layer = False
+    impl.support_fp8_attention = False
+    impl.use_mla_rope = False
+    impl.mlapo_num_heads = 2
+    impl.use_pcp = False
+    impl.is_pcp_decode_sharded = False
+    impl._decode_requires_current_kv = lambda _meta: False
+
+    # Prefill query: 2 decode rows + 2 prefill rows
+    raw_q_prefill = torch.ones(2, 2, 8, dtype=torch.bfloat16)
+    impl.q_proj = lambda x: (raw_q_prefill.reshape(2, 16), None)
+    impl.exec_kv_prefill = lambda *args, **kwargs: (
+        torch.ones(2, 1, 4, dtype=torch.bfloat16),
+        torch.ones(2, 4, dtype=torch.bfloat16),
+    )
+    impl.kv_b_proj = lambda x: (torch.ones(2, 16, dtype=torch.bfloat16), None)
+
+    scaling = torch.tensor([[[1.5]], [[2.0]], [[1.25]], [[1.75]]], dtype=torch.float32)
+    impl._llama_4_scaling = scaling
+    metadata = SimpleNamespace(
+        num_decode_tokens=2,
+        num_actual_tokens=4,
+        slot_mapping=torch.arange(4, dtype=torch.int64),
+        prefill=SimpleNamespace(cos=None, sin=None),
+        decode=SimpleNamespace(cos=None, sin=None),
+        external_flashmla=None,
+        pcp_partitioned=False,
+    )
+    prefill_res = impl.mla_preprocess_prefill(
+        torch.zeros(4, 4, dtype=torch.bfloat16),
+        torch.zeros(4, 8, dtype=torch.bfloat16),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+    )
+    expected_prefill_scale = scaling[2:4].to(dtype=torch.bfloat16)
+    torch.testing.assert_close(prefill_res.q_nope, torch.ones(2, 2, 4, dtype=torch.bfloat16) * expected_prefill_scale)
+    torch.testing.assert_close(prefill_res.q_pe, torch.ones(2, 2, 4, dtype=torch.bfloat16) * expected_prefill_scale)
+
+    # Decode query: first 2 rows
+    impl._q_proj_and_k_up_proj = lambda _x, **_kw: (
+        torch.ones(2, 2, 4, dtype=torch.bfloat16),
+        torch.ones(2, 2, 4, dtype=torch.bfloat16),
+    )
+    impl.exec_kv_decode = lambda *args, **kwargs: (torch.zeros(1), torch.zeros(1))
+    decode_res = impl.mla_preprocess_decode(
+        torch.zeros(4, 4, dtype=torch.bfloat16),
+        torch.zeros(4, 8, dtype=torch.bfloat16),
+        (torch.zeros(1), torch.zeros(1)),
+        metadata,
+    )
+    expected_decode_scale = scaling[:2].to(dtype=torch.bfloat16)
+    torch.testing.assert_close(decode_res.ql_nope, torch.ones(2, 2, 4, dtype=torch.bfloat16) * expected_decode_scale)
+    torch.testing.assert_close(decode_res.q_pe, torch.ones(2, 2, 4, dtype=torch.bfloat16) * expected_decode_scale)
