@@ -27,8 +27,9 @@ W = C × H. Each row follows these steps.
    divide the sum by C. Write the BF16 result directly without a full
    M × W gate tensor.
 
-The same implementation targets Atlas A2, A3 and Ascend 950. Hardware
-validation and performance measurements are pending for all three.
+Only Ascend 950 measurements informed the single-tile Up policy below.
+Atlas A2 and A3 retain their earlier dispatch rules and need separate
+hardware validation.
 
 ## Parameters
 
@@ -50,7 +51,7 @@ validation and performance measurements are pending for all three.
   This is a single M tile. Any compiled ND call meeting the guards can
   qualify, including a short prefill. There is no scheduler-mode check.
 - C = 4. H must be a multiple of 64 up to 4096, R a multiple of 64 up to 512.
-  All tensors must be contiguous on the same NPU; only the ND residual `x`
+  All tensors must be contiguous on the same NPU. Only the ND residual `x`
   may start at a whole-row storage offset after HC sequence-parallel sharding.
   The operator reads live weights, including a padded Down such as [272, 8192].
 - Let N be R + C or R. Choose the largest power of two S dividing W / 128
@@ -58,13 +59,17 @@ validation and performance measurements are pending for all three.
   Missing device information or fewer than two splits selects CANN. The
   per-call FP32 scratch holds S × M × round_up(N, 64) elements. There are no
   atomics, retained scratch tensors or cross-stream handoffs.
-- Eager ND calls keep CANN (or `hc_prefill` above the prefill threshold).
+- Eager ND calls keep CANN unless the Prefill dispatcher selects the fused path.
   Compiled standalone `mix` calls emit `vllm::qwen4_exp_ascend_hc_decode_mix`
-  only when static column geometry and dtypes are eligible; compiled A3/A5
+  only when static column geometry and dtypes are eligible. Compiled A3/A5
   `combine_and_mix` calls share `vllm::qwen4_exp_ascend_hc_combine_mix` and
-  dispatch `1..32` rows to `try_decode_mix` at runtime. H = 2560 and R = 320
-  qualify for fused decode even though prefill requires power-of-two dimensions.
-  With fewer live block rows than residual rows, masked Combine runs first
+  dispatch eligible small batches to `try_decode_mix` at runtime.
+- On Ascend 950, require R to fit a single Up tile. Its width is the
+  largest power of two dividing R, capped at 256. For example, R = 320
+  requires five tiles and falls back to CANN for ND Mix, including standalone
+  Mix. R = 256 fits one tile. This restriction follows a measured regression
+  at H = 2560, R = 320 and conservatively excludes other multi-tile ranks.
+- With fewer live block rows than residual rows, masked Combine runs first
   and standalone Mix can still use Split-K. Batch-invariant mode,
   unsupported layouts, missing Triton or missing capture detection keep CANN.
 - Runtime row counts do not specialize the three projection kernels.
@@ -93,9 +98,14 @@ pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_fus
 ```
 
 The NPU test starts with a 512-row trace and unprepared NZ copies, warms
-the small bucket for both `mix` and `combine_and_mix`, checks whether the
-launch received fused normalization during warmup and capture, and replays
+the small bucket for both `mix` and `combine_and_mix`, checks the expected
+launch or fallback during warmup and capture, and replays
 A, B, A inputs. For service measurements, separately
 confirm the chosen path on target and draft layers. Compare equal graph
 buckets, cold weights and repeated calls against the same checkpoint on the
 base revision.
+
+Use `bash benchmarks/run_hc_mid.sh dispatch` for paired full-row measurements.
+The reference always runs Combine and CANN. The candidate calls the ND runtime
+dispatcher directly. Its recorded route covers warmup and capture. Model-level
+NZ precedence and actual graph selection require a separate service run.

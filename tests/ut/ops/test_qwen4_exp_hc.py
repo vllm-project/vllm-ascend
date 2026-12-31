@@ -290,10 +290,29 @@ def test_hc_prefill_supported(monkeypatch, prefill, device, minimum, recompute):
     tuning = hc_prefill._tuning_for(device)
     monkeypatch.setattr(hc_prefill, "TUNING", tuning)
     assert tuning is not None and tuning.recompute_norm is recompute
+    # Missing device information must not change the legacy large-batch route.
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 0)
     assert hc.try_hc_combine_mix(*_mix_inputs(minimum - 1)) is None
     assert hc.try_hc_combine_mix(*_mix_inputs(minimum)) is prefill.return_value
     # Padded activation offsets must fit even if the rank exceeds the input width.
-    assert not hc_prefill.supports_mix_rows((1 << 31) // 512 + 1, 256, 512)
+    assert hc.try_hc_combine_mix(*_mix_inputs((1 << 31) // 512 + 1, hidden=64, rank=512)) is None
+
+
+def test_hc_mid_prefill(monkeypatch, prefill):
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 28)
+    assert hc.try_hc_combine_mix(*_mix_inputs(512)) is None  # A3
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(AscendDeviceType.A5))
+    assert hc.try_hc_combine_mix(*_mix_inputs(255)) is None
+    assert hc.try_hc_combine_mix(*_mix_inputs(256)) is prefill.return_value
+    inputs = _mix_inputs(257)
+    assert hc.try_hc_combine_mix(*inputs) is prefill.return_value
+    inputs[1].shape = (256, 2048)
+    assert hc.try_hc_combine_mix(*inputs) is None  # partial block
+    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=1024)) is None
+    # With more Cubes than four complete M tiles can fill, wait for the fifth.
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 72)
+    assert hc.try_hc_combine_mix(*_mix_inputs(319)) is None
+    assert hc.try_hc_combine_mix(*_mix_inputs(320)) is prefill.return_value
 
 
 @pytest.mark.parametrize("device,invariant", [(AscendDeviceType.A2, False), (AscendDeviceType.A5, True)])
@@ -335,7 +354,11 @@ def test_hc_mix_trace(monkeypatch, prefill):
     monkeypatch.setattr(hc, "is_internal_npu_format", Mock(side_effect=AssertionError("physical query in trace")))
     monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_ascend_hc_combine_mix", op, raising=False)
     assert hc.try_hc_combine_mix(*inputs) is op.return_value
-    assert hc.try_hc_combine_mix(*_mix_inputs(512, hidden=2560, rank=320)) is op.return_value
+    wide = _mix_inputs(512, hidden=2560, rank=320)
+    monkeypatch.setattr(hc_decode, "_SINGLE_TILE_UP", False)
+    assert hc.try_hc_combine_mix(*wide) is op.return_value
+    monkeypatch.setattr(hc_decode, "_SINGLE_TILE_UP", True)
+    assert hc.try_hc_combine_mix(*wide) is None
     inputs[4].shape = (260, 8192)  # Unpadded gate rows.
     assert hc.try_hc_combine_mix(*inputs) is op.return_value
     inputs[4].shape = (257, 8192)  # Missing three live gate rows.
@@ -508,6 +531,7 @@ def test_compiled_decode_mix_dispatch(monkeypatch, prefill):
     monkeypatch.setattr(hc_decode.envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setattr(hc_decode, "_dense_nd", lambda x, *others: hc._has_prefill_layout(x, *others))
     monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 32)
+    monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(AscendDeviceType.A5))
     monkeypatch.setattr(hc_decode, "_warm", SimpleNamespace())
     monkeypatch.setattr(hc, "_hc_combine_final", lambda x, *_: x + 1)
     monkeypatch.setattr(hc, "_hc_combine_final_norm", lambda x, *_: (x + 2, x + 2))
@@ -593,7 +617,9 @@ def test_compiled_decode_mix_dispatch(monkeypatch, prefill):
         split_val = 4 if inject else 8
         for rows, live, capturing, expected_mix in (
             (minimum, minimum, False, 20),  # prefill Triton kernel
-            (512, 512, False, 1),  # _hc_combine_final (+1) -> CANN
+            (512, 512, False, 20 if inject else 1),  # only intermediate mixers expand
+            (512, 509, False, 1),  # masked Combine then CANN
+            (128, 128, False, 1),
             (32, 32, True, 1),  # cold capture -> _hc_combine_final (+1) -> CANN
             (32, 32, False, 2 + 100 + split_val),  # warm fused _hc_combine_final_norm (+2) + decode (+100 + splits)
             (32, 32, True, 2 + 100 + split_val),  # warm capture -> fused combine_norm + decode

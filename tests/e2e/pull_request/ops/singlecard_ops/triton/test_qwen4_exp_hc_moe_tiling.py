@@ -11,7 +11,7 @@ from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
 from vllm.utils.math_utils import round_up
 
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
-from vllm_ascend.device.device_config import check_ascend_device_type
+from vllm_ascend.device.device_config import check_ascend_device_type, is_950
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
 
@@ -132,12 +132,20 @@ def _mix_cases():
     if hc_prefill.TUNING is None:
         return []
     minimum = hc_prefill.TUNING.mix_min_rows
-    return [(n, True) for n in dict.fromkeys((minimum, *_MIX_ROWS))] + [(minimum, False), (3073, False)]
+    mid_rows = (_RANK, _RANK + 1, 1024) if is_950() else ()
+    return [(n, True) for n in dict.fromkeys((*mid_rows, minimum, *_MIX_ROWS))] + [(minimum, False), (3073, False)]
 
 
 @pytest.mark.parametrize("rows,use_combine", _mix_cases())
 @torch.inference_mode()
 def test_hc_mix_prefill_matches_rowpair_and_textgr(rows, use_combine, hc_prefill_tuning):
+    if rows < hc_prefill_tuning.mix_min_rows:
+        from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
+
+        init_device_properties_triton()
+        bm, bn, _ = hc_prefill.PROJECTION_TILE
+        if (rows // bm) * (_HIDDEN_SIZE // bn) < get_aicore_num():
+            pytest.skip("Not enough complete Up tiles for one Cube wave")
     x, block, weights, gamma, down, up = _mix_inputs(rows, use_combine)
     tile_rows = hc_prefill.PROJECTION_TILE[0]
     # Bind the test tensors directly, without distributed Linear initialization.

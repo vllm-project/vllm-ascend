@@ -12,6 +12,7 @@ from vllm import envs
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.qwen4_exp import hc
 from vllm_ascend.utils import is_internal_npu_format
 
@@ -22,6 +23,7 @@ _BLOCK_N = 64
 _BLOCK_K = 128
 # Cap each Up weight tile at 64 columns x 256 BF16 entries.
 _MAX_UP_K = 256
+_SINGLE_TILE_UP = is_950()
 _STREAMS = 4
 _MAX_HIDDEN = 4096
 _MAX_RANK = 512
@@ -152,6 +154,10 @@ def _cube_count(device: torch.device) -> int:
 _warm = threading.local()
 
 
+def _up_tile(rank: int) -> int:
+    return min(rank & -rank, _MAX_UP_K)
+
+
 def _run_decode(
     x: torch.Tensor,
     gamma: torch.Tensor,
@@ -212,7 +218,7 @@ def _run_decode(
         hidden,
         rank,
         streams,
-        min(rank & -rank, _MAX_UP_K),
+        _up_tile(rank),
         _BLOCK_M,
         _BLOCK_N,
         enable_fp_fusion=False,
@@ -249,6 +255,10 @@ def can_prepare_decode_mix(
         or not 0 < rank <= _MAX_RANK
         or rank % _BLOCK_N
     ):
+        return False
+    # On 950 the multi-tile Up path regressed against CANN. Apply the same
+    # decision to standalone Mix and to Mix after a full or masked Combine.
+    if _SINGLE_TILE_UP and rank != _up_tile(rank):
         return False
     return (
         gamma.shape == (width,)

@@ -749,9 +749,9 @@ def _try_hc_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     if residual.ndim != 2 or up.ndim != 2:
         return None
-    rows, width = residual.shape
+    rows = residual.shape[0]
     if (
-        not hc_prefill.supports_mix_rows(rows, width, up.shape[1])
+        not hc_prefill.supports_mix_rows(residual, injection, down, up)
         or not _can_prepare_hc_mix(residual, block_output, injection, gamma, down, up)
         or block_output.shape[0] != rows
         or injection.shape[0] != rows

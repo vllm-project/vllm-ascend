@@ -10,6 +10,7 @@ import torch_npu
 from torch import nn
 
 from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.models.qwen4_exp import hc_fused
 from vllm_ascend.models.qwen4_exp.hc_fused import AscendTextGatedResidual
 from vllm_ascend.ops.triton.qwen4_exp import hc_decode, hc_prefill
@@ -135,13 +136,14 @@ def test_compiled_nd_decode_replay(rows, hidden, rank, inject, with_combine):
         _, large, _ = call(sample, block_sample, inj_sample)
         launch.assert_not_called()
         _assert_accuracy(large, expected_for(sample, block_sample, inj_sample)[1])
+        expect_decode = not (is_950() and rank == 320)
         call(x, block, prev_inj)
-        launch.assert_called_once()
+        assert launch.call_count == int(expect_decode)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             combined_out, mixed, gate = call(x, block, prev_inj)
-        assert launch.call_count == 2
+        assert launch.call_count == 2 * int(expect_decode)
         expect_fused_norm = with_combine and hc_prefill.TUNING is not None
         for invocation in launch.call_args_list:
             assert (invocation.kwargs.get("normalized") is not None) == expect_fused_norm

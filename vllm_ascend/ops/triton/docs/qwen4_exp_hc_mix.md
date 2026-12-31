@@ -4,12 +4,25 @@
 
 `AscendTextGatedResidual.combine_and_mix` calls `try_hc_combine_mix`
 for eligible prefill and mixed batches. The [HC operator](../qwen4_exp/hc_prefill.py)
-selects the minimum local row count, projection tile and normalization strategy.
+selects the runtime row policy, projection tile and normalization strategy.
 
-| Device | Minimum mix rows | M | N | K | Normalization |
+| Device | Existing large-batch entry (rows) | M | N | K | Normalization |
 | --- | ---: | ---: | ---: | ---: | --- |
 | A3 | 2816 | 64 | 128 | 256 | Materialized |
 | A5 | 3072 | 64 | 128 | 256 | Recomputed on-chip |
+
+On A5 the existing grouped projection shape can also enter below the
+large-batch cutoff. Only full intermediate blocks with C = 4, H = 2048,
+R = 256 and 16 padded gate columns qualify for this extension. With M local
+rows, a projection tile of BM × BN and P reported Cube cores, require both
+
+- `M >= R`. Two logical BF16 reads of the normalized activation have the
+  same element count as the two low-rank weight matrices at M = R.
+- `floor(M / BM) * (H / BN) >= P > 0`. Complete Up tiles can fill a Cube wave.
+
+This heuristic screens candidates. Cache reuse and launch costs still
+require measurement. Missing core information disables the extension.
+Other shapes, final mixers and A3 keep the original row policy.
 
 On A3 and A5, three Triton kernels per row group
 compute the updated residual, the mixed block input and, for intermediate
@@ -19,8 +32,9 @@ the live tensors and model configuration. Both projections use `tl.dot` with
 BF16 inputs and FP32 accumulation.
 
 Count local rows after HC sequence parallel sharding. For example, a
-4096-token step with HC SP across two ranks has 2048 rows per rank, below
-every mix threshold. The standalone residual update can still qualify.
+4096-token step with HC SP across two ranks has 2048 rows per rank.
+Those rows can qualify on A5 for the intermediate mixer above. On A3
+only the standalone residual update can qualify at that size.
 A2 and batch-invariant mode bypass both new prefill paths.
 
 In MTP, the attention input uses `mix` alone. The mixer before MoE uses

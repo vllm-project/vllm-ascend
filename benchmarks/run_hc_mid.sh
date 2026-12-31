@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-# Usage: bash benchmarks/run_hc_mid.sh [quick|smoke|full|custom <probe options>]
+# Usage: bash benchmarks/run_hc_mid.sh [dispatch|quick|smoke|full|custom <probe options>]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 suite=${1:-quick}
 case "$suite" in
-    smoke|quick|full) ;;
+    dispatch|smoke|quick|full) ;;
     custom) shift ;;
-    *) echo "Usage: $0 [quick|smoke|full|custom <probe options>]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [dispatch|quick|smoke|full|custom <probe options>]" >&2; exit 2 ;;
 esac
 lab=$(mktemp -d "${TMPDIR:-/tmp}/hc-mid.XXXXXXXX")
 out="$lab/results"
@@ -66,6 +66,26 @@ probe() {
 
 if [[ $suite == custom ]]; then
     probe custom "$@"
+    exit 0
+fi
+
+if [[ $suite == dispatch ]]; then
+    opts=(--arms AUTO --banks 4 --rounds 12 --iters 10 --seed 307)
+    probe small "${opts[@]}" --mode graph --rows 1,4,16,32,33
+    probe small320 "${opts[@]}" --mode graph --hidden 2560 --rows 1,4,16,32,33
+    rows=$(python - "$out/small.csv" <<'PY'
+import csv
+import sys
+from vllm_ascend.ops.triton.qwen4_exp import hc_prefill
+with open(sys.argv[1]) as f:
+    wave = int(next(csv.DictReader(f))["cube"]) * hc_prefill.PROJECTION_TILE[0]
+rows = {128, 255, 256, 257, 511, 512, 513, 1024, 2048, 3071, 3072, 4096, wave - 1, wave, wave + 1}
+print(",".join(str(m) for m in sorted(rows) if 33 <= m <= 4096))
+PY
+)
+    probe mid "${opts[@]}" --rows "$(printf '%s\n' "$rows" | tail -1)"
+    probe final "${opts[@]}" --mode graph --rows 16,257,512,3072 --final
+    probe raw "${opts[@]}" --mode graph --rows 16,257,512 --raw
     exit 0
 fi
 

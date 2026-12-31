@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Compare full-row Qwen4Exp HC candidates with the existing ND runtime.
 
-Run bash benchmarks/run_hc_mid.sh quick on an idle NPU. P forces the stock
+Run bash benchmarks/run_hc_mid.sh dispatch to compare Combine + CANN with
+the current ND dispatcher, including warmup and capture checks. P forces the
 prefill implementation, B owns the whole rank, N tiles the rank, and K splits
 the reduction. Every arm includes Combine, normalization, Down and gated Up.
 """
@@ -18,9 +19,10 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 import torch_npu  # noqa: F401
-from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm import envs
 from vllm.triton_utils import tl, triton
+
+from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import assert_dcp_close
 from vllm_ascend.device.device_config import check_ascend_device_type
 from vllm_ascend.ops.triton.qwen4_exp import hc
 from vllm_ascend.ops.triton.qwen4_exp import hc_decode as dec
@@ -83,14 +85,16 @@ def mid_down(
 
 
 @triton.jit(do_not_specialize=["rows"])
-def mid_up(A, U, Z, Y, rows, H: tl.constexpr, R: tl.constexpr, BM: tl.constexpr, BU: tl.constexpr, BR: tl.constexpr):
+def mid_up(
+    A, U, Z, Y, rows, H: tl.constexpr, R: tl.constexpr, BM: tl.constexpr, BLOCK_UP_N: tl.constexpr, BR: tl.constexpr
+):
     m = tl.program_id(0) * BM + tl.arange(0, BM)
-    n = tl.program_id(1) * BU + tl.arange(0, BU)
+    n = tl.program_id(1) * BLOCK_UP_N + tl.arange(0, BLOCK_UP_N)
     active = m[:, None] < rows
-    y = tl.zeros((BM, BU), tl.float32)
+    y = tl.zeros((BM, BLOCK_UP_N), tl.float32)
     for stream in tl.static_range(4):
         col = stream * H + n
-        acc = tl.zeros((BM, BU), tl.float32)
+        acc = tl.zeros((BM, BLOCK_UP_N), tl.float32)
         for start in range(0, R, BR):
             k = start + tl.arange(0, BR)
             a = tl.load(A + m[:, None] * R + k[None, :], mask=active, other=0.0)
@@ -102,7 +106,8 @@ def mid_up(A, U, Z, Y, rows, H: tl.constexpr, R: tl.constexpr, BM: tl.constexpr,
 
 
 EPS = 1e-6
-BM, BK, BU = 64, 128, 128
+WARMUP_STEPS = 3
+BM, BK, BLOCK_UP_N = 64, 128, 128
 sync = torch.npu.synchronize
 
 
@@ -113,6 +118,14 @@ def build(name, args):
     gate = down.shape[0] > r
     if name == "A":
         return lambda: hc._hc_combine_mix(*args, EPS)
+    if name == "CANN":
+        # Explicit fallback avoids comparing Prefill against itself after dispatch changes.
+        def fallback():
+            combined = hc._hc_combine_final(x, block, inj, 4)
+            y, g = hc._cann_textgr_mix(combined, gamma, down.detach(), up.detach(), 4, r, EPS, gate)
+            return combined, y, g if g is not None else x.new_empty((m, 0))
+
+        return fallback
     # P bypasses only the row threshold. CLI and data generation ensure dense
     # full rows, valid gate packing and a supported device.
     if name == "P":
@@ -124,7 +137,7 @@ def build(name, args):
         raise ValueError("Use N128,N64 for R=320")
     cols, pitch = r + 4 * int(gate), r + 16 * int(gate)
     br = min(256, r & -r)
-    if k % (BK * s) or r % br or h % BU:
+    if k % (BK * s) or r % br or h % BLOCK_UP_N:
         raise ValueError("Unsupported tile geometry")
     mt = triton.cdiv(m, BM)
 
@@ -151,7 +164,7 @@ def build(name, args):
                 triton.next_power_of_2(cols),
                 enable_fp_fusion=False,
             )
-        mid_up[(mt, h // BU)](a, up, z, y, m, h, r, BM, BU, br, enable_fp_fusion=False)
+        mid_up[(mt, h // BLOCK_UP_N)](a, up, z, y, m, h, r, BM, BLOCK_UP_N, br, enable_fp_fusion=False)
         return combined, y, g
 
     return run
@@ -180,7 +193,7 @@ def check(got, ref):
 
 
 def record(fn, mode):
-    for _ in range(3):
+    for _ in range(WARMUP_STEPS):
         fn()
     sync()
     if mode == "eager":
@@ -195,6 +208,19 @@ def record(fn, mode):
         return out
 
     return replay
+
+
+def record_dispatch(fn, mode):
+    # Instrument only warmup and capture. A route change would invalidate the comparison.
+    with (
+        patch.object(pre, "_launch_mix", wraps=pre._launch_mix) as prefill,
+        patch.object(dec, "_run_decode", wraps=dec._run_decode) as decode,
+        patch.object(hc, "_cann_textgr_mix", wraps=hc._cann_textgr_mix) as cann,
+    ):
+        measured = record(fn, mode)
+        counts = {"prefill": prefill.call_count, "decode": decode.call_count, "combine+cann": cann.call_count}
+        assert sorted(counts.values()) == [0, 0, WARMUP_STEPS + int(mode == "graph")], counts
+        return measured, next(key for key, count in counts.items() if count)
 
 
 def timed(fns, iters):
@@ -222,6 +248,7 @@ def compare(opt, m, name, mode, writer, fp, cubes, vectors):
     other = sample()
     first = tuple(v.clone() for v in static)
     entries, aa, bb = [], [], []
+    routes = set()
     for _ in range(opt.banks):
         d = rand(r + (0 if opt.final else (4 if opt.raw else 16)), k) * 0.01
         if not opt.final and not opt.raw:
@@ -229,17 +256,21 @@ def compare(opt, m, name, mode, writer, fp, cubes, vectors):
         args = (*static, torch.randn(k, device="npu") * 0.1, d, rand(k, r) * 0.04)
         if not all(t.is_contiguous() and t.storage_offset() == 0 and not is_internal_npu_format(t) for t in args):
             raise RuntimeError("Expected dense ND tensors")
-        a, b = build("A", args), build(name, args)
-        with (
-            patch.object(pre, "_launch_mix", wraps=pre._launch_mix) as hit,
-            patch.object(hc, "_cann_textgr_mix", wraps=hc._cann_textgr_mix) as cann,
-        ):
-            a()
-            assert hit.call_count + cann.call_count == 1, "Unexpected A route"
-            base = "prefill" if hit.called else "combine+cann"
-        aa.append(record(a, mode))
-        bb.append(record(b, mode))
+        current = build("A", args)
+        if name == "AUTO":
+            aa.append(record(build("CANN", args), mode))
+            measured, route = record_dispatch(current, mode)
+            bb.append(measured)
+            base, candidate, b = "combine+cann", "auto/" + route, current
+        else:
+            measured, base = record_dispatch(current, mode)
+            aa.append(measured)
+            candidate, b = name, build(name, args)
+            bb.append(record(b, mode))
+        routes.add((base, candidate))
         entries.append((args, b))
+    assert len(routes) == 1, routes
+    base, candidate = routes.pop()
     # Replay the same addresses with changed inputs before taking any timings.
     for data in (first, other, first):
         for dst, src in zip(static, data, strict=True):
@@ -257,18 +288,17 @@ def compare(opt, m, name, mode, writer, fp, cubes, vectors):
             del gold, va, vb
     for group in (aa, bb):
         timed(group, 3)
+    case = [m, h, r, opt.final, opt.raw, mode, opt.banks, cubes, vectors, base, candidate]
     ratios = []
     for i in range(opt.rounds):
         order = "AB" if i % 2 == 0 else "BA"
         us = {key: timed(aa if key == "A" else bb, opt.iters) for key in order}
         gain = 100 * (1 - us["B"] / us["A"])
         ratios.append(gain)
-        writer.writerow(
-            [m, h, r, opt.final, opt.raw, mode, opt.banks, cubes, vectors, base, name, i, order, us["A"], us["B"], gain]
-        )
+        writer.writerow([*case, i, order, us["A"], us["B"], gain])
         fp.flush()
     print(
-        f"PASS M={m} {mode} {base} vs {name} median_gain={statistics.median(ratios):.2f}% "
+        f"PASS M={m} {mode} {base} vs {candidate} median_gain={statistics.median(ratios):.2f}% "
         f"wins={sum(x > 0 for x in ratios)}/{len(ratios)}",
         flush=True,
     )
@@ -293,16 +323,17 @@ def main():
         parser.error("Run without -O so accuracy checks are active")
     rows = [int(m) for m in opt.rows.split(",")]
     names = opt.arms.split(",")
-    if not all(33 <= m <= 4096 for m in rows) or min(opt.rounds, opt.iters, opt.banks) <= 0:
-        parser.error("Use 33..4096 rows and positive repetition counts")
+    minimum = 1 if names == ["AUTO"] else 33
+    if not all(minimum <= m <= 4096 for m in rows) or min(opt.rounds, opt.iters, opt.banks) <= 0:
+        parser.error(f"Use {minimum}..4096 rows and positive repetition counts")
     if opt.raw and opt.final:
         parser.error("No gate in final mixer")
-    if not set(names) <= {"P", "B", "N128", "N64", "K2", "K4"}:
+    if names != ["AUTO"] and not set(names) <= {"P", "B", "N128", "N64", "K2", "K4"}:
         parser.error("Unknown candidate. A is included automatically")
     if (opt.hidden == 2560 or opt.raw) and "P" in names:
         parser.error("P requires H=2048 and padded or final Down")
-    if opt.hidden == 2560 and not set(names) <= {"N128", "N64"}:
-        parser.error("R=320 requires --arms N128,N64 or a subset")
+    if opt.hidden == 2560 and not set(names) <= {"N128", "N64", "AUTO"}:
+        parser.error("R=320 requires AUTO or N128/N64")
     if Path(hc.__file__).resolve() != (Path.cwd() / "vllm_ascend/ops/triton/qwen4_exp/hc.py").resolve():
         raise RuntimeError("Wrong checkout or PYTHONPATH")
     import cann_ops_transformer.ops.mhc.text_gated_residual.text_gated_residual  # noqa: F401
