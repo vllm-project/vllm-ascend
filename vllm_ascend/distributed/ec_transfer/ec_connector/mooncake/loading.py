@@ -39,8 +39,7 @@ class AscendStoreLoadWorker(ECAsyncLoadWorker):
         key = make_embedding_key(self._namespace, spec.identifier)
         callback = self._on_payloads(spec.identifier) if self._on_payloads is not None else None
         try:
-            with self._client.pool_get_scope(callback):
-                tensors = self._client.load_tensors_ready({key: spec.output}, device)
+            tensors = self._client.load_tensors_ready({key: spec.output}, device, on_payloads=callback)
         except (EmbeddingStoreOperationError, OSError):
             logger.warning("Store GET failed; falling back to encoder", exc_info=True)
             return False

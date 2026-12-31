@@ -8,7 +8,10 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import Tensor
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.loading import (
     StoreLoadSpec,
 )
-from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreError
+from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import (
+    EmbeddingStoreError,
+    EmbeddingStoreOperationError,
+)
 
 from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import store_client as client_module
@@ -131,14 +134,17 @@ def test_per_image_get_waits_for_pool_readers_without_holding_native_lock(pool_g
     assert pool._allocator._free == [(0, pool.capacity)]
 
 
-@pytest.mark.parametrize("status", [-704, -900])
+@pytest.mark.parametrize("status", [-704, -900, "callback_error"])
 def test_core_loader_reports_safe_miss_but_retains_unknown_completion(pool_get, status):
     loader, backend, client, pool, native, source, spec, received = pool_get
-    native.batch_get_into.side_effect = lambda keys, addresses, sizes: [status] * len(keys)
+    if status == "callback_error":
+        loader._on_payloads = lambda identifier: MagicMock(side_effect=EmbeddingStoreOperationError("handoff failed"))
+    else:
+        native.batch_get_into.side_effect = lambda keys, addresses, sizes: [status] * len(keys)
     copy_stream = client._copy_stream = MagicMock()
     loader.submit("0", StoreLoadSpec("image", spec, 0), "npu:0")
     future = loader._loads["0"][1]
-    if status == -900:
+    if status != -704:
         with pytest.raises(EmbeddingStoreError):
             future.result(timeout=3)
         with pytest.raises(EmbeddingStoreError):

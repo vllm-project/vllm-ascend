@@ -7,7 +7,6 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
 from functools import partial
 from typing import Any
 
@@ -81,22 +80,17 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         with self._get_io_lock:
             return super().batch_exists(keys)
 
-    @contextmanager
-    def pool_get_scope(self, callback: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None) -> Any:
-        """Bind one background job without holding the native lock while leasing."""
-        previous = getattr(self._get_local, "on_payloads", None)
-        self._get_local.on_payloads = callback
-        try:
-            yield
-        finally:
-            self._get_local.on_payloads = previous
-
     def load_tensors_ready(
         self,
         expected: Mapping[str, TensorSpec],
         device: torch.device | str,
+        *,
+        on_payloads: Callable[[dict[str, torch.Tensor]], list[Future[None]]] | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Wait for pool space and target copies on a core GET background thread."""
+        """Bind a GET callback, wait for space, and finish target copies."""
+        previous_callback = getattr(self._get_local, "on_payloads", None)
+        previous_wait = getattr(self._get_local, "wait_for_pool", False)
+        self._get_local.on_payloads = on_payloads
         self._get_local.wait_for_pool = True
         try:
             loaded = super().load_tensors(expected, device)
@@ -110,7 +104,8 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
                         raise EmbeddingStoreError("Store GET copy completion is unconfirmed") from error
             return loaded
         finally:
-            self._get_local.wait_for_pool = False
+            self._get_local.on_payloads = previous_callback
+            self._get_local.wait_for_pool = previous_wait
 
     def _check_healthy(self) -> None:
         """Reject operations on a poisoned or closed Store client."""
