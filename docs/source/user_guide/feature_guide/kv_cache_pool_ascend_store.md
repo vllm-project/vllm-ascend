@@ -1526,7 +1526,7 @@ python3 -m vllm.entrypoints.openai.api_server \
 }'
 ```
 
-`lookup_rpc_port` is the RPC port used between the pooling scheduler process and the worker process. Each instance must use a unique port value.
+`lookup_rpc_port` identifies the local IPC socket used by the pooling scheduler and worker. Each data-parallel replica within a service gets a separate socket automatically. Use different values for independently launched services that share the same RPC directory.
 
 **Note:** The Yuanrong backend normalizes KV keys before calling Datasystem. Supported ASCII keys up to 1024 bytes are preserved. Longer keys or keys containing unsupported characters are rewritten to a maximum of 1024 characters with a hash suffix, so do not rely on the raw key string when debugging backend storage. No extra buffer pre-registration step is required.
 
@@ -1558,7 +1558,7 @@ Refer to the verification operations in Steps 1–5 of Configuration Examples.
 | `Parameter` | Type | Default | Required | Value Range | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `kv_load_failure_policy` | str | fail | No | recompute / fail | Behavior when KV loading fails: `recompute` rolls back and recomputes (does not yet support hybrid attention models like DeepSeekV4, Qwen 3.5), `fail` terminates the request. When using MultiConnector, configure on the top-level `kv-transfer-config`. |
-| `lookup_rpc_port` | str | No default | Yes | Unique port number (e.g., "0", "1") | RPC port between pooling scheduler and worker processes. Each instance must use a unique port. The legacy name `mooncake_rpc_port` is deprecated; use `lookup_rpc_port`. |
+| `lookup_rpc_port` | str | No default | Yes | Service identifier (e.g., "0", "1") | Identifies the local lookup socket. DP replicas can share this value within a service. Use a distinct value per service in the same RPC directory. The legacy name `mooncake_rpc_port` is deprecated. |
 | `load_async` | bool | false | No | true / false | Whether to enable asynchronous loading. |
 | `backend` | str | mooncake | No | mooncake / memcache / yuanrong | KV Pool storage backend. |
 | `consumer_is_to_put` | bool | false | No | true / false | Whether Decode node puts KV Cache into KV Pool. |

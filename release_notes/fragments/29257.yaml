@@ -1,0 +1,8 @@
+pr: 29257
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an "Address already in use" startup failure with MooncakeConnectorV1
+      and a lookup socket collision with AscendStoreConnector when serving
+      dense models with --data-parallel-size greater than one.
+      Reserve the full port range starting at kv_port for all replicas.
