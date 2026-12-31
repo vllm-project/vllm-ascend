@@ -79,7 +79,7 @@ from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-e
 
 import vllm_ascend.device_allocator.sleep_mode_backend  # noqa: F401  (registers camem)
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config, is_local_uva_engram
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
@@ -454,14 +454,7 @@ class NPUWorker(GPUWorker):
                 "(enabled: true) which disables NZ automatically."
             )
 
-    def _start_weight_update(self, is_draft: bool = False) -> None:
-        require_private_weights(self._loaded_model(), "start_weight_update")
-        self._check_nz_disabled()
-        # TODO: remove this local preflight when the pinned vLLM includes
-        # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
-        # lifecycle). This vLLM does not call validate_weight_reload() from
-        # start_reload()/_start_weight_update(), so the worker runs it here before
-        # the engine starts the update.
+    def _validate_weight_reload(self, is_draft: bool) -> None:
         from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 
         model = self.get_draft_model() if is_draft else self.get_model()
@@ -469,6 +462,13 @@ class NPUWorker(GPUWorker):
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
+
+    def _start_weight_update(self, is_draft: bool = False) -> None:
+        require_private_weights(self._loaded_model(), "start_weight_update")
+        self._check_nz_disabled()
+        # TODO: Drop this preflight once the pinned vLLM validates weight updates
+        # before starting the engine (vllm-project/vllm#75256).
+        self._validate_weight_reload(is_draft)
         super()._start_weight_update(is_draft=is_draft)
 
     def finish_weight_update(self) -> None:
@@ -1338,6 +1338,15 @@ class NPUWorker(GPUWorker):
 
     def reset_weights(self, *args, **kwargs) -> None:
         require_private_weights(self._loaded_model(), "reset_weights")
+        # The weight checker zeroes parameters in place, bypassing reload validation.
+        if is_local_uva_engram(get_ascend_config().shared_engram):
+            # TODO: Use an explicit model argument once all supported vLLM versions
+            # accept it. The older RPC takes no arguments and resets the target.
+            model = args[0] if args else kwargs.get("model", "target")
+            if model != "draft":
+                raise RuntimeError("Node-shared Engram cannot reset target weights. Restart the owner and consumers.")
+            # A standalone draft can itself own read-only Engram tables.
+            self._validate_weight_reload(is_draft=True)
         super().reset_weights(*args, **kwargs)
 
     def get_kv_connector_handshake_metadata(

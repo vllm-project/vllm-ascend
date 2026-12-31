@@ -1,0 +1,8 @@
+pr: 29566
+entries:
+  - category: feature
+    text: >-
+      HY4 Flash engines on one Ascend A5 host can reuse CPU-offloaded Engram
+      tables after all workers exit. Keep the owner running with --backend a5
+      and the same --tensor-parallel-size as the engine. Point
+      engram_config.standalone_pool.endpoints at the owner's Unix socket.

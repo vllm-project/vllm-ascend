@@ -12,15 +12,17 @@ copy nor a host-side gather.
 import ctypes
 import logging
 import mmap
+import os
 from functools import cache
 from multiprocessing import shared_memory
 from time import monotonic
-from typing import cast
+from typing import Protocol, cast
 from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
 from vllm.logger import logger
+from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.device.device_op import DeviceOperator
 
@@ -29,14 +31,15 @@ SCALE_GROUP = 32
 # can express, so the device address of every group of rows is published
 # separately.
 CHUNK_ROWS = 1 << 22
+NODE_REGISTER_LOG_INTERVAL = 8
 
 
-def _madvise_hugepage(shm: shared_memory.SharedMemory, size: int) -> None:
+def _madvise_hugepage(mapping: mmap.mmap, size: int) -> None:
     """Ask the kernel to back a shared Engram mapping with shmem THPs."""
     try:
-        cast(mmap.mmap, shm.buf.obj).madvise(mmap.MADV_HUGEPAGE, 0, size)
+        mapping.madvise(mmap.MADV_HUGEPAGE, 0, size)
     except (AttributeError, OSError) as exc:
-        logger.warning("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", exc)
+        logger.warning_once("madvise(MADV_HUGEPAGE) failed for shared Engram: %s", str(exc), scope="process")
 
 
 def engram_cpu_offload(vllm_config) -> bool:
@@ -288,9 +291,17 @@ class HostUvaBuffer:
         self.pointer = ctypes.c_void_p()
 
 
+class _UvaLookupBuffer(Protocol):
+    @property
+    def tensor(self) -> torch.Tensor | None: ...
+
+    @property
+    def ptrs(self) -> torch.Tensor | None: ...
+
+
 def gather_dequantize_host_uva(
-    codes: HostUvaBuffer,
-    scales: HostUvaBuffer | None,
+    codes: _UvaLookupBuffer,
+    scales: _UvaLookupBuffer | None,
     ids: torch.Tensor,
     *,
     head_start: int = 0,
@@ -395,7 +406,7 @@ class SharedUvaBuffer:
                     self.shm = shared_memory.SharedMemory(name=name)
             assert self.shm.size >= size
             address_of_mapping = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(self.shm.buf)))
-            _madvise_hugepage(self.shm, size)
+            _madvise_hugepage(cast(mmap.mmap, self.shm.buf.obj), size)
             flags = DeviceOperator.host_register_flags()
             reporting_error = ""
             log_registration = checkpoint_layer_id is not None and logger.isEnabledFor(logging.INFO)
@@ -498,3 +509,102 @@ class SharedUvaBuffer:
         if self.shm is not None:
             self.shm.close()
             self.shm = None
+
+
+class NodeUvaBuffer:
+    """Map an owner memfd read-only, registering chunks first for device lookups."""
+
+    def __init__(self, fd, shape, dtype, device):
+        import fcntl
+
+        self.tensor = None
+        self.ptrs = None
+        self._registered_chunks = []
+        self._chunk_mappings = []
+        rows = int(shape[0])
+        row_elements = torch.Size(shape[1:]).numel()
+        row_bytes = row_elements * dtype.itemsize
+        size = rows * row_bytes
+        seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+        required = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+        if seals & required != required or os.fstat(fd).st_size != size:
+            raise ValueError("Engram owner FD is not sealed or has the wrong size")
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            libc.mprotect.restype = ctypes.c_int
+            if device is not None:
+                self._register_chunks(fd, rows, row_bytes, device, libc)
+            # Kernels use separate registered chunks. Let frombuffer retain the
+            # separate CPU mapping until the last parameter or state_dict view
+            # dies. Explicitly closing it would invalidate surviving aliases.
+            self.tensor = torch.frombuffer(
+                mmap.mmap(fd, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE),
+                dtype=dtype,
+                count=rows * row_elements,
+            ).reshape(shape)
+            if libc.mprotect(self.tensor.data_ptr(), size, mmap.PROT_READ):
+                raise OSError(ctypes.get_errno(), "Engram mprotect(PROT_READ) failed")
+        except BaseException as exc:
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                raise HostUvaBufferCleanupError(self, exc, cleanup_error) from cleanup_error
+            raise
+
+    def _register_chunks(self, fd, rows, row_bytes, device, libc):
+        self.lib = _host_library()
+        addresses = []
+        chunks = cdiv(rows, CHUNK_ROWS)
+        registration_start = monotonic()
+        logger.info("Registering node Engram: %d bytes, %d bytes/row", rows * row_bytes, row_bytes)
+        for start in range(0, rows, CHUNK_ROWS):
+            chunk_size = min(CHUNK_ROWS, rows - start) * row_bytes
+            # Keep each CANN registration and its VMA bounded. Registering
+            # a complete ~98 GB code range hides progress on this runtime.
+            mapping = mmap.mmap(
+                fd,
+                chunk_size,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=start * row_bytes,
+            )
+            self._chunk_mappings.append(mapping)
+            _madvise_hugepage(mapping, chunk_size)
+            pointer = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mapping)))
+            rc = self.lib.aclrtHostRegisterV2(pointer, chunk_size, DeviceOperator.host_register_flags())
+            if rc:
+                raise RuntimeError(f"aclrtHostRegisterV2 failed for node Engram: rc={rc} size={chunk_size}")
+            self._registered_chunks.append(pointer)
+            address = ctypes.c_void_p()
+            rc = self.lib.aclrtHostGetDevicePointer(pointer, ctypes.byref(address), 0)
+            if rc:
+                raise RuntimeError(f"aclrtHostGetDevicePointer failed for node Engram: rc={rc}")
+            if address.value is None:
+                raise RuntimeError("aclrtHostGetDevicePointer returned a NULL Engram device address")
+            if libc.mprotect(pointer, chunk_size, mmap.PROT_READ):
+                raise OSError(ctypes.get_errno(), "Engram chunk mprotect(PROT_READ) failed")
+            addresses.append(address.value)
+            if len(addresses) in (1, chunks) or len(addresses) % NODE_REGISTER_LOG_INTERVAL == 0:
+                logger.info(
+                    "Node Engram registered %d/%d chunks (%d bytes/row) in %.1fs",
+                    len(addresses),
+                    chunks,
+                    row_bytes,
+                    monotonic() - registration_start,
+                )
+        self.ptrs = torch.tensor(addresses, dtype=torch.int64, device=device)
+
+    def close(self):
+        if self._registered_chunks:
+            torch.npu.synchronize()
+        while self._registered_chunks:
+            rc = self.lib.aclrtHostUnregister(self._registered_chunks[-1])
+            if rc:
+                raise RuntimeError(f"aclrtHostUnregister failed for node Engram: rc={rc}")
+            self._registered_chunks.pop()
+        self.tensor = None
+        self.ptrs = None
+        while self._chunk_mappings:
+            self._chunk_mappings[-1].close()
+            self._chunk_mappings.pop()
