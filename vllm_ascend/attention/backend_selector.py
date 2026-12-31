@@ -230,6 +230,27 @@ def supports_fa3_device_lengths(
     if config.model_config is None or getattr(spec, "enable_adaptive_verification", False):
         return False
 
+    # Step5 SWA can use FA3 without a speculative or draft model.
+    if _uses_step5_fa3(config):
+        return config.cache_config.cache_dtype in ("auto", "float16", "bfloat16") and _validate_fa3_global_constraints(
+            config, allow_local_draft=False, allow_pipeline_parallel=True
+        )
+    if spec is None or spec.draft_model_config is None:
+        return False
+
+    # Only causal Gemma 4 full layers previously allowed a vision prefix.
+    # Newly eligible draft layers must not enable the CPU length shortcut.
+    all_gemma4_full = bool(draft_layer_names)
+    for name in draft_layer_names or ():
+        layer = config.compilation_config.static_forward_context.get(name)
+        if _uses_gemma4_fa3(config, layer):
+            if config.attention_config.use_non_causal:
+                return False
+            continue
+        all_gemma4_full = False
+        if config.model_config.is_mm_prefix_lm and getattr(layer, "use_mm_prefix", True):
+            return False
+
     if (
         spec.method == "dflash"
         and FlashAttentionNpu3Model.DFLASH in get_current_hardware_profile().flash_attn_npu_3_models
@@ -249,22 +270,13 @@ def supports_fa3_device_lengths(
             return True
 
     local_dflash = spec.method == "dflash" and _is_supported_flash_attn_draft(spec, model_tag)
-    if not (
-        local_dflash
-        or _uses_minimax_fa3(config)
-        or _uses_qwen_fa3(config, model_tag)
-        or _uses_gemma4_draft_fa3(config, draft_layer_names)
-    ):
+    if not (local_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config, model_tag) or all_gemma4_full):
         return False
 
-    cache_dtype = config.cache_config.cache_dtype
-    draft = is_flash_attn_draft(spec, model_tag)
-    if draft:
-        cache_dtype = getattr(spec, "kv_cache_dtype", None) or cache_dtype
-    if cache_dtype not in ("auto", "float16", "bfloat16"):
+    if config.cache_config.cache_dtype not in ("auto", "float16", "bfloat16"):
         return False
     # DSpark uses PP=1 and its own quant_config. Its bound FA3 layers already passed the KV checks.
-    if model_tag == "dspark_head" and draft:
+    if model_tag == "dspark_head" and spec.method == "dspark":
         return config.parallel_config.decode_context_parallel_size == 1
     return _validate_fa3_global_constraints(config, allow_local_draft=local_dflash)
 
@@ -285,41 +297,30 @@ def _select_flash_attn_backend(backend_key, selector) -> str | None:
     config = get_current_vllm_config_or_none()
     if config is None:
         return None
-    if fa3 and _uses_gemma4_fa3(config, selector):
-        _require_gemma4_fa3(config, selector)
-        return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
-    # Step5 SWA can use FA3 without a speculative or draft model.
-    if fa3 and config.model_config is not None and _uses_step5_fa3(config):
-        if (
-            config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
-            and not getattr(config.speculative_config, "enable_adaptive_verification", False)
-            and _validate_fa3_common_constraints(selector)
-            and _validate_fa3_global_constraints(config, allow_local_draft=False, allow_pipeline_parallel=True)
-        ):
-            return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
-        return None
 
     spec = config.speculative_config
-    if spec is None or spec.draft_model_config is None:
-        return None
-
     model_tag = getattr(backends, "model_tag", None)
-    draft = is_flash_attn_draft(spec, model_tag)
-
-    if cann:
-        if _validate_flash_attn_backend(config, selector, model_tag, draft):
+    draft = False
+    if spec is not None and spec.draft_model_config is not None:
+        draft = is_flash_attn_draft(spec, model_tag)
+        if cann and _validate_flash_attn_backend(config, selector, model_tag, draft):
             return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
-        # A5 drafts must not bypass CANN constraints via FA3.
-        if draft:
-            return None
 
-    if not fa3:
+    # A5 drafts must not bypass CANN constraints via FA3.
+    if not fa3 or (draft and cann):
         return None
-    if not draft and not supports_fa3_device_lengths(config, model_tag):
+    if draft:
+        # Draft queries attend to projected context KV without the target's image spans.
+        if not _validate_fa3_common_constraints(selector, allow_mm_prefix=True):
+            # Gemma 4 full attention has no 512-dim FIA fallback on A2/A3.
+            if _uses_gemma4_fa3(config, selector):
+                raise ValueError("A2/A3 Gemma 4 512-dim full-attention draft layers require a compatible FA3 backend.")
+            return None
+    elif _uses_gemma4_fa3(config, selector):
+        _require_gemma4_fa3(config, selector)
+    elif not (supports_fa3_device_lengths(config, model_tag) and _validate_fa3_common_constraints(selector)):
         return None
-    if _validate_fa3_common_constraints(selector):
-        return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
-    return None
+    return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 
 
 def _uses_gemma4_fa3(config, selector) -> bool:
@@ -344,14 +345,6 @@ def _uses_gemma4_fa3(config, selector) -> bool:
         "gemma4_unified",
         "gemma4_unified_text",
     }
-
-
-def _uses_gemma4_draft_fa3(config: VllmConfig, draft_layer_names: set[str] | None) -> bool:
-    """Require every draft layer to match Gemma 4's original full-attention route."""
-    if not draft_layer_names:
-        return False
-    layers = config.compilation_config.static_forward_context
-    return all(_uses_gemma4_fa3(config, layers.get(name)) for name in draft_layer_names)
 
 
 def _require_gemma4_fa3(config, selector) -> None:

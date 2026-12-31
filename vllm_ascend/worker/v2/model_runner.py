@@ -1565,9 +1565,11 @@ class NPUModelRunner(GPUModelRunner):
         # shortcut or a model hook that recognizes CANN draft backends.
         self._cann_draft_requires_cpu_lengths = False
         spec = self.speculative_config
-        # The speculator has already applied the draft's DCP override.
-        draft_config = getattr(self.speculator, "vllm_config", None)
-        if not draft_backends or draft_config is None or spec is None or spec.method not in ("dspark", "dflash"):
+        if not draft_backends or spec is None or spec.method not in ("dspark", "dflash"):
+            return
+        # Reuse the draft KV dtype and causality resolved for its attention builders.
+        draft_config = getattr(self.speculator, "attn_vllm_config", None)
+        if draft_config is None:
             return
         model_tag = f"{spec.method}_head"
         if self._skip_fa3_cpu_length_sync:

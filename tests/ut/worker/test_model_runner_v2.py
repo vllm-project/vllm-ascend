@@ -3054,31 +3054,47 @@ def test_qwen_dflash2_cpu_length_sync(target_arch, draft_arch, draft_uses_fa3, k
         assert runner._can_skip_spec_cpu_length_sync() is expected
 
 
-@pytest.mark.parametrize("head_size,window,expected", [(512, None, True), (256, None, False), (512, 1024, False)])
+@pytest.mark.parametrize(
+    "draft,head_size,window,non_causal,expected",
+    [
+        ("Gemma4DSparkModel", 512, None, True, False),
+        ("DFlashDraftModel", 128, None, True, False),
+        ("DFlash2DraftModel", 512, None, False, True),
+        ("DFlash2DraftModel", 256, None, False, False),
+        ("DFlash2DraftModel", 512, 1024, False, False),
+    ],
+)
 @patch("vllm_ascend.attention.backend_selector.get_current_hardware_profile")
-def test_gemma4_draft_cpu_length_sync(profile, head_size, window, expected):
+def test_gemma4_draft_cpu_length_sync(profile, draft, head_size, window, non_causal, expected):
     from vllm_ascend.device.hardware_profile import FlashAttentionNpu3Model
 
-    profile.return_value.flash_attn_npu_3_models = {FlashAttentionNpu3Model.GEMMA4}
+    profile.return_value.flash_attn_npu_3_models = {FlashAttentionNpu3Model.GEMMA4, FlashAttentionNpu3Model.DFLASH}
     runner, _, _ = _device_length_runner("gemma4_text")
-    runner.model_config.hf_config.architectures = ["Gemma4ForCausalLM"]
+    runner.model_config.architecture = "Gemma4ForConditionalGeneration"
+    runner.model_config.hf_config.architectures = [runner.model_config.architecture]
+    runner.model_config.is_mm_prefix_lm = True
+    runner.speculative_config.method = "dspark" if draft == "Gemma4DSparkModel" else "dflash"
+    runner.speculative_config.draft_model_config.architectures = [draft]
     runner.speculative_config.target_model_config = runner.model_config
-    layers = {
-        "full": SimpleNamespace(head_size=512, sliding_window=None),
-        "other": SimpleNamespace(head_size=head_size, sliding_window=window),
-    }
+    layers = {"draft": SimpleNamespace(head_size=head_size, sliding_window=window, use_mm_prefix=True)}
+    if draft == "DFlash2DraftModel":
+        layers["full"] = SimpleNamespace(head_size=512, sliding_window=None)
     config = SimpleNamespace(
         model_config=runner.model_config,
         speculative_config=runner.speculative_config,
         compilation_config=SimpleNamespace(static_forward_context=layers),
+        attention_config=SimpleNamespace(use_non_causal=non_causal),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
         quant_config=None,
     )
+    runner.parallel_config = config.parallel_config
     fa3 = Mock()
     fa3.full_cls_name.return_value = ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
     runner.speculator = SimpleNamespace(
-        vllm_config=config, draft_attn_layer_names=set(layers), attn_groups=[[SimpleNamespace(backend=fa3)]]
+        attn_vllm_config=config,
+        draft_attn_layer_names=set(layers),
+        attn_groups=[[SimpleNamespace(backend=fa3)]],
     )
     runner.initialize_spec_cpu_length_sync()
     assert runner._can_skip_spec_cpu_length_sync() is expected
@@ -3170,7 +3186,8 @@ def test_dense_dflash2_keeps_target_cpu_lengths(cann, monkeypatch):
     runner.model_config.hf_config.architectures = [runner.model_config.architecture]
     spec = runner.speculative_config
     spec.target_model_config = runner.model_config
-    runner.speculator.vllm_config = SimpleNamespace(model_config=runner.model_config, speculative_config=spec)
+    config = SimpleNamespace(model_config=runner.model_config, speculative_config=spec)
+    monkeypatch.setattr(type(runner.speculator), "attn_vllm_config", config)
     runner.initialize_spec_cpu_length_sync()
     assert not runner._can_skip_spec_cpu_length_sync()
 
