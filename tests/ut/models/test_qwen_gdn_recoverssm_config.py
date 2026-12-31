@@ -177,7 +177,7 @@ def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type,
     validate(config)
 
     if role == "kv_consumer":
-        # Qwen3.5 must still reject the same valid connector pair.
+        # Unrecognized Qwen3.5 layouts must still reject the same pair.
         config.model_config = make_config().model_config
         with pytest.raises(ValueError, match="requires MooncakeConnectorV2 or MooncakePullConnector"):
             validate(config)
@@ -191,6 +191,61 @@ def test_qwen4_memcache_pd_delegates_pool_policy(role, architecture, model_type,
         ([pd, pd], "Unexpected or duplicate"),
         ([pd, store, store], "Unexpected or duplicate"),
         ([pd, {**store, "kv_connector": "MooncakeLayerwiseConnector"}], "Unexpected or duplicate"),
+    ):
+        config.kv_transfer_config.kv_connector_extra_config["connectors"] = children
+        with pytest.raises(ValueError, match=error):
+            validate(config)
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("pd_connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+def test_qwen36_35b_memcache_pd(role, pd_connector):
+    config = make_config()
+    model = config.model_config
+    model.hf_config = NS(architectures=["Qwen3_5MoeForConditionalGeneration"])
+    model.hf_text_config.hidden_size = 2048
+    model.hf_text_config.num_hidden_layers = 40
+    config.cache_config.enable_prefix_caching = True
+    config.cache_config.mamba_ssm_cache_dtype = "float32"
+    config.speculative_config = NS(method="dspark", num_speculative_tokens=5)
+    pd = {"kv_connector": pd_connector, "kv_role": role}
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": role,
+        "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": role == "kv_producer"},
+    }
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": [pd, store]}
+    )
+    validate = helpers["validate_qwen_gdn_recoverssm"]
+    validate(config)
+    model.architecture = model.hf_config.architectures[0]
+    validate(config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config)[-1] == (32, 6, 257)
+    assert helpers["gdn_mamba_state_dtype_from_config"](config)[-1] == torch.float32
+
+    for obj, key, value in (
+        (model, "architecture", "Qwen3_5ForConditionalGeneration"),
+        (model.hf_text_config, "model_type", "qwen3_5_text"),
+        (model.hf_text_config, "num_hidden_layers", 48),
+        (model.hf_text_config, "linear_num_key_heads", 8),
+        (config.parallel_config, "tensor_parallel_size", 2),
+    ):
+        old = getattr(obj, key)
+        setattr(obj, key, value)
+        with pytest.raises(ValueError, match="requires Mooncake"):
+            validate(config)
+        setattr(obj, key, old)
+    config.speculative_config.draft_model_config = model
+    with pytest.raises(ValueError, match="requires Mooncake"):
+        validate(config)
+    config.speculative_config.draft_model_config = None
+    for children, error in (
+        ([store], "Mooncake P/D child connector"),
+        ([pd, pd], "Unexpected or duplicate"),
+        ([pd, store, store], "Unexpected or duplicate"),
+        ([pd, {**store, "kv_role": "kv_both"}], "must match"),
+        ([pd, {**store, "kv_connector_module_path": "custom"}], "must be unset"),
     ):
         config.kv_transfer_config.kv_connector_extra_config["connectors"] = children
         with pytest.raises(ValueError, match=error):
