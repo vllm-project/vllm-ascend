@@ -263,7 +263,11 @@ class NPUWorker(WorkerBase):
         self.synchronize_device()
 
         allocator = CaMemAllocator.get_instance()
-        allocator.sleep(offload_tags=("weights",) if level == 1 else tuple())
+        offload_tags = ("weights",) if level == 1 else tuple()
+        if getattr(self.model_runner, "_vision_rl", False) is True:
+            allocator.sleep(offload_tags=offload_tags, pageable=True)
+        else:
+            allocator.sleep(offload_tags=offload_tags)
         free_bytes_after_sleep, total = torch.npu.mem_get_info()
         freed_bytes = free_bytes_after_sleep - free_bytes_before_sleep
         used_bytes = total - free_bytes_after_sleep
