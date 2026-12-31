@@ -96,25 +96,13 @@ class AscendAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe dense K/V views or the QFA INT8 PA_NZ packet."""
+        """Describe dense K/V views."""
         if cls is not AscendAttentionBackend:
             raise NotImplementedError(f"{cls.__name__} does not implement unified runtime shapes.")
         block_size = spec.block_size if kernel_block_size is None else kernel_block_size
         if block_size <= 0 or spec.block_size % block_size:
             raise ValueError("Attention kernel block size must divide the manager block size.")
         runtime_blocks = num_blocks * (spec.block_size // block_size)
-
-        if (
-            spec.dtype == torch.int8
-            and spec.kv_quant_mode == KVQuantMode.CUSTOM
-            and spec.state_content_bytes == 2 * spec.head_size + 4  # INT8 K/V plus FP32 K descale
-        ):
-            from vllm_ascend.attention.attention_int8_gqa import qfa_int8_packet_shapes_and_dtypes
-
-            if spec.head_size_v != spec.head_size:
-                raise ValueError("QFA INT8 requires equal K and V head sizes.")
-            # PA_NZ fixes the axes of K, K_descale and V for both pool layouts.
-            return qfa_int8_packet_shapes_and_dtypes(runtime_blocks, spec.num_kv_heads, spec.head_size, block_size)
 
         if (
             spec.tokens_per_state != 1

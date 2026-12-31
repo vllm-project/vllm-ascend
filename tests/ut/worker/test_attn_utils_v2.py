@@ -41,6 +41,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_views_for_spec,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.attention.attention_int8_gqa import AscendQFAInt8AttentionBackend
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -3534,8 +3535,7 @@ def test_get_kv_cache_spec_budgets_qfa_int8_descale(monkeypatch, block_size):
         _plain_full_attention_spec(), block_size=block_size, dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM
     )
     config = _c8_mxfp_vllm_config("int8")
-    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
     assert spec.dtype == torch.int8
     assert spec.state_content_bytes == 2 * original.head_size + 4
     assert spec.page_size_bytes == original.num_kv_heads * block_size * spec.state_content_bytes
@@ -3545,25 +3545,30 @@ def test_qfa_int8_only_packs_plain_full_attention(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     spec = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    # Both managers initially expose the same AttentionSpec to the backend.
     layer_configs = {
-        "full": FullAttentionManager.layer_config(spec),
-        "sliding": SlidingWindowManager.layer_config(spec, sliding_window=2048),
-        "hidden": FullAttentionManager.layer_config(
-            HiddenStateCacheSpec(block_size=512, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+        "full": (AscendQFAInt8AttentionBackend, FullAttentionManager.layer_config(spec)),
+        "sliding": (AscendAttentionBackend, SlidingWindowManager.layer_config(spec, sliding_window=2048)),
+        "hidden": (
+            AscendAttentionBackend,
+            FullAttentionManager.layer_config(
+                HiddenStateCacheSpec(block_size=512, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+            ),
         ),
     }
     layers = {
         name: SimpleNamespace(
             is_draft_layer=False,
-            get_attn_backend=lambda: AscendAttentionBackend,
+            get_attn_backend=lambda b=backend: b,
             get_kv_cache_config=lambda _, cfg=cfg: cfg,
         )
-        for name, cfg in layer_configs.items()
+        for name, (backend, cfg) in layer_configs.items()
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     with set_current_vllm_config(config):
         assert AscendAttentionBackend.customize_spec(spec) == spec
+        assert AscendQFAInt8AttentionBackend.customize_spec(spec).state_content_bytes == 2 * spec.head_size + 4
+        dense_spec = _plain_full_attention_spec()
+        assert AscendQFAInt8AttentionBackend.customize_spec(dense_spec) == dense_spec
     planned = attn_utils.get_kv_cache_layer_configs(config)
     assert planned["full"].spec.state_content_bytes == 2 * spec.head_size + 4
     assert isinstance(planned["sliding"].spec, SlidingWindowSpec)
@@ -3595,10 +3600,13 @@ def test_qfa_int8_preserves_dense_draft_cache(monkeypatch, model_type, layout, d
     layers = {
         name: SimpleNamespace(
             is_draft_layer=name == "draft",
-            get_attn_backend=lambda: AscendAttentionBackend,
+            get_attn_backend=lambda b=backend: b,
             **_mock_full_cache(spec),
         )
-        for name, spec in (("target", target), ("draft", draft))
+        for name, spec, backend in (
+            ("target", target, AscendQFAInt8AttentionBackend),
+            ("draft", draft, AscendAttentionBackend),
+        )
     }
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
     with set_current_vllm_config(config):
@@ -3629,19 +3637,18 @@ def test_qfa_int8_does_not_override_backend_admission(monkeypatch):
     config = _c8_mxfp_vllm_config("int8", model_type="unlisted")
     config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     target = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, target)["attn"]
+    spec = _run_get_kv_cache_spec(monkeypatch, config, target, AscendQFAInt8AttentionBackend)["attn"]
     group = KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)
     plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[group])
-    attn_groups = [AttentionGroup(AscendAttentionBackend, ["attn"], spec, 0)]
+    attn_groups = [AttentionGroup(AscendQFAInt8AttentionBackend, ["attn"], spec, 0)]
     assert not attn_utils._can_use_unified_kv_cache(config, plan, KVCacheLayout.LBNHC, attn_groups)
 
 
 def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
-    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
-    cache_config, backing, groups, _ = _build_runtime_view_fixture([("attn", spec, AscendAttentionBackend)])
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
+    cache_config, backing, groups, _ = _build_runtime_view_fixture([("attn", spec, AscendQFAInt8AttentionBackend)])
 
     monkeypatch.setattr(attention_v1, "get_current_vllm_config_or_none", lambda: None)
     key, descale, value = attn_utils.create_kv_cache_runtime_views(
@@ -3654,13 +3661,12 @@ def test_qfa_int8_runtime_views_without_current_config(monkeypatch):
 
 def test_qfa_int8_rejects_incompatible_packet_geometry(monkeypatch):
     config = _c8_mxfp_vllm_config("int8")
-    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
     original = replace(_plain_full_attention_spec(), dtype=torch.int8, kv_quant_mode=KVQuantMode.CUSTOM)
-    spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
+    spec = _run_get_kv_cache_spec(monkeypatch, config, original, AscendQFAInt8AttentionBackend)["attn"]
     with pytest.raises(ValueError, match="equal K and V head sizes"):
-        AscendAttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, head_size_v=128), 2)
+        AscendQFAInt8AttentionBackend.get_runtime_shapes_and_dtypes(replace(spec, head_size_v=128), 2)
     with pytest.raises(ValueError, match="must divide"):
-        AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
+        AscendQFAInt8AttentionBackend.get_runtime_shapes_and_dtypes(spec, 2, kernel_block_size=192)
 
 
 @pytest.mark.parametrize("cache_dtype", ["auto", "mxfp8", "int8"])
@@ -3668,7 +3674,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     config = _c8_mxfp_vllm_config(cache_dtype)
     original = _plain_full_attention_spec()
     if cache_dtype == "int8":
-        config.quant_config = SimpleNamespace(enable_c8_quant=True)
+        config.quant_config = SimpleNamespace(enable_c8_quant=True, enable_qfa_int8_quant=True)
         original = replace(original, dtype=torch.int8)
     spec = _run_get_kv_cache_spec(monkeypatch, config, original)["attn"]
 
@@ -3687,7 +3693,7 @@ def test_get_kv_cache_spec_keeps_plain_spec_for_plain_backend(monkeypatch, cache
     [
         ("auto", AscendAttentionBackend, 128, 128),
         ("mxfp8", AscendC8MXFPAttentionBackend, 512, 128),
-        ("int8", AscendAttentionBackend, 128, 256),
+        ("int8", AscendQFAInt8AttentionBackend, 128, 256),
     ],
 )
 def test_main_allocator_builds_qwen_gqa_and_gdn_views(
