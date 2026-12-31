@@ -14,7 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
-from vllm.model_executor.layers.activation import SituAndMul
+from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend import utils as ascend_utils
@@ -1748,7 +1748,11 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
         (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0),
         (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0),
         (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0),
-        (AscendDeviceType.A5, False, False, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A3, False, False, None, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, False, None, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, False, False, 0.0, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, False, False, 7.0, None, None, 1, 7.0),
+        (AscendDeviceType.A5, False, False, 0.0, 1.702, 1.0, None, None),
     ],
 )
 def test_shared_int_swiglu_uses_both_shared_loaders(
@@ -1762,7 +1766,9 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
         method = (
             AscendInt8PerChannelOnlineLinearMethod() if online else AscendLinearMethod(AscendW8A8DynamicLinearMethod())
         )
-        return SimpleNamespace(quant_method=method, weight=None, weight_scale=None, weight_scale_fp32=None)
+        return SimpleNamespace(
+            quant_method=method, weight=None, weight_scale=None, weight_scale_fp32=None, output_size_per_partition=128
+        )
 
     config = SimpleNamespace(
         hidden_dim=128,
@@ -1773,7 +1779,9 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
         swiglu_beta=beta,
     )
     with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
-        layer = SimpleNamespace(gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=nn.SiLU())
+        layer = SimpleNamespace(
+            gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=MagicMock(spec=SiluAndMul)
+        )
     settings = SimpleNamespace(multistream_overlap_shared_expert=False, enable_shared_expert_dp=False)
     monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
     monkeypatch.setattr(shared_experts_module, "get_ascend_config", lambda: settings)
@@ -1784,8 +1792,13 @@ def test_shared_int_swiglu_uses_both_shared_loaders(
     monkeypatch.setattr(shared_experts_module.torch_npu, "npu_quant_matmul", MagicMock(), raising=False)
     # The routed experts' type must not choose the shared projections' layout.
     shared = AscendSharedExperts(layer, config, QuantType.W4A8, MagicMock())
+    path = shared._select_mlp_path()
+    if mode is None:
+        assert path is SharedExpertMLPPath.LINEAR_WRAPPER
+        return
+    assert path is SharedExpertMLPPath.A8_INT_FUSED
     x = torch.ones(1, 128, dtype=torch.bfloat16)
-    submitted = SubmittedSharedExpertGateUp(x, x, torch.ones(1), None, SharedExpertMLPPath.A8_INT_FUSED)
+    submitted = SubmittedSharedExpertGateUp(x, x, torch.ones(1), None, path)
     shared._finish_shared_mlp(submitted, RoutedMoEMilestones())
     kwargs = activate.call_args.kwargs
     assert (kwargs["swiglu_mode"], kwargs["clamp_limit"]) == (mode, clamp)
