@@ -77,6 +77,7 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
     and per-channel quantization for weights.
     """
 
+    quant_type: QuantType = QuantType.W8A8
     act_quant_type: torch.dtype = torch.int8
     weight_switch_gather_specs = (WeightSwitchGatherSpec("weight"),)
     weight_switch_output_gather_specs = (
@@ -102,6 +103,26 @@ class AscendW8A8DynamicLinearMethod(AscendLinearScheme):
         params_dict["weight_scale"] = torch.empty(output_size, 1, dtype=params_dtype)
         params_dict["weight_offset"] = torch.empty(output_size, 1, dtype=params_dtype)
         return params_dict
+
+    def supports_shared_expert_a8_int_fusion(self, layer: torch.nn.Module) -> bool:
+        if type(self) is not AscendW8A8DynamicLinearMethod or self.act_quant_type != torch.int8:
+            return False
+        if getattr(layer, "bias", None) is not None:
+            return False
+        weight = getattr(layer, "weight", None)
+        weight_scale = getattr(layer, "weight_scale", None)
+        weight_scale_fp32 = getattr(layer, "weight_scale_fp32", None)
+        return (
+            isinstance(weight, torch.Tensor)
+            and weight.dtype == torch.int8
+            and weight.ndim == 2
+            and isinstance(weight_scale, torch.Tensor)
+            and weight_scale.ndim == 1
+            and weight_scale.is_floating_point()
+            and isinstance(weight_scale_fp32, torch.Tensor)
+            and weight_scale_fp32.ndim == 1
+            and weight_scale_fp32.dtype == torch.float32
+        )
 
     def prepare_input_for_overlap(
         self,

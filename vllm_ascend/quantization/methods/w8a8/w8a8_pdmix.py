@@ -28,7 +28,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kInt8StaticTensorSym
 
-from ..base import AscendLinearScheme, PreparedLinearInput
+from ..base import AscendLinearScheme, PreparedLinearInput, QuantType
 from ..registry import register_scheme
 from .w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from .w8a8_static import AscendW8A8LinearMethod
@@ -47,6 +47,8 @@ class AscendW8A8PDMixLinearMethod(AscendLinearScheme):
     it requires more parameters (input_scale, deq_scale, etc.) that are
     needed for static quantization during decode.
     """
+
+    quant_type: QuantType = QuantType.W8A8
 
     def __init__(self):
         self._static_method = AscendW8A8LinearMethod()
@@ -67,6 +69,11 @@ class AscendW8A8PDMixLinearMethod(AscendLinearScheme):
         params_dtype: torch.dtype,
     ) -> dict[str, Any]:
         return self._static_method.get_perchannel_param(output_size, params_dtype)
+
+    def supports_shared_expert_a8_int_fusion(self, layer: torch.nn.Module) -> bool:
+        if getattr(layer, "is_kv_consumer", self._is_kv_consumer):
+            return False
+        return self._dynamic_method.supports_shared_expert_a8_int_fusion(layer)
 
     def prepare_input_for_overlap(
         self,
