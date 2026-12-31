@@ -10,9 +10,11 @@ import torch
 import torch.nn.functional as F
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention import Attention
+from vllm.v1.attention.backend import AttentionMetadataBuilder
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -20,6 +22,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
+from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -55,7 +58,14 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         vllm_config: VllmConfig,
         device: torch.device,
     ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # CANN FlashAttn shares the PCP helpers with FIA but uses its own query boundaries.
+        AttentionMetadataBuilder.__init__(self, kv_cache_spec, layer_names, vllm_config, device)
+        self.model_config = vllm_config.model_config
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.decode_threshold = max_decode_width(vllm_config)
+        self.reorder_batch_threshold = self.decode_threshold
+        self.attn_mask_builder = AttentionMaskBuilder(device)
+
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         impl = cast(AscendFlashAttentionImpl, layers[layer_names[0]].impl)
         self.num_heads = impl.num_heads

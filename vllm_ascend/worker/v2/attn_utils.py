@@ -66,7 +66,8 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
-from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config, tree_spec_enabled
+from vllm_ascend.attention.tree_attention.dsa_layout import PAGE, indexer_scratch_blocks
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -862,6 +863,10 @@ def _allocate_kv_cache(
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 
+    # Hybrid trees need separate K/V planes. Only GLM reserves private indexer pages.
+    glm_tree = get_glm_tree_spec_config(vllm_config) is not None
+    hybrid_tree = not glm_tree and tree_spec_enabled(vllm_config)
+    scratch_blocks = indexer_scratch_blocks(vllm_config) if glm_tree else 0
     for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
         shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
         if not shared_names:
@@ -933,9 +938,10 @@ def _allocate_kv_cache(
         assert isinstance(example_spec, AttentionSpec)
 
         if isinstance(example_spec, AscendSFAIndexerCacheSpec):
-            # vLLM #51718 packs all group layers into one tensor;
-            # kv_cache_config.num_blocks is the per-layer block count.
-            num_blocks = kv_cache_config.num_blocks
+            if glm_tree and (example_spec.block_size != PAGE or not example_spec.cache_sparse_li_c8):
+                raise ValueError(f"GLM MegaTree requires {PAGE}-token C8 indexer pages")
+            # Use the per-layer count even when vLLM packs all group layers into one tensor.
+            num_blocks = kv_cache_config.num_blocks + scratch_blocks
 
             k_tensor_size = (
                 num_blocks
@@ -1027,7 +1033,7 @@ def _allocate_kv_cache(
                 if (
                     not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
-                    and not tree_spec_enabled(vllm_config)
+                    and not hybrid_tree
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue
@@ -1498,6 +1504,9 @@ def _can_use_unified_kv_cache(
     kernel_block_sizes: Sequence[int] = (),
 ) -> bool:
     """Return whether ``allocate_kv_cache_main`` should route through ``unified_allocate_kv_cache``."""
+    # GLM trees reserve private index pages outside the unified cache backing store.
+    if get_glm_tree_spec_config(vllm_config) is not None:
+        return False
     model_type = getattr(getattr(vllm_config.model_config, "hf_text_config", None), "model_type", None)
     if model_type not in _UNIFIED_KV_CACHE_MODEL_TYPES and get_kvpp_allocation_plan(kv_cache_config) is None:
         return False

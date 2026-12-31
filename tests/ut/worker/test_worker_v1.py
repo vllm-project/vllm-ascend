@@ -12,6 +12,7 @@ from vllm.sequence import IntermediateTensors
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import (
+    indexer_name,
     layer_name,
     make_dspark_kvpp_case,
     make_kvpp_config,
@@ -22,6 +23,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     SlidingWindowSpec,
 )
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_plan
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
@@ -194,7 +196,7 @@ class TestNPUWorker(TestBase):
             attention_config=SimpleNamespace(hisparse_config=object()), kv_transfer_config=None
         )
         budget = 3 * DEVICE_BUFFER_ALIGNMENT
-        reserve = worker._reserve_hisparse_alignment_budget
+        reserve = worker._reserve_kv_cache_overhead
         self.assertEqual(reserve(budget), budget)
         transfer = MagicMock()
         worker.vllm_config.kv_transfer_config = transfer
@@ -800,7 +802,7 @@ class TestNPUWorker(TestBase):
         worker.parallel_config = SimpleNamespace(data_parallel_size=2)
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
-        worker._reserve_hisparse_alignment_budget = MagicMock(return_value=6144)
+        worker._reserve_kv_cache_overhead = MagicMock(return_value=6144)
         worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
 
         # Capture the active vLLM config while profile_run() executes, so we can
@@ -818,7 +820,7 @@ class TestNPUWorker(TestBase):
 
         self.assertEqual(result, 4096)
         worker.model_runner.profile_run.assert_called_once_with(randomize_inputs=True)
-        worker._reserve_hisparse_alignment_budget.assert_called_once_with(8192)
+        worker._reserve_kv_cache_overhead.assert_called_once_with(8192)
         worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         self.assertEqual(profile_run_configs, [worker.vllm_config])
 
@@ -830,7 +832,7 @@ class TestNPUWorker(TestBase):
         worker.vllm_config = MagicMock(attention_config=AttentionConfig(), kv_transfer_config=None)
         worker.init_snapshot = SimpleNamespace(free_memory=16384)
         worker.model_runner = MagicMock()
-        worker._reserve_hisparse_alignment_budget = MagicMock(return_value=6144)
+        worker._reserve_kv_cache_overhead = MagicMock(return_value=6144)
         worker._apply_kv_offload_decode_memory_constraints = MagicMock(return_value=4096)
         # The KVPP plan consumes physical bytes and returns a block count;
         # the worker advertises the corresponding logical cache bytes.
@@ -845,7 +847,7 @@ class TestNPUWorker(TestBase):
 
         self.assertEqual(worker.determine_available_memory(), 8 * (64 + 32))
         self.assertEqual(worker.available_kv_cache_memory_bytes, 4096)
-        worker._reserve_hisparse_alignment_budget.assert_called_once_with(8192)
+        worker._reserve_kv_cache_overhead.assert_called_once_with(8192)
         worker._apply_kv_offload_decode_memory_constraints.assert_called_once_with(6144)
         plan.get_num_blocks.assert_called_once_with(4096)
 
@@ -2004,6 +2006,33 @@ class TestKVPPWorkerBudget(TestBase):
             ),
         ):
             return worker, worker.get_kv_cache_spec()
+
+    def test_tree_scratch_uses_only_physical_indexers(self):
+        config = make_kvpp_config(tp=1)
+        config.model_config.architectures = ["GlmMoeDsaForCausalLM"]
+        config.speculative_config.num_speculative_tokens = 15
+        config.scheduler_config = SimpleNamespace(max_num_seqs=8)
+        config.attention_config = AttentionConfig()
+        indexer = AscendSFAIndexerCacheSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            scale_dim=1,
+            scale_dtype=torch.float32,
+            cache_sparse_li_c8=True,
+        )
+        specs = {layer_name(9): make_kvpp_specs()[layer_name(9)], indexer_name(9): indexer, indexer_name(11): indexer}
+        # Two full indexers, two private pages per node, including FP32 scales.
+        scratch = 2 * 2 * 17 * 8 * 128 * (128 + 4)
+        config.additional_config = {"tree_spec_config": {"budget": 16}}
+        worker, _ = self.get_specs(config, specs, [], 0, 0)
+        self.assertEqual(worker._reserve_kv_cache_overhead(scratch + 4096), 4096)
+        with self.assertRaisesRegex(ValueError, "indexer scratch"):
+            worker._reserve_kv_cache_overhead(scratch)
+        config.additional_config = {}
+        worker, _ = self.get_specs(config, specs, [], 0, 0)
+        self.assertEqual(worker._reserve_kv_cache_overhead(4096), 4096)
 
     def test_worker_converts_physical_budget_for_its_pcp_tp_owner(self):
         # Logical bytes include every layer. Physical bytes include two scratch

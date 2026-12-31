@@ -13,6 +13,8 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, b
     node = tl.arange(0, block)
     count = tl.load(cu + row + 1) - tl.load(cu + row)
     end = tl.load(qsl + row + 1)
+    # Truncated verification can only expose the scheduled topological prefix.
+    count = tl.minimum(count, end - tl.load(qsl + row))
     req = tl.load(mapping + row)
     parent = tl.load(src + req * slots + node, node < slots, other=-1)
     valid = (node > 0) & (node < count) & (node < slots)

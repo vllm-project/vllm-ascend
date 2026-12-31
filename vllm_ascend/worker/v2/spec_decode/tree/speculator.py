@@ -6,6 +6,7 @@ from typing import Any
 import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
@@ -40,6 +41,13 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         self.tree_head = MegaTreeHead(self.model, self.candidate_size)
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        super().add_request(req_index, new_req_data)
+        # Reset the previous occupant's parents together with the draft IDs.
+        chain = self.target_input_buffers.spec_tree_chain
+        assert chain is not None
+        self.spec_tree_parents[req_index].copy_(chain[req_index])
 
     # TODO(vllm-project/vllm): [PATCH] Drop both DFlash overrides when replay stages the complete tree context once.
     def _num_graph_context_tokens(self, num_reqs: int) -> int:

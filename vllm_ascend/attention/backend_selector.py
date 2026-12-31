@@ -9,7 +9,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
+from vllm_ascend.attention.tree_attention.common_tree import is_glm_dsa_target, tree_spec_enabled
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -193,7 +193,7 @@ def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, allow_p
 
 # TODO(vllm-project/vllm#71940): [PATCH] Adopt check_spec_tree_support for FA3 and GDN. Keep the custom mask check.
 def _resolve_tree_fa3_backend(backend: str, selector) -> str:
-    """Require the mask-aware FA3 pair for both MegaTree decoder loaders."""
+    """Resolve decoder attention for sparse and dense MegaTree models."""
     # Model configuration imports platforms during initialization.
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.attention.backend import AttentionType
@@ -201,13 +201,16 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     config = get_current_vllm_config_or_none()
     if config is None or not tree_spec_enabled(config) or selector.attn_type != AttentionType.DECODER:
         return backend
+    fia_backend = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
+    if is_glm_dsa_target(config):
+        # The sparse indexer isolates target branches. The draft must never fall back to FIA.
+        if backend == fia_backend:
+            raise ValueError("GLM MegaTree does not support FIA. Use CANN FlashAttn or FA3 for the draft decoder.")
+        return backend
     mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:
         raise ValueError(mask_error)
-    dense_backends = (
-        "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
-        "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend",
-    )
+    dense_backends = (fia_backend, "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend")
     if (
         backend not in dense_backends
         or not get_current_hardware_profile().supports(HardwareCapability.FLASH_ATTN_NPU_3)

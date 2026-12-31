@@ -15,7 +15,7 @@ from vllm_ascend.attention.flash_attention_v3 import (
     AscendFlashAttentionMetadata,
     AscendFlashAttentionMetadataBuilder,
 )
-from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
+from vllm_ascend.attention.tree_attention.common_tree import ancestor_mask, max_decode_width
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
@@ -38,12 +38,7 @@ def build_tree_visibility_mask(common: AscendCommonAttentionMetadata) -> torch.T
             mask[start:end] = keys > past + nodes[:, None]
             continue
 
-        # Double the ancestor distance each round. The root is its own ancestor.
-        jump = parents[req, :size].long().clamp_min(0)
-        visible = nodes[:, None] == nodes
-        for _ in range((size - 1).bit_length()):
-            visible = visible | visible.index_select(0, jump)
-            jump = jump.index_select(0, jump)
+        visible = ancestor_mask(parents[req, :size], nodes)
         rows = mask[start:end]
         rows.copy_(keys >= past)
         rows.scatter_(1, (past + nodes).expand(size, -1), (~visible).to(torch.int8))

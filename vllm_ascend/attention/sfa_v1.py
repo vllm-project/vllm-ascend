@@ -43,6 +43,7 @@ from vllm_ascend.attention.sparse_flash_mla import (
     quant_sparse_flash_mla_metadata,
     sparse_flash_mla_metadata,
 )
+from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.utils import (
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
@@ -722,16 +723,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
-        self.speculative_config = vllm_config.speculative_config
-        self.decode_threshold = 1
-        if self.speculative_config:
-            spec_token_num = self.speculative_config.num_speculative_tokens
-            self.decode_threshold += spec_token_num
-            assert self.decode_threshold <= 16, (
-                f"decode_threshold exceeded \
-                npu_fused_infer_attention_score TND layout's limit of 16, \
-                got {self.decode_threshold}"
-            )
+        self.decode_threshold = max_decode_width(vllm_config)
         self.reorder_batch_threshold = self.decode_threshold
         self.attn_mask_builder = AttentionMaskBuilder(self.device)
 

@@ -15,7 +15,11 @@ from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.backend_selector import _select_attn_backend_cls, _validate_flash_attn_backend
+from vllm_ascend.attention.backend_selector import (
+    _resolve_tree_fa3_backend,
+    _select_attn_backend_cls,
+    _validate_flash_attn_backend,
+)
 from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionBackend,
     AscendFlashAttentionImpl,
@@ -26,16 +30,17 @@ from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.worker.v2 import attn_utils
 
 
-def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1):
+def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1, num_speculative_tokens=0):
     layers = {f"draft.{i}": SimpleNamespace(impl=impl) for i, impl in enumerate(impls)}
     first = impls[0]
     kv_spec = FullAttentionSpec(
         block_size=128, num_kv_heads=first.num_kv_heads, head_size=first.head_size, dtype=torch.bfloat16
     )
     with monkeypatch.context() as patches:
-        patches.setattr(fa_v1.AscendAttentionMetadataBuilder, "__init__", lambda *_args: None)
         patches.setattr(fa_v1, "get_layers_from_vllm_config", Mock(return_value=layers))
         config = SimpleNamespace(
+            model_config=SimpleNamespace(runner_type="draft", max_model_len=4096),
+            speculative_config=SimpleNamespace(num_speculative_tokens=num_speculative_tokens),
             compilation_config=SimpleNamespace(cudagraph_mode=graph_mode),
             scheduler_config=SimpleNamespace(max_num_seqs=4),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
@@ -347,6 +352,26 @@ FA3 = "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
 FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
 
 
+def test_glm_tree_decoder_routing(select_flash_attn, dflash2_config):
+    select, profile = select_flash_attn
+    dflash2_config.model_config.architectures = ["GlmMoeDsaForCausalLM"]
+    dflash2_config.additional_config = {"tree_spec_config": {"budget": 16}}
+    selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
+    assert select(dflash2_config, selector)
+    assert _resolve_tree_fa3_backend(FA3, selector) == FA3
+    target = selector._replace(use_mla=True, use_sparse=True)
+    assert _resolve_tree_fa3_backend(_select_attn_backend_cls(target), target) == (
+        "vllm_ascend.attention.sfa_v1.AscendSFABackend"
+    )
+    # With neither CANN FlashAttn nor FA3 available the dense fallback would be FIA.
+    profile.supports = lambda _: False
+    with pytest.raises(ValueError, match="GLM MegaTree.*FIA"):
+        select(dflash2_config, selector)
+    assert _resolve_tree_fa3_backend(FIA, selector._replace(attn_type=AttentionType.ENCODER)) == FIA
+    dflash2_config.additional_config.clear()
+    assert _resolve_tree_fa3_backend(FIA, selector) == FIA
+
+
 @pytest.mark.parametrize(
     "target,draft,tag,expected",
     [
@@ -481,10 +506,11 @@ def test_flash_attn_forward_uses_prepared_plan(monkeypatch, window, causal, mask
 def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch, cpu_mirrors, for_capture):
     from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
-    builder = make_builder(monkeypatch, make_impl(torch.empty(12, 8, 128)))
+    # A draft can be initialized with a target width beyond FIA's 16-row limit.
+    builder = make_builder(monkeypatch, make_impl(torch.empty(12, 8, 128)), pcp_size=2, num_speculative_tokens=16)
+    assert builder.reorder_batch_threshold == 17
     ops = SimpleNamespace(flash_attn_metadata=Mock(return_value=torch.empty(16)))
     monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
-    builder.model_config = SimpleNamespace(runner_type="draft")
     builder.attn_mask_builder = SimpleNamespace(
         get_splitfuse_attn_mask=Mock(return_value=torch.ones(2, 2)),
     )
@@ -520,8 +546,6 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
     assert not result.pcp_partitioned
-    builder.pcp_size = 2
-    builder.decode_threshold = 6
     common.pcp_partitioned = True
     common.query_start_loc_cpu = common.query_start_loc[:3]
     common.is_prefilling = torch.tensor([False, True])

@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Commit the accepted path before the draft model consumes target outputs."""
 
+from typing import Protocol
+
 import torch
 from vllm.triton_utils import tl, triton
 
 from .tree import AscendTreeState
+
+
+class _KVCommitState(Protocol):
+    path: torch.Tensor | None
+    slot_mappings: torch.Tensor | None
 
 
 # TODO(vllm-project/vllm#71962): [PATCH] Replace with _key_value_commit_kernel once it supports FA3 page strides.
@@ -29,7 +36,7 @@ def _commit_rows(
 
 # TODO(vllm-project/vllm#71962): [PATCH] Reuse KeyValueCommit once it handles Ascend FA3 page strides.
 class AscendKeyValueCommit:
-    def __init__(self, tree: AscendTreeState):
+    def __init__(self, tree: _KVCommitState):
         self.tree = tree
         self.layers: dict[int, tuple[int, torch.Tensor]] = {}
 
@@ -39,11 +46,10 @@ class AscendKeyValueCommit:
             for name in group.layer_names:
                 if name not in caches:
                     continue
-                # The mixin selected target attention layers. FA3 binds a K/V pair.
-                key, value = caches[name]
-                for cache in (key, value):
+                # The model state supplies the token-addressable planes of each layer.
+                for cache in caches[name]:
                     if not cache[0, 0].is_contiguous() or cache.stride(1) != cache[0, 0].numel():
-                        raise ValueError("MegaTree needs contiguous FA3 cache rows")
+                        raise ValueError("MegaTree needs contiguous cache rows")
                     self.layers[cache.data_ptr()] = (i, cache)
 
     def commit(self, batch, num_sampled):
@@ -88,6 +94,9 @@ class AscendMambaCommit:
 # TODO(vllm-project/vllm#71962): [PATCH] Reuse _gather_accepted_rows once it handles batched positions and aux states.
 def compact_draft_inputs(batch, path, hidden, aux):
     """Gather accepted target rows in path order, leaving prefill untouched."""
+    # num_tokens excludes graph padding. Truncating a live row would desynchronize KV and the next draft.
+    if any(t is not None and t.shape[0] < batch.num_tokens for t in (hidden, *(aux or ()), batch.positions)):
+        raise ValueError("Tree compaction requires every live target row")
     tokens = torch.arange(batch.num_tokens, device=path.device)
     starts = batch.query_start_loc[: batch.num_reqs + 1]
     rows = torch.bucketize(tokens, starts[1:].long(), right=True)
