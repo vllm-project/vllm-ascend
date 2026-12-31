@@ -1038,8 +1038,9 @@ class DeepseekV2MixtureOfExperts(MixtureOfExperts):
     """
 
     def extract_moe_parameters(self, example_moe: DeepseekV4MoE | None):
+        # EPLB indexes the expert weights registered on this PP stage.
+        self.num_moe_layers = len(self.moe_layers)
         if example_moe is None:
-            self.num_moe_layers = 0
             self.num_expert_groups = 0
             self.num_logical_experts = 0
             self.num_physical_experts = 0
@@ -1118,8 +1119,6 @@ class AscendDeepseekV4ForCausalLM(nn.Module, SupportsPP, DeepseekV2MixtureOfExpe
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
-        # Set MoE hyperparameters
-        self.num_moe_layers = self.config.num_hidden_layers
         self.set_moe_parameters()
         if vllm_config.lora_config is not None:
             register_lora_wrappers(AscendCompressorLinearWithLoRA, AscendDeepseekV4GroupedWoAWithLoRA)

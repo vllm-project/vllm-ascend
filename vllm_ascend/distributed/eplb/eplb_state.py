@@ -827,10 +827,14 @@ class AscendEplbState(_eplb_state.EplbState):
             local_stats[model_key] = self._map_physical_stats_to_logical(model_state, physical_stats)
 
         flat_values = [stats.values.reshape(-1, stats.values.shape[-1]) for stats in local_stats.values()]
-        row_counts = [values.shape[0] for values in flat_values]
+        # A DSpark draft and its target can have different logical expert counts.
+        # Pack those loads into one vector so they still share a single all-reduce.
+        if len({values.shape[1] for values in flat_values}) > 1:
+            flat_values = [values.flatten() for values in flat_values]
+        split_sizes = [values.shape[0] for values in flat_values]
         reduced = torch.cat(flat_values)
         all_reduce(reduced, group=group.device_group)
-        split_values = reduced.split(row_counts)
+        split_values = reduced.split(split_sizes)
         return {
             model_key: PreparedLoadStats(
                 split_values[index].reshape(stats.values.shape),

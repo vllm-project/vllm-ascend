@@ -1,0 +1,8 @@
+pr: 29271
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an assertion that could interrupt startup profiling for DeepSeek V4
+      and V4.1 with pipeline parallelism and dynamic expert load balancing
+      (`--enable-eplb`) enabled. Fixed a STAIR load aggregation error when a
+      DeepSeek V4.1 DSpark draft has fewer experts than its target model.
