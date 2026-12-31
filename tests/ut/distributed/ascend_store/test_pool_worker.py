@@ -3240,6 +3240,25 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             block_ids_by_group_np=[np.asarray(block_ids, dtype=np.int64) for block_ids in block_ids_by_group],
         )
 
+    def test_gva_skips_group_owned_by_another_pp_stage(self):
+        worker = self._make_gva_worker(num_groups=2)
+        worker.layerwise_offload = False
+        worker.group_num_layers[1] = 0
+        worker.group_block_len[1] = []
+        worker.m_store.batch_alloc.return_value = [101]
+        info = SimpleNamespace(size=lambda: 64, gva_list=lambda: [201])
+        worker.m_store.batch_get_key_info.return_value = [info]
+        worker.m_store.batch_add_lease.return_value = [0]
+        save = self._make_gva_request(num_groups=2, can_save=True)
+        load = self._make_gva_request(num_groups=2, load_spec=LoadSpec(0, 16, True))
+
+        worker._data_plane._alloc_gvas_for_save([save])
+        worker._data_plane._prepare_load_gvas([load])
+        self.assertEqual(save.transfer.save_keys, [worker._make_layerwise_full_key(0, "h0")])
+        self.assertEqual(load.transfer.load_keys, save.transfer.save_keys)
+        self.assertEqual([a.tolist() for a in save.transfer.block_gvas_by_group_np], [[101], [0]])
+        self.assertEqual([a.tolist() for a in load.transfer.load_block_gvas_by_group_np], [[201], []])
+
     def _make_dspark_gva_worker(self, mixed):
         worker = self._make_gva_worker(num_groups=3)
         target_names = ["model.layers.0.attn", "model.layers.1.attn"]

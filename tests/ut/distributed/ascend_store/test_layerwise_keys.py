@@ -14,7 +14,7 @@ from tests.ut.distributed.ascend_store.cache_config_helpers import make_vllm_con
 # isort: split
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheStage, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
@@ -186,21 +186,26 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         self.assertEqual(len(state_keys), 2)
         self.assertTrue(all("@dcp_rank:" not in key for key in state_keys))
 
-        # Head-sharded Mamba under TP=2, PCP=2, DCP=2 uses memcache-cp-v3 so
-        # zero-offset readers never reuse old v2 multi-shard offset objects.
-        v3_builder = self.bind_keys(
-            MemcacheBackend,
-            tp=2,
-            pcp=2,
-            dcp=2,
-            interleave=16,
-            use_mla=True,
-            cache=self.make_hybrid_mamba_cache(tp_replicated=False),
+        # A KDA group owned only by the second stage must not require keys from the first.
+        groups = self.make_hybrid_mamba_cache(tp_replicated=False).kv_cache_groups
+        cache = KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=groups,
+            global_kv_cache_groups=tuple(groups),
+            pipeline_stages=tuple(KVCacheStage(128, frozenset(group.layer_names)) for group in groups),
         )
-        v3_state_keys = v3_builder.make_hit_check_keys(1, "hash", 2)
-        self.assertEqual(len(v3_state_keys), 4)
-        self.assertTrue(all("@layout:memcache-cp-v3:" in key for key in v3_state_keys))
-        self.assertTrue(all("@pcp_size:2@pcp_rank:" in key and "@dcp_rank:" not in key for key in v3_state_keys))
+        for dcp in (1, 2, 4):
+            builder = self.bind_keys(
+                MemcacheBackend, pp_size=2, tp=2, pcp=2, dcp=dcp, interleave=16, use_mla=True, cache=cache
+            )
+            keys = builder.make_hit_check_keys(1, "hash", 2)
+            self.assertCountEqual(
+                keys, [builder.make_full_key(1, "hash", head, 1, rank) for head, rank in product(range(2), repeat=2)]
+            )
+            if dcp > 1:
+                self.assertTrue(all("@layout:memcache-cp-v3:" in key for key in keys))
+            self.assertTrue(all("@pcp_size:2@pcp_rank:" in key and "@dcp_rank:" not in key for key in keys))
 
     def test_stacked_dcp_pp_writers_share_scheduler_namespace(self):
         config = make_vllm_config(pp_size=2, tp_size=2, pcp_size=2, dcp_size=4, interleave=16, use_mla=True)
@@ -390,6 +395,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         self,
         backend_class=MooncakeBackend,
         *,
+        pp_size=1,
         tp=2,
         pcp=1,
         dcp=1,
@@ -402,6 +408,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
         prefix_match_unit=None,
     ):
         config = make_vllm_config(
+            pp_size=pp_size,
             tp_size=tp,
             pcp_size=pcp,
             dcp_size=dcp,

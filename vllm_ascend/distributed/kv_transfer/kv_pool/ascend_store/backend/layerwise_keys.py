@@ -78,6 +78,19 @@ def with_mtp_layer_order_namespace(vllm_config: VllmConfig, namespace: str) -> s
     return f"{namespace}:{version}" if namespace else version
 
 
+def get_pp_group_owner_stages(kv_cache_config: KVCacheConfig, pp_size: int) -> dict[int, tuple[int, ...]]:
+    """Resolve the same group owners on the scheduler and every PP worker."""
+    if pp_size == 1:
+        return {}
+
+    owners: dict[int, list[int]] = {}
+    for stage_id, stage in enumerate(kv_cache_config.pipeline_stages):
+        for group_id, group in enumerate(kv_cache_config.stage_groups(stage.layers)):
+            if group.layer_names:
+                owners.setdefault(group_id, []).append(stage_id)
+    return {group_id: tuple(stages) for group_id, stages in owners.items()}
+
+
 @dataclass(frozen=True)
 class LayerwiseKeyBuilder:
     # The backend binds model/layout identity; callers supply only coordinates.

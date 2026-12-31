@@ -393,7 +393,12 @@ class GvaDataPlane(LayerwiseDataPlane):
                 if block_ids_by_group is None:
                     raise RuntimeError(f"Block IDs are not initialized for request {request.req_id}")
                 save_owner = worker._is_layerwise_save_owner(group_id)
-                if group_id not in worker.cacheable_group_ids or (not save_owner and not worker.layerwise_offload):
+                # PP keeps global group indices even when this stage has no local layers.
+                if (
+                    group_id not in worker.cacheable_group_ids
+                    or worker.group_num_layers.get(group_id) == 0
+                    or (not save_owner and not worker.layerwise_offload)
+                ):
                     all_group_gvas.append(np.zeros(len(block_ids_by_group), dtype=np.int64))
                     all_group_block_ids.append(np.asarray(block_ids_by_group, dtype=np.int64))
                     continue
@@ -881,7 +886,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         public_keys: dict[str, None] = {}
         restore_previous_step = worker.layerwise_offload and request.load_spec.layerwise_previous_step
         for group_id in range(worker.num_kv_cache_groups):
-            if group_id not in worker.cacheable_group_ids:
+            if group_id not in worker.cacheable_group_ids or worker.group_num_layers.get(group_id) == 0:
                 groups.append(_LoadGroup(np.zeros(0, dtype=np.int64), [], [], False, {}))
                 continue
             group_block_size = worker.grouped_block_size[group_id]

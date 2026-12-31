@@ -35,9 +35,24 @@ def prepare_producer_dcp_pool_identity(vllm_config: "VllmConfig") -> None:
     if vllm_config.parallel_config.decode_context_parallel_size <= 1:
         return
 
-    adapter = get_producer_dcp_validator(vllm_config.model_config)
+    model = vllm_config.model_config
+    adapter = get_producer_dcp_validator(model)
     if prepare_identity := getattr(adapter, "prepare_pool_model_identity", None):
         prepare_identity(vllm_config)
+        return
+
+    from vllm.config.utils import hash_config
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+        get_layerwise_ascend_store_config,
+    )
+
+    # A producer may also consume pooled KV. Freeze its identity before loading quantized weights.
+    if (
+        not hasattr(model, "_ascend_cp_pool_model_hash")
+        and get_layerwise_ascend_store_config(vllm_config.kv_transfer_config) is not None
+    ):
+        model._ascend_cp_pool_model_hash = hash_config(model)
 
 
 def is_pooled_pcp_producer(config: "VllmConfig") -> bool:

@@ -772,8 +772,8 @@ def test_v41_producer_dcp_requires_pooled_pcp_producer(monkeypatch, pcp, dcp, tr
         validate_model.assert_not_called()
 
 
-@pytest.mark.parametrize("dspark", [False, True])
-def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark):
+@pytest.mark.parametrize("model_type,dspark", [("deepseek_v41", False), ("deepseek_v41", True), ("kimi_k31", False)])
+def test_producer_dcp_pool_identity_survives_worker_load(monkeypatch, model_type, dspark):
     from multiprocessing.reduction import ForkingPickler
 
     from transformers import PretrainedConfig
@@ -781,6 +781,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     from vllm.config.utils import hash_config
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from vllm_ascend.attention.context_parallel.generic_dcp import prepare_producer_dcp_pool_identity
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
         layerwise_cp_layout_digest,
     )
@@ -796,9 +797,18 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
     config.parallel_config.prefill_context_parallel_size = 2
     config.attention_config.backend = None
     model = ModelConfig.__new__(ModelConfig)
-    model._architecture = "DeepseekV41ForCausalLM"
-    model.model = "v41"
+    model._architecture = "KimiK31ForConditionalGeneration" if model_type == "kimi_k31" else "DeepseekV41ForCausalLM"
+    model.model = model_type
     model.hf_config = PretrainedConfig(num_hidden_layers=40)
+    model.hf_config.model_type = model_type
+    if model_type == "kimi_k31":
+        model.hf_text_config = PretrainedConfig(index_topk=2048)
+        config.parallel_config.tensor_parallel_size = config.parallel_config.pipeline_parallel_size = 2
+        config.kv_transfer_config.kv_role = "kv_producer"
+        children = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+        children[1]["kv_role"] = "kv_both"
+        children[1]["kv_connector_extra_config"]["backend"] = "memcache"
+        children.append({"kv_connector": "OffloadingConnector", "kv_role": "kv_both"})
     model.multimodal_config = None
     model.quantization = None
     config.model_config = model
@@ -822,7 +832,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
         cache_config.prepare_pool_model_identity(other)
         assert layerwise_cp_layout_digest(other, kv_cache, [256]) != scheduler_digest
 
-    cache_config.prepare_pool_model_identity(config)
+    prepare_producer_dcp_pool_identity(config)
     assert layerwise_cp_layout_digest(config, kv_cache, [256]) == scheduler_digest
 
     worker = ForkingPickler.loads(ForkingPickler.dumps(config))
@@ -832,7 +842,7 @@ def test_v41_producer_dcp_pool_identity_survives_worker_load(monkeypatch, dspark
         draft = worker.speculative_config.draft_model_config
         normalize_deepseek_v41_config(draft.hf_text_config)
         assert hash_config(worker.speculative_config) != hash_config(config.speculative_config)
-    cache_config.prepare_pool_model_identity(worker)
+    prepare_producer_dcp_pool_identity(worker)
     assert layerwise_cp_layout_digest(worker, kv_cache, [256]) == scheduler_digest
     worker.model_config.code_revision = "another-revision"
     assert layerwise_cp_layout_digest(worker, kv_cache, [256]) != scheduler_digest

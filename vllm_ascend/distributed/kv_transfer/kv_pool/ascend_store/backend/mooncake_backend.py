@@ -31,6 +31,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
+    get_pp_group_owner_stages,
     with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
@@ -350,7 +351,7 @@ class MooncakeBackend(Backend):
             if vllm_config.cache_config.prefix_match_unit is not None:
                 raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         pp_size = parallel.pipeline_parallel_size
-        owner_stages = mooncake_layerwise.get_pp_group_owner_stages(kv_cache_config, pp_size)
+        owner_stages = get_pp_group_owner_stages(kv_cache_config, pp_size)
         mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel, owner_stages)
         if stacked_cp:
             namespace = mooncake_layerwise.stacked_cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
