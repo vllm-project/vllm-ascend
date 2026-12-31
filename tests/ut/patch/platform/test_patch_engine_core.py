@@ -157,3 +157,22 @@ def test_run_engine_core_patch_delegates_and_passes_rank_args(monkeypatch):
     ]
     init_ascend.assert_called_once_with(vllm_config)
     dp_proc_patch.assert_called_once_with(vllm_config, 1)
+
+
+def test_engram_ssd_activation_precedes_warmup(monkeypatch):
+    events = []
+    engine = object()
+    expected = object()
+    original_init = MagicMock(side_effect=lambda *_: events.append("warmup") or expected)
+    original_init._engram_ssd_startup = False
+    monkeypatch.setattr(_engine_core_mod.EngineCore, "_initialize_kv_caches", original_init)
+    activate = MagicMock(side_effect=lambda _engine: events.append("activate"))
+    monkeypatch.setattr("vllm_ascend.engram_ssd_activation.activate_engine_protocol", activate)
+
+    _engine_core_patch._apply_engram_ssd_startup_patch()
+    result = _engine_core_mod.EngineCore._initialize_kv_caches(engine)
+
+    assert result is expected
+    assert events == ["activate", "warmup"]
+    original_init.assert_called_once_with(engine)
+    activate.assert_called_once()

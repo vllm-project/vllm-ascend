@@ -24,6 +24,7 @@ pytest.importorskip(
 from vllm.model_executor.model_loader import weight_utils
 from vllm.models.deepseek_v41.common import engram as upstream_engram
 
+import vllm_ascend.ops  # noqa: F401 - register device ops before importing the Engram model.
 from vllm_ascend.models.deepseek_v41.engram import embedding as embedding_mod
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.common import engram_gate, load_engram_rotation_block
@@ -602,10 +603,11 @@ def test_failed_private_scales_allocation_closes_codes(host_engram_table_on_cpu,
 def test_failed_shared_scales_allocation_releases_codes(host_engram_table_on_cpu, monkeypatch, caplog, failure):
     table = host_engram_table_on_cpu
     table._shared_group = SimpleNamespace(cpu_group=None, rank_in_group=0, world_size=2)
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: (1, 3)[rank])
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", lambda *a, **kw: None)
-    monkeypatch.setattr(npu.dist, "barrier", lambda **kw: None)
-    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error))
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: (1, 3)[rank])
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda errors, error, **kw: errors.__setitem__(0, error)
+    )
     lib = _fake_host_library(0)
     monkeypatch.setattr(npu, "_host_library", lambda: lib)
     monkeypatch.setattr(npu, "DeviceOperator", SimpleNamespace(host_register_flags=lambda: 0))
@@ -646,9 +648,8 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
     attached = threading.Barrier(2)
     names: list[str] = []
     monkeypatch.setattr(npu, "_host_library", lambda: _fake_host_library(1 << 40))
-    monkeypatch.setattr(npu.dist, "get_global_rank", lambda group, rank: leader_rank)
-    monkeypatch.setattr(npu.dist, "barrier", lambda group: attached.wait(timeout=10))
-    monkeypatch.setattr(npu.dist, "all_gather_object", lambda errors, error, group: None)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: leader_rank)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda errors, error, group: attached.wait(timeout=10))
 
     def broadcast(payload, src, group):
         assert src == leader_rank
@@ -659,7 +660,7 @@ def test_shared_uva_uses_one_python_shared_memory_segment(monkeypatch, leader_ra
             names.append(payload[0])
             name_ready.set()
 
-    monkeypatch.setattr(npu.dist, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
 
     def create(rank):
         group = SimpleNamespace(cpu_group=None, rank_in_group=rank, world_size=2)

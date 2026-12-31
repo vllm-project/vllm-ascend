@@ -900,6 +900,11 @@ class NPUPlatform(Platform):
 
         _validate_target_dcp_config(vllm_config)
         _validate_adaptive_verification_config(vllm_config)
+        if (vllm_config.additional_config or {}).get("engram_ssd"):
+            from vllm_ascend.model_loader.engram_ssd_prepare import prepare_ssd_config
+
+            prepare_ssd_config(vllm_config)
+
         _validate_draft_decode_context_parallel_config(vllm_config)
         _validate_parallel_config(vllm_config)
         _validate_engram_config(vllm_config)
@@ -2676,8 +2681,11 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
     if parallel_config.decode_context_parallel_size > 1 and not is_pooled_pcp_producer(vllm_config):
         raise ValueError("Ascend Engram requires DCP=1 outside supported producer configurations.")
     load_format = vllm_config.load_config.load_format
-    if load_format not in ("auto", "safetensors", "rfork", "dummy"):
-        raise ValueError("Ascend Engram requires indexed safetensors (auto/safetensors/rfork), or dummy weights.")
+    if load_format not in ("auto", "safetensors", "rfork", "dummy", "ascend_engram_ssd"):
+        raise ValueError(
+            "Ascend Engram requires indexed safetensors (auto/safetensors/rfork), "
+            "the SSD offload loader (ascend_engram_ssd), or dummy weights."
+        )
 
 
 def _validate_parallel_config(vllm_config: VllmConfig) -> None:

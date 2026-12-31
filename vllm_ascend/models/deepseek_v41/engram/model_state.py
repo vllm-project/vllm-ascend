@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -66,13 +67,22 @@ def _pad_v2_replayed_slots_kernel(
             )
 
 
+@dataclass(frozen=True)
+class PrefillLookahead:
+    key: tuple[str, int, int, int, int]
+    token_history: torch.Tensor
+    segments: tuple[slice, ...]
+    padded_tokens: int
+
+
 class EngramModelState(AscendModelState):
     """AscendModelState plus the engram lookback window and overlapped lookups.
 
     The engram n-gram hash needs the ids of the ``depth`` tokens preceding
     each request's chunk start. The runner keeps the full token history on
-    device, so the window is gathered there every step. Lookup rows are then
-    produced inside the forward context on the model's auxiliary stream:
+    device, so the window is gathered there every step. Rank-local SSD
+    preparation starts after the runner packs its sampled/draft IDs and PCP
+    indices. Collective lookups wait until the forward context is available.
     ``prepare_engram_inputs`` (with this step's ``cg_mode``) publishes
     persistent buffers plus ready events the model waits on (see
     ``DeepseekV41Model``).
@@ -80,6 +90,7 @@ class EngramModelState(AscendModelState):
 
     _engram_graph_inputs: dict[str, torch.Tensor] | None = None
     _engram_inputs: dict[str, Any] | None = None
+    _early_ssd_inputs: dict[str, Any] | None = None
 
     def _initialize_decoder_replay(self) -> None:
         # Engram uses the model-specific replay state instead of preparing
@@ -102,6 +113,7 @@ class EngramModelState(AscendModelState):
         depth = model.token_lookback_depth
         self.lookback_token_ids: torch.Tensor | None = None
         self._cg_mode: CUDAGraphMode | None = None
+        self._prefill_request_versions = np.zeros(self.max_num_reqs, dtype=np.int64)
         if depth > 0:
             model.register_forward_pre_hook(self._prepare_engram_before_forward, with_kwargs=True)
             # Persistent so a captured graph can read it on replay.
@@ -116,6 +128,7 @@ class EngramModelState(AscendModelState):
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
+        self._prefill_request_versions[req_index] += 1
         self._replay_start_np[req_index] = int(getattr(new_req_data, "replay_start", 0))
         if self.decoder_replay_state is not None:
             params = new_req_data.sampling_params
@@ -132,10 +145,16 @@ class EngramModelState(AscendModelState):
         try:
             if self.decoder_replay_state is not None:
                 self.decoder_replay_state.wait_for_metadata()
-            self._engram_inputs = None
-            self.model.retire_engram_lookups(reset_events=failed)
+        except BaseException:
+            failed = True
+            raise
         finally:
-            super().finish_execution(failed=failed)
+            self._engram_inputs = None
+            self._early_ssd_inputs = None
+            try:
+                self.model.retire_engram_lookups(reset_events=failed)
+            finally:
+                super().finish_execution(failed=failed)
 
     def prepare_attn(
         self,
@@ -267,7 +286,22 @@ class EngramModelState(AscendModelState):
             )
         return attn_metadata
 
+    def start_ssd_inputs(self, input_batch, req_states, cg_mode) -> None:
+        # Called immediately after sampled/draft IDs and the PCP permutation
+        # are ready. Attention preparation and the target forward can overlap
+        # this rank's lookup. FULL replay will use the same fixed buffers.
+        if getattr(self.model, "engram_ssd_early_inputs", False) is not True:
+            return
+        self._cg_mode = cg_mode
+        self._early_ssd_inputs = self._prepare_engram_step(input_batch, req_states, early=True)
+
     def prepare_engram_inputs(self, input_batch: AscendInputBatch, req_states) -> dict[str, Any]:
+        if self._early_ssd_inputs is not None:
+            inputs, self._early_ssd_inputs = self._early_ssd_inputs, None
+            return inputs
+        return self._prepare_engram_step(input_batch, req_states)
+
+    def _prepare_engram_step(self, input_batch, req_states, *, early=False):
         model_inputs: dict[str, Any] = {}
         window = self.lookback_token_ids
         if window is None:
@@ -283,6 +317,14 @@ class EngramModelState(AscendModelState):
             # Idle ranks still participate in lookup, but have no history.
             window.fill_(-1)
         else:
+            # Early SSD starts before attention builds the context. Both paths hash
+            # the global sequences before selecting this PCP rank's actual tokens.
+            if early and self.pcp_manager is not None:
+                batch = self.pcp_manager.global_batch
+                token_indices = self.pcp_manager.engram_local_token_indices(input_batch)
+            elif not early and self.pcp_context is not None:
+                batch = self.pcp_context.global_batch
+                token_indices = self.pcp_context.local_token_indices
             all_token_ids = req_states.all_token_ids.gpu
             depth = window.shape[1]
             from vllm_ascend.ops.triton.engram_lookback import _gather_lookback_kernel
@@ -309,7 +351,7 @@ class EngramModelState(AscendModelState):
             model_inputs.update(graph_inputs)
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
-        # DP lookup needs the forward context, which is not established yet.
+        # Collective lookups defer these inputs to the model's forward hook.
         self._engram_inputs = {
             "input_ids": batch.input_ids[: batch.num_tokens],
             "positions": batch.positions[: batch.num_tokens],
@@ -320,10 +362,62 @@ class EngramModelState(AscendModelState):
             "force_dummy": dummy,
             "token_indices": token_indices,
         }
-        model_inputs.update(self.model.prepare_engram_graph_inputs(input_batch.num_tokens_after_padding))
+        ssd_early = getattr(self.model, "engram_ssd_early_inputs", False) is True
+        if ssd_early and not dummy and getattr(batch, "num_admitted_draft_tokens", None) is not None:
+            # Adaptive verification packs the admitted draft IDs on-device;
+            # num_tokens can remain the scheduler's upper bound.
+            self._engram_inputs["valid_token_count"] = batch.query_start_loc[batch.num_reqs : batch.num_reqs + 1]
+        if getattr(self.model, "engram_prefill_lookahead", False) is True:
+            key, lookahead = self._plan_prefill_lookahead(
+                batch, req_states, dummy, input_batch.num_tokens_after_padding
+            )
+            self._engram_inputs.update(prefill_key=key, prefill_next=lookahead)
+        if ssd_early:
+            model_inputs.update(self.prepare_engram())
+        else:
+            model_inputs.update(self.model.prepare_engram_graph_inputs(input_batch.num_tokens_after_padding))
         return model_inputs
 
+    def _plan_prefill_lookahead(self, batch, req_states, dummy, padded_tokens):
+        # All PCP peers plan from the same global batch. Any mixed batch or
+        # changed scheduler boundary will fall back to its demand lookup.
+        if (
+            dummy
+            or self._cg_mode != CUDAGraphMode.NONE
+            or batch.num_reqs != 1
+            or not batch.is_prefilling_np[0]
+            or batch.num_draft_tokens
+        ):
+            return None, None
+        as_decode = getattr(batch, "prefill_runs_as_decode_np", None)
+        if as_decode is not None and as_decode[0]:
+            return None, None
+        req_index = int(batch.idx_mapping_np[0])
+        start = int(batch.num_computed_tokens_np[0])
+        size = int(batch.num_scheduled_tokens[0])
+        end = start + size
+        prompt_end = int(req_states.prompt_len.np[req_index])
+        if size <= 0 or start != int(batch.num_computed_prefill_tokens_np[0]) or end > prompt_end:
+            return None, None
+        request = (batch.req_ids[0], int(self._prefill_request_versions[req_index]))
+        key = (*request, start, end, padded_tokens)
+        if end == prompt_end:
+            return key, None
+        next_end = min(end + size, prompt_end)
+        next_size = next_end - end
+        if self.pcp_manager is None:
+            segments, padded_tokens = (slice(0, next_size),), next_size
+        else:
+            segments, padded_tokens = self.pcp_manager.prefill_lookahead_layout(next_size)
+        return key, PrefillLookahead(
+            (*request, end, next_end, padded_tokens),
+            req_states.all_token_ids.gpu[req_index],
+            segments,
+            padded_tokens,
+        )
+
     def prepare_engram_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        self._early_ssd_inputs = None
         self._engram_inputs = None
         model_inputs: dict[str, Any] = {}
         window = self.lookback_token_ids

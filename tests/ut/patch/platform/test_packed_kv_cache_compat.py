@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from vllm_ascend.core import kv_cache_config_builder
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs, get_group_layout
 
 
 def test_packed_groups_leave_eagle_annotation_to_upstream():
@@ -26,3 +27,17 @@ def test_packed_groups_leave_eagle_annotation_to_upstream():
 
     # ``is_eagle_group`` only exists on the lanes that annotate EAGLE groups.
     assert not any(getattr(group, "is_eagle_group", False) for group in groups)
+
+
+def test_get_group_layout_supports_current_kv_cache_group():
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    first, second = object(), object()
+    uniform = KVCacheGroup({"layer": first}, FullAttentionManager.config(), block_size=16)
+    assert get_group_layout(uniform) is first
+
+    mixed = KVCacheGroup({"first": first, "second": second}, FullAttentionManager.config(), block_size=16)
+    layout = get_group_layout(mixed)
+    assert isinstance(layout, UniformTypeKVCacheSpecs)
+    assert layout.kv_cache_specs == {"first": first, "second": second}

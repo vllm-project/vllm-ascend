@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `engram_ssd` | object | disabled | Place DeepSeek V4.1 Engram tables on a local SSD. See [Engram SSD offload](#engram-ssd-offload). |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
@@ -569,3 +570,101 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Engram SSD offload
+
+For a local DeepSeek V4.1 safetensors checkpoint with two INT8 or FP8 Engram tables, add
+`engram_ssd.path` to the service's existing additional configuration:
+
+```bash
+vllm serve /models/DeepSeek-V4.1-Flash --additional-config '{"engram_ssd":{"path":"/data/engram"}}'
+```
+
+Install vLLM Ascend with custom kernels enabled so the build includes
+`libengram_ssd.so`. The directory must be writable and reside on the intended
+local SSD. On the first start, the launcher selects the SSD loader and packs
+the checkpoint tables into `<path>/<artifact-version>/table.bin` with a
+`manifest.json`. Allow enough space for the table plus 64 MiB. Later starts
+with the same checkpoint and directory reuse the completed artifact. Changing
+TP, PCP or cache size does not repack it. Keep the input and generated files
+unchanged during serving.
+
+In path mode the launcher resolves the packed file's backing block devices and
+NUMA nodes, then orders CPUs within the launcher's affinity mask, giving
+distinct physical cores priority. When sysfs provides no device locality it
+uses the allowed CPU topology. Calibration compares storage-local affinity and
+affinity spread across NUMA nodes when both placements are available.
+
+Each TP position has one host DDR cache and one SSD reader pool shared by its
+local DP and PCP ranks. Every participant publishes its per-layer requests,
+including an empty request from an idle rank. The reader waits for all
+participants, fills the missing rows and publishes completion. Each rank then
+gathers its own embeddings. A single rank follows the same protocol.
+
+On the first launch for a packed table, layout and workload, the launcher
+measures a single-layer fill in each TP group, running groups concurrently.
+The Prefill size uses the PCP-local chunk bound. Decode uses complete sequences
+at the configured speculative depth within the scheduler's sequence and token
+limits. Both include the group's DP and PCP participants and its share of the
+hash columns. These sizes describe launch capacities. Observed batch sizes can
+be smaller.
+
+The launcher times three samples per candidate and workload shape. It selects
+the lowest median Decode fill time among candidates whose Prefill median is
+within 25% of the fastest Prefill result. If no complete Decode sequence fits,
+it selects the fastest Prefill candidate. It stores the topology, row counts,
+timings and selected settings under
+`<path>/io-calibration/<fingerprint>.json`. A sibling lock serializes first
+starts for the same fingerprint. Matching launches reuse the selection.
+Changing calibration inputs can generate another record for the same table.
+
+The default whole-node budget is 20,000,000,000 bytes. To change it, set
+`engram_ssd.host_memory_bytes`. The launcher divides the budget across TP groups and
+sizes each group from the packed row width, its participants, scheduler and
+graph capacities, lookahead settings, and selected reader configuration.
+The budget covers resident rows, spill and forced-read scratch, directory
+and publication buffers, pinned inputs and slot IDs on every participant,
+per-rank planning arrays, merged requests, direct-read buffers and AIO rings.
+All remaining capacity goes to resident rows in multiples of 64 across the two
+layers' shards. The startup log reports slots, resident payload bytes, percentage
+of the group budget and the memory used by each component. The percentage
+measures the share of the host budget devoted to resident row values.
+
+| Option in `engram_ssd` | Default | Use |
+| --- | --- | --- |
+| `cache_mode` | `"shared_wait_all"` | Optional compatibility field. The shared cache uses the wait-all protocol. |
+| `force_full_read` | `false` | Benchmark mode. Read every valid row occurrence from SSD in input order, including hits and duplicates. Directory lookup, deduplication, slot assignment, layer publication and prefill lookahead still run. Masked positions issue zero reads. |
+| `host_memory_bytes` | 20,000,000,000 | Whole-node host cache budget in decimal bytes for path mode. Each TP position receives an equal share. |
+| `threads_per_disk` | Calibrated in path mode | Persistent reader threads per disk in each reader pool. Set this to fix the thread count across candidates. |
+| `queue_depth` | Calibrated in path mode | Maximum outstanding reads per reader. An explicit value fixes the depth across candidates. |
+| `io_setup_events` | At least 256 in path mode | AIO event slots per reader. When omitted, path mode raises this to cover the chosen queue depth. An explicit value must cover an explicit queue depth. |
+| `io_cpu_list` | Automatic in path mode | Node-wide distinct CPU IDs in reader-pool, disk and thread order. Pools follow TP position order. An explicit empty list inherits process affinity. |
+| `layerwise_overlap` | Automatic | SSD publishes each layer independently; `false` is unsupported. Omit the option for automatic topology selection. Explicit `true` requires TP1. |
+| `prefill_lookahead` | Automatic | On supported TP1 eager prompt steps, prefetch an eligible next chunk into the second bank. Set to `false` to disable this optimization. |
+
+Setting all three of `threads_per_disk`, `queue_depth` and `io_cpu_list`
+bypasses calibration. The explicit manifest interface retains its defaults of
+two threads, queue depth 128, 256 AIO event slots, and inherited CPU affinity.
+
+Leave additional DDR for the model process, pinned allocator, libraries and
+operating system. The runtime rejects configurations exceeding 500,000,000 bytes per worker
+for its Engram device outputs and staging tensors. Model weights and KV cache
+have their own capacity settings. The SSD
+configuration supports PP1, DCP1 and a single host. TP must divide the Engram
+hash columns. Disable EPLB, elastic EP, sleep mode, microbatching and
+`shared_engram` for SSD offload.
+
+To reuse an existing packed table, select `--load-format ascend_engram_ssd` and
+`--engram-config '{"cpu_offload":true,"dp_shared_memory":false}'`. In
+`engram_ssd`, set `enabled`, `manifest`, `artifact_version`, `table_paths` and
+`total_host_budget_bytes`. The optional `cache_payload_bytes` and required
+`total_host_budget_bytes` apply to all DP/PCP participants at one TP
+position. The optional `cache_payload_bytes` caps the combined resident and
+scratch plane payload. By default the group sizes its resident cache from the
+remaining host budget. A single path
+names the complete table. In a two-disk setup the second path names the exact
+second-layer slice. Path-mode and explicit artifact options are mutually exclusive.
+
+Launch scripts that pin I/O workers must supply a CPU slice for every reader
+pool or omit the list. Remove `cache_mode: private`, `layerwise_overlap: false`, a nonzero
+`rebuild_threshold`, and experimental forced-read settings when migrating.
