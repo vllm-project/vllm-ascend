@@ -8,6 +8,7 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
+from vllm_ascend.utils import vllm_version_is
 
 
 # TODO(vllm-project/vllm#71940): [PATCH] Reuse _tree_accept_kernel once supported by Triton Ascend.
@@ -67,7 +68,10 @@ class TreeRejectionSampler:
         num_drafts: torch.Tensor | None = None,
     ) -> SamplerOutput:
         assert num_drafts is None, "MegaTree verification does not support draft early exit"
-        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        if vllm_version_is("0.36.0"):
+            num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        else:
+            num_nans = get_num_nans(logits, input_batch.cu_num_logits) if self.sampler.compute_nans else None
         num_reqs = input_batch.num_reqs
         parents = input_batch.spec_tree_parents
         assert parents is not None

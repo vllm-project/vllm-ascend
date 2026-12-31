@@ -7,6 +7,7 @@ import pytest
 import torch
 from vllm.config import AttentionConfig, CUDAGraphMode
 from vllm.sequence import IntermediateTensors
+from vllm.v1.outputs import ModelRunnerOutput
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -262,54 +263,71 @@ class TestNPUWorkerV2(TestBase):
     @patch("vllm_ascend.worker.worker.enable_sp", return_value=False)
     @patch("vllm_ascend.worker.worker.get_pp_group")
     @patch("vllm_ascend.worker.worker.get_tp_group")
-    def test_execute_model_middle_rank_pp(
+    def test_execute_model_pp_call_order(
         self, mock_get_tp_group, mock_get_pp_group, mock_enable_sp, mock_get_ascend_config
     ):
-        """MRV2 PP middle ranks send intermediate tensors and return None."""
-        from vllm_ascend.worker.worker import NPUWorker
+        mock_get_ascend_config.return_value.msmonitor_use_daemon = False
+        worker = self._make_worker_for_lifecycle_test()
+        worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
+        worker.profiler = None
+        calls = MagicMock()
+        mock_get_pp_group.return_value = calls.pp
+        calls.pp.is_last_rank = False
+        tp = mock_get_tp_group.return_value
+        received = {"input_tensor": "data"}
+        calls.pp.irecv_tensor_dict.return_value = (received, None, None)
+        calls.pp.isend_tensor_dict.return_value = [calls.send_handle]
+        worker.model_runner.execute_model = calls.forward
+        worker.model_runner.pool = calls.pool
+        pooled = ModelRunnerOutput(req_ids=[])
+        calls.pool.return_value = pooled
+        output = IntermediateTensors({"output_tensor": "data"})
 
-        mock_ascend_config = MagicMock()
-        mock_ascend_config.msmonitor_use_daemon = False
-        mock_get_ascend_config.return_value = mock_ascend_config
+        for first, tokens, sends, pooling in (
+            (True, 3, True, False),
+            (False, 3, True, False),
+            (False, 0, False, False),
+            (False, 3, False, False),
+            (True, 3, True, True),
+            (False, 3, True, True),
+        ):
+            with self.subTest(first=first, tokens=tokens, sends=sends, pooling=pooling):
+                calls.reset_mock()
+                worker._pp_send_work = [calls.previous]
+                calls.pp.is_first_rank = first
+                worker.model_runner.is_pooling_model = pooling
+                calls.forward.return_value = output if sends else None
+                scheduler_output = SimpleNamespace(total_num_scheduled_tokens=tokens)
 
-        with patch.object(NPUWorker, "__init__", lambda self, **kwargs: None):
-            worker = NPUWorker()
-            worker.model_runner = MagicMock()
-            worker.vllm_config = MagicMock()
-            worker.vllm_config.parallel_config = MagicMock()
-            worker.vllm_config.parallel_config.distributed_executor_backend = "ray"
-            worker.profiler = None
-            worker._pp_send_work = []
+                self.assertIs(worker.execute_model(scheduler_output), pooled if pooling else None)
 
-            mock_pp_group = MagicMock()
-            mock_pp_group.is_first_rank = False
-            mock_pp_group.is_last_rank = False
-            mock_pp_group.irecv_tensor_dict.return_value = ({"tensor": "data"}, None, None)
-            mock_pp_group.isend_tensor_dict.return_value = []
-            mock_get_pp_group.return_value = mock_pp_group
+                expected = [call.previous.wait()]
+                intermediate = None
+                if tokens and not first:
+                    expected.append(call.pp.irecv_tensor_dict(all_gather_group=tp))
+                    intermediate = calls.forward.call_args.args[1]
+                    self.assertEqual(intermediate.tensors, received)
+                expected.append(call.forward(scheduler_output, intermediate))
+                if sends:
+                    expected.append(call.pp.isend_tensor_dict(output.tensors, all_gather_group=tp))
+                if pooling:
+                    expected.append(call.pool())
+                self.assertEqual(calls.mock_calls, expected)
 
-            intermediate_output = IntermediateTensors({"output_tensor": "data"})
-            worker.model_runner.execute_model.return_value = intermediate_output
-
-            scheduler_output = MagicMock()
-            scheduler_output.total_num_scheduled_tokens = 1
-
-            result = worker.execute_model(scheduler_output)
-
-            mock_pp_group.irecv_tensor_dict.assert_called_once_with(all_gather_group=mock_get_tp_group.return_value)
-            worker.model_runner.execute_model.assert_called_once()
-            mock_pp_group.isend_tensor_dict.assert_called_once_with(
-                intermediate_output.tensors,
-                all_gather_group=mock_get_tp_group.return_value,
-            )
-            self.assertIsNone(result)
+                if pooling:
+                    # An idle step must drain the send without pooling a second time.
+                    calls.reset_mock()
+                    idle = SimpleNamespace(total_num_scheduled_tokens=0)
+                    idle_output = ModelRunnerOutput(req_ids=[])
+                    calls.forward.return_value = idle_output
+                    self.assertIs(worker.execute_model(idle), idle_output)
+                    self.assertEqual(calls.mock_calls, [call.send_handle.wait(), call.forward(idle, None)])
+                    self.assertEqual(worker._pp_send_work, [])
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     @patch("vllm_ascend.worker.worker.get_pp_group")
     def test_execute_model_pooling_uses_pool_output(self, mock_get_pp_group, mock_get_ascend_config):
         """MRV2 pooling must finish in execute_model instead of sampling logits."""
-        from vllm.v1.outputs import ModelRunnerOutput
-
         from vllm_ascend.worker.worker import NPUWorker
 
         mock_ascend_config = MagicMock()
