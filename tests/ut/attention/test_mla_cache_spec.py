@@ -451,7 +451,8 @@ def test_sfa_customize_spec_sizes_packed_hybrid_probes(
     customized = AscendSFABackend.customize_spec(probe)
     assert customized.page_size_bytes == expected_token_bytes
 
-    # Stage 1 AscendMLAAttentionSpec instances already carry owner-resolved packing.
+    # Stage 1 AscendMLAAttentionSpec and other MLAAttentionSpec subclasses
+    # (e.g. indexer specs) already carry owner-resolved geometry and must pass through.
     stage1_spec = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -462,3 +463,17 @@ def test_sfa_customize_spec_sizes_packed_hybrid_probes(
         qk_rope_head_dim=qk_rope_head_dim,
     )
     assert AscendSFABackend.customize_spec(stage1_spec) is stage1_spec
+
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=dtype,
+        cache_dtype_str=cache_dtype,
+    )
+    assert AscendSFABackend.customize_spec(indexer_spec) is indexer_spec
+
+    monkeypatch.setattr(sfa_v1, "get_current_vllm_config_or_none", lambda: None)
+    assert AscendSFABackend.customize_spec(probe) is probe
