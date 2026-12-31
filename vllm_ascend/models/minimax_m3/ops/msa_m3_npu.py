@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from inspect import signature
 from typing import Any, cast
 
 import torch
@@ -607,11 +606,8 @@ def _index_score_has_return_choice(*, use_v2: bool = False) -> bool:
     rather than the op name: a package without the keyword would reject the call
     with ``TypeError`` instead of reaching the kernel.
     """
-    try:
-        index_score = ops_transformer.msa_index_score_v2 if use_v2 else ops_transformer.msa_index_score
-        return "return_choice" in signature(index_score).parameters
-    except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> no fusion
-        return False
+    name = "msa_index_score_v2" if use_v2 else "msa_index_score"
+    return ops_transformer.supports_operator(name, "return_choice")
 
 
 def _can_use_index_score_topk_fusion(topk: int, *, use_v2: bool = False) -> bool:

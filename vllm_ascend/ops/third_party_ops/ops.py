@@ -7,7 +7,7 @@ from __future__ import annotations
 from types import ModuleType
 from typing import Any
 
-from ._base import LazyLibrary, ThirdPartyOpsUnavailableError
+from .common.base import LazyLibrary, ThirdPartyOpsUnavailableError
 
 PACKAGE = "ops"
 

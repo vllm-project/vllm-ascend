@@ -84,16 +84,22 @@ def test_only_dynamic_int8_projection(layer):
 
 
 @pytest.fixture
-def mx_layer():
+def agmm_ops(monkeypatch):
+    ops = SimpleNamespace(all_gather_quant_matmul=MagicMock())
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops", ops)
+    return ops
+
+
+@pytest.fixture
+def mx_layer(agmm_ops):
     scheme = SimpleNamespace(input_quant_key=agmm.kMxfp8Dynamic, group_size=32)
-    with patch.object(agmm, "all_gather_quant_matmul"):
-        yield SimpleNamespace(
-            custom_op=None,
-            bias=None,
-            tp_size=4,
-            input_size_per_partition=256,
-            quant_method=SimpleNamespace(quant_method=scheme),
-        )
+    yield SimpleNamespace(
+        custom_op=None,
+        bias=None,
+        tp_size=4,
+        input_size_per_partition=256,
+        quant_method=SimpleNamespace(quant_method=scheme),
+    )
 
 
 @pytest.mark.parametrize("tp", [1, 2, 3, 4, 8, 16, 32])
@@ -102,9 +108,9 @@ def test_agmm_v3_supported(mx_layer, tp):
     assert agmm.is_agmm_v3_supported(mx_layer) == (tp in (2, 4, 8, 16))
 
 
-def test_agmm_v3_projection_requirements(mx_layer):
+def test_agmm_v3_projection_requirements(mx_layer, agmm_ops):
     scheme = mx_layer.quant_method.quant_method
-    with patch.object(agmm, "all_gather_quant_matmul", None):
+    with patch.object(agmm_ops, "all_gather_quant_matmul", None):
         assert not agmm.is_agmm_v3_supported(mx_layer)
     for k in (192, 256, 6176, 65472, 65536):
         with patch.object(mx_layer, "input_size_per_partition", k):
@@ -125,7 +131,7 @@ def test_init_agmm_v3_context(rows, expected):
     get_comm = group.device_group._get_backend.return_value.get_hccl_comm_name
     get_comm.return_value = "group_name_3"
     builder = MagicMock()
-    comm_parent = ModuleType("vllm_ascend.ops.third_party_ops.ops_transformer.mc2")
+    comm_parent = ModuleType("cann_ops_transformer.ops.mc2")
     comm_parent.__path__ = []
     comm = SimpleNamespace(CommChannelBuilderManager=builder)
     with (
@@ -149,12 +155,12 @@ def test_init_agmm_v3_context(rows, expected):
             manager.create_context.assert_called_once_with("group_name_3all_gather_matmul")
 
 
-def test_all_gather_matmul_v3():
+def test_all_gather_matmul_v3(agmm_ops):
     group = Mock()
     x, weight, x_scale, weight_scale, output = (object() for _ in range(5))
     with (
         patch.object(agmm, "get_tp_group", return_value=group),
-        patch.object(agmm, "all_gather_quant_matmul", return_value=(output, None, None)) as mm,
+        patch.object(agmm_ops, "all_gather_quant_matmul", return_value=(output, None, None)) as mm,
     ):
         assert agmm.all_gather_matmul_v3(x, weight, x_scale, weight_scale) is output
         mm.assert_called_once_with(

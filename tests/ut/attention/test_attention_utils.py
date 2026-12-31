@@ -50,7 +50,7 @@ def test_get_flashmla_ops_returns_none_when_ops_submodule_is_missing(monkeypatch
     )
     import_module = MagicMock(side_effect=error)
     monkeypatch.setattr(attention_utils, "_has_flashmla_module", lambda: True)
-    monkeypatch.setattr(cann_ops, "import_module", import_module)
+    monkeypatch.setattr(cann_ops.loader, "import_module", import_module)
 
     assert get_flashmla_ops() is None
     assert import_module.call_args.args == ("cann_ops_transformer.ops",)
@@ -63,7 +63,7 @@ def test_get_flashmla_ops_requires_both_callable_apis(monkeypatch):
     )
     import_module = MagicMock(return_value=ops)
     monkeypatch.setattr(attention_utils, "_has_flashmla_module", lambda: True)
-    monkeypatch.setattr(cann_ops, "import_module", import_module)
+    monkeypatch.setattr(cann_ops.loader, "import_module", import_module)
 
     assert get_flashmla_ops() is None
 
@@ -77,7 +77,7 @@ def test_get_flashmla_ops_returns_both_callable_apis(monkeypatch):
     )
     import_module = MagicMock(return_value=ops)
     monkeypatch.setattr(attention_utils, "_has_flashmla_module", lambda: True)
-    monkeypatch.setattr(cann_ops, "import_module", import_module)
+    monkeypatch.setattr(cann_ops.loader, "import_module", import_module)
 
     assert get_flashmla_ops() == (attention_op, metadata_op)
     assert import_module.call_args.args == ("cann_ops_transformer.ops",)
@@ -87,7 +87,7 @@ def test_get_flashmla_ops_propagates_internal_import_failure(monkeypatch):
     error = ModuleNotFoundError("No module named 'internal_dependency'", name="internal_dependency")
     import_module = MagicMock(side_effect=error)
     monkeypatch.setattr(attention_utils, "_has_flashmla_module", lambda: True)
-    monkeypatch.setattr(cann_ops, "import_module", import_module)
+    monkeypatch.setattr(cann_ops.loader, "import_module", import_module)
 
     with pytest.raises(ModuleNotFoundError, match="internal_dependency"):
         get_flashmla_ops()

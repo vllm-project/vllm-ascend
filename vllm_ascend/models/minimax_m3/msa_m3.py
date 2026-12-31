@@ -138,10 +138,8 @@ def _cann_index_score_available() -> bool:
     This is a toolchain/dependency question, not a vLLM-version one: newer
     CANN wheels provide the op, older ones keep the Triton path.
     """
-    if not ops_transformer.is_available():
-        return False
     try:
-        _ = ops_transformer.msa_index_score
+        _ = ops_transformer.require("msa_index_score")
     except Exception:  # noqa: BLE001 -- optional toolchain, any failure -> Triton
         return False
     return True
@@ -210,11 +208,7 @@ def _can_use_union_attention(
     # Optional wrappers JIT-load their native backend before graph capture.
     # An unavailable Union extension retains the existing native fallback.
     try:
-        from importlib import import_module
-
-        import_module(
-            "vllm_ascend.ops.third_party_ops.ops_transformer.attention.generic_block_sparse_attention.generic_block_sparse_attention"
-        )
+        ops_transformer.preload("generic_block_sparse_attention")
     except (ImportError, OSError, RuntimeError, AttributeError):
         return False
     return ops_nn.union_sparse_gen_ready()

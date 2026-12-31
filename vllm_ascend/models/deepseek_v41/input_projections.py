@@ -4,6 +4,8 @@
 
 import torch
 
+from vllm_ascend.ops.third_party_ops import deep_gemm, tile_kernels
+
 QKV_INPUT_WIDTH = 5120
 Q_A_WIDTH = 1280
 SWA_KV_WIDTH = 512
@@ -11,8 +13,6 @@ MX_GROUP_SIZE = 32
 
 
 def load_deepgemm():
-    from vllm_ascend.ops.third_party_ops import deep_gemm
-
     return deep_gemm.load_deepgemm_for_flashmla()
 
 
@@ -95,8 +95,6 @@ def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, p
         quantized, scale = packed_input
         packed = (quantized[:rows], scale[:rows])
     elif prefill_quantize is None:
-        from vllm_ascend.ops.third_party_ops import tile_kernels
-
         packed = tile_kernels.get_per_token_cast()(
             hidden_states,
             fmt="e4m3",
@@ -117,7 +115,6 @@ def project_qkv(hidden_states, weight, weight_scale, *, prefill_quantize=None, p
 
 def project_decode_qkv(impl, attn, hidden_states, swa_metadata, positions, *, packed_input=None):
     from vllm_ascend.attention.dsa_v41 import dsv4_dsa_overlap_stream
-    from vllm_ascend.ops.third_party_ops import tile_kernels
     from vllm_ascend.utils import npu_stream_switch
 
     norm_forward_and_per_token_cast = tile_kernels.get_norm_forward_and_per_token_cast()

@@ -25,7 +25,7 @@ from vllm.logger import logger
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.ops.third_party_ops import batch_invariant_ops as _bi_ops
-from vllm_ascend.ops.third_party_ops._base import ThirdPartyOpsUnavailableError
+from vllm_ascend.ops.third_party_ops.common.base import ThirdPartyOpsUnavailableError
 
 # in case recursive call in reduce_sum.
 torch_sum = torch.sum

@@ -12,6 +12,7 @@ from vllm.distributed.parallel_state import get_engram_dp_group, in_the_same_nod
 from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.ops.third_party_ops import deep_ep
 
 
 def _read_engram_topology() -> tuple[int, dict]:
@@ -68,8 +69,6 @@ def _engram_group_has_clos(group) -> bool:
 
 def deep_ep_host_storage_supported() -> bool:
     """Return whether the installed deep_ep wheel supports host Engram storage."""
-    from vllm_ascend.ops.third_party_ops import deep_ep
-
     return deep_ep.host_storage_supported()
 
 
@@ -114,8 +113,6 @@ def should_use_deep_ep_host_offload(
     if not _engram_group_has_clos(group):
         logger.warning_once("No layer 1 CLOS on the Engram group. Using native HostRegister UVA offload.")
         return False
-    from vllm_ascend.ops.third_party_ops import deep_ep
-
     scaleout, scaleup = deep_ep.get_physical_domain_size(group.device_group)
     if scaleout != 1 or scaleup != group.world_size:
         logger.warning_once(
@@ -183,8 +180,6 @@ class EngramEpdBuffer:
             for table in tables
         ):
             raise ValueError("EDP Engram tables must have a uniform head and row layout")
-
-        from vllm_ascend.ops.third_party_ops import deep_ep
 
         try:
             EngramBuffer = deep_ep.get_engram_buffer()

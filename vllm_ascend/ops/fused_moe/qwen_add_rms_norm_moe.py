@@ -15,6 +15,7 @@ from vllm.logger import logger
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ops.third_party_ops import flashinfer
 from vllm_ascend.quantization.quant_type import QuantType
 
 MAX_TOKENS = 32768
@@ -112,9 +113,12 @@ direct_register_custom_op(
 
 def load_backend() -> Callable:
     # Only eligible workers need the optional 910C binary.
-    from vllm_ascend.ops.third_party_ops import flashinfer
+    from vllm_ascend.device.device_config import get_ascend_device_type
+    from vllm_ascend.device.hardware import AscendDeviceType
 
-    return flashinfer.load_add_rms_norm_moe_backend()
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        raise ValueError("unsupported_soc")
+    return flashinfer.pin_capture_safe_kernel("fused_moe.add_rms_norm_moe")
 
 
 def alias_nz_storage(weight: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:

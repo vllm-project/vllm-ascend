@@ -7,7 +7,8 @@ from collections.abc import Sequence
 import torch
 
 from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops import flash_linear_attention
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 
 # KDA operators from the flashserve/flash-linear-attention-npu ecosystem repository.
 # https://github.com/flashserve/flash-linear-attention-npu
@@ -77,12 +78,6 @@ def run_chunk_kda(
     use_qk_l2norm_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Consume preprocessed beta and return output plus the final VK state."""
-    # FLA's import-time capability queries can create an unwanted NPU context
-    # during operator discovery, before the worker selects its device.
-    # TODO: Restore the top-level import once supported vLLM FLA or Triton
-    # Ascend versions make these queries safe before device selection.
-    from vllm_ascend.ops.third_party_ops import flash_linear_attention
-
     l2norm_fwd = flash_linear_attention.get_l2norm_fwd()
 
     if use_qk_l2norm_in_kernel:

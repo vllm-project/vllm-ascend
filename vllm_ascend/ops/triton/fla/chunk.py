@@ -15,6 +15,8 @@ from einops import rearrange
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 
+from vllm_ascend.ops.third_party_ops import flash_linear_attention
+
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h  # noqa: F401
 from .chunk_delta_hupdate import chunk_gated_delta_rule_fwd_hupdate
 from .chunk_o import chunk_fwd_o  # noqa: F401
@@ -42,12 +44,6 @@ def chunk_gated_delta_rule_fwd(
     use_triton_recurrence: bool = False,
     checkpoint_state_dtype: torch.dtype = torch.float32,
 ):
-    # Deferred import: the upstream module runs a triton device query at
-    # import time, which would initialize the NPU before the worker has
-    # selected the device (#19210). Importing it here keeps the kernel
-    # override table loadable without device side effects.
-    from vllm_ascend.ops.third_party_ops import flash_linear_attention
-
     SUPPRESS_LEVEL = flash_linear_attention.get_suppress_level()
     chunk_size = 64
     block_indices_cumsum = None if prebuilt_meta is None else prebuilt_meta.block_indices_cumsum

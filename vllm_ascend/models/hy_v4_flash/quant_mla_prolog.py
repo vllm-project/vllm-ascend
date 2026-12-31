@@ -22,9 +22,7 @@ ACL_FORMAT_FRACTAL_NZ = 29
 def prepare(layer, previous=None):
     """Pack the verified A5 SWA layout only. Keep captured addresses on reload."""
     try:
-        from vllm_ascend.ops.third_party_ops.ops_transformer.attention.quant_mla_prolog.quant_mla_prolog import (
-            quant_mla_prolog,
-        )
+        quant_mla_prolog = ops_transformer.require("quant_mla_prolog")
     except ops_transformer.CannOpsUnavailableError:
         return None
     if (layer.local_heads, layer.nope_dim, layer.latent_dim, layer.rope_dim) != (64, 192, 512, 64):

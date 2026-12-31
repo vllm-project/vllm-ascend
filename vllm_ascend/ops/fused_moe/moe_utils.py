@@ -18,7 +18,6 @@
 import inspect
 from collections.abc import Callable
 from functools import lru_cache
-from importlib import import_module
 from typing import Any
 
 import regex as re
@@ -146,28 +145,10 @@ def gather_from_sequence_parallel_region(
 def supports_cann_mega_moe_mixed_int_shared() -> bool:
     """Check that CANN can describe INT4 routed and INT8 shared weights independently."""
     try:
-        mega_moe = ops_transformer.mega_moe
+        mega_moe = ops_transformer.require("mega_moe")
     except ops_transformer.CannOpsUnavailableError:
         return False
-    try:
-        parameters = inspect.signature(mega_moe).parameters
-    except (TypeError, ValueError):
-        return False
-    required = {
-        "shared_l1_weights",
-        "shared_l2_weights",
-        "shared_l1_weights_sf",
-        "shared_l2_weights_sf",
-        "shared_expert_quant_out_dtype",
-        "shared_weight1_type",
-        "shared_weight2_type",
-    }
-    keyword_parameters = {
-        name
-        for name, parameter in parameters.items()
-        if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    }
-    return required <= keyword_parameters
+    return ops_transformer.supports(mega_moe, "mixed_int_shared")
 
 
 def load_cann_mega_moe_ops():
@@ -175,7 +156,7 @@ def load_cann_mega_moe_ops():
     mega_moe = ops_transformer.mega_moe
     # A5's communication extension is lazy-loaded by SymmBuffer. Compile it
     # during initialization, before TorchDynamo / ACL graph capture starts.
-    import_module("vllm_ascend.ops.third_party_ops.ops_transformer.mc2.common.comm_context")
+    ops_transformer.preload("comm_context")
     return get_symm_buffer_for_mega_moe, mega_moe
 
 

@@ -49,6 +49,7 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.third_party_ops import flash_linear_attention
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -396,8 +397,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         from vllm_ascend.utils import register_ascend_fla_customop
 
         register_ascend_fla_customop()
-        from vllm_ascend.ops.third_party_ops import flash_linear_attention
-
         FusedRMSNormGated = flash_linear_attention.get_fused_rms_norm_gated()
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
         self.o_proj = row_linear(

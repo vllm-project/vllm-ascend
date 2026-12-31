@@ -32,9 +32,9 @@ def prepare_paged_indexpool_selection(
 ):
     batch, queries = visible.shape
     if use_pki:
-        hy_v4 = flashinfer.get_hy_v4_namespace()
+        pool_key_indexer_metadata = flashinfer.require("hy_v4.pool_key_indexer_metadata")
         lengths, residual = paged_indexer_lengths(visible, token_counts=True)
-        metadata = hy_v4.pool_key_indexer_metadata(
+        metadata = pool_key_indexer_metadata(
             num_heads,
             (budget + 1) * ratio,
             ratio,
@@ -57,9 +57,7 @@ def prepare_paged_indexpool_selection(
         lengths = (right_edge // ratio).to(torch.int32).clamp_min(budget + 1)
         residual = (right_edge % ratio).to(torch.int32) if ratio != 1 else None
     metadata_op = (
-        ops_transformer.quant_lightning_indexer_metadata
-        if quantized
-        else ops_transformer.lightning_indexer_metadata
+        ops_transformer.quant_lightning_indexer_metadata if quantized else ops_transformer.lightning_indexer_metadata
     )
     metadata = metadata_op(
         num_heads,
@@ -135,10 +133,10 @@ def select_pages(
         encoded = encoded.reshape(batch, queries, num_heads, head_dim)
         query_scales = query_scales.reshape(batch, queries, num_heads)
         if use_pki:
-            hy_v4 = flashinfer.get_hy_v4_namespace()
+            pool_key_indexer = flashinfer.require("hy_v4.pool_key_indexer")
             # FlashInfer returns indices and an empty FP32 values tensor.
             out = None if pki_out is None else (pki_out, weights.new_empty(0, dtype=torch.float32))
-            indices, _ = hy_v4.pool_key_indexer(
+            indices, _ = pool_key_indexer(
                 encoded,
                 pages,
                 weights,

@@ -66,8 +66,8 @@ def _load_scatter(monkeypatch):
         ),
     )
     load = Mock()
-    monkeypatch.setattr(ops_transformer, "import_module", load)
-    monkeypatch.setattr(ops_transformer, "torch", torch_api)
+    monkeypatch.setattr(ops_transformer.loader, "import_module", load)
+    monkeypatch.setattr(ops_transformer.loader, "torch", torch_api)
     scope = {
         "torch": torch_api,
         "torch_npu": SimpleNamespace(npu_scatter_nd_update_=bf16_scatter),

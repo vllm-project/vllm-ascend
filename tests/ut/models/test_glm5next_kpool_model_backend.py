@@ -381,7 +381,7 @@ def test_cann_backend_reports_missing_operator_dependencies(monkeypatch, missing
 
     loader = MagicMock(side_effect=load)
     monkeypatch.setattr(backend_module, "import_module", loader)
-    monkeypatch.setattr("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", loader)
+    monkeypatch.setattr("vllm_ascend.ops.third_party_ops.ops_transformer.loader.import_module", loader)
     with pytest.raises(RuntimeError, match="CANN ops-transformer operator package and Triton cache/index adapters"):
         Glm5NextKPoolIndexerBackend.__new__(Glm5NextKPoolIndexerBackend)._init_cann_ops()
     assert missing in [call.args[0] for call in loader.call_args_list]
@@ -795,7 +795,7 @@ def test_glm_nonempty_indexer_quantizes_fp8_after_padding(monkeypatch, quantized
     }
     loader = MagicMock(side_effect=modules.__getitem__)
     monkeypatch.setattr(backend_module, "import_module", loader)
-    monkeypatch.setattr("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", loader)
+    monkeypatch.setattr("vllm_ascend.ops.third_party_ops.ops_transformer.loader.import_module", loader)
     monkeypatch.setattr(
         torch.ops, "cann_ops_transformer", SimpleNamespace(key_pool=MagicMock(), pool_key_indexer=native)
     )

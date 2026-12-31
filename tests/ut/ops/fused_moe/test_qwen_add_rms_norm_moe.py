@@ -14,7 +14,7 @@ import torch
 
 
 def load_third_party_flashinfer() -> ModuleType:
-    # Load the third-party wrapper leaf without importing vllm_ascend.ops.
+    # Load the third-party wrapper package without importing vllm_ascend.ops.
     third_party_dir = Path(__file__).resolve().parents[4] / "vllm_ascend/ops/third_party_ops"
     package_name = "vllm_ascend.ops.third_party_ops"
     package = ModuleType(package_name)
@@ -23,8 +23,13 @@ def load_third_party_flashinfer() -> ModuleType:
     base_spec = importlib.util.spec_from_file_location(base_name, third_party_dir / "_base.py")
     assert base_spec is not None and base_spec.loader is not None
     base = importlib.util.module_from_spec(base_spec)
+    flashinfer_dir = third_party_dir / "flashinfer"
     flashinfer_name = f"{package_name}.flashinfer"
-    flashinfer_spec = importlib.util.spec_from_file_location(flashinfer_name, third_party_dir / "flashinfer.py")
+    flashinfer_spec = importlib.util.spec_from_file_location(
+        flashinfer_name,
+        flashinfer_dir / "__init__.py",
+        submodule_search_locations=[str(flashinfer_dir)],
+    )
     assert flashinfer_spec is not None and flashinfer_spec.loader is not None
     flashinfer = importlib.util.module_from_spec(flashinfer_spec)
     with patch.dict(
@@ -49,6 +54,7 @@ def load_adapter() -> tuple[ModuleType, torch.library.Library, ModuleType]:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     library = torch.library.Library("vllm", "FRAGMENT")
+    flashinfer_ops = load_third_party_flashinfer()
 
     def register(op_name, op_func, fake_impl, dispatch_key, mutates_args=()):
         # Use the production schema/fake with a CPU dispatch implementation.
@@ -67,11 +73,12 @@ def load_adapter() -> tuple[ModuleType, torch.library.Library, ModuleType]:
             "vllm.forward_context": NS(get_forward_context=Mock()),
             "vllm.utils.torch_utils": NS(direct_register_custom_op=register),
             "vllm_ascend.ascend_config": config,
+            "vllm_ascend.ops.third_party_ops": NS(flashinfer=flashinfer_ops),
             "vllm_ascend.quantization.quant_type": NS(QuantType=quant_type),
         },
     ):
         spec.loader.exec_module(module)
-    return module, library, load_third_party_flashinfer()
+    return module, library, flashinfer_ops
 
 
 def make_config():

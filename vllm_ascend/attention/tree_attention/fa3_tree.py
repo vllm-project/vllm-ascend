@@ -17,6 +17,7 @@ from vllm_ascend.attention.flash_attention_v3 import (
 )
 from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.ops.third_party_ops import flash_attn_npu
 
 
 def build_tree_visibility_mask(common: AscendCommonAttentionMetadata) -> torch.Tensor:
@@ -170,9 +171,6 @@ class AscendTreeVerifyFA3AttentionImpl(AscendFlashAttentionImpl):
             return super().forward(
                 layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale
             )
-        # Loaded lazily: only workers that selected this backend import it.
-        from vllm_ascend.ops.third_party_ops import flash_attn_npu
-
         with flash_attn_npu.get_custom_mask()(tree_mask):
             return super().forward(
                 layer, query, key, value, kv_cache, attn_metadata, output, output_scale, output_block_scale

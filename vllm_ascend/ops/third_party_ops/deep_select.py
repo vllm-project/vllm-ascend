@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._base import LazyLibrary, ThirdPartyOpsUnavailableError
+from .common.base import LazyLibrary, ThirdPartyOpsUnavailableError
 
 PACKAGE = "deep_select"
 

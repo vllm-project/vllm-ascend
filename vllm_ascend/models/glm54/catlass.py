@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS, gather_plan_width
 from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
+from vllm_ascend.ops.third_party_ops import flashinfer
 
 _PAGE_SIZE = 128
 _KERNEL_HEADS = 64
@@ -21,9 +22,7 @@ _MAX_HOST_PAGES = 16385
 @lru_cache(maxsize=3)
 def load_op(name: str) -> Callable | None:
     """Resolve the optional wheel before selecting the refill path or capturing a graph."""
-    from vllm_ascend.ops.third_party_ops import flashinfer
-
-    return flashinfer.get_glm_v5_op(name)
+    return flashinfer.get(f"glm_v5.{name}")
 
 
 def _supported_query(q, rope):

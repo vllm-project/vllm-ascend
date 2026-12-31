@@ -23,6 +23,9 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_index_cache_spec,
     uses_a5_packed_cache,
 )
+from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
+from vllm_ascend.ops.third_party_ops import deep_select
+from vllm_ascend.ops.third_party_ops import ops as _ops_pkg
 from vllm_ascend.ops.triton.fold_indexer_cache import INDEX_KEY_BYTES, INDEX_SCALE_BYTES
 from vllm_ascend.ops.triton.paged_mqa_rows import build_mqa_rows
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
@@ -105,8 +108,6 @@ class DeepseekV41Indexer(nn.Module):
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
         ):
-            from vllm_ascend.ops.third_party_ops import ops as _ops_pkg
-
             self.fused_prologue_qw = _ops_pkg.get_indexer_prologue_qw()
         if owns_k:
             self.wk = nn.Linear(
@@ -536,8 +537,6 @@ def prepare_mqa_sources(attn_metadata, group_id, heads, topk):
         return None
 
     def prepare():
-        from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
-
         deep_gemm = _deep_gemm.load_deepgemm()
         schedules = {}
         for key, (plan, positions, slots, index) in planes.items():
@@ -571,8 +570,6 @@ def _paged_logits(
     plan=None,
     row_offset=0,
 ):
-    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
-
     deep_gemm = _deep_gemm.load_deepgemm()
     tokens, heads, _ = query.shape
     if plan is None:
@@ -645,7 +642,6 @@ def _c2_prefill_pitch(tokens, metadata, max_context):
 
 
 def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pitch, output, lengths):
-    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
     from vllm_ascend.ops.triton.paged_mqa_rows import gather_c2_prefill
 
     gathered = gather_c2_prefill(views, positions, metadata, pitch, output.shape[1], lengths)
@@ -675,8 +671,6 @@ def _select_contiguous_c2(views, query, scale, weights, positions, metadata, pit
 
 
 def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_context, output, lengths, *, plan=None):
-    from vllm_ascend.ops.third_party_ops import deep_select
-
     topk = output.shape[1]
     out_alignment = deep_select.get_stride_requirement()[1]
     if (
@@ -726,8 +720,6 @@ def select_c2_mqa(views, query, scale, weights, positions, slots, metadata, max_
 
 
 def _topk(scores, valid, output, *, sorted_index=False):
-    from vllm_ascend.ops.third_party_ops import deep_select
-
     deep_select.get_topk()(
         scores,
         output.shape[1],
@@ -748,7 +740,6 @@ def _select_candidates(scores, visible, candidates, block_size):
 
 
 def _sparse_select(view, query, scale, weights, candidates, plan, block_size, output, lengths):
-    from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
     from vllm_ascend.ops.tilelang.restore_candidate_indices import restore_candidate_indices_
 
     deep_gemm = _deep_gemm.load_deepgemm()
@@ -797,7 +788,6 @@ def select_c1_mqa(
     *,
     plan=None,
 ):
-    from vllm_ascend.ops.third_party_ops import deep_select
     from vllm_ascend.ops.tilelang.candidate_compact_lengths import candidate_compact_lengths
 
     tokens = positions.numel()

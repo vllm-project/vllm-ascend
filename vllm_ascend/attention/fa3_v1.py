@@ -6,7 +6,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendAttentionMetadataBuilder,
 )
 from vllm_ascend.ops.third_party_ops import flash_attn_npu as _flash_attn_npu
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 
 _fa3_fn = LazyCallable(_flash_attn_npu.get_flash_attn_with_kvcache_v3)
 

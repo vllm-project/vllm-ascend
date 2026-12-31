@@ -19,6 +19,7 @@ from vllm.logger import logger
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepgemm_mega_moe_requested
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
 
 DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
 # The pinned kernel keeps its 32-block launch grid on both device variants.
@@ -147,8 +148,6 @@ class DeepGemmExperts:
         deep_gemm = load_deepgemm()
         moe_runtime = deep_gemm
         if self.use_activation_4bit:
-            from vllm_ascend.ops.third_party_ops import deep_gemm as _deep_gemm
-
             moe_runtime = _deep_gemm.load_deep_gemm_pod()
         self.kernel = moe_runtime.fp8_fp4_mega_moe
         self.mega_gate = deep_gemm.bf16_mega_gate

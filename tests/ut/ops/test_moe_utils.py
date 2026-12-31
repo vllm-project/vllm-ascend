@@ -1,4 +1,3 @@
-import sys
 import unittest
 from types import SimpleNamespace
 from typing import ClassVar
@@ -80,19 +79,6 @@ class TestSwigluScaleHelpers(unittest.TestCase):
 
 
 class TestMegaMoeLoading(unittest.TestCase):
-    def setUp(self):
-        prefix = "vllm_ascend.ops.third_party_ops.ops_transformer."
-        for name in list(sys.modules):
-            if name.startswith(prefix):
-                del sys.modules[name]
-        self.addCleanup(
-            lambda: [
-                sys.modules.pop(name, None)
-                for name in list(sys.modules)
-                if name.startswith(prefix)
-            ]
-        )
-
     def test_preloads_current_comm_extension(self):
         ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
         comm = SimpleNamespace(comm_context_op_builder=MagicMock())
@@ -106,7 +92,7 @@ class TestMegaMoeLoading(unittest.TestCase):
                 return comm
             raise AssertionError(name)
 
-        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load):
+        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.loader.import_module", side_effect=load):
             self.assertEqual(load_cann_mega_moe_ops(), (ops.get_symm_buffer_for_mega_moe, ops.mega_moe))
         comm.comm_context_op_builder.load.assert_called_once_with()
 
@@ -125,7 +111,7 @@ class TestMegaMoeLoading(unittest.TestCase):
                 return comm
             raise AssertionError(name)
 
-        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load):
+        with patch("vllm_ascend.ops.third_party_ops.ops_transformer.loader.import_module", side_effect=load):
             load_cann_mega_moe_ops()
         comm.CommContextManager._ensure_loaded.assert_called_once_with()
 
@@ -139,7 +125,7 @@ class TestMegaMoeLoading(unittest.TestCase):
             raise missing
 
         with (
-            patch("vllm_ascend.ops.third_party_ops.ops_transformer.import_module", side_effect=load),
+            patch("vllm_ascend.ops.third_party_ops.ops_transformer.loader.import_module", side_effect=load),
             self.assertRaises(ModuleNotFoundError) as result,
         ):
             load_cann_mega_moe_ops()

@@ -115,20 +115,6 @@ def reset_union_availability(monkeypatch: pytest.MonkeyPatch):
     msa_m3_module._can_use_union_attention.cache_clear()
 
 
-@pytest.fixture(autouse=True)
-def reset_ops_transformer_aliases():
-    prefix = "vllm_ascend.ops.third_party_ops.ops_transformer."
-
-    def clear():
-        for name in list(sys.modules):
-            if name.startswith(prefix):
-                sys.modules.pop(name, None)
-
-    clear()
-    yield
-    clear()
-
-
 @pytest.fixture
 def mock_union_ops(monkeypatch: pytest.MonkeyPatch, mock_gbsa_ops):
     nn_ops = ModuleType("cann_ops_nn")

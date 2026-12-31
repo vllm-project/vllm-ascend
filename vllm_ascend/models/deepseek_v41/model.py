@@ -117,6 +117,7 @@ from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
 )
 from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
+from vllm_ascend.ops.third_party_ops import tile_kernels
 from vllm_ascend.ops.third_party_ops.deep_gemm import supports_deepgemm_mega_mhc
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
@@ -1799,8 +1800,6 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 and all(self.layers[i].engram.supports_packed_lookup() for i in self.local_engram_layer_ids)
             )
             if self._engram_use_packed_wkv:
-                from vllm_ascend.ops.third_party_ops import tile_kernels
-
                 fused_weight = tile_kernels.get_fused_weight()
                 for layer_id in self.local_engram_layer_ids:
                     gate = self.layers[layer_id].engram

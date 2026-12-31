@@ -95,7 +95,7 @@ def is_agmm_v3_supported(layer) -> bool:
     """The caller checks MX fusion capability and the packed W8A8 MXFP8 scheme."""
     # The V3 kernel is optional and may be missing from the installed CANN package.
     try:
-        op = ops_transformer.all_gather_quant_matmul
+        op = ops_transformer.require("all_gather_quant_matmul")
     except ops_transformer.CannOpsUnavailableError:
         return False
     if not callable(op):
@@ -138,8 +138,7 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
     group = get_tp_group()
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
-    from vllm_ascend.ops.third_party_ops.ops_transformer.mc2.common import CommChannelBuilderManager
-
+    CommChannelBuilderManager = ops_transformer.require("comm_channel_builder_manager")
     builder = CommChannelBuilderManager(hcom)
     buffer_bytes = builder.get_hccl_buffer_size()
     # K is 64-aligned. Each group of 32 FP8 values adds one E8M0 scale byte.
@@ -189,7 +188,7 @@ def all_gather_matmul_v3(
     x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
 ) -> torch.Tensor:
     """Gather MXFP8 shards and project with the ND weight using AGMM V3."""
-    all_gather_quant_matmul = ops_transformer.all_gather_quant_matmul
+    all_gather_quant_matmul = ops_transformer.require("all_gather_quant_matmul")
     output, _, _ = all_gather_quant_matmul(
         x,
         weight,

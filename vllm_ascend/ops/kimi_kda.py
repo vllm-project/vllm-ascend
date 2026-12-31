@@ -53,7 +53,7 @@ from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
 from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 from vllm_ascend.ops.tilelang import HAS_TILELANG
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDynamicLinearMethod,

@@ -17,6 +17,8 @@ from typing import Any
 
 import torch
 
+from vllm_ascend.ops.third_party_ops import flash_attn_npu
+
 ROPE_DIM = 64
 LATENT_DIM = 512
 QK_DIM = ROPE_DIM + LATENT_DIM
@@ -25,16 +27,12 @@ OPERATOR_MODULE = "flash_attn_npu_3"
 
 
 def supports_a3_mla_window() -> bool:
-    from vllm_ascend.ops.third_party_ops import flash_attn_npu
-
     # Older 910 wheels export the same Python APIs but cannot execute split Q/Qv.
     return flash_attn_npu.supports_a3_mla_window(version_fn=version)
 
 
 def get_a3_mla_ops():
     """Select before cache allocation, following the A5 package availability policy."""
-    from vllm_ascend.ops.third_party_ops import flash_attn_npu
-
     return flash_attn_npu.get_a3_mla_ops(
         import_module_fn=import_module,
         operator_module=OPERATOR_MODULE,

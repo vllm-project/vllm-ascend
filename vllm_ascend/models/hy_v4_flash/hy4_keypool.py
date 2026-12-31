@@ -6,6 +6,7 @@ import torch
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.logger import init_logger_ascend
+from vllm_ascend.ops.third_party_ops import flashinfer
 
 logger = init_logger_ascend(__name__)
 
@@ -19,9 +20,7 @@ PKI_MAX_PHYSICAL_PAGES = 2**24
 @lru_cache(maxsize=2)
 def _flashinfer_ops_available(*operators: str) -> bool:
     """Probe optional public APIs without running kernels or hiding execution errors."""
-    from vllm_ascend.ops.third_party_ops import flashinfer
-
-    return flashinfer.has_hy_v4_ops(*operators)
+    return all(flashinfer.is_available(f"hy_v4.{name}") for name in operators)
 
 
 def keypool_enabled():
@@ -34,15 +33,13 @@ def pki_enabled():
 
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
     """Decode optionally rotates the RMS-normalized keys before the final BF16 cast."""
-    from vllm_ascend.ops.third_party_ops import flashinfer
-
-    hy_v4 = flashinfer.get_hy_v4_namespace()
+    key_pool_norm = flashinfer.require("hy_v4.key_pool_norm")
     groups, ratio, width = raw.shape
     assert ratio == 4 and width == 128
     assert wk.shape == gate.shape == (128, 128)
     hidden = raw.reshape(1, groups * ratio, width).to(dtype=torch.float32, memory_format=torch.contiguous_format)
     cos, sin = (None, None) if rope is None else (rope[0].unsqueeze(0).contiguous(), rope[1].unsqueeze(0).contiguous())
-    pooled = hy_v4.key_pool_norm(
+    pooled = key_pool_norm(
         hidden,
         wk,
         gate,
@@ -66,11 +63,9 @@ def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None)
 
 @lru_cache(maxsize=1024)
 def _pki_metadata(device, stream_handle, rows, groups, tail, heads, ratio, topk):
-    from vllm_ascend.ops.third_party_ops import flashinfer
-
-    hy_v4 = flashinfer.get_hy_v4_namespace()
+    pool_key_indexer_metadata = flashinfer.require("hy_v4.pool_key_indexer_metadata")
     tails = torch.full((1,), tail, dtype=torch.int32, device=device)
-    return hy_v4.pool_key_indexer_metadata(
+    return pool_key_indexer_metadata(
         heads, topk, ratio, tails, max_seqlen_q=rows, max_seqlen_k=groups, backend="ascendc"
     )
 
@@ -98,16 +93,14 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
 
 
 def pool_key_indices(query, weights, packed_pool, visible, ratio, topk):
-    from vllm_ascend.ops.third_party_ops import flashinfer
-
-    hy_v4 = flashinfer.get_hy_v4_namespace()
+    pool_key_indexer = flashinfer.require("hy_v4.pool_key_indexer")
     q, q_scale = query
     k, k_scale = packed_pool
     rows, heads, width = q.shape
     complete, tail = divmod(visible, ratio)
     stream = torch.npu.current_stream(q.device)
     plan = _pki_metadata(q.device, stream.npu_stream, rows, complete, tail, heads, ratio, topk)
-    indices, _ = hy_v4.pool_key_indexer(
+    indices, _ = pool_key_indexer(
         q.unsqueeze(0),
         k[:complete].reshape(1, complete, 1, width),
         weights.unsqueeze(0),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 __all__ = [
     "batch_invariant_ops",
+    "catlass",
     "deep_ep",
     "deep_gemm",
     "deep_select",

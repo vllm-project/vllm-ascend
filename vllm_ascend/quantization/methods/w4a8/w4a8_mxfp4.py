@@ -34,6 +34,7 @@ from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,  # noqa: F401
     EplbExpertTensorList,
 )
+from vllm_ascend.ops.third_party_ops import ops_nn
 from vllm_ascend.quantization.nz import NzCastSpec, fp4_packed_nz, fp4_semantic_nz
 from vllm_ascend.utils import FP8_METHOD, dispose_tensor, is_deepseek_v41
 
@@ -524,8 +525,6 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.activation == MoEActivation.SITU:
             # SituAndMul: run the dequantized gmm1 first, then fuse the situ
             # activation with MXFP output quantization (Kimi K3 SITU activation).
-            from vllm_ascend.ops.third_party_ops import ops_nn
-
             hidden_states, swiglu_out_scale = ops_nn.get_situ_mx_quant()(
                 x=hidden_states,
                 beta=1.0 if mlp_compute_input.activation_situ_beta is None else mlp_compute_input.activation_situ_beta,

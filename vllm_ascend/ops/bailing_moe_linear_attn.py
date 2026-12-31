@@ -36,7 +36,7 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.linear_attn import LinearAttentionMetadata
 
 from vllm_ascend.ops.third_party_ops import flash_linear_attention as _fla
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 from vllm_ascend.ops.triton.mamba.lightning_attn import AscendLightningAttentionKernel
 
 layernorm_fn = LazyCallable(_fla.get_layernorm_fn)

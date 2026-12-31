@@ -183,8 +183,7 @@ def get_flashmla_ops() -> tuple[Callable, Callable] | None:
         return None
 
     try:
-        attention_op = ops_transformer.flash_mla
-        metadata_op = ops_transformer.flash_mla_metadata
+        attention_op, metadata_op = ops_transformer.pair("flash_mla")
     except ops_transformer.CannOpsUnavailableError:
         return None
     if callable(attention_op) and callable(metadata_op):
@@ -230,8 +229,7 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
         return None
 
     try:
-        attention_op = ops_transformer.quant_flash_mla
-        metadata_op = ops_transformer.quant_flash_mla_metadata
+        attention_op, metadata_op = ops_transformer.pair("quant_flash_mla")
     except ops_transformer.CannOpsUnavailableError:
         return None
     if callable(attention_op) and callable(metadata_op):

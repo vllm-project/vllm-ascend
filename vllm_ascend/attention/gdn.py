@@ -52,7 +52,7 @@ from vllm_ascend.ops.gdn_checkpoint import (
 )
 from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
 from vllm_ascend.ops.third_party_ops import flash_linear_attention as _fla
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify, uses_tilelang_gdn_recovery
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_gdn_prepare import fused_gdn_prepare as fla_fused_gdn_prepare

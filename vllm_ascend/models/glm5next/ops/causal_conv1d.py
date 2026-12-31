@@ -6,7 +6,7 @@ import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.ops.third_party_ops import fla_npu as _fla_npu
-from vllm_ascend.ops.third_party_ops._base import LazyCallable
+from vllm_ascend.ops.third_party_ops.common.base import LazyCallable
 from vllm_ascend.ops.triton.kda.conv_state import copy_conv_state
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen
 
