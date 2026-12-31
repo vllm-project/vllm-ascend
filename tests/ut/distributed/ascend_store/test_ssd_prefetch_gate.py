@@ -99,7 +99,7 @@ def test_prefetch_gate_reuses_scheduler_client(scheduler, scheduler_lookup, enab
     scheduler.store_scheduler.resident_only = False
     target = f"{MemCacheLayerwiseKVPoolScheduler.__module__}.memcache_meta_prefetch_configured"
     with patch.object(LayerwiseKVPoolScheduler, "__init__", return_value=None), patch(target, return_value=enabled):
-        scheduler.__init__(Mock(), True)
+        scheduler.__init__(Mock(), True, Mock())
     scheduler.layerwise_backend.create_scheduler_client.assert_not_called()
     assert scheduler.store_scheduler.resident_only == (scheduler_lookup and enabled)
 

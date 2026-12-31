@@ -11,8 +11,10 @@ import pytest
 import torch
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
+from vllm.forward_context import ForwardContext, override_forward_context
 
 from vllm_ascend.ascend_config import StairConfig
+from vllm_ascend.ascend_forward_context import current_loop_pass, loop_pass
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.distributed.eplb import eplb_state
@@ -21,6 +23,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
     AscendEplbLayerState,
     AscendEplbState,
 )
+from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy.stair import StairEplbPolicy
 
 
@@ -626,13 +629,6 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         s0.enable_placement_export(str(rank0_path))
 
     monkeypatch.setattr(eplb_state, "get_ip", lambda: "127.0.0.1")
-    same_node_calls: list[int] = []
-
-    def _same_node(_g, src):
-        same_node_calls.append(src)
-        return [True, True]
-
-    monkeypatch.setattr(eplb_state, "in_the_same_node_as", _same_node)
     stages: list[AscendEplbState] = []
     for pp_rank, local_path in ((0, rank0_path), (1, rank2_path)):
         monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
@@ -673,8 +669,27 @@ def test_placement_export_setup_and_pp_stitching(monkeypatch, tmp_path: Path):
         for pp_rank, st in enumerate(stages):
             monkeypatch.setattr(eplb_state, "_get_pp_topology", lambda r=pp_rank: (r, 2, object()))
             st.setup_pp_placement_export()
-        assert same_node_calls == [0, 0]
         assert stages[0]._exporter is not None and stages[1]._exporter is not None
+        # The same-node probe was removed: the listener binds the concrete
+        # peer address, so a follower connects to the writer's endpoint as-is.
+        writer_endpoint = gathered[0]["endpoint"]
+        assert stages[0]._exporter._listener.getsockname()[:2] == (writer_endpoint[0], writer_endpoint[1])
+        # A non-loopback endpoint is kept as-is instead of being rewritten to
+        # loopback, which pins the removal of the same-node shortcut. Use a
+        # detached exporter so the live stage-1 exporter still reports to the
+        # stage-0 listener in the assertions below.
+        probe = PlacementExporter(ep_size=1, pp_rank=1, pp_size=2, is_stage_leader=True, path=None)
+        probe.configure_pp_stages(
+            [
+                {
+                    "pp_rank": 0,
+                    "target": None,
+                    "draft": None,
+                    "endpoint": ("10.0.0.5", writer_endpoint[1], writer_endpoint[2]),
+                }
+            ]
+        )
+        assert probe._endpoint == ("10.0.0.5", writer_endpoint[1])
 
         def eval_stage(idx: int, target_ratio: float, draft_ratio: float | None = None) -> None:
             def fake_stats(ms, _steps=None):
@@ -813,6 +828,52 @@ def test_ratio_gated_export_lifecycle_and_rank0_only_write(monkeypatch, tmp_path
     state.rearrange()
     if ep_rank == 0:
         assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+def _loop_context() -> ForwardContext:
+    return ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
+
+
+def test_loop_pass_nests_and_restores():
+    with override_forward_context(_loop_context()):
+        assert current_loop_pass() is None
+        with loop_pass(0):
+            assert current_loop_pass() == 0
+            with loop_pass(1):
+                assert current_loop_pass() == 1
+            assert current_loop_pass() == 0
+        assert current_loop_pass() is None
+
+
+def test_loop_pass_resets_on_exception():
+    with override_forward_context(_loop_context()):
+        with pytest.raises(ValueError, match="boom"), loop_pass(0):
+            raise ValueError("boom")
+        assert current_loop_pass() is None
+
+
+def test_loop_pass_is_inert_without_a_forward_context():
+    assert current_loop_pass() is None
+    with loop_pass(0):
+        assert current_loop_pass() is None
+
+
+def test_loop_pass_is_scoped_to_the_forward_context():
+    outer = _loop_context()
+    inner = _loop_context()
+    with override_forward_context(outer):
+        with loop_pass(0):
+            assert current_loop_pass() == 0
+            # The runner creates one forward context per forward, so a nested
+            # forward never observes another forward's pass.
+            with override_forward_context(inner):
+                assert current_loop_pass() is None
+                with loop_pass(2):
+                    assert current_loop_pass() == 2
+            assert current_loop_pass() == 0
+        assert current_loop_pass() is None
+    # The tag is reset on the context object, not merely hidden.
+    assert outer.additional_kwargs["loop_pass"] is None
 
 
 def _dummy_batch_state(*, recording: bool | None):

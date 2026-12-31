@@ -10,6 +10,7 @@ import msgspec
 import numpy as np
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again
 from zmq.sugar.context import Context
@@ -18,7 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeConnectorMetadata
 
-from .helpers import make_circular_spec, make_full_spec, make_metadata_groups, make_pp_metadata
+from .helpers import make_circular_spec, make_full_spec, make_group, make_metadata_groups, make_pp_metadata
 
 
 @pytest.mark.parametrize("options,expected", [({}, 64), ({"transfer_max_workers": 32}, 32)])
@@ -133,6 +134,9 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     reply: dict[str, object] = {"kind": "done_ack", "request_id": "d-request"}
     if batched:
         meta.add_new_push_req("other", ([3, 4],), 32, {"num_computed_tokens": 0})
+        # Window confirmations belong to individual requests, not the entire batch.
+        meta.add_new_push_req("w0", ([5, 6],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+        meta.add_new_push_req("w12", ([7, 8],), 32, {"num_computed_tokens": 0, "retained_window_start": 12})
         message.pop("request_id")
         message.pop("status")
         message.update(
@@ -140,11 +144,13 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
             requests=[
                 {"request_id": "d-request", "status": "ok"},
                 {"request_id": "other", "status": "error", "error": "WRITE failed"},
+                {"request_id": "w0", "status": "ok", "retained_window_start": 0},
+                {"request_id": "w12", "status": "ok", "retained_window_start": 12},
             ],
         )
-        expected.add("other")
+        expected.update(("other", "w0", "w12"))
         expected_failed.add("other")
-        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other"]}
+        reply = {"kind": "done_batch_ack", "request_ids": ["d-request", "other", "w0", "w12"]}
     if not early:
         worker.start_load_kv(meta)
     assert send(worker, message) == reply
@@ -166,6 +172,17 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early, bat
     assert not result.finished_recving
     assert not result.failed_recving
     assert not worker._reqs_recv_state
+
+
+@pytest.mark.parametrize("confirmed", [None, 0, 12])
+def test_retained_window_receive_requires_producer_confirmation(worker, confirmed):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+    worker.start_load_kv(meta)
+    send(worker, completion(retained_window_start=confirmed))
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed == 0 else {"d-request"})
 
 
 def test_all_sources_required_and_error_is_reported(worker):
@@ -343,6 +360,7 @@ def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> N
     shapes: list[tuple[int, ...]] = [(2, 16, 16), (2, 16, 16), (2, 16, 1), (2, 2, 8)]
     worker = push_worker.MooncakePushConnectorWorker.__new__(push_worker.MooncakePushConnectorWorker)
     worker.transfer_metadata = SimpleNamespace(
+        group_indices=[0],
         kv_caches_base_addr=[[10000 + off for off in offsets]],
         block_strides=[[stride] * 4],
         block_lens=[lens],
@@ -362,6 +380,7 @@ def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> N
         32,
     )
     spec = make_full_spec(block_size=16, num_kv_heads=2)
+    worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(spec)])
 
     remote_meta = make_metadata_groups()
 
@@ -388,8 +407,10 @@ def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> N
         event=None,
         partition=(0, 0, 1),
     )
+    circular_spec = make_circular_spec(block_size=16)
+    worker.kv_cache_config.kv_cache_groups = [make_group(circular_spec, CircularBufferManager.config())]
     src_w, dst_w, lengths_w = worker._build_attention_transfer_arrays(
-        whole_batch, 0, 0, pp, remote_worker, make_circular_spec(block_size=16)
+        whole_batch, 0, 0, pp, remote_worker, circular_spec
     )
     assert len(lengths_w) == 8
     assert lengths_w.tolist() == [512, 512, 512, 512, 32, 32, 32, 32]
@@ -397,6 +418,7 @@ def test_push_build_attention_transfer_arrays_coalesces_packed_components() -> N
     assert dst_w[0] == 20000 + 4 * stride
 
     # Unequal-TP (1 of 2 heads): must stay per-component and slice head 1 only.
+    worker.kv_cache_config.kv_cache_groups = [make_group(spec)]
     unequal_batch = push_worker.LayerTransferBatch(
         layer_name="layer.0",
         remote_rank=(0, 0, 0),
@@ -462,7 +484,9 @@ def test_push_unequal_tp_p_tp4_to_d_tp2_packed_components() -> None:
         worker._layer_indices = {"layer.0": 0}
         worker.layer_name_to_spec_index = {"layer.0": 0}
         worker.kv_cache_specs = [spec]
+        worker.kv_cache_config = SimpleNamespace(kv_cache_groups=[make_group(spec)])
         worker.transfer_metadata = SimpleNamespace(
+            group_indices=[0],
             kv_caches_base_addr=[[base_addr + off for off in p_offsets]],
             block_strides=[[p_stride] * 4],
             block_lens=[p_lens],

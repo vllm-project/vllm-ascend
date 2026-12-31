@@ -16,14 +16,22 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from functools import wraps
+from types import MethodType
+
 import torch
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, FusedMoeWeightScaleSupported
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear
+from vllm.model_executor.layers.linear import LinearMethodBase, RowParallelLinear, StackedColumnParallelLinear
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+from vllm.model_executor.layers.quantization.online.moe_base import OnlineMoEMethodBase
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import BlockQuantScaleParameter, PerTensorScaleParameter
-from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, is_weights_pre_processed, set_weight_attrs
 
 from vllm_ascend.distributed.parallel_state import get_mlp_tp_group, get_otp_group
 from vllm_ascend.utils import mlp_tp_enable, oproj_tp_enable
@@ -136,6 +144,10 @@ class AscendLinearMethod(LinearMethodBase):
             set_weight_attrs(param, {"output_dim": 0})
             layer.register_parameter(perchannel_name, param)
             set_weight_attrs(param, extra_weight_attrs)
+
+        wrap_loader = getattr(type(self.quant_method), "wrap_deq_scale_loader", None)
+        if wrap_loader and weight_loader:
+            layer.deq_scale.weight_loader = wrap_loader(weight_loader)
 
         # NOTE: In w4a8 quantization implementation,
         # for down_proj and o_proj scale_bias shape is [output_size, 16],
@@ -270,7 +282,55 @@ class AscendKVCacheMethod(BaseKVCacheMethod):
         return self.quant_method.apply(layer, query, key, value, kv_cache, attn_metadata, attn_type, scale, output)
 
 
-class AscendFusedMoEMethod(FusedMoEMethodBase):
+class _AscendMoEMethodMixin:
+    """Ascend's FusedMoE execution contract, shared by every Ascend MoE method.
+
+    Ascend runs MoE through `moe_comm_method`, so vLLM's modular-kernel
+    machinery must stay disabled, and the actual execution is delegated to the
+    quantization scheme held in `self.quant_method`.
+    """
+
+    quant_method: AscendMoEScheme
+
+    @property
+    def is_monolithic(self) -> bool:
+        return False
+
+    def maybe_make_prepare_finalize(self, routing_tables=None):
+        # Ascend uses its own MoE communication and forward_impl path.
+        # Do not let upstream modular-kernel initialization replace it.
+        return None
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts=None,
+        shared_experts_input: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.quant_method.apply(
+            layer=layer,
+            x=x,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            shared_experts=shared_experts,
+            shared_experts_input=shared_experts_input,
+        )
+
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
+        return self.quant_method.get_eplb_weight_views(layer)
+
+    def get_fused_moe_quant_config(self, layer: torch.nn.Module):
+        return None
+
+    @property
+    def supports_eplb(self):
+        return getattr(self.quant_method, "supports_eplb", False)
+
+
+class AscendFusedMoEMethod(_AscendMoEMethodMixin, FusedMoEMethodBase):
     """FusedMoE method for Ascend quantization.
 
     This wrapper class delegates to the actual MoE quantization scheme.
@@ -283,15 +343,6 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
     def __init__(self, scheme: AscendMoEScheme, moe_config: FusedMoEConfig) -> None:
         super().__init__(moe_config)
         self.quant_method = scheme
-
-    @property
-    def is_monolithic(self) -> bool:
-        return False
-
-    def maybe_make_prepare_finalize(self, routing_tables=None):
-        # Ascend uses its own MoE communication and forward_impl path.
-        # Do not let upstream modular-kernel initialization replace it.
-        return None
 
     def create_weights(
         self,
@@ -328,38 +379,9 @@ class AscendFusedMoEMethod(FusedMoEMethodBase):
             if any(fields in param_key for fields in per_group_param):
                 param.quant_method = FusedMoeWeightScaleSupported.GROUP.value
 
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-        shared_experts=None,
-        shared_experts_input: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.quant_method.apply(
-            layer=layer,
-            x=x,
-            topk_weights=topk_weights,
-            topk_ids=topk_ids,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
-
-    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
-        return self.quant_method.get_eplb_weight_views(layer)
-
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if hasattr(self.quant_method, "process_weights_after_loading"):
             self.quant_method.process_weights_after_loading(layer)
-
-    def get_fused_moe_quant_config(self, layer: torch.nn.Module):
-        pass
-
-    @property
-    def supports_eplb(self):
-        supports_eplb = getattr(self.quant_method, "supports_eplb", False)
-        return supports_eplb
 
 
 class AscendEmbeddingMethod(AscendLinearMethod):
@@ -374,3 +396,196 @@ class AscendEmbeddingMethod(AscendLinearMethod):
 
     def __init__(self, scheme: AscendLinearScheme) -> None:
         self.quant_method = scheme
+
+
+def _load_expert_projection(layer, param, loaded_weight, weight_name, shard_id, expert_id, return_success=False):
+    """Count successful writes to a materialized parameter, ignoring the meta dry run."""
+    loaded = param.online_weight_loader(
+        param, loaded_weight, weight_name=weight_name, shard_id=shard_id, expert_id=expert_id, return_success=True
+    )
+    if loaded and not param.is_meta:
+        slot = layer._map_global_expert_id_to_local_expert_id(expert_id)
+        vars(param).setdefault("online_projections", []).append((shard_id, slot, loaded_weight.shape))
+    return loaded if return_success else None
+
+
+vars(_load_expert_projection)["supports_moe_loading"] = True
+
+
+def _load_expert_tensor(layer, param, loaded_weight, *args, **kwargs):
+    # Custom loaders can accept expert shards without advertising supports_moe_loading.
+    if args or kwargs:
+        return _load_expert_projection(layer, param, loaded_weight, *args, **kwargs)
+    result = param.online_weight_loader(param, loaded_weight)
+    if result is not False and not param.is_meta:
+        vars(param).setdefault("online_projections", []).append((None, None, loaded_weight.shape))
+    return result
+
+
+class _AscendOnlineMethodMixin:
+    """Each Ascend scheme has a fixed activation format and accepts floating-point sources."""
+
+    activation_quant_key: QuantKey | None
+    quant_method: AscendLinearScheme | AscendMoEScheme
+
+    def _quantize_weights(self, layer: torch.nn.Module) -> None:
+        raise NotImplementedError
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # vLLM may call this again after the layerwise loader has finished.
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if is_weights_pre_processed():
+            raise RuntimeError("Ascend online quantization requires original floating-point weights.")
+        self._quantize_weights(layer)
+        self.quant_method.process_weights_after_loading(layer)
+        layer._already_called_process_weights_after_loading = True
+
+    @classmethod
+    def resolve_activation_quant_key(cls, activation_quant_key: QuantKey | None, explicit: bool) -> QuantKey | None:
+        if explicit and activation_quant_key != cls.activation_quant_key:
+            raise NotImplementedError(f"{cls.__name__} does not support activation={activation_quant_key}.")
+        return cls.activation_quant_key
+
+    def set_requantization_source(self, source_method: QuantizeMethodBase) -> None:
+        raise NotImplementedError("Quantized inputs are not supported. Use a BF16 checkpoint.")
+
+
+class AscendOnlineLinearMethod(_AscendOnlineMethodMixin, OnlineLinearBase):
+    """Stage linear weights with vLLM and use the Ascend scheme at inference."""
+
+    scheme_cls: type[AscendLinearScheme]
+    quant_method: AscendLinearScheme
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Ascend's linear wrappers all expose their scheme as `quant_method`;
+        # vllm_ascend duck-types it as `layer.quant_method.quant_method`.
+        self.quant_method = self.scheme_cls()
+
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        **extra_weight_attrs,
+    ):
+        if params_dtype != torch.bfloat16:
+            raise ValueError("Online Ascend Linear requires BF16 weights.")
+        # A missing weight still materializes as a correctly shaped zero tensor.
+        # Preserve the loader signature for vLLM's layerwise argument binding.
+        loader = extra_weight_attrs.get("weight_loader") or default_weight_loader
+
+        @wraps(loader)
+        def load_weight(param, *args, **kwargs):
+            result = loader(param, *args, **kwargs)
+            if not param.is_meta and result is not False:
+                param.online_weight_loaded = True
+            return result
+
+        extra_weight_attrs["weight_loader"] = load_weight
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+        layer.weight.online_weight_loaded = False
+        # Ascend constructs its own parallel layers. V2 slices the meta parameter
+        # before vLLM's post-load reconciliation, so use the layer's TP group now.
+        if hasattr(layer, "update_param_tp_status") and getattr(layer, "tp_size", None) is not None:
+            layer.update_param_tp_status()
+
+    @staticmethod
+    def get_linear_load_error(layer: torch.nn.Module) -> str | None:
+        if not getattr(layer.weight, "online_weight_loaded", True):
+            return "missing linear weight"
+        if isinstance(layer, StackedColumnParallelLinear):
+            # Repeated copies can meet the element count while leaving a shard empty.
+            # vLLM accounts for pre-packed weights, padding and zero-width shards.
+            missing = layer.pop_missing_shards()
+            if missing:
+                return f"missing linear shards: {missing}"
+        return None
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | PreparedLinearInput | tuple[torch.Tensor, torch.Tensor],
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.quant_method.apply(layer, x, bias)
+
+
+class AscendOnlineFusedMoEMethod(_AscendOnlineMethodMixin, _AscendMoEMethodMixin, OnlineMoEMethodBase):
+    """Stage gated experts with vLLM and reuse Ascend MoE execution."""
+
+    scheme_cls: type[AscendMoEScheme]
+    quant_method: AscendMoEScheme
+
+    @staticmethod
+    def get_expert_load_error(layer: torch.nn.Module) -> str | None:
+        """Check actual local writes before the TP ranks start reducing scales."""
+        local = range(layer.num_experts)
+        cfg = layer.moe_config
+        # The loader narrows the destination for padding. A successful copy can
+        # still leave part of the logical projection unwritten. Shapes here are
+        # checkpoint sizes, before TP slicing (including an optional expert axis).
+        intermediate = (
+            cfg.intermediate_size
+            if cfg.tp_shard_with_padding
+            else cfg.intermediate_size_per_partition_unpadded * cfg.tp_size
+        )
+        for param, keys in ((layer.w13_weight, ("w1", "w3")), (layer.w2_weight, ("w2",))):
+            missing = {key: set(local) for key in keys}
+            for shard, slot, shape in vars(param).pop("online_projections", ()):
+                if shard is None and shape != param.shape:
+                    return "incomplete expert tensor"
+                if shard is not None:
+                    if shard not in keys or len(shape) not in (2, 3):
+                        return f"invalid {shard} projection shape {tuple(shape)}"
+                    rows, cols = shape[-2:]
+                    hidden, width = (rows, cols) if shard == "w2" else (cols, rows)
+                    if hidden < cfg.hidden_dim_unpadded or width < intermediate:
+                        return f"incomplete {shard} projection {tuple(shape)}"
+                if len(shape) == 3 and shape[0] != len(local):
+                    return f"incomplete expert stack for {shard}"
+                for key in keys if shard is None else (shard,):
+                    for idx in local if len(shape) == 3 else (slot,):
+                        if idx not in missing[key]:
+                            return f"duplicate or invalid {key} for local expert {idx}"
+                        missing[key].remove(idx)
+            for key, slots_left in missing.items():
+                if slots_left:
+                    return f"missing {key} for local expert {min(slots_left)}"
+        return None
+
+    def __init__(self, moe: FusedMoEConfig) -> None:
+        if moe.has_bias or moe.w13_num_shards != 2:
+            raise NotImplementedError("Online Ascend MoE requires gated experts without bias.")
+        super().__init__(moe)
+        self.quant_method = self.scheme_cls()
+
+    def create_weights(
+        self, layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+    ):
+        if params_dtype != torch.bfloat16 or min(num_experts, hidden_size, intermediate_size_per_partition) <= 0:
+            raise ValueError("Online Ascend MoE requires non-empty BF16 weights.")
+        self.quant_method.validate_weight_shapes(layer, intermediate_size_per_partition)
+        # Keep the delegate on the parameter. A closure over the bound loader would
+        # keep the layer alive in vLLM's saved reload metadata.
+        loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
+        extra_weight_attrs["online_weight_loader"] = loader
+        if getattr(loader, "supports_moe_loading", False):
+            extra_weight_attrs["weight_loader"] = MethodType(_load_expert_projection, layer)
+        else:
+            extra_weight_attrs["weight_loader"] = MethodType(_load_expert_tensor, layer)
+        super().create_weights(
+            layer, num_experts, hidden_size, intermediate_size_per_partition, params_dtype, **extra_weight_attrs
+        )

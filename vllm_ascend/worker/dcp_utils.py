@@ -20,7 +20,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
 
 class DCPManager:
-    """Prepare NPU host lengths and decode flags for DCP drafts."""
+    """Partition NPU host sequence lengths for DCP drafts."""
 
     def __init__(
         self,
@@ -31,31 +31,6 @@ class DCPManager:
         self.dcp_world_size = dcp_world_size
         self.dcp_world_rank = dcp_rank
         self.vllm_config = vllm_config
-
-    def prepare_draft_dcp_metadata_inputs(
-        self,
-        target_seq_lens_cpu: torch.Tensor,
-        is_prefilling: torch.Tensor,
-        num_reqs: int,
-        num_reqs_padded: int,
-        step: int,
-        max_model_len: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Prepare common CPU lengths and decode flags for a DCP draft.
-
-        MTP passes its draft step; parallel block drafters such as DSpark pass
-        the full query-block width. SFA shares this preparation but consumes
-        device-local lengths in its attention backend.
-        """
-        # Preserve the existing CPU progression without rejection correction.
-        seq_lens_cpu = torch.clamp(target_seq_lens_cpu[:num_reqs_padded] + step, max=max_model_len)
-        seq_lens_cpu[num_reqs:].fill_(0)
-        draft_is_prefilling = torch.zeros(num_reqs_padded, dtype=torch.bool)
-        if step <= 0:
-            draft_is_prefilling[:num_reqs].copy_(is_prefilling[:num_reqs])
-            return seq_lens_cpu, draft_is_prefilling
-
-        return seq_lens_cpu, draft_is_prefilling
 
     def prepare_dcp_local_seq_lens_cpu(self, seq_lens_cpu: torch.Tensor) -> torch.Tensor:
         """Partition the supplied global CPU lengths for this DCP rank."""

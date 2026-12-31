@@ -93,7 +93,13 @@ class AscendEngram(nn.Module):
                     token_mask,
                     self.eps,
                 )
-            if rotation is not None and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE):
+            if (
+                rotation is not None
+                and rotation.ndim == 2
+                and hidden_states.stride(-1) == 1
+                and kv.stride(-1) == 1
+                and profile.supports(HardwareCapability.ENGRAM_ROTATED_GATE)
+            ):
                 return fused_engram_gate_a3(
                     hidden_states, kv, self.q_weight, self.k_weight, rotation, token_mask, self.eps
                 )

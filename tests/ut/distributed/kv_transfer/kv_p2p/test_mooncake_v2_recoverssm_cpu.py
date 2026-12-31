@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker as module
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
@@ -40,7 +41,7 @@ def _worker(monkeypatch, recover):
         kv_cache_config=NS(
             num_blocks=num_blocks,
             kv_cache_tensors=[NS(size=backing.numel(), layers=["gdn"])],
-            kv_cache_groups=[NS(layer_names=["gdn"], kv_cache_spec=descriptor)],
+            kv_cache_groups=[KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(descriptor)})],
         ),
         vllm_config=NS(parallel_config=NS(cp_kv_cache_interleave_size=1), cache_config=NS(use_replayssm=recover)),
         ascend_config=NS(kvpp_config=NS(size=1)),

@@ -8,6 +8,10 @@ import torch_npu
 from vllm_ascend.device.device_config import is_950
 
 TRANSPOSE_BMM_MAX_TOKENS = 65536
+HY4_QSFA_MAX_QUERY_ROWS = 64 * 1024
+HY4_QSFA_MAX_DECODE_BATCH = 768
+HY4_QSFA_MAX_DECODE_ROWS = HY4_QSFA_MAX_DECODE_BATCH * HY4_QSFA_MAX_QUERY_ROWS
+HY4_QSFA_MAX_PAGED_WIDTH = 2068
 _LATENT, _ROPE_BYTES, _SCALE_BYTES = 512, 128, 16
 _QUANT_PER_TILE, _SPARSE_INDICES_ONLY, _MLA_ABSORB, _COMBINED_SCALE = 2, 0, 2, 1
 
@@ -100,39 +104,31 @@ def _use_hy4_qsfa(query, kv, indices, sink, layout):
         return False
 
     batch, rows, heads, _ = query.shape
-    if indices.shape[:3] != (batch, rows, 1):
+    if not (
+        indices.shape[:3] == (batch, rows, 1)
+        and 1 <= rows <= HY4_QSFA_MAX_QUERY_ROWS
+        and 0 < batch * rows <= HY4_QSFA_MAX_DECODE_ROWS
+    ):
         return False
     width = indices.shape[-1]
     lengths = layout.get("actual_seq_lengths_kv")
     table = layout.get("block_table")
-    contiguous_kv = layout.get("layout_kv") == "BSND" and table is None and kv.shape[0] == batch
+    contiguous_kv = (
+        layout.get("layout_kv") == "BSND" and table is None and kv.shape[0] == batch and 0 < kv.shape[1] <= 2**31 - 1
+    )
     if lengths is None:
-        return (
-            contiguous_kv
-            and (heads, width) == (32, 2048)
-            and batch == 1
-            and 512 <= rows <= 8192
-            and 2048 <= kv.shape[1] <= 2**31 - 1
-        )
-    if not (
-        rows == 1
-        and 0 < batch <= 768
-        and lengths.shape == (batch,)
-        and lengths.dtype == torch.int32
-        and lengths.device == query.device
-    ):
+        return contiguous_kv and (heads, width) == (32, 2048) and batch == 1
+    if not (lengths.shape == (batch,) and lengths.dtype == torch.int32 and lengths.device == query.device):
         return False
     if contiguous_kv:
-        if kv.shape[1] != width:
-            return False
-        # Each 64-head row needs two 32-head work items. On 32 AICs the one- and
-        # three-wave ranges beat V2. Keep the other window batches on V2.
         if (heads, width) == (64, 512):
-            return batch <= 16 or 33 <= batch <= 48
+            # Keep the measured single-row window batches on their existing backend.
+            return kv.shape[1] == 512 and (rows > 1 or batch <= 16 or 33 <= batch <= 48)
         return (heads, width) == (32, 2048)
     return (
         layout.get("layout_kv") == "PA_BSND"
-        and (heads, width) == (32, 2054)
+        and heads == 32
+        and 2048 < width <= HY4_QSFA_MAX_PAGED_WIDTH
         and kv.shape[1] == 64
         and 0 < kv.shape[0] <= (2**31 - 1) // 64
         and table is not None

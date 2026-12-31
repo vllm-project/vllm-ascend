@@ -463,14 +463,16 @@ def test_ascend_unquantized_skips_upstream_modular_kernel_init():
     assert method.maybe_make_prepare_finalize() is None
 
 
-def test_ascend_routed_experts_uses_upstream_quant_method_resolution():
-    """Ascend must not override how a MoE layer resolves its quant method.
+def test_ascend_routed_experts_uses_upstream_quant_method_resolution(monkeypatch):
+    """Ascend delegates quantization selection to vLLM before validation."""
+    layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
+    moe_config = SimpleNamespace(is_act_and_mul=True)
+    method = object()
+    resolve = MagicMock(return_value=method)
+    monkeypatch.setattr(routed_experts_module.RoutedExperts, "_get_quant_method", resolve)
 
-    ``RoutedExperts`` goes through vLLM's ``resolve_quant_method`` exactly like
-    Linear/Embedding layers; the only Ascend-specific step is swapping in the
-    unquantized method when the checkpoint carries no quantization config.
-    """
-    assert "_get_quant_method" not in AscendRoutedExperts.__dict__
+    assert layer._get_quant_method("experts", None, moe_config) is method
+    resolve.assert_called_once_with("experts", None, moe_config)
 
 
 @pytest.mark.parametrize("quant_config", [None, object()])
@@ -807,19 +809,21 @@ def test_forward_impl_hands_scale_to_router_before_routing(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("is_sequence_parallel", "output_is_reduced", "should_reduce"),
+    ("is_sequence_parallel", "output_is_reduced", "skip_final_all_reduce", "should_reduce"),
     [
-        (False, False, True),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
+        (False, False, False, True),
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, False, True, False),
     ],
 )
-def test_final_output_never_all_reduces_sequence_shards(
+def test_final_output_reduction_policy(
     monkeypatch,
     runtime_moe_all_reduce,
     is_sequence_parallel,
     output_is_reduced,
+    skip_final_all_reduce,
     should_reduce,
 ):
     runtime_moe_all_reduce.moe_comm_type = MoECommType.MC2 if output_is_reduced else MoECommType.ALLGATHER
@@ -832,6 +836,7 @@ def test_final_output_never_all_reduces_sequence_shards(
         tp_size=1,
         ep_size=2,
         tp_group=SimpleNamespace(world_size=2),
+        skip_final_all_reduce=skip_final_all_reduce,
     )
     runner.routed_output_transform = None
     runner.ascend_shared_experts = None
@@ -1731,6 +1736,64 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
         else []
     )
     assert current_stream.wait_event.call_args_list == expected_waits
+
+
+@pytest.mark.parametrize(
+    ("device", "online_gate", "online_down", "limit", "alpha", "beta", "mode", "clamp"),
+    [
+        (AscendDeviceType.A2, True, True, 0.0, 1.702, 1.0, 1, 0.0),
+        (AscendDeviceType.A3, True, True, None, None, None, 1, 0.0),
+        (AscendDeviceType.A5, True, True, None, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0),
+        (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, False, 0.0, None, None, 1, 0.0),
+    ],
+)
+def test_shared_int_swiglu_uses_both_shared_loaders(
+    monkeypatch, device, online_gate, online_down, limit, alpha, beta, mode, clamp
+):
+    from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+    from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+
+    def linear(online):
+        method = (
+            AscendInt8PerChannelOnlineLinearMethod() if online else AscendLinearMethod(AscendW8A8DynamicLinearMethod())
+        )
+        return SimpleNamespace(quant_method=method, weight=None, weight_scale=None, weight_scale_fp32=None)
+
+    config = SimpleNamespace(
+        hidden_dim=128,
+        in_dtype=torch.bfloat16,
+        is_sequence_parallel=False,
+        swiglu_limit=limit,
+        swiglu_alpha=alpha,
+        swiglu_beta=beta,
+    )
+    with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
+        layer = SimpleNamespace(gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=nn.SiLU())
+    settings = SimpleNamespace(multistream_overlap_shared_expert=False, enable_shared_expert_dp=False)
+    monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(shared_experts_module, "get_ascend_config", lambda: settings)
+    monkeypatch.setattr(shared_experts_module, "shared_expert_tp_enable", lambda: False)
+    monkeypatch.setattr(AscendSharedExperts, "_setup_megamoe_shared_fusion", lambda self: None)
+    activate = MagicMock(return_value=(None, None))
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(npu_dequant_swiglu_quant=activate))
+    monkeypatch.setattr(shared_experts_module.torch_npu, "npu_quant_matmul", MagicMock(), raising=False)
+    # The routed experts' type must not choose the shared projections' layout.
+    shared = AscendSharedExperts(layer, config, QuantType.W4A8, MagicMock())
+    x = torch.ones(1, 128, dtype=torch.bfloat16)
+    submitted = SubmittedSharedExpertGateUp(x, x, torch.ones(1), None, SharedExpertMLPPath.A8_INT_FUSED)
+    shared._finish_shared_mlp(submitted, RoutedMoEMilestones())
+    kwargs = activate.call_args.kwargs
+    assert (kwargs["swiglu_mode"], kwargs["clamp_limit"]) == (mode, clamp)
+    if device == AscendDeviceType.A5:
+        assert "glu_alpha" not in kwargs and "glu_bias" not in kwargs
+    else:
+        assert kwargs["glu_alpha"] == (1.0 if alpha is None else alpha)
+        assert kwargs["glu_bias"] == (0.0 if beta is None else beta)
 
 
 def test_multistream_missing_required_milestone_fails_fast():
@@ -3996,6 +4059,7 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
         tp_size=1,
         ep_size=tp_size,
         tp_group=SimpleNamespace(world_size=tp_size),
+        skip_final_all_reduce=False,
     )
     runner.routed_experts = SimpleNamespace(quant_method=SimpleNamespace(has_unpadded_output=False))
     runner.routed_scaling_factor = 1.0

@@ -2,6 +2,10 @@
 
 ## 1 Introduction
 
+!!! note
+
+    You can also use [vLLM Recipes](https://recipes.vllm.ai/tencent/Hy4.1-flash) to generate launch commands for the same deployment configurations shown in this tutorial.
+
 This release has been validated only on 950DT products. A2 and A3 have not yet been validated; support is planned for future releases.
 
 Hy4.1-Flash is a Mixture-of-Experts model with sliding-window attention, IndexPool sparse attention, iHC, and Engram conditional memory. The checkpoint has 42 language-model layers and an embedded five-layer Fuse012 DFly draft with anchor-based sampling and logit correction for speculative decoding.
@@ -16,12 +20,12 @@ The deployment configuration targets 950DT products. The examples in Section 5 u
 
 DFly 5 uses the checkpoint's embedded five-layer Fuse012 draft model with anchor-based sampling and logit correction to propose up to five tokens per decode step. Set `--speculative-config '{"method":"dfly","num_speculative_tokens":5}'` on the Decode service. The Prefill service does not run DFly.
 
-The following table summarizes the deployment configuration. In the 4P8D configuration, MindIE Motor routes requests to four Prefill ranks and eight Decode ranks across two hosts.
+The following table summarizes the deployment configuration. The 1P1D configuration has one Prefill instance and one Decode instance across two hosts. Prefill uses DP4 (four ranks) and Decode uses DP8 (eight ranks); these numbers describe the DP ranks, not the number of Prefill or Decode instances. MindIE Motor routes requests to the per-rank API endpoints.
 
-| Feature | 4P8D Prefill | 4P8D Decode |
+| Feature | 1P1D Prefill | 1P1D Decode |
 | --- | --- | --- |
 | Parallelism  | TP1, DP4, EP | TP1, DP8, EP |
-| Execution  | Eager | `FULL_DECODE_ONLY` |
+| Execution  | Eager | FULL_DECODE_ONLY |
 | Speculative decoding  | Disabled | DFly 5 |
 | Prefix caching | Enabled | Enabled |
 | Hybrid KV cache management  | Enabled | Enabled |
@@ -112,7 +116,7 @@ Run the serving commands in Section 5 inside the container. For the remaining en
 
 For standard arguments, see [Serving Arguments](https://docs.vllm.ai/en/latest/cli/serve/#arguments). For Ascend options, see [Additional Configuration](../../user_guide/configuration/additional_config.md) and [Environment Variables](../../user_guide/configuration/env_vars.md).
 
-### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (4P8D)
+### 5.1 Prefill-Decode Disaggregation with KV Cache Pool (1P1D)
 
 Select the hardware tab and follow the steps in order. Run the commands inside the containers prepared in Section 4.1. Both roles accept text and up to one image per request. Video input is disabled. Use checkpoints that include the vision encoder and processor configuration.
 
@@ -120,7 +124,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
 
     #### Topology and Prerequisites
 
-    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
+    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the Coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
 
     | Role | Host / NPUs | TP / DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | --- | --- | ---: | ---: |
@@ -150,7 +154,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     ock.mmc.evict_threshold_low = 80
     ```
 
-    Use `device_urma` for device-side UB on 950DT. For a UBoE parameter network, use `device_uboe` instead. Use the same protocol for the provider and all workers.
+    Use `device_urma` for device-side UB on 950DT. For a UBoE parameter network, keep `device_urma` and set `MF_DEVICE_URMA_ENABLE_UBOE=1` as shown in the launch scripts below. Use the same protocol for the provider and all workers.
 
     **`mmc-provider.conf`**
 
@@ -237,7 +241,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     MODEL_PATH="/models/Hy4.1-Flash"
     export VLLM_HOST_IP="${PREFILL_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
-    export HCCL_IF_BASE_PORT=$((48600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((48600 + 100 * ${4:-0}))
     source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
@@ -331,7 +335,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
     MODEL_PATH="/models/Hy4.1-Flash"
     export VLLM_HOST_IP="${DECODE_HOST_IP}"
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-    export HCCL_IF_BASE_PORT=$((47600 + 100 * $4))
+    export HCCL_IF_BASE_PORT=$((47600 + 100 * ${4:-0}))
     source ./env.sh
 
     exec vllm serve "$MODEL_PATH" \
@@ -453,7 +457,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
-    Wait for all four Prefill and eight Decode endpoints to report `Application startup complete` and return HTTP 200 from `/health` before starting the coordinator.
+    Wait for all four Prefill and eight Decode endpoints to report `Application startup complete` and return HTTP 200 from `/health` before starting the Coordinator.
 
     #### Start the Coordinator
 
@@ -548,7 +552,7 @@ curl -fsS "http://${DECODE_HOST_IP}:18085/v1/chat/completions" \
     }'
 ```
 
-Example response from the 4P8D coordinator:
+Example response from the 1P1D coordinator:
 
 ```json
 {
@@ -570,7 +574,7 @@ Use the request ID in the full response to locate the KV transfer from host P in
 
 ### 6.2 Single Image
 
-Use the 4P8D coordinator from Section 5.1. Set `IMAGE_PATH` to a local PNG or JPEG of a single color. The client encodes the image as a data URL, so the model workers do not need access to the file.
+Use the 1P1D coordinator from Section 5.1. Set `IMAGE_PATH` to a local PNG or JPEG of a single color. The client encodes the image as a data URL, so the model workers do not need access to the file.
 
 ```bash
 export BASE_URL="http://${DECODE_HOST_IP}:18085"

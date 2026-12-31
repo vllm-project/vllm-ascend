@@ -1,0 +1,8 @@
+pr: 27701
+entries:
+  - category: performance
+    text: >-
+      With PCP and DCP enabled, short prompts can now be split across PCP ranks
+      even when some ranks have no prompt tokens to process. On eight Ascend A3
+      NPUs running GLM-4.7-30B-Flash BF16 with 128 concurrent short requests,
+      output throughput increased by 9% and median time to first token fell by 15%.
