@@ -315,13 +315,11 @@ def get_moe_lora_unsupported_reason(
     use_ep = bool(getattr(moe_config, "use_ep", getattr(moe_parallel, "use_ep", False)))
     dp_size = int(getattr(moe_parallel, "dp_size", getattr(moe_config, "dp_size", 1)) or 1)
     if check_dp and dp_size > 1:
-        if not use_ep:
-            return (
-                "Ascend MoE LoRA does not support data_parallel_size > 1 without --enable-expert-parallel. "
-                "Set data_parallel_size=1 (TP and EP remain supported)."
-            )
         try:
-            _check_cross_dp_ep_lora(get_current_vllm_config_or_none(), quant_type)
+            if use_ep:
+                _check_cross_dp_ep_lora(get_current_vllm_config_or_none(), quant_type)
+            else:
+                _check_cross_dp_non_ep_lora(get_current_vllm_config_or_none(), moe_config, quant_type)
         except ValueError as exc:
             return str(exc)
     if bool(getattr(moe_parallel, "is_sequence_parallel", False)):

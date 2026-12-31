@@ -397,13 +397,24 @@ class TestMoELoRAMetadata(TestCase):
             # vLLM 0.35.0 needs a fixed adapter even for eager execution.
             for lora_dtype in ("auto", "bfloat16", torch.bfloat16):
                 with self.subTest(lora_dtype=lora_dtype), patch.object(config.lora_config, "lora_dtype", lora_dtype):
+                    self.assertIsNone(
+                        fused_moe.get_moe_lora_unsupported_reason(moe, config.lora_config, quant_type=layer.quant_type)
+                    )
                     fused_moe._assert_ascend_moe_lora_supported(layer)
+            self.assertIn(
+                "quantized",
+                fused_moe.get_moe_lora_unsupported_reason(moe, config.lora_config, quant_type=QuantType.W8A8) or "",
+            )
+            with (
+                patch.object(parallel, "is_sequence_parallel", True),
+                self.assertRaisesRegex(NotImplementedError, "sequence parallelism"),
+            ):
+                fused_moe._assert_ascend_moe_lora_supported(layer)
             for obj, key, value, error in (
                 (config, "lora_config", None, "LoRA configuration"),
                 (config.model_config, "quantization", "ascend", "quantized"),
                 (layer, "quant_type", QuantType.W8A8, "quantized"),
                 (moe, "is_sequence_parallel", True, "sequence parallelism"),
-                (parallel, "is_sequence_parallel", True, "sequence parallelism"),
                 (config.parallel_config, "use_sequence_parallel_moe", True, "sequence parallelism"),
                 (parallel, "pcp_size", 2, "PCP"),
                 (config.parallel_config, "prefill_context_parallel_size", 2, "PCP"),
