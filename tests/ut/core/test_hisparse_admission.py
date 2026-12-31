@@ -470,8 +470,8 @@ def test_packed_indexer_deferred_free_allows_reset():
     manager = _packed_cache_manager(2)
     coordinator = get_hisparse_coordinator(manager)
     initial_free = manager.block_pool.get_num_free_blocks()
-    first = _packed_request("first", 256)
-    pending = _prefill_chunk(manager, coordinator, first, 256)
+    first = _packed_request("first", 128)
+    pending = _prefill_chunk(manager, coordinator, first, 128)
     coordinator.update_transfers(pending, pending)
     first.status = RequestStatus.FINISHED_STOPPED
     manager.free(first)
