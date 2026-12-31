@@ -38,7 +38,7 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d, prefill_qkv
-from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, recurrent_kda
+from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, paged_chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
@@ -49,7 +49,7 @@ from vllm_ascend.ops.head_parallel import (
     get_projection_parallel_size,
     load_head_shard,
 )
-from vllm_ascend.ops.kda import KdaPrefillKernels, paged_chunk_kda
+from vllm_ascend.ops.kda import KdaPrefillKernels
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify

@@ -19,7 +19,8 @@ from vllm_ascend.ops.tilelang.kda.prefill_policy import (
     KDA_PREFILL_HEAD_DIM as _HEAD_DIM,
 )
 from vllm_ascend.ops.tilelang.kda.prefill_policy import (
-    has_kda_prefill_state_layout,
+    has_kda_prefill_state_rows,
+    has_kda_prefill_vectors,
     resolve_kda_prefill_offsets,
 )
 
@@ -446,17 +447,6 @@ def _recurrence_jit():
     return _recurrence
 
 
-def _is_device_vector(tensor, *, device, dtype, size):
-    return (
-        isinstance(tensor, torch.Tensor)
-        and tensor.device == device
-        and tensor.dtype == dtype
-        and tensor.dim() == 1
-        and tensor.numel() == size
-        and tensor.is_contiguous()
-    )
-
-
 @cache
 def _prepare_kernel():
     from fla_npu.ops.ascendc import npu_chunk_kda_fwd_prepare
@@ -572,7 +562,7 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
             or raw_gate.shape != q.shape
             or beta.shape != q.shape[:-1]
             or any(x.device != q.device for x in (k, v, raw_gate, beta, cache, a_log, dt_bias))
-            or not has_kda_prefill_state_layout(cache, heads, dim)
+            or not has_kda_prefill_state_rows(cache, heads, dim)
             or lower_bound is None
         ):
             return None
@@ -599,11 +589,7 @@ class ChunkKdaPrefill(AscendTileLangJitKernel[_RecurrenceKey]):
         if recurrence is None:
             return None
 
-        if not (
-            _is_device_vector(cu_tokens, device=q.device, dtype=torch.int32, size=sequences + 1)
-            and _is_device_vector(state_indices, device=q.device, dtype=torch.int32, size=sequences)
-            and _is_device_vector(has_initial_state, device=q.device, dtype=torch.bool, size=sequences)
-        ):
+        if not has_kda_prefill_vectors(cu_tokens, state_indices, has_initial_state, sequences, q.device):
             return None
 
         w, u, kg, qg, g, aqk = _prepare_with_cann(
@@ -639,17 +625,9 @@ def _prefill_for_device(device: torch.device) -> ChunkKdaPrefill:
     return ChunkKdaPrefill(device)
 
 
-def register_kda_prefill_warmup(
-    device, heads, head_dim, state_stride, projected_dtype, state_dtype=torch.float32
-) -> Callable | None:
+def register_kda_prefill_warmup(device, heads, head_dim, state_stride, state_dtype) -> Callable | None:
     cache_type = _state_type(state_dtype, state_stride, heads)
-    if (
-        device.type != "npu"
-        or head_dim != _HEAD_DIM
-        or heads <= 0
-        or cache_type is None
-        or projected_dtype != torch.bfloat16
-    ):
+    if device.type != "npu" or head_dim != _HEAD_DIM or heads <= 0 or cache_type is None:
         return None
     _prepare_kernel()
     prefill = _prefill_for_device(device)

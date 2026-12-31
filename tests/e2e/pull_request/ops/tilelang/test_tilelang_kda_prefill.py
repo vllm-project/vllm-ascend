@@ -34,7 +34,7 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
     from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
     from vllm_ascend.attention.kda_prefill import KdaPrefillBuffers
     from vllm_ascend.compilation.acl_graph import UpdatableGraph
-    from vllm_ascend.ops import kda as kda_ops
+    from vllm_ascend.models.glm5next.ops import kda as kda_ops
     from vllm_ascend.ops.tilelang.kda.prefill import register_kda_prefill_warmup
     from vllm_ascend.utils import weak_ref_tensor
 
@@ -63,7 +63,7 @@ def test_kda_prefill_matches_cann_during_piecewise_replay(monkeypatch, compilati
 
     registry = JitWarmupRegistry(None)
     with registry.activate():
-        prefill = register_kda_prefill_warmup(device, heads, dim, stride, dtype, state_dtype)
+        prefill = register_kda_prefill_warmup(device, heads, dim, stride, state_dtype)
     assert prefill is not None
     registry.warmup()
     assert compilations.call_count == 2

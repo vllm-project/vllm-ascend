@@ -33,7 +33,7 @@ convolution. A recurrence miss consumes the completed convolution output
 without repeating a history update. The input projection TP path uses CANN
 convolution and can still use the direct recurrence.
 
-[`paged_chunk_kda`](../../kda.py) consumes raw beta logits, normalizes Q and K inside
+The GLM adapter [`paged_chunk_kda`](../../../models/glm5next/ops/kda.py) consumes raw beta logits, normalizes Q and K inside
 the kernel, and updates paged value-by-key state. The dense `run_chunk_kda`
 entry point also supports callers that supply preprocessed beta and normalize
 Q and K separately. The two contracts keep the Kimi path unchanged.
@@ -177,7 +177,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
   tests/ut/models/test_glm5next_kda_contracts.py \
   tests/ut/models/test_glm5next_pcp_metadata.py \
   tests/ut/models/test_glm5next_recoverssm_metadata.py
-pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_kda_prefill.py
+pytest -sv tests/e2e/pull_request/ops/tilelang/test_tilelang_kda_prefill.py
 ```
 
 The [dispatch tests](../../../../tests/ut/models/test_glm5next_kda_dispatch.py) check the selected convolution and single native fallback. [Wrapper tests](../../../../tests/ut/ops/tilelang/test_tilelang_kda_prefill.py) check key reuse and rejection before launch. Compare BF16 outputs and all FP32 or BF16 state elements, including untouched padding, exactly against CANN across changed PIECEWISE metadata. With contiguous Q/K/V, the same test compares CANN's in-kernel sigmoid on raw BF16 beta against the FP32 sigmoid computed before dispatch.
@@ -186,7 +186,7 @@ The [dispatch tests](../../../../tests/ut/models/test_glm5next_kda_dispatch.py) 
 
 For a 65-token prefill followed by two tokens on the same cache page, the
 second convolution consumes the last three rows from the first call.
-The [single-card tests](../../../../tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_kda_prefill.py)
+The [single-card tests](../../../../tests/e2e/pull_request/ops/tilelang/test_tilelang_kda_prefill.py)
 check the convolution history and compare recurrent state with CANN across
 two consecutive graph replays that reorder the active requests.
 

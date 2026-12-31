@@ -46,8 +46,10 @@ def test_registration_and_replay(jit_runtime):
     register = kda_prefill.register_kda_prefill_warmup
     registry = JitWarmupRegistry(None)
     with registry.activate():
+        for invalid_stride in (0, heads * 128**2 - 128, stride + 1):
+            assert register(device, heads, 128, invalid_stride, torch.bfloat16) is None
         for _ in range(2):
-            launch = register(device, heads, 128, stride, torch.bfloat16, torch.bfloat16)
+            launch = register(device, heads, 128, stride, torch.bfloat16)
     jit.compile.assert_not_called()
     registry.warmup()
     expected = [(heads, cores, tile, stride, "bfloat16") for tile in (64, 128)]
@@ -102,12 +104,13 @@ def test_direct_state_selects_warmed_recurrence(jit_runtime, monkeypatch, heads,
     prepare = Mock(return_value=tuple(object() for _ in range(13)))
     monkeypatch.setattr(kda_prefill, "_prepare_kernel", lambda: prepare)
     inputs = (q, k, v, gate, beta, cache, slots, initial, a_log, bias, -5.0, out)
-    result = owner.prefill(
-        *inputs,
-        cu_seqlens_host=chunk.cu_seqlens_host,
-        chunk_indices_host=chunk.chunk_indices_chunk64_host,
-        cu_tokens=cu,
+    batch = dict(
+        cu_seqlens_host=chunk.cu_seqlens_host, chunk_indices_host=chunk.chunk_indices_chunk64_host, cu_tokens=cu
     )
+    overlapping = cache.as_strided(cache.shape, (128, *cache.stride()[1:]))
+    with patch.object(owner, "dispatch", side_effect=AssertionError("overlapping cache")):
+        assert owner.prefill(*inputs[:5], overlapping, *inputs[6:], **batch) is None
+    result = owner.prefill(*inputs, **batch)
     jit.compile.assert_not_called()
     if expected is None:
         assert result is None
@@ -159,34 +162,3 @@ def test_conv_dispatch_and_decline(jit_runtime, monkeypatch):
     assert convolve(x, weight, state, flags, offsets, slots).shape == (3, 65, width)
     executor.assert_called_once()
     jit.compile.assert_called_once_with(width, 64)
-
-
-@pytest.mark.parametrize("stride", [0, 128, 8 * 128**2 - 128, 8 * 128**2 + 1])
-def test_overlapping_or_unaligned_pages_decline_before_prepare(jit_runtime, monkeypatch, stride):
-    prepare = Mock()
-    monkeypatch.setattr(kda_prefill, "_prepare_kernel", prepare)
-    device = Mock(type="npu", index=0)
-    assert kda_prefill.register_kda_prefill_warmup(device, 8, 128, stride, torch.bfloat16) is None
-    owner = kda_prefill.ChunkKdaPrefill(torch.device("meta"))
-    owner.cores = 32
-    with torch.device("meta"):
-        q = torch.empty(1, 64, 8, 128, dtype=torch.bfloat16)
-        cache = torch.empty_strided((2, 8, 128, 128), (stride, 128**2, 128, 1))
-        out = owner.prefill(
-            q,
-            q,
-            q,
-            q,
-            q[..., 0],
-            cache,
-            torch.ones(1, dtype=torch.int32),
-            torch.ones(1, dtype=torch.bool),
-            torch.zeros(8),
-            torch.zeros(8 * 128),
-            -5.0,
-            cu_seqlens_host=(0, 64),
-            chunk_indices_host=(0, 0),
-            cu_tokens=torch.tensor([0, 64], dtype=torch.int32),
-        )
-    assert out is None
-    prepare.assert_not_called()

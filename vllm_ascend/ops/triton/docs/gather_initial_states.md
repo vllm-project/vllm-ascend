@@ -2,7 +2,7 @@
 
 ## Description
 
-- **Function**: Reads the selected recurrent-state rows into a contiguous tensor, filling fresh sequences with zero. The public entry point `gather_initial_states(state, indices, has_initial_state)` and private `_gather_initial_states_kernel` are in `vllm_ascend/ops/triton/mamba/state_ops.py`. The GLM KDA prefill path imports the public helper through `vllm_ascend/ops/kda_state.py`; it does not depend on the worker's upstream-function rebinding.
+- **Function**: Reads the selected recurrent-state rows into a contiguous tensor, filling fresh sequences with zero. The public entry point `gather_initial_states(state, indices, has_initial_state)` and private `_gather_initial_states_kernel` are in `vllm_ascend/ops/triton/mamba/state_ops.py`. The GLM KDA prefill path imports the public helper through `vllm_ascend/models/glm5next/ops/state_ops.py`; it does not depend on the worker's upstream-function rebinding.
 - **Formula**: Let `state` have shape `[N, *S]`, `B = indices.numel()`, and `E = product(S)`. For each request `r` and flattened state element `e`:
     - If `has_initial_state[r]` is true, `output[r, e] = state[indices[r], e]`.
     - Otherwise, `output[r, e] = 0`, without reading that state row on NPU. This avoids propagating stale NaN/Inf values through multiplication by zero.

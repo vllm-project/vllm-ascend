@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from vllm_ascend.ops.triton.mamba.state_ops import gather_initial_states
+from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states
 
 
 @pytest.mark.parametrize("poison", [float("nan"), float("inf"), -float("inf")])

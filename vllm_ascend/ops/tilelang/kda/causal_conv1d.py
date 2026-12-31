@@ -11,6 +11,7 @@ import torch
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 
 from vllm_ascend.ops.tilelang.ascend_jit_warmup import AscendTileLangJitKernel
+from vllm_ascend.ops.tilelang.kda.prefill_policy import has_kda_prefill_vectors
 
 _TAPS = 4
 _HISTORY = _TAPS - 1
@@ -195,7 +196,8 @@ class KdaCausalConv1d(AscendTileLangJitKernel[_ConvKey]):
             or tokens <= 0
             or count == 0
             or x.device != self.device
-            or any(t.device != self.device for t in (weight, state, flags, offsets, slots))
+            or weight.device != self.device
+            or state.device != self.device
             or x.dtype != torch.bfloat16
             or state.dtype != x.dtype
             or weight.dtype != x.dtype
@@ -211,13 +213,7 @@ class KdaCausalConv1d(AscendTileLangJitKernel[_ConvKey]):
             or state.stride()[1:] != (channels, 1)
             or state.stride(0) < state.shape[1] * channels
             or state.stride(0) % _BF16_ALIGNMENT
-            or slots.dtype != torch.int32
-            or flags.dtype != torch.bool
-            or offsets.dtype != torch.int32
-            or slots.shape != (count,)
-            or flags.shape != (count,)
-            or offsets.shape != (count + 1,)
-            or not all(t.is_contiguous() for t in (flags, offsets, slots))
+            or not has_kda_prefill_vectors(offsets, slots, flags, count, self.device)
         ):
             return None
         key = self.dispatch(width=width, cores=self.cores)

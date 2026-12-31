@@ -5,6 +5,8 @@
 from itertools import pairwise
 from typing import NamedTuple
 
+import torch
+
 KDA_PREFILL_HEAD_DIM = 128
 
 
@@ -25,12 +27,23 @@ def prepare_kda_prefill_offsets(starts: tuple[int, ...] | None) -> KdaPrefillOff
     return KdaPrefillOffsets(starts, longest)
 
 
-def has_kda_prefill_state_layout(state, heads, head_dim) -> bool:
-    return (
-        state.shape[1:] == (heads, head_dim, head_dim)
-        and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
-        and state.stride(0) >= heads * head_dim * head_dim
+def has_kda_prefill_vectors(offsets, slots, flags, count, device) -> bool:
+    return all(
+        isinstance(t, torch.Tensor)
+        and t.device == device
+        and t.dtype == dtype
+        and t.shape == (size,)
+        and t.is_contiguous()
+        for t, dtype, size in (
+            (offsets, torch.int32, count + 1),
+            (slots, torch.int32, count),
+            (flags, torch.bool, count),
+        )
     )
+
+
+def has_kda_prefill_state_rows(state, heads, head_dim) -> bool:
+    return state.shape[1:] == (heads, head_dim, head_dim) and state.stride()[1:] == (head_dim * head_dim, head_dim, 1)
 
 
 def resolve_kda_prefill_offsets(tokens, heads, head_dim, cu_seqlens_host) -> KdaPrefillOffsets | None:

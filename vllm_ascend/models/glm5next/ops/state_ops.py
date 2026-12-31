@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend recurrent-state gather/scatter for paged KDA."""
+"""Ascend recurrent-state gather/scatter for the GLM-5.3-Flash KDA layers."""
 
 import math
 

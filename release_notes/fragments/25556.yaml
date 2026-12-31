@@ -1,9 +1,0 @@
-pr: 25556
-entries:
-  - category: performance
-    model: GLM-5.3-Flash
-    hardware: [A5]
-    text: >-
-      GLM-5.3-Flash can use TileLang on Ascend 950 with JIT warmup to fuse
-      KDA prefill convolution and update recurrent state in place.
-      Each stage falls back independently to CANN when its kernel is unavailable.
