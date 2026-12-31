@@ -18,8 +18,6 @@
 #
 from collections.abc import Callable, Hashable, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
-from functools import partial
 from typing import Any
 
 import torch
@@ -43,7 +41,6 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.compilation.static_kernel import prepare_static_kernels
 from vllm_ascend.compilation.updatable_graph import (
@@ -97,8 +94,6 @@ class AscendGraphManagerMixin:
 
 class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
     """ACL Model Cuda Graph Manager for Ascend NPUs."""
-
-    _has_tree_index_graphs = False
 
     def __init__(
         self,
@@ -156,33 +151,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
-    def _init_candidates(self) -> None:
-        super()._init_candidates()
-        tree = get_glm_tree_spec_config(self.vllm_config)
-        self._has_tree_index_graphs = tree is not None
-        # Separate decode graphs already use the target budget via TreeSpecConfig.target_config.
-        # Only mixed FULL graphs have token buckets with no per-request query width.
-        if tree is None or self.cudagraph_mode != CUDAGraphMode.FULL or CUDAGraphMode.FULL not in self._capture_descs:
-            return
-        assert tree.budget is not None
-        width = tree.budget + 1
-        remap = {
-            desc: replace(desc, num_reqs=desc.num_tokens // width, uniform_token_count=width)
-            for desc in self._capture_descs[CUDAGraphMode.FULL]
-            if desc.num_tokens % width == 0 and 0 < desc.num_tokens <= self.max_num_reqs * width
-        }
-        self._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
-        for key, candidates in self._candidates.items():
-            self._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
-
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
-        # The same tree shape may have a second, exact short-index graph.
-        # Its model state owns dispatch after building this step's tree.
-        if self._has_tree_index_graphs:
-            select = getattr(self.model_runner.model_state, "select_tree_index_graph", None)
-            if select is not None:
-                desc = select(desc)
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         attn_metadata = self.model_runner.model_state.attn_metadata
@@ -253,28 +223,24 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
-        capture_pass = partial(
-            super().capture,
-            model,
-            model_state,
-            input_buffers,
-            intermediate_tensors,
-            block_tables,
-            attn_groups,
-            kv_cache_config,
-            pcp_manager=pcp_manager,
-            use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
-            lora_capture_hook=lora_capture_hook,
-            progress_bar_desc=progress_bar_desc,
-            pp_handler=pp_handler,
-        )
+        # vLLM main supplies a handler for layout-aware PP capture.
+        capture_kwargs: dict[str, Any] = {"pp_handler": pp_handler}
         try:
             with communicator_switch():
-                capture_pass()
-                if self._has_tree_index_graphs:
-                    capture_extra = getattr(model_state, "capture_tree_index_graphs", None)
-                    if capture_extra is not None:
-                        capture_extra(self, capture_pass)
+                super().capture(
+                    model,
+                    model_state,
+                    input_buffers,
+                    intermediate_tensors,
+                    block_tables,
+                    attn_groups,
+                    kv_cache_config,
+                    pcp_manager=pcp_manager,
+                    use_aux_hidden_state_outputs=use_aux_hidden_state_outputs,
+                    lora_capture_hook=lora_capture_hook,
+                    progress_bar_desc=progress_bar_desc,
+                    **capture_kwargs,
+                )
                 # Draft warmup can overwrite global and rank-local lengths still in use on the target stream.
                 # TODO(vLLM 0.37): Revisit this wait once target and draft use separate dummy buffers.
                 if pcp_manager is not None and self._draft_prefill_reuses_pcp_inputs():

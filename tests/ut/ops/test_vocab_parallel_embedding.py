@@ -824,36 +824,6 @@ class TestAscendLogitsProcessor(unittest.TestCase):
         for p in self.patches:
             p.stop()
 
-    def test_glm_tree_prompt_gather_is_row_bounded_and_exact(self):
-        processor = AscendLogitsProcessor(vocab_size=32)
-        processor.use_all_gather = True
-        head = MagicMock(tp_size=8)
-        for dtype in (torch.bfloat16, torch.float32):
-            for rows in (1, 8, 9, 16, 32, 64, 128, 136):
-                shard = torch.arange(rows * 4).view(rows, 4).to(dtype)
-
-                def gather(x):
-                    return torch.cat([x + rank for rank in range(8)], dim=-1)
-
-                with (
-                    patch.object(processor, "_apply_head", return_value=shard) as project,
-                    patch.object(processor, "_gather_logits", side_effect=gather) as collective,
-                ):
-                    processor.max_gather_rows = 8
-                    out = processor._get_logits_normal(hidden_states=shard, lm_head=head, embedding_bias=None)
-                    project.assert_called_once()
-                    self.assertTrue(torch.equal(out, gather(shard)))
-                    self.assertEqual(collective.call_count, (rows + 7) // 8)
-                    self.assertTrue(all(c.args[0].shape[0] <= 8 for c in collective.call_args_list))
-                    collective.reset_mock()
-                    processor.max_gather_rows = None
-                    self.assertTrue(
-                        torch.equal(
-                            out, processor._get_logits_normal(hidden_states=shard, lm_head=head, embedding_bias=None)
-                        )
-                    )
-                    collective.assert_called_once()
-
     def test_create_processor(self):
         processor = AscendLogitsProcessor(vocab_size=self.vocab_size)
         self.assertEqual(processor.vocab_size, self.vocab_size)

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -28,6 +29,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
 
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiMLAAttention, store_mla_draft_context_kv
 from vllm_ascend.models.quarot_utils import align_draft_weights
 from vllm_ascend.ops.kimi_mla import kimi_mla_draft_window
@@ -444,11 +446,8 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         return names
 
     def post_process(self, vllm_config: VllmConfig) -> None:
-        from pathlib import Path
-
-        from vllm_ascend.ascend_config import get_dflash2_draft_lm_head
-
-        draft_head = get_dflash2_draft_lm_head(vllm_config)
+        tree = get_glm_tree_spec_config(vllm_config)
+        draft_head = tree.draft_lm_head if tree is not None else None
         if get_rotation_path(vllm_config) is None:
             if draft_head:
                 raise ValueError("An original DFlash2 draft LM head requires a ModelSlim global_rotation")
@@ -457,10 +456,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             raise ValueError("draft_lm_head must point to the original BF16 lm_head.weight safetensors file")
         if not hasattr(self.model, "fc"):
             raise ValueError("DFlash2 with a QuaRot target requires auxiliary hidden states.")
-        if draft_head:
-            align_draft_weights(self, self.model.fc, vllm_config, draft_lm_head=draft_head)
-        else:
-            align_draft_weights(self, self.model.fc, vllm_config)
+        align_draft_weights(self, self.model.fc, vllm_config, draft_lm_head=draft_head)
 
     def compute_candidates(
         self, hidden_states: torch.Tensor, *, top_k: int | None = None

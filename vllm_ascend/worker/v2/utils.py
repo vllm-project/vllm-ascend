@@ -12,7 +12,6 @@ from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 
 
@@ -35,7 +34,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         num_blocks: int,
         runner_only_attn_layers: set[str] | None = None,
         excluded_cache_components: set[tuple[str, int]] | None = None,
-        indexer_scratch_blocks: int = 0,
     ) -> None:
         # The upstream constructor changed between v0.28 and main. Set the two
         # fields consumed by this subclass directly, then delegate each logical
@@ -80,15 +78,6 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         component = kv_cache[component_id]
                     # Ascend Block Zeroer unpacks tuple/list KV caches; skip empty views to avoid zero-sized launches.
                     if isinstance(component, torch.Tensor) and component.numel() > 0:
-                        if indexer_scratch_blocks and isinstance(group.kv_cache_spec, AscendSFAIndexerCacheSpec):
-                            # Only the scheduler-owned prefix is addressable by the zeroer.
-                            # Keep the full key/scale views bound to the tree indexer.
-                            if component.shape[0] != num_blocks + indexer_scratch_blocks:
-                                raise ValueError(
-                                    f"{layer_name}: expected {num_blocks} logical and {indexer_scratch_blocks} "
-                                    f"private indexer blocks, got {component.shape[0]}"
-                                )
-                            component = component[:num_blocks]
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:

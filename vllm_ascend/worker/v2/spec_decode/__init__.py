@@ -114,12 +114,7 @@ def init_speculator(
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
-        tree_config = get_tree_spec_config(vllm_config)
-        if tree_config is not None:
-            if tree_config.is_glm:
-                from vllm_ascend.worker.v2.spec_decode.tree.glm_speculator import AscendGlmDFlash2TreeSpeculator
-
-                return AscendGlmDFlash2TreeSpeculator(vllm_config, device)
+        if get_tree_spec_config(vllm_config) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
             return AscendDFlash2TreeSpeculator(vllm_config, device)

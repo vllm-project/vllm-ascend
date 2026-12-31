@@ -58,11 +58,6 @@ examples and links together.
 | [mamba/cached_decode.py](mamba/cached_decode.py) | `attention/gdn_attn_builder.py` | [cached_decode.md](docs/cached_decode.md) |
 | [mamba/graph_state.py](mamba/graph_state.py) | `attention/gdn_attn_builder.py` | [graph_state.md](docs/graph_state.md) |
 | [spec_decode/entropy_verify.py](spec_decode/entropy_verify.py) | `worker/v2/spec_decode/rejection_sampler_utils.py` | [entropy_verify.md](docs/entropy_verify.md) |
-| [spec_decode/tree/target_sample.py](spec_decode/tree/target_sample.py) | `worker/v2/model_states/tree_dsa.py` | [Tree target sampling](docs/tree_target_sample.md) |
-| [spec_decode/tree/input_prep.py](spec_decode/tree/input_prep.py) | `worker/v2/model_runner.py` | [Linear tree decode inputs and KV slots](docs/prepare_linear_decode_inputs.md) |
-| [spec_decode/tree/dsa_tree.py](spec_decode/tree/dsa_tree.py) | `worker/v2/model_states/tree_dsa.py` | [Branch index pages and sparse offsets](docs/dsa_tree.md) |
-| [spec_decode/tree/mega_tree.py](spec_decode/tree/mega_tree.py) | `worker/v2/spec_decode/tree/head.py` | [DFlash2 scoring](docs/build_dflash2_tree.md), [Best-first expansion](docs/build_tree_from_sorted_child_scores.md) |
-| [spec_decode/tree/tree_commit.py](spec_decode/tree/tree_commit.py) | `worker/v2/tree_spec_manager.py` | [Fused commit](docs/fused_tree_commit.md) |
 
 ## Shared runner support
 

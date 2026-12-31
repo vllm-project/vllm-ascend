@@ -3,29 +3,22 @@
 from __future__ import annotations
 
 from copy import copy
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
-from pydantic import ConfigDict, Field, TypeAdapter, model_validator
-from pydantic_core import ArgsKwargs
+from pydantic import ConfigDict, Field, TypeAdapter
 from vllm.exceptions import VLLMValidationError
 
-from vllm_ascend.attention.tree_attention.dsa_layout import TREE_WIDTHS
 from vllm_ascend.config_utils import config
 
 if TYPE_CHECKING:
-    from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
 
-GLM_TREE_BUDGETS = tuple(width - 1 for width in TREE_WIDTHS)
-GLM_CANDIDATE_SIZE = 16
 
-
-def uses_dflash2(spec: SpeculativeConfig | None) -> bool:
-    """DFlash and DFlash2 share the method name. Check the loaded draft architecture."""
-    if spec is None or spec.method != "dflash":
-        return False
-    return "DFlash2DraftModel" in (getattr(spec.draft_model_config, "architectures", None) or ())
+def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
+    """Whether a valid ``additional_config.tree_spec_config`` was supplied."""
+    return get_tree_spec_config(vllm_config) is not None
 
 
 @config(config=ConfigDict(frozen=True))
@@ -35,35 +28,6 @@ class TreeSpecConfig:
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[16, 64] = 64
     draft_lm_head: str | None = Field(default=None, min_length=1)
-
-    @property
-    def is_glm(self) -> bool:
-        """The GLM layout uses the original, unrotated draft projection."""
-        return self.draft_lm_head is not None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _default_glm_candidate_size(cls, data: Any) -> Any:
-        options = data.kwargs if isinstance(data, ArgsKwargs) else data
-        if isinstance(options, dict) and options.get("draft_lm_head") is not None and "candidate_size" not in options:
-            options = {**options, "candidate_size": GLM_CANDIDATE_SIZE}
-            return ArgsKwargs(data.args, options) if isinstance(data, ArgsKwargs) else options
-        return data
-
-    @model_validator(mode="after")
-    def _validate_layout(self) -> TreeSpecConfig:
-        if self.is_glm:
-            if self.budget not in GLM_TREE_BUDGETS or self.candidate_size != GLM_CANDIDATE_SIZE:
-                raise ValueError(f"GLM MegaTree requires a budget in {GLM_TREE_BUDGETS} and candidate_size=16")
-        elif self.candidate_size != 64:
-            raise ValueError("MegaTree requires draft_lm_head for candidate_size=16")
-        return self
-
-    def indexer_scratch_blocks(self, max_num_seqs: int) -> int:
-        """Reserve two private pages per GLM branch for the prefix tail and continuation."""
-        if not self.is_glm or self.budget is None:
-            raise ValueError("Only GLM MegaTree uses private indexer pages")
-        return 2 * (self.budget + 1) * max_num_seqs
 
     # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
@@ -82,23 +46,21 @@ class TreeSpecConfig:
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to VllmConfig when drafts_trees is set.
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
-        if spec is None or not uses_dflash2(spec):
+        draft = spec.draft_model_config if spec is not None else None
+        if (
+            spec is None
+            or spec.method != "dflash"
+            or draft is None
+            or "DFlash2DraftModel" not in (draft.architectures or ())
+        ):
             raise ValueError("MegaTree requires a DFlash2 draft model")
         target = vllm_config.model_config
-        if self.is_glm:
-            if "GlmMoeDsaForCausalLM" not in target.architectures:
-                raise ValueError("MegaTree requires a GLM DSA target with draft_lm_head")
-            depth = spec.num_speculative_tokens
-            if depth is None or depth < 1 or self.budget is None:
-                raise ValueError("GLM MegaTree requires a positive draft depth and a tree budget")
-            # A single level can only expand the root. Deeper trees can reuse the candidate lattice.
-            if depth == 1 and self.budget > self.candidate_size:
-                raise ValueError("GLM MegaTree requires at least two draft levels for budgets above 16")
-            self._validate_dsa(vllm_config)
-        elif "GlmMoeDsaForCausalLM" in target.architectures:
-            raise ValueError("GLM MegaTree requires tree_spec_config.draft_lm_head")
+        if is_glm_dsa_target(vllm_config):
+            self._validate_glm(vllm_config, spec.num_speculative_tokens)
         elif "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16:
             raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
+        elif self.draft_lm_head is not None or self.candidate_size != 64:
+            raise ValueError("Qwen MegaTree requires candidate_size=64 and the shared draft projection")
         # ``budget`` is the maximum number of nodes in the verification tree,
         # while ``num_speculative_tokens`` controls the draft model's sequential
         # depth.  They are independent knobs.  Keep the depth configurable and
@@ -114,43 +76,36 @@ class TreeSpecConfig:
         parallel = vllm_config.parallel_config
         if parallel.pipeline_parallel_size != 1 or parallel.prefill_context_parallel_size != 1:
             raise ValueError("MegaTree does not support pipeline or prefill context parallelism")
-        # The indexer can shard its KV cache even when attention uses a single DCP rank.
-        # TODO: Drop the scalar fallback once all supported vLLM versions expose max_dcp_size.
-        dcp_size = getattr(parallel, "max_dcp_size", parallel.decode_context_parallel_size)
-        if dcp_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
+        if parallel.decode_context_parallel_size != 1 or spec.draft_decode_context_parallel_size not in (None, 1):
             raise ValueError("MegaTree does not support decode context parallelism")
         if getattr(vllm_config.cache_config, "use_replayssm", False):
-            raise ValueError("MegaTree does not support RecoverSSM")
+            raise ValueError("MegaTree requires standard GDN state storage")
         if vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
 
-        from vllm_ascend.attention.tree_attention.sampling import check_tree_processors
+    def _validate_glm(self, config: VllmConfig, depth: int | None) -> None:
+        from vllm_ascend.attention.tree_attention.dsa_layout import MAX_WIDTH, PAGE
 
-        check_tree_processors(target)
-
-    def _validate_dsa(self, config: VllmConfig) -> None:
         target = config.model_config
-        hf = target.hf_text_config
-        if target.dtype != torch.bfloat16 or getattr(hf, "index_topk", None) != 2048:
+        if depth is None or not 1 <= depth < MAX_WIDTH:
+            raise ValueError(f"GLM MegaTree requires draft depth in [1, {MAX_WIDTH - 1}]")
+        # With one draft level the only children available are the root's candidates.
+        if depth == 1 and self.budget is not None and self.budget > self.candidate_size:
+            raise ValueError("GLM MegaTree requires at least two draft levels when budget exceeds candidate_size")
+        if target.dtype != torch.bfloat16 or getattr(target.hf_text_config, "index_topk", None) != 2048:
             raise ValueError("GLM MegaTree requires BF16 activations and Top-2048 DSA")
-        if config.scheduler_config.async_scheduling:
-            raise ValueError("GLM MegaTree requires synchronous scheduling")
-        if config.cache_config.block_size != 128:
-            raise ValueError("GLM MegaTree requires 128-token cache blocks")
+        if config.cache_config.block_size != PAGE:
+            raise ValueError(f"GLM MegaTree requires {PAGE}-token cache blocks")
         if config.attention_config.indexer_kv_dtype != "fp8":
             raise ValueError("GLM MegaTree requires --attention-config.indexer_kv_dtype fp8")
+        # The indexer can shard its KV cache even when attention uses a single DCP rank.
+        if getattr(config.parallel_config, "max_dcp_size", 1) != 1:
+            raise ValueError("GLM MegaTree requires an unsharded DSA indexer cache")
         if config.kv_transfer_config is not None:
             raise ValueError("GLM MegaTree uses local branch pages and does not support KV transfer")
-        if config.parallel_config.tensor_parallel_size != 8:
-            raise ValueError("GLM MegaTree requires TP8")
-        # History uses the engine's paged KV allocation. Only the tail and the branch
-        # need private pages, regardless of the model's configured context length.
-        if config.scheduler_config.max_num_seqs > 8:
-            raise ValueError("GLM MegaTree supports up to 8 requests")
 
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to InputProcessor when drafts_trees is set.
-    @staticmethod
-    def validate_sampling_params(params: SamplingParams) -> None:
+    def validate_sampling_params(self, params: SamplingParams) -> None:
         """Reject unsupported tree sampling before the request reaches EngineCore."""
         if (
             params.logprobs is not None
@@ -173,8 +128,18 @@ class TreeSpecConfig:
 _TREE_SPEC_CONFIG_ADAPTER = TypeAdapter(TreeSpecConfig)
 
 
-def get_tree_spec_config(vllm_config: VllmConfig) -> TreeSpecConfig | None:
-    """Read the owning engine's tree options, including during early setup."""
+def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfig | None:
+    """Read the Tree option before platform initialization or from the active config."""
+    if vllm_config is None:
+        # Lazy: ascend_config imports this module for the field type, so the
+        # active-config fallback must not import ascend_config at module scope.
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        try:
+            return get_ascend_config().tree_spec_config
+        except RuntimeError:
+            return None
+
     additional_config = getattr(vllm_config, "additional_config", None) or {}
     if "tree_spec_config" not in additional_config:
         return None
@@ -184,29 +149,13 @@ def get_tree_spec_config(vllm_config: VllmConfig) -> TreeSpecConfig | None:
         raise ValueError(f"Invalid additional_config.tree_spec_config: {exc}") from exc
 
 
-def get_glm_tree_spec_config(vllm_config: VllmConfig) -> TreeSpecConfig | None:
-    """Resolve the fixed-width sparse layout from the owning engine."""
-    tree = get_tree_spec_config(vllm_config)
-    return tree if tree is not None and tree.is_glm else None
+def is_glm_dsa_target(vllm_config: VllmConfig | None) -> bool:
+    target = getattr(vllm_config, "model_config", None)
+    return "GlmMoeDsaForCausalLM" in (getattr(target, "architectures", None) or ())
 
 
-def ensure_tree_capture_sizes(vllm_config: VllmConfig) -> None:
-    tree = get_glm_tree_spec_config(vllm_config)
-    if tree is None or tree.budget is None:
-        return
-
-    from vllm.config.compilation import CUDAGraphMode
-
-    compilation = vllm_config.compilation_config
-    if compilation.cudagraph_capture_sizes and compilation.cudagraph_mode != CUDAGraphMode.NONE:
-        # Include the target width when reusing an explicit list from a different draft.
-        # An explicitly configured ceiling and the scheduler limit still apply.
-        limit = vllm_config.scheduler_config.max_num_batched_tokens
-        if compilation.max_cudagraph_capture_size is not None:
-            limit = min(limit, compilation.max_cudagraph_capture_size)
-        width = tree.budget + 1
-        if width <= limit:
-            compilation.cudagraph_capture_sizes = sorted(set(compilation.cudagraph_capture_sizes) | {width})
+def get_glm_tree_spec_config(vllm_config: VllmConfig | None) -> TreeSpecConfig | None:
+    return get_tree_spec_config(vllm_config) if is_glm_dsa_target(vllm_config) else None
 
 
 def max_decode_width(vllm_config: VllmConfig) -> int:
@@ -218,6 +167,22 @@ def max_decode_width(vllm_config: VllmConfig) -> int:
     if tree is None or tree.budget is None:
         return 1 + spec.num_speculative_tokens
     return 1 + max(spec.num_speculative_tokens, tree.budget)
+
+
+def ancestor_mask(parents: torch.Tensor, nodes: torch.Tensor) -> torch.Tensor:
+    size = parents.shape[-1]
+    jump = parents.long().clamp_min(0)
+    visible = nodes[:, None] == nodes
+    if parents.ndim == 2:
+        # Flatten independent trees so each round selects whole ancestor rows.
+        offsets = torch.arange(parents.shape[0], device=parents.device)[:, None] * size
+        jump = (jump + offsets).flatten()
+        visible = visible.expand(parents.shape[0], -1, -1).reshape(-1, size)
+    # Double the ancestor distance each round. The root is its own ancestor.
+    for _ in range((size - 1).bit_length()):
+        visible = visible | visible.index_select(0, jump)
+        jump = jump.index_select(0, jump)
+    return visible.view(*parents.shape, size)
 
 
 # TODO(vllm-project/vllm): [PATCH] Remove with TreeScheduler when vLLM handles separate tree budgets.

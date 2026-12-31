@@ -9,7 +9,7 @@ import torch
 from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config, uses_dflash2
+from vllm_ascend.attention.tree_attention.common_tree import is_glm_dsa_target, tree_spec_enabled
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     FlashAttentionNpu3Model,
@@ -47,10 +47,14 @@ def _is_supported_flash_attn_draft(spec: SpeculativeConfig, model_tag: str | Non
     # V2 keeps the target model_config while loading the draft. Match the live
     # loader tag so the target and other auxiliary models retain their backend.
     target = spec.target_model_config
-    if model_tag == "dflash_head" and uses_dflash2(spec):
+    if spec.method == "dflash":
         target_text_config = getattr(target, "hf_text_config", None)
-        target_type = getattr(target_text_config, "model_type", None)
-        return target_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
+        return (
+            model_tag == "dflash_head"
+            and target_text_config is not None
+            and target_text_config.model_type in ("glm_moe_dsa", "glm5_next_text", "qwen4_exp", "qwen4_exp_text")
+            and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        )
     if spec.method == "dspark":
         supported_target_architectures = _MINIMAX_M3_ARCHITECTURES | {"GlmMoeDsaForCausalLM"}
         target_config = getattr(target, "hf_config", None)
@@ -197,12 +201,10 @@ def _resolve_tree_fa3_backend(backend: str, selector) -> str:
     from vllm.v1.attention.backend import AttentionType
 
     config = get_current_vllm_config_or_none()
-    if config is None:
+    # The GLM target isolates branches in its sparse indexer and uses standard draft attention.
+    if config is None or not tree_spec_enabled(config):
         return backend
-    tree = get_tree_spec_config(config)
-    # Only the hybrid tree uses FA3 for branch visibility. Skip decoder
-    # metadata checks for ordinary selectors before inspecting their fields.
-    if tree is None or tree.is_glm or selector.attn_type != AttentionType.DECODER:
+    if is_glm_dsa_target(config) or selector.attn_type != AttentionType.DECODER:
         return backend
     mask_error = "MegaTree requires a callable flash_attn_npu_3.custom_mask.fa3_custom_mask"
     if util.find_spec("flash_attn_npu_3") is None:
@@ -319,7 +321,12 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
     if FlashAttentionNpu3Model.QWEN not in models or QWEN_FA3_TARGETS.isdisjoint(architectures):
         return False
     # DFlash keeps the target model config while loading the draft.
-    return backends.model_tag in ("backbone", "dflash_head") and uses_dflash2(config.speculative_config)
+    spec = config.speculative_config
+    return (
+        backends.model_tag in ("backbone", "dflash_head")
+        and spec.method == "dflash"
+        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+    )
 
 
 def _validate_fa3_backend(key, _attn_selector_config):

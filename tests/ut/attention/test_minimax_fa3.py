@@ -146,7 +146,6 @@ def selection(monkeypatch, profiles):
         "_validate_fa3_backend": lambda *args: False,
         "_validate_flash_attn_backend": lambda *args: False,
     }
-    execute_nodes(ROOT / "vllm_ascend/attention/tree_attention/common_tree.py", {"uses_dflash2"}, namespace)
     path = ROOT / "vllm_ascend/attention/backend_selector.py"
     execute_nodes(
         path,

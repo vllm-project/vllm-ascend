@@ -77,17 +77,6 @@ class AscendBlockTables(BlockTables):
         )
         self._slot_mapping_views: tuple[torch.Tensor, dict[int, torch.Tensor]] | None = None
 
-    def supports_tree_slot_fusion(self, block_t: int) -> bool:
-        """Restrict two-page lookups to the measured unsharded token-table layouts."""
-        return (
-            self.cp_size == 1
-            and self.num_kv_cache_groups in (1, 2)
-            and all(self._slot_mapping_enabled)
-            and all(size == 128 for size in self.block_sizes)
-            and block_t <= self.block_sizes[0]
-            and self.slot_mappings.is_contiguous()
-        )
-
     # TODO(vllm-project/vllm#74277): Remove local slot-mapping view caching
     # (_SLOT_MAPPING_VIEW_CACHE_SIZE / _slot_mapping_views / _get_slot_mapping_view)
     # and inherit BlockTables._get_slot_mapping_view once the upstream vLLM PR is merged.

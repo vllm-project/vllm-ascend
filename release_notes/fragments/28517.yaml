@@ -1,8 +1,0 @@
-pr: 28517
-entries:
-  - category: feature
-    text: >-
-      Users can now enable GLM-5.3 DFlash2 MegaTree decoding on eight Ascend 950 NPUs
-      with Model Runner V2. Set `tree_spec_config` in `--additional-config` with
-      a node budget of 3, 7, 15, 31 or 63, `candidate_size=16` and the original
-      BF16 `draft_lm_head` file. The model and available KV cache determine the context limit.

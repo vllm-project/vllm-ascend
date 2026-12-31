@@ -1312,6 +1312,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        return self.select_local_topk(q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata)
+
+    def select_local_topk(self, q_li, q_li_scale, q_li_shape_ori, weights, kv_cache, indexer_metadata):
         return DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -2004,6 +2007,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             kv_gather_block_ids=kv_gather_block_ids,
         )
         if self._qli_metadata_buffers is not None and num_reqs:
+            if (prepare_qli := getattr(common_attn_metadata, "prepare_qli", None)) is not None:
+                prepare_qli(self.layer_names[0], metadata, self._qli_metadata_buffers.config)
+                return metadata
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
             metadata.qli_inputs = self._qli_metadata_buffers.build(

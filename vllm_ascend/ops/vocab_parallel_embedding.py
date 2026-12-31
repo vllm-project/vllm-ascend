@@ -638,9 +638,6 @@ class AscendLogitsProcessor(LogitsProcessor):
     Added the feature of lmheadTP in pure dp scenario
     """
 
-    # Configured only on the target processor by the GLM tree model state.
-    max_gather_rows: int | None = None
-
     # A draft may share the head weights while owning its projection policy.
     projection_hook: Callable[[ParallelLMHead, torch.Tensor, torch.dtype | None], torch.Tensor | None] | None = None
 
@@ -726,14 +723,7 @@ class AscendLogitsProcessor(LogitsProcessor):
         # each rank already holds the full vocab logits locally and no
         # all-gather is needed.
         if lm_head.tp_size > 1:
-            # V2 prompt-logprob warmup can project all 136 prompt rows on
-            # TP8. Bound the collectives *after* projection, keeping logits
-            # and vocabulary order intact. Tree verification skips this gather.
-            limit = self.max_gather_rows
-            if limit and self.use_all_gather and logits.shape[0] > limit:
-                logits = torch.cat([self._gather_logits(part) for part in logits.split(limit, dim=0)], dim=0)
-            else:
-                logits = self._gather_logits(logits)
+            logits = self._gather_logits(logits)
 
         # Remove paddings in vocab (if any)
         if logits is not None:

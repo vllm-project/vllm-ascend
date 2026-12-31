@@ -48,6 +48,7 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata, QLIMetadataConfig
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
@@ -520,6 +521,10 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+    # Prepare an alternative QLI view after the indexer maps its kernel blocks.
+    prepare_qli: Callable[[str, "AscendSFAIndexerMetadata", "QLIMetadataConfig"], None] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     # Ascend attaches a context to target batches. Main also marks dummy
     # batches that use partitioned slot mappings without a global context.

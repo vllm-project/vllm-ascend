@@ -60,8 +60,6 @@ from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
 
 def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.spec_tree = None
-    runner._fuse_tree_slots = False
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
@@ -1860,12 +1858,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         ) as create_kvpp,
     ):
         runner.initialize_kv_cache(kv_cache_config)
-        query_kwargs: dict[str, Any] = {
-            "decode_query_lens": {1: 8, 16: 2},
-            "lora_capture_cases": [0, 1],
-            "varlen_decode": False,
-            "ubatch_runner": object(),
-        }
+        query_kwargs: dict[str, Any] = {"decode_query_lens": {1: 8}}
         seen["factory"](runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, **query_kwargs)
 
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
@@ -1876,9 +1869,7 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     assert seen["cfg"] == kv_cache_config
     assert seen["cfg"] is not kv_cache_config
     assert vllm_model_runner.ModelCudaGraphManager is original
-    acl_cls.assert_called_once_with(
-        runner.vllm_config, torch.device("cpu"), CUDAGraphMode.FULL, model_runner=runner, **query_kwargs
-    )
+    acl_cls.assert_called_once()
     create_kvpp.assert_called_once()
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
@@ -3767,136 +3758,3 @@ def test_supports_v2_triton_warmup():
             assert runner.supports_v2_triton_warmup() is expected, (
                 f"lmhead_tp={lmhead_tp} finegrained_graph={finegrained_graph}"
             )
-
-
-def test_glm_commit_keeps_sparse_and_indexer_roles_in_mixed_group():
-    from types import SimpleNamespace as NS
-
-    from vllm.v1.kv_cache_interface import KVCacheGroup, MLAAttentionSpec, SparseCacheRole
-
-    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
-    from vllm_ascend.worker.v2.tree_spec_manager import _build_kv_tables, _glm_commit_layers
-
-    kw = dict(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn)
-    specs = {
-        "target": MLAAttentionSpec(**kw, cache_role=SparseCacheRole.SPARSE),
-        "li": AscendSFAIndexerCacheSpec(**kw, cache_role=SparseCacheRole.INDEXER, cache_sparse_li_c8=True),
-        "draft": MLAAttentionSpec(**kw),
-        "compressed": MLAAttentionSpec(**kw, tokens_per_state=4),
-    }
-    group = KVCacheGroup(kv_cache_specs=specs, manager_config=MagicMock(), block_size=128)
-    assert _glm_commit_layers(group, {"draft"}) == {"target": False, "li": True}
-    # Both target bindings point at this group's logical pages; the
-    # indexer alone has 256 additional physical scratch pages.
-    latent = torch.empty(4, 128, 1, 656, dtype=torch.uint8)
-    keys = torch.empty(260, 128, 1, 128, dtype=torch.float8_e4m3fn)
-    scales = torch.empty(260, 128, 1, 1, dtype=torch.float32)
-    context = {
-        "target": NS(kv_cache=(latent, torch.empty(4, 128, 1, 0))),
-        "li": NS(kv_cache=(keys, scales)),
-    }
-    cfg = NS(
-        additional_config={"tree_spec_config": {"budget": 15, "candidate_size": 16, "draft_lm_head": "head"}},
-        model_config=NS(hf_text_config=NS(num_hidden_layers=1, indexer_types=["full"])),
-    )
-    runner = NS(
-        vllm_config=cfg,
-        compilation_config=NS(static_forward_context=context),
-        kv_cache_config=NS(kv_cache_groups=[group]),
-        speculator=NS(draft_attn_layer_names={"draft"}),
-        block_tables=NS(block_tables=[NS(gpu=torch.ones((8, 128), dtype=torch.int32))], block_sizes=[128]),
-        kernel_block_sizes=[128],
-    )
-    tables = _build_kv_tables(runner)
-    assert tables["layers"] == 3 and tables["max_row"] == 164
-    assert tables["bases"].tolist() == [x.data_ptr() for x in (latent, keys, scales)]
-    assert tables["group"].tolist() == [0, 0, 0]
-    assert tables["widths"].tolist() == [164, 32, 1]
-    assert tables["capacity"].tolist() == [4, 260, 260]
-
-
-def test_tree_precomputed_slots_survive_rope_remapping():
-    runner = _make_runner()
-    slots = torch.tensor([[127, 896, 897]], dtype=torch.int32)
-    batch = SimpleNamespace(
-        positions=torch.tensor([127, 128, 129]),
-        idx_mapping=torch.tensor([1]),
-        num_reqs_after_padding=1,
-        tree_slot_mappings=slots,
-    )
-    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=torch.tensor([0, 127])))
-    tables = (torch.tensor([[0, 7]]),)
-    runner.block_tables = SimpleNamespace(gather_block_tables=Mock(return_value=tables))
-
-    def apply(batch, dummy_run):
-        batch.positions[2] = batch.positions[1]
-
-    runner.spec_tree = SimpleNamespace(apply=apply)
-    with patch("vllm_ascend.worker.v2.model_runner.update_cos_sin") as rope:
-        gathered, mapped = runner.prepare_attn(batch)
-    assert gathered is tables and mapped is slots
-    assert mapped.tolist() == [[127, 896, 897]]
-    assert rope.call_args.args[0].tolist() == [127, 128, 128]
-    runner.block_tables.gather_block_tables.assert_called_once_with(
-        batch.idx_mapping, num_reqs_padded=1, num_computed_tokens=runner.req_states.num_computed_tokens.gpu
-    )
-
-
-@pytest.mark.parametrize("sparse", [False, True])
-def test_tree_resets_parents_only_for_readmitted_slots(sparse):
-    from vllm_ascend.worker.v2.model_states.tree_dsa import AscendTreeDSAModelState
-    from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendMegaTreeSpeculator
-
-    runner = _make_dump_runner()
-    runner.device = torch.device("cpu")
-    runner.sampler = Mock()
-    if sparse:
-        runner.model_state = AscendTreeDSAModelState.__new__(AscendTreeDSAModelState)
-    runner.speculator = AscendMegaTreeSpeculator.__new__(AscendMegaTreeSpeculator)
-    parents = torch.tensor([[-1, 0, 0, 1], [-1, 0, 0, 2]], dtype=torch.int32)
-    runner.speculator.spec_tree_parents = parents
-    runner.speculator.target_input_buffers = runner.input_buffers
-    with patch.object(GPUModelRunner, "load_model"):
-        runner.load_model()
-    assert (runner.spec_tree.visibility is not None) is sparse
-    if sparse:
-        step = SimpleNamespace()
-        with runner._tree_sampling(step):
-            assert runner.model_state.tree_commit._step is step
-        assert runner.model_state.tree_commit._step is None
-    else:
-        assert runner._tree_sampling is None
-    runner.speculator.add_request(1, SimpleNamespace(req_id="resumed"))
-    assert parents.tolist() == [[-1, 0, 0, 1], [-1, 0, 1, 2]]
-
-
-@pytest.mark.parametrize("additional_config", [{}, {"dflash2_draft_lm_head": "head.safetensors"}])
-def test_linear_dflash2_keeps_target_logits_and_upstream_sampling(additional_config):
-    runner = _make_dump_runner()
-    runner.device = torch.device("cpu")
-    runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.vllm_config = SimpleNamespace(
-        additional_config=additional_config,
-        speculative_config=SimpleNamespace(method="dflash", draft_sample_method="greedy"),
-    )
-    runner.speculator = SimpleNamespace()
-    runner.spec_tree = None
-    processor = SimpleNamespace(max_gather_rows=None)
-    runner.model.logits_processor = processor
-    with patch.object(GPUModelRunner, "load_model"):
-        runner.load_model()
-    assert runner._tree_sampling is None
-    assert runner.model.logits_processor is processor
-    assert processor.max_gather_rows is None
-    batch = SimpleNamespace(positions=torch.arange(4))
-    with (
-        patch.object(GPUModelRunner, "prepare_attn") as prepare,
-        patch.object(GPUModelRunner, "sample") as sample,
-        patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=False),
-        patch("vllm_ascend.worker.v2.model_runner.update_cos_sin") as update_rope,
-    ):
-        assert runner.prepare_attn(batch) is prepare.return_value
-        assert runner.sample(batch, batch, None) is sample.return_value
-        prepare.assert_called_once()
-        sample.assert_called_once()
-        update_rope.assert_called_once_with(batch.positions)

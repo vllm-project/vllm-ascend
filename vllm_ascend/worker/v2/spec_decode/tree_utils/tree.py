@@ -8,7 +8,7 @@ from vllm.triton_utils import tl, triton
 
 # TODO(vllm-project/vllm#71940): [PATCH] Drop this kernel when SpecTreeInputs.apply works on Triton Ascend.
 @triton.jit
-def _apply_parents(src, dst, mapping, qsl, cu, positions, visibility, slots: tl.constexpr, block: tl.constexpr):
+def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, block: tl.constexpr):
     row = tl.program_id(0)
     node = tl.arange(0, block)
     count = tl.load(cu + row + 1) - tl.load(cu + row)
@@ -23,59 +23,27 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, visibility, slots: tl.
     # Walk the parent chain in registers. Parents must precede their children.
     cur = tl.where(valid, node, 0)
     depth = tl.zeros((block,), tl.int32)
-    if visibility is not None:
-        ancestors = tl.zeros((block,), tl.int32)
-        if slots > 32:
-            ancestors_hi = tl.zeros((block,), tl.int32)
     for _ in tl.range(0, count - 1):
-        if visibility is not None:
-            # Bit zero denotes the implicit root. Only the non-root square is stored.
-            if slots > 32:
-                # Each vector shift stays in [0, 31], including the high word's sign bit.
-                bit = 1 << (cur & 31)
-                ancestors |= tl.where(cur < 32, bit, 0)
-                ancestors_hi |= tl.where(cur >= 32, bit, 0)
-            else:
-                ancestors |= 1 << cur
         depth += (cur > 0).to(tl.int32)
         cur = tl.maximum(tl.gather(parent, cur, 0), 0)
-    if visibility is not None:
-        col = tl.arange(0, block)
-        if slots > 32:
-            word = tl.where(col[None, :] < 32, ancestors[:, None], ancestors_hi[:, None])
-            visible = (word >> (col[None, :] & 31)) & 1
-        else:
-            visible = (ancestors[:, None] >> col[None, :]) & 1
-        offsets = (row * (slots - 1) + node[:, None] - 1) * (slots - 1) + col[None, :] - 1
-        mask = (node[:, None] > 0) & (node[:, None] < slots) & (col[None, :] > 0) & (col[None, :] < slots)
-        tl.store(visibility + offsets, visible, mask)
     pos = positions + end - count + node
     tl.store(pos, tl.load(pos, valid, other=0) + depth - node, valid)
 
 
 # TODO(vllm-project/vllm#71940): [PATCH] Replace this adapter with SpecTreeInputs once its kernel works on Ascend.
 class AscendSpecTreeInputs:
-    def __init__(self, parents_by_req, input_buffers, *, track_visibility: bool = False):
+    def __init__(self, parents_by_req, input_buffers):
         self.parents_by_req = parents_by_req
         rows, slots = parents_by_req.shape
         self.chain = torch.arange(-1, slots - 1, dtype=torch.int32, device=parents_by_req.device).repeat(rows, 1)
         self.parents = self.chain.clone()
-        self.visibility = None
-        if track_visibility:
-            if slots > 64:
-                raise ValueError("Branch visibility requires at most 64 nodes including the root")
-            self.visibility = torch.zeros((rows, slots - 1, slots - 1), dtype=torch.bool, device=parents_by_req.device)
         # TODO(vllm-project/vllm#71940): [PATCH] Drop this assignment when SpecTreeInputs supplies the capture chain.
         input_buffers.spec_tree_chain = self.chain
 
     def apply(self, input_batch, dummy_run):
         """Called only after linear positions have been consumed by slot mapping."""
         n = input_batch.num_reqs
-        if self.visibility is not None:
-            input_batch.spec_tree_visibility = self.visibility[:n]
         if dummy_run or not input_batch.num_draft_tokens:
-            if self.visibility is not None:
-                self.visibility[:n].zero_()
             input_batch.spec_tree_parents = self.chain[: input_batch.num_reqs_after_padding]
             return
         slots = self.parents.shape[1]
@@ -86,7 +54,6 @@ class AscendSpecTreeInputs:
             input_batch.query_start_loc,
             input_batch.cu_num_logits,
             input_batch.positions,
-            self.visibility.view(torch.int8) if self.visibility is not None else None,
             slots,
             triton.next_power_of_2(slots),
         )

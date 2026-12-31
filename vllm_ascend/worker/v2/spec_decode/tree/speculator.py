@@ -16,11 +16,10 @@ from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
 
 
-class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
-    """Share the DFlash2 proposal and parent buffers across tree backends."""
+class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
+    """DFlash2 with the MegaTree head and vLLM tree state hooks."""
 
     _speculator_name = "DFlash2Tree"
-    _compacts_inputs_on_commit = False
     draft_tokens: torch.Tensor
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -46,7 +45,7 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         # Reset the previous occupant's parents together with the draft IDs.
-        chain = getattr(self.target_input_buffers, "spec_tree_chain", None)
+        chain = self.target_input_buffers.spec_tree_chain
         assert chain is not None
         self.spec_tree_parents[req_index].copy_(chain[req_index])
 
@@ -83,12 +82,9 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        if self._compacts_inputs_on_commit:
-            # The fused commit uses the fixed target budget, which may exceed the draft depth.
-            if num_speculative_tokens not in (None, 0, self._parents.shape[1] - 1):
-                raise ValueError("Tree speculation requires a fixed target node budget")
-        elif not dummy_run and (path := self.model_state.tree.path) is not None:
-            # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
+        # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
+        path = None if dummy_run else self.model_state.tree.path
+        if path is not None:
             compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)
         tokens = super().propose(
             input_batch,
@@ -151,9 +147,3 @@ class AscendMegaTreeSpeculator(AscendDFlashSpeculator):
             self._parents[:num_reqs],
             self.draft_tokens[:num_reqs],
         )
-
-
-# Keep DFlash2Speculator ahead of the Ascend adapter in the MRO. It owns
-# the hybrid path's model initialization and proposal setup.
-class AscendDFlash2TreeSpeculator(AscendMegaTreeSpeculator, DFlash2Speculator, AscendDFlashSpeculator):
-    """MegaTree on the hybrid model, retaining DFlash2's upstream hooks."""

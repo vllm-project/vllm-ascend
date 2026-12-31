@@ -65,16 +65,16 @@ def load_target_vocab_shard(
     target_model_path: Path | str,
     weight_names: tuple[str, ...],
     rotation: torch.Tensor | None,
+    *,
+    standalone: bool = False,
 ) -> None:
     """Load this rank's vocabulary rows, undoing the target rotation if needed."""
-    path = Path(target_model_path)
-    standalone = path.is_file()
     if standalone:
         if weight_names != TARGET_LM_HEAD_WEIGHT_NAMES or rotation is not None:
             raise ValueError("A standalone draft head must be used in the unrotated basis")
-        shard_path, weight_name = path, "lm_head.weight"
+        shard_path, weight_name = Path(target_model_path), "lm_head.weight"
     else:
-        shard_path, weight_name = _find_safetensors_weight(path, weight_names)
+        shard_path, weight_name = _find_safetensors_weight(Path(target_model_path), weight_names)
     weight = layer.weight
     indices = getattr(layer, "shard_indices", None)
     rows = (
@@ -104,7 +104,10 @@ def create_and_load_vocab_layer(layer_cls, names, model_config, weight, rotation
     target = model_config.hf_text_config
     with torch.device(weight.device):
         layer = layer_cls(target.vocab_size, target.hidden_size, params_dtype=weight.dtype, prefix=prefix)
-    load_target_vocab_shard(layer, source_path or model_config.model, names, rotation)
+    if source_path is None:
+        load_target_vocab_shard(layer, model_config.model, names, rotation)
+    else:
+        load_target_vocab_shard(layer, source_path, names, rotation, standalone=True)
     layer.quant_method.process_weights_after_loading(layer)
     return layer
 

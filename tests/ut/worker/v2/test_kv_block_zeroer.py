@@ -10,8 +10,6 @@ import pytest
 import torch
 
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
-from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import utils as v2_utils
 from vllm_ascend.worker.v2.attn_utils import _reshape_combined_mla_kv_cache
@@ -148,32 +146,6 @@ def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_
     assert torch.all(topk_key == 7)
     assert torch.all(topk_value == 7)
     assert len(zeroer._zeroers) == (2 if keep_device_kv else 1)
-
-
-def test_tree_private_pages_are_hidden_from_zeroer_only(zeroer_factory):
-    cls, parent = zeroer_factory
-    tree = TreeSpecConfig(budget=15, candidate_size=16, draft_lm_head="head")
-    scratch = tree.indexer_scratch_blocks(8)
-    assert scratch == 256 and tree.indexer_scratch_blocks(1) == 32
-    group = _group(["li"])
-    group.kv_cache_spec = MagicMock(spec=AscendSFAIndexerCacheSpec)
-    blocks = 3785
-    components = tuple(torch.ones(blocks + scratch, 1, 1, 4, dtype=d) for d in (torch.int8, torch.float32))
-    mla = torch.ones(blocks, 1, 1, 4)
-    context = {"li": SimpleNamespace(kv_cache=components), "mla": SimpleNamespace(kv_cache=mla)}
-    cls(torch.device("cpu"), [group, _group(["mla"])], [128], context, blocks, indexer_scratch_blocks=scratch)
-    contexts = [call.kwargs["static_forward_context"] for call in parent.call_args_list]
-    assert len(contexts) == 2 and contexts[0]["mla"].kv_cache is mla
-    assert context["li"].kv_cache is components
-    for ctx, full in zip(contexts, components, strict=True):
-        view = ctx["li"].kv_cache
-        assert view.shape[0] == blocks and full.shape[0] == blocks + scratch
-        assert view.data_ptr() == full.data_ptr()
-        view.zero_()
-        assert not full[:blocks].any() and full[blocks:].all()
-
-    with pytest.raises(ValueError, match="private indexer blocks"):
-        cls(torch.device("cpu"), [group], [128], context, blocks, indexer_scratch_blocks=scratch - 1)
 
 
 def _group(names):

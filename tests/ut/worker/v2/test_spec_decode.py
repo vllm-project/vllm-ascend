@@ -381,21 +381,6 @@ def test_init_speculator_main_native_dflash_dispatch(monkeypatch):
     ctor.assert_called_once_with(config, device)
 
 
-@pytest.mark.parametrize(
-    ("tree_config", "module", "name"),
-    [
-        ({"budget": 32}, "speculator", "AscendDFlash2TreeSpeculator"),
-        ({"budget": 15, "draft_lm_head": "head.safetensors"}, "glm_speculator", "AscendGlmDFlash2TreeSpeculator"),
-    ],
-)
-def test_init_speculator_dispatches_dflash2_tree_layout(monkeypatch, tree_config, module, name):
-    config = _make_config("dflash", "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator")
-    config.additional_config = {"tree_spec_config": tree_config}
-    constructor = _mock_speculator_module(monkeypatch, f"vllm_ascend.worker.v2.spec_decode.tree.{module}", name)
-    device = torch.device("cpu")
-    assert init_speculator(config, device) is constructor.return_value
-
-
 @pytest.fixture
 def custom_speculators(monkeypatch):
     base_mod: Any = ModuleType("vllm.v1.worker.gpu.spec_decode.speculator")

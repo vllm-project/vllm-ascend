@@ -18,7 +18,7 @@
 #
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
 
 import numpy as np
 import torch
@@ -29,9 +29,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import vllm_version_is
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 
 class _MambaPrefillCheckpointFields(TypedDict, total=False):
@@ -106,10 +103,6 @@ class AscendInputBatch(InputBatch):
     # TODO(vllm-project/vllm#71940): [PATCH] Inherit both tree fields from InputBatch once available.
     spec_tree_parents: torch.Tensor | None = None
     spec_tree_path: torch.Tensor | None = None
-    spec_tree_visibility: torch.Tensor | None = None
-    # Set only when input preparation wrote this batch's physical KV slots.
-    tree_slot_mappings: torch.Tensor | None = None
-    tree_target_graph_desc: "BatchExecutionDescriptor | None" = None
 
     @classmethod
     def make_dummy(

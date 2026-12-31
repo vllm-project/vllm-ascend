@@ -9,6 +9,7 @@ from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config
 from vllm_ascend.utils import is_rot_weight_used
 
 
@@ -77,6 +78,15 @@ class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # EPLB maps and expert weights must describe the same local layers.
             self.num_moe_layers = len(self.moe_layers)
+        if get_glm_tree_spec_config(vllm_config) is not None:
+            # Only tree instances override the runner's default state selection.
+            self.get_model_state_cls = self._tree_model_state_cls
+
+    @staticmethod
+    def _tree_model_state_cls():
+        from vllm_ascend.worker.v2.model_states.glm_moe_dsa import AscendTreeDSAModelState
+
+        return AscendTreeDSAModelState
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = WeightsMapper(orig_to_new_prefix={"rot.": None})

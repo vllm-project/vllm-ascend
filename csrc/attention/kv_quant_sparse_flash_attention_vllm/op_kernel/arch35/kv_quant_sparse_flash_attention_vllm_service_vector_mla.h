@@ -43,20 +43,8 @@ using namespace matmul;
 
 namespace BaseApi {
 
-// The ordinary vector service must not construct a tree scratch buffer.
-template <QSFATemplateMode Mode>
-struct TreeKvStaging {};
-
-constexpr auto TREE_KV_MODE = static_cast<QSFATemplateMode>(QSFA_TREE_V_TEMPLATE);
-
-template <>
-struct TreeKvStaging<TREE_KV_MODE> {
-    uint32_t orderedHistory = 0;
-    TBuf<> historyMismatch;
-};
-
 TEMPLATES_DEF
-class QSFAVectorService : private TreeKvStaging<TEMPLATE_MODE> {
+class QSFAVectorService {
 public:
     // BUFFER的字节数
     static constexpr uint32_t BUFFER_SIZE_BYTE_32B = 32;
@@ -67,11 +55,6 @@ public:
     static constexpr uint32_t dVTemplateType = 512;
     static constexpr uint32_t qsfaDTemplateAlign64 = Align64Func(dVTemplateType);
     static constexpr uint32_t dVTemplateTypeInput = NO_ROPE ? 544 : 672;
-    static constexpr bool treePack32 = TEMPLATE_MODE == TREE_KV_MODE &&
-        isPa && !IS_VEC_S2PHYADDR && !IS_SPLIT_G && !NO_ROPE &&
-        LAYOUT_T == QSFA_LAYOUT::TND && IsSameType<Q_T, bfloat16_t>::value &&
-        IsSameType<KV_T, fp8_e4m3fn_t>::value;
-    static constexpr uint32_t kvBatchRows = treePack32 ? 32 : 16;
     static constexpr float R0 = 1.0f;
     static constexpr uint64_t SYNC_SINKS_BUF_FLAG = 6;
 
@@ -140,9 +123,6 @@ private:
         const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CalSparseCalSize(const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline int64_t GetkeyOffset(int64_t s2Idx, const RunInfo &runInfo, ConstInfo &constInfo);
-    __aicore__ inline uint32_t CheckOrderedHistory(int64_t row, const RunInfo &info);
-    __aicore__ inline bool CopyHistory32(LocalTensor<KV_T> dst, int64_t first,
-                                        const RunInfo &info, ConstInfo &ci);
     __aicore__ inline void GetRealCmpS2Idx(int64_t &token0Idx, int64_t &token1Idx, int64_t s2IdxInBase,
         int64_t topkBS1Idx, int64_t s2LoopOffset, const RunInfo &runInfo, ConstInfo &constInfo);
     __aicore__ inline void CopyInKvNotSparse(LocalTensor<KV_T> kvMergUb, int64_t v0Loop, int64_t dealRow,
@@ -294,69 +274,6 @@ QSFAVectorService<TEMPLATE_ARGS>::CopyInSingleKv(LocalTensor<KV_T> kvInUb, int64
     DataCopyPad(kvInUb[startRow * dVTemplateTypeInput], keyGm[keyOffset], intriParams, padParams);
 }
 
-// This reduction is exact, including a mismatch strictly inside a span.
-// The upper bound excludes the last 16 slots; a W16 path can differ there.
-__simd_vf__ inline void CheckHistoryVF(__ubuf__ int32_t *slots, __ubuf__ uint32_t *mismatch, uint16_t blocks)
-{
-    MicroAPI::RegTensor<int32_t> actual, position;
-    MicroAPI::RegTensor<uint32_t> flags, delta, reduced;
-    auto all = MicroAPI::CreateMask<uint32_t, MicroAPI::MaskPattern::ALL>();
-    MicroAPI::Duplicate<uint32_t>(flags, 0U);
-    for (uint16_t i = 0; i < blocks; ++i) {
-        MicroAPI::LoadAlign<int32_t>(actual, slots + i * 64);
-        MicroAPI::Arange(position, static_cast<int32_t>(i * 64));
-        MicroAPI::Xor(delta, (MicroAPI::RegTensor<uint32_t> &)actual,
-                      (MicroAPI::RegTensor<uint32_t> &)position, all);
-        MicroAPI::Or(flags, flags, delta, all);
-    }
-    MicroAPI::Reduce<MicroAPI::ReduceType::MAX, uint32_t, uint32_t, MicroAPI::MaskMergeMode::ZEROING>(
-        reduced, flags, all);
-    MicroAPI::StoreAlign<uint32_t, MicroAPI::StoreDist::DIST_FIRST_ELEMENT_B32>(mismatch, reduced, all);
-}
-
-TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_ARGS>::CheckOrderedHistory(
-    int64_t row, const RunInfo &info)
-{
-    if (info.s2StartIdx != 0 || info.s2EndIdx < 144 || info.s2EndIdx > 2048 ||
-        SparseIndicesGm.GetValue(row) != 0) {
-        return 0;
-    }
-    const uint32_t count = (info.s2EndIdx - 16) / 64 * 64;
-    // The first slot of the next tile is not part of this test. Use the
-    // existing 32-record input queue, then release it before issuing KV DMA.
-    auto raw = stage0InQue.AllocTensor<KV_T>();
-    DataCopy(raw.template ReinterpretCast<int32_t>(), SparseIndicesGm[row], count);
-    stage0InQue.EnQue(raw);
-    raw = stage0InQue.DeQue<KV_T>();
-    LocalTensor<uint32_t> mismatch = this->historyMismatch.template Get<uint32_t>();
-    CheckHistoryVF((__ubuf__ int32_t *)raw.GetPhyAddr(), (__ubuf__ uint32_t *)mismatch.GetPhyAddr(), count / 64);
-    stage0InQue.FreeTensor(raw);
-    event_t done = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
-    SetFlag<HardEvent::V_S>(done);
-    WaitFlag<HardEvent::V_S>(done);
-    return mismatch.GetValue(0) == 0 ? count : 0;
-}
-
-TEMPLATES_DEF_NO_DEFAULT __aicore__ inline bool QSFAVectorService<TEMPLATE_ARGS>::CopyHistory32(
-    LocalTensor<KV_T> dst, int64_t first, const RunInfo &info, ConstInfo &ci)
-{
-    if (first + 32 > this->orderedHistory || (first & 127) > 96) {
-        return false;
-    }
-    const int64_t offset = GetkeyOffset(first, info, ci);
-    if (offset < 0) {
-        return false;
-    }
-    DataCopyExtParams params{32, 656, 0, 0, 0};
-    DataCopyPadExtParams<KV_T> pad;
-    pad.isPad = true;
-    pad.leftPadding = 0;
-    pad.rightPadding = 16;
-    pad.paddingValue = 0;
-    DataCopyPad(dst, keyGm[offset], params, pad);
-    return true;
-}
-
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline uint32_t QSFAVectorService<TEMPLATE_ARGS>::CopyInKvHoisted(
     LocalTensor<KV_T> kvInUb, int64_t startRow, int64_t token0Idx, int64_t token1Idx, const RunInfo& info,
     ConstInfo& ci, DataCopyExtParams& params, const DataCopyPadExtParams<int8_t>& padding)
@@ -454,7 +371,7 @@ static constexpr MicroAPI::CastTrait castTraitint8_1 = {MicroAPI::RegLayout::ZER
 static constexpr MicroAPI::CastTrait castTraithalf_1 = {MicroAPI::RegLayout::ZERO, MicroAPI::SatMode::UNKNOWN,
                                                         MicroAPI::MaskMergeMode::ZEROING, RoundMode::UNKNOWN};
 
-template <typename Q_T, typename KV_T, uint32_t packedRowStride, uint32_t nzPitch = 17>
+template <typename Q_T, typename KV_T, uint32_t packedRowStride>
 __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T* ubDstAddr, // output first
     __ubuf__ float* ubScaleSrcAddr, uint32_t dealRowCount)
 {
@@ -480,7 +397,7 @@ __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T
     MicroAPI::MaskReg kvRopeTypeMaskAll = MicroAPI::CreateMask<Q_T, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg int8MaskAll = MicroAPI::CreateMask<half, MicroAPI::MaskPattern::ALL>();
     MicroAPI::MaskReg fp32MaskAll = MicroAPI::CreateMask<float, MicroAPI::MaskPattern::ALL>();
-    constexpr uint32_t blockStride = nzPitch; // One extra row keeps adjacent NZ planes on different banks.
+    uint32_t blockStride = 17; // +1 to solve bank conflict
     uint32_t repeatStride = 1;
     const uint32_t nopeDim = 512;  // 448->512 64
     const uint32_t kvNumPerLoop = 128;
@@ -526,21 +443,6 @@ __simd_vf__ void AntiquantVFImplFp8D448(__ubuf__ int8_t* ubSrcAddr, __ubuf__ Q_T
                 ubDstAddrTmp, vCastResPack0, blockStride, repeatStride, kvRopeTypeMaskAll);
         }
     }
-    if constexpr (nzPitch == 33) {
-        // The 64 BF16 RoPE columns are already in their final precision.
-        // Read exactly 128 bytes (including the last record) and pack the
-        // even lanes, without a second VF dispatch or a temporary row.
-        MicroAPI::RegTensor<uint16_t> expanded, compact, unused;
-        auto lanes = MicroAPI::CreateMask<uint16_t, MicroAPI::MaskPattern::VL64>();
-        __ubuf__ uint16_t *ropeDst = (__ubuf__ uint16_t *)(ubDstAddr + nopeDim * nzPitch);
-        for (uint16_t r = 0; r < static_cast<uint16_t>(dealRowCount); ++r) {
-            __ubuf__ uint16_t *ropeSrc = (__ubuf__ uint16_t *)(ubSrcAddr + r * packedRowStride + 512);
-            MicroAPI::LoadAlign<uint16_t, MicroAPI::LoadDist::DIST_UNPACK_B16>(expanded, ropeSrc);
-            MicroAPI::DeInterleave(compact, unused, expanded, expanded);
-            MicroAPI::StoreAlign<uint16_t, MicroAPI::DataCopyMode::DATA_BLOCK_COPY,
-                MicroAPI::PostLiteral::POST_MODE_UPDATE>(ropeDst, compact, nzPitch, 1, lanes);
-        }
-    }
 }
 
 template <typename Q_T, typename KV_T, bool NO_ROPE>
@@ -558,12 +460,6 @@ __aicore__ inline void AntiquantVFFp8D448(LocalTensor<Q_T>& outputUb, LocalTenso
 TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::DequantKv(LocalTensor<Q_T> antiKvTensorAsB16,
     LocalTensor<KV_T> srcTensor, int64_t dealRow, ConstInfo &constInfo)
 {
-    if constexpr (treePack32) {
-        __ubuf__ int8_t *input = (__ubuf__ int8_t *)srcTensor.GetPhyAddr();
-        __ubuf__ Q_T *output = (__ubuf__ Q_T *)antiKvTensorAsB16.GetPhyAddr();
-        AntiquantVFImplFp8D448<Q_T, KV_T, 672, kvBatchRows + 1>(input, output, (__ubuf__ float *)(input + 640), dealRow);
-        return;
-    }
     // External rows contain NoPE, optional RoPE, then four FP32 scales.
     AntiquantVFFp8D448<Q_T, KV_T, NO_ROPE>(antiKvTensorAsB16, srcTensor, dealRow);
 
@@ -594,7 +490,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2L1(
     DataCopyParams dataCopyParams;
     dataCopyParams.blockCount = (NO_ROPE ? 512 : 576) / blockElementNum;
     dataCopyParams.blockLen = dealRow;
-    dataCopyParams.srcGap = kvBatchRows + 1 - dealRow;
+    dataCopyParams.srcGap = blockElementNum + 1 - dealRow;
     dataCopyParams.dstGap = Align16Func(runInfo.s2RealSize) - dealRow;
 
     LocalTensor<Q_T> dst = outputL1.GetTensor<Q_T>();
@@ -611,7 +507,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::CopyOutKvUb2Gm(
     DataCopyParams dataCopyParams;
     dataCopyParams.blockCount = (NO_ROPE ? 512 : 576) / blockElementNum;
     dataCopyParams.blockLen = dealRow;
-    dataCopyParams.srcGap = kvBatchRows + 1 - dealRow;
+    dataCopyParams.srcGap = blockElementNum + 1 - dealRow;
     dataCopyParams.dstGap = Align16Func(runInfo.s2RealSize) - dealRow;
     DataCopy(v0ResGmTensor[s2StartIdx * blockElementNum], antiKvTensorAsB16, dataCopyParams);
 }
@@ -704,12 +600,7 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
                      qsfaRunInfo.s1oIdx * qsfaConstInfo.sparseBlockCount; // B, S1, N2(1), K
     }
     int64_t s2LoopOffset = qsfaRunInfo.s2LoopCount * qsfaConstInfo.s2BaseSize;
-    int64_t maxDealRow = Min(static_cast<int64_t>(kvBatchRows), qsfaSparseCalSize);
-    if constexpr (treePack32) {
-        if (qsfaRunInfo.s2LoopCount == 0) {
-            this->orderedHistory = CheckOrderedHistory(topkBS1Idx, qsfaRunInfo);
-        }
-    }
+    int64_t maxDealRow = Min(16, qsfaSparseCalSize);
     DataCopyExtParams kvParams{1, NO_ROPE ? 528U : 656U, 0, 0, 0};
     DataCopyPadExtParams<int8_t> kvPadding{true, 0, 16, 0};
 
@@ -718,13 +609,6 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessSparseKv(
         int64_t dealRow = 0;
         // 1、copy kv in, gm ->ub
         LocalTensor<KV_T> kvInUb = stage0InQue.AllocTensor<KV_T>();
-        if constexpr (treePack32) {
-            if (s2 + 32 <= sparseS2End &&
-                CopyHistory32(kvInUb, s2LoopOffset + s2, qsfaRunInfo, qsfaConstInfo)) {
-                dealRow = 32;
-                s2 += 32;
-            }
-        }
         while (dealRow < maxDealRow && s2 < sparseS2End) { // 拷贝满16行或者遇到-1
             if constexpr (IS_VEC_S2PHYADDR) {
                 GetRealS2Addr(token0Idx, token1Idx, s2, topkBS1Idx, s2LoopOffset, qsfaRunInfo, qsfaConstInfo);
@@ -1079,18 +963,13 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::InitLocalBuffer(TPipe *
     SoftmaxInitBuffer();
 
     tPipe->InitBuffer(commonTBuf, 512); // commonTBuf内存申请512B
-    // G=8, one TND query per Cube task. Each AIV updates exactly four
-    // vectors, leaving the capacity for two 32-record staging buffers.
-    // Including both MM result buffers, the FP8 branch uses 244512 B of UB.
-    if constexpr (treePack32) {
-        tPipe->InitBuffer(this->historyMismatch, BUFFER_SIZE_BYTE_32B);
-    }
-    tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * kvBatchRows * sizeof(KV_T));
-    tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (kvBatchRows + 1) * sizeof(Q_T));
+    tPipe->InitBuffer(stage0InQue, 2, dVTemplateTypeInput * 16 * sizeof(KV_T)); // V0阶段每次处理16个seq, 开2 buffer
+    // The dequantized NZ output contains only the effective QK columns.
+    tPipe->InitBuffer(stage0OutQue, 2, (NO_ROPE ? 512 : 576) * (16 + 1) * sizeof(Q_T));
 
     tPipe->InitBuffer(stage1OutQue[0], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
     tPipe->InitBuffer(stage1OutQue[1], 1, vec1Srcstride * s2BaseSize * sizeof(Q_T));
-    tPipe->InitBuffer(stage2OutBuf, (treePack32 ? 4 : s1BaseSize / CV_RATIO) * qsfaDTemplateAlign64 * sizeof(T));
+    tPipe->InitBuffer(stage2OutBuf, (s1BaseSize / CV_RATIO) * qsfaDTemplateAlign64 * sizeof(T));
 
     mte3ToVId[0] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();
     mte3ToVId[1] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>();

@@ -20,6 +20,7 @@ from vllm_ascend.attention.attention_v1 import (
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
+from vllm_ascend.attention.tree_attention.common_tree import get_glm_tree_spec_config
 from vllm_ascend.attention.utils import KVCacheRuntimeShapes
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
@@ -55,6 +56,9 @@ class AscendFlashAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
         vllm_config: VllmConfig,
         device: torch.device,
     ):
+        # V2 first creates draft builders with the target tree budget. CANN
+        # FlashAttn uses its own query boundaries and never dispatches FIA.
+        self._enforce_fia_limit = get_glm_tree_spec_config(vllm_config) is None
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         impl = cast(AscendFlashAttentionImpl, layers[layer_names[0]].impl)

@@ -68,6 +68,21 @@ class TreeRejectionSampler:
     ) -> SamplerOutput:
         assert num_drafts is None, "MegaTree verification does not support draft early exit"
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+        num_reqs = input_batch.num_reqs
+        parents = input_batch.spec_tree_parents
+        assert parents is not None
+        width = self.path.shape[1]
+        sampled = torch.zeros((num_reqs, width), dtype=torch.long, device=logits.device)
+        path = self.path[:num_reqs].fill_(-1)
+        num_sampled = path.new_empty(num_reqs)
+        cu = input_batch.cu_num_logits[: num_reqs + 1]
+        num_logits = cu[1:] - cu[:-1]
+        query_cu = input_batch.query_start_loc[: num_reqs + 1]
+        is_chunked = (
+            input_batch.seq_lens[:num_reqs]
+            < self.sampler.req_states.prefill_len.gpu[input_batch.idx_mapping[:num_reqs]]
+        )
+        active = ~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1])
         sampling_states = self.sampler.sampling_states
         temperatures = sampling_states.temperature.np[input_batch.idx_mapping_np]
         if np.any(temperatures != 0):
@@ -86,30 +101,6 @@ class TreeRejectionSampler:
         else:
             target_token_ids = logits.argmax(dim=-1)
 
-        return self.verify(input_batch, target_token_ids, num_nans)
-
-    def verify(
-        self,
-        input_batch: "AscendInputBatch",
-        target_token_ids: torch.Tensor,
-        num_nans: torch.Tensor | None = None,
-    ) -> SamplerOutput:
-        """Walk the same tree for gathered logits and distributed vocabulary winners."""
-        num_reqs = input_batch.num_reqs
-        parents = input_batch.spec_tree_parents
-        assert parents is not None
-        width = self.path.shape[1]
-        sampled = torch.zeros((num_reqs, width), dtype=torch.long, device=target_token_ids.device)
-        path = self.path[:num_reqs].fill_(-1)
-        num_sampled = path.new_empty(num_reqs)
-        cu = input_batch.cu_num_logits[: num_reqs + 1]
-        num_logits = cu[1:] - cu[:-1]
-        query_cu = input_batch.query_start_loc[: num_reqs + 1]
-        is_chunked = (
-            input_batch.seq_lens[:num_reqs]
-            < self.sampler.req_states.prefill_len.gpu[input_batch.idx_mapping[:num_reqs]]
-        )
-        active = ~is_chunked & (num_logits > 0) & (query_cu[1:] > query_cu[:-1])
         slots = parents.shape[1]
         _walk[(num_reqs,)](
             parents,
