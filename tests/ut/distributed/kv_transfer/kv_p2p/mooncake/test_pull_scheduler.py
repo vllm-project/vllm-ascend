@@ -673,24 +673,28 @@ def test_get_num_new_matched_tokens_records_local_prefix() -> None:
     assert request.kv_transfer_params["num_computed_tokens"] == 16
 
 
-@pytest.mark.parametrize("case", ["cancel", "timeout", "expired", "slow_prefill"])
+@pytest.mark.parametrize("case", ["cancel", "timeout", "expired", "slow_prefill", "missing_fields"])
 def test_pull_reservation_settles_once(case: str) -> None:
     scheduler = make_pull_scheduler()
     scheduler.kv_transfer_config = SimpleNamespace(is_kv_producer=False, is_kv_consumer=True)
     scheduler._timing = pull_scheduler.PullTiming("http://127.0.0.1")
-    response = Future()
+    response: Future[dict] = Future()
     scheduler._timing._post = MagicMock(return_value=response)
     try:
         request = make_request(request_id="d", kv_transfer_params={"pull_attempt": "a"})
         scheduler.on_new_request(request)
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (32, True)
-        scheduler.update_state_after_alloc(request, make_blocks(), num_external_tokens=32)
+        prefix = 16 if case == "missing_fields" else 0
+        assert scheduler.get_num_new_matched_tokens(request, prefix) == (32 - prefix, True)
+        scheduler.update_state_after_alloc(request, make_blocks(), num_external_tokens=32 - prefix)
         assert not scheduler.build_connector_meta(MagicMock()).requests
         if case == "cancel":
             scheduler.request_finished(request, ())
             assert response.cancelled()
         elif case == "timeout":
             response.set_exception(TimeoutError())
+        elif case == "missing_fields":
+            del request.kv_transfer_params["num_computed_tokens"]
+            response.set_result(dict(attempt="a", params=heartbeat_request().kv_transfer_params, elapsed=1, wait=0))
         else:
             # The 30 second lease starts after prefill, even when D waits
             # for longer than that to receive the producer's block table.
@@ -699,7 +703,8 @@ def test_pull_reservation_settles_once(case: str) -> None:
             elapsed = 41 if case == "slow_prefill" else 80
             response.set_result(dict(attempt="a", params=peer, elapsed=elapsed, wait=40))
         meta = scheduler.build_connector_meta(MagicMock())
-        if case == "slow_prefill":
+        if case in ("slow_prefill", "missing_fields"):
+            assert meta.requests["d"].num_computed_tokens == prefix
             assert meta.requests["d"].remote_block_ids == ([20, 21],)
             assert not meta.failed_pull_reservations
         else:

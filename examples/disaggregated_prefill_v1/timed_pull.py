@@ -41,8 +41,8 @@ class Attempt:
 class Timing:
     def __init__(self, policy: str):
         self.policy = policy
-        self.steps = defaultdict(lambda: deque(maxlen=32))
-        self.registration = deque(maxlen=64)
+        self.steps: defaultdict[int, deque[float]] = defaultdict(lambda: deque(maxlen=32))
+        self.registration: deque[float] = deque(maxlen=64)
         self.active: dict[str, Attempt] = {}
 
     def notice(self, item: Attempt, remaining: int, scheduled: int, batch: int) -> None:

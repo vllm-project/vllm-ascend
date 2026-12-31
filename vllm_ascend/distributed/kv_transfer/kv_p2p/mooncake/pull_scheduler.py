@@ -642,7 +642,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 # Only network transit and queueing consume the lease. Exclude
                 # the producer's work and the callback's wait using durations.
                 transit = time.monotonic() - pending.started - reply["wait"]
-                age = reply["elapsed"] - remote["pull_prefill_seconds"] + max(0, transit)
+                age = reply["elapsed"] - remote.get("pull_prefill_seconds", 0.0) + max(0, transit)
                 if (
                     reply["attempt"] != params["pull_attempt"]
                     or not 0 <= age < self._kv_lease_duration / 2
@@ -656,7 +656,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                     )
                 ):
                     raise ValueError("Invalid or expired producer handoff")
-                req.kv_transfer_params = dict(remote, num_computed_tokens=params["num_computed_tokens"])
+                # A missing local count does not imply a cache miss. Only the uncached suffix was reserved.
+                prefix = remote["remote_num_prompt_tokens"] - pending.external_tokens
+                if prefix < 0:
+                    raise ValueError("Reserved more tokens than the producer provided")
+                req.kv_transfer_params = dict(remote, num_computed_tokens=params.get("num_computed_tokens", prefix))
                 self._track_remote_lease(req)
             except Exception:
                 logger.exception("Failed to bind Mooncake Pull reservation %s", rid)
