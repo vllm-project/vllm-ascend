@@ -6,6 +6,9 @@ the tables into MemFabric BM host DRAM. Consumers join the BM group and use
 the existing NPU gather/dequantization kernel; only selected BF16 results are
 materialized in HBM. This does not remove model collectives or KV transfer.
 
+On A5, use a Unix socket for [node-local MXFP8 sharing](#node-local-mxfp8-sharing-on-a5)
+or a `host:port` endpoint for [HIXL](shared_engram_rdma.md), even on the same host.
+
 The default remains unchanged. Without an explicit shared pool, existing
 HBM and host-offload paths retain their normal behavior.
 
@@ -226,3 +229,89 @@ generation. These static shards do not provide failover.
 
 For a single owner, pass a one-element `endpoints` list. The legacy
 `endpoint` string form is still accepted.
+
+## Node-local MXFP8 sharing on A5
+
+On `main`, use a vLLM-Ascend build that includes [#24019](https://github.com/vllm-project/vllm-ascend/pull/24019).
+A CPU-only owner loads the MXFP8 Engram tables and E8M0 scales once.
+Independent DeepSeek-V4.1-Flash services on the same host map those pages
+for UVA lookup, saving one copy of the tables per additional service.
+
+- Use TP=1, PP=1 and a local DP or PCP group of size greater than one.
+- Use lazy safetensors loading and disable sleep mode and elastic EP.
+- Run the owner and workers with the same UID and software revision.
+- Mount the same checkpoint files and shared host directory (`/run/engram` in this example) at identical absolute paths in every container.
+- Allow enough memory for the tables to fit within 90% of both available host memory and remaining cgroup memory. Cached files count toward cgroup usage.
+
+### Start the owner
+
+Create a fresh private directory on a filesystem that supports Unix sockets,
+hard links and file locks. Keep the owner running while services use it.
+
+```bash
+mkdir -m 700 /run/engram/run-01 && \
+    python -m vllm_ascend.shared_engram --backend a5 \
+        --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+The owner logs `POOL_READY` when ready. In another shell, run `wait` and
+check that it exits with code 0. For slow storage, add `--wait-timeout 5400`.
+A timeout leaves the owner running.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 wait \
+    --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+### Connect the services
+
+After `wait` succeeds, start each service on separate devices and ports.
+Set a positive shutdown timeout and merge the following `engram_config`
+into each service's `--additional-config`. Use one socket and omit HIXL options.
+
+```bash
+--shutdown-timeout 120 \
+    --additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":true,"standalone_pool":{"endpoints":["/run/engram/run-01/owner.sock"]}}}'
+```
+
+| Parameter | Type | Default | Required | Range | Description |
+| --- | --- | --- | --- | --- | --- |
+| `standalone_pool.endpoints` | list of strings | None | Yes | One absolute Unix socket path, up to 107 bytes | Match the owner's `--endpoint`. |
+| `standalone_pool.timeout_seconds` | int | 30 | No | > 0 | Timeout in seconds for each worker RPC. |
+| `--wait-timeout` | int | 3600 | No | > 0 | Owner startup deadline in seconds for the `wait` command. |
+| `--shutdown-timeout` | int | 0 | Yes | > 0 | Grace period in seconds for in-flight requests. Override the vLLM default for this mode. |
+
+Workers wait up to 3600 seconds for the ready record and 1800 seconds to
+attach each layer. The CLI's `--wait-timeout` does not change these limits.
+
+### Verify worker attachment
+
+Run this command after each service starts.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 status \
+    --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+Expect `"state": "ready"` and `"stale_leases": 0`. Compare `generation` and
+`backing_inodes` with the output of `wait`. Both should stay the same as
+`active_leases` increases with each service. During a rolling restart,
+`active_leases` should decrease but remain positive while another service
+is running.
+
+### Restart or stop services
+
+Restart individual services with the same socket. Keep `owner.sock.lock`
+and `owner.sock.ready` in place. Target weights cannot be reloaded or reset
+in place. To change checkpoints, stop all services, drain the owner and
+start a new owner in a fresh directory.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 drain \
+    --model /path/to/checkpoint --endpoint /run/engram/run-01/owner.sock
+```
+
+After a worker crash, the owner needs a Linux pidfd to confirm exit and
+reclaim the lease.
+On kernels without `SO_PEERPIDFD`, the owner must see the worker PIDs.
+A stale lease without a pidfd blocks graceful drain.

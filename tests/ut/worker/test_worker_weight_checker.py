@@ -4,7 +4,7 @@
 
 The checksum/reset behavior comes from the paired vLLM's
 ``vllm.model_executor.model_loader.weight_checksum`` (PR #51350) and the worker
-methods themselves are inherited from vLLM's ``gpu_worker.Worker``; these tests
+methods delegate to vLLM's ``gpu_worker.Worker`` for ordinary weights. These tests
 pin the contract the NPU worker relies on: method presence, the rank-key
 prefix, and the checksum/reset behavior over a real model.
 """
@@ -73,6 +73,7 @@ def test_compute_weight_checksums_prefixes_keys(mock_parallel_groups):
 
 
 def test_reset_weights_zeroes_params_not_buffers(mock_parallel_groups, monkeypatch):
+    monkeypatch.setattr("vllm_ascend.worker.worker.get_ascend_config", lambda: SimpleNamespace(shared_engram=None))
     model = _TinyModel()
     worker = _make_worker(dp_rank=0)
     worker.model_runner = cast(Any, SimpleNamespace(get_model=lambda: model))

@@ -64,7 +64,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_local_uva_engram
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
     get_mc2_tokens_capacity,
@@ -362,7 +362,19 @@ class NPUModelRunner(GPUModelRunner):
         finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None, lora_manager=self.lora_manager)
         return model
 
+    def _check_engram_reload(self) -> None:
+        if is_local_uva_engram(self.ascend_config.shared_engram):
+            raise RuntimeError("Node-shared Engram cannot reload weights. Restart the owner and consumers.")
+
+    def reload_weights(self, *args, **kwargs) -> None:
+        # The parent may reload an in-checkpoint draft before validating the target.
+        self._check_engram_reload()
+        super().reload_weights(*args, **kwargs)
+
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
+        # A second full load would replace the model that owns the live UVA leases.
+        if getattr(self, "model", None) is not None:
+            self._check_engram_reload()
         expert_offload.validate_loading(self, load_dummy_weights)
         from vllm_ascend.model_executor.warmup.nz_warmup import (
             join_nz_warm_thread,
