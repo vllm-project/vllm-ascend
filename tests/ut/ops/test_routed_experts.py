@@ -557,7 +557,7 @@ def test_eplb_router_wraps_state_and_skips_fused_map(_oot_moe_config, monkeypatc
 
     table = torch.arange(8, dtype=torch.int32).reshape(1, 8)
     router.eplb_state.expert_replica_routing_table = table
-    monkeypatch.setattr(eplb_router, "use_allgather_eplb", lambda: False)
+    monkeypatch.setattr(eplb_router, "use_allgather_eplb_routing", lambda: False)
     expected = torch.tensor([[4, 6]], dtype=torch.int32)
     with patch.object(torch.ops.vllm, "ascend_eplb_map_to_physical", return_value=expected) as mapping:
         assert router._apply_eplb_mapping(ids) is expected

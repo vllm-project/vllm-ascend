@@ -8,7 +8,7 @@ from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
 
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
-from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
+from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb_routing
 
 
 class AscendEplbRouter(BaseRouter):
@@ -35,7 +35,7 @@ class AscendEplbRouter(BaseRouter):
             return topk_ids
         self._validate_eplb_state()
         routing_table = eplb_state.expert_replica_routing_table
-        if use_allgather_eplb():
+        if use_allgather_eplb_routing():
             routing_table = eplb_state.allgather_expert_replica_routing_table
         if routing_table is None:
             raise RuntimeError("Ascend EPLB expert replica routing table is not initialized.")
