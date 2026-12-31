@@ -68,5 +68,5 @@
 `qli_codes`, `qli_scales`, `qli_weights`, `compressor_state_cache`, and `rope_position_cache` match the unfused reference chain bit-for-bit (`torch.equal`), and `compressed_cache` matches within `rtol=1e-6, atol=1e-7` on FP16 scales and `<= 1` INT8 code step across `2` and `4` index query heads, small/decode and tiled (`T > 256`) batches, strided views, and padded FP8 intra-page token strides.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_c8.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_c8.py
 ```

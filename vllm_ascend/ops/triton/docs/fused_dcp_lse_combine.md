@@ -69,7 +69,7 @@ The warmup tests check that runtime and registration select the same mode.
 The multi-card test exercises the registered operator with HCCL exchange.
 
 ```bash
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_a2a.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_dcp_a2a.py
 pytest -q tests/ut/model_executor/warmup/test_kernel_warmup.py
 pytest -q tests/e2e/pull_request/ops/multicard_ops_a3/test_dcp_a2a.py
 ```

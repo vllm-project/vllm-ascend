@@ -29,7 +29,7 @@
 ## Constraints
 
 - Prefill requires `query_start_loc` and `has_initial_states`. `conv_state.shape[2]` must equal `C`, and its window (`conv_state.shape[1]`) must hold at least `L = (K - 1) * dilation` entries. The launcher checks these conditions.
-- The supported model path uses FP16 or BF16 activations and weights. FP32 output accuracy has not been validated by this nightly test.
+- The supported model path uses FP16 or BF16 activations and weights. FP32 output accuracy has not been validated by this test.
 - `conv_state` uses the SD shape `[slot, window, channel]`. Both a contiguous allocation (channel stride 1) and a transposed window-contiguous view are supported through explicit strides. `state_indices` may have a non-unit stride.
 - `PLE_BLOCK_C=512` and `PLE_NUM_WARPS=8` are fixed for every Ascend device. The exact A3 9362 compiler target from the original UB failure still requires its CI result; A3 9382 and A5 950DT have passed the operator test.
 - `C`, `BLOCK_C`, `STATE_LEN`, `DILATION`, `KERNEL_SIZE`, `NULL_STATE_ID`, and the presence of `outer_residual` are compile-time constants. Changes to those values can create another Triton variant. `num_reqs`, the request-search iteration count, and the token-map flag are marked `do_not_specialize`; token count changes the launch grid. Scalar stride values can still affect specialization. A model-level shape and recompilation count has not been collected.
@@ -50,7 +50,7 @@
 - NPU operator comparison: `test_triton_ple.py` compares the Ascend adapter with upstream PLE for FP16/BF16, prefill/decode/spec dispatch, 256- and 8192-token one-request prefill, multi-request boundaries, optional residuals, null state slots, initial-state flags, token mapping, and both contiguous and transposed SD state views. Output acceptance uses `abs(actual - golden) <= atol + rtol * abs(golden)` for at least 99% of elements, plus the dtype-specific maximum absolute error limit: FP16 `atol=rtol=2^-9`, max `0.1`; BF16 `atol=rtol=2^-6`, max `1`. State writeback is checked exactly. FP32 is not covered. The dedicated speculative operator is covered by `test_triton_ple_spec.py` (see `ple_spec.md`).
 
 ```bash
-python -m pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_triton_ple.py
+python -m pytest -q tests/e2e/pull_request/two_card/ops/triton/test_triton_ple.py
 ```
 
 The full file passed 6/6 on A3 Ascend910_9382 and A5 Ascend950DT. On Ascend 910B3, the updated SD-layout file passed 7/7 together with the 6/6 decode file and the 12/12 spec file. The PR description contains the operator timing. GPQA model accuracy, model performance, and model-level recompilation evidence are tracked separately there.

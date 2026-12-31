@@ -58,14 +58,14 @@ uses explicit per-layer page and inner strides.
 
 ## Test Cases
 
-[`test_compact_conv_state_npu.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_compact_conv_state_npu.py) compares full
+[`test_compact_conv_state_npu.py`](../../../../tests/e2e/pull_request/two_card/ops/triton/test_compact_conv_state_npu.py) compares full
 backing storage against a PyTorch slice-copy reference with zero tolerance.
 The six cases cover 127 channels and Qwen-derived channel counts
 2048/2560/5120/8192, both physical orientations, shared and per-layer channel strides, align on/off, out-of-place and
 in-place copies, null and zero-acceptance rows, and untouched page padding.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compact_conv_state_npu.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_compact_conv_state_npu.py
 ```
 
 All six cases passed bit for bit on Atlas A3 with CANN 9.3.0.P250 and Triton 3.6.0.

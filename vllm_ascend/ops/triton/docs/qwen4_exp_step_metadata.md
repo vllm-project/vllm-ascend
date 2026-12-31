@@ -25,4 +25,4 @@ Within the HiSparse indexer scope, uniform decode uses the upstream Triton build
 
 ## Test cases
 
-Run `pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_step_metadata.py` on an Ascend worker with Triton. The tests compare all QSA outputs exactly at 128/129 and 1024/1025 tokens, including strided inputs and partial tiles. Separate tests cover padding and explicit work buffers at 256/257 and 2048/2049 rows.
+Run `pytest -q tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_step_metadata.py` on an Ascend worker with Triton. The tests compare all QSA outputs exactly at 128/129 and 1024/1025 tokens, including strided inputs and partial tiles. Separate tests cover padding and explicit work buffers at 256/257 and 2048/2049 rows.

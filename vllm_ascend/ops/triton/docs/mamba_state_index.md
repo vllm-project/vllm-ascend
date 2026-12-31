@@ -77,7 +77,7 @@ number of selected rows.
 
 ## Test Cases
 
-The nightly test contains 18 cases: 16 combinations of dense/padded storage,
+The test contains 18 cases: 16 combinations of dense/padded storage,
 INT32/INT64 indices, and four state shapes, plus two invalid-layout checks.
 The shapes include `1023`, `1024`, and `1025` elements per row, and the real
 GDN state shape `[8, 128, 128]`. This covers tile boundaries, a multi-tile
@@ -92,7 +92,7 @@ validation errors are also checked.
 From the repository root, with the Ascend environment initialized:
 
 ```bash
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_state_index.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_mamba_state_index.py
 ```
 
 ## Example

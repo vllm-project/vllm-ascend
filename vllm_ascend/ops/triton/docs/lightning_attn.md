@@ -218,10 +218,10 @@ triggers a recompilation.
 
 ## Test Cases
 
-Numerical tests: `tests/e2e/pull_request/ops/singlecard_ops/triton/test_lightning_attn.py`
+Numerical tests: `tests/e2e/pull_request/two_card/ops/triton/test_lightning_attn.py`
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_lightning_attn.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_lightning_attn.py
 ```
 
 The four kernels have no individual dispatch site, so the tests reach them through the
@@ -283,9 +283,7 @@ Not covered, and why:
   internal JIT cache structure, which is unstable across versions.
 - **Backward.** The operator implements no `backward`; inference does not need one.
 - When adding cases, keep the shape grid small: `b/h/n/d/e` are all `constexpr`, so every
-  new combination costs four recompilations, and the nightly conftest skips the remaining
-  cases of a file once five of them exceed 120s — a combinatorial grid ends up "passing"
-  while its tail never runs.
+  new combination costs four recompilations.
 
 ## Change Log
 

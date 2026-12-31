@@ -80,7 +80,7 @@ Source: `vllm_ascend/ops/triton/qwen4_exp/hc.py` (public wrapper:
 - Row count is not a kernel scalar argument and only changes the launch grid.
   The principal JIT keys are tensor dtypes and alignment, row strides,
   `GROUP_DIM`, `HC_COUNT`, `HAS_INJECTION`, `WEIGHT_SHARED`, `BLOCK_SIZE`,
-  `EPS`, `STREAMS_PER_PROGRAM`, and `WIDE_OFFSETS`. The nightly compile-reuse
+  `EPS`, `STREAMS_PER_PROGRAM`, and `WIDE_OFFSETS`. The compile-reuse
   test verifies that row counts `512`, `513`, `520`, and `521` reuse one
   compiled variant for each specialization. Large row offsets use INT64
   addressing; ordinary production shapes retain INT32.
@@ -148,13 +148,13 @@ scenario.
 
 ## Test Cases
 
-The nightly test compares both outputs bitwise against the
+The test compares both outputs bitwise against the
 `STREAMS_PER_PROGRAM=1` specialization and also checks the PyTorch FP32
 reference using the unified BF16 accuracy criteria:
 
 ```bash
 pytest -q \
-  tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc.py \
+  tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_hc.py \
   -k combine_norm
 ```
 

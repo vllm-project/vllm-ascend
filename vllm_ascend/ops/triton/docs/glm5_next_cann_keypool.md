@@ -139,12 +139,12 @@ For `P=4`, `L=128`, `D=128`, a token at position 65539 completes a pool. Raw slo
 
 ## Test Cases
 
-The nightly fused test runs BF16 cases on A2, A3, and A5 and FP8 cases on Ascend 950. It uses the GLM D128/R4 layout at 256K context and covers ordinary decode, B2/Q5 and Q8 speculative decode, and the B80/Q16 dispatch boundary. The reference uses FP32 PyTorch LayerNorm and softmax with the native BF16 rounding points, followed by E4M3FN quantization for FP8. The test computes error in FP64 on CPU. Graph replay changes query lengths, positions and destinations inside the existing buffers, including fully padded replays. Additional cases verify cache dtype and scale pairing on CPU and check that a pooled or tail destination of `2**32 + 1` is skipped.
+The fused test runs BF16 cases on A2, A3, and A5 and FP8 cases on Ascend 950. It uses the GLM D128/R4 layout at 256K context and covers ordinary decode, B2/Q5 and Q8 speculative decode, and the B80/Q16 dispatch boundary. The reference uses FP32 PyTorch LayerNorm and softmax with the native BF16 rounding points, followed by E4M3FN quantization for FP8. The test computes error in FP64 on CPU. Graph replay changes query lengths, positions and destinations inside the existing buffers, including fully padded replays. Additional cases verify cache dtype and scale pairing on CPU and check that a pooled or tail destination of `2**32 + 1` is skipped.
 
 Operator sweeps passed on Ascend 950 for BF16 and FP8 and on A3 for BF16 with fusion enabled in the test fixture. The A3 BF16 nightly cases and 64-bit destination regression passed on device. A2 on-device validation and full-model serving with the expanded dispatch are pending.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm5next_fused_keypool.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_glm5next_fused_keypool.py
 ```
 
 At least 99% of checked numerical values must satisfy `abs(actual - reference) <= atol + rtol * abs(reference)`. The worst error must also stay within the listed limit. Tail gate copies, skipped slots, page padding and eager-versus-replay outputs use exact comparisons.
@@ -160,5 +160,5 @@ The FP8 relative tolerance uses the E4M3FN spacing at one. The absolute floor us
 The INT8 NPU tests compare complete managed pages byte-for-byte after valid, invalid and page-boundary writes, including untouched padding. They also compare CANN `PoolKeyIndexer` outputs from managed strided pages against contiguous key/scale tensors in eager and graph modes.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_glm5next_int8_kpool_cache.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_glm5next_int8_kpool_cache.py
 ```

@@ -90,11 +90,14 @@ The PR E2E tests are the files under `tests/e2e/pull_request/`. Run them with `p
 
 For an offline inference example, see [`test_qwen3_0_6B_basic.py`](https://github.com/vllm-project/vllm-ascend/blob/main/tests/e2e/pull_request/one_card/model_runner_v2/test_qwen3_0_6B_basic.py).
 
-PR CI does not schedule the operator tests under `tests/e2e/pull_request/ops/`. Run them manually on the required hardware.
+PR CI runs selected single-card operator tests under `tests/e2e/pull_request/two_card/ops/` on A3 and A5. Run the remaining tests under `tests/e2e/pull_request/ops/` manually on the required hardware.
 
 ```bash
 cd /vllm-workspace/vllm-ascend/
-# Single-card operator tests.
+# Single-card operator tests in PR E2E.
+VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/two_card/ops/
+
+# Manual single-card 310P and TileLang tests.
 VLLM_USE_MODELSCOPE=true pytest -sv tests/e2e/pull_request/ops/singlecard_ops/
 
 # Multi-card operator tests on A3.

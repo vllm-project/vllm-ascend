@@ -96,6 +96,6 @@ The cases at 15, 16 and 17 rows check this boundary with `atol=rtol=1e-5`.
 
 ```bash
 pytest -q tests/ut/ops/test_qwen4_exp_hc.py
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_fused.py
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_hc_fused.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_hc_moe_tiling.py
 ```

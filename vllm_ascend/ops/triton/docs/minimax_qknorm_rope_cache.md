@@ -157,7 +157,7 @@ A5 differential comparisons above require exact bytes.
 pytest -q tests/ut/models/minimax_m3
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/ops/triton/msa/test_minimax_qknorm_rope_cache.py
 pytest -q tests/e2e/pull_request/one_card/test_minimax_qknorm_rope_cache.py
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_int8.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_int8.py
 ```
 
 Unit tests cover the fusion guard, fallback, dummy and fake forwards, separate index projections, and cache-insertion order. NPU tests cover 1 to 8192 tokens, several head layouts, partial and full RoPE, shuffled and negative slots, untouched cache regions, non-contiguous inputs, empty inputs, and graph replay after `positions` or slots change. A3 large-prefill validation additionally samples output/cache correctness and latency at 32768, 65536, 131072, and 262144 tokens. Dynamic-cache cases use 3, 64, 5392, and 8192 blocks. Two FP8 cases are skipped when A5 is not available.
@@ -241,8 +241,8 @@ NPUs. BF16 coverage runs on A3 and A5; FP8 coverage and the FP8-query producer
 tests require A5. CPU mocks alone do not establish that contract or a speedup.
 
 ```bash
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_union_prefill.py
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_minimax_qknorm_rope_cache_fp8.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_minimax_union_prefill.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_minimax_qknorm_rope_cache_fp8.py
 ```
 
 ## Example

@@ -131,7 +131,7 @@ returns an empty injection tensor of shape `[M, 0]` inside the op.
 
 ```bash
 pytest -q tests/ut/ops/test_{qwen4_exp_hc,hc_combine_rowpair_cpu,hc_compile_scope,textgr_decomposed_cpu}.py
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_hc_moe_tiling.py
+pytest -q tests/e2e/pull_request/two_card/ops/triton/test_qwen4_exp_hc_moe_tiling.py
 ```
 
 ## Example

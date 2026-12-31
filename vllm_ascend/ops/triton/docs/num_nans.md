@@ -51,14 +51,14 @@
 ## Test Cases
 
 The accuracy UT is located at
-`tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py` and tests this Ascend kernel directly, comparing bit-exactly (`rtol=0, atol=0`) against the CPU reference implementation (`torch.isnan(logits).sum(dim=-1).to(torch.int32)`):
+`tests/e2e/pull_request/two_card/ops/triton/test_num_nans.py` and tests this Ascend kernel directly, comparing bit-exactly (`rtol=0, atol=0`) against the CPU reference implementation (`torch.isnan(logits).sum(dim=-1).to(torch.int32)`):
 
 - Parameter combinations: `dtype ∈ {fp32, bf16, fp16}` × 7 fixed `SHAPE_CASES` scenes `(num_reqs, vocab_size, layout, frac_nan)` covering vocab 128/5000/8192/10000/16384, prefix/scattered layouts, and `frac_nan ∈ {0.0, 0.1, 0.5, 1.0}` (including tail masking, non-power-of-two, and single-block/multi-block cases), 21 combinations in total; `frac_nan=0.0/1.0` also covers the all-non-NaN and all-NaN boundaries. Data is constructed on CPU in fp32, injected with NaNs, and then converted to the target dtype; the reference is computed on the converted tensor, verifying that low-precision inputs do not lose or falsely produce NaNs after the kernel's `.to(tl.float32)` upcast.
 - Special values: `test_num_nans_special_values_not_counted` tiles ±Inf/±0.0/max-finite/min-normal/subnormal across the row and requires a count of 0; another row overlays scattered NaNs on top of them and requires an exact count, preventing CANN `isnan` from degenerating into an infinity/exponent-style check.
 - Multi-row requests: `test_num_nans_per_request_rows` covers one request spanning multiple rows and empty request ranges (at the beginning/middle/end and consecutive empty requests), verifying NaN counts are aggregated over the row range given by `cu_num_logits`.
 
 ```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py
+pytest -sv tests/e2e/pull_request/two_card/ops/triton/test_num_nans.py
 ```
 
 ## Example
