@@ -145,7 +145,11 @@ from vllm_ascend.worker.v2.attn_utils import (
 )
 from vllm_ascend.worker.v2.eplb import AscendEPLBController
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers, mamba_prefill_checkpoint_fields
-from vllm_ascend.worker.v2.kv_connector import MambaCopyKVConnector, needs_mamba_state_copy_after_load
+from vllm_ascend.worker.v2.kv_connector import (
+    MambaCopyKVConnector,
+    kv_connector_tree,
+    needs_mamba_state_copy_after_load,
+)
 from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
@@ -449,9 +453,9 @@ class NPUModelRunner(GPUModelRunner):
         if isinstance(mirror := getattr(self, "kv_connector", None), HostMirrorConnector):
             mirror.join_pending()
         if has_kv_transfer_group():
-            binder = getattr(get_kv_transfer_group(), "bind_prefix_output", None)
-            if binder is not None:
-                binder(output)
+            for connector in kv_connector_tree(get_kv_transfer_group()):
+                if bind := getattr(connector, "bind_prefix_output", None):
+                    bind(output)
         return output
 
     def pool(self):
@@ -844,11 +848,11 @@ class NPUModelRunner(GPUModelRunner):
         if has_kv_transfer_group():
             kv_connector_metadata = scheduler_output.kv_connector_metadata
             assert kv_connector_metadata is not None
-            connector = get_kv_transfer_group()
-            reuse_guard = getattr(connector, "prepare_prefix_block_reuse", None)
-            if reuse_guard is not None:
-                reuse_guard(scheduler_output)
-            connector.handle_preemptions(kv_connector_metadata)
+            group = get_kv_transfer_group()
+            for connector in kv_connector_tree(group):
+                if guard := getattr(connector, "prepare_prefix_block_reuse", None):
+                    guard(scheduler_output)
+            group.handle_preemptions(kv_connector_metadata)
 
         dump_forward = dummy_run or scheduler_output.total_num_scheduled_tokens > 0
         # Eager PrecisionDebugger is started only for real scheduler steps.
