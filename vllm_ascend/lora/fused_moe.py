@@ -1008,6 +1008,7 @@ class AscendFusedMoEWithLoRA(FusedMoEWithLoRA):
                 getattr(self, "local_num_experts", getattr(self.base_layer, "local_num_experts", 1)),
                 tp_size=getattr(moe_parallel, "tp_size", getattr(self, "tp_size", 1)),
                 ep_size=getattr(moe_parallel, "ep_size", 1),
+                dp_size=getattr(moe_parallel, "dp_size", getattr(self.moe_config, "dp_size", 1)),
                 pcp_size=getattr(self.moe_config, "pcp_size", 1),
                 rank=rank,
                 num_slices=self._w13_slices,

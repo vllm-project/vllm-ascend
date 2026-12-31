@@ -162,6 +162,8 @@ def test_padding_triton_mask_dp_pcp_cache_and_capture_guards(monkeypatch: pytest
         lora_ops.compute_moe_lora_workspace_rows(4096, 8, 32, ep_size=16, pcp_size=2, rank=8, num_slices=2)
         == 4096 * 8 * 2 * 16
     )
+    assert lora_ops.compute_moe_lora_workspace_rows(128, 8, 2, ep_size=16, pcp_size=1) == 128 * 8 * 16
+    assert lora_ops.compute_moe_lora_workspace_rows(128, 8, 32, tp_size=1, ep_size=1, dp_size=4) == 128 * 8 * 4
     wc = _w(monkeypatch, n=4, m=1)
     buf = wc._get_moe_lora_meta_buffer(24, torch.device("cpu"))
     backing = wc._moe_lora_meta_buffers[torch.device("cpu")]

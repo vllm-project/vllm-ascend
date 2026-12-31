@@ -180,15 +180,16 @@ def compute_moe_lora_workspace_rows(
     *,
     tp_size: int = 1,
     ep_size: int = 1,
+    dp_size: int = 1,
     pcp_size: int = 1,
     rank: int = 8,
     num_slices: int = 2,
 ) -> int:
     """Return a fixed-address row capacity covering global DP/EP/PCP MoE LoRA workspaces."""
-    del rank, num_slices
-    effective_k = min(max(top_k, 1), max(local_num_experts, 1))
+    del local_num_experts, rank, num_slices
+    effective_k = max(top_k, 1)
     base_rows = max(max_num_batched_tokens, 1) * effective_k * max(pcp_size, 1)
-    ep_scale = max(tp_size, ep_size, 1)
+    ep_scale = max(tp_size, ep_size, dp_size, 1)
     return base_rows * ep_scale
 
 
