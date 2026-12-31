@@ -48,6 +48,7 @@ class Qwen4TreeState(AscendTreeState):
         self.gdn_apc_groups = []
         self.qsa_chain_mode = tree_config.qsa_chain_segments if tree_config else "off"
         self.qsa_canonical_mode = tree_config.qsa_canonical_no_journal if tree_config else "off"
+        self.qsa_deferred_state = bool(tree_config and tree_config.qsa_deferred_state)
         self.qsa_chain_plan = None
         self.qsa_chain_results = []
         self.qsa_canonical_results = []

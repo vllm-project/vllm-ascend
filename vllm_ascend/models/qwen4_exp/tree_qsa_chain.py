@@ -56,12 +56,14 @@ class QSAChainPlan:
 class QSAChainSegmentStep(QSAGeneralTreeStep):
     """Run native causal QSA on chains and reconstruct intermediate snapshots."""
 
-    def __init__(self, layer, batch, tree, *, use_strided_row_copy=False):
+    def __init__(self, layer, batch, tree, *, use_strided_row_copy=False, deferred_state_eligible=False):
         super().__init__(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
         self.plan = tree.qsa_chain_plan
         if self.plan is None or tuple(self.widths) != self.plan.widths:
             raise UnsupportedChainTransaction("missing or stale per-forward QSA topology plan")
         self.calls = 0
+        self.deferred_state_eligible = deferred_state_eligible
+        self.deferred_state = None
 
     def _writer_maps(self, view, selected):
         kinds = [self.layer.layer_name] * len(self.layer.kv_cache) + [self.layer.indexer.raw_key_cache.prefix]
@@ -90,12 +92,98 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
             mappings.append(by_kind[name])
         return mappings, torch.stack(alias_checks).any()
 
+    def _stage_segment(self, metadata, selected, positions):
+        rows, local_positions, view = self._stage(metadata, list(selected), selected, positions)
+        logical = view[self.layer.indexer.raw_key_cache.prefix].logical_positions
+        starts, cursor = [], 0
+        for path in selected.values():
+            starts.append(cursor)
+            cursor += len(path)
+        valid = torch.zeros(logical.numel(), dtype=torch.bool, device=logical.device)
+        valid[torch.tensor(starts, dtype=torch.long, device=logical.device)] = True
+        if logical.numel() > 1:
+            valid[1:] |= logical[1:] == logical[:-1] + 1
+        writers, alias = self._writer_maps(view, selected)
+        # Preserve both original guards and their error priority in one read.
+        guard = int(valid.all().to(torch.int32) + (~alias).to(torch.int32) * 2)
+        if not guard & 1:
+            raise UnsupportedChainTransaction("chain logical positions are not consecutive")
+        if not guard & 2:
+            raise UnsupportedChainTransaction("a chain writes one physical cache row more than once")
+        return rows, local_positions, view, writers
+
+    def _deferred_parents(self):
+        if not self.deferred_state_eligible:
+            return None
+        width = self.widths[self.requests[0]]
+        if width < 3:
+            return None
+        canonical = tuple(range(-1, width - 2))
+        parents = []
+        for request in self.requests:
+            row = self.plan.parents[request]
+            if self.widths[request] != width or row[:-1] != canonical or not 0 <= row[-1] < width - 2:
+                return None
+            parents.append(row[-1])
+        return tuple(parents)
+
+    def _run_deferred(self, metadata, hidden_states, positions, output, kwargs, parents):
+        """Store two segment finals; reconstruct only the chosen prefix state."""
+        width = self.widths[self.requests[0]]
+        indices = torch.tensor(self.requests, dtype=torch.long, device=positions.device)
+        main = {request: tuple(range(width - 1)) for request in self.requests}
+        alternative = {request: (width - 1,) for request in self.requests}
+        started = False
+        try:
+            rows, local_positions, view, writers = self._stage_segment(metadata, main, positions)
+            started = True
+            self._call(rows, local_positions, view, hidden_states, output, kwargs)
+            self.calls += 1
+            main_final = [journal.rows.read() for journal in self.journals]
+            parent = torch.tensor(parents, dtype=torch.long, device=positions.device)
+            for journal, final, writer in zip(self.journals, main_final, writers):
+                limit = parent.index_select(0, journal.owners)
+                prefix = (writer >= 0) & (writer <= limit)
+                shape = (-1,) + (1,) * (final.ndim - 1)
+                journal.rows.write(torch.where(prefix.reshape(shape), final, journal.rows.parent))
+            rows, local_positions, view, _ = self._stage_segment(metadata, alternative, positions)
+            self._call(rows, local_positions, view, hidden_states, output, kwargs)
+            self.calls += 1
+            alternative_final = [journal.rows.read() for journal in self.journals]
+            self.deferred_state = (main_final, writers, alternative_final, width - 1)
+            self._request_indices = indices
+        except UnsupportedChainTransaction as error:
+            if started:
+                raise RuntimeError("Deferred QSA failed after cache mutation began") from error
+            raise
+        finally:
+            for journal in self.journals:
+                journal.restore_initial()
+
+    def commit(self, path, num_sampled):
+        if self.deferred_state is None:
+            return QSAGeneralTreeStep.commit(self, path, num_sampled)
+        indices = self._request_indices
+        counts = num_sampled.index_select(0, indices)
+        selected_path = path.index_select(0, indices)
+        end = selected_path.gather(1, (counts - 1).clamp(0, selected_path.shape[1] - 1).long()[:, None]).squeeze(1)
+        end = torch.where(counts > 0, end, -1)
+        main_final, writers, alternative_final, alternative_node = self.deferred_state
+        for journal, final, writer, alternative in zip(self.journals, main_final, writers, alternative_final):
+            owner_end = end.index_select(0, journal.owners)
+            shape = (-1,) + (1,) * (final.ndim - 1)
+            prefix = (writer >= 0) & (writer <= owner_end)
+            chosen = torch.where(prefix.reshape(shape), final, journal.rows.parent)
+            chosen = torch.where((owner_end == alternative_node).reshape(shape), alternative, chosen)
+            journal.rows.write(chosen)
+
     def run(self, metadata, hidden_states, positions, output, kwargs):
         """Restore only segment parents, retaining original per-node commit IDs.
 
         Mixed ordinary requests use the existing reference before any writes;
         otherwise a late unsupported segment could replay ordinary side effects.
         """
+        self.deferred_state = None
         self._request_indices = None
         if self.ordinary:
             raise UnsupportedChainTransaction("mixed ordinary/tree queries retain the reference transaction")
@@ -121,6 +209,10 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
         ):
             raise UnsupportedChainTransaction("device chain transactions require BF16 floating caches")
         self.journals = self._make_tree_journals(metadata, positions)
+        deferred_parents = self._deferred_parents()
+        if deferred_parents is not None:
+            self._run_deferred(metadata, hidden_states, positions, output, kwargs, deferred_parents)
+            return
         for journal in self.journals:
             journal.rows.leaves = [
                 journal.rows.parent.clone() for _ in range(max(self.widths[request] for request in self.requests))
@@ -144,24 +236,7 @@ class QSAChainSegmentStep(QSAGeneralTreeStep):
                 )
                 for journal in self.journals:
                     journal.restore_nodes(parent)
-                rows, local_positions, view = self._stage(metadata, list(selected), selected, positions)
-                logical = view[self.layer.indexer.raw_key_cache.prefix].logical_positions
-                starts, cursor = [], 0
-                for path in selected.values():
-                    starts.append(cursor)
-                    cursor += len(path)
-                valid = torch.zeros(logical.numel(), dtype=torch.bool, device=logical.device)
-                valid[torch.tensor(starts, dtype=torch.long, device=logical.device)] = True
-                if logical.numel() > 1:
-                    valid[1:] |= logical[1:] == logical[:-1] + 1
-                writers, alias = self._writer_maps(view, selected)
-                # One host synchronization preserves both original conditions
-                # and their error priority. No guard is deferred or removed.
-                guard = int(valid.all().to(torch.int32) + (~alias).to(torch.int32) * 2)
-                if not guard & 1:
-                    raise UnsupportedChainTransaction("chain logical positions are not consecutive")
-                if not guard & 2:
-                    raise UnsupportedChainTransaction("a chain writes one physical cache row more than once")
+                rows, local_positions, view, writers = self._stage_segment(metadata, selected, positions)
                 before = [journal.rows.read().clone() for journal in self.journals]
                 self._call(rows, local_positions, view, hidden_states, output, kwargs)
                 self.calls += 1
@@ -224,6 +299,7 @@ class QSAChainTransaction:
     def __init__(self, layer, batch, tree, mode, *, use_strided_row_copy=False, requests=None):
         self.layer, self.batch, self.tree, self.mode = layer, batch, tree, mode
         self.use_strided_row_copy = use_strided_row_copy
+        self.deferred_state_eligible = mode == "enabled" and tree.qsa_deferred_state
         self.reference = QSAGeneralTreeStep(layer, batch, tree, use_strided_row_copy=use_strided_row_copy)
         if requests is not None:
             self.reference.requests = list(requests)
@@ -253,7 +329,11 @@ class QSAChainTransaction:
             self.reference.run(metadata, hidden_states, positions, reference_output, reference_kwargs)
         try:
             candidate = QSAChainSegmentStep(
-                self.layer, self.batch, self.tree, use_strided_row_copy=self.use_strided_row_copy
+                self.layer,
+                self.batch,
+                self.tree,
+                use_strided_row_copy=self.use_strided_row_copy,
+                deferred_state_eligible=self.deferred_state_eligible,
             )
             candidate.requests = self.requests
             candidate.ordinary = self.reference.ordinary

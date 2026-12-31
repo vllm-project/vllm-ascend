@@ -27,6 +27,7 @@ class TreeSpecConfig:
 
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+    qsa_deferred_state: bool = Field(default=False, strict=True)
     score_temperature: float = Field(default=1.0, gt=0, allow_inf_nan=False, strict=True)
     qsa_chain_segments: Literal["off", "validate", "enabled"] = "off"
     qsa_canonical_no_journal: Literal["off", "validate", "enabled"] = "off"
@@ -56,6 +57,8 @@ class TreeSpecConfig:
 
     # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to VllmConfig when drafts_trees is set.
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
+        if self.qsa_deferred_state and self.qsa_chain_segments != "enabled":
+            raise ValueError("Deferred QSA state requires enabled chain segments; validate keeps full snapshots")
         if self.qsa_mixed_ordinary_groups and not self.qsa_canonical_request_groups:
             raise ValueError("Mixed ordinary QSA routing requires canonical request groups")
         if self.qsa_canonical_request_groups and self.qsa_canonical_no_journal == "off":

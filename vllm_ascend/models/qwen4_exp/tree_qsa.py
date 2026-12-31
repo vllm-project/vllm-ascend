@@ -168,7 +168,9 @@ class QSATerminalForkStep:
             qsl_cpu.append(qsl_cpu[-1] + length)
         qsl = torch.tensor(qsl_cpu, dtype=raw.query_start_loc.dtype, device=device)
         token_to_req = torch.repeat_interleave(
-            torch.arange(len(requests), device=device), torch.tensor(lengths, device=device)
+            torch.arange(len(requests), device=device),
+            torch.tensor(lengths, device=device),
+            output_size=len(flat_rows),
         )
         selected_positions = positions.index_select(-1, rows)
         logical = selected_positions[0] if selected_positions.ndim == 2 else selected_positions
