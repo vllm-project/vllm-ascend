@@ -239,7 +239,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         repoints the partial key at a fresh one.
         """
         self._prepare_load_gvas(requests)
-        if self._worker.layerwise_pmu:
+        if self._worker.enable_partial_hash_hits:
             self._worker._sync_pmu_load_failures(requests)
         self._alloc_gvas_for_save(requests)
         return {}
@@ -731,7 +731,7 @@ class GvaDataPlane(LayerwiseDataPlane):
                     "Scheduler KV read lease reached its estimated expiry %.3f s ago.",
                     now - scheduler_lease.copy_deadline,
                 )
-                if self._worker.layerwise_pmu:
+                if self._worker.enable_partial_hash_hits:
                     # An expired lease cannot protect an address from reuse.
                     scheduler_lease = None
         if scheduler_lease is not None:
@@ -745,7 +745,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             try:
                 worker_gvas = self._lease_load_gvas(worker_lookup_keys, missing_keys=missing_keys)
             except Exception:
-                if not self._worker.layerwise_pmu:
+                if not self._worker.enable_partial_hash_hits:
                     raise
                 # Only plans depending on this batch lack a protected address.
                 logger.exception("MemCache PMU read lease preparation failed")

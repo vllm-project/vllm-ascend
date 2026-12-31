@@ -284,7 +284,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
         try:
             views = self._prepare_group_sessions(requests)
-            if worker.layerwise_pmu and (failed := worker._sync_pmu_load_failures(requests)):
+            if worker.enable_partial_hash_hits and (failed := worker._sync_pmu_load_failures(requests)):
                 worker._release_layerwise_requests_for_retry(failed)
                 # PUT sessions opened before GET. Revoke only this step's new
                 # sessions, including detached checkpoints, before any copy.
@@ -372,7 +372,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                                 for index in range(start, min(load_end, len(hashes)))
                                 if selected(load_mask, index)
                             ]
-                        if not getattr(worker, "layerwise_pmu", False):
+                        if not worker.enable_partial_hash_hits:
                             entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
                         # The session tracker may add entries outside this step's load range.
                         entries = [
@@ -461,7 +461,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 for name, index in key_indices:
                     if name in started:
                         view.transfer.save_block_keys[index - start] = name
-                if not getattr(worker, "layerwise_pmu", False):
+                if not worker.enable_partial_hash_hits:
                     tracker.register_put_keys(
                         request.req_id,
                         ((name, index) for name, index in key_indices if name in started),

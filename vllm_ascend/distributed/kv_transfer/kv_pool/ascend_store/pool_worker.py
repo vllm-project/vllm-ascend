@@ -645,7 +645,8 @@ class BaseKVPoolWorker(PoolCachePolicy, ABC):
                 )
                 for cache_index, segments in enumerate(cache_segments):
                     if (
-                        self.layerwise_pmu
+                        self.use_layerwise
+                        and self.enable_partial_hash_hits
                         and group_id in self.cacheable_group_ids
                         and not self.group_uses_align_state[group_id]
                     ):

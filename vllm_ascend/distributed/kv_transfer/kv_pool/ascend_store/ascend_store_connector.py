@@ -638,7 +638,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         done_sending, done_recving = self.get_finished(finished_req_ids)
         assert self.connector_worker is not None
         failed = self.connector_worker.get_failed_requests()
-        if failed and self.use_layerwise and self.connector_worker.layerwise_pmu is True:
+        if failed and self.connector_worker.use_layerwise and self.connector_worker.enable_partial_hash_hits:
             # Layerwise loads finish within the forward step. Core invalidates
             # all groups and discards this step's output for these requests.
             return KVConnectorTransferResults(
@@ -653,7 +653,7 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         invalid_blocks = self.connector_worker.get_block_ids_with_load_errors()
         if invalid_blocks and self.use_layerwise and self.connector_worker.num_kv_cache_groups > 1:
-            if self.connector_worker.layerwise_pmu:
+            if self.connector_worker.use_layerwise and self.connector_worker.enable_partial_hash_hits:
                 raise RuntimeError("Incomplete Layerwise PMU restore across cache groups")
             # The scheduler rejects flat block IDs because IDs can repeat across KV cache groups.
             logger.error(

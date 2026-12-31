@@ -473,7 +473,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
 
     def test_masks_fail_before_invalid_state_can_be_transferred(self):
         worker = SimpleNamespace(
-            layerwise_pmu=False,
+            enable_partial_hash_hits=False,
             block_key_hybrid=False,
             cache_coordinator=object(),
             cache_transfer_granularity=12288,

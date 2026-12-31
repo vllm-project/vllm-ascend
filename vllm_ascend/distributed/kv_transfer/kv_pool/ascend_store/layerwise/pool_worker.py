@@ -688,14 +688,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
-        if self.layerwise_pmu:
+        if self.enable_partial_hash_hits:
             self.pmu_blocked_saves.difference_update(finished_req_ids)
         if self._snapshot_keys or self._block_key_snapshots:
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         plane = getattr(self, "_data_plane", None)
-        saves = [r for r in meta.requests if r.event_id is not None] if self.layerwise_pmu else ()
+        saves = [r for r in meta.requests if r.event_id is not None] if self.enable_partial_hash_hits else ()
         has_sessions = (
             self._step_load_keys
             or self._uses_scheduler_lease
@@ -760,7 +760,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
-        if self.layerwise_pmu and self.pmu_blocked_saves:
+        if self.enable_partial_hash_hits and self.pmu_blocked_saves:
             # A preempted request resumes with fresh blocks and may publish again.
             self.pmu_blocked_saves.difference_update(metadata.preempted_req_ids)
             for request in metadata.requests:
@@ -1166,7 +1166,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         except Exception as exc:
             logger.error("Layerwise batch_get_start failed keys=%s error=%s", keys, exc)
             self._release_failed_layerwise_get_attempts(request_ids_by_key)
-            if self.layerwise_pmu:
+            if self.enable_partial_hash_hits:
                 for request, _, _, _ in request_key_slots:
                     self._record_failed_request(request)
                 return
@@ -1194,7 +1194,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     request_load_keys[request_identity].append(key)
                     request_seen_keys[request_identity].add(key)
                 continue
-            if self.layerwise_pmu:
+            if self.enable_partial_hash_hits:
                 # A block ID alone cannot identify the failed group or its request.
                 self._record_failed_request(request)
                 continue
@@ -1220,7 +1220,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for request in requests:
             if request.can_save is None or not request.can_save:
                 continue
-            if self.layerwise_pmu and request.transfer.boundary_tokens is not None:
+            if self.enable_partial_hash_hits and request.transfer.boundary_tokens is not None:
                 count = len(request.transfer.boundary_tokens[group_id])
                 if count:
                     request_block_ranges.append(LayerBlockRange(request, 0, count))
@@ -1474,7 +1474,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         Start with the coordinator's checkpoint mask. Rotating sliding-window
         groups also save the live pages the next step will need.
         """
-        if self.layerwise_pmu:
+        if self.enable_partial_hash_hits:
             # Exact checkpoints have separate transfer rows. Never infer MTP state from positions.
             if not request.save_end_token:
                 return None
@@ -1693,7 +1693,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return failed
 
     def _check_hybrid_load_errors(self) -> None:
-        if self.layerwise_pmu:
+        if self.enable_partial_hash_hits:
             # Preparation failures have request IDs and go to Core. Unattributed
             # block failures and errors during the copy still require an abort.
             with self._invalid_block_ids_lock:
@@ -1924,7 +1924,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
-        if self.layerwise_pmu:
+        if self.enable_partial_hash_hits:
             requests = prepare_pmu_requests(requests, self.num_kv_cache_groups, self.hash_block_size)
         if prefetch_first_layer:
             assert isinstance(self._data_plane, BlockKeyDataPlane)
@@ -1952,7 +1952,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for task in last_loads.values():
                 task.final_group_layer = True
         self._build_shared_load_data()
-        if self.layerwise_offload or self.layerwise_pmu:
+        if self.layerwise_offload or self.enable_partial_hash_hits:
             self._check_hybrid_load_errors()
         if getattr(self, "_restore_sources_by_group", None):
             try:
@@ -2234,7 +2234,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
             if (
-                self.layerwise_pmu
+                self.enable_partial_hash_hits
                 or getattr(self, "layerwise_offload", False)
                 or getattr(self, "block_key_hybrid", False)
             ):
@@ -2252,7 +2252,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             raise
         if (
             self._enable_early_tail_save
-            and not self.layerwise_pmu
+            and not self.enable_partial_hash_hits
             and self.can_put
             and self.current_layer == num_local - 1
             and self.current_layer not in self._recurrent_layers

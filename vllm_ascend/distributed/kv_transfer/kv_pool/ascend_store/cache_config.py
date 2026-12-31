@@ -64,10 +64,6 @@ class PoolCachePolicy:
     use_layerwise = False
     enable_partial_hash_hits = False
 
-    @property
-    def layerwise_pmu(self) -> bool:
-        return self.use_layerwise and self.enable_partial_hash_hits
-
     def _init_transfer_policy(self, vllm_config: VllmConfig, use_layerwise: bool) -> None:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None and transfer.kv_role is not None
@@ -126,6 +122,11 @@ class PoolCachePolicy:
         spec = engine.speculative_config
         managers = {config.kv_cache_groups[g].manager_cls for g in self.cacheable_group_ids}
         layout = get_layerwise_reuse_layout(config)
+        # TODO: Each clause guards a distinct unsupported layout or correctness
+        # assumption, but bundling them into one boolean hides which constraint
+        # fails. Split into named per-constraint checks so a rejecting
+        # configuration can report the violated clause, once the supported
+        # configuration matrix is finalized.
         supported = (
             config.cache_hit_alignment_tokens == self.hash_block_size
             and managers == {FullAttentionManager, MambaManager}
@@ -143,20 +144,6 @@ class PoolCachePolicy:
             and get_layerwise_reuse_backing_bytes(config) is None
             and (layout is None or not layout.has_layer_reuse)
         )
-        if supported:
-            steps = spec.num_speculative_tokens if spec is not None else 0
-            logger.info(
-                "Layerwise PMU enabled: unit=%d, pages=%s, lookahead=%d, MTP steps=%d",
-                self.hash_block_size,
-                self.grouped_block_size,
-                self.num_hash_lookahead_tokens,
-                steps,
-            )
-        else:
-            logger.warning_once(
-                "Layerwise PMU requires resident Full Attention + Mamba caches, PP=PCP=DCP=1 "
-                "and optional MTP. Using block-aligned pool hits."
-            )
         return supported
 
 

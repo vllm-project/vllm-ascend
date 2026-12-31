@@ -105,7 +105,7 @@ def test_layerwise_pmu_capability(backend, unit, attention_page, apc, method, dt
                 layout = SimpleNamespace(kv_cache_tensors=[], has_layer_reuse=True)
                 config = apply_layerwise_kv_cache_plan(config, KVTransferConfig(), layout)
         policy._init_cache_blocks(config, 16, 1, hisparse=False)
-        assert policy.layerwise_pmu is policy.enable_partial_hash_hits is enabled
+        assert policy.enable_partial_hash_hits is enabled
 
 
 @pytest.mark.parametrize("cached, key_end", [(28, 32), (32, 32), (28, 28), (20, 24)])
@@ -145,7 +145,7 @@ def test_layerwise_pmu_load_beyond_short_mask(block_key, last_id):
         hash_block_size=4,
         group_num_layers={0: 1},
         use_eagle=False,
-        layerwise_pmu=True,
+        enable_partial_hash_hits=True,
         layerwise_offload=False,
         block_key_hybrid=True,
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(architectures=[])),

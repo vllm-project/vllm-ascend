@@ -390,7 +390,9 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
                     num_external_hit_tokens = max(num_computed_tokens, num_external_hit_tokens - self.lcm_block_size)
             if num_external_hit_tokens == request.num_tokens:
                 num_external_hit_tokens -= 1
-            if not self.layerwise_pmu and len(self.cacheable_group_ids) != len(self.original_block_size):
+            if not (self.use_layerwise and self.enable_partial_hash_hits) and len(self.cacheable_group_ids) != len(
+                self.original_block_size
+            ):
                 num_external_hit_tokens = self._floor_to_cache_transfer_granularity(num_external_hit_tokens)
 
         need_to_allocate = max(0, num_external_hit_tokens - num_computed_tokens)

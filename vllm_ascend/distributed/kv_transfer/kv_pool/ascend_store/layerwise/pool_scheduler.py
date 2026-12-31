@@ -153,7 +153,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             load_masks_by_group = (
                 self.cache_coordinator.load_mask(request.block_hashes, pool_hit_tokens)
                 if self.cache_coordinator is not None
-                and (self.layerwise_pmu or pool_hit_tokens % self.cache_transfer_granularity == 0)
+                and (self.enable_partial_hash_hits or pool_hit_tokens % self.cache_transfer_granularity == 0)
                 else None
             )
             for group_id in self.cacheable_group_ids:
@@ -207,8 +207,8 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         try:
             # PMU must resolve the current address under the lease. Reusing an
             # address from before acquisition could read a reallocated page.
-            key_gva_map = {} if self.layerwise_pmu else self._scheduler_read_gvas(lookup_keys)
-            keys_to_lease = lookup_keys if self.layerwise_pmu else list(key_gva_map)
+            key_gva_map = {} if self.enable_partial_hash_hits else self._scheduler_read_gvas(lookup_keys)
+            keys_to_lease = lookup_keys if self.enable_partial_hash_hits else list(key_gva_map)
             if not keys_to_lease:
                 return None
             lease_start_wall_time = time.time()
@@ -220,7 +220,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             leased_keys = [key for key, status in zip(keys_to_lease, lease_statuses, strict=True) if status == 0]
             if not leased_keys:
                 return None
-            if self.layerwise_pmu:
+            if self.enable_partial_hash_hits:
                 leased_gva_map = self._scheduler_read_gvas(leased_keys)
                 unused = [key for key in leased_keys if key not in leased_gva_map]
                 if unused:
@@ -285,7 +285,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 )
 
     def _process_hit_without_alloc(self, hit_tokens: int) -> bool:
-        return not self.layerwise_pmu and hit_tokens > 0
+        return not self.enable_partial_hash_hits and hit_tokens > 0
 
     def _build_req_meta(
         self,
@@ -356,7 +356,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 reuse_limit = limit if reuse_limit is None else min(reuse_limit, limit)
                 if num_computed_tokens >= reuse_limit:
                     return None
-        if self.layerwise_pmu:
+        if self.enable_partial_hash_hits:
             assert self.cache_coordinator is not None
 
             def query(candidates):
