@@ -6,6 +6,7 @@ import math
 import mmap
 import sys
 import threading
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -34,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
     create_kv_cache_views,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention import sfa_hisparse
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
@@ -52,6 +54,7 @@ from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
     hisparse_indexer_transfer_views,
+    prepare_hisparse_zero_views,
 )
 from vllm_ascend.hisparse.c8 import (
     C8_ROW_BYTES,
@@ -656,6 +659,28 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
         torch.testing.assert_close(view[block * stride, :, 0], original[block, 0])
     view[(blocks - 1) * stride, 1, 0, 2] = -73
     assert original[-1, 0, 1, 2] == -73
+
+
+class TestHiSparseZeroViews(unittest.TestCase):
+    def test_strided_window_cache_collapses_to_manager_blocks(self):
+        layer_name = "window.attn"
+        cache = torch.empty((13, 4, 1, 1))
+        layer = NS(kv_cache=(cache,), hisparse_block_stride=3)
+        group = AttentionGroup(
+            backend=MagicMock(),
+            layer_names=[layer_name],
+            kv_cache_spec=MagicMock(),
+            kv_cache_group_id=0,
+        )
+
+        groups, context = prepare_hisparse_zero_views(
+            [group],
+            {layer_name: layer},
+        )
+
+        self.assertEqual(groups[0].kernel_block_stride, 0)
+        self.assertEqual(context[layer_name].kv_cache[0].shape[0], 5)
+        self.assertEqual(layer.kv_cache[0].shape[0], 13)
 
 
 @pytest.mark.parametrize("c8", [False, True])
