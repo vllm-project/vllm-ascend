@@ -11,8 +11,7 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer, DeepseekV41StateBackend
-from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS, uses_a5_packed_cache
+from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 
 
 class DeepseekV41Compressor(nn.Module):
@@ -39,11 +38,10 @@ class DeepseekV41Compressor(nn.Module):
                 )
             # Standalone unfused-reference tests may supply pages explicitly.
             if vllm_config is not None:
-                state_manager = AscendCircularBufferManager if uses_a5_packed_cache() else CircularBufferManager
                 self.state_cache = DeepseekV41CacheLayer(
                     vllm_config,
                     f"{prefix}.state_cache",
-                    state_manager.layer_config(
+                    CircularBufferManager.layer_config(
                         AttentionSpec(
                             block_size=STATE_RING_ROWS,
                             num_kv_heads=1,

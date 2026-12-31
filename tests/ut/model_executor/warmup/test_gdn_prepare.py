@@ -206,6 +206,8 @@ def test_runner_cache_window_collects_target_and_draft_builders(monkeypatch):
     monkeypatch.setattr(ops, "_GDN_PREPARE_KERNEL", owner)
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.jit_warmup_registry = registry
+    runner.vllm_config = SimpleNamespace(kv_transfer_config=None)
+    runner.device = torch.device("cpu")
 
     def initialize_cache(self, kv_cache_config, kv_cache_allocation_context):
         # Both init_attn_backend and draft set_attn execute inside this call.

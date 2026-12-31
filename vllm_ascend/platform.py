@@ -453,7 +453,7 @@ class NPUPlatform(Platform):
         # process, so CacheConfig._validate_cache_dtype sees the registered
         # dtypes. Worker processes re-run the registration through the eager
         # import in vllm_ascend/worker/worker.py.
-        from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
+        from vllm_ascend.quantization import kv_cache_dtype_handlers  # noqa: F401
 
         # For online serving, "ascend" quantization method is not a choice natively,
         # so we need to add "ascend" quantization method to quantization methods list
@@ -1231,7 +1231,7 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_int8_swa_bf16(vllm_config: VllmConfig) -> None:
-    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+    from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 
     if vllm_config.cache_config.cache_dtype != INT8_SWA_BF16:
         return
@@ -1254,7 +1254,7 @@ def _setup_worker_and_scheduler(
     vllm_config: VllmConfig,
     ascend_config,
 ) -> None:
-    from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
+    from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 
     # Select worker class and refresh block size.
     parallel_config = vllm_config.parallel_config
@@ -1912,7 +1912,7 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     defaults to on while each of the modes below is an explicit user opt-in.
     """
     cache_config = vllm_config.cache_config
-    if cache_config is None or not cache_config.swa_bounded_replay:
+    if not getattr(cache_config, "swa_bounded_replay", False):
         return
 
     mode = _swa_bounded_replay_unsupported_mode(ascend_config)
@@ -1921,9 +1921,9 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
 
     cache_config.swa_bounded_replay = False
 
-    from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
+    from vllm_ascend.models.deepseek_v41 import is_v41_target
 
-    if not supports_bounded_replay(vllm_config.model_config):
+    if not is_v41_target(vllm_config.model_config):
         # Nothing would have replayed: the feature belongs to the DeepSeek-V4.1
         # tree, and a V4 model never reads the switch. Warning here would tell
         # the user a feature they never had is off.

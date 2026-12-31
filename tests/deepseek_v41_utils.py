@@ -14,7 +14,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import (
     STATE_RING_ROWS,
     group_layer_configs,
@@ -329,16 +329,13 @@ def make_cache_config(num_blocks, *, block_size=128, head_size=512, index_size=1
 
 
 def allocate_cache_views(config, device="cpu"):
+    from tests.kv_cache_utils import cache_groups, create_kv_cache_runtime_views
     from vllm_ascend.attention.dsa_v41 import (
         DeepseekV41AttentionBackend,
         DeepseekV41CacheLayer,
         DeepseekV41IndexerBackend,
         DeepseekV41StateBackend,
         DeepseekV41SWABackend,
-    )
-    from vllm_ascend.worker.v2.attn_utils import (
-        _get_cache_attention_groups,
-        create_kv_cache_runtime_views,
     )
 
     context = SimpleNamespace(
@@ -361,7 +358,7 @@ def allocate_cache_views(config, device="cpu"):
     caches = create_kv_cache_runtime_views(
         config,
         raw,
-        _get_cache_attention_groups(config, layers, {}),
+        cache_groups(config, layers),
         [group.block_size for group in config.kv_cache_groups],
         {},
     )

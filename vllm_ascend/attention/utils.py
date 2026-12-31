@@ -29,10 +29,11 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.attention.a3_mla_sink import is_k3_target
-from vllm_ascend.core.kv_cache_compat import (
-    SlidingWindowMLASpec,
+from vllm_ascend.attention.kv_cache_interface import (
+    AscendSlidingWindowMLASpec,
+    get_kv_cache_compression_ratio,
+    supports_component_major_mla_pd,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -107,18 +108,6 @@ RuntimeComponentShape = tuple[int, ...]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
-def get_blnhc_kv_cache_shapes(
-    spec: AttentionSpec, num_blocks: int, kernel_block_size: int | None
-) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-    """DSA and FA3 store separate NHD key and value views inside each interleaved page."""
-    if kernel_block_size not in (None, spec.block_size):
-        raise ValueError("BLNHC requires matching kernel and manager block sizes.")
-    if spec.tokens_per_state != 1 or spec.num_head_slots is not None or spec.state_content_bytes is not None:
-        raise ValueError("BLNHC dense views require one unpacked K/V row per token.")
-    prefix = (num_blocks, spec.block_size, spec.num_kv_heads)
-    return ((*prefix, spec.head_size), (*prefix, spec.head_size_v)), (spec.dtype, spec.dtype)
-
-
 def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Recover a packed-page alias from adjacent data and scale components.
 
@@ -188,7 +177,7 @@ def supports_strided_mla_cache(
     LoRA admission checks omit DCP workspaces allocated after model loading.
     """
     if not isinstance(attn_module, MLAAttention) or not isinstance(
-        kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+        kv_cache_spec, (MLAAttentionSpec, AscendSlidingWindowMLASpec)
     ):
         return False
     impl = getattr(attn_module, "impl", None)
@@ -445,17 +434,20 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig) ->
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
-    # Import lazily to avoid a circular dependency with attention_v1.
+    """Select contiguous planes for unpadded PA and Gemma 4 FIA caches."""
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
     return (
         type(impl) is AscendAttentionBackendImpl
-        and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config)
+        # Gemma 4 sliding-window layers use FIA even during full decode
+        # graph capture. Their large heads cannot use strided K/V pages.
+        and (
+            getattr(impl, "_use_layer_aware_fia_graph_replay", False) is True
+            or (impl.sliding_window is None and using_paged_attention(None, vllm_config))
+        )
     )
 
 
@@ -577,10 +569,15 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         self._pcp_partitioned = value
 
     def replace(self, **kwargs):
-        if not vllm_version_is("0.36.0"):
-            # dataclasses.replace would copy the derived True when switching
-            # from a target context to replicated draft attention.
-            kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
+        if vllm_version_is("0.36.0"):
+            # This version has no constructor argument for the explicit flag.
+            partitioned = kwargs.pop("pcp_partitioned", self._pcp_partitioned)
+            result = super().replace(**kwargs)
+            result.pcp_partitioned = partitioned
+            return result
+        # dataclasses.replace would copy the derived True when switching
+        # from a target context to replicated draft attention.
+        kwargs.setdefault("pcp_partitioned", self._pcp_partitioned)
         return super().replace(**kwargs)
 
     # TODO: Remove it when vLLM no longer uses this function.
@@ -590,8 +587,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
         def _slice_reqs(x):
             return x[:num_actual_reqs] if x is not None else None
 
-        pcp_partitioned_extra = {} if vllm_version_is("0.36.0") else {"pcp_partitioned": self._pcp_partitioned}
-        return AscendCommonAttentionMetadata(
+        result = AscendCommonAttentionMetadata(
             query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
             query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
             seq_lens=self.seq_lens[:num_actual_reqs],
@@ -601,7 +597,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             num_actual_tokens=num_actual_tokens,
             max_query_len=self.max_query_len,
             pcp_context=self.pcp_context,
-            **pcp_partitioned_extra,
+            **({} if vllm_version_is("0.36.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
             decode_token_per_req=self.decode_token_per_req,
@@ -647,6 +643,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             req_ids_tensor=_slice_reqs(self.req_ids_tensor),
             token_to_req=(self.token_to_req[:num_actual_tokens] if self.token_to_req is not None else None),
         )
+        if vllm_version_is("0.36.0"):
+            result.pcp_partitioned = self._pcp_partitioned
+        return result
 
 
 def filter_chunked_req_indices(

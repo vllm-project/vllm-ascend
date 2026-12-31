@@ -30,7 +30,7 @@ from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
 )
@@ -3359,6 +3359,19 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(len(worker.kv_caches), 1)
         self.assertIsNotNone(worker.kv_send_thread)
         self.assertIsNone(worker.kv_recv_thread)
+
+    def test_mamba_transfer_views_keep_page_stride(self):
+        from tests.kv_cache_utils import split_mamba_states
+
+        worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig())
+        spec = MambaSpec(block_size=16, shapes=((4,), (8,)), dtypes=(torch.float32, torch.float16))
+        worker._layer_specs = {"mamba": spec}
+        page = torch.zeros((6, 1, 1, spec.page_size_bytes), dtype=torch.int8)[::2]
+        states = split_mamba_states(spec, page)
+        worker.vllm_config.compilation_config = MagicMock(static_forward_context={"mamba": MagicMock(kv_cache=states)})
+        views = worker._transfer_views("mamba", page)
+        self.assertEqual([v.data_ptr() for v in views], [v.data_ptr() for v in states])
+        self.assertEqual([v.stride(0) * v.element_size() for v in views], [2 * spec.page_size_bytes] * 2)
 
     def test_worker_init_classifies_native_kv_cache_groups_by_manager_cls(self):
         self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False

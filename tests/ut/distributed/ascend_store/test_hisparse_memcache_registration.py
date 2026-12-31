@@ -20,7 +20,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import (
     MemcacheBackend,
@@ -33,7 +33,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import get_bulk_by_memory_location
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
-from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views, prepare_hisparse_cache_views
 
 SLAB_ALIGNMENT = 2 * 1024 * 1024
 
@@ -304,6 +304,7 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     indexer_c8: bool, misalignment: int, storage_tail: int, view_tail: int
 ) -> None:
     pytest.importorskip("vllm.v1.hisparse.backend", reason="requires the HiSparse backend extension")
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
     from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 
     block_size = 128
@@ -392,6 +393,13 @@ def test_hisparse_groups_register_with_independent_host_blocks(
     # The storage is an alias of the Core allocation, with no copy.
     raw[0] = 37
     assert owner[-owner.data_ptr() % SLAB_ALIGNMENT].item() == 37
+    AscendHiSparseIndexerBackend.bind_kv_cache(context[indexer_name], caches[indexer_name], indexer_spec)
+    if not indexer_c8:
+        layer = context[indexer_name]
+        (logical,) = hisparse_indexer_transfer_views(layer.kv_cache, layer)
+        assert logical.shape[0] == num_device_blocks
+        assert logical.stride(0) * logical.element_size() == indexer_stride
+        assert hisparse_indexer_transfer_views((logical,), layer)[0] is logical
     del caches[hot_name]
 
     worker = KVPoolWorker.__new__(KVPoolWorker)
@@ -527,8 +535,7 @@ def test_register_hisparse_views_requires_sized_host_pool():
     worker.m_store.register_buffer.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["bad-indexer-shape", "bad-slab-owner", "missing-context"])
-def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
+def test_hisparse_late_view_failure_leaves_all_bindings_untouched():
     names = ["indexer.0", "indexer.1", "indexer.2"]
     size = 3 * 128 * 128 * torch.bfloat16.itemsize
     padded_size = size + SLAB_ALIGNMENT - 1
@@ -543,21 +550,10 @@ def test_hisparse_late_view_failure_leaves_all_bindings_untouched(failure):
     typed = slab[:size].view(torch.bfloat16).view(3, 1, 1, 128, 128)
     original = dict(zip(names, typed.unbind(), strict=True))
     context = {name: SimpleNamespace(hisparse_block_stride=99) for name in names}
-    error: type[Exception] = ValueError
-    if failure == "bad-slab-owner":
-        original[names[-1]] = original[names[-1]].clone()
-        message = "share one backing allocation"
-    elif failure == "bad-indexer-shape":
-        original[names[-1]] = original[names[-1]].flatten()
-        message = "Unexpected HiSparse indexer cache shape"
-    else:
-        del context[names[-1]]
-        error = KeyError
-        message = names[-1]
-
+    original[names[-1]] = original[names[-1]].clone()
     caches = original.copy()
     allocation_config = aligned_hisparse_allocation_config(config)
-    with pytest.raises(error, match=message):
+    with pytest.raises(ValueError, match="share one backing allocation"):
         prepare_hisparse_cache_views(allocation_config, caches, context)
     assert all(caches[name] is original[name] for name in names)
     assert [tensor.size for tensor in allocation_config.kv_cache_tensors] == [padded_size, padded_size]

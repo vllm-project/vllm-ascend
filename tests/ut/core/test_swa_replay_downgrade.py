@@ -57,7 +57,7 @@ def _ascend_config(**overrides) -> SimpleNamespace:
 def _vllm_config(*, swa_bounded_replay: bool = True, architectures=V41) -> SimpleNamespace:
     return SimpleNamespace(
         cache_config=SimpleNamespace(swa_bounded_replay=swa_bounded_replay),
-        model_config=SimpleNamespace(architectures=list(architectures)),
+        model_config=SimpleNamespace(architecture=architectures[0]),
     )
 
 

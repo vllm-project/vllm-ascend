@@ -52,7 +52,9 @@ def compact_a8c4_cache_views(caches):
     blocks, tokens, heads, _ = k.shape
     views = []
     for cache in (k, v):
-        if cache.stride()[1:] != (heads * COMPACT_A8C4_PHYSICAL_HEAD_SIZE, COMPACT_A8C4_PHYSICAL_HEAD_SIZE, 1):
+        expected = (heads * COMPACT_A8C4_PHYSICAL_HEAD_SIZE, COMPACT_A8C4_PHYSICAL_HEAD_SIZE, 1)
+        actual = cache.stride()[1:]
+        if actual[0] != expected[0] or actual[2] != expected[2] or (heads > 1 and actual[1] != expected[1]):
             raise ValueError("Compact A8C4 requires contiguous token/head dimensions")
         raw = cache.view(torch.uint8)
         stride, start = raw.stride(0), raw.storage_offset()

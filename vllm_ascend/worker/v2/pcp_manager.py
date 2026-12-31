@@ -38,11 +38,8 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
-from vllm_ascend.utils import (
-    is_pd_decode_recompute_scheduler_enabled,
-    vllm_version_is,
-)
-from vllm_ascend.worker.v2.attn_utils import build_attn_state
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled, vllm_version_is
+from vllm_ascend.worker.v2.attn_metadata import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
 # Both v0.36.0 and the main pin before vLLM #71466 use RankSegment.

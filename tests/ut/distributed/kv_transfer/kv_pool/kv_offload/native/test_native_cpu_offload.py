@@ -505,6 +505,127 @@ def test_ascend_connector_worker_accepts_separate_kv_tensors(
     ]
 
 
+def test_native_offload_rejects_incomplete_declared_planes():
+    from vllm_ascend.attention.kv_cache_interface import KVCacheComponentPlanes
+
+    # A byte total alone cannot certify that each plane has whole block rows.
+    planes = KVCacheComponentPlanes((torch.zeros(3, 4, dtype=torch.int8), torch.zeros(5, 4, dtype=torch.int8)))
+    with pytest.raises(ValueError, match="whole, dense manager blocks"):
+        _canonicalize_split_cache(planes, num_blocks=2, unpadded_page_size_bytes=16)
+    with pytest.raises(ValueError, match="full unpadded cache"):
+        _canonicalize_split_cache(planes, num_blocks=1, unpadded_page_size_bytes=64)
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("heads,layout", [(1, "LBNHC"), (2, "LBNHC"), (2, "LBHNC")])
+def test_native_offload_round_trip_bound_planes(monkeypatch, ratio, heads, layout):
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+
+    from vllm_ascend.attention.kv_cache_binding import (
+        KVCacheViewMixin,
+        bind_ascend_kv_caches,
+        bound_component_planes,
+    )
+    from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
+    from vllm_ascend.worker.v2.kv_cache_init import sync_contiguous_plane_copy_views
+
+    class Backend(KVCacheViewMixin):
+        @staticmethod
+        def get_dense_kv_cache_layout(spec, layout):
+            return "planes"
+
+    spec = AscendGQASpec(
+        block_size=4, num_kv_heads=heads, head_size=3, dtype=torch.bfloat16, contiguous_cache_components=True
+    )
+    group = KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in ("pa", "ordinary")})
+    overlay = KVCacheGroup.from_layers({"alias": FullAttentionManager.layer_config(spec)})
+    worker = AscendOffloadingConnectorWorker.__new__(AscendOffloadingConnectorWorker)
+    # Both layers request planes, but the second shares a slot with another group.
+    pitch = spec.page_size_bytes
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=3,
+        kv_cache_layout=KVCacheLayout[layout],
+        kv_cache_groups=[group, overlay],
+        kv_cache_tensors=[
+            SimpleNamespace(
+                layers=["pa", "ordinary"], offset=0, layer_stride=3 * pitch, block_stride=pitch, host_resident=False
+            ),
+            SimpleNamespace(
+                layers=["alias"], offset=3 * pitch, layer_stride=3 * pitch, block_stride=pitch, host_resident=False
+            ),
+        ],
+        prefix_cacheable_group_ids=(0,),
+        hisparse_host_num_blocks=None,
+        pool_num_blocks=lambda pool: 3,
+    )
+    storage = torch.zeros(3 * pitch // 2 + 16, dtype=spec.dtype)
+    raw = storage[8:-8]
+    if layout == "LBNHC":
+        page = raw.view(3 * ratio, 4 // ratio, heads, 6).transpose(1, 2)
+    else:
+        page = raw.view(3 * ratio, heads, 4 // ratio, 6)
+    ordinary = torch.zeros_like(page)
+    context = {}
+    for name, tensor in (("pa", page), ("ordinary", ordinary)):
+        layer = SimpleNamespace(layer_name=name, kv_cache=tensor, get_attn_backend=lambda: Backend)
+        layer.bind_kv_cache = lambda views, target=layer: setattr(target, "kv_cache", views)
+        context[name] = layer
+    worker.vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    copies: dict[str, tuple[torch.Tensor, ...]] = {}
+    bind_ascend_kv_caches(context, worker.kv_cache_config, record_copy_views=copies)
+    assert list(copies) == ["pa"]
+    key, value = context["pa"].kv_cache
+    assert copies["pa"] is context["pa"].kv_cache
+    assert bound_component_planes(context["pa"], ordinary, spec) is None  # stale binding
+    # Same address and payload size, but padding separates successive blocks.
+    padded = page.as_strided(page.shape, (page.stride(0) + 1, *page.stride()[1:]))
+    assert bound_component_planes(context["pa"], padded, spec) is None
+    runner = SimpleNamespace(
+        kv_caches=[page, ordinary],
+        kv_caches_by_layer={"pa": page, "ordinary": ordinary},
+        model_state=SimpleNamespace(_block_copy_views=copies),
+    )
+    sync_contiguous_plane_copy_views(runner)
+    assert runner.kv_caches[0] is key and runner.kv_caches[1] is value and runner.kv_caches[2] is ordinary
+    markers = ((key, 3), (value, 7), (ordinary, 9))
+    for tensor, marker in markers:
+        tensor[:ratio].fill_(marker)
+    for tensor in runner.kv_caches:
+        tensor[ratio : 2 * ratio].copy_(tensor[:ratio])
+    for tensor, marker in markers:
+        assert tensor[: 2 * ratio].eq(marker).all() and tensor[2 * ratio :].eq(0).all()
+        tensor[ratio : 2 * ratio].zero_()
+
+    class Pages(dict):
+        kernel_block_sizes = (4 // ratio,)
+        memory = SimpleNamespace(
+            layer_spans={"ordinary": (SimpleNamespace(pool=0),)},
+            span_view=lambda span, blocks: ordinary.view(torch.int8).as_strided((blocks, pitch), (pitch, 1)),
+        )
+
+    pages = Pages(pa=page, ordinary=ordinary)
+    captured: list[CanonicalKVCaches] = []
+    worker._init_worker = captured.append
+
+    def mappings(config, cache_config, caches):
+        assert caches is pages
+        return {}
+
+    monkeypatch.setattr(connector_mod, "derive_canonical_mappings", mappings)
+    worker.register_kv_caches(pages)
+    assert pages["pa"] is page
+    (canonical,) = captured
+    assert len(canonical.group_data_refs[0]) == 3
+    for ref in canonical.group_data_refs[0]:
+        rows = canonical.tensors[ref.tensor_idx].tensor
+        host = rows[0, : ref.page_size_bytes].clone()
+        rows[1, : ref.page_size_bytes].copy_(host)
+    assert storage[:8].eq(0).all() and storage[-8:].eq(0).all()
+    for tensor, marker in markers:
+        assert tensor[: 2 * ratio].eq(marker).all()
+        assert tensor[2 * ratio :].eq(0).all()
+
+
 def test_ascend_connector_worker_accepts_aligned_mamba_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

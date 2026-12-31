@@ -13,14 +13,16 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    SlidingWindowSpec,
-)
+from tests.kv_cache_utils import bind_cache
+from vllm_ascend.attention.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.models.step5.sparse_attention import AscendStep5DSABackend
 
@@ -34,8 +36,8 @@ MAIN_PAGE_BYTES = 2 * BLOCK * NUM_KV_HEADS * HEAD_DIM * torch.bfloat16.itemsize 
 SUMMARY_PAGE_BYTES = (BLOCK // 8) * 256  # 4096
 
 
-def _dsa_spec() -> FullAttentionSpec:
-    base = FullAttentionSpec(
+def _dsa_spec() -> AttentionSpec:
+    base = AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_DIM,
@@ -45,20 +47,19 @@ def _dsa_spec() -> FullAttentionSpec:
     return AscendStep5DSABackend.customize_spec(base)
 
 
-def _swa_spec(*, is_draft: bool = False) -> SlidingWindowSpec:
-    return SlidingWindowSpec(
+def _swa_layer(*, is_draft: bool = False) -> KVCacheLayerConfig:
+    spec = AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_DIM,
         head_size_v=HEAD_DIM,
         dtype=torch.bfloat16,
-        sliding_window=512,
-        is_draft=is_draft,
     )
+    return replace(SlidingWindowManager.layer_config(spec, sliding_window=512), is_draft=is_draft)
 
 
-def _summary_spec() -> FullAttentionSpec:
-    return FullAttentionSpec(
+def _summary_spec() -> AttentionSpec:
+    return AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=1,
         head_size=256,
@@ -79,18 +80,18 @@ def _ring_spec() -> CircularBufferSpec:
     )
 
 
-def _step5_specs(num_dsa: int = 23, num_swa: int = 69, num_mtp: int = 0) -> dict:
-    specs: dict = {}
+def _step5_layer_configs(num_dsa: int = 23, num_swa: int = 69, num_mtp: int = 0) -> dict[str, KVCacheLayerConfig]:
+    configs: dict[str, KVCacheLayerConfig] = {}
     for i in range(num_dsa):
         prefix = f"model.layers.{i * 4}.self_attn.attn"
-        specs[prefix] = _dsa_spec()
-        specs[f"{prefix}.sparse_summary_cache"] = _summary_spec()
-        specs[f"{prefix}.csa_tail_ring"] = _ring_spec()
+        configs[prefix] = FullAttentionManager.layer_config(_dsa_spec())
+        configs[f"{prefix}.sparse_summary_cache"] = FullAttentionManager.layer_config(_summary_spec())
+        configs[f"{prefix}.csa_tail_ring"] = CircularBufferManager.layer_config(_ring_spec())
     for j in range(num_swa):
-        specs[f"model.layers.swa_{j}.self_attn.attn"] = _swa_spec()
+        configs[f"model.layers.swa_{j}.self_attn.attn"] = _swa_layer()
     for m in range(num_mtp):
-        specs[f"mtp.layers.{m}.self_attn.attn"] = _swa_spec(is_draft=True)
-    return specs
+        configs[f"mtp.layers.{m}.self_attn.attn"] = _swa_layer(is_draft=True)
+    return configs
 
 
 def _vllm_config(*, num_gpu_blocks_override: int | None = None):
@@ -123,8 +124,9 @@ def test_dsa_backend_declares_blnhc_and_gbsa_block_stride_alignment() -> None:
     assert spec.get_block_stride_alignment() == GBSA_ALIGNMENT_BYTES
     aligned = AscendStep5DSABackend.customize_spec(replace(spec, block_stride_alignment=1024))
     assert aligned.get_block_stride_alignment() == 3072
+    page = torch.empty((3, NUM_KV_HEADS, BLOCK, 2 * HEAD_DIM * torch.bfloat16.itemsize), dtype=torch.uint8)
     with pytest.raises(ValueError, match="ASCEND_STEP5_DSA"):
-        AscendStep5DSABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC)
+        bind_cache(AscendStep5DSABackend, spec, page, layout=KVCacheLayout.LBNHC)
 
 
 @pytest.mark.parametrize(
@@ -149,9 +151,9 @@ def test_builder_delegates_step5_to_upstream_blnhc_planner(
 ) -> None:
     builder = AscendKVCacheConfigBuilder()
     vllm_config = _vllm_config()
-    specs = _step5_specs(num_dsa=num_dsa, num_swa=num_swa, num_mtp=num_mtp)
+    layer_configs = _step5_layer_configs(num_dsa=num_dsa, num_swa=num_swa, num_mtp=num_mtp)
 
-    groups = builder.get_kv_cache_groups(vllm_config, make_layer_cache_configs(specs))
+    groups = builder.get_kv_cache_groups(vllm_config, layer_configs)
     assert len(groups) == 5
     # Group 0 pairs every DSA layer with its sparse summary cache.
     assert set(groups[0].kv_cache_specs.values()) == {_dsa_spec(), _summary_spec()}

@@ -16,9 +16,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from tests.ut.kvpp_utils import cache_model_config
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.cache_config import (
     DSV41_INT8_CACHE_DTYPE,
+    DeepseekV41CacheMixin,
     get_deepseek_v41_pool_bytes_per_block,
     group_layer_configs,
     place_deepseek_v41_cache,
@@ -90,7 +92,7 @@ def test_int8_long_kv_views_and_capacity(draft_layers):
     assert groups == _cache_groups(configs)
     assert len({name for g in groups for name in g.layer_names}) == len(configs)
     page = INT8_BLOCK_BYTES
-    assert get_deepseek_v41_pool_bytes_per_block(groups) == page
+    assert _pool_bytes_per_block(groups) == page
     runtime = NS(cache_config=CacheConfig(prefix_cache_retention_interval=None))
     cfg = place_deepseek_v41_cache(runtime, groups, num_blocks=3)
     assert cfg.num_blocks == 3 and cfg.has_mixed_precision_kv_cache
@@ -251,7 +253,12 @@ def _plan_int8_long_kv(pcp, tp):
 
     layer_configs = _cache_configs(int8_long_kv=True)
     runtime = NS(
-        model_config=NS(max_model_len=1024, original_max_model_len=1024, hf_config=NS(model_type="deepseek_v41")),
+        model_config=cache_model_config(
+            DeepseekV41CacheMixin,
+            max_model_len=1024,
+            original_max_model_len=1024,
+            hf_config=NS(model_type="deepseek_v41"),
+        ),
         max_in_flight_tokens=256,
         scheduler_config=NS(disable_hybrid_kv_cache_manager=False, max_num_seqs=2),
         parallel_config=NS(
@@ -268,7 +275,7 @@ def _plan_int8_long_kv(pcp, tp):
     )
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(runtime, layer_configs)
-    assert builder._get_pool_bytes_per_block(runtime, groups) == INT8_BLOCK_BYTES
+    assert kv_cache_planning._pool_bytes_per_block_from_builder(builder, runtime, groups) == INT8_BLOCK_BYTES
     budgets = [(256 + i) * INT8_BLOCK_BYTES + 17 for i in range(8)]
     with patch(
         "vllm.platforms.current_platform.get_kv_cache_config_builder_cls",

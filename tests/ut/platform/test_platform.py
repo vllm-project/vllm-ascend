@@ -33,7 +33,6 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     validate_dcp_kv_interleave,
 )
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.core.short_request_first_scheduler import ShortRequestFirstAsyncScheduler, ShortRequestFirstScheduler
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.feature_validation import (
@@ -64,6 +63,7 @@ from vllm_ascend.platform import (
     _normalize_sleep_backend,
     _setup_compile_backend,
 )
+from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
@@ -197,7 +197,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     with patch.object(DefaultKVCacheConfigBuilder, "get_kv_cache_groups", side_effect=[groups, local_groups]):
         assert builder.get_kv_cache_groups(config, {}) is groups
         # A single rank can see a different block size from EngineCore.
-        assert builder.get_kv_cache_groups(worker.vllm_config, {}, resolve_dcp_interleave=False) is local_groups
+        assert builder._get_native_groups(worker.vllm_config, {}) is local_groups
         assert worker.vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
 
     VllmConfig.adjust_dcp_kv_cache_interleave_size(config, groups)
@@ -332,7 +332,7 @@ def test_dcp_kernel_interleave_uses_declared_geometry():
     [("fp8", "MooncakeConnectorV2"), ("int8", "MooncakeConnectorV2"), ("fp8", "AscendStoreConnector")],
 )
 def test_kimi_resolves_interleave_after_backend_sizing(cache_dtype, connector):
-    import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+    import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
 
     cache_config = CacheConfig()
     # This test starts after Ascend's cache dtype registration and validation.

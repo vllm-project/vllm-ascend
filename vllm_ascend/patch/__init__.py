@@ -687,13 +687,8 @@
 #
 # ** 10. File: worker/patch_bind_kv_cache.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   Shared `bind_kv_cache_to_layers` helper for Ascend materialized KV caches.
-#   `worker/patch_attn_utils.py` installs it onto
-#   `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers` (see entry 4 under
-#   `worker/patch_attn_utils.py`), and the 310P V2 Model Runner imports it
-#   directly. Known unpackers and opted-in layers use their own hooks.
-#   Other layers use a registered `kv_cache_adapter` or receive the views
-#   by direct assignment.
+#   Only split transfer buffers and the 310P runner need the legacy
+#   materialized-state helper. Colocated MRV2 uses Core layer binding.
 #
 # ** 11. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -737,80 +732,18 @@
 #
 # ** 13. File: worker/patch_attn_utils.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs`
-#    Why:
-#       The current v2 worker goes through the shared upstream helper to build
-#       KV cache layer configs. For Ascend MLA layers that helper returns the
-#       generic `MLAAttentionSpec`, but NPU-side cache allocation and reshape
-#       logic expects `AscendMLAAttentionSpec`.
-#    How：
-#       Monkey-patch `get_kv_cache_layer_configs` so regular attention layers
-#       keep the upstream behavior while MLA layers are rewritten to
-#       `AscendMLAAttentionSpec`, including the FA-quant head-size adjustment.
-#    Related PR (if no, explain why):
-#       No. This is a plugin-side compatibility patch for the current upstream
-#       helper path.
-#    Future Plan:
-#       Remove this patch once upstream adds a backend hook for KV cache spec
-#       construction or v2 worker no longer depends on the shared v1 helper.
+#   Target: Transformers attention registration
+#   Why: The vLLM attention forward assumes a view-compatible Q/K/V layout.
+#   How: Materialize inputs at the Transformers boundary.
+#   Related PR: vLLM #63384
+#   Future plan: Remove when the Transformers forward accepts strided inputs.
 #
-#   2. `DeepseekV32IndexerCache.get_attn_backend`
-#    Why:
-#       SFA indexer cache layers require the Ascend cache-only backend;
-#       the upstream indexer backend is GPU-specific.
-#    How：
-#       Route SFA indexer cache layers to the existing
-#       `AscendSFAIndexerBackend`, or `AscendHiSparseIndexerBackend` when
-#       HiSparse is enabled. The model wrapper uses the cache's backend choice.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm-ascend/pull/13069
-#    Future Plan:
-#       Remove this patch once upstream adds a backend hook for KV cache spec
-#       construction or v2 worker no longer depends on the shared v1 helper.
-#
-#   3. `vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes`
-#    Why:
-#       vLLM #57169 stops splitting a cache group whose KV tensors are
-#       block-outermost packed (`block_stride > layer_stride`). Ascend layerwise
-#       reuse aliases layers inside one physical slot (`layer_stride == 0`), so
-#       the group silently keeps the manager block size while NoPE SFA
-#       addresses 256-token blocks although its backend, metadata builder and
-#       block table all expect 128-token kernel blocks, so KV is read wrong.
-#    How：
-#       Re-run the selection with an alias-aware packing check
-#       (`0 < layer_stride < block_stride`) so alias layouts still split.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/57169
-#    Future Plan:
-#       Remove this patch once upstream stops treating alias layouts as packed.
-#
-#   4. `vllm.v1.worker.gpu.attn_utils.allocate_kv_cache`,
-#      `vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers`
-#    Why:
-#       Ascend allocates materialized per-layer (k, v) tuples and Mamba state
-#       lists/tuples rather than upstream's standardized single-tensor layout
-#       (vLLM #51718), so it needs its own allocation and layer-binding hooks.
-#    How:
-#       Rebind `allocate_kv_cache` to
-#       `vllm_ascend.worker.v2.attn_utils.allocate_kv_cache_main` and
-#       `bind_kv_cache_to_layers` to
-#       `vllm_ascend.patch.worker.patch_bind_kv_cache.bind_kv_cache_to_layers`.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/51718
-#       https://github.com/vllm-project/vllm/pull/53781
-#    Future Plan:
-#       Remove once upstream exposes a backend hook for KV cache
-#       allocation/binding or Ascend aligns with the single-tensor layout.
-#
-#   5. `vllm.v1.worker.utils.AttentionGroup._with_kernel_block_table`
-#    Why:
-#       310P V2 already supplies kernel block IDs.
-#    How:
-#       Skip expansion for groups marked as kernel-granular.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/57169
-#    Future Plan:
-#       Remove when 310P target and draft paths supply manager block IDs.
+#   Target: vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes
+#   Why: A single common kernel size can lose the logical block size when
+#       attention backends select different kernel sizes within a cache group.
+#   How: Keep the manager block size for opted-in groups at the MRv2 call site.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when Core negotiates per-attention-group kernel sizes.
 #
 # ** 14. File: worker/patch_block_table.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -961,42 +894,21 @@
 #
 # ** 21. File: worker/patch_model_runner.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.model_runner.GPUModelRunner.initialize_kv_cache`
-#    Why:
-#       Upstream filters per-layer cache values by `cache.device`, but Ascend
-#       allocates K/V tuples and Conv/SSM lists. Returning only the first tensor
-#       avoids that error but drops V/SSM from the dictionary given to connectors.
-#    How:
-#       Adapt the upstream initializer to flatten only the runner's cache list
-#       before device filtering. Preserve the original dictionary and container
-#       types for model bindings and connector registration; remove the old
-#       first-tensor wrapper in patch_attn_utils.py.
-#       Preserve #55688's ReplaySSM tracker collection for inherited scheduler
-#       block copies when the supported upstream exports that collector.
-#    Related PR (if no, explain why):
-#       No upstream PR linked; this adapts Ascend multi-tensor allocations.
-#    Future Plan:
-#       Remove this override when upstream supports multi-tensor allocations
-#       during device filtering without truncating connector cache entries.
-#       Until then, keep the copied initializer aligned with supported vLLM.
+#   Target: vllm.v1.worker.gpu.model_runner.copy_kv_cache_blocks_inplace
+#   Why: Segmented caches can hold separate planes for the same logical block.
+#   How: Copy each physical segment, including all kernel blocks in a page.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when Core supports segmented block copies.
 #
-#   2. `vllm.v1.worker.gpu.model_runner.copy_kv_cache_blocks_inplace`
-#    Why:
-#       Runner cache flattening alone does not establish that upstream's
-#       storage-copy paths support every Ascend segmented cache layout.
-#    How:
-#       Rebind the helper imported by the MRv2 runner to the existing Ascend
-#       implementation, which copies individual tensor segments and deduplicates
-#       views by data_ptr. Its existing layout restrictions still apply.
-#    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm-ascend/pull/17451
-#    Future Plan:
-#       Remove this rebind once the upstream helper is validated for supported
-#       Ascend layouts, including segmented Conv/SSM storage, shared views and
-#       multiple kernel blocks per scheduler block. If #17451 is integrated,
-#       consolidate the duplicate runner rebind into one patch module.
+#   Target: vllm.v1.worker.gpu.model_runner.init_kv_cache (worker/v2/kv_cache_init.py)
+#   Why: Transfer buffers require alignment and the runner does not expose allocate.
+#   How: Supply a context-local allocator during transfer initialization unless
+#       HiSparse AscendStore is active. Preserve explicit allocators and restore
+#       the original function when the last active scope exits.
+#   Related PR: vllm-ascend #28062
+#   Future plan: Remove when the runner forwards a caller-provided allocator.
 #
-#   3. `vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp`
+#   Target: vllm.v1.worker.gpu.model_runner.dispatch_cg_and_sync_dp
 #    Why:
 #       With sharded PCP decode, the dispatch token count is rank-local, but
 #       the runner still passes the global request count, so no uniform decode

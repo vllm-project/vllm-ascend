@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import torch
 
 from vllm_ascend.attention import indexer
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.models.glm54 import flashinfer as fi
 from vllm_ascend.models.glm54 import mla_prolog as mla
 from vllm_ascend.models.glm54.indexer import Glm54IndexerBackend, Glm54IndexerMetadataBuilder
@@ -211,9 +211,9 @@ class TestFlashInferGLM54(unittest.TestCase):
         with patch.object(indexer, "enable_sfa_dcp_replicated_indexer", return_value=False):
             spec = impl._build_cache_spec(source, config)
             self.assertEqual(impl.num_cache_tensors, 2)
-            shapes, dtypes = impl.get_runtime_shapes_and_dtypes(spec, 2)
-            self.assertEqual(shapes, ((2, 128, 1, 128), (2, 128, 1, 4)))
-            self.assertEqual(dtypes, (torch.float8_e4m3fn, torch.float8_e8m0fnu))
+            views = spec.split(torch.empty((2, spec.page_size_bytes), dtype=torch.uint8))
+            self.assertEqual(tuple(v.shape for v in views), ((2, 128, 1, 128), (2, 128, 1, 4)))
+            self.assertEqual(tuple(v.dtype for v in views), (torch.float8_e4m3fn, torch.float8_e8m0fnu))
             self.assertFalse(spec.cache_sparse_li_c4 or spec.cache_sparse_li_c8)
             config.attention_config.indexer_kv_dtype = "fp8"
             impl.enable_sparse_li_c8 = True

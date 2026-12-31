@@ -25,7 +25,7 @@ from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec
 
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
@@ -37,6 +37,8 @@ from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
 from vllm_ascend.models.hy_v4_flash.attention_utils import HY4MLACacheMixin
 from vllm_ascend.models.hy_v4_flash.config import (
     PACKED_CACHE_FORMAT,
+    DecodeHiddenStateSpec,
+    PackedAttentionSpec,
     PackedSlidingWindowSpec,
     has_cann_prefill_operators,
     is_decode_consumer,
@@ -794,6 +796,7 @@ def _prefill_output_gate_stream(device):
 
 
 class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
+    binds_materialized_kv_cache = True
     supports_dcp = False
     ops: Any
     _decode_key_projection: torch.Tensor | None
@@ -1093,8 +1096,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             head_size=self.cache_width,
             dtype=torch.uint8 if self.use_fp8_cache else torch.bfloat16,
         )
+        index_geometry = self.decode_index_cache_geometry(vllm_config.cache_config.block_size)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            if index_geometry is not None:
+                return FullAttentionManager.layer_config(
+                    DecodeHiddenStateSpec(**geometry, decode_index_geometry=index_geometry)
+                )
             return FullAttentionManager.layer_config(HiddenStateCacheSpec(**geometry))
+        geometry["decode_index_geometry"] = index_geometry
         if self.is_window_layer:
             spec = PackedSlidingWindowSpec(
                 **geometry,
@@ -1108,7 +1117,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 # A P/D consumer can replay the final prefill token.
                 extra_retained_tokens=spec.extra_retained_tokens,
             )
-        return FullAttentionManager.layer_config(MLAAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT))
+        return FullAttentionManager.layer_config(PackedAttentionSpec(**geometry, cache_dtype_str=PACKED_CACHE_FORMAT))
 
     def _project_query(self, hidden_states, q_a=None):
         if q_a is None:

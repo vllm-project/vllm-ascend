@@ -46,3 +46,14 @@ def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
     if len(page_sizes) != 1 or attention_group_count != 1 or mamba_spec is None:
         return {}
     return shared_slots
+
+
+def get_310p_private_pool_bytes_per_block(vllm_config, groups) -> int | None:
+    """Only private 310P buffers need a capacity override."""
+    device_groups = [group for group in groups if not group.host_resident]
+    if len(device_groups) <= 1:
+        return None
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if get_310p_shared_cache_slots(device_groups, layout):
+        return None
+    return sum(spec.page_size_bytes for group in device_groups for spec in group.kv_cache_specs.values())

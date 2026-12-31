@@ -7,8 +7,8 @@ from typing import Any, ClassVar
 
 import torch
 
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, get_sfa_qsfa_packed_head_dim, get_tq_fused_slot_bytes
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import HEAD_DIM
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
 

@@ -4,9 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec
+from tests.ut.cache_fixtures import MambaLayout, make_cache_group
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import (
     LookupKeyClient,
@@ -29,22 +31,22 @@ class TestBoundedLookup(unittest.TestCase):
         for ranks in (1, 2, 4):
             with self.subTest(ranks=ranks), tempfile.TemporaryDirectory(prefix="kv-lookup-") as rpc_dir:
                 groups = [
-                    KVCacheGroupSpec(
+                    make_cache_group(
                         ["layer.0"],
-                        FullAttentionSpec(
+                        AttentionSpec(
                             block_size=16,
                             num_kv_heads=1,
                             head_size=1,
                             dtype=torch.float32,
                         ),
                     ),
-                    KVCacheGroupSpec(
+                    make_cache_group(
                         ["layer.1"],
-                        LegacyMambaSpec(
+                        MambaLayout(
                             block_size=16,
                             shapes=((4,),),
                             dtypes=(torch.float32,),
-                            mamba_cache_mode="align",
+                            params=MambaManager.Params(enable_prefix_caching=True),
                         ),
                     ),
                 ]

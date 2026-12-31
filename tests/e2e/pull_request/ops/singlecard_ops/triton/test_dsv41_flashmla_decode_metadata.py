@@ -9,7 +9,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheLayer
 from vllm_ascend.attention.dsa_v41_flashmla_metadata import FlashMLADraftBackend, FlashMLADraftMetadataBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import can_batch, flush_swa_groups
 from vllm_ascend.models.deepseek_v41.flashmla_kv.decode_metadata import (
     allocate_swa_rows,

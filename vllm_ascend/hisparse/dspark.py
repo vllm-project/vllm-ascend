@@ -9,7 +9,7 @@ from vllm.config import VllmConfig
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole, KVCacheLayerConfig
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 
 
 def select_hisparse_groups_for_dspark(

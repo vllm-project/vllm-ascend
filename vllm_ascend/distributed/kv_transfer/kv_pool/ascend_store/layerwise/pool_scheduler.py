@@ -18,7 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.dspark_prefix_cache import DSparkPrefixKeys
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
-    get_layerwise_reuse_backing_bytes,
+    layerwise_reuse_enabled,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
@@ -63,7 +63,7 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         self.dspark_draft_only_group_ids = frozenset(getattr(kv_cache_config, "dspark_draft_only_group_ids", ()))
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.load_async = False
-        self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        self.layerwise_offload = self.use_layerwise and layerwise_reuse_enabled(kv_cache_config)
         self._prefetched_external_hit: tuple[Request, StoreLookupResult | None] | None = None
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (

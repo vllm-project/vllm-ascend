@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ascend circular and retained Window cache managers."""
+"""Retained sliding-window cache managers for layerwise KV Push."""
 
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
-
-
-class AscendCircularBufferManager(CircularBufferManager):
-    # Ring allocations can reuse pages previously owned by attention groups.
-    # Report those IDs to the worker so it zeros the shared backing.
-    zeroes_new_blocks = True
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 
 class _PushWindowLookup(SlidingWindowManager):

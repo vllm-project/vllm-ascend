@@ -27,7 +27,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -950,6 +950,14 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         super()._register_transfer_buffers(list(regions), list(regions.values()))
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         config = self.kv_cache_config
         transfer_group_ids = set(config.transfer_group_ids)
         if config.hisparse_shared_host_pool and self.tp_rank != 0:
@@ -1016,6 +1024,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         }
 
     def _bind_indexer_caches(self, caches, device_groups, context) -> None:
+        logical_blocks = getattr(getattr(self, "kv_cache_config", None), "num_blocks", None)
         for group in device_groups:
             if group.role != "hisparse_indexer" and not _is_packed_c8_window(group):
                 continue
@@ -1026,7 +1035,9 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
                     if group.role == "hisparse_indexer":
                         manager_size = getattr(context[name], "hisparse_manager_block_size", parts[0].shape[1])
                         self._indexer_pages_per_block[name] = manager_size // parts[0].shape[1]
-                    caches[name] = [cache[::stride] for cache in parts]
+                    if logical_blocks is None or (parts and parts[0].shape[0] > logical_blocks):
+                        parts = [cache[::stride] for cache in parts]
+                    caches[name] = list(parts)
 
     @staticmethod
     def _bind_pooled_destination_caches(caches, device_groups, context) -> None:

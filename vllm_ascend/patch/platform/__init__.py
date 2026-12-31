@@ -29,7 +29,7 @@ else:
     import vllm_ascend.patch.platform.patch_mamba_config_310  # noqa
 
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
-import vllm_ascend.patch.platform.patch_kv_cache_owner_map  # noqa
+import vllm_ascend.patch.platform.patch_kv_cache_planning  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
@@ -45,27 +45,16 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 
 import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 
-# ** File: platform/patch_kv_cache_owner_map.py **
+# ** File: platform/patch_kv_cache_planning.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.kv_cache_planning.plan_kv_cache`
-#   2. `vllm.v1.engine.core.plan_kv_cache`
-#    Why:
-#       Upstream builds the scheduler config from scratch, so it lacks the
-#       Ascend annotations the worker cache config carries (the transfer config
-#       and the DSpark context/draft-only group ids).
-#    How:
-#       Carry those annotations from the first worker config onto the scheduler
-#       config. The builder's own ``scheduler_metadata_fields`` names the
-#       forwarded fields; an explicit list is the fallback for configs built
-#       without the Ascend builder.
-#       Group ownership is no longer propagated: Mooncake layerwise resolves it
-#       from `KVCacheConfig.pipeline_stages`/`stage_groups` on both lanes.
-#    Related PR (if no, explain why):
-#       vLLM #71176 exposes the stage plan to both halves of Mooncake.
-#    Future Plan:
-#       Remove this patch once upstream keeps Ascend's scheduler annotations or
-#       the workers stop stamping them.
-#       Track removal in https://github.com/vllm-project/vllm-ascend/issues/25940
+#   Target: vllm.v1.engine.core.plan_kv_cache
+#   Why: Core builds the scheduler config separately. All stages must also
+#       agree on layerwise reuse even when only one stage reuses storage.
+#   How: Forward scheduler_metadata_fields from the first worker and share
+#       the reuse flag. Keep physical budgets local to each worker.
+#   Related PR: vLLM #71176 exposes native stage ownership to Mooncake.
+#   Future plan: Remove once Core carries the annotations and shared reuse
+#       decision. Track https://github.com/vllm-project/vllm-ascend/issues/25940
 #
 # ** File: platform/patch_example_connector.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

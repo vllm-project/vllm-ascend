@@ -18,8 +18,8 @@ from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLAImpl
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware_profile import HardwareCapability
 from vllm_ascend.quantization.methods import AscendW8A8LinearMethod
 

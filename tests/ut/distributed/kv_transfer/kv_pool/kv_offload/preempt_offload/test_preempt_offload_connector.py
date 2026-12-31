@@ -32,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.outputs import KVConnectorOutput
 
 from tests.ut.core.test_dyntra_lb_scheduler import make_dyntra_test_config
-from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 
 # Clean up stale mock modules installed by other kv offload tests that replace
 # real kv_transfer packages with fake modules, breaking imports of this package.
@@ -1294,12 +1293,87 @@ def test_worker_keeps_mamba_views_separate_from_attention(reverse, attention_sca
         torch.testing.assert_close(ssm[0], ssm_before)
 
 
-@pytest.mark.parametrize("manager_cls", [CircularBufferManager, AscendCircularBufferManager])
+def test_worker_resolves_raw_core_pages_from_forward_context():
+    from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
+
+    num_blocks, block_size, head_dim = 4, 2, 4
+    attn_raw = torch.arange(num_blocks * 2 * block_size * head_dim, dtype=torch.float16).reshape(
+        num_blocks, 2, block_size, head_dim
+    )
+    half = num_blocks * block_size * head_dim
+    flat_attn = attn_raw.view(-1)
+    k_plane = flat_attn[:half].view(num_blocks, block_size, 1, head_dim)
+    v_plane = flat_attn[half:].view(num_blocks, block_size, 1, head_dim)
+    attn_planes = KVCacheComponentPlanes((k_plane, v_plane))
+
+    mamba_page_ints = 36
+    mamba_raw = torch.arange(num_blocks * mamba_page_ints * 4, dtype=torch.uint8).reshape(
+        num_blocks, 1, 1, mamba_page_ints * 4
+    )
+    conv = mamba_raw.view(torch.int32).as_strided((num_blocks, 6, 4), (mamba_page_ints, 4, 1))
+    ssm = mamba_raw.view(torch.int32).as_strided((num_blocks, 3, 4), (mamba_page_ints, 4, 1), 24)
+
+    attn_spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=head_dim, dtype=torch.float16)
+    mamba_spec = MambaSpec(
+        block_size=16,
+        shapes=((6, 4), (3, 4)),
+        dtypes=(torch.int32, torch.int32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            SimpleNamespace(size=attn_raw.nbytes, layers=["attn"]),
+            SimpleNamespace(size=mamba_raw.nbytes, layers=["mamba"]),
+        ],
+        kv_cache_groups=[
+            _make_group(attn_spec, layer_names=["attn"]),
+            _make_group(mamba_spec, manager_config=MambaManager.config(), layer_names=["mamba"]),
+        ],
+    )
+    vllm_config = SimpleNamespace(
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "attn": SimpleNamespace(kv_cache=attn_planes),
+                "mamba": SimpleNamespace(kv_cache=(conv, ssm)),
+            }
+        ),
+    )
+    worker = PreemptOffloadWorker(vllm_config, config, None)
+    zeros = torch.zeros
+
+    def unpinned_zeros(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return zeros(*args, **kwargs)
+
+    module = "vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.worker"
+    with (
+        patch(f"{module}.torch.zeros", side_effect=unpinned_zeros),
+        patch(f"{module}.torch.npu.Stream"),
+        patch(f"{module}.torch.npu.synchronize"),
+        patch(f"{module}.torch.npu.stream", side_effect=lambda stream: nullcontext()),
+        patch(f"{module}.torch.npu.Event"),
+    ):
+        worker.register_kv_caches({"attn": attn_raw, "mamba": mamba_raw})
+        assert worker.gpu_kv_caches is not None
+        assert set(worker.gpu_kv_caches) == {"attn.0", "attn.1", "mamba.0", "mamba.1"}
+        assert list(worker.mamba_conv_cache_bindings) == ["mamba.0"]
+        expected_k = k_plane[3].clone()
+        expected_v = v_plane[3].clone()
+        worker._submit_transfer([3], [0], 1, is_store=True, sync=True)
+        k_plane[0].zero_()
+        v_plane[0].zero_()
+        worker._submit_transfer([0], [0], 2, is_store=False, sync=True)
+        torch.testing.assert_close(k_plane[0], expected_k)
+        torch.testing.assert_close(v_plane[0], expected_v)
+
+
 @pytest.mark.parametrize("load_start", [0, 48])
-def test_preempt_offload_ring_uses_single_private_block(manager_cls, load_start):
+def test_preempt_offload_ring_uses_single_private_block(load_start):
     spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float32)
     config = SimpleNamespace(
-        kv_cache_groups=[_make_group(spec, manager_config=manager_cls.config(), layer_names=["ring"])]
+        kv_cache_groups=[_make_group(spec, manager_config=CircularBufferManager.config(), layer_names=["ring"])]
     )
     scheduler = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
     scheduler.dcp_world_size = 1

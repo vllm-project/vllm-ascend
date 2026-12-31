@@ -4,19 +4,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from math import gcd
 from typing import TYPE_CHECKING
 
 from vllm.triton_utils import HAS_TRITON
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.core.kv_cache_planning import _group_layers_by_spec, _pool_bytes_per_block
+from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 
 if TYPE_CHECKING:
+    import torch
     from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, KVCacheSpec
 
 
@@ -61,9 +62,31 @@ def uses_eager_prefill_fusions(vllm_config) -> bool:
 PACKED_CACHE_FORMAT = "hy4_packed"
 
 
+class _DecodeIndexBudget:
+    @staticmethod
+    def get_ascend_pool_bytes_per_block(config, groups):
+        return get_hy4_kv_cache_bytes_per_block(config, groups)
+
+
 @dataclass(frozen=True, kw_only=True)
-class PackedSlidingWindowSpec(MLAAttentionSpec, SlidingWindowSpec):
+class PackedAttentionSpec(_DecodeIndexBudget, MLAAttentionSpec):
+    # Report off-pool pages to EngineCore without changing the main page stride.
+    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class DecodeHiddenStateSpec(_DecodeIndexBudget, HiddenStateCacheSpec):
+    decode_index_geometry: tuple[torch.dtype, int, torch.dtype | None]
+
+
+@dataclass(frozen=True, kw_only=True)
+class PackedSlidingWindowSpec(PackedAttentionSpec):
     """Keep native MLA storage and the window tags read by legacy PD consumers."""
+
+    sliding_window: int
+    extra_retained_tokens: int = 0
+    bounded_replay: bool = False
+    is_draft: bool = field(default=False, compare=False)
 
 
 def is_hy4_packed_cache(spec: KVCacheSpec) -> bool:
@@ -97,8 +120,16 @@ def group_hy4_packed_cache(configs: dict[str, KVCacheLayerConfig], *, interleave
             layer_groups = (names[start : start + group_size] for start in range(0, len(names), group_size))
         for group_layers in layer_groups:
             layers = {name: configs[name] for name in group_layers}
-            if len({config.spec for config in layers.values()}) != 1:
-                raise ValueError("HY4 packed cache layers in a group must have identical specs.")
+            # Core compares the full spec across workers. Within this group
+            # only the main pages need to be physically interchangeable.
+            main_pages = {
+                replace(layer.spec, decode_index_geometry=None)
+                if isinstance(layer.spec, PackedAttentionSpec)
+                else layer.spec
+                for layer in layers.values()
+            }
+            if len(main_pages) != 1:
+                raise ValueError("HY4 packed cache layers in a group must have identical main pages.")
             groups.append(KVCacheGroup.from_layers(layers))
     return groups
 
@@ -107,35 +138,39 @@ def get_hy4_kv_cache_bytes_per_block(vllm_config, kv_cache_groups) -> int | None
     """Return the device bytes per block for HY4's overlaid pool and decode pages."""
     if not kv_cache_groups:
         return None
-    groups = [(group, group.kv_cache_specs) for group in kv_cache_groups if not group.host_resident]
-    if not groups or not all(is_hy4_packed_cache(spec) for _, layouts in groups for spec in layouts.values()):
+    groups = [group for group in kv_cache_groups if not group.host_resident]
+    if not groups or not all(
+        is_hy4_packed_cache(spec) or isinstance(spec, HiddenStateCacheSpec)
+        for group in groups
+        for spec in group.kv_cache_specs.values()
+    ):
         return None
-    # HY4 overlays equally sized groups on one shared backing; the largest
-    # group determines the physical page bytes per block.
-    pool_bytes = max(sum(spec.page_size_bytes for spec in layouts.values()) for _, layouts in groups)
-    return pool_bytes + _get_hy4_decode_index_bytes_per_block(vllm_config, groups)
+    extra = _get_hy4_decode_index_bytes_per_block(groups)
+    if not extra:
+        # Let Core probe the actual single-backing placement.
+        return None
+    # Core accounts for layout-specific stride alignment. Only decode index
+    # pages allocated outside the backing are specific to this backend.
+    return _pool_bytes_per_block(vllm_config, kv_cache_groups) + extra
 
 
-def _get_hy4_decode_index_bytes_per_block(vllm_config, groups) -> int:
-    """Return the per-block memory of decode-only index pages allocated off-pool."""
-    layers = getattr(getattr(vllm_config, "compilation_config", None), "static_forward_context", None) or {}
-    # Full-attention groups overlay by layer position, so two groups of six
-    # full layers need six physical decode-page slots, not twelve.
-    slots: dict[int, int] = {}
-    for group, layouts in groups:
-        block_size = group.block_size
-        for position, name in enumerate(layouts):
-            layer = layers.get(name)
-            geometry = getattr(layer, "decode_index_cache_geometry", None)
+def _get_hy4_decode_index_bytes_per_block(groups) -> int:
+    """Groups overlay by position. Worker allocations also distinguish index geometry."""
+    slots = set()
+    total = 0
+    for group in groups:
+        # Core packs equal specs together (A, B, A becomes A, A, B).
+        # Count aliases by physical slot after PP projection, not input order.
+        ordered_specs = (spec for spec, names in _group_layers_by_spec(group).items() for _ in names)
+        for position, spec in enumerate(ordered_specs):
+            geometry = getattr(spec, "decode_index_geometry", None)
             if geometry is None:
                 continue
-            resolved = geometry(block_size)
-            if resolved is None:
+            key = (position, spec.block_size, spec.head_size, spec.dtype, geometry)
+            if key in slots:
                 continue
-            pages_dtype, ratio, scales_dtype = resolved
-            page_bytes = block_size // ratio
-            slot_bytes = page_bytes * INDEX_DIM * pages_dtype.itemsize
-            if scales_dtype is not None:
-                slot_bytes += page_bytes * scales_dtype.itemsize
-            slots[position] = max(slots.get(position, 0), slot_bytes)
-    return sum(slots.values())
+            slots.add(key)
+            pages_dtype, ratio, scales_dtype = geometry
+            scale_bytes = scales_dtype.itemsize if scales_dtype is not None else 0
+            total += (group.block_size // ratio) * (INDEX_DIM * pages_dtype.itemsize + scale_bytes)
+    return total

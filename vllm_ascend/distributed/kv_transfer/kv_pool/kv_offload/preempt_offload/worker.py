@@ -77,6 +77,14 @@ class PreemptOffloadWorker:
         ],
     ) -> None:
         """Register KV caches and initialize CPU/NPU transfer resources."""
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         if not kv_caches:
             logger.warning("No KV caches to offload.")
             return
@@ -108,12 +116,19 @@ class PreemptOffloadWorker:
         mamba_cache_name_by_view: dict[tuple[int, torch.Size, tuple[int, ...], torch.dtype, bool], str] = {}
         cache_name_max_size: dict[int, int] = {}
         for layer_name, layer_tensor in kv_caches.items():
+            mamba_spec = mamba_layers.get(layer_name)
+            if (
+                mamba_spec is not None
+                and isinstance(layer_tensor, torch.Tensor)
+                and layer_tensor.ndim == 4
+                and hasattr(mamba_spec, "split_states")
+            ):
+                layer_tensor = mamba_spec.split_states(layer_tensor)
             states = list(enumerate(layer_tensor)) if isinstance(layer_tensor, (tuple, list)) else [(0, layer_tensor)]
             for state_idx, single_tensor in states:
                 logical_name = f"{layer_name}.{state_idx}" if isinstance(layer_tensor, (tuple, list)) else layer_name
                 if single_tensor.numel() == 0:
                     continue
-                mamba_spec = mamba_layers.get(layer_name)
                 ptr = single_tensor.data_ptr()
                 layer_tensor_scale = single_tensor.shape[0] // self.num_gpu_blocks
                 # One tensor row is a kernel block; scale counts rows per logical block.

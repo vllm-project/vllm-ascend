@@ -3,19 +3,22 @@
 """Plan layerwise cache reuse from native cache groups."""
 
 from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import replace
+from hashlib import sha256
 from math import lcm
-from types import MappingProxyType
 from typing import Any
 
 from vllm.config import VllmConfig
-from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import get_backend_class
+from vllm_ascend.models.common.kv_cache import get_cache_reuse_policy as get_cache_reuse_policy
 
 from .layerwise_cache_layout import (
+    LAYERWISE_REUSE_BACKING_BYTES,
     CacheReusePolicy,
     LayerwiseCacheConfig,
     LayerwiseReuseLayout,
@@ -24,29 +27,8 @@ from .layerwise_cache_layout import (
     get_cache_layer_indices,
     get_cache_views,
     get_layerwise_kv_cache_specs,
+    get_layerwise_reuse_backing_bytes,
 )
-
-CACHE_REUSE_POLICIES = MappingProxyType(
-    {
-        "glm_loop_text": "vllm_ascend.models.glm54.cache_reuse.GLM54_REUSE_POLICY",
-        "glm5_next": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "glm5_next_text": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "glm_moe_dsa": "vllm_ascend.models.glm5next.cache_reuse.GLM_CACHE_REUSE_POLICY",
-        "deepseek_v4": "vllm_ascend.models.deepseek_v4.cache_reuse.DEEPSEEK_V4_CACHE_REUSE_POLICY",
-        "qwen4_exp": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
-        "qwen4_exp_text": "vllm_ascend.models.qwen4_exp.cache_reuse.QWEN4_EXP_CACHE_REUSE_POLICY",
-        "kimi_linear": "vllm_ascend.models.kimi_k3.cache_reuse.KIMI_K3_CACHE_REUSE_POLICY",
-    }
-)
-
-
-def get_cache_reuse_policy(vllm_config: VllmConfig) -> CacheReusePolicy | None:
-    text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    model_type = getattr(text_config, "model_type", None)
-    if not isinstance(model_type, str):
-        return None
-    path = CACHE_REUSE_POLICIES.get(model_type)
-    return resolve_obj_by_qualname(path) if path is not None else None
 
 
 def get_layerwise_ascend_store_config(kv_transfer_config: Any) -> dict[str, Any] | None:
@@ -94,9 +76,28 @@ def get_layerwise_offload_config(kv_transfer_config: Any) -> dict[str, Any] | No
 
 class LayerwiseCachePlanner:
     @staticmethod
-    def can_reuse_spec(spec: KVCacheSpec, rules: SpecReuseRules | None) -> bool:
+    def can_reuse_spec(
+        spec: KVCacheSpec,
+        rules: SpecReuseRules | None,
+        *,
+        manager_cls: type | None = None,
+        allow_sliding_window: bool = False,
+    ) -> bool:
         """Apply the rule for the concrete spec type, defaulting to false."""
-        # Normalize compat LegacyMambaSpec (the sole MambaSpec subclass) until Stage C/D removes it.
+        from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
+
+        from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
+
+        # A plain AttentionSpec can also represent a window. Only a dedicated
+        # window spec or a policy preserving overlaid window packs can opt in.
+        if manager_cls is CircularBufferManager or (
+            not allow_sliding_window
+            and manager_cls is not None
+            and issubclass(manager_cls, SlidingWindowManager)
+            and not isinstance(spec, AscendSlidingWindowMLASpec)
+        ):
+            return False
+
         spec_type = MambaSpec if isinstance(spec, MambaSpec) else type(spec)
         rule = False if rules is None else rules.get(spec_type, False)
         result = rule(spec) if callable(rule) else rule
@@ -204,7 +205,12 @@ class LayerwiseCachePlanner:
                 for entry_name in group.layer_names
                 if entry_name not in self.draft_names
                 and self.layer_id_by_entry[entry_name] not in independent
-                and self.can_reuse_spec(self.spec_by_entry[entry_name], self.reuse_policy.spec_reuse_rules)
+                and self.can_reuse_spec(
+                    self.spec_by_entry[entry_name],
+                    self.reuse_policy.spec_reuse_rules,
+                    manager_cls=group.manager_cls,
+                    allow_sliding_window=preserve_native_bindings,
+                )
             }
         if reusable_entry_names:
             native_cache_views = get_cache_views(self.config, self.spec_by_entry)
@@ -416,3 +422,59 @@ def plan_layerwise_cache_reuse(
     ):
         raise ValueError("Layerwise offload requires device-resident cache tensors.")
     return layout
+
+
+def layerwise_bytes_per_block(
+    place: Callable[[VllmConfig, list[KVCacheGroup], int], KVCacheConfig],
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+) -> int | None:
+    """Probe the same projected placement that publishes the final reuse budget."""
+    extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
+    if extra_config is None or not kv_cache_groups or get_cache_reuse_policy(vllm_config) is None:
+        return None
+    probe = place(vllm_config, kv_cache_groups, 1)
+    return get_layerwise_reuse_backing_bytes(probe)
+
+
+def _layout_signature(layout: LayerwiseReuseLayout) -> str:
+    """Compare placement and rotation without sending a second layout to each rank."""
+    slots = sorted((t.offset, t.block_stride, t.layer_stride, t.size, tuple(t.layers)) for t in layout.kv_cache_tensors)
+    placement = (
+        slots,
+        sorted(layout.cache_view_sizes.items()),
+        sorted(layout.cache_layer_indices.items()),
+        sorted(layout.prefetch_layer_map.items()),
+        sorted(layout.reused_cache_names),
+        sorted(layout.draft_entry_names),
+        layout.independent_layers,
+        layout.num_prefetch_layers,
+    )
+    return sha256(repr(placement).encode()).hexdigest()
+
+
+def validate_layerwise_plan(config: KVCacheConfig, layout: LayerwiseReuseLayout | None) -> None:
+    """Reject drift before the worker replaces the native descriptors or binds a connector."""
+    expected = get_layerwise_reuse_backing_bytes(config)
+    actual = layout.kv_cache_tensors[0].size if layout is not None else None
+    if expected != actual:
+        raise RuntimeError(f"Layerwise reuse backing mismatch: planner={expected}, worker={actual} bytes.")
+    if layout is not None and getattr(config, "layerwise_reuse_signature", None) != _layout_signature(layout):
+        raise RuntimeError(f"Layerwise reuse layout mismatch at {actual} bytes: check slots and rotation dependencies.")
+
+
+def apply_layerwise_budget(vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """Publish actual backing bytes for this placement without changing runtime config."""
+    kv_transfer_config = kv_cache_config.kv_transfer_config
+    reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, vllm_config)
+    if reuse_layout is not None:
+        assert kv_transfer_config is not None
+        kv_cache_config.layerwise_reuse_signature = _layout_signature(reuse_layout)
+        kv_cache_config.kv_transfer_config = replace(
+            kv_transfer_config,
+            kv_connector_extra_config={
+                **kv_transfer_config.kv_connector_extra_config,
+                LAYERWISE_REUSE_BACKING_BYTES: reuse_layout.kv_cache_tensors[0].size,
+            },
+        )
+    return kv_cache_config

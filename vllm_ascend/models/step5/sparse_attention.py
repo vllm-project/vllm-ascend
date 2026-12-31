@@ -35,12 +35,8 @@ from typing import Any, ClassVar
 import torch
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
-from vllm.models.step5.common.csa_tail_ring import (  # type: ignore[import-not-found]
-    Step5CSATailRing,
-    Step5CSATailRingBackend,
-)
+from vllm.models.step5.common.csa_tail_ring import Step5CSATailRing  # type: ignore[import-not-found]
 from vllm.models.step5.common.sparse_summary_cache import (  # type: ignore[import-not-found]
-    Step5SparseSummaryBackend,
     Step5SparseSummaryCacheLayer,
 )
 from vllm.utils.torch_utils import get_dtype_size
@@ -54,11 +50,12 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-from vllm.v1.kv_cache_interface import AttentionSpec, compute_layer_kv_cache_shape_bytes
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes, get_blnhc_kv_cache_shapes
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_layout import resolve_page_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.models.step5.ops.generic_block_sparse_attention import (
     GBSAPrefillMetadata,
@@ -77,26 +74,8 @@ from vllm_ascend.ops.triton.step5.summary_update import (
 )
 
 
-def _auxiliary_cache_shapes(
-    spec: AttentionSpec,
-    num_blocks: int,
-    layout: KVCacheLayout = KVCacheLayout.BLNHC,
-    kernel_block_size: int | None = None,
-) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-    # Both auxiliary caches bind a single upstream [block, head, token, channel] view.
-    blocks, heads, tokens, width = compute_layer_kv_cache_shape_bytes(spec, num_blocks, kernel_block_size)
-    return ((blocks, heads, tokens, width // get_dtype_size(spec.dtype)),), (spec.dtype,)
-
-
-class AscendStep5CSATailRingBackend(Step5CSATailRingBackend):
-    get_runtime_shapes_and_dtypes = staticmethod(_auxiliary_cache_shapes)
-
-
 class AscendStep5CSATailRing(Step5CSATailRing):
     binds_materialized_kv_cache = True
-
-    def get_attn_backend(self) -> type[AscendStep5CSATailRingBackend]:
-        return AscendStep5CSATailRingBackend
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor]) -> None:
         if isinstance(kv_cache, tuple):
@@ -104,15 +83,8 @@ class AscendStep5CSATailRing(Step5CSATailRing):
         super().bind_kv_cache(kv_cache)
 
 
-class AscendStep5SparseSummaryBackend(Step5SparseSummaryBackend):
-    get_runtime_shapes_and_dtypes = staticmethod(_auxiliary_cache_shapes)
-
-
 class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
     binds_materialized_kv_cache = True
-
-    def get_attn_backend(self) -> type[AscendStep5SparseSummaryBackend]:
-        return AscendStep5SparseSummaryBackend
 
     def bind_kv_cache(self, kv_cache: torch.Tensor | tuple[torch.Tensor]) -> None:
         if isinstance(kv_cache, tuple):
@@ -123,20 +95,10 @@ class AscendStep5SparseSummaryCacheLayer(Step5SparseSummaryCacheLayer):
 class AscendStep5SWABackend(AscendAttentionBackend):
     """Keep the dense SWA kernels when FA3 is unavailable and DSA requires BLNHC."""
 
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        if layout is KVCacheLayout.BLNHC:
-            return get_blnhc_kv_cache_shapes(spec, num_blocks, kernel_block_size)
-        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_blocks, layout, kernel_block_size)
+    get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
 
 
-class AscendStep5DSABackend(AttentionBackend):
+class AscendStep5DSABackend(KVCacheViewMixin, AttentionBackend):
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -173,16 +135,11 @@ class AscendStep5DSABackend(AttentionBackend):
         return (KVCacheLayout.BLNHC,)
 
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.BLNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        layout = resolve_page_layout(page, config)
         if layout is not KVCacheLayout.BLNHC:
             raise ValueError(f"{cls.get_name()} does not support KV cache layout {layout.name}.")
-        return get_blnhc_kv_cache_shapes(spec, num_blocks, kernel_block_size)
+        super().bind_kv_cache(layer, page, spec, config)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:

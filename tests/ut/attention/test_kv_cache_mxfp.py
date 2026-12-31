@@ -6,7 +6,10 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackend,
     mxfp_cache_spec,
@@ -15,14 +18,11 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
-    spec = mxfp_cache_spec(
-        FullAttentionSpec(
+    spec = AscendC8MXFPAttentionBackend.customize_spec(
+        AttentionSpec(
             block_size=512 * ratio,
             num_kv_heads=heads,
             head_size=256,
@@ -43,15 +43,12 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     backing = torch.full((offset + num_pages * spec.page_size_bytes + guard,), 93, dtype=torch.int8)
     raw = backing[offset:-guard]
     k, ks, v, vs = mxfp_cache_views_for_spec(raw, spec, 512)
-    shapes, dtypes = AscendC8MXFPAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_pages, kernel_block_size=512)
-    assert shapes == (k.shape, ks.shape, v.shape, vs.shape)
-    assert dtypes == (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
     pitch = spec.page_size_bytes // ratio
-    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert k.shape == (num_pages * ratio, heads, 8, 512, 32)
     assert v.shape == (num_pages * ratio, heads, v_dim // 32, 512, 32)
     assert ks.shape == (num_pages * ratio, heads, 32, 4, 16, 2)
     assert vs.shape == (num_pages * ratio, heads, v_dim // 16, 8, 16, 2)
+    k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert [t.storage_offset() for t in (k, ks, v, vs)] == [
         offset,
         offset + k_bytes,
@@ -71,22 +68,26 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (backing[:offset] == 93).all()
     assert (backing[-guard:] == 93).all()
 
-    # Both paths must address the same bytes even for split pages with padding.
-    unified = create_cache_component_views(raw, shapes, dtypes, pitch)
-    for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
+    # Core exposes the payload of each kernel slot and keeps padding in the stride.
+    page = pages[:, :start].view(spec.dtype).view(num_pages * ratio, heads, 512, -1)
+    layer = make_mxfp_layer(heads, v_dim)
+    AscendC8MXFPAttentionBackend.bind_kv_cache(layer, page, spec)
+    for actual, expected in zip(layer.kv_cache, (k, ks, v, vs), strict=True):
         assert actual.data_ptr() == expected.data_ptr()
         assert actual.stride() == expected.stride()
         assert actual.dtype == expected.dtype
+    assert torch.equal(vs[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale.reshape(-1))
+    assert (pages[:, start:] == 93).all()
 
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
-    original = FullAttentionSpec(
-        block_size=512, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, non_causal=True
+    original = AttentionSpec(
+        block_size=512, num_kv_heads=1, head_size=256, head_size_v=128, dtype=torch.float16, dcp_sharded=False
     )
     spec = mxfp_cache_spec(original)
-    assert type(spec) is FullAttentionSpec
+    assert type(spec) is AttentionSpec
     assert (spec.head_size, spec.head_size_v) == (256, 128)
-    assert spec.non_causal is True
+    assert spec.dcp_sharded is False
     assert spec.state_content_bytes == 396
     assert spec.page_size_bytes == 512 * 396
     assert original.state_content_bytes is None
@@ -102,8 +103,9 @@ def test_custom_spec_budgets_one_token_before_hybrid_alignment():
     spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
     assert spec.page_size_bytes == 528
 
+    pages = torch.empty(1, spec.page_size_bytes, dtype=torch.int8)
     with pytest.raises(ValueError, match="block_size divisible"):
-        backend.get_runtime_shapes_and_dtypes(spec, 1)
+        spec.split(pages, 1)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])
@@ -120,7 +122,7 @@ def test_cyclic_copy_moves_all_four_payloads_with_nonzero_offset(ratio):
     before = [t.view(torch.uint8).clone().unflatten(0, (3, ratio)) for t in views]
     copies = [KVCacheBlockCopy(src_block_id=0, dst_block_id=2), KVCacheBlockCopy(src_block_id=2, dst_block_id=0)]
     # Duplicated entries catch repeated copies of an aliased region in a cycle.
-    copy_kv_cache_blocks_inplace([views, views], 3, copies)
+    copy_kv_cache_blocks_inplace([raw.view(3, -1)] * 2, 3, copies)
     for view, snapshot in zip(views, before):
         pages = view.view(torch.uint8).unflatten(0, (3, ratio))
         assert torch.equal(pages[0], snapshot[2])

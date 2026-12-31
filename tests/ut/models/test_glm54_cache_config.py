@@ -29,21 +29,22 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.ut.core.test_kv_cache_config_builder import builder_inputs
-from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    KVCacheComponentPlanes,
 )
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 from vllm_ascend.hisparse.layout import get_hisparse_layout
-from vllm_ascend.models.glm54.attention import Glm54SFAImpl
+from vllm_ascend.models.glm54.attention import Glm54SFABackend, Glm54SFAImpl
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
 from vllm_ascend.models.glm54.loop import LoopKVCache
 from vllm_ascend.platform import NPUPlatform
 from vllm_ascend.utils import vllm_version_is
-from vllm_ascend.worker.v2 import attn_utils
 
 
 def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
@@ -185,8 +186,12 @@ def test_init_cache_with_source_layout(monkeypatch, requested, expected, dcp_siz
     assert first.block_stride == main.page_size_bytes
     assert first.layer_stride == plan.num_blocks * main.page_size_bytes
     caches = allocate_plan(monkeypatch, config, plan, expected)
+    assert isinstance(caches[source.layer_name], KVCacheComponentPlanes)
+    assert isinstance(caches[window.layer_name], KVCacheComponentPlanes)
     for main_view, window_view in zip(caches[source.layer_name], caches[window.layer_name], strict=True):
         assert main_view.data_ptr() == window_view.data_ptr()
+        assert main_view.is_contiguous()
+        assert window_view.is_contiguous()
 
 
 def test_glm54_rejects_block_outer_layout_before_worker_allocation():
@@ -411,10 +416,15 @@ def allocate_plan(monkeypatch, config, plan, layout):
             backend = indexer_backend if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa_backend
             layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
     layers.update(config.compilation_config.static_forward_context)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
-    return attn_utils.allocate_kv_cache_main(plan, torch.device("cpu"), layout, [128] * len(plan.kv_cache_groups))
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    return cache_storage.allocate_cache(
+        plan,
+        torch.device("cpu"),
+        layout,
+        [128] * len(plan.kv_cache_groups),
+        attn_groups=cache_storage.cache_groups(plan, layers),
+        shared_layers={},
+    )
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
@@ -449,7 +459,7 @@ def test_shared_backings_preserve_live_first_pass_pages(monkeypatch, layout, dcp
         sizes.append(size)
         return torch.zeros(size, dtype=torch.int8)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
+    cache_storage.patch_cache_allocator(monkeypatch, allocate)
     specs = make_specs()
     if dcp_size > 1 and hasattr(KVCacheConfigBuilder, "filter_kv_cache_layouts"):
         for name, spec in specs.items():
@@ -509,6 +519,16 @@ def test_window_manager_recycles_pages_without_reusing_live_full_ids():
         assert len(window_ids) <= 4
         computed = total
     assert len(full_ids) == 8
+
+
+def test_shared_plane_signature_distinguishes_equal_size_mla_splits():
+    main = make_specs()["model.layers.0.attn"]
+    other = replace(main, kv_lora_rank=448, qk_rope_head_dim=128)
+    assert main.page_size_bytes == other.page_size_bytes
+    signature = Glm54SFABackend.shared_plane_signature
+    assert signature(main) is not None
+    assert signature(main) != signature(other)
+    assert signature(replace(main, contiguous_cache_components=False)) is None
 
 
 def test_worker_reshapes_window_pages_as_split_mla(monkeypatch):

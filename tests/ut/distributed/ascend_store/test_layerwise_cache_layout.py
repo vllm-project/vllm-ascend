@@ -7,7 +7,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -18,15 +23,18 @@ from vllm.v1.kv_cache_interface import (
 )
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
+    apply_layerwise_budget,
     get_cache_reuse_policy,
     get_layerwise_offload_config,
     plan_layerwise_cache_reuse,
+    validate_layerwise_plan,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     CacheReusePolicy,
@@ -38,6 +46,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
+from vllm_ascend.models import deepseek_v4, glm5next, kimi_k3
 
 
 def _group(names, spec, manager_cls=FullAttentionManager, **params):
@@ -61,11 +70,22 @@ def _native_config(groups, num_blocks=3):
     )
 
 
-def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
+def _runtime(num_layers, num_buffers, package=glm5next, **extra):
+    if package == "glm_loop_text":
+        from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+
+        policy_fn = Glm54ForCausalLM.get_ascend_cache_reuse_policy
+    else:
+        policy_fn = getattr(package, "get_ascend_cache_reuse_policy", None) or package.get_cache_reuse_policy
+
+    class Target:
+        get_ascend_cache_reuse_policy = staticmethod(policy_fn)
+
     return SimpleNamespace(
         model_config=SimpleNamespace(
             get_total_num_hidden_layers=lambda: num_layers,
-            hf_text_config=SimpleNamespace(model_type=model_type),
+            architectures=["Target"],
+            registry=SimpleNamespace(resolve_model_cls=lambda *_: (Target, "Target")),
         ),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -102,7 +122,9 @@ def test_default_layout_keeps_native_buffers():
     assert settings.independent_layers == [0]
     names = [f"model.layers.{index}.self_attn" for index in range(27)]
     config = _native_config([_group(names, _attention_spec())])
-    assert plan_layerwise_cache_reuse(config, _runtime(27, None)) is None
+    runtime = _runtime(27, None)
+    runtime.model_config.registry.resolve_model_cls = lambda *_: pytest.fail("reuse disabled")
+    assert plan_layerwise_cache_reuse(config, runtime) is None
 
 
 def test_reuse_layout_matches_round_robin_buffer_assignments():
@@ -272,18 +294,35 @@ def test_pp_stage_uses_global_independent_layers():
 
 
 @pytest.mark.parametrize("num_buffers", [None, 6])
-@pytest.mark.parametrize("model_type", ["glm5_next_text", "deepseek_v4"])
-def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
+@pytest.mark.parametrize("package", [glm5next, deepseek_v4])
+def test_no_reuse_preserves_native_descriptors(num_buffers, package):
     state = MambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,))
     names = [f"model.layers.{index}.state" for index in range(6)]
     config = _native_config([_group(names, state, MambaManager, enable_prefix_caching=True)])
     original_tensors = tuple(config.kv_cache_tensors)
-    assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, model_type)) is None
+    assert plan_layerwise_cache_reuse(config, _runtime(6, num_buffers, package)) is None
     assert tuple(config.kv_cache_tensors) == original_tensors
 
 
+@pytest.mark.parametrize("model_type", [None, "unknown", "deepseek_v41", "glm5_next"])
+def test_text_type_alone_cannot_enable_reuse(model_type):
+    model = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    assert get_cache_reuse_policy(SimpleNamespace(model_config=model)) is None
+
+
+def test_v4_swa_reuse_requires_an_explicit_layout_rule():
+    policy = get_cache_reuse_policy(_runtime(24, 3, deepseek_v4))
+    assert policy is not None
+    swa = AscendSlidingWindowMLASpec(
+        block_size=128, num_kv_heads=1, head_size=512, dtype=torch.bfloat16, sliding_window=128
+    )
+    assert LayerwiseCachePlanner.can_reuse_spec(swa, policy.spec_reuse_rules, manager_cls=SlidingWindowManager)
+    for manager in (SlidingWindowManager, DFlashSlidingWindowManager):
+        assert not LayerwiseCachePlanner.can_reuse_spec(_attention_spec(), {AttentionSpec: True}, manager_cls=manager)
+
+
 def test_kimi_k3_reuse_policy():
-    policy = get_cache_reuse_policy(_runtime(24, 3, model_type="kimi_linear"))
+    policy = get_cache_reuse_policy(_runtime(24, 3, kimi_k3))
     assert policy is not None
     assert policy.supported_backends == ("memcache",)
     mla = MLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
@@ -304,7 +343,7 @@ def test_kimi_k3_rotates_mla_and_kda_but_keeps_layer_zero_and_draft_resident():
     draft = "model.layers.24.self_attn.attn"
     groups = [_group([*attention, draft], mla)]
     groups.extend(_group(layers[i::4], kda, MambaManager, enable_prefix_caching=True) for i in range(3))
-    layout = plan_layerwise_cache_reuse(_native_config(groups), _runtime(24, 3, model_type="kimi_linear"))
+    layout = plan_layerwise_cache_reuse(_native_config(groups), _runtime(24, 3, kimi_k3))
 
     assert layout is not None
     assert layout.draft_entry_names == {draft}
@@ -384,6 +423,34 @@ def test_invalid_native_view_is_rejected(changes, message):
         _plan(config, _runtime(3, 1), {AttentionSpec: True})
 
 
+def test_worker_rejects_layerwise_plan_drift():
+    runtime = _runtime(4, 1)
+    spec = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    names = [f"model.layers.{i}.self_attn.attn" for i in range(4)]
+    native = _native_config([_group(names, spec)])
+    native.kv_transfer_config = runtime.kv_transfer_config
+    layout = plan_layerwise_cache_reuse(native, runtime)
+    assert layout is not None
+    validate_layerwise_plan(native, None)
+    with pytest.raises(RuntimeError, match="planner=None"):
+        validate_layerwise_plan(native, layout)
+
+    config = apply_layerwise_budget(runtime, native)
+    validate_layerwise_plan(config, plan_layerwise_cache_reuse(config, runtime))
+    with pytest.raises(RuntimeError, match="worker=None"):
+        validate_layerwise_plan(config, None)
+    first, *rest = layout.kv_cache_tensors
+    for change, message in [
+        ({"size": first.size + 1}, "backing mismatch"),
+        ({"offset": first.offset + 1}, "layout mismatch"),
+    ]:
+        changed = replace(layout, kv_cache_tensors=(replace(first, **change), *rest))
+        with pytest.raises(RuntimeError, match=message):
+            validate_layerwise_plan(config, changed)
+    with pytest.raises(RuntimeError, match="layout mismatch"):
+        validate_layerwise_plan(config, replace(layout, prefetch_layer_map={3: (1,)}))
+
+
 @pytest.mark.parametrize(
     ("window_layers", "buffers", "expected"),
     [
@@ -397,7 +464,10 @@ def test_glm54_window_writers_follow_execution_order(window_layers, buffers, exp
     full = [f"model.layers.{i + 1}.attn" for i in range(len(window_layers))]
     window = [f"model.layers.{layer}.window_{i}" for i, layer in enumerate(window_layers)]
     spec = AscendMLAAttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
-    config = _native_config([_group(full, spec), _group(window, spec)], num_blocks=1)
+    config = _native_config(
+        [_group(full, spec), _group(window, spec, SlidingWindowManager, sliding_window=2)],
+        num_blocks=1,
+    )
     page = spec.page_size_bytes
     config.kv_cache_tensors = [
         KVCacheTensor(size=len(full) * page, layers=[name], offset=i * page, layer_stride=0, block_stride=page)

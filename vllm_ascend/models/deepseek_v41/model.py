@@ -93,8 +93,6 @@ from vllm_ascend.attention.dsa_v41 import (
     scatter_cache_sk,
 )
 from vllm_ascend.attention.utils import is_pcp_enabled
-from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
-from vllm_ascend.core.kv_cache_interface import resolve_bounded_replay
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -103,6 +101,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.deepseek_v41 import bounded_replay_enabled
 from vllm_ascend.models.deepseek_v41.mega_mhc_moe import mega_mhc_moe
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.fused_moe.router.fused_topk_router import (
@@ -113,6 +112,7 @@ from vllm_ascend.ops.mmrs import SequenceParallelMMReduceScatterOp
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
 from vllm_ascend.ops.triton.mul_add import muls_add_triton
+from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.third_party.deepgemm import supports_deepgemm_mega_mhc
 from vllm_ascend.utils import (
     get_rotation_path,
@@ -133,6 +133,7 @@ from vllm_ascend.worker.v2.pp_transport import (
 )
 
 from .cache_config import (
+    DeepseekV41CacheMixin,
     make_folded_index_cache_spec,
     make_index_cache_spec,
     make_mla_cache_spec,
@@ -995,11 +996,8 @@ class DeepseekV41SWAAttention(nn.Module):
             dtype=kv_cache_dtype,
             prefix=f"{prefix}.swa_cache",
             cache_config=cache_config,
-            # The target's sliding window is the one bounded replay rebuilds.
-            # The draft reaches this same call through its SWA cache subclass,
-            # which rebuilds the spec without the flag, so the feature is a
-            # strict addition to the target's group.
-            bounded_replay=resolve_bounded_replay(vllm_config, cache_config),
+            # DSpark shares this constructor but owns a separate SWA cache.
+            bounded_replay=self.swa_cache_cls is AscendDeepseekV41SWACache and bounded_replay_enabled(cache_config),
             **({"use_flashmla": True} if use_flashmla else {}),
         )
 
@@ -2671,7 +2669,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         return hidden_states, pre_mix, *aux
 
 
-class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3):
+class AscendDeepseekV41LLMForCausalLM(
+    DeepseekV41CacheMixin, nn.Module, DeepseekV41MixtureOfExperts, SupportsPP, SupportsLoRA, SupportsEagle3
+):
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     model_cls = DeepseekV41Model
 

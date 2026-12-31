@@ -112,6 +112,7 @@ def cache_config(groups, num_blocks):
     )
     backing_size = num_blocks * page_bytes
     descriptors = []
+    specs = {name: spec for group in groups for name, spec in group.kv_cache_specs.items()}
     slot_base = 0
     for stride, offsets in layout:
         for name, offset in offsets.items():
@@ -120,7 +121,8 @@ def cache_config(groups, num_blocks):
                     size=backing_size,
                     layers=[name],
                     offset=slot_base + offset,
-                    layer_stride=0,
+                    # Core identifies layers packed inside a block by layer_stride < block_stride.
+                    layer_stride=specs[name].page_size_bytes,
                     block_stride=stride,
                 )
             )

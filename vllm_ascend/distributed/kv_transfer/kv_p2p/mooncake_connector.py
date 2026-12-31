@@ -62,7 +62,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
-from vllm_ascend.core.kv_cache_interface import (
+from vllm_ascend.attention.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
 )
@@ -2506,6 +2506,19 @@ class MooncakeConnectorWorker:
             return list(kv_cache_tuple)
         return [kv_cache_tuple]
 
+    def _transfer_views(self, layer_name: str, cache: Any) -> list[torch.Tensor]:
+        # Core may register one raw page per Mamba layer. Transfer conv and
+        # SSM separately, retaining the physical page stride of both views.
+        if isinstance(cache, torch.Tensor) and cache.ndim == 4:
+            spec = self._get_layer_spec(layer_name)
+            if isinstance(spec, MambaSpec):
+                if hasattr(spec, "split_states"):
+                    return list(spec.split_states(cache))
+                # v0.35 splits states during layer binding.
+                layer = self.vllm_config.compilation_config.static_forward_context[layer_name]
+                return list(layer.kv_cache)
+        return self._as_kv_cache_tuple(cache)
+
     def _get_layer_spec(self, layer_name: str) -> Any:
         return self._layer_specs[layer_name]
 
@@ -2664,6 +2677,14 @@ class MooncakeConnectorWorker:
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the KV Cache data."""
+        from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+        forward_context = getattr(
+            getattr(getattr(self, "vllm_config", None), "compilation_config", None),
+            "static_forward_context",
+            None,
+        )
+        kv_caches = resolve_connector_kv_caches(kv_caches, forward_context)
         self.use_mla = self.vllm_config.model_config.is_deepseek_mla
         self.use_sparse = hasattr(self.vllm_config.model_config.hf_text_config, "index_topk")
         self.enable_sfa_dcp_replicated_indexer = enable_sfa_dcp_replicated_indexer(self.vllm_config)
@@ -2702,7 +2723,7 @@ class MooncakeConnectorWorker:
         # aggregating layer views that share the same raw KVCacheTensor.
         for layer_name, kv_cache_tuple in kv_caches.items():
             layer_idx = layer_name_to_idx[layer_name]
-            for single_kv_cache in self._as_kv_cache_tuple(kv_cache_tuple):
+            for single_kv_cache in self._transfer_views(layer_name, kv_cache_tuple):
                 tensor_num_blocks = single_kv_cache.shape[0]
                 block_size_scale = tensor_num_blocks // self.num_blocks
                 block_shape = single_kv_cache.shape[1:]

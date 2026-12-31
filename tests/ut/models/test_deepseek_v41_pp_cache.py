@@ -8,12 +8,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.ut.kvpp_utils import cache_block_bytes, project_cache_groups
+
 pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
 
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.deepseek_v41_utils import allocate_cache_views, make_cache_config
 from vllm_ascend.attention.dsa_v41 import scatter_cache_sk
@@ -308,8 +311,17 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
         for name, spec in group.kv_cache_specs.items()
     }
     partitions = _partitions(lengths)
+    monkeypatch.setattr(
+        "vllm_ascend.core.kv_cache_config_builder.resolve_cache_model_cls",
+        lambda _: v41_model.AscendDeepseekV41LLMForCausalLM,
+    )
     planner = SimpleNamespace(
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            num_gpu_blocks_override=None,
+            prefix_cache_retention_interval=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+        ),
         parallel_config=SimpleNamespace(pipeline_parallel_size=len(lengths)),
     )
     draft_names = {f"mtp.{index}.self_attn.swa_cache" for index in range(draft_layers)}
@@ -323,14 +335,15 @@ def test_mirrors_share_global_block_ids_without_local_page_aliases(runtime, monk
             or (".mtp." in "." + name and end == 40)
             or (".layers." in name and start <= int(name.split(".layers.")[1].split(".")[0]) < end)
         }
-        stage_groups = [[group.for_layers(local) for group in global_groups]]
+        stage_groups = [project_cache_groups(global_groups, local)]
         if not draft_layers:
             # Also cover stage-local backbone grouping used for profiling.
             stage_groups.append(group_layer_configs(local))
         for groups in stage_groups:
-            planned = place_deepseek_v41_cache(
-                planner, groups, num_blocks=10**7 // get_deepseek_v41_pool_bytes_per_block(groups)
-            )
+            block_bytes = cache_block_bytes(planner, groups)
+            assert block_bytes == get_deepseek_v41_pool_bytes_per_block(groups)
+            planned = place_deepseek_v41_cache(planner, groups, num_blocks=10**7 // block_bytes)
+            assert {tensor.size for tensor in planned.kv_cache_tensors} == {planned.num_blocks * block_bytes}
             _, views = allocate_cache_views(planned)
             assert set(views) == set(local)
             assert draft_names.intersection(views) == (draft_names if end == 40 else set())

@@ -12,8 +12,9 @@ import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests import kv_cache_utils as cache_storage
 from tests.ut.distributed.ascend_store.test_layerwise_cache_layout import _runtime
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import plan_layerwise_cache_reuse
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -39,7 +40,6 @@ from vllm_ascend.models.glm54.cache_config import (
     get_glm54_kv_cache_groups,
 )
 from vllm_ascend.models.glm54.config import GlmLoopTextConfig
-from vllm_ascend.worker.v2 import attn_utils
 
 
 def entry(layer):
@@ -100,17 +100,20 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     for name, spec in specs.items():
         backend = indexer if isinstance(spec, AscendSFAIndexerCacheSpec) else sfa
         layers[name] = SimpleNamespace(get_attn_backend=lambda backend=backend: backend)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: layers)
     allocated = []
 
-    def allocate(size, alignment, device):
+    def allocate(size):
         allocated.append(size)
-        return torch.empty(size, dtype=torch.int8, device=device)
+        return torch.empty(size, dtype=torch.int8)
 
-    monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    raw = attn_utils.allocate_kv_cache_main(
-        worker_config, torch.device("cpu"), KVCacheLayout.LBNHC, [128] * len(groups)
+    raw = cache_storage.allocate_cache(
+        worker_config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [128] * len(groups),
+        attn_groups=cache_storage.cache_groups(worker_config, layers),
+        shared_layers={},
+        allocate=allocate,
     )
     assert len(raw[entry(0)]) == (1 if packed else 2)
     assert [v.data_ptr() for v in raw[entry(0)]] == [v.data_ptr() for v in raw[entry(54)]]

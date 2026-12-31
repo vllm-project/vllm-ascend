@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from itertools import groupby
 from typing import Any, NamedTuple, cast
 
@@ -36,10 +36,11 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.hisparse.dspark import select_hisparse_groups_for_dspark
 from vllm_ascend.hisparse.indexer_pool import IndexerManager
 from vllm_ascend.hisparse.utils import CANN_KPOOL_MAX_POOLED_ROWS, is_pooled_hisparse_indexer
+from vllm_ascend.models.common.kv_cache import resolve_cache_model_cls
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig
 
 HISPARSE_PAGE_TYPES = (HiSparsePageSpec,)
@@ -58,6 +59,16 @@ def _split_recurrent_bucket(names: Sequence[str], page_bytes: int, target_bytes:
     # Balance layer counts across groups to keep the largest group small.
     for idx in range(num_groups):
         yield list(names[idx::num_groups])
+
+
+def check_hisparse_grouping(vllm_config: VllmConfig, layers) -> None:
+    """Only opted-in models may hand their own grouping over to HiSparse."""
+    model_cls = resolve_cache_model_cls(vllm_config)
+    if model_cls is None:
+        return
+    if getattr(model_cls, "supports_ascend_hisparse_grouping", False) is not True:
+        # Preserve Core's model grouping / HiSparse conflict check.
+        kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
 
 
 class HiSparseLayout:
@@ -83,33 +94,23 @@ class HiSparseLayout:
         *,
         builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
     ) -> list[KVCacheGroup]:
+        check_hisparse_grouping(vllm_config, layers)
+        return self._make_groups(vllm_config, layers, builder=builder)
+
+    def _make_groups(
+        self,
+        vllm_config: VllmConfig,
+        layers: dict[str, KVCacheLayerConfig],
+        *,
+        builder: kv_cache_planning.KVCacheConfigBuilder | None = None,
+    ) -> list[KVCacheGroup]:
         """Build KV cache groups for this layout."""
-        core_groups = kv_cache_planning.DefaultKVCacheConfigBuilder().get_kv_cache_groups(vllm_config, layers)
+        core_groups = kv_cache_planning.get_kv_cache_groups(vllm_config, layers)
         groups = self.adapt_groups(vllm_config, core_groups)
         speculative = getattr(vllm_config, "speculative_config", None)
         if speculative is not None and speculative.method == "dspark":
             groups = select_hisparse_groups_for_dspark(vllm_config, layers, groups, builder=builder)
         return groups
-
-    def resolve_specs(
-        self,
-        vllm_config: VllmConfig,
-        specs: dict[str, KVCacheSpec],
-        attn_layers: Mapping[str, Any],
-        configs: dict[str, Any],
-        c8_sources: dict[str, KVCacheSpec],
-    ) -> tuple[dict[str, KVCacheSpec], dict[str, Any]]:
-        from vllm.v1.hisparse.binding import resolve_hisparse_specs
-
-        if self._align_c8_to_qsfa_tile and c8_sources:
-            specs = self._prepare_c8_sources(specs, c8_sources, attn_layers)
-        resolved_configs = resolve_hisparse_specs(
-            vllm_config,
-            {name: replace(configs[name], spec=spec) for name, spec in specs.items()},
-            attn_layers,
-        )
-        resolved_specs = {name: config.spec for name, config in resolved_configs.items()}
-        return resolved_specs, resolved_configs
 
     def finalize_specs(self, vllm_config: VllmConfig, aligned_specs: dict[str, KVCacheSpec]) -> dict[str, KVCacheSpec]:
         """Return the aligned specs to publish in the layer configs."""
@@ -148,6 +149,17 @@ class HiSparseLayout:
                 block_stride_alignment=math.lcm(spec.get_block_stride_alignment(), SFA_QSFA_TILE_SIZE * spec.head_size),
                 page_size_padded=None,
             )
+            # Core has already derived these pages from the logical source.
+            for suffix in _HISPARSE_PAGE_SUFFIXES:
+                page = specs.get(name + suffix)
+                if page is not None:
+                    specs[name + suffix] = replace(
+                        page,
+                        page_size=specs[name].page_size_bytes,
+                        block_stride_alignment=specs[name].block_stride_alignment
+                        if suffix == HISPARSE_HOT_SUFFIX
+                        else page.block_stride_alignment,
+                    )
         return specs
 
 
@@ -309,7 +321,7 @@ class HybridSFAHiSparseLayout(HiSparseLayout):
                 )
         return sparse_layer_entries, recurrent_buckets
 
-    def make_groups(
+    def _make_groups(
         self,
         vllm_config: VllmConfig,
         layers: dict[str, KVCacheLayerConfig],
@@ -411,7 +423,7 @@ class PooledSFAHiSparseLayout(HiSparseLayout):
     def matches(cls, specs: Collection[KVCacheSpec], configs: Mapping[str, KVCacheLayerConfig] | None = None) -> bool:
         return any(is_pooled_hisparse_indexer(spec) for spec in specs)
 
-    def make_groups(
+    def _make_groups(
         self,
         vllm_config: VllmConfig,
         layers: dict[str, KVCacheLayerConfig],
@@ -608,6 +620,37 @@ def _repack_hisparse_page_groups(
         for partition in partitions:
             group_entries = {name + suffix: page_entries[name + suffix] for name in partition}
             groups.append(group_cls.from_layers(group_entries, enable_kv_transfer=False))
+    return groups
+
+
+def apply_hisparse_ascendstore_admission(vllm_config, groups):
+    if vllm_config.attention_config.hisparse_config is None:
+        return groups
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import uses_hisparse_store_views
+
+    if not uses_hisparse_store_views(vllm_config.kv_transfer_config):
+        return groups
+
+    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
+
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+        AscendStoreHiSparseResidentManager,
+        AscendStoreHiSparseResidentSpec,
+    )
+
+    for i, group in enumerate(groups):
+        if group.manager_cls is HiSparseDeviceManager:
+            resident_specs = {
+                name: AscendStoreHiSparseResidentSpec(
+                    **{field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
+                )
+                for name, spec in group.kv_cache_specs.items()
+            }
+            groups[i] = replace(
+                group,
+                kv_cache_specs=resident_specs,
+                manager_config=AscendStoreHiSparseResidentManager.config(),
+            )
     return groups
 
 

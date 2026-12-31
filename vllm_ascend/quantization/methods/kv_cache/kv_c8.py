@@ -131,17 +131,8 @@ class AscendC8KVCacheAttentionMethod(AscendAttentionScheme):
             self.is_kv_producer = vllm_config.kv_transfer_config.is_kv_producer
 
     def create_weights(self, layer: torch.nn.Module) -> None:
-        # Returns int8 if the P node is not a PD detachment node.
-        if not self.is_kv_producer:
-            logger.info_once(
-                "[vllm-ascend/C8_KV] KV cache producer is disabled; setting kv_cache_torch_dtype to torch.int8."
-            )
-            layer.kv_cache_torch_dtype = torch.int8
-        # Upgrade impl to the C8-specific subclass so the C8 forward path is always used.
-        if hasattr(layer, "impl"):
-            from vllm_ascend.attention.attention_v1 import AscendC8AttentionBackendImpl
-
-            layer.impl.__class__ = AscendC8AttentionBackendImpl
+        # The producer writes dense pages at model precision.
+        layer.kv_cache_torch_dtype = layer.impl.kv_cache_dtype if self.is_kv_producer else torch.int8
         dtype = torch.get_default_dtype()
         layer.k_cache_scale = torch.nn.Parameter(torch.ones(1, dtype=dtype), requires_grad=False)
         layer.k_cache_scale.weight_loader = _c8_kv_scale_weight_loader

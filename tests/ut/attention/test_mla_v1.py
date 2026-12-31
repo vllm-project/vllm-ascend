@@ -3557,6 +3557,10 @@ def test_mla_impl_init_disables_pcp_for_replicated_draft_tags(
 
     with (
         patch.object(backends, "model_tag", model_tag),
+        patch(
+            "vllm_ascend.attention.mla_v1.get_pcp_group",
+            return_value=SimpleNamespace(world_size=vllm_config.parallel_config.prefill_context_parallel_size),
+        ),
         patch("vllm.distributed.parallel_state._TP", mock_tp),
         patch("vllm_ascend.attention.mla_v1.get_current_vllm_config", return_value=vllm_config),
         patch("vllm_ascend.attention.utils.get_current_vllm_config", return_value=vllm_config),

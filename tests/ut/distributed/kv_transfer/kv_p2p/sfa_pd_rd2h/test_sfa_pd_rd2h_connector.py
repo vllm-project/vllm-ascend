@@ -1198,7 +1198,7 @@ def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expecte
     multi-host DP both get disjoint per-engine port ranges."""
     kv_port = 1000
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16))],
+        kv_cache_groups=[SimpleNamespace(block_size=16)],
         num_blocks=8,
     )
     vllm_config = SimpleNamespace(
@@ -1974,3 +1974,71 @@ def test_connector_reports_the_groups_its_scheduler_restores():
     connector.connector_scheduler.get_loaded_kv_cache_group_ids.return_value = (0, 1)
 
     assert connector.get_loaded_kv_cache_group_ids(MagicMock()) == (0, 1)
+
+
+def test_producer_worker_resolves_raw_core_pages_from_forward_context():
+    import torch
+
+    from vllm_ascend.attention.kv_cache_views import KVCacheComponentPlanes
+
+    num_blocks, block_size = 4, 2
+    main_name = "model.layers.0.self_attn.attn"
+    indexer_name = "model.layers.0.self_attn.indexer.k_cache"
+    main_page = torch.zeros((num_blocks, 1, block_size, 12), dtype=torch.bfloat16)
+    main_flat = main_page.view(-1)
+    k_nope = main_flat[: num_blocks * block_size * 8].view(num_blocks, block_size, 1, 8)
+    k_pe = main_flat[num_blocks * block_size * 8 :].view(num_blocks, block_size, 1, 4)
+    idx_page = torch.zeros((num_blocks, 1, block_size, 10), dtype=torch.int8)
+    idx_flat = idx_page.view(-1)
+    k_li = idx_flat[: num_blocks * block_size * 8].view(num_blocks, block_size, 1, 8)
+    k_li_scale = idx_flat[num_blocks * block_size * 8 :].view(torch.float16).view(num_blocks, block_size, 1, 1)
+
+    worker = SFAPDRD2HProducerWorker.__new__(SFAPDRD2HProducerWorker)
+    worker._backend = BACKEND_MEMFABRIC
+    worker.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                main_name: SimpleNamespace(kv_cache=KVCacheComponentPlanes((k_nope, k_pe))),
+                indexer_name: SimpleNamespace(kv_cache=KVCacheComponentPlanes((k_li, k_li_scale))),
+            }
+        )
+    )
+    worker.kv_cache_config = SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[SimpleNamespace(layer_names=[main_name, indexer_name], block_size=block_size)],
+    )
+    worker.dspark_draft_layer_names = ()
+    worker.dspark_draft_kv_metadata = {}
+    worker.layer_metadata = {}
+
+    class _ImmediateThread:
+        startup_error = None
+
+        def __init__(self, *, ready_event, state, device_id):
+            self.ready_event = ready_event
+
+        def start(self):
+            self.ready_event.set()
+
+        def stop(self):
+            pass
+
+    module = "vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.worker"
+    with (
+        patch(f"{module}.global_memfabric_te") as memfabric_te,
+        patch(f"{module}.MembPullSendingThread", _ImmediateThread),
+        patch(f"{module}.torch.npu.current_device", return_value=0),
+        patch.object(worker, "_build_producer_send_state", return_value=SimpleNamespace()),
+    ):
+        memfabric_te.unique_id = "test-session"
+        worker.register_kv_caches({main_name: main_page, indexer_name: idx_page})
+
+    meta = worker.layer_metadata[main_name]
+    assert meta.main_tensor_count == 2
+    assert meta.has_indexer is True
+    assert meta.kv_caches_base_addr == [
+        k_nope.data_ptr(),
+        k_pe.data_ptr(),
+        k_li.data_ptr(),
+        k_li_scale.data_ptr(),
+    ]

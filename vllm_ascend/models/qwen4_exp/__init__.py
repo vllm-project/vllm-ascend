@@ -18,3 +18,9 @@ def __getattr__(name: str):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module = ".mtp" if name in ("AscendQwen4ExpMTP", "AscendQwen4ExpMultiTokenPredictor") else ".model"
     return getattr(import_module(module, __name__), name)
+
+
+def get_cache_reuse_policy():
+    from .cache_reuse import QWEN4_EXP_CACHE_REUSE_POLICY
+
+    return QWEN4_EXP_CACHE_REUSE_POLICY

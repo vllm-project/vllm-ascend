@@ -25,7 +25,6 @@ from vllm_ascend.models.qwen4_exp.c8_formats import (  # noqa: E402
 )
 from vllm_ascend.models.qwen4_exp.gbsa import qsa_int8_c8_attention  # noqa: E402
 from vllm_ascend.models.qwen4_exp.lightning_indexer import qsa_select_paged_tokens_lightning_v2  # noqa: E402
-from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
@@ -38,7 +37,6 @@ from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_que
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views  # noqa: E402
 
 _PROFILE = get_current_hardware_profile()
 _SUPPORTS_INT8_C8 = _PROFILE.supports(HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION)
@@ -105,10 +103,9 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
 
     spec = QSAInt8C8Spec(block_size=128, num_kv_heads=heads, head_size=dim, head_size_v=dim, dtype=torch.int8)
     pitch = 128 * heads * (2 * dim + 4)
-    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(spec, num_blocks=4, layout=KVCacheLayout[layout])
-    kc, vc, ks = create_cache_component_views(
-        torch.zeros(4 * pitch, dtype=torch.uint8, device="npu"), shapes, dtypes, block_stride=pitch
-    )
+    raw = torch.zeros(4 * pitch, dtype=torch.uint8, device="npu")
+    pages = raw.as_strided((4, spec.page_size_bytes), (pitch, 1))
+    kc, vc, ks = spec.split(pages, spec.block_size, layout=KVCacheLayout[layout])
     v_scale = torch.rand(heads, dim, device="npu") * 0.01 + 0.01
     k_in = torch.randn(512, heads, dim, dtype=torch.bfloat16, device="npu")
     v_in = torch.randn_like(k_in)
@@ -252,16 +249,14 @@ def test_qsa_c8_main_prepare_matches_unfused_chain(layout: str, decode_mode: boo
     q_w, k_w = [(torch.randn(hdim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
     iq_w = (torch.randn(idim, generator=gen, dtype=torch.bfloat16) * 0.1).npu()
 
-    n_blks, pitch = max((live_rows + 127) // 128 + 1, 2), 128 * nkv * (2 * hdim + 4)
+    n_blks = max((live_rows + 127) // 128 + 1, 2)
     spec = QSAInt8C8Spec(block_size=128, num_kv_heads=nkv, head_size=hdim, head_size_v=hdim, dtype=torch.int8)
-    shapes, dtypes = AscendQSABackend.get_runtime_shapes_and_dtypes(
-        spec, num_blocks=n_blks, layout=KVCacheLayout[layout]
+    pitch = spec.page_size_bytes
+    kc_ref, vc_ref, ks_ref = spec.split(
+        torch.zeros((n_blks, pitch), dtype=torch.uint8, device="npu"), 128, layout=KVCacheLayout[layout]
     )
-    kc_ref, vc_ref, ks_ref = create_cache_component_views(
-        torch.zeros(n_blks * pitch, dtype=torch.uint8, device="npu"), shapes, dtypes, block_stride=pitch
-    )
-    kc_act, vc_act, ks_act = create_cache_component_views(
-        torch.zeros(n_blks * pitch, dtype=torch.uint8, device="npu"), shapes, dtypes, block_stride=pitch
+    kc_act, vc_act, ks_act = spec.split(
+        torch.zeros((n_blks, pitch), dtype=torch.uint8, device="npu"), 128, layout=KVCacheLayout[layout]
     )
     v_scale = (torch.rand(nkv, hdim, generator=gen) * 0.02 + 0.01).npu()
     main_slots = torch.arange(live_rows, dtype=torch.int64, device="npu") + (0 if decode_mode else 5)

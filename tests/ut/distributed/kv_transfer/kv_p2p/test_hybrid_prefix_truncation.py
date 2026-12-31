@@ -25,7 +25,7 @@ from tests.ut.distributed.kv_transfer.kv_connector_utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 
 
 @pytest.mark.parametrize("speculative_method", [None, "mtp", "dspark"])

@@ -35,7 +35,7 @@ class TestDFlashPrefixCache(TestCase):
         ]
         builder = AscendKVCacheConfigBuilder()
         with patch.object(builder, "_get_native_groups", return_value=groups):
-            groups = builder.get_kv_cache_groups(config, {}, resolve_dcp_interleave=False)
+            groups = builder.get_kv_cache_groups(config, {})
         cache = KVCacheConfig(
             num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups, prefix_cache_retention_interval=0
         )

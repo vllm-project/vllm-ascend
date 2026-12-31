@@ -86,6 +86,8 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 from vllm_ascend.distributed.parallel_state import get_gproj_tp_group
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTPLayout
+from vllm_ascend.models.kimi_k3 import get_cache_reuse_policy
+from vllm_ascend.models.kimi_k3.cache_config import KimiK3CacheMixin
 from vllm_ascend.models.kimi_k3.shared_expert import _configure_shared_expert_mxfp8
 from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
 from vllm_ascend.ops.fused_moe.shared_experts import SharedExpertParallelMode
@@ -1579,6 +1581,8 @@ class KimiMixtureOfExperts(MixtureOfExperts):
 class AscendKimiLinearForCausalLM(UpstreamKimiLinearForCausalLM, KimiMixtureOfExperts):
     """Causal-LM wrapper retaining vLLM 0.27 state/cache interfaces."""
 
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     supports_replayssm: ClassVar[Literal[True]] = True
     packed_modules_mapping = AscendKimiLinearModel.packed_modules_mapping
 
@@ -1674,7 +1678,7 @@ class AscendKimiK3MultiModalProjector(KimiK25MultiModalProjector):
     info=KimiK3ProcessingInfo,
     dummy_inputs=KimiK3DummyInputsBuilder,
 )
-class AscendKimiK3ForConditionalGeneration(UpstreamKimiK3ForConditionalGeneration):
+class AscendKimiK3ForConditionalGeneration(KimiK3CacheMixin, UpstreamKimiK3ForConditionalGeneration):
     """Upstream Kimi K3 multimodal wrapper with Ascend text/projector layers."""
 
     supports_replayssm: ClassVar[Literal[True]] = True

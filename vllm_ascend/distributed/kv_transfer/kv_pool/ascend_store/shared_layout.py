@@ -17,14 +17,12 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import layout as store_layout
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, PoolKey
 
 
 def is_plain_attention_spec(spec: object) -> bool:
     """Whether ``spec`` is a plain HND attention layout (not MLA or a custom subclass)."""
-    # Accept FullAttentionSpec until bridge_attention_layout() is removed in final cleanup.
-    return type(spec) in (AttentionSpec, FullAttentionSpec)
+    return type(spec) is AttentionSpec
 
 
 @dataclass(frozen=True, slots=True)

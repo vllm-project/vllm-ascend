@@ -197,6 +197,12 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     moe_mlp_layers: list[DeepseekV2MoE]
     _loaded_cycle_gates: set[str] | None = None
 
+    @staticmethod
+    def get_ascend_cache_reuse_policy():
+        from vllm_ascend.models.glm54.cache_reuse import GLM54_REUSE_POLICY
+
+        return GLM54_REUSE_POLICY
+
     def set_moe_parameters(self):
         super().set_moe_parameters()
         self.moe_mlp_layers = list({id(layer): layer for layer in self.moe_mlp_layers}.values())

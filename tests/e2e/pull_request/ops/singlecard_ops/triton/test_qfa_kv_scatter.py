@@ -12,6 +12,7 @@ from vllm_ascend.attention.attention_int8_gqa import (
     qfa_int8_packet_shapes_and_dtypes,
     qfa_int8_page_size_bytes,
 )
+from vllm_ascend.attention.kv_cache_views import create_cache_component_views
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.qfa_kv_scatter import (
@@ -20,7 +21,6 @@ from vllm_ascend.ops.triton.qfa_kv_scatter import (
     scatter_k_descale,
     scatter_kv_payload,
 )
-from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 BLOCK_SIZE = 128
 DIM = 256

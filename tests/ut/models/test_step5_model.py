@@ -16,7 +16,9 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 import vllm_ascend.models.step5.model as step5_model
+from tests.kv_cache_utils import bind_cache
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.kv_cache_interface import AscendGQASpec
 from vllm_ascend.models.step5.model import (
     AscendStep5Attention,
     AscendStep5DSAAttention,
@@ -361,7 +363,7 @@ def test_dsa_attention_get_kv_cache_config(dsa_env):
     layer_config = attn.get_kv_cache_config(vllm_config)
 
     assert layer_config == FullAttentionManager.layer_config(
-        AttentionSpec(
+        AscendGQASpec(
             block_size=128,
             num_kv_heads=1,
             head_size=128,
@@ -424,9 +426,10 @@ def test_tp2_swa_accepts_dsa_layout_without_fa3(dense_attn_env, monkeypatch):
     layer = _make_dense(num_kv_heads=2)
     spec = AttentionSpec(block_size=128, num_kv_heads=layer.num_kv_heads, head_size=192, dtype=torch.bfloat16)
     backend = layer.attn.attn_backend
-    shapes, dtypes = backend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.BLNHC)
-    assert shapes == ((3, 128, 1, 192),) * 2
-    assert dtypes == (torch.bfloat16,) * 2
+    page = torch.empty((3, layer.num_kv_heads, 128, 2 * 192 * torch.bfloat16.itemsize), dtype=torch.uint8)
+    k_cache, v_cache = bind_cache(backend, backend.customize_spec(spec), page, layout=KVCacheLayout.BLNHC)
+    assert k_cache.shape == v_cache.shape == (3, 128, 1, 192)
+    assert k_cache.dtype == v_cache.dtype == torch.bfloat16
     assert backend.get_impl_cls() is AscendAttentionBackend.get_impl_cls()
 
 

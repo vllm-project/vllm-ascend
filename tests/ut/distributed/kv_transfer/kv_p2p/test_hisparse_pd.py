@@ -25,8 +25,8 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import (
+from tests.ut.cache_fixtures import make_cache_group
+from vllm_ascend.attention.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -230,6 +230,81 @@ def test_hisparse_pd_worker_registers_logical_pages_and_keeps_host_address(role)
     assert worker._host_pool_regions == {source_backing.data_ptr(): source_backing.nbytes}
 
 
+@pytest.mark.parametrize("kind", ["dense_indexer", "expanded_c8_indexer", "packed_window"])
+def test_hisparse_pd_worker_registers_raw_core_pages_from_bound_layers(kind):
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+    from vllm_ascend.models.glm54.loop import Glm54WindowBackend
+
+    num_blocks, stride = 3, 3
+    source_spec = make_full_spec()
+    source = torch.zeros((4, 1, source_spec.block_size, 2 * source_spec.head_size), dtype=source_spec.dtype)
+    if kind == "dense_indexer":
+        device_spec = AscendSFAIndexerCacheSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+        slab = torch.arange(num_blocks * stride * 128 * 128, dtype=torch.float32).to(torch.bfloat16)
+        page = slab.view(num_blocks, stride, 1, 128, 128)[:, 0]
+        layer = NS(kv_cache=page)
+        AscendHiSparseIndexerBackend.bind_kv_cache(layer, page, device_spec)
+        device_group = KVCacheGroup.from_layers(
+            {"layer": FullAttentionManager.layer_config(device_spec)}, role=KVCacheGroupRole.HISPARSE_INDEXER
+        )
+        expected_parts, expected_scale = 1, None
+    elif kind == "expanded_c8_indexer":
+        row_bytes = 128 + torch.float32.itemsize
+        device_spec = AscendSFAIndexerCacheSpec(
+            block_size=256,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+            scale_dtype=torch.float32,
+            scale_dim=1,
+            cache_sparse_li_c8=True,
+        )
+        slab = torch.zeros((num_blocks, 4, 128 * row_bytes), dtype=torch.uint8)
+        page = slab[:, :2].view(torch.float8_e4m3fn).view(num_blocks, 1, 256, row_bytes)
+        layer = NS(kv_cache=page)
+        AscendHiSparseIndexerBackend.bind_kv_cache(layer, page, device_spec)
+        device_group = KVCacheGroup.from_layers(
+            {"layer": FullAttentionManager.layer_config(device_spec)}, role=KVCacheGroupRole.HISPARSE_INDEXER
+        )
+        expected_parts, expected_scale = 2, 2
+    else:
+        device_spec = _packed_window_spec(torch.float8_e4m3fn)
+        slab = torch.zeros((num_blocks, stride, 128 * C8_ROW_BYTES), dtype=torch.uint8)
+        page = slab[:, 0].view(torch.float8_e4m3fn).view(num_blocks, 1, 128, C8_ROW_BYTES)
+        layer = NS(kv_cache=page, impl=NS(uses_physical_c8_window_pages=True))
+        Glm54WindowBackend.bind_kv_cache(layer, page, device_spec)
+        device_group = KVCacheGroup.from_layers(
+            {"layer": SlidingWindowManager.layer_config(device_spec, sliding_window=128)}
+        )
+        expected_parts, expected_scale = 1, None
+
+    config = KVCacheConfig(
+        num_blocks=num_blocks,
+        hisparse_host_num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(source.nbytes, ["source"], source.nbytes, source_spec.page_size_bytes, host_resident=True),
+            KVCacheTensor(
+                page.untyped_storage().nbytes(),
+                ["layer"],
+                page.untyped_storage().nbytes(),
+                page.stride(0) * page.element_size(),
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({"source": FullAttentionManager.layer_config(source_spec)}, host_resident=True),
+            device_group,
+        ],
+    )
+    worker = make_consumer_worker(config, {"layer": layer})
+    with patch.object(MooncakePullConnectorWorker, "register_kv_caches") as register:
+        worker.register_kv_caches({"source": source, "layer": page})
+    registered = register.call_args.args[0]["layer"]
+    assert len(registered) == expected_parts
+    assert all(part.shape[0] == num_blocks for part in registered)
+    assert [part.data_ptr() for part in registered] == [part.data_ptr() for part in layer.kv_cache]
+    assert worker._indexer_pages_per_block.get("layer") == expected_scale
+
+
 @pytest.mark.parametrize("heads", [2, 4])
 def test_hisparse_registers_token_major_attention_planes(heads):
     spec = make_full_spec(16, heads)
@@ -238,7 +313,7 @@ def test_hisparse_registers_token_major_attention_planes(heads):
     flat = torch.empty(2, page_bytes, dtype=torch.uint8)
     config = KVCacheConfig(
         num_blocks=2,
-        kv_cache_groups=[KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(spec)})],
+        kv_cache_groups=[make_cache_group(["attention"], spec)],
         kv_cache_tensors=[KVCacheTensor(flat.nbytes, ["attention"], flat.nbytes, page_bytes)],
     )
     worker = make_consumer_worker(config, {"attention": NS(kv_cache=planes)}, qsa=True)
@@ -744,8 +819,8 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     cache.hisparse_host_num_blocks = 32
     cache.kv_cache_groups = [
-        KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
-        KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
+        make_cache_group(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
+        make_cache_group(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
     ]
     validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
     with pytest.raises(ValueError, match="ordinary Prefill KV"):
@@ -903,7 +978,7 @@ def test_qsa_pull_registers_bound_state_strides(name, spec):
     flat = torch.empty(2, page_bytes, dtype=torch.uint8)
     config = KVCacheConfig(
         num_blocks=2,
-        kv_cache_groups=[KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)})],
+        kv_cache_groups=[make_cache_group([name], spec)],
         kv_cache_tensors=[KVCacheTensor(flat.nbytes, [name], flat.nbytes, page_bytes)],
     )
     bound = planes if name == "gdn" else planes[0]
@@ -1464,9 +1539,9 @@ def _pooled_kpool_spec(
 
 def _pooled_pd_cache():
     groups = [
-        KVCacheGroupSpec(["source"], make_full_spec(block_size=128), host_resident=True, role="hisparse_source"),
-        KVCacheGroupSpec(["indexer"], _pooled_kpool_spec(2048), role="hisparse_indexer"),
-        KVCacheGroupSpec(
+        make_cache_group(["source"], make_full_spec(block_size=128), host_resident=True, role="hisparse_source"),
+        make_cache_group(["indexer"], _pooled_kpool_spec(2048), role="hisparse_indexer"),
+        make_cache_group(
             ["tail"],
             AscendIndexerKPoolTailSpec(
                 block_size=4,
@@ -1478,7 +1553,7 @@ def _pooled_pd_cache():
                 compress_ratio=4,
             ),
         ),
-        KVCacheGroupSpec(["kda"], make_mamba_spec()),
+        make_cache_group(["kda"], make_mamba_spec()),
     ]
     return NS(kv_cache_groups=groups, host_group_ids=(0,), hisparse_host_num_blocks=4, hisparse_shared_host_pool=False)
 
@@ -1540,8 +1615,8 @@ def test_pooled_hisparse_indexer_push_and_pull_components(p_split, dtype, scale_
 
     cache = NS(
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], make_full_spec(block_size=8), host_resident=True, role="hisparse_source"),
-            KVCacheGroupSpec(
+            make_cache_group(["source"], make_full_spec(block_size=8), host_resident=True, role="hisparse_source"),
+            make_cache_group(
                 ["indexer"],
                 _pooled_kpool_spec(16, dtype=dtype, scale_dtype=scale_dtype, head_size=head_size),
                 role="hisparse_indexer",

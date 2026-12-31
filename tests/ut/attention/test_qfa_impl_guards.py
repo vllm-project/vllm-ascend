@@ -12,9 +12,11 @@ from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
+    AscendQFAInt8AttentionBackend,
     qfa_int8_cache_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendC8AttentionBackend
+from vllm_ascend.attention.backend_selector import _select_gqa_quant_backend
 from vllm_ascend.compilation import updatable_graph
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
@@ -100,12 +102,10 @@ def test_pcp_idle_rank_participates_in_cache_write():
     window.return_value.__enter__.assert_called_once()
 
 
-def test_rejects_skip_layers():
-    with (
-        patch(PROFILE_PATCH, return_value=_profile(True)),
-        pytest.raises(NotImplementedError, match="skip-layers"),
-    ):
-        _impl_with(_config(skip_layers=["model.layers.3.self_attn"]))._validate_supported_config()
+def test_skip_list_does_not_disable_qfa_on_other_layers():
+    with patch(PROFILE_PATCH, return_value=_profile(True)):
+        _impl_with(_config(skip_layers=["3"]))._validate_supported_config()
+    assert _select_gqa_quant_backend("auto") is None
 
 
 def test_rejects_unsupported_device():
@@ -204,20 +204,40 @@ class _Layer(torch.nn.Module):
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,expected_impl", [("auto", AscendAttentionBackendImpl), ("int8", AscendQFA3Int8Impl)]
+    "run_dtype,expected_backend",
+    [("auto", AscendC8AttentionBackend), ("int8", AscendQFAInt8AttentionBackend)],
 )
-def test_qfa_recipe_selects_impl_without_replacing_backend(cache_dtype, expected_impl):
+def test_select_int8_backend_before_creating_weights(run_dtype, expected_backend):
     config = _config()
-    config.cache_config.cache_dtype = cache_dtype
-    config.quant_config = SimpleNamespace(enable_qfa_int8_quant=True)
-    method = AscendQFAKVCacheAttentionMethod()
+    config.cache_config.cache_dtype = run_dtype
+    config.quant_config = SimpleNamespace(
+        enable_qfa_int8_quant=run_dtype == "int8", enable_c8_quant=run_dtype == "auto"
+    )
+    with patch("vllm.config.get_current_vllm_config", return_value=config):
+        assert _select_gqa_quant_backend("int8") == f"{expected_backend.__module__}.{expected_backend.__name__}"
+
+
+def test_qfa_constructor_runs_before_scale_creation():
     layer = _Layer(4)
-    layer.attn_backend = AscendAttentionBackend
-    with patch("vllm_ascend.attention.attention_v1.get_current_vllm_config_or_none", return_value=config):
-        layer.impl = object.__new__(layer.attn_backend.get_impl_cls())
-    method.create_weights(layer)
-    assert layer.attn_backend is AscendAttentionBackend
-    assert type(layer.impl) is expected_impl
+    layer.attn_backend = AscendQFAInt8AttentionBackend
+    device = torch.device("cpu")
+
+    def init_backend(impl):
+        impl.num_kv_heads = layer.num_kv_heads
+
+    with (
+        patch.object(AscendAttentionBackendImpl, "__init__", init_backend),
+        patch.object(AscendQFA3Int8Impl, "_validate_supported_config") as validate,
+        patch.object(torch.npu, "current_device", return_value=0),
+        patch.object(torch, "device", return_value=device),
+    ):
+        layer.impl = layer.attn_backend.get_impl_cls()()
+    validate.assert_called_once()
+    p_scale = layer.impl._p_scale
+    assert p_scale is not None
+    torch.testing.assert_close(layer.impl._ones_v_scale, torch.ones(layer.num_kv_heads))
+    AscendQFAKVCacheAttentionMethod().create_weights(layer)
+    assert layer.impl._capture_safe_constants(device) is p_scale
     assert layer.v_cache_scale.dtype == torch.float32
 
 

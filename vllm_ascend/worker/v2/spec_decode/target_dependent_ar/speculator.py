@@ -56,10 +56,7 @@ from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.utils import model_supports_dcp
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
-from vllm_ascend.worker.v2.attn_utils import (
-    build_attn_metadata_factory,
-    build_attn_metadata_wrapper,
-)
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata_factory, build_attn_metadata_wrapper
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import LmheadTPDraftSamplingMixin
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.sparse_kv_offload import SparseKVOffloadMetadata

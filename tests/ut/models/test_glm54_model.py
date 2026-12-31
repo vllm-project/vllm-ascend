@@ -22,10 +22,10 @@ from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.attention.utils import PreprocessType
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile

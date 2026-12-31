@@ -3,7 +3,6 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,26 +11,18 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import HiddenStateCacheSpec, compute_layout_strides
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    KVCacheGroupSpec,
-    UniformTypeKVCacheSpecs,
-    is_kv_cache_spec_uniform,
-    legacy_manager_config,
-    register_all_kvcache_specs,
-)
-from vllm_ascend.core.kv_cache_interface import (
-    AscendCircularBufferSpec,
+from tests.ut.cache_fixtures import fixture_policy, make_cache_group
+from vllm_ascend.attention.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
+    CircularBufferSpec,
     declared_kwarg,
     get_kv_cache_compression_ratio,
     may_override_num_blocks,
-    resolve_bounded_replay,
-    supports_bounded_replay,
     supports_component_major_mla_pd,
 )
+from vllm_ascend.models.deepseek_v41 import bounded_replay_enabled, is_v41_target
 
 
 @pytest.mark.parametrize("override,expected", [(None, 128), (32, 32)])
@@ -56,7 +47,8 @@ def test_mixed_mla_indexer_specs_are_not_uniform(indexer_first):
     specs = [("main", main_spec), ("indexer", indexer_spec)]
     if indexer_first:
         specs.reverse()
-    assert not is_kv_cache_spec_uniform(dict(specs))
+    with pytest.raises(AssertionError):
+        specs[0][1].merge([spec for _, spec in specs])
 
 
 @pytest.mark.parametrize("replicas", [1, 2, 8])
@@ -91,7 +83,6 @@ def test_indexer_layout_strides_cover_replicated_keys_and_scales(
 def test_matching_ascend_mla_specs_merge():
     spec = _mla_spec()
     assert AscendMLAAttentionSpec.merge([spec, spec]) == spec
-    assert is_kv_cache_spec_uniform({"layer0": spec, "layer1": spec})
 
 
 @pytest.mark.parametrize("draft_flags", [(False, False), (True, True), (False, True), (True, False)])
@@ -102,7 +93,6 @@ def test_mla_merge_preserves_draft_only_ownership_without_changing_grouping(draf
 
     assert merged.is_draft is all(draft_flags)
     assert specs[0] == specs[1]
-    assert is_kv_cache_spec_uniform(dict(zip(("layer0", "layer1"), specs)))
 
 
 @pytest.mark.parametrize("dcp_sharded", [True, False])
@@ -137,8 +127,8 @@ def test_num_states_and_dcp_memory():
     expected = spec.block_size // get_kv_cache_compression_ratio(spec)
     assert spec.num_states == expected
 
-    uniform = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={"layer": spec})
-    assert uniform.first_spec.num_states == expected
+    uniform = {"layer": spec}
+    assert uniform["layer"].num_states == expected
 
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(max_model_len=128),
@@ -164,28 +154,24 @@ def test_sliding_window_mla_storage_and_page_size():
     assert spec.real_page_size_bytes == 16 * 128 * 2
 
 
-@pytest.mark.parametrize("ascend", [False, True])
 @pytest.mark.parametrize("zeroing", [False, True])
-def test_circular_registry_preserves_spec_and_reports_recycled_pages(ascend, zeroing):
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-
-    register_all_kvcache_specs(None)
-    spec_type = AscendCircularBufferSpec if ascend else CircularBufferSpec
+def test_circular_manager_reuses_pages_without_reporting_zeroing(zeroing):
+    spec_type = CircularBufferSpec
     spec = spec_type(block_size=32, num_kv_heads=1, head_size=16, head_size_v=0, dtype=torch.float32)
     merged = spec_type.merge([spec, spec])
     assert type(merged) is spec_type
-    manager_type = legacy_manager_config(merged).manager_cls
-    assert manager_type is (AscendCircularBufferManager if ascend else CircularBufferManager)
+    manager_type = fixture_policy(merged).manager_cls
+    assert manager_type is CircularBufferManager
     pool = BlockPool(4, False, 32)
     # Reuse physical IDs released by another cache group.
     old_blocks = pool.get_new_blocks(pool.get_num_free_blocks())
     old_ids = {block.block_id for block in old_blocks}
     pool.free_blocks(old_blocks)
-    layout = KVCacheGroupSpec(["state"], merged)
+    layout = make_cache_group(["state"], merged)
     manager = manager_type(layout, pool, False, 0, scheduler_block_size=32, needs_kv_cache_zeroing=zeroing)
     blocks = manager.allocate_new_blocks("request", 1, 1)
     assert len(blocks) == 1 and blocks[0].block_id in old_ids
-    assert manager.new_block_ids == ([blocks[0].block_id] if ascend and zeroing else [])
+    assert manager.take_new_block_ids() == []
     assert manager.allocate_new_blocks("request", 2, 2) == []
     assert not spec.prefix_cacheable and not spec.uses_slot_mapping
     pool.free_blocks(manager.pop_blocks_for_free("request"))
@@ -263,7 +249,7 @@ def test_sliding_window_mla_merge_carries_the_retained_token_count():
     asked for, and the blocks of the extra trailing tokens would be dropped
     even though they are what the next request's hit resumes from."""
     if not declared_kwarg(AscendSlidingWindowMLASpec, "extra_retained_tokens", 8):
-        pytest.skip("extra_retained_tokens is absent from this baseline's SlidingWindowSpec.")
+        pytest.skip("extra_retained_tokens is absent from this baseline's sliding-window MLA layout.")
 
     merged = AscendSlidingWindowMLASpec.merge([_swa_spec(extra_retained_tokens=8), _swa_spec(extra_retained_tokens=8)])
 
@@ -308,85 +294,27 @@ def test_the_swa_spec_accepts_whatever_the_probe_returns():
 # --- which layers may declare a replay window --------------------------------
 
 
-def _vllm_config(*, pcp_size: int = 1, dp_size: int = 1, architectures=("DeepseekV41ForCausalLM",)):
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size, data_parallel_size=dp_size),
-        model_config=SimpleNamespace(architectures=list(architectures)),
-    )
-
-
-def _cache_config(**overrides) -> SimpleNamespace:
-    return SimpleNamespace(**{"swa_bounded_replay": True, "enable_prefix_caching": True, **overrides})
-
-
-def test_only_the_v4_1_target_may_replay():
-    """The feature is a V4.1 one: upstream wires it into the V4.1 tree and that
-    tree alone, picking it by architecture name. A V4 model has to come out off
-    however the switch is set -- Ascend serves both from one model class."""
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]))
-    assert supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41ForCausalLM"]))
-    assert supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41ForConditionalGeneration"]))
-
-
-def test_the_v4_1_draft_is_not_recognised():
-    """The DSpark draft is V4.1 too, but its SWA cache is a different class --
-    ``DeepseekV41DSparkSWACache`` -- and that class does not carry the field yet,
-    so a draft name here would open a gate onto nothing: the switch reads as on
-    and no block replays. Left out until that class is wired as well."""
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41DSparkModel"]))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DSparkV41DraftModel"]))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=["DeepseekV41DSparkModel", "DSparkV41DraftModel"]))
-
-
-def test_a_model_without_architectures_may_not_replay():
-    """Absent, empty or a non-list: none of them is the V4.1 name, and the
-    feature must not be inherited by accident."""
-    assert not supports_bounded_replay(SimpleNamespace())
-    assert not supports_bounded_replay(SimpleNamespace(architectures=None))
-    assert not supports_bounded_replay(SimpleNamespace(architectures=[]))
-    assert not supports_bounded_replay(None)
-
-
-def test_a_v4_layer_never_replays_however_the_switch_is_set():
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert not resolve_bounded_replay(_vllm_config(architectures=["DeepseekV4ForCausalLM"]), _cache_config())
-
-    # Silent, like upstream: the V4 tree does not read the switch at all, so
-    # there is nothing to explain to the user.
-    warning.assert_not_called()
-
-
-def test_a_baseline_without_the_switch_replays_nothing():
-    """The switch arrives with #56227. Where it does not exist the feature is
-    unreachable rather than off -- there is no flag to have turned on."""
-    assert not resolve_bounded_replay(_vllm_config(), SimpleNamespace())
-    assert not resolve_bounded_replay(_vllm_config(), None)
-    assert not resolve_bounded_replay(_vllm_config(), _cache_config(swa_bounded_replay=False))
-
-
 @pytest.mark.parametrize(
-    ("vllm_kwargs", "cache_kwargs"),
+    ("architecture", "target"),
     [
-        # A V4.1 layer on the V1 runner replays without being asked twice: the
-        # scheduler conditions above have already had their say, and there is no
-        # capability left for this side to withhold. V2 pads replayed writes in
-        # its model-state attention setup.
-        ({}, {}),
-        # Prefill-context parallelism never turns a supported replay off.
-        ({"pcp_size": 2}, {}),
-        ({"pcp_size": 4}, {"enable_prefix_caching": False}),
-        ({"pcp_size": 4, "dp_size": 2}, {}),
+        ("DeepseekV41ForCausalLM", True),
+        ("DeepseekV41ForConditionalGeneration", True),
+        ("DeepseekV4ForCausalLM", False),
+        ("DeepseekV41DSparkModel", False),
+        ("DSparkV41DraftModel", False),
+        (None, False),
     ],
-    ids=["default", "pcp", "pcp-no-prefix-caching", "pcp-dp"],
 )
-def test_allowed_replay_configurations_stay_enabled_and_silent(vllm_kwargs, cache_kwargs):
-    """A layer that is allowed to replay is the quiet case: whatever is said here
-    is said about a run that will not replay. Only the conditions that turn the
-    switch off speak."""
-    with patch("vllm.logger.logger.warning_once") as warning:
-        assert resolve_bounded_replay(_vllm_config(**vllm_kwargs), _cache_config(**cache_kwargs))
+def test_selected_v41_target(architecture, target):
+    config = SimpleNamespace(architecture=architecture, architectures=["DeepseekV41ForCausalLM"])
+    assert is_v41_target(config) is target
 
-    warning.assert_not_called()
+
+def test_bounded_replay_switch():
+    assert not bounded_replay_enabled(None)
+    assert not bounded_replay_enabled(SimpleNamespace())
+    assert not bounded_replay_enabled(SimpleNamespace(swa_bounded_replay=False))
+    assert bounded_replay_enabled(SimpleNamespace(swa_bounded_replay=True, enable_prefix_caching=False))
 
 
 # --- HIF8 C8 spec behavior -------------------------------------------------

@@ -15,8 +15,12 @@ from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.kv_cache_utils import get_max_concurrency_for_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, MLAAttentionSpec
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from tests.ut.kvpp_utils import cache_model_config, make_layer_cache_configs
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.models.deepseek_v4.cache_config import DeepseekV4CacheMixin, get_deepseek_v4_groups
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 
 
@@ -45,6 +49,7 @@ def mixed_specs(tq, block_size=128) -> list[dict[str, KVCacheLayerConfig]]:
                 num_kv_heads=1,
                 head_size=258 if tq else 512,
                 dtype=torch.uint8 if tq else torch.bfloat16,
+                model_version="deepseek_v4",
                 cache_dtype_str=cache_dtype,
                 payload_bytes=block_size * (258 if tq else 1024),
             )
@@ -55,6 +60,7 @@ def mixed_specs(tq, block_size=128) -> list[dict[str, KVCacheLayerConfig]]:
                 num_kv_heads=1,
                 head_size=128,
                 dtype=torch.int8,
+                model_version="deepseek_v4",
                 cache_dtype_str=cache_dtype,
                 payload_bytes=block_size * 130,
                 scale_dim=1,
@@ -67,6 +73,7 @@ def mixed_specs(tq, block_size=128) -> list[dict[str, KVCacheLayerConfig]]:
                 num_kv_heads=1,
                 head_size=512,
                 dtype=torch.bfloat16,
+                model_version="deepseek_v4",
                 cache_dtype_str=cache_dtype,
                 payload_bytes=block_size * 1024,
             )
@@ -80,6 +87,7 @@ def mixed_specs(tq, block_size=128) -> list[dict[str, KVCacheLayerConfig]]:
                 num_kv_heads=1,
                 head_size=512,
                 dtype=torch.bfloat16,
+                model_version="deepseek_v4",
             ),
             sliding_window=128,
         )
@@ -126,11 +134,51 @@ def mixed_specs(tq, block_size=128) -> list[dict[str, KVCacheLayerConfig]]:
     return [c4, c128, swa, {**state4, **index_state}, state128]
 
 
+def test_glm_turboquant_keeps_manager_pages_splittable():
+    # The high-precision MTP layer raises the manager block size to 256,
+    # while SFA kernels still address two consecutive 128-token pages.
+    spec = AscendMLAAttentionSpec(
+        block_size=256,
+        num_kv_heads=1,
+        head_size=386,
+        dtype=torch.int8,
+        cache_dtype_str="turboquant_4bit_nc",
+        cache_sparse_sfa_turboquant=True,
+    )
+    group = KVCacheGroup.from_layers(make_layer_cache_configs({"layer.0": spec, "layer.1": spec}))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="glm_moe_dsa")),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            prefix_cache_retention_interval=None, get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        ),
+    )
+    plan = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(config, [group], 3)
+    assert {tensor.block_stride for tensor in plan.kv_cache_tensors} == {spec.page_size_bytes}
+
+
 def test_tq_planner_detects_pipeline_rank_without_c4():
-    c128_group = mixed_specs(tq=True)[1]
-    groups = cache.group_specs([c128_group])
+    configs = {k: lc for g in mixed_specs(tq=True) for k, lc in g.items()}
+    groups = get_deepseek_v4_groups(configs)
+    assert groups is not None
+    owned = {"c128.0": configs["c128.0"], "c128.1": configs["c128.1"]}
+    groups = [group.for_layers(owned) for group in groups]
+    assert not groups[0].kv_cache_specs
     assert cache.uses_turboquant_groups(groups)
     assert all(spec.head_size == 512 for group in groups for spec in group.kv_cache_specs.values())
+    config = SimpleNamespace(
+        model_config=cache_model_config(DeepseekV4CacheMixin, hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(prefix_cache_retention_interval=None),
+    )
+    builder = AscendKVCacheConfigBuilder()
+    stride = planning._pool_bytes_per_block_from_builder(builder, config, groups)
+    tensors = builder.get_kv_cache_config_from_groups(config, groups, 3).kv_cache_tensors
+    assert stride == 2 * 128 * 1024
+    assert {t.layers[0]: (t.offset, t.size, t.block_stride) for t in tensors} == {
+        "c128.0": (0, 3 * stride, stride),
+        "c128.1": (stride // 2, 3 * stride, stride),
+    }
     baseline = cache.group_specs([mixed_specs(tq=False)[1]])
     assert not cache.uses_turboquant_groups(baseline)
 
@@ -175,10 +223,12 @@ def test_common_stride_uses_largest_group_without_page_bin_fragmentation():
 @pytest.mark.parametrize("max_model_len", [131072, 1048576])
 def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")),
+        model_config=cache_model_config(
+            DeepseekV4CacheMixin, max_model_len=max_model_len, hf_config=SimpleNamespace(model_type="deepseek_v4")
+        ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         attention_config=SimpleNamespace(hisparse_config=None),
-        cache_config=SimpleNamespace(num_gpu_blocks_override=None),
+        cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         speculative_config=None,
         kv_transfer_config=None,
         max_in_flight_tokens=8192,
@@ -191,8 +241,6 @@ def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
             groups = cache.group_specs(grouped)
             divisor = cache.pool_bytes_per_block(groups)
         else:
-            # Existing BF16 planner: 21 tuples, each with a main and index
-            # page. State pages are padded to those two canonical widths.
             groups = [KVCacheGroup.from_layers(g) for g in grouped[:2]]
             for index, raw_group in enumerate(grouped[2:], start=2):
                 names = list(raw_group)
@@ -220,9 +268,6 @@ def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
             assert planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), config, groups) == (
                 divisor * blocks_per_request
             )
-            # Compare the physical pool with identical groups and non-C4
-            # specs, restoring only the C4 main cache to BF16. This isolates
-            # quantization from changes to state padding or group counts.
             unquantized_groups = []
             for group in groups:
                 specs = {
@@ -239,10 +284,7 @@ def test_mixed_cache_capacity_and_normalization(block_size, max_model_len):
                 }
                 unquantized_groups.append(replace(group, kv_cache_specs=specs))
             assert divisor < cache.pool_bytes_per_block(unquantized_groups)
-        # Rank normalization must reproduce the chosen block count exactly.
         if tq:
             assert (num_blocks * divisor) // cache.pool_bytes_per_block(groups) == num_blocks
-    # State precision/padding is retained. The total capacity gain includes
-    # pool slack and cannot be inferred from the C4-only 1024/258 ratio.
     assert capacities[1] > capacities[0]
     print(f"length={max_model_len}, block={block_size}: baseline={capacities[0]:.3f}x, TQ={capacities[1]:.3f}x")

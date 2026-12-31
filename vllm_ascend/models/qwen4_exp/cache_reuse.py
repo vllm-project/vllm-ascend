@@ -5,13 +5,13 @@
 from types import MappingProxyType
 
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import SpecReuseRules
 
 
@@ -22,11 +22,9 @@ def _is_gdn_state(spec: KVCacheSpec) -> bool:
 
 _QWEN4_EXP_SPEC_REUSE_RULES: SpecReuseRules = MappingProxyType(
     {
-        FullAttentionSpec: True,
+        AttentionSpec: True,
         MambaSpec: _is_gdn_state,
         MLAAttentionSpec: True,
-        SlidingWindowSpec: False,
-        CircularBufferSpec: False,
         HiddenStateCacheSpec: False,
     }
 )

@@ -6,10 +6,11 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.diffusion_gemma import DiffusionGemmaModelState
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
+from vllm_ascend.worker.v2.attn_metadata import build_attn_metadata
+from vllm_ascend.worker.v2.model_states.default import AscendKVCacheBindingMixin
 
 
-class AscendDiffusionGemmaModelState(DiffusionGemmaModelState):
+class AscendDiffusionGemmaModelState(AscendKVCacheBindingMixin, DiffusionGemmaModelState):
     # Keep upstream canvas allocation and query offsets together.
     use_upstream_inputs = True
 

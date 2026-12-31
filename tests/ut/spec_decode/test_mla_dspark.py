@@ -22,7 +22,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.models.kimi_k3 import kimi_k3_dspark
 from vllm_ascend.models.kimi_k3.kimi_k3 import AscendKimiLinearModel
-from vllm_ascend.worker.v2 import attn_utils
+from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.dflash import aclgraph as graph
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as shared
@@ -491,15 +491,15 @@ def test_missing_target_aux_layers_reports_incompatibility(missing):
 @pytest.mark.parametrize("fail", [False, True])
 @pytest.mark.parametrize("attn_state", [None, AscendAttentionState.ChunkedPrefill])
 def test_metadata_factory_applies_configured_state(monkeypatch, fail, attn_state):
-    module = attn_utils._BUILD_ATTN_METADATA_MODULE
+    module = metadata_ops._BUILD_ATTN_METADATA_MODULE
     original = module.build_attn_metadata
     builder = MagicMock()
     flags = torch.tensor([True, False])
-    monkeypatch.setattr(attn_utils, "build_attn_metadata", builder)
+    monkeypatch.setattr(metadata_ops, "build_attn_metadata", builder)
     with (
         pytest.raises(RuntimeError, match="build failed") if fail else nullcontext(),
-        attn_utils.build_attn_metadata_wrapper(),
-        attn_utils.build_attn_metadata_factory(torch.arange(10), 6, flags, attn_state=attn_state),
+        metadata_ops.build_attn_metadata_wrapper(),
+        metadata_ops.build_attn_metadata_factory(torch.arange(10), 6, flags, attn_state=attn_state),
     ):
         module.build_attn_metadata(num_tokens=6, attn_state=AscendAttentionState.DecodeOnly)
         if fail:
@@ -516,7 +516,7 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
     spec = make_speculator()
     spec.arange_np = np.arange(3, dtype=np.int32)
     spec.attn_architecture = architecture
-    module = attn_utils._BUILD_ATTN_METADATA_MODULE
+    module = metadata_ops._BUILD_ATTN_METADATA_MODULE
     original = module.build_attn_metadata
     flags = torch.tensor([True, True])
     captured = []
@@ -538,11 +538,13 @@ def test_query_builder_overrides_and_restores_target_context(monkeypatch, archit
     spec.input_batch = SimpleNamespace(num_reqs=1)
     spec._num_draft_reqs = 1
     spec._group_causal = {}
-    monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
+    monkeypatch.setattr(metadata_ops, "build_attn_metadata", build)
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent)
     with (
-        attn_utils.build_attn_metadata_wrapper(),
-        attn_utils.build_attn_metadata_factory(torch.arange(20), 20, flags, attn_state=AscendAttentionState.DecodeOnly),
+        metadata_ops.build_attn_metadata_wrapper(),
+        metadata_ops.build_attn_metadata_factory(
+            torch.arange(20), 20, flags, attn_state=AscendAttentionState.DecodeOnly
+        ),
     ):
         outer = module.build_attn_metadata
         with pytest.raises(RuntimeError, match="query failed") if fail else nullcontext():

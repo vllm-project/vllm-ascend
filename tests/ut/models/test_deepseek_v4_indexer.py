@@ -634,10 +634,10 @@ class TestGetIndexerKVFormat:
 
 @pytest.mark.parametrize("block_size", [32, 64, 128])
 def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(block_size):
+    from tests.kv_cache_utils import bind_cache
     from vllm_ascend.attention.dsa_v1 import AscendDSAIndexerBackend
     from vllm_ascend.attention.utils import combine_cache_components
     from vllm_ascend.models.layer.attention import layer as layer_module
-    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
     a5_profile = SimpleNamespace(supports=lambda capability: capability in _A5_INDEXER_CAPABILITIES)
     cache_config = SimpleNamespace(block_size=block_size, cache_dtype="auto")
@@ -674,13 +674,17 @@ def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(bloc
     num_blocks = 2
     pitch = spec.page_size_padded
     backing = torch.zeros(num_blocks * pitch, dtype=torch.uint8)
-    shapes, dtypes = AscendDSAIndexerBackend.get_runtime_shapes_and_dtypes(spec, num_blocks)
-    data, scales = create_cache_component_views(backing, shapes, dtypes, pitch)
-    assert shapes == (
+    page = torch.as_strided(
+        backing,
+        (num_blocks, 1, block_size, spec.state_content_size_bytes),
+        (pitch, spec.unpadded_page_size_bytes, spec.state_content_size_bytes, 1),
+    )
+    data, scales = bind_cache(AscendDSAIndexerBackend, spec, page)
+    assert (data.shape, scales.shape) == (
         (num_blocks, block_size, 1, 64),
         (num_blocks, block_size, 1, 4),
     )
-    assert dtypes == (torch.uint8, torch.uint8)
+    assert (data.dtype, scales.dtype) == (torch.uint8, torch.uint8)
     assert data.stride(0) == scales.stride(0) == pitch
     assert scales.data_ptr() - data.data_ptr() == block_size * 64
     packed = combine_cache_components(data, scales)

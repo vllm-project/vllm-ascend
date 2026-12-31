@@ -23,20 +23,22 @@ per-head static V descale). One QFA call per step covers decode and
 prefill alike.
 """
 
-from dataclasses import replace
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, fields, replace
 
 import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention.attention_v1 import (
+    AscendAttentionBackend,
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
 from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
+from vllm_ascend.attention.kv_cache_interface import AscendPackedAttentionSpec
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     notify_kv_cache_written,
@@ -47,9 +49,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.ops.triton.qfa_kv_scatter import _is_pow2
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import AttentionSpec
 
 QFA_INT8_GQA_QUANT_MODE = 12
 QFA_INT8_SCALE_LEVEL = 127.0
@@ -107,6 +106,36 @@ def qfa_int8_packet_shapes_and_dtypes(
     # MooncakeConnectorV2 expects three dimensions per block for HND dispatch.
     descale_shape = (num_kernel_blocks, num_kv_heads, block_size, 1)
     return (nz_shape, descale_shape, nz_shape), (torch.int8, torch.float32, torch.int8)
+
+
+@dataclass(frozen=True, kw_only=True)
+class AscendQFAInt8CacheSpec(AscendPackedAttentionSpec):
+    """PA_NZ components in kernel packet order."""
+
+    def get_packed_cache_layout(self, kernel_block_size: int):
+        if self.head_size_v != self.head_size:
+            raise ValueError("QFA INT8 requires equal K and V head sizes.")
+        shapes, dtypes = qfa_int8_packet_shapes_and_dtypes(1, self.num_kv_heads, self.head_size, kernel_block_size)
+        return tuple(shape[1:] for shape in shapes), dtypes
+
+
+class AscendQFAInt8AttentionBackend(AscendAttentionBackend):
+    """Backend for QFA INT8 KV cache layers (PA_NZ K, K_descale, V packets)."""
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        packed = qfa_int8_cache_spec(spec)
+        if type(packed) is not AttentionSpec:
+            return packed
+        return AscendQFAInt8CacheSpec(**{f.name: getattr(packed, f.name) for f in fields(packed) if f.init})
+
+    @staticmethod
+    def get_impl_cls() -> type["AscendQFA3Int8Impl"]:
+        return AscendQFA3Int8Impl
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return cls is AscendQFAInt8AttentionBackend
 
 
 class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
@@ -302,10 +331,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if key is None or value is None or (not attn_metadata.pcp_partitioned and attn_metadata.num_actual_tokens == 0):
             return query, key, value, output
 
-        if len(kv_cache) != 3:
-            raise RuntimeError(
-                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
-            )
         k_nz, k_descale, v_nz = kv_cache
 
         if attn_metadata.pcp_partitioned:
@@ -395,10 +420,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise NotImplementedError("A3 QFA INT8 does not support sliding-window attention.")
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER_DECODER):
             raise NotImplementedError(f"A3 QFA INT8 does not support attn_type={self.attn_type}.")
-        if len(kv_cache) != 3:
-            raise RuntimeError(
-                f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
-            )
 
         num_tokens = attn_metadata.num_actual_tokens
         k_nz, k_descale_4d, v_nz = kv_cache

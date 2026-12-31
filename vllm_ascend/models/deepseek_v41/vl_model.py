@@ -33,6 +33,7 @@ from vllm.models.deepseek_v41.common.vl_cudagraph import DeepseekV4VLEncoderCuda
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
 
+from .cache_config import DeepseekV41CacheMixin
 from .engram.shared_pool import rollback_shared_engram
 from .engram_lifecycle import close_engram_on_init_failure
 from .model import AscendDeepseekV41LLMForCausalLM
@@ -54,6 +55,7 @@ def _vision_parameter_name(name: str) -> str | None:
     dummy_inputs=DeepseekV4VLDummyInputsBuilder,
 )
 class AscendDeepseekV41ForCausalLM(
+    DeepseekV41CacheMixin,
     nn.Module,
     DeepseekV4VLEncoderCudaGraphMixin,
     SupportsEncoderCudaGraph,

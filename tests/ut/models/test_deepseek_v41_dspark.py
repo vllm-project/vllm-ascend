@@ -17,9 +17,10 @@ import torch
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
+from tests.ut.cache_fixtures import fixture_policy
 from vllm_ascend.attention.dsa_v1 import AscendDSAImpl
 from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.common.ops import sequence_parallel as sp
 from vllm_ascend.models.deepseek_v41 import dspark as deepseek_v41_dspark_module
 from vllm_ascend.models.deepseek_v41 import model as deepseek_v41_module
@@ -119,6 +120,7 @@ def test_draft_cache_uses_v41_backend_and_explicit_deepseek_v41_spec(monkeypatch
     assert draft.spec.page_size_bytes == 131072
     assert DeepseekV41DSparkDecoderLayer.attention_cls is DeepseekV41DSparkAttention
     assert DeepseekV41DSparkAttention.swa_cache_cls is DeepseekV41DSparkSWACache
+    assert fixture_policy(draft).manager_cls is SlidingWindowManager
 
 
 @pytest.mark.parametrize(

@@ -48,8 +48,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.attention.utils import KVCacheRuntimeShapes
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_binding import BoundKVCache, KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -281,18 +281,8 @@ def _is_minimax_m3_fp8_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 class AscendMiniMaxM3DenseBackend(AscendAttentionBackend):
     @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        # M3 uses standard K/V views with different kernel block sizes.
-        # Call the base class directly to pass its exact-type check.
-        return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
-        )
+    def get_dense_kv_cache_layout(cls, spec, layout):
+        return AscendAttentionBackend.get_dense_kv_cache_layout(spec, layout)
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int]:
@@ -312,7 +302,7 @@ def _get_minimax_m3_dense_backend(backend: type[AttentionBackend]) -> type[Atten
     return backend
 
 
-class AscendMiniMaxM3IndexerBackend(AttentionBackend):
+class AscendMiniMaxM3IndexerBackend(KVCacheViewMixin, AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -323,6 +313,14 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
         "fp8_e5m2",
     ]
 
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        super().bind_kv_cache(layer, page, spec, config)
+        # SFA views include a singleton KV head. MiniMax kernels expect
+        # [blocks, tokens, dim] keys and the same head-free scale layout.
+        if isinstance(spec, AscendSFAIndexerCacheSpec):
+            layer.kv_cache = type(layer.kv_cache)(view.squeeze(2) for view in layer.kv_cache)
+
     @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE_INDEXER"
@@ -331,28 +329,6 @@ class AscendMiniMaxM3IndexerBackend(AttentionBackend):
     def uses_contiguous_cache_components(spec: AscendSFAIndexerCacheSpec) -> bool:
         # Keep K and scale in separate planes so MsaIndexScore can read both without a scale copy.
         return spec.contiguous_cache_components
-
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AscendSFAIndexerCacheSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Split each rank's local index rows into kernel pages without a KV head axis."""
-        block_size = _MSA_INDEX_BLOCK_SIZE if kernel_block_size is None else kernel_block_size
-        local_rows = spec.num_states
-        if block_size <= 0 or local_rows % block_size:
-            raise ValueError("MiniMax indexer kernel block size must divide the rank-local rows.")
-        blocks = num_blocks * spec.sfa_dcp_replicated_indexer_size * (local_rows // block_size)
-        key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)
-        if not spec.scale_dim:
-            return (key_shape,), (spec.dtype,)
-        scale_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.scale_dim)
-        if spec.cache_sparse_li_c4:
-            scale_shape = (*scale_shape[:-1], spec.scale_dim // 2, 2)
-        return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:
@@ -420,13 +396,13 @@ class AscendMiniMaxM3IndexerCache(nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
-        spec = self.get_kv_cache_spec(vllm_config)
-        return FullAttentionManager.layer_config(spec)
+        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         shards = get_indexer_cp_size(vllm_config)
+        block_size = vllm_config.cache_config.block_size
         return AscendSFAIndexerCacheSpec(
-            block_size=vllm_config.cache_config.block_size * shards,
+            block_size=block_size * shards,
             indexer_cp_size=shards,
             # The logical block spans all Indexer CP ranks. The planner divides block_size
             # by tokens_per_state to get the rows stored per rank (e.g. 512 / 4 = 128).
@@ -991,7 +967,7 @@ class AscendMiniMaxM3Indexer(nn.Module):
         return self.impl(index_query, packed_query)
 
 
-class AscendMiniMaxM3SparseBackend(AttentionBackend):
+class AscendMiniMaxM3SparseBackend(KVCacheViewMixin, AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -1003,6 +979,18 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
     ]
 
     @staticmethod
+    def _bind_component_views(layer, views, spec):
+        BoundKVCache.set_transfer_views(layer, None)
+        # GBSA consumes BNHD. Only multi-head HND needs a separate transfer
+        # view. Single-head FP8 wire expects the same BNHD shape as GBSA.
+        if type(spec) is AttentionSpec and views[0].shape[2] != spec.num_kv_heads:
+            layer.bind_kv_cache(type(views)(view.transpose(1, 2) for view in views))
+            if spec.num_kv_heads > 1:
+                BoundKVCache.set_transfer_views(layer, views)
+        else:
+            layer.bind_kv_cache(views)
+
+    @staticmethod
     def get_name() -> str:
         return "ASCEND_MINIMAX_M3_SPARSE"
 
@@ -1010,25 +998,6 @@ class AscendMiniMaxM3SparseBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         # Unified allocation is required for INT8 K scales and shared DSpark backing.
         return (KVCacheLayout.LBNHC, KVCacheLayout.LBHNC)
-
-    @classmethod
-    def get_runtime_shapes_and_dtypes(
-        cls,
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """MSA keeps token-major pages for both pool layouts, including the 80-byte A8C4 container."""
-        block_size = spec.block_size if kernel_block_size is None else kernel_block_size
-        if block_size <= 0 or spec.block_size % block_size:
-            raise ValueError("MiniMax attention kernel block size must divide the manager block size.")
-        blocks = num_blocks * (spec.block_size // block_size)
-        if isinstance(spec, AscendMiniMaxM3Int8CacheSpec):
-            shapes, dtypes = spec.get_packed_cache_layout(block_size)
-            return tuple((blocks, *shape) for shape in shapes), dtypes
-        key_shape = cls.get_kv_cache_shape(blocks, block_size, spec.num_kv_heads, spec.head_size)[1:]
-        return (key_shape, (*key_shape[:-1], spec.head_size_v)), (spec.dtype, spec.dtype)
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

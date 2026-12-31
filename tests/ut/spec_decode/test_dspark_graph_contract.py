@@ -151,19 +151,19 @@ def test_draft_metadata_matches_full_or_actual_query_shape(monkeypatch, architec
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
 def test_sparse_draft_uses_decode_flags_for_mixed_target(monkeypatch, mode):
-    from vllm_ascend.worker.v2 import attn_utils
+    from vllm_ascend.worker.v2 import attn_metadata as metadata_ops
 
     target_flags = torch.tensor([True, False, False])
     draft_flags = torch.zeros(4, dtype=torch.bool)
     positions = torch.arange(64)
     metadata = {"draft.0": object()}
     build = MagicMock(return_value=metadata)
-    monkeypatch.setattr(attn_utils, "build_attn_metadata", build)
+    monkeypatch.setattr(metadata_ops, "build_attn_metadata", build)
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))
 
     def parent_build(self, **kwargs):
         assert kwargs["batch_desc"] is desc
-        return attn_utils._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(is_prefilling=draft_flags)
+        return metadata_ops._BUILD_ATTN_METADATA_MODULE.build_attn_metadata(is_prefilling=draft_flags)
 
     monkeypatch.setattr(DSparkSpeculator, "_build_attn_metadata", parent_build)
     speculator = _speculator(
@@ -175,8 +175,8 @@ def test_sparse_draft_uses_decode_flags_for_mixed_target(monkeypatch, mode):
     )
     desc = BatchExecutionDescriptor(cg_mode=mode, num_tokens=32, num_reqs=4)
     with (
-        attn_utils.build_attn_metadata_wrapper(),
-        attn_utils.build_attn_metadata_factory(positions, 64, target_flags),
+        metadata_ops.build_attn_metadata_wrapper(),
+        metadata_ops.build_attn_metadata_factory(positions, 64, target_flags),
     ):
         result = speculator._build_uniform_attn_metadata(
             batch_desc=desc,

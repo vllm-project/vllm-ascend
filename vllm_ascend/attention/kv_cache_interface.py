@@ -9,9 +9,10 @@ from typing import Any, Literal
 
 import torch
 from typing_extensions import Self
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface as kvi
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheSpec,
@@ -19,27 +20,90 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
+    compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_compat import (
-    CircularBufferSpec,
-    FullAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-    legacy_allocation_blocks,
-    legacy_block_table_width,
+from vllm_ascend.attention.kv_cache_views import (
+    KVCacheComponentPlanes as KVCacheComponentPlanes,
+)
+from vllm_ascend.attention.kv_cache_views import (
+    create_cache_component_views,
+    create_contiguous_cache_component_views,
+    create_dense_kv_views,
 )
 
-UNIFIED_BLNHC_MODEL_TYPES = ("step5", "step5_vl", "step5_mtp")
+_MultiComponentBase: Any = getattr(kvi, "MultiComponentSpec", object)
 
 
-def supports_unified_kv_cache_layout(model_type: str | None, layout: KVCacheLayout) -> bool:
-    """Keep the planner's cache budget consistent with the worker's shared layout."""
-    if layout is KVCacheLayout.BLNHC:
-        return model_type in UNIFIED_BLNHC_MODEL_TYPES
-    return layout.is_layer_compact and layout.is_block_compact
+@dataclass(frozen=True, kw_only=True)
+class AscendGQASpec(kvi.AttentionSpec, _MultiComponentBase):  # type: ignore[misc]
+    """Dense GQA with page-local K/V or whole-layer K and V planes.
+
+    ``contiguous_cache_components`` requests planes during planning. It does
+    not describe the final allocation. Binding can fall back to page-local
+    K/V when physical strides or shared slots prevent safe plane access.
+    """
+
+    cache_view_strategy = "gqa"
+    contiguous_cache_components: bool = False
+    if hasattr(kvi, "MultiComponentSpec"):
+        slice_for_tp_transfer = kvi.MultiComponentSpec.slice_for_tp_transfer
+    else:
+
+        def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+            blocks, heads, tokens, _ = cache.shape
+            block_stride, head_stride, state_stride, _ = cache.stride()
+            hnd = head_stride >= state_stride
+            offset = cache.storage_offset()
+            views = {}
+            for name, dim in (("k", self.head_size), ("v", self.head_size_v)):
+                width = dim * self.dtype.itemsize
+                strides = (block_stride, tokens * width, width, 1) if hnd else (block_stride, width, heads * width, 1)
+                views[name] = cache.as_strided((blocks, heads, tokens, width), strides, offset)
+                offset += heads * tokens * width
+            return views
+
+        slice_for_tp_transfer = split
+
+    @property
+    def components(self) -> dict[str, KVCacheSpec]:
+        # AttentionSpec follows the kernel block size, unlike a fixed state count.
+        return {
+            name: kvi.AttentionSpec(
+                block_size=self.block_size,
+                num_kv_heads=self.num_kv_heads,
+                head_size=dim,
+                dtype=self.dtype,
+                state_content_bytes=dim * self.dtype.itemsize,
+                max_tp_shards=self.max_tp_shards,
+            )
+            for name, dim in (("k", self.head_size), ("v", self.head_size_v))
+        }
+
+    @property
+    def supports_shared_planes(self) -> bool:
+        """Overlapping GQA groups must agree on the K/V boundary."""
+        return self.head_size == self.head_size_v
+
+    def split_kv(self, page: torch.Tensor, layout: KVCacheLayout) -> tuple[torch.Tensor, ...]:
+        """Core splits byte pages in BHNC order, including padded and shared slots."""
+        parts = self.split(page.view(torch.uint8))
+        head_major = layout in (KVCacheLayout.LBHNC, KVCacheLayout.BLHNC)
+        return tuple((part if head_major else part.transpose(1, 2)).view(self.dtype) for part in parts.values())
+
+    split_dense = staticmethod(create_dense_kv_views)
+
+
+def is_dense_kv_spec(spec: KVCacheSpec) -> bool:
+    """Dense GQA stores one uncompressed K vector and V vector per head and token."""
+    return (
+        type(spec) in (kvi.AttentionSpec, AscendGQASpec)
+        and spec.kv_quant_mode == kvi.KVQuantMode.NONE
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+        and spec.tokens_per_state == 1
+    )
 
 
 @dataclass(frozen=True)
@@ -75,24 +139,7 @@ def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
 
 
 def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve the fixed-block addressing capability through grouped specs."""
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = tuple(kv_cache_spec.kv_cache_specs.values())
-        return bool(specs) and all(is_circular_kv_cache_spec(spec) for spec in specs)
     return isinstance(kv_cache_spec, CircularBufferSpec) or getattr(kv_cache_spec, "is_circular", False)
-
-
-def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
-    """Resolve cacheability through uniform wrappers.
-
-    ``prefix_cacheable`` is the upstream API on the lanes that define it; the
-    release lane predates it, so an unset attribute means cacheable.
-    """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        return all(is_prefix_cacheable(spec) for spec in kv_cache_spec.kv_cache_specs.values())
-    return bool(getattr(kv_cache_spec, "prefix_cacheable", True)) and bool(
-        getattr(kv_cache_spec, "participates_in_prefix_caching", True)
-    )
 
 
 def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
@@ -106,61 +153,6 @@ def declared_kwarg(owner: type, name: str, value: Any) -> dict[str, Any]:
     which never does. Probing the owner keeps that decision in one place.
     """
     return {name: value} if name in inspect.signature(owner).parameters else {}
-
-
-# The architectures bounded replay was written for. Upstream wires the feature
-# into ``vllm/models/deepseek_v41/`` alone -- the DeepSeek-V4 tree never reads
-# the switch -- so the architecture name is the honest test for "this model may
-# replay". Both of this project's spellings for the target are listed: missing
-# the one a checkpoint declares is a switch that can never be turned on.
-#
-# The DSpark draft is deliberately left out. Its SWA cache is a different class
-# (``DeepseekV41DSparkSWACache``) that does not carry the field, so a draft
-# checkpoint would pass a gate that then replays nothing.
-BOUNDED_REPLAY_ARCHITECTURES = frozenset(
-    {
-        "DeepseekV41ForCausalLM",  # this repository's registry key
-        "DeepseekV41ForConditionalGeneration",  # the VL spelling
-    }
-)
-
-
-def supports_bounded_replay(model_config: Any) -> bool:
-    """Whether this model is one the feature was written for."""
-    architectures = getattr(model_config, "architectures", None) or ()
-    return any(architecture in BOUNDED_REPLAY_ARCHITECTURES for architecture in architectures)
-
-
-def resolve_bounded_replay(vllm_config: VllmConfig, cache_config: CacheConfig | None) -> bool:
-    """Whether a sliding-window layer may declare a replay window.
-
-    The switch comes from upstream (vLLM #56227) and is re-decided here
-    because the layer upstream applies it in -- its own SWA attention layer --
-    is the one Ascend replaces. The Ascend scheduler conditions, the ones that
-    cannot rewind a prefix hit at all, are decided in ``platform.py`` before any
-    layer exists: they turn the switch itself off, so this reads the result.
-
-    It reads that switch and nothing else, deliberately: a V4.1 model that does
-    not turn it off in its cache config replays.
-
-    There is no capability guard beside them. Keeping a replayed window off the
-    blocks below ``replay_start`` -- whose KV the sliding-window group does not
-    hold, those positions having been retired to the null block -- is the
-    operator's job now: band mode reads ``ori_topk_length`` as the per-token
-    visible length and floors the window's left edge with it. See
-    ``build_replay_swa_visible_lens`` in ``attention/dsa_v41.py`` for the read
-    side and ``npu_sparse_flash_mla``'s band path for the clamp.
-    """
-    if not supports_bounded_replay(getattr(vllm_config, "model_config", None)):
-        # Upstream wires the feature into the DeepSeek-V4.1 tree only -- the V4
-        # tree's attention layer never reads the switch -- so a V4 model is
-        # silent here too: the feature is not part of this model, and no user
-        # can have turned it on for it.
-        return False
-    # The switch is absent from release lanes without bounded replay. PCP and
-    # DP share the same cache contract; decoder batch coordination is handled
-    # by DecoderReplayState rather than disabling the cache feature here.
-    return bool(getattr(cache_config, "swa_bounded_replay", False))
 
 
 def requires_padded_page_layout(kv_cache_specs: Iterable[KVCacheSpec]) -> bool:
@@ -234,8 +226,119 @@ def supports_component_major_mla_pd(vllm_config: VllmConfig) -> bool:
     return connector == "MooncakePullConnector"
 
 
+class AscendCacheComponents(ABC):
+    """Expose the same kernel views from Core pages and disjoint component buffers."""
+
+    @property
+    def cache_view_strategy(self) -> Literal["components", "kernel_slots"]:
+        return "components"
+
+    @property
+    @abstractmethod
+    def page_size_bytes(self) -> int: ...
+
+    def _resolve_raw_blocks(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        page_stride: int | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[int, int]:
+        if isinstance(raw, torch.Tensor) and raw.ndim == 2:
+            if raw.shape[1] * raw.element_size() != self.page_size_bytes:
+                raise ValueError("2D cache page view width must match page_size_bytes.")
+            pitch = raw.stride(0) * raw.element_size() if page_stride is None else page_stride
+            if pitch < self.page_size_bytes:
+                raise ValueError("Cache slice is smaller than a page.")
+            blocks = raw.shape[0]
+            if blocks < min_blocks:
+                raise ValueError("Cache allocation has fewer blocks than KVCacheManager.")
+            return blocks, pitch
+        pitch = self.page_size_bytes if page_stride is None else page_stride
+        size = raw.nbytes if isinstance(raw, torch.Tensor) else sum(part.nbytes for part in raw)
+        if pitch < self.page_size_bytes or size < self.page_size_bytes:
+            raise ValueError("Cache slice is smaller than a page.")
+        blocks, remainder = divmod(size - self.page_size_bytes, pitch)
+        if remainder:
+            raise ValueError("Cache allocation must contain whole pages.")
+        blocks += 1
+        if blocks < min_blocks:
+            raise ValueError("Cache allocation has fewer blocks than KVCacheManager.")
+        return blocks, pitch
+
+    def _slice_component_views(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        shapes: tuple[tuple[int, ...], ...],
+        dtypes: tuple[torch.dtype, ...],
+        blocks: int,
+        pitch: int,
+        *,
+        contiguous: bool | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        if isinstance(raw, tuple):
+            return tuple(part.view(dtype).view(shape) for part, dtype, shape in zip(raw, dtypes, shapes, strict=True))
+        if contiguous is None:
+            contiguous = getattr(self, "contiguous_cache_components", False) and len(shapes) > 1
+        if contiguous:
+            return create_contiguous_cache_component_views(raw, shapes, dtypes, blocks * pitch)
+        if raw.ndim == 2:
+            if raw.stride(1) != 1:
+                raise ValueError("2D cache page view must be contiguous within each page.")
+            pages = raw.view(torch.int8)
+        else:
+            pages = raw.view(torch.int8).view(-1).unfold(0, self.page_size_bytes, pitch)
+        return create_cache_component_views(pages, shapes, dtypes)
+
+    @abstractmethod
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """Preserve manager pitch even when a layer shares its backing with other owners."""
+
+
+@dataclass(frozen=True)
+class DSACacheSpec:
+    """Physical DSA layout shared by full, sliding-window and compressor specs."""
+
+    spec: kvi.AttentionSpec
+
+    def split(self, page: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # Core has already mapped compression and kernel blocks. Keep each
+        # slot's own stride, including gaps between slots of one manager page.
+        spec = self.spec
+        blocks, heads, states, _ = page.shape
+        prefix = (blocks, states, heads)
+        shapes: tuple[tuple[int, ...], ...]
+        dtypes: tuple[torch.dtype, ...]
+        shapes = ((*prefix, spec.head_size),)
+        dtypes = (spec.dtype,)
+        if getattr(spec, "scale_dim", 0):
+            shapes += ((*prefix, spec.scale_dim),)
+            dtypes += (spec.scale_dtype,)
+        return create_cache_component_views(page, shapes, dtypes)
+
+    def split_kpool(self, page: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """KPool stores one compressed key and an optional scale per state."""
+        spec = self.spec
+        if spec.num_kv_heads != 1:
+            raise ValueError(f"Indexer KPool cache requires one KV head, got {spec.num_kv_heads}.")
+        kernel_block_size = page.shape[2] * get_kv_cache_compression_ratio(spec)
+        if kernel_block_size <= 0 or spec.block_size % kernel_block_size:
+            raise ValueError(
+                f"Invalid KPool kernel block size {kernel_block_size} for block_size={spec.block_size} "
+                f"and compression_ratio={spec.tokens_per_state}."
+            )
+        return self.split(page)
+
+
 @dataclass(frozen=True, kw_only=True)
-class AscendMLAAttentionSpec(MLAAttentionSpec):
+class AscendMLAAttentionSpec(MLAAttentionSpec, AscendCacheComponents):
     """MLA cache spec with Ascend-specific layout metadata.
 
     For SFA, this spec describes only the main MLA cache. The indexer K
@@ -253,6 +356,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     num_query_heads: int = 1
     kv_lora_rank: int | None = None
     qk_rope_head_dim: int | None = None
+    rope_dtype: torch.dtype | None = None
     # TODO(#23913): Remove this field once FIA and FlashMLA have separate backends.
     mla_cache_layout: Literal["component_major", "token_interleaved"] | None = None
     # True stores each component across all blocks, e.g. [L0 L1][R0 R1].
@@ -283,6 +387,58 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
     # Keep the manager page size for DCP table expansion and address mapping.
     block_table_block_size: int | None = None
 
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        if self.uses_packed_sfa_main_cache or self.mla_cache_layout is None:
+            shapes, dtypes = self._sfa_shapes_and_dtypes(num_blocks, kernel_block_size)
+        else:
+            if self.kv_lora_rank is None or self.qk_rope_head_dim is None:
+                raise ValueError("MLA runtime views require component dimensions in the cache spec.")
+            width = self.kv_lora_rank + self.qk_rope_head_dim
+            if width > self.head_size:
+                raise ValueError("MLA component widths exceed the cache head size.")
+            block_size = self.block_size if kernel_block_size is None else kernel_block_size
+            if block_size <= 0 or self.block_size % block_size:
+                raise ValueError("MLA kernel block size must divide the manager block size.")
+            blocks, heads, states, _ = compute_layer_kv_cache_shape_bytes(self, num_blocks, kernel_block_size)
+            prefix = (blocks, states, heads)
+            if self.mla_cache_layout == "token_interleaved":
+                shapes, dtypes = ((*prefix, width),), (self.dtype,)
+            else:
+                shapes = ((*prefix, self.kv_lora_rank), (*prefix, self.qk_rope_head_dim))
+                dtypes = (self.dtype, self.rope_dtype or self.dtype)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
+
+    def _sfa_shapes_and_dtypes(
+        self, num_blocks: int, kernel_block_size: int | None
+    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
+        tokens = self.num_states if kernel_block_size is None else kernel_block_size
+        if tokens <= 0 or self.num_states % tokens:
+            raise ValueError("SFA kernel block size must divide the stored state count.")
+        blocks = num_blocks * (self.num_states // tokens)
+        if self.uses_packed_sfa_main_cache:
+            widths: tuple[int, ...] = (self.head_size,)
+        else:
+            if self.qk_rope_head_dim is None:
+                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
+            rope_dim = self.qk_rope_head_dim
+            nope_dim = self.kv_lora_rank if self.kv_lora_rank is not None else self.head_size - rope_dim
+            if nope_dim < 0 or nope_dim + rope_dim != self.head_size:
+                raise ValueError(
+                    f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={self.head_size}."
+                )
+            widths = (nope_dim,) if rope_dim == 0 else (nope_dim, rope_dim)
+        shapes = tuple((blocks, tokens, self.num_kv_heads, width) for width in widths)
+        return shapes, (self.dtype,) * len(shapes)
+
     def copy_with_new_block_size(self, block_size: int) -> Self:
         return replace(
             super().copy_with_new_block_size(block_size),
@@ -301,21 +457,45 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
             get_kv_cache_compression_ratio(self) == 1
             and self.model_version is None
             and not self.indexes_kv_by_block_stride
-            and not self.cache_sparse_sfa_c8
+            and not self.uses_packed_sfa_main_cache
             and not self.cache_sparse_sfa_hif8
         )
 
     @property
-    def real_page_size_bytes(self) -> int:
+    def component_bytes(self) -> tuple[int, int]:
+        """Bytes per stored head for independently allocated latent and RoPE planes."""
+        if self.kv_lora_rank is None or self.qk_rope_head_dim is None:
+            raise ValueError("MLA component sizes require both latent and RoPE dimensions.")
+        return self.kv_lora_rank * get_dtype_size(self.dtype), self.qk_rope_head_dim * get_dtype_size(
+            self.rope_dtype or self.dtype
+        )
+
+    @property
+    def has_dense_component_planes(self) -> bool:
+        """Both FIA planes cover the complete layer without padding or packed scales."""
         return (
-            self.num_states
-            * self.num_kv_heads
-            * (self.head_size * get_dtype_size(self.dtype) + self.scale_dim * get_dtype_size(self.scale_dtype))
+            self.supports_single_raw_backing
+            and self.mla_cache_layout == "component_major"
+            and self.contiguous_cache_components
+            and self.page_size_padded is None
+            and self.kv_lora_rank is not None
+            and self.qk_rope_head_dim is not None
+            and sum(self.component_bytes) * self.num_states * self.num_heads == self.page_size_bytes
+            and not self.scale_dim
+            and not self.uses_packed_sfa_main_cache
+        )
+
+    @property
+    def state_content_size_bytes(self) -> int:
+        # Core uses this width for both page allocation and kernel-page splits.
+        return super().state_content_size_bytes + (
+            self.scale_dim * get_dtype_size(self.scale_dtype) if self.scale_dim > 0 else 0
         )
 
     @property
     def unpadded_page_size_bytes(self) -> int:
-        return self.real_page_size_bytes
+        # Logical head slots may differ from the number of stored MLA vectors.
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
@@ -331,6 +511,7 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
                 spec.kv_lora_rank,
                 spec.qk_rope_head_dim,
                 spec.mla_cache_layout,
+                spec.rope_dtype,
                 spec.contiguous_cache_components,
                 spec.scale_dtype,
                 spec.cache_sparse_sfa_c8,
@@ -354,12 +535,9 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
         first_spec = specs[0]
         assert all(spec == first_spec for spec in specs), "All MLA layers must use the same cache layout."
         # A merged mixed group must remain in the target lookup. Per-layer
-        # draft ownership is retained by UniformTypeKVCacheSpecs where
+        # draft ownership is retained by the group where
         # target and draft have distinct physical layouts.
         return replace(first_spec, is_draft=all(spec.is_draft for spec in specs))
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
 
     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
         max_model_len = vllm_config.model_config.max_model_len
@@ -375,33 +553,53 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
     """Compressed indexer history with the same DCP token owners as MLA."""
 
-
-@dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
-    """INT8 K/V with one FP32 GBSA K scale per token and head."""
-
-    @staticmethod
-    def get_backing_layout(specs: dict[str, KVCacheSpec]) -> KVCacheBackingLayout | None:
-        # Loading the model package eagerly would import the model on unrelated workers.
-        from vllm_ascend.models.minimax_m3.cache_config import get_dspark_backing_layout
-
-        return get_dspark_backing_layout(specs)
-
     @property
     def state_content_size_bytes(self) -> int:
-        return super().state_content_size_bytes + get_dtype_size(torch.float32)
+        # GLM pooled HiSparse declares the combined K + scale width.
+        # Ordinary MLA can instead attach scales to an explicit latent width.
+        if self.state_content_bytes is not None:
+            return self.state_content_bytes
+        return super().state_content_size_bytes
 
+
+@dataclass(frozen=True, kw_only=True)
+class AscendPackedAttentionSpec(kvi.AttentionSpec, AscendCacheComponents):
+    """Attention with multiple components in each kernel cache page."""
+
+    contiguous_cache_components: bool = False
+    sliding_window: int | None = None
+    attention_chunk_size: int | None = None
+    is_draft: bool = field(default=False, compare=False)
+    non_causal: bool = False
+    non_causal_multi_token_decode: bool = False
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """Expand one packed kernel slot to the layer's physical components."""
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        if kernel_block_size <= 0 or self.block_size % kernel_block_size:
+            raise ValueError("Kernel block size must divide the manager block size.")
+        blocks = num_blocks * (self.block_size // kernel_block_size)
+        shapes, dtypes = self.get_packed_cache_layout(kernel_block_size)
+        full_shapes = tuple((blocks, *shape) for shape in shapes)
+        return self._slice_component_views(raw, full_shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
+
+    @abstractmethod
     def get_packed_cache_layout(
         self, kernel_block_size: int
     ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        kv_shape = (kernel_block_size, self.num_kv_heads, self.head_size)
-        # The singleton scale lane gives Mooncake the usual HND block axes.
-        scale_shape = (self.num_kv_heads, kernel_block_size, 1)
-        return (kv_shape, kv_shape, scale_shape), (self.dtype, self.dtype, torch.float32)
+        """Return the in-page component shapes and dtypes in storage order."""
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
+class AscendSFAIndexerCacheSpec(MLAAttentionSpec, AscendCacheComponents):
     """KV cache spec for SFA indexer K/scale cache.
 
     The scheduler should treat this as a full-attention-compatible cache so it
@@ -428,11 +626,49 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     block_table_block_size: int | None = None
 
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
+    @property
+    def cache_view_strategy(self) -> Literal["components", "kernel_slots"]:
+        """Core already sharded these keys. Adjacent slots can have gaps."""
+        if (
+            self.indexer_cp_size > 1
+            and not self.scale_dim
+            and self.sfa_dcp_replicated_indexer_size == 1
+            and self.num_kv_heads == 1
+        ):
+            return "kernel_slots"
+        return "components"
 
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return legacy_block_table_width(self, vllm_config, max_len)
+    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+        # Core divides a manager page into kernel slots before the backend
+        # regroups the local rows. Only this rank's rows occupy the page.
+        return kernel_block_size // self.indexer_cp_size
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """Slice local Indexer keys and scales for both shared and separate storage."""
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        local_tokens = self.num_states
+        tokens = kernel_block_size or local_tokens
+        if tokens <= 0 or local_tokens % tokens:
+            raise ValueError("Indexer kernel block size must divide the local block size.")
+        blocks = num_blocks * self.sfa_dcp_replicated_indexer_size * (local_tokens // tokens)
+        prefix = (blocks, tokens, self.num_kv_heads)
+        key = (*prefix, self.head_size)
+        shapes: tuple[tuple[int, ...], ...]
+        dtypes: tuple[torch.dtype, ...]
+        if not self.scale_dim:
+            shapes, dtypes = (key,), (self.dtype,)
+        else:
+            scale = (*prefix, self.scale_dim // 2, 2) if self.cache_sparse_li_c4 else (*prefix, self.scale_dim)
+            shapes, dtypes = (key, scale), (self.dtype, self.scale_dtype)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
     def get_block_stride_alignment(self) -> int:
         alignment = super().get_block_stride_alignment()
@@ -471,8 +707,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
-        num_heads_per_page = (self.block_size // self.indexer_cp_size) * self.num_kv_heads
-        return num_heads_per_page * self.state_content_size_bytes
+        return self.num_states * self.num_kv_heads * self.state_content_size_bytes
 
     @classmethod
     def merge(cls, specs: list[Self]) -> Self:
@@ -512,8 +747,12 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
+class AscendSlidingWindowMLASpec(kvi.AttentionSpec):
     """Sliding window attention with MLA cache format."""
+
+    head_size_v: int = 0
+    sliding_window: int
+    extra_retained_tokens: int = 0
 
     cache_dtype_str: str | None = None
     # DeepseekV4-only: see MLAAttentionSpec.model_version.
@@ -522,6 +761,10 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
     indexes_kv_by_block_stride: bool = False
     bounded_replay: bool = False
     is_draft: bool = False
+
+    @property
+    def num_retained_tokens(self) -> int:
+        return self.sliding_window - 1 + self.extra_retained_tokens
 
     @property
     def prefix_cacheable(self) -> bool:
@@ -552,7 +795,7 @@ class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
+class AscendIndexerKPoolTailSpec(kvi.AttentionSpec, AscendCacheComponents):
     """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
 
     ``block_size`` is the logical pool size (``compress_ratio``), while
@@ -560,6 +803,10 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     owns one complete ring per request and never slides or grows it.
     """
 
+    sliding_window: int
+    extra_retained_tokens: int = 0
+    bounded_replay: bool = False
+    is_draft: bool = field(default=False, compare=False)
     compress_ratio: int
     ring_capacity: int
     dcp_sharded: bool = False
@@ -578,6 +825,22 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
     def get_num_kernel_states(self, kernel_block_size: int) -> int:
         # One logical pool block owns the whole ring, including lookahead.
         return self.ring_capacity
+
+    def split(
+        self,
+        raw: torch.Tensor | tuple[torch.Tensor, ...],
+        kernel_block_size: int | None = None,
+        page_stride: int | None = None,
+        *,
+        contiguous: bool | None = None,
+        min_blocks: int = 1,
+    ) -> tuple[torch.Tensor, ...]:
+        """Slice the per-request FP32 [k | gate] tail ring over shared small pages."""
+        del kernel_block_size
+        num_blocks, pitch = self._resolve_raw_blocks(raw, page_stride, min_blocks)
+        shapes = ((num_blocks, self.ring_capacity, 2 * self.head_size),)
+        dtypes = (self.dtype,)
+        return self._slice_component_views(raw, shapes, dtypes, num_blocks, pitch, contiguous=contiguous)
 
     @property
     def unpadded_page_size_bytes(self) -> int:
@@ -625,8 +888,19 @@ class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendCircularBufferSpec(CircularBufferSpec):
-    """Circular state whose physical pages participate in Ascend KV zeroing."""
+class CircularBufferSpec(kvi.AttentionSpec):
+    dcp_sharded: bool = False
 
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
+    @property
+    def uses_slot_mapping(self) -> bool:
+        return False
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return False
+
+    @classmethod
+    def merge(cls, specs):
+        first = specs[0]
+        assert all(spec == first for spec in specs), "All circular layers must use the same cache layout."
+        return first

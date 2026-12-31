@@ -11,11 +11,16 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, map_window_slots, scaled_window_table
-from vllm_ascend.models.glm54.attention import Glm54HiSparseImpl, Glm54SFAMetadataBuilder, LoopAttentionImpl
+from vllm_ascend.models.glm54.attention import (
+    Glm54HiSparseImpl,
+    Glm54SFABackend,
+    Glm54SFAMetadataBuilder,
+    LoopAttentionImpl,
+)
 from vllm_ascend.models.glm54.cache_config import Glm54WindowLayerConfig, window_cache_spec
 
 
@@ -107,10 +112,25 @@ def use_model_rope(positions, frequency, axes, dtype, layer_names: tuple[str, ..
 
 
 class Glm54WindowBackend(AscendSFABackend):
+    shared_plane_signature = staticmethod(Glm54SFABackend.shared_plane_signature)
+
     @staticmethod
     def get_builder_cls():
         # The window stays local and has neither DCP shards nor HiSparse swap state.
         return Glm54SFAMetadataBuilder
+
+    @classmethod
+    def bind_kv_cache(cls, layer, page, spec, config=None):
+        from vllm_ascend.hisparse.binding import bind_packed_window_view
+
+        views = bind_packed_window_view(layer, page, spec)
+        if views is not None:
+            if hasattr(layer, "bind_kv_cache"):
+                layer.bind_kv_cache(views)
+            else:
+                layer.kv_cache = views
+            return
+        super().bind_kv_cache(layer, page, spec, config)
 
 
 class HiSparseLoopAttentionImpl:
@@ -168,6 +188,9 @@ class LoopKVCache(nn.Module, AttentionLayerBase):
         else:
             self.impl = LoopAttentionImpl(source, window)
         context[prefix] = self
+
+    def bind_kv_cache(self, kv_cache) -> None:
+        self.kv_cache = kv_cache
 
     def get_attn_backend(self):
         return Glm54WindowBackend

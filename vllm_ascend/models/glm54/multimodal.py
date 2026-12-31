@@ -148,6 +148,7 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         }
     )
     packed_modules_mapping = Glm54ForCausalLM.packed_modules_mapping
+    get_ascend_cache_reuse_policy = staticmethod(Glm54ForCausalLM.get_ascend_cache_reuse_policy)
 
     def __init__(self, *, vllm_config, prefix=""):
         nn.Module.__init__(self)

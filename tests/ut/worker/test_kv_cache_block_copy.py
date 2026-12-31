@@ -57,6 +57,29 @@ def test_copy_kv_cache_blocks_deduplicates_shared_views():
     torch.testing.assert_close(cache[2], before[0])
 
 
+@pytest.mark.parametrize("num_blocks", [2, 3])
+@pytest.mark.parametrize("swap", [False, True])
+def test_copy_c4_indexer_scale_uses_leading_block_axis(num_blocks, swap):
+    # C4 stores 128 values per token in 64 bytes with four E8M0 scales.
+    key = torch.empty(num_blocks, 128, 1, 64, dtype=torch.uint8)
+    scale_bytes = torch.empty(num_blocks, 128, 1, 2, 2, dtype=torch.uint8)
+    scales = scale_bytes.view(torch.float8_e8m0fnu)
+    for block in range(num_blocks):
+        key[block].fill_(3 + block)
+        scale_bytes[block].fill_(127 + block)
+    copies = [KVCacheBlockCopy(0, 1)]
+    if swap:
+        copies.append(KVCacheBlockCopy(1, 0))
+    expected_rows = [int(swap), 0, *range(2, num_blocks)]
+    expected_key = key[expected_rows]
+    expected_scale = scale_bytes[expected_rows]
+
+    # Runner and KV-sharing readers can reference the same physical components.
+    copy_kv_cache_blocks_inplace([key, scales, key, scales], num_blocks, copies)
+    assert torch.equal(key, expected_key)
+    assert torch.equal(scale_bytes, expected_scale)
+
+
 def test_copy_kv_cache_blocks_skips_none_entries():
     cache = torch.arange(12, dtype=torch.float32).view(4, 3)
     before = cache.clone()
@@ -264,6 +287,6 @@ def test_copy_kv_cache_blocks_copies_combined_kv_with_leading_pair_axis(num_bloc
                 payload_size = 2 * elements_per_kernel_block
                 expected[dst_start : dst_start + payload_size] = before[src_start : src_start + payload_size]
 
-        copy_kv_cache_blocks_inplace([cache], num_blocks, copies)
+        copy_kv_cache_blocks_inplace(cache.unbind(0), num_blocks, copies)
 
         torch.testing.assert_close(raw_storage, expected, rtol=0, atol=0)

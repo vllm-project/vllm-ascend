@@ -45,14 +45,13 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.attention.utils import (
-    KVCacheRuntimeShapes,
     is_dcp_enabled,
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
-from vllm_ascend.core.kv_cache_dtype_handlers import INT8_SWA_BF16
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.lora.dsa import dsa_prolog_uses_lora
 from vllm_ascend.models.deepseek_v41.cache_config import (
@@ -67,6 +66,7 @@ from vllm_ascend.ops.rope_dsv4 import (
     get_full_cos_and_sin_dsa_for_layer,
 )
 from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
+from vllm_ascend.quantization.kv_cache_dtype_handlers import INT8_SWA_BF16
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
@@ -2238,7 +2238,7 @@ def _get_v41_role_builder(role: str):
     }[role]
 
 
-class DeepseekV41CacheBackend(AttentionBackend):
+class DeepseekV41CacheBackend(KVCacheViewMixin, AttentionBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
     @staticmethod
@@ -2275,17 +2275,7 @@ class DeepseekV41CacheBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         return SUPPORTED_KV_CACHE_LAYOUTS
 
-    @staticmethod
-    def get_runtime_shapes_and_dtypes(
-        spec: AttentionSpec,
-        num_blocks: int,
-        layout: KVCacheLayout = KVCacheLayout.LBNHC,
-        kernel_block_size: int | None = None,
-    ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Expose NHD data/scale pages, including packed A5 byte widths."""
-        return AscendDSABackend.get_runtime_shapes_and_dtypes(
-            spec, num_blocks, layout=layout, kernel_block_size=kernel_block_size
-        )
+    bind_kv_cache = staticmethod(AscendDSABackend.bind_kv_cache)
 
 
 class _DeepseekV41RoleBackend(DeepseekV41CacheBackend):
@@ -2321,6 +2311,7 @@ class DeepseekV41FoldedIndexBackend(_DeepseekV41RoleBackend):
 
 
 class DeepseekV41CacheLayer(nn.Module, AttentionLayerBase):
+    binds_materialized_kv_cache = True
     supports_dcp = False
 
     def __init__(

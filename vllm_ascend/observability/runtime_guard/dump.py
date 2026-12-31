@@ -566,7 +566,9 @@ def _derive_blocks_per_kv_block(runner: Any, kv_cache_group: int, layer_name: st
     if layer_name is None:
         layer_name = next(iter(getattr(group, "layer_names", ()) or ()), None)
     if layer_name is not None:
-        per_layer = getattr(spec, "kv_cache_specs", None)
+        # Core groups carry layer specs directly. Older uniform groups
+        # expose them on their shared spec instead.
+        per_layer = getattr(group, "kv_cache_specs", None) or getattr(spec, "kv_cache_specs", None)
         if per_layer:
             # Forward-context layer names may carry an ``.attn`` wrapper or a
             # dump part suffix while the spec keys use config layer names;

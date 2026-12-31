@@ -1,21 +1,13 @@
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
 from itertools import chain
+from typing import Any
 
 import torch
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-)
-from vllm.v1.worker.utils import (
-    AttentionGroup,
-    prepare_kernel_block_sizes,
-    select_common_block_size,
-)
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
 def copy_kv_cache_blocks_inplace(
@@ -66,7 +58,9 @@ def iter_kv_cache_copy_tensors(
         if entry is None:
             continue
         if isinstance(entry, torch.Tensor):
-            tensors = entry.unbind(0) if entry.ndim == 5 and entry.shape[0] == 2 else (entry,)
+            # MRv2 binds K/V separately. A 5D C4 scale with two blocks also
+            # starts with 2, so only the producer can identify a packed pair.
+            tensors: Sequence[torch.Tensor | None] = (entry,)
         else:
             tensors = entry
         for tensor in tensors:
@@ -136,7 +130,7 @@ def prepare_kv_cache_copy_pages(
         assert tensor.shape[0] % num_blocks == 0
         # FP8 is storage here. NPU stack/index operators need byte views;
         # same-size bitcasts preserve the non-contiguous page geometry.
-        if tensor.dtype == torch.float8_e4m3fn:
+        if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
             tensor = tensor.view(torch.int8)
         kernel_blocks_per_block = tensor.shape[0] // num_blocks
         # Page-strided MLA views are non-contiguous, so a flat ``view`` would
@@ -158,7 +152,8 @@ def defer_grouped_kv_cache_copies(
     kv_cache_config: KVCacheConfig | None,
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None] | None,
     replay_copy_tensors: Sequence[torch.Tensor] | torch.Tensor | None,
-    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]] | None,
+    forward_context: Mapping[str, Any],
+    device: torch.device,
 ) -> Iterator[None]:
     """Leave unsupported copies to the upstream runner and defer direct copies until after zeroing."""
     copies = scheduler_output.kv_cache_block_copies
@@ -167,10 +162,11 @@ def defer_grouped_kv_cache_copies(
         copies
         and caches
         and kv_cache_config is not None
-        and page_views is not None
         and (replay_copy_tensors is None or len(replay_copy_tensors) == 0)
     ):
-        plan = _prepare_grouped_kv_cache_copies(scheduler_output, kv_cache_config, caches, page_views, copies)
+        plan = _prepare_grouped_kv_cache_copies(
+            scheduler_output, kv_cache_config, caches, forward_context, device, copies
+        )
     if plan is None:
         yield
         return
@@ -189,7 +185,8 @@ def _prepare_grouped_kv_cache_copies(
     scheduler_output: SchedulerOutput,
     kv_cache_config: KVCacheConfig,
     caches: Mapping[str, torch.Tensor | Sequence[torch.Tensor | None] | None],
-    page_views: dict[int, tuple[tuple[int, ...], list[torch.Tensor]]],
+    forward_context: Mapping[str, Any],
+    device: torch.device,
     copies: Sequence[KVCacheBlockCopy],
 ) -> list[tuple[list[torch.Tensor], list[KVCacheBlockCopy]]] | None:
     sources = {copy.src_block_id for copy in copies}
@@ -203,6 +200,10 @@ def _prepare_grouped_kv_cache_copies(
         return None
 
     cache_groups = kv_cache_config.kv_cache_groups
+    # IDs are pool-local. A host ID can look like the destination of
+    # a reverse device CoW even when no device table contains that ID.
+    if any(group.host_resident for group in cache_groups):
+        return None
     # TODO: Propose preserving cache-group ownership in vLLM's CoW records
     # so the worker can select the group at the existing copy site. Once
     # supported upstream, remove the Ascend block-table lookup and runner override.
@@ -228,19 +229,34 @@ def _prepare_grouped_kv_cache_copies(
         group_id = group_by_dst[copy.dst_block_id]
         grouped.setdefault(group_id, []).append(copy)
 
+    from vllm_ascend.attention.kv_cache_binding import bound_component_planes
+    from vllm_ascend.worker.v2.kv_cache_init import resolve_copy_pages_by_allocation
+
     plan = []
     for group_id, group_copies in grouped.items():
-        names = cache_groups[group_id].layer_names
-        if not names or any(name not in caches for name in names):
+        group = cache_groups[group_id]
+        if not group.layer_names:
             return None
-        tensors = [caches[name] for name in names]
-        pointers = tuple(tensor.data_ptr() for tensor in iter_kv_cache_copy_tensors(tensors))
-        cached = page_views.get(group_id)
-        if cached is not None and cached[0] == pointers:
-            plan.append((cached[1], group_copies))
-            continue
+        pages = []
+        managers = {}
+        by_layer: dict[str, tuple[torch.Tensor, ...]] = {}
         try:
-            views = prepare_kv_cache_copy_pages(tensors, num_blocks)
+            for name in group.layer_names:
+                page = caches.get(name)
+                components = list(iter_kv_cache_copy_tensors((page,)))
+                if not components or any(t.device != device for t in components):
+                    return None
+                pages.extend(components)
+                if isinstance(page, torch.Tensor) and name in forward_context:
+                    managers[name] = page
+                    planes = bound_component_planes(
+                        forward_context[name], page, group.kv_cache_specs[name], strict_planes=True
+                    )
+                    if planes is not None:
+                        by_layer[name] = planes
+            if by_layer:
+                pages = resolve_copy_pages_by_allocation(pages, managers, by_layer, num_blocks)
+            views = prepare_kv_cache_copy_pages(pages, num_blocks)
         except (AssertionError, RuntimeError):
             return None
         # Direct copies require disjoint physical pages.
@@ -249,108 +265,9 @@ def _prepare_grouped_kv_cache_copies(
             for view in views
         ):
             return None
-        page_views[group_id] = (pointers, views)
         plan.append((views, group_copies))
 
     return plan
-
-
-def _group_tensor_strides(
-    kv_cache_config: KVCacheConfig,
-    layer_names: Sequence[str],
-) -> list[tuple[int, int]]:
-    """``(layer_stride, block_stride)`` of every tensor holding ``layer_names``."""
-    return [
-        (tensor.layer_stride, tensor.block_stride)
-        for tensor in kv_cache_config.kv_cache_tensors
-        if not set(tensor.layers).isdisjoint(layer_names)
-    ]
-
-
-def prepare_ascend_kernel_block_sizes(
-    kv_cache_config: KVCacheConfig,
-    attn_groups: list[list[AttentionGroup]],
-) -> list[int]:
-    """Upstream ``prepare_kernel_block_sizes`` with an alias-aware packing check.
-
-    vLLM #57169 refuses to split a cache group whose KV tensors are
-    block-outermost packed, detected as ``block_stride > layer_stride``. Ascend
-    layerwise reuse aliases several layers inside one physical slot, so those
-    tensors carry ``layer_stride == 0`` and trip that test although their pages
-    stay dense and contiguous. The group then keeps the manager block size,
-    leaving NoPE SFA addressing 256-token blocks while its backend, metadata
-    builder and block table all address 128-token kernel blocks. Re-split the
-    groups whose only evidence of packing is aliasing.
-
-    Args:
-        kv_cache_config: The KV cache configuration.
-        attn_groups: Attention groups indexed by KV cache group id.
-
-    Returns:
-        List of kernel block sizes for each cache group.
-    """
-    # A QSA cache group can contain backends with different exact page sizes.
-    # Pass its manager size through so each AttentionGroup can select its own.
-    per_attention_groups = {
-        group_id
-        for group_id, groups in enumerate(attn_groups)
-        if any(getattr(group.backend, "selects_kernel_blocks_per_attention_group", False) for group in groups)
-    }
-    shared_block_sizes = iter(
-        prepare_kernel_block_sizes(
-            replace(
-                kv_cache_config,
-                kv_cache_groups=[
-                    group
-                    for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-                    if group_id not in per_attention_groups
-                ],
-            ),
-            [groups for group_id, groups in enumerate(attn_groups) if group_id not in per_attention_groups],
-        )
-    )
-    kernel_block_sizes = []
-    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = next(iter(group.kv_cache_specs.values()), None)
-        manager_block_size = group.block_size
-        if group_id in per_attention_groups:
-            kernel_block_sizes.append(manager_block_size)
-            continue
-        kernel_block_size = next(shared_block_sizes)
-        strides = _group_tensor_strides(kv_cache_config, group.layer_names)
-        block_outermost_packed = any(0 < layer_stride < block_stride for layer_stride, block_stride in strides)
-        aliases_layers = any(layer_stride == 0 and block_stride > 0 for layer_stride, block_stride in strides)
-        if (
-            isinstance(spec, AttentionSpec)
-            and spec.has_layer_views
-            and aliases_layers
-            and not block_outermost_packed
-            and kernel_block_size == manager_block_size
-            and group_id < len(attn_groups)
-            and attn_groups[group_id]
-        ):
-            kernel_block_size = select_common_block_size(
-                manager_block_size,
-                [attn_group.backend for attn_group in attn_groups[group_id]],
-                [attn_group.kv_cache_spec for attn_group in attn_groups[group_id]],
-                layer_names=[attn_group.layer_names for attn_group in attn_groups[group_id]],
-            )
-        kernel_block_sizes.append(kernel_block_size)
-    return kernel_block_sizes
-
-
-def get_single_raw_mla_backing(raw_cache: object) -> torch.Tensor | None:
-    """Extract one raw MLA backing from either allocator representation.
-
-    Pure MLA allocations use a one-element tuple so generic K/V unpacking does
-    not mistake the backing for a `(key, value)` pair. Hybrid/shared pools can
-    instead store a bare tensor slice for an MLA layer.
-    """
-    if isinstance(raw_cache, torch.Tensor):
-        return raw_cache
-    if isinstance(raw_cache, tuple) and len(raw_cache) == 1 and isinstance(raw_cache[0], torch.Tensor):
-        return raw_cache[0]
-    return None
 
 
 def row_major_strides(shape: Sequence[int]) -> tuple[int, ...]:

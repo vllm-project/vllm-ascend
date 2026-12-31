@@ -6,10 +6,11 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 from vllm.models.kimi_k3.nvidia.kda_metadata import KDARecoverSSMCommitMetadata, KimiK3KDAMetadataBuilder
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
+from tests.ut.cache_fixtures import MambaLayout
 from tests.ut.ops.test_gdn_attn_builder import BatchSpec, _make_builder, create_common_attn_metadata
 from tests.ut.ops.test_kimi_kda_recoverssm import make_layer
-from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
 from vllm_ascend.models.glm5next.recoverssm_metadata import (
     AscendKDARecoverSSMMetadataBuilder,
     Glm5NextRecoverSSMMetadataBuilder,
@@ -27,12 +28,11 @@ def test_align_indices_follow_sequence_position_and_refresh_each_step(monkeypatc
         num_spec_tokens_for_verification=1,
     )
     builder.use_full_cuda_graph = graph_mode
-    builder.kv_cache_spec = LegacyMambaSpec(
+    builder.kv_cache_spec = MambaLayout(
         block_size=8,
         shapes=((3, 4), (2, 2)),
         dtypes=(torch.bfloat16, torch.float32),
-        mamba_cache_mode="align",
-        num_speculative_blocks=1,
+        params=MambaManager.Params(enable_prefix_caching=True, num_speculative_blocks=1),
     )
     table = torch.tensor([[9, 7, 5, 3], [2, 4, 6, 8], [11, 12, 13, 14], [0, 0, 0, 0]], dtype=torch.int32)
     original = table.clone()

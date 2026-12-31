@@ -10,8 +10,13 @@ from transformers import PretrainedConfig
 from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+
+def make_sliding_group(names, spec, window):
+    layer = SlidingWindowManager.layer_config(spec, sliding_window=window)
+    return KVCacheGroup.from_layers(dict.fromkeys(names, layer))
 
 
 def make_vllm_config(

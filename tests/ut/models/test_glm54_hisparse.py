@@ -17,10 +17,10 @@ from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from tests.ut.models.test_glm54_cache_config import make_builder
 from tests.ut.models.test_glm54_model import attention_update as cpu_attention_update
 from tests.ut.models.test_glm54_model import config
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.attention.utils import PreprocessType
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import _bind_packed_window_views, align_hisparse_indexer_specs

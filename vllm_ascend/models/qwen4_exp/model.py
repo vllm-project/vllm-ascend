@@ -44,6 +44,7 @@ from vllm_ascend.models.qwen3_5_vl import (
     _AscendProcessorMixin,
     _AscendVLPreprocessMixin,
 )
+from vllm_ascend.models.qwen4_exp.cache_config import Qwen4ExpCacheMixin
 from vllm_ascend.ops.triton.qwen4_exp.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -561,7 +562,9 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 upstream_model.Qwen4ExpModel = AscendQwen4ExpModel
 
 
-class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4ExpForCausalLM, SupportsEagle3):
+class AscendQwen4ExpForCausalLM(
+    Qwen4ExpCacheMixin, ExternalPLEWeightsMixin, upstream_model.Qwen4ExpForCausalLM, SupportsEagle3
+):
     """Qwen3.8-Flash-Next text model using Ascend platform operators."""
 
     pp_intermediate_tensors_are_full_tokens = True
@@ -630,7 +633,10 @@ class AscendQwen4ExpProcessingInfo(_AscendProcessorMixin, upstream_model.Qwen4Ex
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class AscendQwen4ExpForConditionalGeneration(
-    ExternalPLEWeightsMixin, _AscendVLPreprocessMixin, upstream_model.Qwen4ExpForConditionalGeneration
+    Qwen4ExpCacheMixin,
+    ExternalPLEWeightsMixin,
+    _AscendVLPreprocessMixin,
+    upstream_model.Qwen4ExpForConditionalGeneration,
 ):
     """Qwen3.8-Flash-Next multimodal model using Ascend operators."""
 

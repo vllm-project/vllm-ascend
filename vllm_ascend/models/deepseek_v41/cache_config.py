@@ -5,6 +5,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import chain, zip_longest
+from typing import Any
 
 import torch
 from vllm import envs as vllm_envs
@@ -27,7 +28,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
     get_current_hardware_profile,
@@ -205,10 +206,10 @@ def _is_full_mla(layer_config: KVCacheLayerConfig) -> bool:
 
 
 def is_deepseek_v41_cache(
-    configs_or_groups: Mapping[str, KVCacheLayerConfig] | Sequence[KVCacheGroup],
+    configs_or_groups: Mapping[str, Any] | Sequence[KVCacheGroup],
 ) -> bool:
     if isinstance(configs_or_groups, Mapping):
-        specs = (lc.spec for lc in configs_or_groups.values())
+        specs = (getattr(lc, "spec", lc) for lc in configs_or_groups.values())
     else:
         specs = (spec for group in configs_or_groups for spec in group.kv_cache_specs.values())
     return any(isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v41" for spec in specs)
@@ -418,6 +419,21 @@ def _get_worker_layer_tuples(groups: Sequence[KVCacheGroup]) -> tuple[list[int],
     return page_sizes, slots
 
 
+class DeepseekV41KVCacheConfig(KVCacheConfig):
+    def segments(self, layout):
+        from vllm.v1.kv_cache_interface import KVCacheBlockSpan
+
+        # Each slot starts with its first component. Additional indexers live
+        # inside that slot and SWA/state views can alias its start.
+        segments = []
+        end = 0
+        for tensor in self.kv_cache_tensors:
+            if tensor.offset >= end:
+                segments.append(KVCacheBlockSpan(0, tensor.offset, tensor.block_stride, tensor.block_stride))
+                end = tensor.offset + self.num_blocks * tensor.block_stride
+        return tuple(segments)
+
+
 def get_deepseek_v41_pool_bytes_per_block(groups: Sequence[KVCacheGroup]) -> int:
     page_sizes, _ = _get_worker_layer_tuples(groups)
     return sum(page_sizes)
@@ -463,9 +479,25 @@ def place_deepseek_v41_cache(
             if is_mla:
                 component_offset += lc.spec.unpadded_page_size_bytes
         slot_offset += num_blocks * page_size
-    return KVCacheConfig(
+    return DeepseekV41KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
         prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
     )
+
+
+class DeepseekV41CacheMixin:
+    @classmethod
+    def get_kv_cache_groups(cls, vllm_config, layer_configs):
+        from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
+
+        if is_deepseek_v41_cache(layer_configs):
+            return group_layer_configs(layer_configs)
+        return get_kv_cache_groups(vllm_config, layer_configs)
+
+    @staticmethod
+    def get_ascend_kv_cache_config(config, groups, num_blocks):
+        if not is_deepseek_v41_cache(groups):
+            return None
+        return place_deepseek_v41_cache(config, groups, num_blocks)

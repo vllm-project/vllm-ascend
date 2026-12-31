@@ -18,11 +18,12 @@ import pytest
 import torch
 import torch.distributed
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.e2e.pull_request.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.minimax_m3 import MiniMaxM3SparseAttention, MiniMaxM3SparseForCausalLM
 from vllm_ascend.models.minimax_m3 import msa_m3 as msa_m3_module
@@ -287,7 +288,7 @@ def _make_sparse_builder(
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=7, max_num_new_slots_for_drafting=0, parallel_drafting=False
     )
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128,
         num_kv_heads=layer.num_kv_heads,
         head_size=128,
@@ -309,7 +310,7 @@ def _make_indexer_builder(
 ) -> AscendMiniMaxM3IndexerMetadataBuilder:
     vllm_config = _make_vllm_config()
     vllm_config.parallel_config.tensor_parallel_size = tp_size
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
@@ -331,6 +332,46 @@ def test_minimax_m3_sparse_custom_op_registered() -> None:
 def test_sparse_backend_get_name() -> None:
     assert AscendMiniMaxM3SparseBackend.get_name() == "ASCEND_MINIMAX_M3_SPARSE"
     assert AscendMiniMaxM3SparseBackend.is_sparse() is True
+
+
+@pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
+@pytest.mark.parametrize("heads", [1, 2])
+def test_sparse_backend_binds_token_major_views(layout, heads):
+    spec = AttentionSpec(block_size=128, num_kv_heads=heads, head_size=128, dtype=torch.bfloat16)
+    pages = torch.zeros((2, heads, 128, 512), dtype=torch.uint8)
+    layer = SimpleNamespace()
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+    AscendMiniMaxM3SparseBackend.bind_kv_cache(layer, pages, spec, SimpleNamespace(kv_cache_layout=layout))
+
+    key, value = layer.kv_cache
+    assert key.shape == value.shape == (2, 128, heads, 128)
+    key[1, 3, -1, 5] = 7
+    value[1, 3, -1, 5] = 9
+    physical = pages.view(torch.bfloat16).view(2, 2, heads, 128, 128)
+    if layout == "LBNHC":
+        physical = physical.view(2, 2, 128, heads, 128).transpose(2, 3)
+    assert physical[1, :, -1, 3, 5].tolist() == [7, 9]
+
+
+@pytest.mark.parametrize("heads,layout", [(2, "LBNHC"), (1, "LBHNC")])
+def test_sparse_rebind_drops_previous_hnd_transfer_view(heads, layout):
+    from vllm_ascend.attention.kv_cache_binding import resolve_connector_kv_caches
+
+    # A layer without a cache setter must also support rebind without detach.
+    layer = SimpleNamespace()
+    layer.bind_kv_cache = lambda views: setattr(layer, "kv_cache", views)
+
+    def bind(num_heads, page_layout):
+        spec = AttentionSpec(block_size=128, num_kv_heads=num_heads, head_size=128, dtype=torch.bfloat16)
+        page = torch.empty((2, num_heads, 128, 512), dtype=torch.uint8)
+        AscendMiniMaxM3SparseBackend.bind_kv_cache(layer, page, spec, SimpleNamespace(kv_cache_layout=page_layout))
+        return resolve_connector_kv_caches({"owner": page}, {"owner": layer})["owner"]
+
+    old = bind(2, "LBHNC")
+    assert old is not layer.kv_cache
+    current = bind(heads, layout)
+    assert current is layer.kv_cache
+    assert current[0].data_ptr() != old[0].data_ptr()
 
 
 @pytest.mark.parametrize("rows", [0, 2])
@@ -357,7 +398,7 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
         prefix="layer0.attn.index_cache",
     )
     spec = index_cache.get_kv_cache_spec(vllm_config)
-    old_full_spec = FullAttentionSpec(
+    old_full_spec = AttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
@@ -367,6 +408,19 @@ def test_indexer_cache_uses_sfa_indexer_spec(mock_get_vllm_config: MagicMock) ->
 
     assert type(spec) is AscendSFAIndexerCacheSpec
     assert spec.page_size_bytes * 2 == old_full_spec.page_size_bytes
+    # CP divides logical tokens across ranks before Core maps local kernel slots.
+    sharded = AscendSFAIndexerCacheSpec(
+        block_size=512, indexer_cp_size=2, num_kv_heads=1, head_size=128, dtype=spec.dtype
+    )
+    backing = torch.zeros(4, 2, 128, 128, dtype=spec.dtype)
+    pages = backing[:, 1:]
+    AscendMiniMaxM3IndexerBackend.bind_kv_cache(index_cache, pages, sharded)
+    (keys,) = index_cache.kv_cache
+    assert keys.shape == (4, 128, 128)
+    assert keys.data_ptr() == pages.data_ptr() and keys.stride(0) == pages.stride(0)
+    keys[2].fill_(7)
+    assert backing[2, 1].eq(7).all()
+    assert not backing[:, 0].any() and not backing[[0, 1, 3], 1].any()
     assert AscendMiniMaxM3IndexerBackend.get_kv_cache_shape(
         num_blocks=4,
         block_size=128,
@@ -840,7 +894,7 @@ def test_speculative_gbsa_query_limit(monkeypatch, mock_union_ops, mock_gbsa_ops
     config.speculative_config = SimpleNamespace(num_speculative_tokens=drafts, max_num_new_slots_for_drafting=extra)
     layer = config.compilation_config.static_forward_context["layer0.attn"]
     layer.num_heads, layer.num_kv_heads, layer.main_kv_cache_format = 16, 1, cache_format
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=128, dtype=torch.float8_e4m3fn)
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, head_size_v=128, dtype=torch.float8_e4m3fn)
     main = AscendMiniMaxM3SparseMetadataBuilder(spec, ["layer0.attn"], config, device)
     indexer = AscendMiniMaxM3IndexerMetadataBuilder(spec, ["layer0.attn.index_cache"], config, device)
     query = 1 + drafts + extra
@@ -1522,7 +1576,10 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         builder.index_slot_mapping,
     ]
     assert len({tensor.data_ptr() for tensor in persistent}) == len(persistent)
+    from vllm_ascend.worker.v2.attn_metadata import initialize_kernel_block_table_buffers
+
     common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
+    initialize_kernel_block_table_buffers([group], len(seq_lens), [common.block_table_tensor.shape[1]])
     common.num_actual_tokens = split[2] + split[3]
     common.slot_mapping = torch.cat((torch.arange(common.num_actual_tokens) * 128 + 127, torch.full((3,), -1)))
     query_len = max(query_lens[0], 1)
@@ -4033,7 +4090,7 @@ def _run_builder_refresh(
 def test_sparse_builder_keeps_unverified_gbsa_paths_in_layers(dtype, block_size, query_len, mock_gbsa_ops):
     config = _make_vllm_config()
     config.model_config.dtype = dtype
-    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=2, head_size=128, dtype=dtype)
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=2, head_size=128, dtype=dtype)
     config.speculative_config = SimpleNamespace(
         num_speculative_tokens=3, max_num_new_slots_for_drafting=0, parallel_drafting=False
     )
@@ -4623,7 +4680,7 @@ def test_gbsa_schedule_lengths_follow_speculative_config(spec_tokens, mock_gbsa_
         if spec_tokens
         else None
     )
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
     builder = AscendMiniMaxM3SparseMetadataBuilder(spec, ["layer0.attn"], config, torch.device("cpu"))
     widths = range(1, spec_tokens + 2)
     assert list(builder.decode_gbsa_query_lengths) == list(widths)
@@ -4710,3 +4767,125 @@ def test_index_cache_helpers_unpack_lists_and_reject_bare_int8_tensor() -> None:
     assert _as_ascendc_index_kv_cache(cache).shape == (4, 128, 1, 64)
     with pytest.raises(ValueError, match="bare tensor"):
         _index_key_scale(cache)
+
+
+def test_sparse_backend_preserves_hnd_transfer_views_for_mooncake() -> None:
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.worker.utils import clear_layer_kv_caches
+
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches, resolve_connector_kv_caches
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
+
+    spec = AttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    page = torch.zeros((2, 4, 128, 64), dtype=torch.bfloat16)
+    layer = MiniMaxM3SparseAttention.__new__(MiniMaxM3SparseAttention)
+    torch.nn.Module.__init__(layer)
+    layer.attn_backend = AscendMiniMaxM3SparseBackend
+    layer.layer_name = "layer.0"
+    layer.kv_cache = page
+    cfg = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_layout=KVCacheLayout.LBHNC,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+    )
+    raw = {"layer.0": page}
+    context = {"layer.0": layer}
+    bind_ascend_kv_caches(context, cfg)
+    transfer = resolve_connector_kv_caches(raw, context)["layer.0"]
+
+    # Compute view is transposed BNHD; transfer view preserves physical HND (zero copy).
+    assert tuple(layer.kv_cache[0].shape) == (2, 128, 2, 64)
+    assert tuple(transfer[0].shape) == (2, 2, 128, 64)
+    assert transfer[0].data_ptr() == layer.kv_cache[0].data_ptr()
+    assert transfer[0].is_contiguous()
+    assert transfer is layer._ascend_transfer_kv_cache
+
+    for plane in transfer:
+        assert MooncakeBaseConnectorWorker._get_transfer_block_shape(spec, plane, "LBHNC", tp_size=1) == (2, 128, 64)
+    clear_layer_kv_caches([layer])
+    assert layer._ascend_transfer_kv_cache is None
+    assert resolve_connector_kv_caches(raw, context)["layer.0"] is page
+
+    # Rebind a new token-major allocation without reusing the old HND planes.
+    cfg.kv_cache_layout = KVCacheLayout.LBNHC
+    replacement = torch.empty_like(page)
+    layer.kv_cache = replacement
+    bind_ascend_kv_caches(context, cfg)
+    rebound = resolve_connector_kv_caches({"layer.0": replacement}, context)["layer.0"]
+    assert rebound is layer.kv_cache
+    assert rebound[0].data_ptr() == replacement.data_ptr()
+
+
+def test_compact_a8c4_accepts_single_head_transposed_hnd_view() -> None:
+    from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
+
+    # Simulate single-head HND [2, 1, 128, 80] transposed to BNHD [2, 128, 1, 80].
+    k_hnd = torch.zeros((2, 1, 128, 80), dtype=torch.float8_e4m3fn)
+    v_hnd = torch.zeros((2, 1, 128, 80), dtype=torch.float8_e4m3fn)
+    k_nhd = k_hnd.transpose(1, 2)
+    v_nhd = v_hnd.transpose(1, 2)
+    assert k_nhd.stride() == (10240, 80, 10240, 1)
+
+    views = compact_a8c4_cache_views((k_nhd, v_nhd))
+    assert len(views) == 2
+    assert tuple(views[0][0].shape) == (2, 128, 1, 64)
+    assert tuple(views[0][1].shape) == (2, 128, 1, 8)
+
+
+@pytest.mark.parametrize("layout", ["LBHNC", "LBNHC"])
+def test_fp8_wire_connector_resolves_raw_4d_pages_before_prepare(layout, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_ascend.attention.kv_cache_binding import bind_ascend_kv_caches
+    from vllm_ascend.models.minimax_m3 import fp8_wire, fp8_wire_connector
+
+    spec = AttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.float8_e4m3fn)
+    page = torch.zeros((2, 1, 128, 256), dtype=spec.dtype)
+    capacity = 4
+    storage = torch.empty(fp8_wire.wire_shape(capacity), dtype=torch.uint8)
+    buffer = MagicMock(shape=storage.shape, dtype=storage.dtype)
+    buffer.device.type = "npu"
+    buffer.device.__ne__.return_value = False  # Simulate the wire pool and CPU pages sharing a device.
+    buffer.__getitem__.side_effect = storage.__getitem__
+    layer: SimpleNamespace = SimpleNamespace(
+        layer_name="layer.0",
+        kv_cache=page,
+        c4_wire=buffer,
+        get_attn_backend=lambda: AscendMiniMaxM3SparseBackend,
+        bind_kv_cache=lambda views: setattr(layer, "kv_cache", views),
+    )
+    cfg = SimpleNamespace(
+        num_blocks=2,
+        kv_cache_layout=layout,
+        kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"], kv_cache_specs={"layer.0": spec})],
+    )
+    raw = {"layer.0": page}
+    context = {"layer.0": layer}
+    bind_ascend_kv_caches(context, cfg)
+    captured = {}
+    metadata = SimpleNamespace(
+        layer_names=["layer.0"],
+        group_indices=[0],
+        block_size_scales=[[0, 0]],
+        block_lens=[[fp8_wire.WIRE_PAGE_BYTES] * 2],
+        block_strides=[[fp8_wire.WIRE_PAGE_BYTES] * 2],
+    )
+    monkeypatch.setattr(
+        fp8_wire_connector.MooncakePullConnector,
+        "register_kv_caches",
+        lambda _self, kv_caches: captured.update(kv_caches),
+    )
+    monkeypatch.setattr(fp8_wire_connector.MooncakePullConnector, "get_handshake_metadata", lambda _self: metadata)
+
+    conn = object.__new__(fp8_wire_connector.MooncakeConnectorV2)
+    conn.capacity = capacity
+    conn.connector_worker = SimpleNamespace(
+        block_size=128,
+        kv_cache_config=cfg,
+        vllm_config=SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context)),
+    )
+    with patch.object(torch.npu, "Stream"):
+        conn.register_kv_caches(raw)
+    assert raw["layer.0"] is page
+    assert layer.kv_cache[0].data_ptr() == page.data_ptr()
+    assert [t.data_ptr() for t in captured["layer.0"]] == [storage[0].data_ptr(), storage[1].data_ptr()]
+    assert metadata.group_indices == [1]
+    assert metadata.block_size_scales == [[1, 1]]

@@ -9,6 +9,7 @@ from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
 
+from vllm_ascend.models.glm5next import get_cache_reuse_policy
 from vllm_ascend.utils import is_rot_weight_used
 
 
@@ -72,6 +73,8 @@ class AscendDeepSeekMTP(DeepSeekMTP):
 
 
 class AscendGlmMoeDsaForCausalLM(GlmMoeDsaForCausalLM):
+    get_ascend_cache_reuse_policy = staticmethod(get_cache_reuse_policy)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:

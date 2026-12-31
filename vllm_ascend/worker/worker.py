@@ -26,7 +26,6 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
 from datetime import timedelta
 from types import NoneType
 from typing import TYPE_CHECKING, Any
@@ -87,13 +86,6 @@ from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend
 from vllm_ascend.attention.mxfp_v_scale import refresh_mxfp_v_scales, restore_mxfp_v_scales
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
-from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_placement import (
-    KVPPPhysicalCachePlan,
-    apply_kvpp_kv_cache_plan,
-    create_kvpp_cache_allocation_plan,
-    register_kvpp_draft_layers,
-)
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -108,6 +100,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
     get_layerwise_ascend_store_config,
     get_layerwise_gva_config,
     plan_layerwise_cache_reuse,
+    validate_layerwise_plan,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
@@ -123,6 +116,7 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
+from vllm_ascend.quantization import kv_cache_dtype_handlers  # noqa: F401
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -134,6 +128,12 @@ from vllm_ascend.utils import (
     setup_ascend_local_comm_res,
     shared_expert_tp_enable,
     speculator_uses_target_hidden_states,
+)
+from vllm_ascend.worker.kv_cache_placement import (
+    KVPPPhysicalCachePlan,
+    apply_kvpp_kv_cache_plan,
+    create_kvpp_cache_allocation_plan,
+    register_kvpp_draft_layers,
 )
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
@@ -1466,8 +1466,6 @@ class NPUWorker(GPUWorker):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
-        from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
-
         configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}
         if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
@@ -1480,10 +1478,9 @@ class NPUWorker(GPUWorker):
                 and speculator_uses_target_hidden_states(speculative)
                 and any(config.manager_cls is SlidingWindowManager for config in configs.values())
             ):
+                # KVPP promotion must not mutate the runner's layer declarations.
+                configs = configs.copy()
                 unify_hybrid_kv_cache_specs(configs)
-                configs = {
-                    name: replace(config, spec=bridge_attention_layout(config)) for name, config in configs.items()
-                }
             if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
                 raise ValueError("KVPP requires full-attention cache allocation.")
             self._record_kvpp_allocation(configs)
@@ -1563,6 +1560,10 @@ class NPUWorker(GPUWorker):
             kv_cache_config.dflash_draft_layer_names = tuple(sorted(speculator.draft_attn_layer_names))
         # Plan from this rank's native descriptors before connectors bind to the cache.
         reuse_layout = plan_layerwise_cache_reuse(kv_cache_config, self.vllm_config)
+        kvpp_plan = self._kvpp_cache_allocation_plan
+        if kvpp_plan is not None and reuse_layout is not None:
+            raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
+        validate_layerwise_plan(kv_cache_config, reuse_layout)
         if reuse_layout is not None:
             kv_cache_config = apply_layerwise_kv_cache_plan(
                 kv_cache_config, self.vllm_config.kv_transfer_config, reuse_layout
@@ -1572,10 +1573,7 @@ class NPUWorker(GPUWorker):
                 reuse_layout.kv_cache_tensors[0].size,
                 reuse_layout.independent_layers,
             )
-        kvpp_plan = self._kvpp_cache_allocation_plan
         if kvpp_plan is not None:
-            if reuse_layout is not None:
-                raise ValueError("KVPP cannot be combined with layerwise shared-buffer KV reuse.")
             kv_cache_config = apply_kvpp_kv_cache_plan(kv_cache_config, kvpp_plan)
             if kv_cache_config.kv_cache_tensors:
                 logger.info(

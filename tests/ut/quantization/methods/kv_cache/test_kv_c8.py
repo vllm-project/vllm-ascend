@@ -521,8 +521,12 @@ class TestAscendC8KVCacheAttentionMethod(TestBase):
     def test_create_weights_does_not_set_int8_when_kv_producer(self):
         method = self._make_method(is_kv_producer=True)
         layer = self._make_layer_with_impl()
+        layer.kv_cache_dtype = "int8"
+        layer.kv_cache_torch_dtype = torch.int8
+        layer.impl.kv_cache_dtype = torch.bfloat16
         method.create_weights(layer)
-        self.assertFalse(hasattr(layer, "kv_cache_torch_dtype"))
+        self.assertEqual(layer.kv_cache_torch_dtype, torch.bfloat16)
+        self.assertEqual(layer.kv_cache_dtype, "int8")
 
     def test_create_weights_registers_scale_offset_params(self):
         method = self._make_method()

@@ -32,7 +32,7 @@ def test_qsa_v_scale_reload_replays_cache_write(monkeypatch):
         torch.empty((1, 128, 1, 8), dtype=torch.uint8, device="npu"),
         torch.empty((1, 2, 1, 512), dtype=torch.uint8, device="npu"),
     )
-    layer.bind_kv_cache(cache)
+    qsa.QSAMXFPVScale.bind(layer, cache)
     token = torch.ones((1, 1, 256), dtype=torch.bfloat16, device="npu")
     slots = torch.zeros(1, dtype=torch.int64, device="npu")
     impl = qsa.AscendQSAImpl.__new__(qsa.AscendQSAImpl)

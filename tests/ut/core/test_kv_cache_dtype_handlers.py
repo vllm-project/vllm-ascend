@@ -10,13 +10,13 @@ wrong dtype and the attention kernel would read garbage.
 """
 
 import torch
-from vllm.config.cache import KV_CACHE_DTYPES
+from vllm.config.cache import KV_CACHE_DTYPES, get_kv_cache_dtype_handler
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.kv_cache_interface import KVQuantMode
 
 # Importing registers every Ascend handler (including hif8) in the
 # process-global tables the config layer consults.
-import vllm_ascend.core.kv_cache_dtype_handlers  # noqa: F401
+import vllm_ascend.quantization.kv_cache_dtype_handlers  # noqa: F401
 
 
 def test_hif8_kv_cache_dtype_resolves_to_uint8_storage():
@@ -27,9 +27,8 @@ def test_hif8_kv_cache_dtype_resolves_to_uint8_storage():
 def test_hif8_handler_reports_custom_quant_mode():
     # CUSTOM keeps the Ascend backend in full control of kernel dispatch:
     # no upstream generic fp8/per-token-head kernel path may claim it.
-    from vllm_ascend.core.kv_cache_dtype_handlers import Hif8AscendHandler
-
-    handler = Hif8AscendHandler()
+    handler = get_kv_cache_dtype_handler("hif8")
+    assert handler is not None
     assert handler.name == "hif8"
     assert handler.torch_dtype() is torch.uint8
     assert handler.quant_mode() == KVQuantMode.CUSTOM

@@ -89,6 +89,9 @@ CASES = [
             ],
             enforce_eager=False,
             max_num_seqs=16,
+            # Leave room for the temporary NPU allocation during indexed
+            # hidden-state cache writes after graph capture.
+            gpu_memory_utilization=0.8,
         ),
         id="dense_aclgraph",
     ),

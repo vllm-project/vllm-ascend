@@ -23,7 +23,6 @@ from vllm.logger import logger
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, RSWAManager
 
-from vllm_ascend.core.kv_cache_interface import supports_bounded_replay
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
     LayerwiseDataPlane,
@@ -33,6 +32,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     block_hash_to_str,
     get_block_hashes,
 )
+from vllm_ascend.models.deepseek_v41 import is_v41_target
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import (
@@ -65,7 +65,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 worker.num_kv_cache_groups == 1
                 and worker.kv_cache_config.kv_cache_groups[0].manager_cls is FullAttentionManager
             )
-        if not supports_bounded_replay(worker.vllm_config.model_config):
+        if not is_v41_target(worker.vllm_config.model_config):
             return False
         for group_id in worker.cacheable_group_ids:
             manager_cls = worker.kv_cache_config.kv_cache_groups[group_id].manager_cls

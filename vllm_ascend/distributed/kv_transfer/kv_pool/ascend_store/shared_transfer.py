@@ -30,7 +30,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_interface import requires_padded_page_layout
+from vllm_ascend.attention.kv_cache_interface import requires_padded_page_layout
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import (
     BatchResultShapeError,
     query_block_hits,
@@ -75,7 +75,7 @@ def shared_draft_names(cache_config, modules=None):
     as draft. Use the same main/indexer name relation as that runner instead
     of assuming the indexer flag is populated, or guessing from layer numbers.
     """
-    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
+    from vllm_ascend.attention.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendSFAIndexerCacheSpec
 
     all_specs = {name: spec for group in cache_config.kv_cache_groups for name, spec in group.kv_cache_specs.items()}
     draft = {name for name, spec in all_specs.items() if getattr(spec, "is_draft", False)}
@@ -435,12 +435,12 @@ class SharedPoolTransfer:
             layout for _, layout in self.request_state_layouts()
         ]
         if any(layout.replicated for layout in layouts):
-            from vllm_ascend.core.kv_cache_placement import build_layer_cache_bundles
+            from vllm_ascend.worker.kv_cache_placement import build_layer_cache_bundles
 
             specs = {name: spec for layout in layouts for name, spec in layout.specs.items()}
             self.layer_bundles = build_layer_cache_bundles(specs)
         if self._prefetch_enabled:
-            from vllm_ascend.core.kv_cache_placement import build_layer_cache_bundles
+            from vllm_ascend.worker.kv_cache_placement import build_layer_cache_bundles
 
             specs = {name: spec for layout in layouts for name, spec in layout.specs.items()}
             bundles = build_layer_cache_bundles(specs, draft_names & specs.keys())

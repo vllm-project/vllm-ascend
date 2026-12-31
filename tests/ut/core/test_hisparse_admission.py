@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.ut.cache_fixtures import first_layout
+
 pytest.importorskip("vllm.v1.hisparse.coordinator")
 
 import torch
@@ -30,7 +32,6 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
@@ -71,8 +72,6 @@ def _cache_configs(
     block_size=BLOCK_SIZE,
     hot_units=1,
 ):
-    # Register Core types before the combined builder adds its import-only spec.
-    register_all_kvcache_specs(None)
     hf_text_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=16)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig(device_buffer_size=2 * block_size)),
@@ -125,7 +124,7 @@ def _cache_configs(
 
 
 def _cache_manager(config, cache, *, enable_caching=False, enable_kv_cache_events=False):
-    block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
+    block_size = cache.kv_cache_groups[0].block_size
     scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
@@ -152,7 +151,6 @@ def test_hybrid_hisparse_connector_admission_and_indexer_packing():
         AscendStoreHiSparseResidentSpec,
     )
 
-    register_all_kvcache_specs(None)
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})
@@ -185,8 +183,8 @@ def test_hybrid_hisparse_connector_admission_and_indexer_packing():
     assert indexer.manager_config.params.blocks_per_slab > 1
     assert store_indexer == offload_indexer
     assert store_resident.layer_names == resident.layer_names
-    assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
-    assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
+    assert not isinstance(first_layout(resident), AscendStoreHiSparseResidentSpec)
+    assert isinstance(first_layout(store_resident), AscendStoreHiSparseResidentSpec)
     assert resident.manager_cls is HiSparseDeviceManager
     assert store_resident.manager_cls is AscendStoreHiSparseResidentManager
 
@@ -413,7 +411,6 @@ def _packed_cache_manager(slab_budget, in_flight=1024):
 
     from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
 
-    register_all_kvcache_specs(None)
     runtime, inputs = _hybrid_c8_inputs()
     runtime.max_in_flight_tokens = in_flight
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)

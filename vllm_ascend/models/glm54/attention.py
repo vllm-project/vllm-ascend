@@ -156,6 +156,20 @@ class Glm54SFAPCPDCPMetadataBuilder(Glm54SFAMetadataBuilder, AscendSFAPCPDCPMeta
 
 
 class Glm54SFABackend(AscendSFABackend):
+    @staticmethod
+    def shared_plane_signature(spec):
+        """Full and Loop groups share latent and RoPE planes, but own distinct block IDs."""
+        if (
+            not spec.contiguous_cache_components
+            or spec.uses_packed_sfa_main_cache
+            or spec.mla_cache_layout == "token_interleaved"
+            or spec.kv_lora_rank is None
+            or not spec.qk_rope_head_dim
+            or spec.page_size_padded is not None
+        ):
+            return None
+        return ("mla", spec.num_states, spec.num_kv_heads, spec.component_bytes, spec.dtype, spec.rope_dtype)
+
     @classmethod
     def is_mla(cls) -> bool:
         return True

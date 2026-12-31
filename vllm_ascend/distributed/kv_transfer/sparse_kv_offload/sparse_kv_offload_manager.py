@@ -1,11 +1,11 @@
 import contextlib
-import typing
 from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
 import torch
 import torch_npu
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 with contextlib.suppress(Exception):
     # we should remove this after memfabric.offload is merged to master and available in ci machine.
@@ -21,19 +21,13 @@ from vllm.distributed import (
 )
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
 )
 from vllm.v1.utils import CpuGpuBuffer
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
@@ -273,11 +267,9 @@ def plan_sparse_kv_offload_memory(
     npu_page_size_bytes = total_page_size_bytes if keep_device_kv_cache else device_page_size_bytes
     npu_limit_blocks = max(available_device_memory_bytes, 0) // npu_page_size_bytes
 
+    policy = FullAttentionManager.config()
     max_blocks_per_request = max(
-        cdiv(
-            spec.max_memory_usage_bytes(vllm_config),
-            spec.page_size_bytes,
-        )
+        FullAttentionManager.max_allocated_blocks_per_request(policy, spec.block_size, spec.dcp_sharded, vllm_config)
         for spec in host_specs + device_specs
     )
     workload_limit_blocks = max_blocks_per_request * vllm_config.scheduler_config.max_num_seqs + _VLLM_NULL_BLOCK_COUNT
@@ -322,10 +314,7 @@ def get_sparse_kv_offload_cpu_pool_size_bytes(
     """Return a safe upper bound for aligned host KV allocations."""
     layer_specs: dict[str, KVCacheSpec] = {}
     for group in kv_cache_config.kv_cache_groups:
-        if isinstance(get_group_layout(group), UniformTypeKVCacheSpecs):
-            layer_specs.update(get_group_layout(group).kv_cache_specs)
-        else:
-            layer_specs.update((layer_name, get_group_layout(group)) for layer_name in group.layer_names)
+        layer_specs.update(group.kv_cache_specs)
     host_specs = [spec for spec in layer_specs.values() if getattr(spec, "store_on_host", False)]
     if not host_specs:
         raise ValueError("Sparse KV offload requires host-resident KV cache specs")
@@ -351,87 +340,6 @@ def resolve_sparse_kv_offload_store_url(
             f"must be a valid TCP port, got {store_port}."
         )
     return f"tcp://127.0.0.1:{store_port}"
-
-
-def allocate_kv_cache_tensors_for_sparse_kv_offload(
-    k_tensor_size: int,
-    v_tensor_size: int,
-    alignment: int,
-    tp_rank: int,
-    keep_device_kv_cache: bool,
-    npu_kv_cache_allocate_func: typing.Callable,
-):
-    if tp_rank == 0:
-        [k_tensor_cpu, v_tensor_cpu] = empty_aligned_int8_cpu_tensors(
-            [k_tensor_size, v_tensor_size],
-            alignment,
-        )
-    else:
-        k_tensor_cpu = None
-        v_tensor_cpu = None
-
-    if keep_device_kv_cache:
-        k_tensor = npu_kv_cache_allocate_func(
-            k_tensor_size,
-            alignment,
-        )
-        v_tensor = npu_kv_cache_allocate_func(
-            v_tensor_size,
-            alignment,
-        )
-    else:
-        k_tensor = None
-        v_tensor = None
-
-    return (k_tensor, v_tensor, k_tensor_cpu, v_tensor_cpu, k_tensor_size + v_tensor_size)
-
-
-def reshape_kv_cache_tensors_for_sparse_kv_offload(
-    raw_cache_tensors: tuple,
-    current_kv_cache_spec: AttentionSpec,
-    attn_backend: type[AttentionBackend],
-    tp_rank: int,
-    vllm_config: VllmConfig,
-    sparse_kv_offload_config: SparseKVOffloadConfig,
-):
-    raw_k_tensor, raw_v_tensor, raw_k_tensor_cpu, raw_v_tensor_cpu, sum_page_size_bytes = raw_cache_tensors
-    assert sum_page_size_bytes % current_kv_cache_spec.page_size_bytes == 0
-    num_blocks = sum_page_size_bytes // current_kv_cache_spec.page_size_bytes
-    kv_cache_shape = attn_backend.get_kv_cache_shape(
-        num_blocks,
-        current_kv_cache_spec.block_size,
-        current_kv_cache_spec.num_kv_heads,
-        current_kv_cache_spec.head_size,
-    )
-    mla_num_blocks, mla_block_size, num_kv_heads, _ = kv_cache_shape
-    k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
-    v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
-    k_shape = (
-        mla_num_blocks,
-        mla_block_size,
-        num_kv_heads,
-        k_dim,
-    )
-    v_shape = (
-        mla_num_blocks,
-        mla_block_size,
-        num_kv_heads,
-        v_dim,
-    )
-    k_cache_dtype = v_cache_dtype = current_kv_cache_spec.dtype
-
-    k_cache = raw_k_tensor.view(k_cache_dtype).view(k_shape) if raw_k_tensor is not None else None
-    v_cache = raw_v_tensor.view(v_cache_dtype).view(v_shape) if raw_v_tensor is not None else None
-
-    if tp_rank == 0:
-        k_cache_cpu = raw_k_tensor_cpu.view(k_cache_dtype).view(k_shape)
-        v_cache_cpu = raw_v_tensor_cpu.view(v_cache_dtype).view(v_shape)
-    else:
-        k_cache_cpu = None
-        v_cache_cpu = None
-
-    topk_buffer_k, topk_buffer_v = allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config)
-    return (k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v)
 
 
 def reset_sparse_kv_offload_request_owners(vllm_config: VllmConfig) -> None:
@@ -621,7 +529,7 @@ class SparseKVOffloadManager:
         self,
         kv_cache_config: KVCacheConfig,
     ) -> int:
-        block_sizes = {get_group_layout(group).block_size for group in kv_cache_config.kv_cache_groups}
+        block_sizes = {group.block_size for group in kv_cache_config.kv_cache_groups}
         if len(block_sizes) != 1:
             raise ValueError("Sparse KV offload requires one shared block size across target and draft groups.")
         return block_sizes.pop()
@@ -635,10 +543,7 @@ class SparseKVOffloadManager:
     def _register_offload_layers(self, kv_caches: dict[str, torch.Tensor]) -> None:
         host_layer_names = set()
         for group in self.kv_cache_config.kv_cache_groups:
-            for layer_name in group.layer_names:
-                spec = get_group_layout(group)
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = spec.kv_cache_specs[layer_name]
+            for layer_name, spec in group.kv_cache_specs.items():
                 if getattr(spec, "store_on_host", False):
                     host_layer_names.add(layer_name)
         self.offload_layer_names = [layer_name for layer_name in kv_caches if layer_name in host_layer_names]
@@ -1570,10 +1475,7 @@ class SparseKVOffloadManager:
     def _infer_host_kv_cache_group_id(kv_cache_config: KVCacheConfig) -> int:
         host_group_ids = []
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-            group_spec = get_group_layout(group)
-            specs = (
-                group_spec.kv_cache_specs.values() if isinstance(group_spec, UniformTypeKVCacheSpecs) else (group_spec,)
-            )
+            specs = group.kv_cache_specs.values()
             if any(getattr(spec, "store_on_host", False) for spec in specs):
                 host_group_ids.append(group_id)
         if len(host_group_ids) != 1:

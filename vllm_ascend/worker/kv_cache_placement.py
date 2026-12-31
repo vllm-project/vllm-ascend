@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from copy import copy
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.model_executor.models.utils import extract_layer_index
@@ -17,13 +17,42 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import (
     speculator_uses_target_hidden_states,
 )
 
+if TYPE_CHECKING:
+    pass
+
 # One buffer for the current layer and one for the next layer's prefetch.
 KVPP_SCRATCH_BUFFER_COUNT = 2
+
+
+def expand_layerwise_aliases(config: KVCacheConfig) -> list[KVCacheTensor]:
+    """Represent a shared slot with one positive-stride descriptor per alias."""
+    tensors = []
+    for tensor in config.kv_cache_tensors:
+        if tensor.layer_stride:
+            tensors.append(tensor)
+        else:
+            tensors.extend(
+                replace(tensor, layers=[name], layer_stride=tensor.block_stride * config.num_blocks)
+                for name in tensor.layers
+            )
+    return tensors
+
+
+def get_layer_kv_cache_specs(
+    kv_cache_config: KVCacheConfig,
+    shared_layers: Collection[str] = (),
+) -> dict[str, KVCacheSpec]:
+    return {
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in group.kv_cache_specs.items()
+        if name not in shared_layers
+    }
 
 
 def bundle_bytes(bundle: tuple[str, ...], specs: Mapping[str, KVCacheSpec], num_blocks: int = 1) -> int:
@@ -154,7 +183,6 @@ def create_kvpp_cache_allocation_plan(
     logical_spec = {name: config.spec for name, config in worker_configs.items()}
 
     def is_full_layout(config: KVCacheLayerConfig) -> bool:
-        # Accept bridged FullAttentionSpec subclasses until bridge_attention_layout() is removed.
         return config.manager_cls is FullAttentionManager and isinstance(config.spec, AttentionSpec)
 
     if (

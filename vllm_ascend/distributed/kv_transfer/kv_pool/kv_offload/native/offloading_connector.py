@@ -36,7 +36,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalPageMapping,
 )
 
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.attention.kv_cache_binding import bound_component_planes
+from vllm_ascend.attention.kv_cache_interface import AscendSFAIndexerCacheSpec, KVCacheComponentPlanes
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
@@ -171,6 +172,15 @@ def _canonicalize_split_cache(
     )
     if any(size <= 0 for size in part_block_bytes):
         raise ValueError("Ascend KV cache components must be non-empty")
+
+    if isinstance(cache_parts, KVCacheComponentPlanes):
+        # Each declared plane owns its complete range. Group its kernel rows
+        # directly, without searching for a full-page alias among components.
+        if any(not part.is_contiguous() or part.shape[0] % num_blocks for part in parts):
+            raise ValueError("Component planes must contain whole, dense manager blocks.")
+        if sum(part.nbytes for part in parts) != num_blocks * unpadded_page_size_bytes:
+            raise ValueError("Component planes must cover the full unpadded cache.")
+        return tuple((part.view(num_blocks, -1).view(torch.int8), part.nbytes // num_blocks) for part in parts)
 
     # Some backends expose component views and an overlapping full-page view.
     # Verify byte coverage before dropping component views, and ensure this
@@ -334,23 +344,27 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
         # extra non-prefix-cacheable groups (e.g. DeepSeek-V4.1 Engram and
         # sparse attention); registering those here would make the group count
         # diverge from GPULoadStoreSpec.group_sizes and misalign block ids.
-        selected_groups = tuple(
-            kv_cache_config.kv_cache_groups[group_id] for group_id in get_offloading_group_ids(kv_cache_config)
-        )
+        group_ids = tuple(get_offloading_group_ids(kv_cache_config))
+        selected_groups = tuple(kv_cache_config.kv_cache_groups[group_id] for group_id in group_ids)
 
+        compilation = getattr(self.vllm_config, "compilation_config", None)
+        context = getattr(compilation, "static_forward_context", None) or {}
+        # Keep Core's KVCacheViews intact for canonical mappings and other connectors.
+        planes = {}
         requires_layout_adaptation = False
         for group in selected_groups:
             for layer_name, layer_spec in group.kv_cache_specs.items():
                 layer_cache = kv_caches[layer_name]
-                if (isinstance(layer_spec, AttentionSpec) and not isinstance(layer_cache, torch.Tensor)) or (
+                if isinstance(layer_spec, AttentionSpec) and isinstance(layer_cache, torch.Tensor):
+                    bound = bound_component_planes(context.get(layer_name), layer_cache, layer_spec)
+                    if bound is not None:
+                        planes[layer_name] = bound
+                elif isinstance(layer_spec, AttentionSpec) or (
                     isinstance(layer_spec, MambaSpec) and isinstance(layer_cache, tuple)
                 ):
                     requires_layout_adaptation = True
-                    break
-            if requires_layout_adaptation:
-                break
 
-        if not requires_layout_adaptation:
+        if not planes and not requires_layout_adaptation:
             super().register_kv_caches(kv_caches)  # type: ignore[arg-type]
             return
 
@@ -397,11 +411,25 @@ class AscendOffloadingConnectorWorker(OffloadingConnectorWorker):
                 )
             )
 
-        for group in selected_groups:
+        memory = getattr(kv_caches, "memory", None)
+        for group_id in group_ids:
+            group = kv_cache_config.kv_cache_groups[group_id]
             for layer_name, layer_spec in group.kv_cache_specs.items():
                 if layer_name in refs_by_layer:
                     continue
-                layer_cache = kv_caches[layer_name]
+                layer_cache = planes.get(layer_name, kv_caches[layer_name])
+                if memory is not None and isinstance(layer_cache, torch.Tensor):
+                    # Mixed groups can still contain ordinary Core or Mamba pages.
+                    assert hasattr(kv_caches, "kernel_block_sizes")
+                    split = kv_caches.kernel_block_sizes[group_id] != group.block_size
+                    if split and layer_spec.page_size_bytes > layer_spec.unpadded_page_size_bytes:
+                        raise NotImplementedError(f"Cannot offload split padded KV pages for {layer_name}.")
+                    spans = memory.layer_spans[layer_name]
+                    mapping = mappings.get(layer_name) if len(spans) == 1 else None
+                    for span in spans:
+                        view = memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
+                        add_view(layer_name, view, layer_spec.unpadded_page_size_bytes // len(spans), mapping)
+                    continue
 
                 if isinstance(layer_spec, AttentionSpec):
                     if isinstance(layer_cache, torch.Tensor):
