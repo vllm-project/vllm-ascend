@@ -222,6 +222,16 @@ def test_decode_failure_keeps_http_status(monkeypatch, api, stream, backend_stat
     assert not prefills
 
 
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("api", ["/messages", "/responses"])
+@pytest.mark.parametrize("body", [b"", b": ping\n\n", b"data: [DONE]\n\n", b'data: {"type": "mess'])
+def test_decode_eof_before_first_event_returns_502(monkeypatch, api, stream, body):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    content, status, *_ = _run(monkeypatch, api, {**BODIES[api], "stream": stream}, decode_transport=transport)
+
+    assert (status, json.loads(content)["error"]["code"]) == (502, "decode_backend_incomplete")
+
+
 def test_client_stop_sequence_is_not_a_recompute():
     event = {"type": "message_delta", "delta": {"stop_reason": "stop_sequence", "stop_sequence": "recomputed"}}
     assert proxy.is_native_recompute("/messages", event, {})
@@ -238,22 +248,39 @@ def test_responses_rejects_backend_local_state(monkeypatch, option):
     assert not prefills and not decodes
 
 
-@pytest.mark.parametrize("statuses", [(500, 200), (503, 503)])
-def test_models_uses_first_healthy_backend(monkeypatch, statuses):
+MODELS = {"object": "list", "data": [{"id": "m"}]}
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [
+        (500, json.dumps(MODELS).encode()),
+        (200, b""),
+        (200, b"<html>"),
+        (200, b"\xff"),
+        (200, b"[]"),
+        (200, b'{"object": "list"}'),
+        (200, b'{"object": "list", "data": []}'),
+        (200, b'{"object": "list", "data": [{"object": "model"}]}'),
+    ],
+)
+@pytest.mark.parametrize("decoder_healthy", [True, False])
+def test_models_skips_backend_without_valid_list(monkeypatch, status, body, decoder_healthy):
     state = proxy.ProxyState([("127.0.0.1", 1)], [("127.0.0.1", 2)])
     monkeypatch.setattr(proxy, "proxy_state", state)
-    models = {"object": "list", "data": [{"id": "m"}]}
+    bad = (status, body)
+    replies = [bad, (200, json.dumps(MODELS).encode()) if decoder_healthy else bad]
 
     async def run():
-        for server, status in zip(state.prefillers + state.decoders, statuses):
+        for server, (code, content) in zip(state.prefillers + state.decoders, replies):
             await server.client.aclose()
-            transport = httpx.MockTransport(lambda request, status=status: httpx.Response(status, json=models))
+            transport = httpx.MockTransport(lambda request, c=code, b=content: httpx.Response(c, content=b))
             server.client = httpx.AsyncClient(transport=transport, base_url=server.url)
         return await proxy.handle_models()
 
     response = asyncio.run(run())
-    if 200 in statuses:
-        assert (response.status_code, json.loads(response.body)) == (200, models)
+    if decoder_healthy:
+        assert (response.status_code, json.loads(response.body)) == (200, MODELS)
     else:
         assert response.status_code == 503
         assert json.loads(response.body)["error"]["code"] == "models_unavailable"

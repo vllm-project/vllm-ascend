@@ -250,9 +250,9 @@ class StopRecomputeUnsupportedError(RecomputeUnsupportedError):
     code = "stop_recompute_unsupported"
 
 
-class IncompleteNonStreamResponseError(RuntimeError):
-    """Raised when a non-streaming decode backend ends its response without a
-    complete JSON document (empty, sentinel-only or truncated body)."""
+class IncompleteResponseError(RuntimeError):
+    """Raised when the decode backend ends its response without a complete JSON
+    document, or a native stream without a single event."""
 
 
 # Add uvloop for faster event loop if available
@@ -940,6 +940,8 @@ async def _handle_completions(api: str, request: Request):
                     async with aclosing(iter_response_frames(gen)) as frames:
                         async for frame in frames:
                             if native and stream_flag and not native_stream_started:
+                                if frame.payload is None:
+                                    continue  # A comment or [DONE] is not an event.
                                 native_stream_started = True
                                 yield b""  # Consumed below, before the response head is sent.
                             if frame.payload is None:
@@ -1108,10 +1110,10 @@ async def _handle_completions(api: str, request: Request):
                             # EOF arrived before any complete document: the decode
                             # backend returned an empty, sentinel-only or truncated
                             # body. Surface an upstream error instead of an empty 200.
-                            raise IncompleteNonStreamResponseError(
+                            raise IncompleteResponseError(
                                 f"decode backend returned no complete non-streaming response for request {request_id}"
                             )
-            except IncompleteNonStreamResponseError:
+            except IncompleteResponseError:
                 # Propagate so the caller can answer with a 502 instead of an
                 # empty 200 body.
                 raise
@@ -1161,7 +1163,10 @@ async def _handle_completions(api: str, request: Request):
             stream = generate_stream()
             if native:
                 # Wait for D to accept the request before committing the 200.
-                await anext(stream, None)
+                if await anext(stream, None) is None:
+                    raise IncompleteResponseError(
+                        f"decode backend closed the stream before the first event for request {request_id}"
+                    )
             response = CompletionStreamingResponse(stream, cleanup)
             stream_owns_cleanup = True
             return response
@@ -1208,7 +1213,7 @@ async def _handle_completions(api: str, request: Request):
                     }
                 },
             )
-        if isinstance(e, IncompleteNonStreamResponseError):
+        if isinstance(e, IncompleteResponseError):
             return JSONResponse(
                 status_code=502,
                 content={
@@ -1251,16 +1256,29 @@ async def handle_openai_responses(request: Request):
     return await _handle_completions("/responses", request)
 
 
+def is_model_list(payload: object) -> bool:
+    """Return whether ``payload`` is a non-empty OpenAI model list."""
+    models = payload.get("data") if isinstance(payload, dict) else None
+    return (
+        isinstance(models, list)
+        and bool(models)
+        and all(isinstance(model, dict) and isinstance(model.get("id"), str) for model in models)
+    )
+
+
 @app.get("/v1/models")
 async def handle_models():
-    """Return the model list of the first backend that answers."""
+    """Return the first valid model list that a backend answers with."""
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
     for server in proxy_state.prefillers + proxy_state.decoders:
         try:
             response = await server.client.get("/models", headers=headers, timeout=MODELS_TIMEOUT)
             response.raise_for_status()
+            # json() raises a ValueError for an empty or malformed body.
+            if not is_model_list(response.json()):
+                raise ValueError("response is not a model list")
             return Response(content=response.content, media_type="application/json")
-        except (httpx.RequestError, httpx.HTTPStatusError) as e:
+        except (httpx.RequestError, httpx.HTTPStatusError, ValueError) as e:
             logger.warning("GET /models from %s failed: %s", server.url, e)
     return JSONResponse(
         status_code=503,
