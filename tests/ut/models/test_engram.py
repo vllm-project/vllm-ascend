@@ -434,9 +434,9 @@ def test_loader_preserves_checkpoint_shards_across_dp_pcp_tp(tmp_path, monkeypat
 def test_preparation_overlap_supports_dp_tp_and_checks_runtime(monkeypatch, enabled, remote, tp, mode, expected):
     from vllm.config import CUDAGraphMode
 
-    from tests.ut.models.test_engram_multistream import make_model, remote_backend
+    from tests.ut.models.test_engram_multistream import make_model, mock_engram_runtime, remote_backend
 
-    monkeypatch.setattr(torch, "npu", Mock())
+    calls, _, _ = mock_engram_runtime(monkeypatch)
     model = make_model()
     model.config.engram_layer_ids = (1,)
     layer = model.layers[1].engram
@@ -444,7 +444,11 @@ def test_preparation_overlap_supports_dp_tp_and_checks_runtime(monkeypatch, enab
     table.tp_size, table.part_n_hash_cols = tp, table.n_hash_cols // tp
     if remote:
         backend = remote_backend(model, overlap=enabled)
-        assert bool(backend._events(4, CUDAGraphMode[mode])) is expected
+        if enabled and mode == "FULL":
+            backend.graph_events = backend._new_graph_events()
+        batch = SimpleNamespace(num_tokens=4, num_tokens_after_padding=4)
+        backend.prepare(batch, None, CUDAGraphMode[mode], dummy=True)
+        assert any(call[0] == "record" for call in calls) is expected
     else:
         table.dp_size = 2
         layer.init_staging(4, "cpu", torch.npu.Stream() if enabled else None)
