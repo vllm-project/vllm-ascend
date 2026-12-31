@@ -2275,7 +2275,11 @@ guide_sections:
     and 64 GiB of shared memory. Use the Python frontend and the alias
     `qwen3.5` for the quantized configurations below.
 
-    - A3 runs W8A8 MTP on one 16-device host.
+    - A3 runs W8A8 MTP on one 16-device host with colocated
+      prefill and decode (TP16 × DP1) and `--max-model-len 133000`.
+      See [section 5.1 of the tutorial](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/Qwen3.5-397B-A17B.html#51-single-node-online-deployment).
+      Wait for `http://localhost:8000/health` to return HTTP 200
+      before sending inference requests.
     - 950DT uses [W4A4 MXFP4](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a4-mxfp4)
       or [W8A8 MXFP8](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w8a8-mxfp8)
       on eight devices. Existing 950DT W8A8 MTP links keep the original
