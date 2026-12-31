@@ -248,6 +248,25 @@
 #   Align cache hits to compression boundaries of non-cacheable layers, and
 #   disable prefix caching when every group is private to the request.
 #
+#   1. `vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator.reset_prefix_cache`
+#      `vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache.reset_prefix_cache`
+#    Why:
+#       Ascend packs several logical indexer pages into one device slab. Deferred
+#       frees keep those pages alive, so reset eligibility must also see their
+#       device slabs as deferred blocks; the same accounting is needed when
+#       prefix caching is disabled and the no-prefix coordinator is selected.
+#    How:
+#       On vLLM main only, append device slabs pinned solely by deferred pages
+#       to `deferred_blocks` before checking reset eligibility, including on
+#       `KVCacheCoordinatorNoPrefixCache`. Skip both overrides on v0.36.0, whose
+#       reset API has no `deferred_blocks` argument or reset hook.
+#    Related PR (if no, explain why):
+#       No upstream PR yet; packed indexer slabs are an Ascend HiSparse layout.
+#    Future Plan:
+#       Remove these reset overrides when upstream accounts for manager-owned
+#       packed slabs in reset eligibility or adds a per-manager reset hook.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29682
+#
 # ** 9. File: platform/patch_single_type_kv_cache_manager.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   Target: AscendKVCacheConfigBuilder.get_kv_cache_groups and KVCacheManager connector lookup on v0.35.0/v0.36.0.

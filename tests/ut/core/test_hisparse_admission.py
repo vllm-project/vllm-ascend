@@ -466,12 +466,24 @@ def test_packed_indexer_reset_waits_for_write_back():
 
 def test_packed_indexer_deferred_free_allows_reset():
     manager = _packed_cache_manager(2)
+    get_hisparse_coordinator(manager)
     initial_free = manager.block_pool.get_num_free_blocks()
-    request = _packed_request("first", 256)
+    first = _packed_request("first", 256)
     manager.new_step_starts()
-    assert manager.allocate_slots(request, 256) is not None
+    assert manager.allocate_slots(first, 256) is not None
+    first.status = RequestStatus.FINISHED_STOPPED
+    manager.free(first)
+    assert manager.block_pool.get_num_free_blocks() == initial_free
+
+    # Re-hit the cached indexer prefix on a second request so its currently
+    # idle device slab is re-pinned before the deferred free.
+    second = _packed_request("second", 256)
+    manager.new_step_starts()
+    computed, hit, _ = manager.get_computed_blocks(second)
+    assert hit == 128
+    assert manager.allocate_slots(second, 256 - hit, hit, computed) is not None
     # Mirror the scheduler's defer_block_free path: pop without freeing refs.
-    deferred = manager.pop_blocks_for_free(request)
+    deferred = manager.pop_blocks_for_free(second)
     assert manager.block_pool.get_num_free_blocks() < initial_free
     assert manager.reset_prefix_cache(deferred_blocks=deferred)
     manager.free_blocks(deferred)

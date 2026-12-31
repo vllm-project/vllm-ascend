@@ -19,6 +19,8 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SingleTypeKVCacheManager
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 
+from vllm_ascend.utils import vllm_version_is
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.block_pool import BlockPool
@@ -62,15 +64,17 @@ class _PackedPagePool(SharedEventQueueBlockPool):
         # are free. Preserve their hashes until the device pool can reset.
         return self.device.get_usage() == 0 and super().reset_prefix_cache()
 
-    def can_reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
-        # vLLM main probes reset eligibility through this hook before clearing.
-        # A write-back can keep device blocks busy after all logical pages are
-        # free, so keep the device check while nothing is deferred. Core pops
-        # blocks from every manager, so deferred blocks can be pages of this
-        # pool and must still allow the reset.
-        if not deferred_blocks and self.device.get_usage() != 0:
-            return False
-        return super().can_reset_prefix_cache(deferred_blocks)
+    if not vllm_version_is("0.36.0"):
+
+        def can_reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
+            # vLLM main probes reset eligibility through this hook before clearing.
+            # A write-back can keep device blocks busy after all logical pages are
+            # free, so keep the device check while nothing is deferred. Core pops
+            # blocks from every manager, so deferred blocks can be pages of this
+            # pool and must still allow the reset.
+            if not deferred_blocks and self.device.get_usage() != 0:
+                return False
+            return super().can_reset_prefix_cache(deferred_blocks)
 
     def deferred_device_blocks(self, deferred_blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         """Return device slabs pinned only by this pool's deferred pages."""
@@ -85,8 +89,13 @@ class _PackedPagePool(SharedEventQueueBlockPool):
                 continue
             seen.add(slab_id)
             slab = self.device.blocks[slab_id]
+            # A null slab or one whose ref count is not exactly one has no
+            # exclusive deferred pin (it is free or has another live owner).
             if slab.is_null or slab.ref_cnt != 1:
                 continue
+            # Null or free siblings hold no reference. For a live sibling, its
+            # ref count must equal the number of times the page is deferred so
+            # no non-deferred owner keeps the slab pinned after the drain.
             if all(
                 page.is_null or page.ref_cnt == 0 or page.ref_cnt == deferred.get(page.block_id, 0)
                 for page in self._pages(slab_id)
@@ -100,6 +109,11 @@ class _PackedPagePool(SharedEventQueueBlockPool):
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
         if idle_slabs := self._idle_slabs(blocks):
+            # Re-pinning an idle cached slab makes it live again, so drop its
+            # pending reuse callback instead of letting a later reset or reuse
+            # invalidate a slab that is no longer idle.
+            for slab in idle_slabs:
+                self.device._reuse_watchers.pop(slab.block_id, None)
             self.device.touch(idle_slabs)
         super().touch(blocks)
 
@@ -153,7 +167,9 @@ class _PackedPagePool(SharedEventQueueBlockPool):
             if any(page.block_hash is not None for page in pages):
                 cached.append(slab)
             else:
-                del self._issued[slab_id]
+                # A reset may already have invalidated this slab while its
+                # deferred pages were still draining.
+                self._issued.pop(slab_id, None)
                 uncached.append(slab)
         if cached:
             self.device.unpin_blocks(cached, self._invalidate)
