@@ -112,8 +112,7 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
                 group.copy_stream = producer
             group._ascend_urma_bank = None
             leaders.append(cache)
-            if getattr(group.leader, "_ascend_c8_cache", None) is not None and group.followers:
-                prefetch_groups.setdefault(runtime.device, []).append(group)
+            prefetch_groups.setdefault(runtime.device, []).append(group)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
             # Identity, not shape, separates groups. The manager key does not
@@ -154,11 +153,7 @@ def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
         if id(group) in seen:
             continue
         seen.add(id(group))
-        if (
-            getattr(group.leader, "_ascend_c8_cache", None) is not None
-            and group.followers
-            and getattr(group, "_ascend_urma_bank", None) is None
-        ):
+        if getattr(group, "_ascend_urma_bank", None) is None:
             prefetch_groups.setdefault(runtime.device, []).append(group)
     for device, groups in prefetch_groups.items():
         stream = get_aux_stream(device, "hisparse_prefetch", avoid_current=True)
