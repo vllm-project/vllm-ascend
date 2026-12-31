@@ -1629,13 +1629,6 @@ def get_hccl_config_for_pg_options(group_name: str) -> dict | None:
         return None
     if group_name == SLEEP_LIFECYCLE_ANCHOR_GROUP_NAME:
         return {"hccl_buffer_size": SLEEP_LIFECYCLE_ANCHOR_BUFFER_SIZE}
-    if group_name == "pp_broadcast" and os.getenv("HCCL_OP_EXPANSION_MODE") in ("AIV", "AIV_ONLY"):
-        from vllm.config import get_current_vllm_config
-
-        if get_current_vllm_config().parallel_config.pipeline_parallel_size > 2:
-            # An AIV broadcast waiting for a deferred receive can stall the
-            # next forward. Use HOST_TS only for the sampled-token group.
-            return {**get_default_buffer_config(), "hccl_op_expansion_mode": 1}
     hccl_config_map = {
         "dp": {"hccl_buffer_size": calculate_dp_buffer_size()},
     }

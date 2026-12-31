@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """Common Model Runner V2 pipeline-parallel utilities."""
 
+import os
+import weakref
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -20,6 +23,66 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
 _PP_TRANSPORT_PREFIX = "pp_transport"
+
+
+class AivSampleSender:
+    """Post AIV sends when the upstream PPHandler posts the matching receives.
+
+    An unmatched AIV broadcast can stall the forwards needed to reach the
+    deferred receive. Keep the original payloads on the broadcast stream.
+    Each slot holds all sends for a step (samples, then optional drafts).
+    """
+
+    def __init__(self, handler, depth: int):
+        self.channel = handler.broadcasts["sampled"]
+        self.stream = handler.broadcast_stream
+        self.group = None
+        self.slots: deque[tuple[dict[str, torch.Tensor], ...] | None] = deque([()] * (depth - 1))
+
+    @classmethod
+    def install(cls, handler, depth: int) -> "AivSampleSender | None":
+        if depth <= 2 or os.getenv("HCCL_OP_EXPANSION_MODE") not in ("AIV", "AIV_ONLY"):
+            return None
+        # v0.36.0 doesn't have per-group deferred receives.
+        if not hasattr(handler.broadcasts["sampled"], "can_defer_recv"):
+            return None
+        from vllm.distributed.pp_transport import NcclBroadcast
+
+        if not all(isinstance(b, NcclBroadcast) for b in handler.broadcasts.values()):
+            return None
+        sender = cls(handler, depth)
+        # Both channels send on the same group. PPHandler still owns the
+        # sampling decision, payload shapes and stream dependencies.
+        for name in handler.broadcasts:
+            handler.broadcasts[name] = sender
+        return sender
+
+    def send(self, tensors: dict[str, torch.Tensor]) -> None:
+        from vllm.distributed.parallel_state import get_pp_broadcast_group
+
+        # Match NcclBroadcast.can_defer_recv(): the first step initializes
+        # each new communicator immediately, including any drafts.
+        group = get_pp_broadcast_group().device_group
+        if self.group is None or self.group() is not group:
+            self.group = weakref.ref(group)
+            self.slots[-1] = None
+        slot = self.slots[-1]
+        if slot is None:
+            self.channel.send(tensors)
+        else:
+            self.slots[-1] = (*slot, tensors)
+
+    def advance(self) -> None:
+        slot = self.slots.popleft()
+        self.slots.append(())
+        if slot:
+            with torch.npu.stream(self.stream):
+                for tensors in slot:
+                    self.channel.send(tensors)
+
+    def drain(self) -> None:
+        for _ in range(len(self.slots)):
+            self.advance()
 
 
 class _PPTransportModel(Protocol):
