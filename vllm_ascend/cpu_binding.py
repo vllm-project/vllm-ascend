@@ -125,14 +125,21 @@ class DeviceInfo:
         npu_map_info: dict[str, dict[str, str]] = {}
         npu_info, _ = execute_command(["npu-smi", "info", "-m"])
         npu_map = [line.strip() for line in npu_info.splitlines() if line.strip()]
+        if not npu_map:
+            raise RuntimeError("Failed to get NPU map info from command 'npu-smi info -m'.")
 
         header = DeviceInfo.split_npu_smi_header(npu_map[0])
+        if "NPU ID" not in header:
+            raise RuntimeError("Failed to parse header from command 'npu-smi info -m'.")
         npu_id_idx = header.index("NPU ID")
         chip_id_idx = header.index("Chip ID") if "Chip ID" in header else None
         chip_logic_id_idx = header.index("Chip Logic ID") if "Chip Logic ID" in header else None
+        min_cols = max(idx for idx in (npu_id_idx, chip_id_idx, chip_logic_id_idx) if idx is not None) + 1
 
         for line in npu_map[1:]:
             parts = line.split()
+            if len(parts) < min_cols:
+                continue
             npu_id = parts[npu_id_idx]
 
             chip_id = "0"
