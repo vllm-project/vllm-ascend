@@ -257,7 +257,7 @@ Ascend 950 NPU0: worker=[...]
 
 ## Limitations
 
-- CPU binding runs only on ARM. It is skipped on x86_64.
+- Full NPU-topology CPU pool allocation, memory migration, and IRQ binding run on ARM. On x86_64 Linux hosts, `enable_cpu_binding` performs intra-process worker/housekeeping thread isolation within the worker's existing CPU affinity mask when at least 4 physical cores are available.
 - Each final NPU pool must have enough CPUs for its role split: at least 5 CPUs
   for devices with IRQ binding. 950PR&950DT Products requires one complete CPU cluster per worker.
 - `global_slice` is deterministic and provides CPU/NUMA isolation when the
