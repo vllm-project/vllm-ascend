@@ -1454,14 +1454,14 @@ class AscendMLAImpl(MLAAttentionImpl):
                     transfer = self.vllm_config.kv_transfer_config
                     if transfer is None or not transfer.is_kv_consumer:
                         int8_detail = (
-                            " QuantFlashMLA INT8 is a decode-only D-node backend; run it with PD "
-                            "disaggregation so the prefill node keeps a floating KV cache and the "
-                            "connector quantizes KV during transfer."
+                            " QuantFlashMLA INT8 is a decode-only D-node backend; run it as the decode "
+                            "side of PD disaggregation, with a prefill node that provides the same int8 "
+                            "nz_mixed page so the connector transfers it as a raw copy."
                         )
                     elif transfer.is_kv_producer:
                         int8_detail = (
-                            " QuantFlashMLA INT8 is a decode-only backend; run the prefill node "
-                            "with a floating KV cache and quantize during KV transfer."
+                            " QuantFlashMLA INT8 is a decode-only backend and its prefill side is not "
+                            "adapted yet; the prefill node cannot run an int8 MLA cache with it."
                         )
                     elif self.sliding_window is not None:
                         int8_detail = (
@@ -1571,9 +1571,9 @@ class AscendMLAImpl(MLAAttentionImpl):
                 return False
             transfer = config.kv_transfer_config
             if transfer is None or not transfer.is_kv_consumer or transfer.is_kv_producer:
-                # The arch22 adapter only serves a decode-only D node. A
-                # prefill node must keep a floating cache and quantize during
-                # KV transfer, and a standalone server still has to prefill.
+                # The arch22 adapter only serves a decode-only D node: a
+                # prefill node cannot write these planes yet, and a standalone
+                # server still has to prefill.
                 return False
         elif not self._is_k3_dspark_draft or not self._supports_flashmla(supported_heads):
             # The FP8 adapter is validated for the K3 DSpark draft only.
