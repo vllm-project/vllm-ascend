@@ -21,7 +21,7 @@ def _quiet_summary(monkeypatch):
     monkeypatch.setattr(select_tests, "_print_summary", lambda *a, **k: None)
 
 
-def test_a5_suite_uses_expected_runner_sizes(tmp_path, monkeypatch):
+def test_a5_suite_uses_smallest_registered_runners(tmp_path, monkeypatch):
     output = tmp_path / "github_output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setattr(sys, "argv", ["select_tests.py", "--curated", "a5"])
@@ -37,11 +37,8 @@ def test_a5_suite_uses_expected_runner_sizes(tmp_path, monkeypatch):
     assert "tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py" in routes
     pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_pool.py"
     assert routes.pop(pool) == ("linux-a5-1", "a5", 1)
-    # These two-card paths have explicit four-card overrides in test_config.yaml.
-    transfer = "tests/e2e/pull_request/two_card/rlhf/weight_transfer"
-    for backend in ("hccl", "ipc"):
-        path = f"{transfer}/{backend}/target/mxfp/test_qwen_{backend}_mxfp8.py"
-        assert routes.pop(path) == ("linux-a5-4", "a5", 4)
+    memcache_pool = "tests/e2e/pull_request/four_card_a5/pool/test_qwen38_27b_w8a8_mxfp8_memcache_pool.py"
+    assert routes.pop(memcache_pool) == ("linux-a5-2", "a5", 2)
     cards = {"one_card": 1, "two_card": 2, "four_card": 4, "four_card_a5": 4}
     for path, runner in routes.items():
         count = cards[path.removeprefix("tests/e2e/pull_request/").split("/", 1)[0]]
