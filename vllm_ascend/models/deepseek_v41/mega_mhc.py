@@ -87,6 +87,11 @@ def _build_flashinfer_outputs(
     elif out_gemm_scale is not None:
         padded = round_up(rows, 4)
         cols = hidden // 64
+        if out_gemm_scale.shape != (rows, cols) or out_gemm_scale.stride() != (1, padded):
+            raise ValueError(
+                f"FlashInfer MegaMHC GEMM scale expects shape {(rows, cols)} and stride (1, {padded}), "
+                f"got shape {tuple(out_gemm_scale.shape)} and stride {out_gemm_scale.stride()}"
+            )
         out_scale = out_gemm_scale.as_strided((padded, cols), (cols, 1))
     assert out_scale is not None
 

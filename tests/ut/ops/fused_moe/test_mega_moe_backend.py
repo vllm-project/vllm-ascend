@@ -177,9 +177,21 @@ def test_custom_mega_moe_backend_end_to_end_dispatch():
         moe_comm_method.setup_moe_comm_method(moe_config, QuantType.W4A8MXFP, packed_weights=packed)
         selected = moe_comm_method.get_moe_comm_method(MoECommType.FUSED_MC2, moe_config)
 
+        unsupported_moe = SimpleNamespace(
+            ep_size=4,
+            ep_group=SimpleNamespace(world_size=4),
+            num_experts=8,
+            num_local_experts=2,
+        )
+        moe_comm_method.setup_moe_comm_method(unsupported_moe, QuantType.W4A8MXFP, packed_weights=None)
+        fallback = moe_comm_method.get_moe_comm_method(MoECommType.FUSED_MC2, unsupported_moe)
+
     assert moe_config.deepgemm_mega_moe is True
     assert moe_config.mega_moe_backend_cls is _DummyMegaMoEBackend
     assert selected is not None and selected[0] == "dg_fmc2"
+    assert unsupported_moe.deepgemm_mega_moe is False
+    assert unsupported_moe.mega_moe_backend_cls is None
+    assert fallback is not None and fallback[0] == "fmc2"
 
     w4_layer = SimpleNamespace(_mxfp4_transformed=False, moe_config=moe_config)
     AscendW4A8MXFPDynamicFusedMoEMethod.process_weights_after_loading(MagicMock(), w4_layer)

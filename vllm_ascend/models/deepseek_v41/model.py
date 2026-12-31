@@ -78,8 +78,6 @@ from vllm_ascend.ascend_config import (
     EngramOffloadConfig,
     SharedEngramConfig,
     get_ascend_config,
-    is_deepep_mega_moe_requested,
-    is_deepgemm_mega_moe_requested,
     is_fused_mega_moe_requested,
 )
 from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
@@ -298,7 +296,7 @@ class DeepseekV41MoE(nn.Module):
         self.enable_eplb = parallel_config.enable_eplb
         self.n_redundant_experts = parallel_config.eplb_config.num_redundant_experts
         if is_draft_layer and is_fused_mega_moe_requested() and ascend_config.eplb_config.mode == "dynamic":
-            # The DeepGEMM draft keeps its checkpoint placement during target migration.
+            # The MegaMoE draft keeps its checkpoint placement during target migration.
             self.enable_eplb = False
             self.n_redundant_experts = 0
         self.n_logical_experts = self.n_routed_experts
@@ -398,10 +396,7 @@ class DeepseekV41MoE(nn.Module):
         if self.tp_size != 1 or self.is_sequence_parallel:
             return None
         config = get_ascend_config()
-        if (
-            not (is_deepgemm_mega_moe_requested() or is_deepep_mega_moe_requested())
-            or config.ascend_compilation_config.enable_super_kernel
-        ):
+        if not is_fused_mega_moe_requested() or config.ascend_compilation_config.enable_super_kernel:
             return None
         runner = self.experts
         routed = getattr(runner, "routed_experts", None)

@@ -170,6 +170,8 @@ class DeepEpMegaMoEExperts(MegaMoEBackend):
         self.topk_ids, self.topk_weights = self.buffer.topk_idx, self.buffer.topk_weights
 
         uses_ll = bool(getattr(self.buffer, "uses_ll", False))
+        # Retain DeepEP's layout-tagged weight pair objects (_LLWeightPair / _TiledWeightPair)
+        # while binding their underlying tensor storage onto the layer parameters for EPLB.
         self._w13, self._w2, shared, l1, l2 = self._pack_weights(mm, layer, uses_ll=uses_ll)
         self.shared_l1_weights, self.shared_l2_weights = l1, l2
         layer.w13_weight.data, layer.w13_weight_scale.data = self._w13[:2]
@@ -461,8 +463,9 @@ class DeepEpMegaMoEExperts(MegaMoEBackend):
         self.buffer.x[:1].zero_()
         self.buffer.x_sf[:1].view(torch.uint8).fill_(127)
         if self.use_activation_4bit:
-            self.buffer.x_fp4[:1].zero_()
-            self.buffer.x_fp4_sf[:1].view(torch.uint8).fill_(127)
+            quant = self.buffer.mhc_outputs(1, use_a4=True)
+            quant["y_fp4"].zero_()
+            quant["y_routed_sf"].view(torch.uint8).fill_(127)
         self.buffer.topk_idx[:1].fill_(-1)
         self.buffer.topk_weights[:1].zero_()
 
