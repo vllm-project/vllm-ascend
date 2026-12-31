@@ -90,7 +90,7 @@ from vllm_ascend.core.kv_cache_placement import (
     create_kvpp_cache_allocation_plan,
     register_kvpp_draft_layers,
 )
-from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.cpu_binding import bind_cpus, clear_kv_thread_binding
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -487,6 +487,7 @@ class NPUWorker(GPUWorker):
 
             # Finish graph reads and descriptor work before KV transfer frees the pool.
             shutdown()
+        clear_kv_thread_binding()
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)
         engram_error = None
@@ -1294,13 +1295,18 @@ class NPUWorker(GPUWorker):
         # Keep thread affinity after warmup and capture. Engram HOST_UVA tables
         # are already registered here; process-wide migration must not revisit
         # their pinned backing, which may also be shared across NUMA nodes.
-        if get_ascend_config().enable_cpu_binding:
+        ascend_config = get_ascend_config()
+        if ascend_config.enable_cpu_binding:
             engram_config = getattr(self.vllm_config, "engram_config", None)
             try:
                 bind_cpus(
                     self.local_rank,
                     npu_id=current_platform.device_id_to_physical_device_id(self.local_rank),
                     migrate_memory=not (engram_config is not None and engram_config.cpu_offload),
+                    split_kv_threads=(
+                        ascend_config.enable_kv_thread_binding
+                        and getattr(self.vllm_config.kv_transfer_config, "kv_role", None) == "kv_producer"
+                    ),
                 )
             except Exception as e:
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)

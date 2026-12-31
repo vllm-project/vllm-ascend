@@ -35,6 +35,7 @@ from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
 from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
+from vllm_ascend.cpu_binding import bind_kv_aux_thread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
@@ -71,6 +72,11 @@ TransferPartition = tuple[int, int, int]
 
 _DONE_MAX_WORKERS = 4
 _DONE_EXECUTOR_IDLE_TIMEOUT = 60.0
+
+
+def _init_sender_thread(device: int) -> None:
+    bind_kv_aux_thread()
+    torch.npu.set_device(device)
 
 
 @dataclass
@@ -359,7 +365,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             self._zmq_context = Context()
             self._sender_executor = ThreadPoolExecutor(
                 max_workers=self._get_transfer_max_workers(self.vllm_config, default=64),
-                initializer=torch.npu.set_device,
+                initializer=_init_sender_thread,
                 initargs=(self._device,),
                 thread_name_prefix="MooncakePushSending",
             )
@@ -1288,7 +1294,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             pool = self._done_executors.get(address)
             if pool is None:
                 pool = _DoneExecutor(
-                    ThreadPoolExecutor(max_workers=_DONE_MAX_WORKERS, thread_name_prefix="MooncakePushDone")
+                    ThreadPoolExecutor(
+                        max_workers=_DONE_MAX_WORKERS,
+                        initializer=bind_kv_aux_thread,
+                        thread_name_prefix="MooncakePushDone",
+                    )
                 )
                 self._done_executors[address] = pool
             pool.idle_since = None

@@ -42,6 +42,28 @@ vllm serve Qwen/Qwen2.5-7B-Instruct \
   --additional-config '{"enable_cpu_binding": false}'
 ```
 
+### KV thread binding
+
+On an Ascend 950 prefill server using layerwise AscendStore and Mooncake Push, merge
+these keys into the producer's existing `--additional-config` object.
+
+```json
+{"enable_cpu_binding": true, "enable_kv_thread_binding": true}
+```
+
+The worker needs eight complete two-way SMT pairs and exactly one running layerwise
+load thread and one save thread. After warmup, the worker keeps five physical cores
+for helpers. The main, load and save threads each use one logical CPU on a separate
+physical core. The worker leaves the other three SMT siblings unused.
+If the topology or thread layout is unsupported, the worker logs a warning and uses
+its normal CPU group. Check the worker log for `KV thread binding NPU` to see the split.
+
+Existing helper threads move to the helper group at binding time. Each new
+`MooncakePushSending` and `MooncakePushDone` pool thread binds itself to the helper
+group before its first task, including after an idle pool is recreated.
+This policy does not reserve CPUs system-wide or intercept unrelated thread creation.
+Consumers keep their usual CPU binding. The option defaults to `false`.
+
 ### Offline Inference
 
 Default behavior:

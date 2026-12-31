@@ -1,0 +1,8 @@
+pr: 29378
+entries:
+  - category: feature
+    text: >-
+      Ascend 950 prefill workers can now pin the main thread and the layerwise KV load
+      and save threads to three separate physical cores. With CPU binding enabled, set
+      `enable_kv_thread_binding` to `true` in `--additional-config` to opt in.
+      The option defaults to `false`.
