@@ -163,15 +163,9 @@ class NPUModelRunner310V2(NPUModelRunner):
             device="cpu",
             pin_memory=pin_memory,
         )
-        # AsyncOutput copies the per-step sampling counts to host on a side
-        # stream while later steps run. Rotate a small pool of staging buffers
-        # so a step's counts are not overwritten before its async D2H completes
-        # (#28241). Depth >= max_concurrent_batches (the number of in-flight
-        # steps), matching upstream UvaBufferPool sizing; 2 is the async minimum
-        # on 310P (pipeline parallelism is unsupported). getattr keeps mocked
-        # vllm_config fixtures (no max_concurrent_batches) runnable in UT.
-        max_batches = getattr(self.vllm_config, "max_concurrent_batches", 2) or 2
-        num_staging = max(2, max_batches)
+        # AsyncOutput copies counts to host on a side stream. Keep one slot per
+        # in-flight batch so later steps cannot overwrite pending copies (#28241).
+        num_staging = max(2, vllm_config.max_concurrent_batches or 2)
         self._num_sampled_staging_pool = [
             make_buffer(self.max_num_reqs, torch.int32, pin_memory) for _ in range(num_staging)
         ]
@@ -1385,17 +1379,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             num_reqs = input_batch.num_reqs
             # Rotate staging buffers so the next step does not overwrite the
             # counts AsyncOutput is still copying to host for this step (#28241).
-            if hasattr(self, "_num_sampled_staging_pool"):
-                staging_idx = self._sampling_staging_idx
-                self._sampling_staging_idx = (staging_idx + 1) % len(self._num_sampled_staging_pool)
-                num_sampled_staging = self._num_sampled_staging_pool[staging_idx]
-                num_rejected_staging = self._num_rejected_staging_pool[staging_idx]
-            else:
-                # Legacy UT fixtures build the runner via object.__new__ and set
-                # only the single staging buffers. Production always initializes
-                # the pool in __init__, so this branch is test-only.
-                num_sampled_staging = self._num_sampled_staging
-                num_rejected_staging = self._num_rejected_staging
+            staging_idx = self._sampling_staging_idx
+            self._sampling_staging_idx = (staging_idx + 1) % len(self._num_sampled_staging_pool)
+            num_sampled_staging = self._num_sampled_staging_pool[staging_idx]
+            num_rejected_staging = self._num_rejected_staging_pool[staging_idx]
             np.copyto(
                 num_sampled_staging.np[:num_reqs],
                 can_sample_np,
