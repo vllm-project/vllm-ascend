@@ -3881,3 +3881,195 @@ def test_stale_value_surviving_the_override_warns(_mega_aot_env, monkeypatch):
     _force_fx_aot_cache()
 
     assert warned and MEGA_AOT_ENV in warned[0]
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected_key", "expected_cls"),
+    [
+        (
+            SimpleNamespace(compilation_config=SimpleNamespace(backend="inductor")),
+            "post_grad_custom_post_pass",
+            "vllm_ascend.compilation.ascend_post_grad_pass_manager.AscendPostGradPassManager",
+        ),
+        (
+            SimpleNamespace(compilation_config=SimpleNamespace(backend="")),
+            "graph_fusion_manager",
+            "vllm_ascend.compilation.graph_fusion_pass_manager.GraphFusionPassManager",
+        ),
+        (
+            None,
+            "graph_fusion_manager",
+            "vllm_ascend.compilation.graph_fusion_pass_manager.GraphFusionPassManager",
+        ),
+    ],
+)
+def test_inductor_backend_pass_key_and_manager_selection(cfg, expected_key, expected_cls):
+    with patch("vllm.config.vllm.get_current_vllm_config_or_none", return_value=cfg):
+        assert NPUPlatform().pass_key == expected_key
+        assert NPUPlatform.get_pass_manager_cls() == expected_cls
+
+
+@pytest.mark.parametrize(
+    ("initial_custom_ops", "expected_custom_ops"),
+    [
+        ([], ["all"]),
+        (["+rms_norm"], ["all", "+rms_norm"]),
+        (["all"], ["all"]),
+        (["none"], ["none"]),
+    ],
+)
+def test_apply_inductor_backend_defaults_custom_ops(initial_custom_ops, expected_custom_ops):
+    cc = SimpleNamespace(backend="inductor", custom_ops=list(initial_custom_ops))
+    NPUPlatform._apply_inductor_backend_defaults(SimpleNamespace(compilation_config=cc))
+    assert cc.custom_ops == expected_custom_ops
+
+
+def test_apply_inductor_backend_defaults_passes_and_guards():
+    # Omit enable_sp to verify hasattr guarding does not create missing attrs.
+    expected_flags = (
+        "fuse_norm_quant",
+        "fuse_act_quant",
+        "fuse_attn_quant",
+        "fuse_gemm_comms",
+        "fuse_allreduce_rms",
+        "enable_qk_norm_rope_fusion",
+        "fuse_rope_kvcache_cat_mla",
+        "fuse_act_padding",
+        "fuse_mla_dual_rms_norm",
+        "fuse_rope_kvcache",
+        "fuse_qk_norm_rope_kvcache",
+    )
+    cc = SimpleNamespace(
+        backend="inductor",
+        custom_ops=[],
+        pass_config=SimpleNamespace(**{flag: True for flag in expected_flags}),
+        inductor_compile_config={"combo_kernels": True, "benchmark_combo_kernel": True},
+    )
+    NPUPlatform._apply_inductor_backend_defaults(
+        SimpleNamespace(device_config=SimpleNamespace(device_type="npu"), compilation_config=cc)
+    )
+    for flag in expected_flags:
+        assert getattr(cc.pass_config, flag) is False
+    assert not hasattr(cc.pass_config, "enable_sp")
+    assert cc.inductor_compile_config == {"combo_kernels": False, "benchmark_combo_kernel": False}
+
+    # Non-inductor or non-NPU configs must remain untouched.
+    for backend, device_type in (("", "npu"), ("inductor", "cuda")):
+        other_cc = SimpleNamespace(
+            backend=backend,
+            custom_ops=[],
+            pass_config=SimpleNamespace(fuse_norm_quant=True),
+            inductor_compile_config={"combo_kernels": True},
+        )
+        NPUPlatform._apply_inductor_backend_defaults(
+            SimpleNamespace(device_config=SimpleNamespace(device_type=device_type), compilation_config=other_cc)
+        )
+        assert other_cc.custom_ops == []
+        assert other_cc.pass_config.fuse_norm_quant is True
+        assert other_cc.inductor_compile_config["combo_kernels"] is True
+
+
+def test_setup_inductor_backend_envs_defaults_and_user_overrides(monkeypatch):
+    inductor_env_vars = (
+        "TORCHINDUCTOR_NPU_BACKEND",
+        "TORCH_COMPILE_DISABLE",
+        "VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE",
+        "VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        for var in inductor_env_vars:
+            os.environ.pop(var, None)
+        monkeypatch.setattr(envs_vllm, "VLLM_USE_BREAKABLE_CUDAGRAPH", False)
+
+        # Non-inductor / None configs must not mutate os.environ.
+        for cfg in (None, SimpleNamespace(compilation_config=SimpleNamespace(backend=""))):
+            NPUPlatform._setup_inductor_backend_envs(cfg)
+        for var in inductor_env_vars:
+            assert var not in os.environ
+
+        vllm_config = SimpleNamespace(compilation_config=SimpleNamespace(backend="inductor"))
+        NPUPlatform._setup_inductor_backend_envs(vllm_config)
+        assert os.environ["TORCHINDUCTOR_NPU_BACKEND"] == "triton_experimental"
+        assert os.environ["VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE"] == "0"
+        assert os.environ["VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING"] == "0"
+
+        # Explicit user overrides are preserved when compilation is active.
+        os.environ["TORCHINDUCTOR_NPU_BACKEND"] = "default"
+        os.environ["VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE"] = "1"
+        warnings: list[str] = []
+        warnings_once: list[str] = []
+        monkeypatch.setattr(platform.logger, "warning", lambda msg, *a, **kw: warnings.append(msg % a if a else msg))
+        monkeypatch.setattr(
+            platform.logger, "warning_once", lambda msg, *a, **kw: warnings_once.append(msg % a if a else msg)
+        )
+        NPUPlatform._setup_inductor_backend_envs(vllm_config)
+        assert os.environ["TORCHINDUCTOR_NPU_BACKEND"] == "default"
+        assert os.environ["VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE"] == "1"
+        assert any("TORCHINDUCTOR_NPU_BACKEND" in msg for msg in warnings)
+
+        # Disabled/conflicting paths warn without mutating os.environ.
+        for var in inductor_env_vars:
+            os.environ.pop(var, None)
+        os.environ["TORCH_COMPILE_DISABLE"] = "1"
+        monkeypatch.setattr(envs_vllm, "VLLM_USE_BREAKABLE_CUDAGRAPH", True)
+        NPUPlatform._setup_inductor_backend_envs(vllm_config)
+        breakable_warning = next(msg for msg in warnings_once if "Breakable cudagraph" in msg)
+        assert "VLLM_USE_BREAKABLE_CUDAGRAPH=0" in breakable_warning
+        assert "use_breakable_cudagraph=False" not in breakable_warning
+        assert any("TORCH_COMPILE_DISABLE" in msg for msg in warnings_once)
+        assert "TORCHINDUCTOR_NPU_BACKEND" not in os.environ
+
+        os.environ.pop("TORCH_COMPILE_DISABLE", None)
+        monkeypatch.setattr(envs_vllm, "VLLM_USE_BREAKABLE_CUDAGRAPH", False)
+        NPUPlatform._setup_inductor_backend_envs(
+            SimpleNamespace(compilation_config=SimpleNamespace(backend="inductor", mode=CompilationMode.NONE))
+        )
+        assert "TORCHINDUCTOR_NPU_BACKEND" not in os.environ
+
+        # Resolved use_breakable_cudagraph takes precedence over the env var.
+        for env_val, resolved_val, expect_warn in ((False, True, True), (True, False, False)):
+            warnings_once.clear()
+            monkeypatch.setattr(envs_vllm, "VLLM_USE_BREAKABLE_CUDAGRAPH", env_val)
+            cfg = SimpleNamespace(
+                compilation_config=SimpleNamespace(backend="inductor", use_breakable_cudagraph=resolved_val)
+            )
+            NPUPlatform._setup_inductor_backend_envs(cfg)
+            assert any("Breakable cudagraph" in msg for msg in warnings_once) is expect_warn
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_mode"),
+    [
+        ("inductor", CompilationMode.VLLM_COMPILE),
+        ("", CompilationMode.NONE),
+    ],
+)
+def test_setup_compile_backend_cudagraph_none_preserves_inductor_compile(backend, expected_mode):
+    config = TestNPUPlatform.mock_vllm_config()
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        backend=backend,
+        cudagraph_mode=CUDAGraphMode.NONE,
+    )
+    config.additional_config = {
+        "ascend_compilation_config": {
+            "enable_npugraph_ex": True,
+            "enable_static_kernel": True,
+            "enable_super_kernel": True,
+        }
+    }
+    config.model_config.enforce_eager = False
+    config.parallel_config.all2all_backend = "allgather_reducescatter"
+    config.parallel_config.use_sequence_parallel_moe = False
+
+    _setup_compile_backend(
+        config,
+        compile_backend="vllm_ascend.compilation.compiler_interface.AscendCompiler",
+        enable_shared_expert_dp=False,
+    )
+
+    assert config.compilation_config.mode == expected_mode
+    ascend_cfg = config.additional_config["ascend_compilation_config"]
+    assert ascend_cfg["enable_npugraph_ex"] is False
+    assert ascend_cfg["enable_static_kernel"] is False
+    assert ascend_cfg["enable_super_kernel"] is False
