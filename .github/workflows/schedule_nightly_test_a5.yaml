@@ -328,11 +328,10 @@ jobs:
       bisect_config_base_path: ${{ matrix.test_config.config_base_path }}
       request_id: ${{ inputs.request_id || '' }}
       download_path: ${{ inputs.download_path }}
-      # Recipe pilots must be selected by name so scheduled runs do not reserve A5 nodes.
       should_run: >-
         ${{
           needs.parse-trigger.outputs.run == 'true' && (
-            (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
+            needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name))
           )
         }}
@@ -420,7 +419,7 @@ jobs:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a5${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
-        ${{ (needs.parse-trigger.outputs.filter == 'all' && matrix.test_config['run-on-recipe'] != true) ||
+        ${{ needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
     secrets:
       HW_OBS_PROFILE_AK: ${{ secrets.HW_OBS_PROFILE_AK }}

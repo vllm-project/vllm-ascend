@@ -350,8 +350,7 @@ jobs:
       should_run: >-
         ${{
           needs.parse-trigger.outputs.run == 'true' && (
-            (needs.parse-trigger.outputs.filter == 'all' &&
-              (needs.parse-trigger.outputs.pr_all == 'true' || matrix.test_config['run-on-recipe'] != true)) ||
+            needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name))
           )
         }}
@@ -436,8 +435,7 @@ jobs:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a2${{ inputs.image_tag_suffix }}"
       prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
       should_run: >-
-        ${{ (needs.parse-trigger.outputs.filter == 'all' &&
-              (needs.parse-trigger.outputs.pr_all == 'true' || matrix.test_config['run-on-recipe'] != true)) ||
+        ${{ needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
     secrets:
       HW_OBS_PROFILE_AK: ${{ secrets.HW_OBS_PROFILE_AK }}
