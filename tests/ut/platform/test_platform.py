@@ -138,6 +138,7 @@ def _dcp_kv_transfer_config(
         attention_config=SimpleNamespace(hisparse_config=None),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            max_dcp_size=dcp_size,
             pipeline_parallel_size=1,
             cp_kv_cache_interleave_size=1 if interleave is None else interleave,
             dcp_kv_cache_interleave_size=legacy_interleave,
@@ -172,6 +173,7 @@ def test_dcp_kv_transfer_resolves_default_interleave_before_cache_initialization
     worker.vllm_config.cache_config.block_size = 384
     draft_parallel_config = deepcopy(worker.vllm_config.parallel_config)
     draft_parallel_config.decode_context_parallel_size = draft_dcp_size
+    draft_parallel_config.max_dcp_size = draft_dcp_size
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(
             vllm_config=deepcopy(worker.vllm_config),
@@ -469,6 +471,51 @@ def test_ascend_sequence_parallel_moe_supports_dp1(dp_size, tp_size, enable_ep, 
     )
 
     assert config.use_sequence_parallel_moe is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "legacy", "env", "explicit_tp", "expected_tp", "fallback"),
+    [
+        ("sfa", True, None, None, 2, True),
+        ("lora", None, True, None, 2, True),
+        ("dense", True, None, None, 1, False),
+        ("sfa", True, False, None, 2, False),
+        ("sfa", None, None, 1, 1, False),
+        ("sfa", True, None, 1, 1, False),
+        ("lora", None, True, 1, 1, False),
+        ("lora", True, None, 2, 2, False),
+    ],
+)
+def test_legacy_dcp_q_replication_fallback(model, legacy, env, explicit_tp, expected_tp, fallback):
+    from vllm.config import ParallelConfig
+
+    if not hasattr(ParallelConfig, "apply_deprecated_dcp_q_replicate"):
+        pytest.skip("This vLLM pin does not translate legacy DCP requests into TP groups")
+
+    from vllm.config import ParallelGroup
+
+    from vllm_ascend.patch.platform import patch_parallel_config
+
+    parallel = ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2, dcp_q_replicate=legacy)
+    if explicit_tp is not None:
+        parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] = explicit_tp
+    text = SimpleNamespace(model_type="deepseek_v3")
+    if model == "sfa":
+        text = SimpleNamespace(model_type="deepseek_v32", index_topk=2048)
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(hf_text_config=text, use_mla=True, using_transformers_backend=lambda: False),
+        lora_config=object() if model == "lora" else None,
+    )
+    with (
+        patch.object(envs_vllm, "is_set", return_value=env is not None),
+        patch.object(envs_vllm, "VLLM_DCP_Q_REPLICATE", env, create=True),
+    ):
+        parallel.apply_deprecated_dcp_q_replicate(config.model_config)
+    with patch.object(patch_parallel_config.logger, "warning_once") as warn:
+        patch_parallel_config.resolve_legacy_dcp_q_replicate(config)
+        assert warn.called is fallback
+    assert parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] == expected_tp
 
 
 @pytest.mark.parametrize(
@@ -1585,7 +1632,17 @@ class TestNPUPlatform(TestBase):
     @patch("vllm_ascend.utils.adapt_patch")
     @patch("vllm_ascend.quantization.configs.modelslim_config.AscendModelSlimConfig")
     def test_pre_register_and_update_without_parser(self, mock_quant_config, mock_adapt_patch):
-        self.platform.pre_register_and_update(None)
+        from vllm.model_executor.models.config import MODELS_CONFIG_MAP, GlmMoeDsaForCausalLM
+
+        arch = "GlmMoeDsaForCausalLM"
+        with patch.dict(MODELS_CONFIG_MAP, {arch: GlmMoeDsaForCausalLM}):
+            self.platform.pre_register_and_update(None)
+            if vllm_version_is("0.36.0"):
+                self.assertIs(MODELS_CONFIG_MAP[arch], GlmMoeDsaForCausalLM)
+            else:
+                from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
+                self.assertIs(MODELS_CONFIG_MAP[arch], AscendGlmMoeDsaConfig)
 
         mock_adapt_patch.assert_called_once_with(is_global_patch=True)
 

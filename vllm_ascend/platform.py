@@ -53,6 +53,7 @@ from vllm_ascend.device.hardware_profile import (
 )
 from vllm_ascend.feature_validation import (
     _validate_full_graph_ep_lora,
+    _validate_hisparse_graph_mode,
     _validate_sequence_parallelism,
     validate_features,
 )
@@ -60,10 +61,12 @@ from vllm_ascend.models.config import (
     _get_deepseek_v4_variant,
     apply_model_overrides,
     prepare_model_prerequisites,
+    register_model_configs,
     validate_model_constraints,
 )
 
 # isort: off
+from vllm_ascend.model_loader.preload import check_preload_supported
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     COMPILATION_PASS_KEY,
@@ -119,6 +122,7 @@ class NPUPlatform(Platform):
     _enum = PlatformEnum.OOT
     device_name: str = "npu"
     device_type: str = "npu"
+    dist_backend: str = "hccl"
     simple_compile_backend: str = "eager"  # Disable torch.compile()
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
@@ -135,7 +139,13 @@ class NPUPlatform(Platform):
         "inkling2",
         "modelopt_mxfp8",
         "mxfp8",
+        "online",
     ]
+
+    @classmethod
+    def supports_non_gated_moe(cls) -> bool:
+        # AscendRoutedExperts validates each activation against the selected quantization scheme.
+        return True
 
     @classmethod
     def supports_eplb(cls) -> bool:
@@ -212,6 +222,10 @@ class NPUPlatform(Platform):
 
     def is_sleep_mode_available(self) -> bool:
         return True
+
+    @classmethod
+    def is_current_stream_capturing(cls) -> bool:
+        return torch.npu.is_current_stream_capturing()
 
     def is_cumem_allocator_available(self) -> bool:
         # vLLM main gates sleep mode on the platform reporting a
@@ -327,7 +341,7 @@ class NPUPlatform(Platform):
         device_props = torch.npu.get_device_properties(device_id)
         if not hasattr(device_props, "uuid") or device_props.uuid is None:
             raise RuntimeError(f"Device {device_id} does not have a valid UUID.")
-        return device_props.uuid
+        return str(device_props.uuid)
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
@@ -431,6 +445,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.utils import adapt_patch
 
         adapt_patch(is_global_patch=True)
+        register_model_configs()
         apply_ascend_breakable_cudagraph_allowlist()
         # Eager side-effect import: registers the Ascend KV-cache dtype
         # handlers (fp8 -> torch.float8_e4m3fn, int8, mxfp8) via vLLM's
@@ -470,6 +485,7 @@ class NPUPlatform(Platform):
                 AscendFp8Config,
                 AscendModelOptMxFp8Config,
                 AscendModelSlimConfig,
+                AscendOnlineQuantizationConfig,
             )
         else:
             from vllm_ascend._310p.quantization import AscendModelSlimConfig310  # noqa: F401
@@ -550,6 +566,22 @@ class NPUPlatform(Platform):
         if vector_core_num is not None and vector_core_num > 0:
             return int(vector_core_num)
         return 24  # safe default (24 Cube Cores)
+
+    @classmethod
+    def _align_heterogeneous_kv_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        """SFA packed TQ4 does not apply the checkpoint skip-layer list.
+
+        Upstream would bump the primary block_size and set skip_page_size_padded
+        for the generic padded page. SFA builds its packed TQ4 and indexer specs
+        independently, so that bump changes the worker block size without
+        changing those specs and breaks the P/D logical-to-physical mapping.
+        """
+        if vllm_config.cache_config.cache_dtype == "turboquant_4bit_nc" and backend_cls.get_name() in (
+            "ASCEND_SFA",
+            "ASCEND_SFA_INDEXER",
+        ):
+            return
+        super()._align_heterogeneous_kv_block_size(vllm_config, backend_cls)
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
@@ -668,6 +700,7 @@ class NPUPlatform(Platform):
 
         # 3. Validate static feature and model constraints
         _validate_int8_swa_bf16(vllm_config)
+        _validate_preload_config(vllm_config)
         validate_features(vllm_config, ascend_config)
         validate_model_constraints(vllm_config, ascend_config)
 
@@ -705,6 +738,7 @@ class NPUPlatform(Platform):
         _validate_initial_dcp_kv_interleave(vllm_config)
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
+        _validate_hisparse_graph_mode(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
@@ -1112,6 +1146,11 @@ def _fix_incompatible_config(vllm_config: VllmConfig) -> None:
 
     # ==================== 9. Parallel Config ====================
     if vllm_config.parallel_config:
+        if not vllm_version_is("0.36.0"):
+            from vllm_ascend.patch.platform.patch_parallel_config import resolve_legacy_dcp_q_replicate
+
+            resolve_legacy_dcp_q_replicate(vllm_config)
+
         # ray_workers_use_nsight requires NVIDIA Nsight which is not
         # available on Ascend NPU
         if getattr(vllm_config.parallel_config, "ray_workers_use_nsight", False):
@@ -1942,3 +1981,9 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
 
     decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)
+
+
+def _validate_preload_config(vllm_config: VllmConfig) -> None:
+    load_config = getattr(vllm_config, "load_config", None)
+    if getattr(load_config, "load_format", None) == "ipc_cache":
+        check_preload_supported()

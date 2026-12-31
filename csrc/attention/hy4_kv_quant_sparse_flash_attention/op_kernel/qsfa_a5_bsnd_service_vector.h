@@ -52,7 +52,7 @@ __simd_vf__ inline void ResolveIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias,
 template <bool Trim, int Width, bool MultiUnit = false>
 __simd_vf__ inline void ResolvePagedIds(__ubuf__ uint32_t *ids, __ubuf__ float *bias, __ubuf__ int32_t *count,
                                    uint32_t visible, __ubuf__ uint32_t *table, uint32_t pageCount,
-                                   uint32_t pageSize, uint32_t pageMultiplier) {
+                                   uint32_t pageSize, uint32_t pageMultiplier, uint32_t indexWidth) {
     auto all = R::CreateMask<uint32_t, R::MaskPattern::ALL>();
     R::RegTensor<uint32_t> id, safe, invalid, zero, latest, block, selected;
     R::RegTensor<float> minusInf, noBias, w;
@@ -67,12 +67,12 @@ __simd_vf__ inline void ResolvePagedIds(__ubuf__ uint32_t *ids, __ubuf__ float *
         R::Duplicate(multiplier, pageMultiplier);
     }
     constexpr int slots = (Width + KTile - 1) / KTile * KTile;
-    uint32_t remaining = Width;
+    uint32_t remaining = indexWidth;
     for (uint16_t c = 0; c < slots / 64; ++c) {
         // The unsigned bounds check below also rejects negative int32 IDs.
         R::LoadAlign(id, ids + c * 64);
         {
-            // The DMA reads exactly Width integers. Mask the two partial vectors before page lookup.
+            // Mask all padding behind the actual index row before page lookup.
             auto present = R::UpdateMask<uint32_t>(remaining);
             R::Select(id, id, invalid, present);
             R::RegTensor<uint32_t> logical, physical, offset, base;

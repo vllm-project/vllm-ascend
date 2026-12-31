@@ -113,6 +113,40 @@ def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
         torch.testing.assert_close(actual.reshape(original.shape), original)
 
 
+@pytest.mark.parametrize(
+    "window, heads, dtype, packed, has_sinks, expected_ndim",
+    [
+        (4096, 1, torch.bfloat16, True, False, 3),
+        (1024, 1, torch.float16, True, False, 3),
+        (None, 1, torch.bfloat16, True, False, 4),
+        (4096, 2, torch.bfloat16, True, False, 4),
+        (4096, 1, torch.int8, True, False, 4),
+        (4096, 1, torch.bfloat16, False, False, 4),
+        (4096, 1, torch.bfloat16, True, True, 4),
+    ],
+)
+def test_fia_hnd_sliding_window_views(window, heads, dtype, packed, has_sinks, expected_ndim):
+    impl = _make_impl()
+    impl.vllm_config.cache_config.kv_cache_layout = "LBHNC"
+    impl.sliding_window = window
+    impl.num_kv_heads = heads
+    impl.sinks = torch.zeros(impl.num_heads) if has_sinks else None
+    backing = torch.arange(2 * 2 * heads * 3 * 4).to(dtype).view(2, 2, heads, 3, 4)
+    impl.key_cache, impl.value_cache = backing.unbind(1 if packed else 0)
+    metadata = _make_metadata(AscendAttentionState.SpecDecoding)
+    metadata.causal = False
+
+    key, value, block_size, _, _ = impl._get_fia_params(None, None, metadata)
+
+    assert block_size == 3
+    for actual, original in ((key, impl.key_cache), (value, impl.value_cache)):
+        assert original.shape == (2, heads, 3, 4)
+        assert actual.shape == ((2, 3, 4) if expected_ndim == 3 else original.shape)
+        assert actual.data_ptr() == original.data_ptr()
+        assert actual.stride(0) == original.stride(0)
+        torch.testing.assert_close(actual.reshape(original.shape), original)
+
+
 @pytest.mark.parametrize("branch", ["causal", "non_causal", "sliding_window"])
 @pytest.mark.parametrize("contiguous", [False, True])
 @pytest.mark.parametrize("cross_attention", [False, True])
@@ -135,15 +169,17 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
         patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
         patch.object(attn_module.envs_vllm, "VLLM_BATCH_INVARIANT", False),
         patch.object(attn_module, "get_current_hardware_profile", return_value=Mock(supports=lambda _: False)),
-        patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as direct_fia,
-        patch.object(attn_module.DeviceOperator, "npu_fused_infer_attention_score") as device_fia,
+        patch.object(
+            attn_module.torch_npu,
+            "npu_fused_infer_attention_score",
+            create=True,
+            return_value=(torch.ones_like(query), None),
+        ) as fia,
     ):
-        selected_fia = device_fia if branch == "causal" else direct_fia
-        selected_fia.return_value = (torch.ones_like(query), None)
         result = impl.forward_fused_infer_attention(query, key, value, metadata, output)
 
-    selected_fia.assert_called_once()
-    kwargs = selected_fia.call_args.kwargs
+    fia.assert_called_once()
+    kwargs = fia.call_args.kwargs
     if branch == "non_causal":
         assert kwargs["sparse_mode"] == 0
         assert "atten_mask" not in kwargs

@@ -1,0 +1,9 @@
+pr: 22970
+entries:
+  - category: feature
+    text: >-
+      Ascend can now quantize BF16 Linear and gated MoE weights to INT8
+      during loading with `--quantization int8_per_channel`. Use
+      `--quantization online` with `--quantization-config` to select layers.
+      Activations are quantized dynamically per token. This experimental path
+      requires no calibration data or pre-quantized checkpoint.
