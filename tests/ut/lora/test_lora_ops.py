@@ -282,3 +282,35 @@ def test_lora_linear_skips_when_wrapper_no_lora(single_lora_slot: bool) -> None:
         torch.testing.assert_close(y, expected, rtol=0, atol=0)
     finally:
         lora_ops._LORA_WRAPPERS.pop(wrapper_id, None)
+
+
+def test_sgmv_expand_narrow_output_slices_padded_batch() -> None:
+    inputs = torch.ones((6, 8), dtype=torch.float32)
+    lora_b = torch.ones((1, 4, 8), dtype=torch.float32)
+    seq_lens = torch.tensor([1, 3], dtype=torch.long)
+    lora_indices = torch.tensor([0, -1], dtype=torch.long)
+    seq_starts = torch.tensor([0, 1], dtype=torch.long)
+
+    out_full = torch.zeros((6, 4), dtype=torch.float32)
+    out_slice = torch.zeros((6, 8), dtype=torch.float32)
+    seen: list[tuple[int, int, list[int]]] = []
+
+    def _fake_bgmv_expand(inp, _w, out, idx, add_inputs=False):
+        seen.append((inp.size(0), out.size(0), idx.tolist()))
+        out.fill_(1.0)
+
+    def _fake_bgmv_expand_slice(inp, _w, out, idx, slice_offset, slice_size, add_inputs=False):
+        seen.append((inp.size(0), out.size(0), idx.tolist()))
+        out[:, slice_offset : slice_offset + slice_size].fill_(2.0)
+
+    with (
+        patch.object(lora_ops.torch_ops, "bgmv_expand", side_effect=_fake_bgmv_expand),
+        patch.object(lora_ops.torch_ops, "bgmv_expand_slice", side_effect=_fake_bgmv_expand_slice),
+    ):
+        lora_ops.sgmv_expand(inputs, lora_b, out_full, seq_starts, seq_lens, lora_indices, 2, 3, 4)
+        lora_ops.sgmv_expand_slice(inputs, lora_b, out_slice, seq_starts, seq_lens, lora_indices, 2, 3, 4, 2, 4)
+        lora_ops.sgmv_expand(inputs, lora_b, out_full, seq_starts, seq_lens, lora_indices, 0, 0, 0)
+
+    assert seen == [(4, 4, [0, -1, -1, -1]), (4, 4, [0, -1, -1, -1])]
+    assert torch.all(out_full[:4] == 1.0) and torch.all(out_full[4:] == 0.0)
+    assert torch.all(out_slice[:4, 2:6] == 2.0) and torch.all(out_slice[4:] == 0.0)

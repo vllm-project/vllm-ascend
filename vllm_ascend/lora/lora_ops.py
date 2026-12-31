@@ -127,10 +127,17 @@ def sgmv_expand(
     add_inputs: bool = False,
 ):
     if inputs.size(1) > output_tensor.size(1):
-        # Compute static-output-size per-token indices so ACLGraph capture
-        # never hits torch_ops.sgmv_expand's unsized repeat_interleave sync.
-        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=inputs.size(0))
-        torch_ops.bgmv_expand(inputs, lora_b_weights, output_tensor, token_indices, add_inputs=add_inputs)
+        if token_nums <= 0:
+            return output_tensor
+        # Slice to unpadded token_nums so padded eager batches match seq_len_tensor.sum().
+        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=token_nums)
+        torch_ops.bgmv_expand(
+            inputs[:token_nums],
+            lora_b_weights,
+            output_tensor[:token_nums],
+            token_indices,
+            add_inputs=add_inputs,
+        )
         return output_tensor
     torch.ops._C_ascend.sgmv_expand(
         inputs,
@@ -159,13 +166,14 @@ def sgmv_expand_slice(
     add_inputs: bool = False,
 ):
     if inputs.size(1) > slice_size:
-        # Compute static-output-size per-token indices so ACLGraph capture
-        # never hits torch_ops.sgmv_expand_slice's unsized repeat_interleave sync.
-        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=inputs.size(0))
+        if token_nums <= 0:
+            return output_tensor
+        # Slice to unpadded token_nums so padded eager batches match seq_len_tensor.sum().
+        token_indices = torch.repeat_interleave(lora_indices_tensor, seq_len_tensor, output_size=token_nums)
         torch_ops.bgmv_expand_slice(
-            inputs,
+            inputs[:token_nums],
             lora_b_weights,
-            output_tensor,
+            output_tensor[:token_nums],
             token_indices,
             slice_offset,
             slice_size,
