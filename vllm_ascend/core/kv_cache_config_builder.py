@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.hisparse.layout import get_hisparse_host_pool_bytes, get_hisparse_kv_cache_config
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -112,6 +113,12 @@ from vllm_ascend.models.step5.cache_config import (
     is_step5_kv_cache_spec,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
+
+
+@dataclass(kw_only=True)
+class _HiSparsePPHostGroup(KVCacheGroup):
+    # KVCacheGroup.for_layers retains this replica-wide count on each stage.
+    host_num_blocks: int
 
 
 @dataclass
@@ -290,6 +297,21 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_hisparse_enabled(vllm_config):
             layout = get_hisparse_layout(tuple(config.spec for config in configs.values()), configs)
             hisparse_groups = layout.make_groups(vllm_config, configs, builder=self)
+            transfer = vllm_config.kv_transfer_config
+            if (
+                transfer is not None
+                and transfer.kv_connector == "HiSparseConnector"
+                and getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) > 1
+            ):
+                # TODO(vllm-project/vllm#71721): Drop this once Core sizes the
+                # Host pool before PP projection, including draft source pages.
+                budget = get_hisparse_host_pool_bytes(vllm_config)
+                index = next(i for i, group in enumerate(hisparse_groups) if group.host_resident)
+                host = hisparse_groups[index]
+                hisparse_groups[index] = _HiSparsePPHostGroup(
+                    **{f.name: getattr(host, f.name) for f in fields(KVCacheGroup)},
+                    host_num_blocks=budget // host.page_size_bytes,
+                )
             return _apply_hisparse_ascendstore_admission(vllm_config, hisparse_groups)
 
         policy = _select_layout_policy(configs.values())
@@ -358,7 +380,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 config.kv_cache_tensors.append(replace(config.kv_cache_tensors[0], layers=draft.layer_names))
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if hisparse_enabled:
-                config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+                host = next((g for g in kv_cache_groups if isinstance(g, _HiSparsePPHostGroup)), None)
+                if host is not None:
+                    budget = host.host_num_blocks * host.page_size_bytes
+                    config = get_hisparse_kv_cache_config(vllm_config, kv_cache_groups, num_blocks, budget)
+                else:
+                    config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
                 return _attach_transfer_and_speculation_metadata(vllm_config, config)
             config = None
             if is_deepseek_v41_cache(kv_cache_groups):

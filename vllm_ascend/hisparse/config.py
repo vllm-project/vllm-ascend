@@ -6,6 +6,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.config.attention import HiSparseConfig
+from vllm.config.compilation import CUDAGraphMode
+
 from vllm_ascend.hisparse.utils import URMA_PREFETCH_KEY as _URMA_KEY
 from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
@@ -17,6 +20,41 @@ _ASCEND_UNSUPPORTED_EXTERNAL_STORE_CONNECTORS = (
     "UCMConnector",
     "UCMConnectorV1",
 )
+
+
+def defer_colocated_hisparse(config: VllmConfig) -> None:
+    """Let Ascend configure direct HiSparse after Core's PP check."""
+    transfer = getattr(config, "kv_transfer_config", None)
+    if transfer is None or transfer.kv_connector != "HiSparseConnector":
+        return
+    parallel = config.parallel_config
+    hisparse = config.attention_config.hisparse_config or HiSparseConfig()
+    # TODO(vllm-project/vllm#71721): Remove both hooks once Core supports PP.
+    # Leave all other combinations to Core's normal validation. The direct
+    # connector does not require a piecewise graph or layerwise transfers.
+    if (
+        parallel.pipeline_parallel_size > 1
+        and transfer.kv_connector_module_path is None
+        and transfer.kv_role == "kv_both"
+        and hisparse.auto_total_host_mem_gib is None
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.use_ubatching
+        # DSpark replaces the projected groups with its own page ownership.
+        and (config.speculative_config is None or config.speculative_config.method != "dspark")
+        and config.scheduler_config.scheduler_reserve_full_isl
+        and config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL
+        and hasattr(config.model_config.hf_text_config, "index_topk")
+    ):
+        config._ascend_hisparse_pp = (transfer, hisparse)
+        config.kv_transfer_config = None
+        config.attention_config.hisparse_config = None
+
+
+def restore_colocated_hisparse(config: VllmConfig) -> None:
+    """Restore the original options before Ascend validation and HMA setup."""
+    pending = vars(config).pop("_ascend_hisparse_pp", None)
+    if pending is not None:
+        config.kv_transfer_config, config.attention_config.hisparse_config = pending
 
 
 def validate_hisparse_auto_host_mem_config(vllm_config: VllmConfig) -> None:

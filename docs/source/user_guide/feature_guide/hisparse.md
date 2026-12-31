@@ -168,6 +168,16 @@ Enable HiSparse on Ascend 950 with an SFA model such as GLM-5.2, FP8 C8 KV rows
 
 ### Colocated Prefill and Decode
 
+For sparse MLA, you can set `--pipeline-parallel-size` greater than 1 with
+the standalone `HiSparseConnector` and `kv_role=kv_both`. Use DCP size 1
+and keep full input reservation enabled. Pipeline parallelism in this
+configuration does not support microbatching or DSpark.
+
+Set `host_pool_gib` once for all pipeline stages of a TP rank. The stages
+share a logical block count and allocate private pools proportional to their
+local KV page sizes, including any draft layers. Allow for allocation rounding
+on each rank when budgeting host memory.
+
 Set `MODEL_PATH` to a checkpoint that supports 1M tokens (1,048,576 tokens). The C8
 examples use a 56 GiB host pool as a starting point.
 Adjust `host_pool_gib` for your model, KV cache format, and concurrency.
