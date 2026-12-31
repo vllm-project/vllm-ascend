@@ -179,7 +179,7 @@ jobs:
             ***
             > [!CAUTION]
             > **🤖 vLLM Ascend Bot** · `/ci skip` refused
-            > The waiver is not granted: ${{ steps.eligible.outputs.reason }} The `skip_ci` label only waives CI for eligible `[Revert]` PRs that do not touch protected `.github/` paths, and the label must be applied by a user with write access or higher. Regular CI applies: comment `/ci run` to test this commit.
+            > The waiver is not granted: ${{ steps.eligible.outputs.reason }} The `skip_ci` label only waives CI for eligible `[Revert]` PRs, and the label must be applied by a user with write access or higher. Regular CI applies: comment `/ci run` to test this commit.
           reactions: confused
 
       - name: Fail if waiver is ineligible
