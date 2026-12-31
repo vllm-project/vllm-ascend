@@ -152,7 +152,7 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
     assert args[2].shape == (2, 8)
 
 
-def _int8_writer_impl(capacity=257, use_mla_rope=True):
+def _int8_writer_impl(capacity=257, use_mla_rope=True, num_speculative_tokens=None):
     impl = SimpleNamespace(
         use_quant_flashmla_int8=True,
         use_mla_rope=use_mla_rope,
@@ -165,7 +165,14 @@ def _int8_writer_impl(capacity=257, use_mla_rope=True):
         W_UV=torch.empty(1),
         kv_a_layernorm=SimpleNamespace(weight=torch.ones(512), variance_epsilon=1e-5),
         _validate_mla_cache_layout=MagicMock(),
-        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_batched_tokens=capacity)),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=capacity),
+            speculative_config=(
+                SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+                if num_speculative_tokens is not None
+                else None
+            ),
+        ),
     )
     AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
     impl._int8_nope_kv_slices = lambda kv: AscendMLAImpl._int8_nope_kv_slices(impl, kv)
@@ -243,6 +250,28 @@ def test_int8_writer_stages_dense_pages_then_scatters_pa_nz_planes(monkeypatch):
     # (0x4080), i.e. the little-endian byte view starts with [0x80, 0x40].
     assert rope_call[0].view(torch.bfloat16)[0, 0, 0].item() == 4.0
     assert rope_call[0][0, 0, :2].view(torch.uint8).tolist() == [128, 64]
+
+
+def test_int8_nope_writer_allocates_no_dense_pages():
+    """Kimi-K3 is NoPE MLA: the fused stage never runs, so no pages are kept."""
+    impl = _int8_writer_impl(use_mla_rope=False)
+    assert impl._quant_flashmla_int8_writer_buffers is None
+
+
+def test_int8_writer_still_requires_a_single_latent_scale():
+    """Skipping the page allocation must not skip the scale validation."""
+    impl = _int8_writer_impl(use_mla_rope=False)
+    impl.fak_descale_float = torch.ones(2)
+    with pytest.raises(ValueError, match="single per-tensor latent KV scale"):
+        AscendMLAImpl._prepare_flashmla_writer_buffers(impl)
+
+
+def test_int8_rope_writer_sizes_pages_by_decode_capacity():
+    """Dense pages cover one decode step, not the prefill token budget."""
+    impl = _int8_writer_impl(capacity=100, num_speculative_tokens=3)
+    nope, _, indices = impl._quant_flashmla_int8_writer_buffers
+    assert indices.numel() == 400
+    assert nope.shape[:2] == (4, 128)
 
 
 def test_int8_writer_scatters_nope_kv_without_rope_tables(monkeypatch):

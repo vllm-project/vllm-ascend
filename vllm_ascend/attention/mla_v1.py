@@ -1814,24 +1814,34 @@ class AscendMLAImpl(MLAAttentionImpl):
     def _prepare_flashmla_writer_buffers(self) -> None:
         """Keep a bounded dense PROLOG workspace alive across graph replay."""
         if getattr(self, "use_quant_flashmla_int8", False):
-            if getattr(self, "_quant_flashmla_int8_writer_buffers", None) is None:
-                if (
-                    self.fak_descale_float is None
-                    or self.fak_descale_reciprocal is None
-                    or self.fak_descale_float.numel() != 1
-                    or self.fak_descale_reciprocal.numel() != 1
-                ):
-                    raise ValueError("QuantFlashMLA INT8 requires a single per-tensor latent KV scale")
-                capacity = self.vllm_config.scheduler_config.max_num_batched_tokens
-                block_size = min(AscendMLABackend.get_supported_kernel_block_sizes())
-                shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
-                # The RMSNorm/RoPE writer must target dense BF16 pages; the
-                # quantized payload is scattered into the PA_NZ planes after.
-                self._quant_flashmla_int8_writer_buffers = (
-                    torch.empty((*shape, self.kv_lora_rank), dtype=torch.bfloat16, device=self.W_UV.device),
-                    torch.empty((*shape, self.qk_rope_head_dim), dtype=torch.bfloat16, device=self.W_UV.device),
-                    torch.arange(capacity, dtype=torch.int64, device=self.W_UV.device),
-                )
+            if (
+                self.fak_descale_float is None
+                or self.fak_descale_reciprocal is None
+                or self.fak_descale_float.numel() != 1
+                or self.fak_descale_reciprocal.numel() != 1
+            ):
+                raise ValueError("QuantFlashMLA INT8 requires a single per-tensor latent KV scale")
+            # NoPE MLA (Kimi-K3) normalizes the raw latent slice without the
+            # fused RoPE stage and never touches these dense pages.
+            if not self.use_mla_rope or getattr(self, "_quant_flashmla_int8_writer_buffers", None) is not None:
+                return
+            # The INT8 backend is decode-only: one step carries at most one
+            # query per scheduled sequence plus its speculative tokens, so the
+            # prefill bound max_num_batched_tokens would over-allocate.
+            scheduler = self.vllm_config.scheduler_config
+            capacity = scheduler.max_num_seqs
+            speculative = self.vllm_config.speculative_config
+            if speculative is not None:
+                capacity *= 1 + speculative.num_speculative_tokens
+            block_size = min(AscendMLABackend.get_supported_kernel_block_sizes())
+            shape = (cdiv(capacity, block_size), block_size, self.num_kv_heads)
+            # The RMSNorm/RoPE writer must target dense BF16 pages; the
+            # quantized payload is scattered into the PA_NZ planes after.
+            self._quant_flashmla_int8_writer_buffers = (
+                torch.empty((*shape, self.kv_lora_rank), dtype=torch.bfloat16, device=self.W_UV.device),
+                torch.empty((*shape, self.qk_rope_head_dim), dtype=torch.bfloat16, device=self.W_UV.device),
+                torch.arange(capacity, dtype=torch.int64, device=self.W_UV.device),
+            )
             return
         if self.use_quant_flashmla:
             if self.fak_descale_reciprocal.numel() != 1:
