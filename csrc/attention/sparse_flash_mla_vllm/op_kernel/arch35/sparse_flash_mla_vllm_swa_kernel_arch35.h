@@ -162,7 +162,7 @@ __aicore__ inline void SparseFlashMlaVllmSwaKernel<CubeBlockType, VecBlockType>:
     __gm__ uint8_t *attentionOut, __gm__ uint8_t *softmaxLse, __gm__ uint8_t *workspace,
     const SparseFlashMlaVllmTilingData *__restrict tiling)
 {
-    fa_base_matmul::ResetIdCounter();
+    fa_base_matmul::idCounterNum = 0;
     constInfo.subBlockIdx = GetSubBlockIdx();
     if ASCEND_IS_AIC {
         this->aicIdx = GetBlockIdx();
@@ -345,8 +345,8 @@ __aicore__ inline void SparseFlashMlaVllmSwaKernel<CubeBlockType, VecBlockType>:
 {
     vecBlock.InitGlobalBuffer(oriKV, cmpKV, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable, sequsedQ,
                               sinks, seqUsedOriKV, seqUsedCmpKV, cmpResidualKV);
-    cubeBlock.InitGlobalBuffer(query, oriKV, cmpKV, cmpSparseIndices, oriBlockTable, cmpBlockTable, sequsedQ,
-                               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, seqUsedOriKV, seqUsedCmpKV, constInfo);
+    cubeBlock.InitGlobalBuffer(query, oriKV, cmpKV, cmpSparseIndices, oriBlockTable, cmpBlockTable,
+                               cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, constInfo);
 }
 
 template <typename CubeBlockType, typename VecBlockType>

@@ -29,8 +29,8 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     has_requests_to_run_as_prefill,
     is_pcp_enabled,
+    iter_pcp_segment_ranges,
 )
-from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_full_cos_and_sin_dsa_for_layer
@@ -155,17 +155,15 @@ def build_v41_pcp_c2_metadata(
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
-        for segment in peer_segments:
-            req_idx = segment.global_batch_req_idx
-            chunk_start_row = segment.global_batch_slice.start
-            chunk_end_row = min(segment.global_batch_slice.stop, batch.num_tokens)
+        for req_idx, chunk_start_row, local_start, length in iter_pcp_segment_ranges(peer_segments, query_start_rows):
+            chunk_end_row = min(chunk_start_row + length, batch.num_tokens)
             if chunk_end_row <= chunk_start_row:
                 continue
             ring_tail_start_row = max(
                 chunk_start_row, min(int(query_start_rows[req_idx + 1]), batch.num_tokens) - STATE_RING_ROWS
             )
             for global_row in {*range(ring_tail_start_row, chunk_end_row), chunk_end_row - 1}:
-                global_to_local_rows[global_row] = segment.rank_local_batch_slice.start + global_row - chunk_start_row
+                global_to_local_rows[global_row] = local_start + global_row - chunk_start_row
         rank_send_rows.append(sorted(global_to_local_rows.items()))
     num_send_rows = max(1, min_send_rows, *(len(rows) for rows in rank_send_rows))
     global_to_gathered_rows: dict[int, int] = {}
@@ -174,8 +172,7 @@ def build_v41_pcp_c2_metadata(
             # Replicated tokens use the first copy in the rank-major gather.
             global_to_gathered_rows.setdefault(global_row, peer_rank * num_send_rows + send_row_idx)
     prev_token_row_indices = []
-    for segment in rank_segments[rank]:
-        req_idx, chunk_start_row = segment.global_batch_req_idx, segment.global_batch_slice.start
+    for req_idx, chunk_start_row, _, _ in iter_pcp_segment_ranges(rank_segments[rank], query_start_rows):
         # CPU lengths can be optimistic after draft rejection. The pooling
         # kernel uses the exact device start to decide whether it needs this row.
         prev_token_row_indices.append(
@@ -383,7 +380,7 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
             cache_seq_lens=self._cache_seq_lens[:num_reqs].zero_(),
             slot_mapping=slots[:num_tokens].fill_(-1),
             flat_slot_mapping=self._flat_slot_mapping[:num_tokens].fill_(-1),
-            compress_ratio=get_kv_cache_compression_ratio(self.kv_cache_spec),
+            compress_ratio=int(self.kv_cache_spec.tokens_per_state),
             storage_block_size=self.kv_cache_spec.num_states,
             logical_block_size=self.kv_cache_spec.block_size,
             is_compressor_state=is_state,
@@ -553,6 +550,15 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 local_common = local_common.replace(query_start_loc=offsets[0], query_start_loc_cpu=offsets[1])
 
         kwargs["common_v41_batch_metadata"] = shared
+        if "v41_group_slots" in kwargs:
+            # Replicated decode normally masks one row at a time. The first
+            # batched conversion reads every group, including later rows.
+            if not needs_global_metadata and pcp_context.global_batch.is_dummy and "swa_slots_masked" not in shared:
+                pcp_context.global_slot_mappings.fill_(-1)
+                shared["swa_slots_masked"] = True
+            owner = self._pcp_context_owner
+            kwargs["v41_group_slots"] = (pcp_context.global_slot_mappings, pcp_cache_group_idx)
+            kwargs["v41_swa_slot_owner"] = owner._global_builder if needs_global_metadata else owner
         if needs_global_metadata:
             global_kwargs = dict(kwargs)
             global_kwargs.update(

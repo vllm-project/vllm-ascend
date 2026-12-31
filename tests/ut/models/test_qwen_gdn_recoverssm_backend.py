@@ -39,7 +39,12 @@ def _config(tp=8):
 
 @pytest.mark.parametrize(
     "device_type,has_tilelang",
-    [(AscendDeviceType.A5, True), (AscendDeviceType.A5, False), (AscendDeviceType.A2, True)],
+    [
+        (AscendDeviceType.A5, True),
+        (AscendDeviceType.A5, False),
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A3, True),
+    ],
 )
 def test_verify_and_commit_share_cache_backend(monkeypatch, device_type, has_tilelang):
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first

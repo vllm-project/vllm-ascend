@@ -82,6 +82,20 @@ def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
         raise AssertionError("Sequence parallelism requires enable_expert_parallel=True for MoE models.")
 
 
+def _validate_hisparse_graph_mode(vllm_config: VllmConfig) -> None:
+    """Check the decode graph mode after Ascend updates the compilation settings."""
+    from vllm_ascend.hisparse.utils import URMA_PREFETCH_KEY, is_hisparse_enabled, is_urma_prefetch_enabled
+
+    if not is_hisparse_enabled(vllm_config) or not is_urma_prefetch_enabled(vllm_config):
+        return
+    graph = vllm_config.compilation_config.cudagraph_mode
+    if vllm_config.model_config.enforce_eager or graph is None or not graph.has_full_cudagraphs():
+        raise ValueError(
+            f"{URMA_PREFETCH_KEY}=true requires FULL graph capture for decode with enforce_eager=False. "
+            "Use FULL_DECODE_ONLY or FULL_AND_PIECEWISE."
+        )
+
+
 def _validate_full_graph_ep_lora(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Check the AllGather layout required by full-graph EP LoRA."""
     parallel = vllm_config.parallel_config
@@ -240,12 +254,15 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
 
 
 def _validate_hisparse_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.hisparse.config import validate_hisparse_auto_host_mem_config, validate_urma_prefetch_config
     from vllm_ascend.hisparse.utils import is_hisparse_enabled
 
     if not is_hisparse_enabled(vllm_config):
         return
+    validate_urma_prefetch_config(vllm_config)
     if ascend_config.sparse_kv_offload_config.enabled:
         raise ValueError("Sparse KV offload cannot be combined with HiSparse")
+    validate_hisparse_auto_host_mem_config(vllm_config)
     text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
     pool_size = getattr(text_config, "index_kpool", None)
     if not isinstance(pool_size, int) or pool_size <= 1:

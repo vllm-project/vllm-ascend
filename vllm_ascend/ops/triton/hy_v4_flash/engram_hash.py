@@ -381,7 +381,8 @@ def _fused_engram_hash_kernel(
                     tl.store(packed_output + (layer * NTOK + position) * TOTAL_HEADS + head, value, write)
 
 
-MAX_FUSED_QUERY_LEN = 6
+# One target anchor and up to seven DFly proposals fit in the decode hash tile.
+MAX_FUSED_QUERY_LEN = 8
 
 
 def fused_engram_hashes(
