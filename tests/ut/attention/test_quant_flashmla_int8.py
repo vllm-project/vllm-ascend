@@ -114,7 +114,8 @@ def test_int8_attention_requires_the_causal_mask():
         adapter.attention(**_int8_inputs())
 
 
-def test_int8_forward_scales_query_rope_onto_the_descale_grid():
+def _int8_forward_rope(descale):
+    """Run the INT8 forward with a fake adapter and return its attention mock."""
     attention_op = MagicMock(return_value=(torch.zeros((2, 8, 512), dtype=torch.bfloat16), None))
     impl = SimpleNamespace(
         num_heads=8,
@@ -123,7 +124,7 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
         _v_up_proj_batch_major=MagicMock(return_value="projected"),
     )
     preprocessed = SimpleNamespace(
-        dequant_scale_q_nope=torch.full((2, 8), 0.25, dtype=torch.float32),
+        dequant_scale_q_nope=descale,
         ql_nope=torch.zeros((2, 8, 512), dtype=torch.int8),
         q_pe=torch.ones((2, 8, 64), dtype=torch.bfloat16),
     )
@@ -141,8 +142,12 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
         torch.zeros((1, 1, 16, 128, 32), dtype=torch.int8),
         torch.zeros((1, 1, 4, 128, 16), dtype=torch.bfloat16),
     )
-
     assert AscendMLAImpl._forward_quant_flashmla_int8(impl, preprocessed, fused_cache, flash) == "projected"
+    return attention_op
+
+
+def test_int8_forward_scales_query_rope_onto_the_descale_grid():
+    attention_op = _int8_forward_rope(torch.full((2, 8), 0.25, dtype=torch.float32))
 
     args, kwargs = attention_op.call_args
     assert kwargs["q_rope"].dtype == torch.bfloat16
@@ -150,6 +155,22 @@ def test_int8_forward_scales_query_rope_onto_the_descale_grid():
     # query RoPE is pre-divided by the per-token-head query descale.
     assert torch.all(kwargs["q_rope"] == 4.0)
     assert args[2].shape == (2, 8)
+
+
+def test_int8_forward_keeps_zero_descale_heads_finite():
+    """A zero dynamic scale (an all-zero query row, e.g. a padded head) must not become NaN."""
+    descale = torch.full((2, 8), 0.25, dtype=torch.float32)
+    descale[1, 3] = 0.0
+
+    attention_op = _int8_forward_rope(descale)
+
+    args, kwargs = attention_op.call_args
+    assert torch.isfinite(kwargs["q_rope"]).all()
+    # Nothing to descale for that head: its RoPE keeps the natural units and
+    # the kernel zeroes the head's dot through the zero scale it still receives.
+    assert torch.all(kwargs["q_rope"][1, 3] == 1.0)
+    assert args[2][1, 3] == 0.0
+    assert torch.all(kwargs["q_rope"][0] == 4.0)
 
 
 def _int8_writer_impl(capacity=257, use_mla_rope=True, num_speculative_tokens=None):

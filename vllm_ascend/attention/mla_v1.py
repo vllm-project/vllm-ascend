@@ -3999,8 +3999,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         q_descale = q_descale.view(preprocessed.ql_nope.shape[0], self.num_heads)
         # The kernel scales the fused 576-wide dot by q_descale * k_descale,
         # so the BF16 query RoPE must be pre-divided by the query descale just
-        # like the cache RoPE plane is pre-divided by k_descale.
-        q_rope = (preprocessed.q_pe.float() / q_descale.unsqueeze(-1)).to(torch.bfloat16)
+        # like the cache RoPE plane is pre-divided by k_descale. A dynamic
+        # scale is zero when a head's whole latent query row is zero (always
+        # true for the padded heads); the kernel multiplies that head's dot by
+        # zero anyway, so substitute 1 instead of dividing by zero.
+        safe_descale = torch.where(q_descale > 0, q_descale, torch.ones_like(q_descale))
+        q_rope = (preprocessed.q_pe.float() / safe_descale.unsqueeze(-1)).to(torch.bfloat16)
         q = preprocessed.ql_nope
         if self.head_padding > 0:
             # arch22 only accepts power-of-two head counts, so the query heads
