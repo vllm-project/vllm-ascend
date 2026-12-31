@@ -131,6 +131,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend.models.minimax_m3.dspark_pp import PREFILL_ROWS, make_dspark_pp_transport
 from vllm_ascend.models.minimax_m3.fp8_wire_cache import WIRE_MODULE, wire_capacity
 from vllm_ascend.models.minimax_m3.msa_m3 import (
     AscendMiniMaxM3Indexer,
@@ -1576,6 +1577,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     # vLLM #50514 validates and relays the model's existing PP aux payload.
     supports_aux_hidden_states_over_pp = True
     AUX_HIDDEN_STATE_KEY = "pp_transport_aux_hidden_states_"
+    make_pp_step_transport = make_dspark_pp_transport
+    shard_pp_prefill = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1708,6 +1711,12 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             # Annotated in the first-rank branch above; mypy flags a redefinition.
             aux_hidden_states = []
 
+        shard_pp = False
+        if self.shard_pp_prefill and positions.shape[0] == PREFILL_ROWS and _is_eager_forward():
+            metadata = get_forward_context().attn_metadata
+            shard_pp = isinstance(metadata, dict) and any(
+                _full_prefill(md, PREFILL_ROWS) is not None for md in metadata.values()
+            )
         hidden_states_are_sp = False
         pending_aux: list[torch.Tensor] | None = None
         sp_forward_context = None
@@ -1740,6 +1749,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 self._maybe_add_hidden_state(aux_hidden_states, idx + 1, hidden_states, residual)
                 continue
 
+            if shard_pp:
+                # Capture before the next norm can replace this shard with a full gather.
+                aux_hidden_states.append(hidden_states + residual)
+                continue
             reuse_gather = self._reuse_gathered_aux and _is_eager_forward()
             # Only defer to a local norm. Non-final PP stages must capture before sending.
             if reuse_gather and (idx + 1 < self.end_layer or pp_group.is_last_rank):
@@ -1755,9 +1768,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             sp_forward_context.is_padding = original_is_padding
 
         if not pp_group.is_last_rank:
-            if hidden_states_are_sp:
-                # PP transport carries full-token tensors. The next stage can
-                # start a fresh SP region after receiving them.
+            if hidden_states_are_sp and not shard_pp:
                 assert residual is not None
                 hidden_states = sp_all_gather(hidden_states)[: positions.shape[0]]
                 residual = sp_all_gather(residual)[: positions.shape[0]]

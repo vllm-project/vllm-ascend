@@ -11,11 +11,14 @@ metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 Draft configuration and quantization metadata use upstream normalization.
 """
 
+from contextlib import contextmanager
 from copy import copy
 
+import torch
 import torch.nn.functional as F
 from torch import nn
 from vllm.config import set_current_vllm_config
+from vllm.distributed import get_tp_group
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear, LinearBase
 from vllm.model_executor.models.qwen3_dflash import (
@@ -27,6 +30,8 @@ from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
 
+from vllm_ascend.models.minimax_m3.dspark_kv import build_dspark_kv, can_build_dspark_kv, try_store_dspark_kv
+from vllm_ascend.models.minimax_m3.dspark_pp import PREFILL_ROWS, project_local_rows, use_token_parallel_fc
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
 from vllm_ascend.utils import maybe_trans_nz
@@ -181,8 +186,13 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         config = self.config
-        if self.use_aux_hidden_state:
-            # Keep DFlash's input width and checkpoint prefix, but shard the FC output across TP.
+        self.token_parallel_fc = self.use_aux_hidden_state and use_token_parallel_fc(kwargs["vllm_config"])
+        self._can_build_dspark_kv = self.token_parallel_fc and can_build_dspark_kv(kwargs["vllm_config"])
+        self._dspark_kv = None
+        self._full_pp_prefill = False
+        if self.use_aux_hidden_state and not self.token_parallel_fc:
+            # Different token rows require DFlash's replicated BF16 projection.
+            # Keep the column-parallel projection for all other configurations.
             self.fc: LinearBase = ColumnParallelLinear(
                 self.fc.input_size,
                 self.fc.output_size,
@@ -206,9 +216,11 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         # Native MXFP8 projections retain their packed weights and scales.
         if self.quant_config is None:
             super()._build_fused_kv_buffers()
+        else:
+            self._dspark_kv = build_dspark_kv(self)
 
     def context_kv_modules(self) -> list[nn.Module]:
-        # The quantized writer reads packed per-layer weights without fused buffers.
+        # Keep the per-layer projections for tails and unsupported KV layouts.
         if self.quant_config is not None:
             return [self]
         return super().context_kv_modules()
@@ -218,6 +230,12 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         # returned output. This remains correct for out-of-place NPU RoPE.
         length = context_states.shape[0]
         normalized = self.hidden_norm(context_states)
+        if (
+            length == PREFILL_ROWS
+            and self._full_pp_prefill
+            and try_store_dspark_kv(self, normalized, context_positions, context_slot_mapping, is_full_batch=True)
+        ):
+            return
         if self.quant_config is None:
             if not hasattr(self, "_num_attn_layers"):
                 self._build_fused_kv_buffers()
@@ -262,6 +280,32 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         weight = self.model.markov_head.markov_w2.weight
         weight.data = maybe_trans_nz(weight.data)
 
+    @contextmanager
+    def project_sharded_context(self, input_batch, last_hidden_states, parts):
+        """Stage a full projection and scope KV fusion to the same proposal."""
+        if input_batch.num_tokens != PREFILL_ROWS or input_batch.num_tokens_after_padding != PREFILL_ROWS:
+            raise ValueError("DSpark shards require an unpadded prefill batch")
+        tp = get_tp_group()
+        fc = self.model.fc
+        if (
+            not self.model.token_parallel_fc
+            or fc.weight.dtype != torch.bfloat16
+            or fc.weight.shape != (fc.output_size, fc.input_size)
+        ):
+            # An unexpected weight layout still needs matching rows on all ranks.
+            full = [tp.all_gather(part, dim=0) for part in parts[:2]] + parts[2:]
+            yield last_hidden_states, full
+            return
+        projected = project_local_rows(self.combine_hidden_states, parts, tp)
+        self.model._full_pp_prefill = True
+        try:
+            # With no remaining taps DFlash stages the projection directly.
+            yield projected, None
+        finally:
+            self.model._full_pp_prefill = False
+
     def load_weights(self, weights):
+        if hasattr(self, "model"):
+            self.model._dspark_kv = None
         normalized = iter_draft_weights(weights, self.config.to_dict())
         return super().load_weights(normalized)

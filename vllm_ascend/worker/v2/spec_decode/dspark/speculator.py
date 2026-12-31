@@ -16,6 +16,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from typing import Any, cast
 
 import numpy as np
@@ -365,22 +366,34 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             # The runner still masks drafts using the local K.
             num_speculative_tokens = None
         self.draft_graph_replay_metadata = None
-        return super().propose(
-            input_batch,
-            attn_metadata,
-            slot_mappings,
-            last_hidden_states,
-            aux_hidden_states,
-            num_sampled,
-            num_rejected,
-            last_sampled,
-            next_prefill_tokens,
-            temperature,
-            seeds,
-            sync_state,
-            dummy_run,
-            skip_attn_for_dummy_run,
-            mm_inputs,
-            is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
-        )
+        # The parent concatenates taps before calling combine_hidden_states.
+        # Resolve mixed local/global row counts before either context path.
+        context = nullcontext((last_hidden_states, aux_hidden_states))
+        if (
+            not dummy_run
+            and not is_profile
+            and aux_hidden_states
+            and aux_hidden_states[0].shape[0] != aux_hidden_states[-1].shape[0]
+            and hasattr(self.model, "project_sharded_context")
+        ):
+            context = self.model.project_sharded_context(input_batch, last_hidden_states, aux_hidden_states)
+        with context as (hidden, aux):
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                hidden,
+                aux,
+                num_sampled,
+                num_rejected,
+                last_sampled,
+                next_prefill_tokens,
+                temperature,
+                seeds,
+                sync_state,
+                dummy_run,
+                skip_attn_for_dummy_run,
+                mm_inputs,
+                is_profile=is_profile,
+                num_speculative_tokens=num_speculative_tokens,
+            )

@@ -395,6 +395,15 @@ class NPUModelRunner(GPUModelRunner):
                     self._shared_engram_shutdown_pending = pending
                     raise
             self.pd_dspark_aux_layer_ids = aux_layers
+            # A connector that reads auxiliary tensors inside execute_model
+            # requires the ordinary full-width inputs before the step returns.
+            if not aux_layers and getattr(self, "pp_handler", None) is not None and self.use_aux_hidden_state_outputs:
+                from vllm.model_executor.models.interfaces import get_eagle_decoder
+
+                decoder = get_eagle_decoder(self.get_model())
+                factory = getattr(decoder, "make_pp_step_transport", None)
+                if factory is not None:
+                    self.pp_step_transport = factory(self.vllm_config)
         finally:
             # Join even when weight loading fails: these threads touch the NPU
             # device and must not outlive this call. Joining here is also before
