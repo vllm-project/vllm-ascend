@@ -212,7 +212,7 @@ def test_megamhc_unavailable_when_package_lacks_kernel(clear_deepgemm_cache, a5_
 def test_resolve_mega_mhc_backend_by_moe_backend(clear_deepgemm_cache, a5_npu, deepep, has_fi, has_dg, expected):
     with (
         patch.object(adapter, "is_deepep_mega_moe_requested", return_value=deepep),
-        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=has_fi),
+        patch.object(adapter, "_get_flashinfer_mega_mhc", return_value=MagicMock() if has_fi else None),
         patch.object(adapter, "supports_deepgemm_mega_mhc", return_value=has_dg),
     ):
         assert adapter.resolve_mega_mhc_backend() == expected
@@ -228,7 +228,7 @@ def test_resolve_mega_mhc_flashinfer_checks_a5_capability(clear_deepgemm_cache, 
     with (
         patch.object(adapter, "get_current_hardware_profile", return_value=profile),
         patch.object(adapter, "is_deepep_mega_moe_requested", return_value=True),
-        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=True) as has_fi,
+        patch.object(adapter, "_get_flashinfer_mega_mhc", return_value=MagicMock()) as get_fi,
         patch.object(adapter, "supports_deepgemm_mega_mhc") as has_dg,
     ):
         expected = "flashinfer" if supports_mhc_cap else None
@@ -236,16 +236,16 @@ def test_resolve_mega_mhc_flashinfer_checks_a5_capability(clear_deepgemm_cache, 
     profile.supports.assert_called_once_with(adapter.HardwareCapability.DEEPGEMM_MEGA_MHC)
     has_dg.assert_not_called()
     if supports_mhc_cap:
-        has_fi.assert_called_once_with()
+        get_fi.assert_called_once_with()
     else:
-        has_fi.assert_not_called()
+        get_fi.assert_not_called()
 
 
 def test_resolve_mega_mhc_backend_tracks_deepep_config_changes(clear_deepgemm_cache, a5_npu):
     requested = [False]
     with (
         patch.object(adapter, "is_deepep_mega_moe_requested", side_effect=lambda: requested[0]),
-        patch.object(adapter, "has_flashinfer_mega_mhc", return_value=True),
+        patch.object(adapter, "_get_flashinfer_mega_mhc", return_value=MagicMock()),
         patch.object(adapter, "supports_deepgemm_mega_mhc", return_value=True),
     ):
         assert adapter.resolve_mega_mhc_backend() == "deepgemm"
@@ -258,7 +258,7 @@ def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache
         patch.object(adapter, "find_spec", return_value=None) as find_spec,
         patch.object(adapter, "import_module") as load,
     ):
-        assert adapter.has_flashinfer_mega_mhc() is False
+        assert adapter._get_flashinfer_mega_mhc() is None
         with pytest.raises(RuntimeError, match="flashinfer.deepseek_v4_1.mega_mhc"):
             adapter.load_flashinfer_mega_mhc()
     find_spec.assert_called_once_with("flashinfer")
@@ -273,12 +273,12 @@ def test_flashinfer_probe_skips_import_when_package_missing(clear_deepgemm_cache
         {"return_value": ModuleType("flashinfer.deepseek_v4_1")},
     ],
 )
-def test_flashinfer_probe_returns_false_when_kernel_unavailable(clear_deepgemm_cache, import_kwargs):
+def test_flashinfer_probe_returns_none_when_kernel_unavailable(clear_deepgemm_cache, import_kwargs):
     with (
         patch.object(adapter, "find_spec", return_value=object()),
         patch.object(adapter, "import_module", **import_kwargs) as load,
     ):
-        assert adapter.has_flashinfer_mega_mhc() is False
+        assert adapter._get_flashinfer_mega_mhc() is None
     load.assert_called_once_with("flashinfer.deepseek_v4_1")
 
 
@@ -362,3 +362,23 @@ def test_non_flashinfer_path_keeps_deepgemm_pod_and_gemm_alignment():
         adapter.mega_mhc_into(*args, out_fp8=fp8, out_gemm_scale=gemm_scale, out_fp4=packed, out_fp4_scale=scales)
     fi_load.assert_not_called()
     assert pod.return_value.mega_mhc.call_args.kwargs["y_fp4"] is packed
+
+
+@pytest.mark.parametrize("use_fi", [False, True], ids=["deepgemm", "flashinfer"])
+def test_mega_mhc_qkv_resolves_backend_once(use_fi):
+    args = inputs("cpu", tokens=5, hidden=2048)
+    op = MagicMock()
+    dependency = MagicMock()
+    with (
+        patch.object(adapter, "use_flashinfer_mega_mhc", return_value=use_fi) as resolve,
+        patch.object(adapter, "load_flashinfer_mega_mhc", return_value=op),
+        patch.object(adapter, "load_deepgemm", return_value=dependency),
+    ):
+        adapter.mega_mhc_qkv(*args)
+    resolve.assert_called_once_with()
+    if use_fi:
+        op.assert_called_once()
+        dependency.mega_mhc.assert_not_called()
+    else:
+        dependency.mega_mhc.assert_called_once()
+        op.assert_not_called()

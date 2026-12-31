@@ -32,10 +32,6 @@ def _get_flashinfer_mega_mhc() -> Callable | None:
     return mega_mhc_op if callable(mega_mhc_op) else None
 
 
-def has_flashinfer_mega_mhc() -> bool:
-    return _get_flashinfer_mega_mhc() is not None
-
-
 def load_flashinfer_mega_mhc() -> Callable:
     mega_mhc_op = _get_flashinfer_mega_mhc()
     if mega_mhc_op is None:
@@ -48,7 +44,7 @@ def _resolve_mega_mhc_backend(prefer_flashinfer: bool) -> Literal["flashinfer", 
     if prefer_flashinfer:
         if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
             return None
-        return "flashinfer" if has_flashinfer_mega_mhc() else None
+        return "flashinfer" if _get_flashinfer_mega_mhc() is not None else None
     return "deepgemm" if supports_deepgemm_mega_mhc() else None
 
 
@@ -82,6 +78,7 @@ def _build_flashinfer_outputs(
 ) -> tuple[torch.Tensor, ...]:
     rows, hidden = x.shape
     if out_fp8 is None:
+        # FlashInfer requires a 7- or 9-tuple out buffer even when y_fp8=False.
         out_fp8 = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
         out_scale = torch.empty((rows, hidden // 64), dtype=torch.int16, device=x.device)
     elif out_gemm_scale is not None:
@@ -147,6 +144,7 @@ def mega_mhc_into(
     out_gemm_scale: torch.Tensor | None = None,
     out_fp4: torch.Tensor | None = None,
     out_fp4_scale: torch.Tensor | None = None,
+    use_flashinfer: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Write optional MXFP8 and MXFP4 activations into the caller's buffers.
 
@@ -168,7 +166,9 @@ def mega_mhc_into(
         raise ValueError("MegaMHC FP4 output requires both activation and scale destinations")
     base_outputs = _new_outputs(residual, x, post, comb, pre)
     new_residual, y, new_post, new_comb, new_pre = base_outputs
-    if use_flashinfer_mega_mhc():
+    if use_flashinfer is None:
+        use_flashinfer = use_flashinfer_mega_mhc()
+    if use_flashinfer:
         outputs = _build_flashinfer_outputs(x, base_outputs, out_fp8, out_scale, out_gemm_scale, out_fp4, out_fp4_scale)
         load_flashinfer_mega_mhc()(
             x.contiguous(),
@@ -255,7 +255,8 @@ def mega_mhc_qkv(
     hc_eps: float,
     iterations: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    activation, gemm_scale = _new_qkv_inputs(x)
+    use_flashinfer = use_flashinfer_mega_mhc()
+    activation, gemm_scale = _new_qkv_inputs(x, use_flashinfer=use_flashinfer)
     outputs = mega_mhc_into(
         x,
         residual,
@@ -271,6 +272,7 @@ def mega_mhc_qkv(
         iterations,
         out_fp8=activation,
         out_gemm_scale=gemm_scale,
+        use_flashinfer=use_flashinfer,
     )
     return (*outputs, activation, gemm_scale)
 
@@ -280,10 +282,12 @@ def _fake_mega_mhc_qkv(x, residual, pre, post, comb, projection, scale, base, ga
     return (*_new_outputs(residual, x, post, comb, pre), *_new_qkv_inputs(x))
 
 
-def _new_qkv_inputs(x):
+def _new_qkv_inputs(x: torch.Tensor, *, use_flashinfer: bool | None = None):
     rows, hidden = x.shape
     activation = torch.empty_like(x, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
-    if use_flashinfer_mega_mhc():
+    if use_flashinfer is None:
+        use_flashinfer = use_flashinfer_mega_mhc()
+    if use_flashinfer:
         padded = round_up(rows, 4)
         storage = torch.empty((padded, hidden // 64), dtype=torch.int16, device=x.device)
         return activation, storage.as_strided((rows, hidden // 64), (1, padded))
