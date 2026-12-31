@@ -1676,7 +1676,12 @@ def test_shared_int8_down_submission_and_gate_order(monkeypatch, case):
     shared.swiglu_beta = 0.0
     device = AscendDeviceType.A2 if case == "other_arch" else AscendDeviceType.A3
     comm = {"mc2": MoECommType.MC2, "allgather": MoECommType.ALLGATHER}.get(case, MoECommType.ALLTOALL)
-    stream = MagicMock()
+    current_stream = MagicMock()
+    shared_stream = MagicMock()
+
+    def switch_stream(stream, enabled):
+        return patch.object(torch.npu, "current_stream", return_value=stream) if enabled else nullcontext()
+
     matmul = MagicMock(side_effect=[torch.zeros(2, 4, dtype=torch.int32), down])
     inputs = (torch.ones(2, 2, dtype=torch.int8), torch.ones(2))
     activation = MagicMock(return_value=inputs)
@@ -1684,9 +1689,9 @@ def test_shared_int8_down_submission_and_gate_order(monkeypatch, case):
         shared_experts_module, "_EXTRA_CTX", SimpleNamespace(moe_comm_type=comm, capturing=case == "capture")
     )
     monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
-    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: stream)
-    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", lambda *a, **kw: nullcontext())
-    monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: stream)
+    monkeypatch.setattr(shared_experts_module, "shared_experts_calculation_stream", lambda: shared_stream)
+    monkeypatch.setattr(shared_experts_module, "npu_stream_switch", switch_stream)
+    monkeypatch.setattr(shared_experts_module.torch.npu, "current_stream", lambda: current_stream)
     monkeypatch.setattr(shared_experts_module.torch_npu, "npu_quant_matmul", matmul, raising=False)
     monkeypatch.setattr(
         shared_experts_module.torch.ops, "_C_ascend", SimpleNamespace(npu_dequant_swiglu_quant=activation)
@@ -1704,19 +1709,26 @@ def test_shared_int8_down_submission_and_gate_order(monkeypatch, case):
         shared._megamoe_shared_weights_disposed = False
         shared.weights_replicated = True
         shared.moe_config.is_sequence_parallel = False
-        gather = MagicMock(side_effect=lambda y, dim: torch.cat([y, y], dim=dim))
-        shared.moe_config.tp_group.all_gather = gather
+
+        def gather(y, dim):
+            # The consumer must join the shared stream before reading its output.
+            current_stream.wait_stream.assert_called_once_with(shared_stream)
+            return torch.cat([y, y], dim=dim)
+
+        shared.moe_config.tp_group.all_gather = MagicMock(side_effect=gather)
         out = shared.forward(PreparedSharedExpertInput(x), milestones, submitted_gate_up=submitted)
-        stream.wait_stream.assert_called_once_with(stream)
-        gather.assert_called_once()
+        current_stream.wait_stream.assert_called_once_with(shared_stream)
+        shared.moe_config.tp_group.all_gather.assert_called_once()
         expected_output = torch.cat([down, down[:1]]) * 0.5
     else:
-        out = shared._finish_shared_mlp(submitted, milestones)
+        with switch_stream(shared_stream, enabled=shared.multistream_overlap):
+            out = shared._finish_shared_mlp(submitted, milestones)
         expected_output = down * 0.5
     expected = [] if case == "serial" else [call(ready)]
     if not early and case != "serial":
         expected.extend([call(milestones.shared_activation_overlap_start), call(milestones.routed_combine_start)])
-    assert stream.wait_event.call_args_list == expected
+    assert shared_stream.wait_event.call_args_list == expected
+    current_stream.wait_event.assert_not_called()
     assert matmul.call_count == 2
     activation.assert_called_once()
     gate.assert_called_once_with(x)
