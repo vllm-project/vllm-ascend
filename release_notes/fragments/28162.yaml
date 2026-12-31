@@ -1,0 +1,10 @@
+pr: 28162
+entries:
+  - category: bugfix
+    text: >-
+      Serving checkpoints with speculative decoding (MTP) no longer crashes at
+      draft model load on Ascend ModelSlim quantized models (e.g. Qwen4-35B-A3B
+      w4a8): the draft layers now resolve their quantized weight schemes and
+      the draft checkpoint quantization is auto-detected instead of silently
+      falling back to bf16 and failing on missing tensors such as
+      "mtp.layers.*.w2_scale_bias".

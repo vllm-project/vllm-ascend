@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from vllm.config import KVTransferConfig
 
@@ -201,6 +201,95 @@ class TestMaybeAutoDetectQuantization(TestBase):
         vllm_config = self._make_vllm_config(model_path="org/model-name", revision="v1.0", quantization=None)
         maybe_auto_detect_quantization(vllm_config)
         mock_detect.assert_called_once_with("org/model-name", revision="v1.0")
+
+    # ------------------------------------------------------------------
+    # Speculative draft model auto-detection
+    # ------------------------------------------------------------------
+
+    def _make_vllm_config_with_draft(self, model_path, draft_model, draft_quant=None, draft_revision=None, **kwargs):
+        vllm_config = self._make_vllm_config(model_path=model_path, **kwargs)
+        vllm_config.speculative_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                model=draft_model, revision=draft_revision, quantization=draft_quant
+            )
+        )
+        return vllm_config
+
+    @patch("vllm.config.VllmConfig._get_quantization_config", return_value=MagicMock())
+    @patch("vllm_ascend.quantization.utils.detect_quantization_method", return_value=ASCEND_QUANTIZATION_METHOD)
+    def test_auto_detects_quantization_for_colocated_draft(self, mock_detect, mock_get_quant_config):
+        """A quantized draft co-located in the target checkpoint (e.g.
+        ModelSlim MTP layers) must pick up the same quantization signature,
+        since its ModelConfig is built before the target auto-detection runs."""
+        vllm_config = self._make_vllm_config_with_draft(
+            "/fake/mtp_ckpt", draft_model="/fake/mtp_ckpt", quantization=None
+        )
+
+        maybe_auto_detect_quantization(vllm_config)
+
+        draft = vllm_config.speculative_config.draft_model_config
+        self.assertEqual(draft.quantization, ASCEND_QUANTIZATION_METHOD)
+        self.assertEqual(mock_detect.call_count, 2)
+        self.assertEqual(mock_detect.call_args_list[1], call("/fake/mtp_ckpt", revision=None))
+
+    @patch("vllm.config.VllmConfig._get_quantization_config", return_value=MagicMock())
+    @patch("vllm_ascend.quantization.utils.detect_quantization_method")
+    def test_unquantized_separate_draft_stays_none(self, mock_detect, mock_get_quant_config):
+        """A separate unquantized draft (e.g. a bf16 EAGLE head) resolves to
+        None and must stay unquantized."""
+        mock_detect.side_effect = (
+            lambda model, revision=None: None if model == "/fake/eagle_head" else ASCEND_QUANTIZATION_METHOD
+        )
+        vllm_config = self._make_vllm_config_with_draft(
+            "/fake/quant_model", draft_model="/fake/eagle_head", quantization=None
+        )
+
+        maybe_auto_detect_quantization(vllm_config)
+
+        draft = vllm_config.speculative_config.draft_model_config
+        self.assertIsNone(draft.quantization)
+
+    @patch("vllm.config.VllmConfig._get_quantization_config", return_value=MagicMock())
+    @patch("vllm_ascend.quantization.utils.detect_quantization_method", return_value=ASCEND_QUANTIZATION_METHOD)
+    def test_draft_with_existing_quantization_is_not_rechecked(self, mock_detect, mock_get_quant_config):
+        """A draft that already carries a quantization (inherited from an
+        explicit --quantization at construction time) is left untouched."""
+        vllm_config = self._make_vllm_config_with_draft(
+            "/fake/quant_model",
+            draft_model="/fake/mtp_ckpt",
+            draft_quant=ASCEND_QUANTIZATION_METHOD,
+            quantization=None,
+        )
+
+        maybe_auto_detect_quantization(vllm_config)
+
+        self.assertEqual(mock_detect.call_count, 1)
+        self.assertEqual(vllm_config.speculative_config.draft_model_config.quantization, ASCEND_QUANTIZATION_METHOD)
+
+    @patch("vllm_ascend.quantization.utils.detect_quantization_method", return_value=ASCEND_QUANTIZATION_METHOD)
+    def test_user_specified_quantization_skips_draft_detection(self, mock_detect):
+        """With an explicit --quantization the draft inherits the target
+        method at construction time, so the draft block is not reached."""
+        vllm_config = self._make_vllm_config_with_draft(
+            "/fake/quant_model", draft_model="/fake/mtp_ckpt", quantization=ASCEND_QUANTIZATION_METHOD
+        )
+
+        maybe_auto_detect_quantization(vllm_config)
+
+        self.assertEqual(mock_detect.call_count, 1)
+        self.assertIsNone(vllm_config.speculative_config.draft_model_config.quantization)
+
+    @patch("vllm.config.VllmConfig._get_quantization_config", return_value=MagicMock())
+    @patch("vllm_ascend.quantization.utils.detect_quantization_method", return_value=ASCEND_QUANTIZATION_METHOD)
+    def test_missing_speculative_config_is_tolerated(self, mock_detect, mock_get_quant_config):
+        """Without speculative decoding the draft block must be a no-op."""
+        vllm_config = self._make_vllm_config(model_path="/fake/quant_model", quantization=None)
+        vllm_config.speculative_config = None
+
+        maybe_auto_detect_quantization(vllm_config)
+
+        self.assertEqual(vllm_config.model_config.quantization, ASCEND_QUANTIZATION_METHOD)
+        self.assertEqual(mock_detect.call_count, 1)
 
 
 class TestEnableFaQuant(TestBase):
