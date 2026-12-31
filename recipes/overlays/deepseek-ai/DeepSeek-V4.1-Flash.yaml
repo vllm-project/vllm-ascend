@@ -453,7 +453,7 @@ presets:
     label: 2 nodes PD 1024K
     hardware: ascend_910b
     description: >-
-      Prefill: 1 node, topo DP4 × TP1 × PCP2; Decode: 1 node, topo DP8 × TP1. 910B (8 NPUs per node, 64 GB
+      Prefill: 1 host, topo TP1 × DP4 × PCP2; Decode: 1 host, topo TP1 × DP8. 910B (8 NPUs per node, 64 GB
       each). Speculative decoding uses DSpark with 5 draft tokens.
     strategy: pd_cluster
     variants: [ascend_w4a8, ascend_w4a8_1214]
@@ -475,7 +475,7 @@ presets:
       label: vLLM Ascend DeepSeek-V4.1-Flash tutorial
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html
       key: dsv41-a2-w4a8-pd
-      revision: &a2_pd_revision 7f5b4a635ff1245b7dd617a7a9ba384637b8232c
+      revision: 2f9d548827d7a291cdd5cc8d71d333e57f8f25ca
     # Both roles pull KV from their peer with MooncakeConnectorV2 in batch
     # mode; KV ports are the validated 30000/30100. The edit targets the
     # catalog connector by name so a composed KV-offload tier stays intact
@@ -491,7 +491,7 @@ presets:
     remove_env: [PYTHONUNBUFFERED, VLLM_DEEP_GEMM_WARMUP]
     # HCCL_OP_EXPANSION_MODE stays role-specific: only Decode sets AIV. Left
     # unset, Decode would select the default AI_CPU expansion, which can stall
-    # its DP AllGather, while Prefill is validated without it.
+    # its DP AllGather, while the tutorial leaves it unset on Prefill.
     # The renderer omits PP1 by default. Mirror the A2 launcher templates in #26051.
     # Utilization 0.96 and the automatic KV sizing match the A2 1M examples in
     # the tutorial; the explicit KV budget now applies only to the Memcache
@@ -502,15 +502,15 @@ presets:
 
       ## Deployment
 
-      P0 serves HTTP on 7100–7101. D0 serves HTTP on 7100–7107. No rank is headless. Check `/health` on every
-      listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before
+      P0 serves HTTP on ports 7100–7103. D0 serves HTTP on ports 7100–7107. No rank is headless. Wait for /health
+      to succeed on all 12 endpoints before starting the proxy. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before
       starting the Ascend proxy on `2999`.
 
       This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs four DP ranks with TP1 and PCP2 (DP4/TP1/PCP2), so each DP rank uses two logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server.
 
       ## Config rationale
 
-      Prefill: 1 node, topo DP4 × TP1 × PCP2; Decode: 1 node, topo DP8 × TP1. The proxy routes requests across
+      Prefill: 1 host (P0), topo TP1 × DP4 × PCP2; Decode: 1 host (D0), topo TP1 × DP8. The proxy routes requests across
       the HTTP endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context
       at 1048576 tokens. `--speculative-config` selects dspark with 5 draft tokens.
     roles:
@@ -518,7 +518,7 @@ presets:
         nodes: 1
         parallelism: dep
         # Native PCP: the renderer emits TP1 x PCP2 with four external-LB ranks
-        # per node, i.e. the validated DP4 x TP1 x PCP2 prefill lane.
+        # per node, matching the documented DP4 x TP1 x PCP2 prefill layout.
         data_parallel_lb: external
         tp: 1
         pcp: 2
@@ -540,7 +540,7 @@ presets:
           - '--swa-bounded-replay'
           - '--enable-prefix-caching'
           - '--additional-config'
-          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
+          - '{"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
         env:
           HCCL_BUFFSIZE: '128'
           HCCL_IF_IP: $PREFILL_NODE_1
@@ -577,7 +577,7 @@ presets:
           - '--enable-prefix-caching'
           - '--no-swa-bounded-replay'
           - '--additional-config'
-          - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_flashcomm1":false,"enable_cpu_binding":true,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
+          - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
         env:
           HCCL_BUFFSIZE: '1024'
           HCCL_OP_EXPANSION_MODE: AIV
@@ -1883,9 +1883,9 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.3 · A2 Memcache
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool
-      revision: *a2_pd_revision
+      revision: 7f5b4a635ff1245b7dd617a7a9ba384637b8232c
     description: >-
-      Prefill: 1 node, topo DP2 × TP1 × PCP4; Decode: 1 node, topo DP8 × TP1. 910B (8 NPUs per node, 64 GB
+      Prefill: 1 host, topo TP1 × DP4 × PCP2; Decode: 1 host, topo TP1 × DP8. 910B (8 NPUs per node, 64 GB
       each). Speculative decoding uses DSpark with 5 draft tokens. Memcache with DRAM or DRAM plus SSD.
     select: *dsv41_memcache_selection
     remove_env: [PYTHONUNBUFFERED]
@@ -2004,7 +2004,6 @@ presets:
       GLOO_SOCKET_IFNAME: ${NIC_NAME}
       TP_SOCKET_IFNAME: ${NIC_NAME}
       HCCL_SOCKET_IFNAME: ${NIC_NAME}
-      HCCL_OP_EXPANSION_MODE: AIV
       PYTHONHASHSEED: '0'
       MMC_LOCAL_CONFIG_PATH: ${MEMCACHE_CONFIG_DIR}/mmc-local.conf
       LD_LIBRARY_PATH: '$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:/usr/local/lib/'
@@ -2014,36 +2013,35 @@ presets:
       - --data-parallel-rpc-port
       - '12321'
       - --gpu-memory-utilization
-      - '0.97'
+      - '0.96'
     roles:
       prefill:
         nodes: 1
         parallelism: dep
         tp: 1
         pp: 1
-        pcp: 4
+        pcp: 2
         rank_arg: start_rank
         processes:
           - id: p0
             host: p
             devices: [0, 1, 2, 3, 4, 5, 6, 7]
             dp_start: 0
-            local_dp: 2
+            local_dp: 4
             http_port: 7100
-            http_ports: [7100, 7101]
+            http_ports: [7100, 7101, 7102, 7103]
         env:
-          HCCL_BUFFSIZE: '1024'
+          HCCL_BUFFSIZE: '128'
         args:
           - --max-num-batched-tokens
           - '4096'
           - --max-num-seqs
           - '16'
-          - --kv-cache-memory-bytes
-          - '4900000000'
+          - --enforce-eager
           - --swa-bounded-replay
           - --enable-prefix-caching
           - --additional-config
-          - '{"enable_cpu_binding":true,"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
+          - '{"enable_flashcomm1":false,"enable_fused_mc2":0,"enable_shared_expert_dp":true}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":"30000","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_producer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"0","use_layerwise":false}}]}}'
       decode:
@@ -2062,7 +2060,8 @@ presets:
             http_port: 7100
             http_ports: [7100, 7101, 7102, 7103, 7104, 7105, 7106, 7107]
         env:
-          HCCL_BUFFSIZE: '1800'
+          HCCL_BUFFSIZE: '1024'
+          HCCL_OP_EXPANSION_MODE: AIV
         args:
           - --prefill-context-parallel-size
           - '1'
@@ -2070,14 +2069,12 @@ presets:
           - '512'
           - --max-num-seqs
           - '72'
-          - --kv-cache-memory-bytes
-          - '4600000000'
-          - --no-enable-prefix-caching
+          - --enable-prefix-caching
           - --no-swa-bounded-replay
           - --compilation-config
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - --additional-config
-          - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
+          - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false},"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"recompute_scheduler_enable":true}'
           - --kv-transfer-config
           - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":"30100","kv_connector_extra_config":{"pull_transfer_mode":"batch"}},{"kv_connector":"AscendStoreConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"backend":"memcache","lookup_rpc_port":"1","save_decode_cache":true,"use_layerwise":false}}]}}'
     runbook: |
@@ -2100,15 +2097,15 @@ presets:
       store `:6000`). Before starting Prefill, confirm that MetaService, ConfigStore and the metrics
       endpoint on P0 are listening on ports 5000, 6000 and 8000 respectively.
 
-      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs two DP ranks with TP1 and PCP4 (DP2/TP1/PCP4), so each DP rank uses four logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
+      This example uses two Atlas 800I A2 servers: one Prefill server and one Decode server. The Prefill role runs four DP ranks with TP1 and PCP2 (DP4/TP1/PCP2), so each DP rank uses two logical devices. The Decode role runs eight DP ranks with TP1 (DP8/TP1), so each DP rank uses one logical device. Both layouts consume all 8 logical devices on their server. Mooncake transfers KV cache from the Prefill engines to the Decode engines. Each DP rank exposes its own API port.
 
-      P0 serves HTTP on 7100–7101. D0 serves HTTP on 7100–7107. No rank is headless. Check `/health` on every
-      listed endpoint. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before
+      P0 serves HTTP on ports 7100–7103. D0 serves HTTP on ports 7100–7107. No rank is headless. Wait for /health
+      to succeed on all 12 endpoints before starting the proxy. In the proxy shell, run `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY` before
       starting the Ascend proxy on `2999`.
 
       ## Config rationale
 
-      Prefill: 1 node, topo DP2 × TP1 × PCP4; Decode: 1 node, topo DP8 × TP1. The proxy routes requests across
+      Prefill: 1 host (P0), topo TP1 × DP4 × PCP2; Decode: 1 host (D0), topo TP1 × DP8. The proxy routes requests across
       the HTTP endpoints while Mooncake transfers KV blocks between roles. `--max-model-len` caps the context
       at 1048576 tokens. `--speculative-config` selects dspark with 5 draft tokens.
       `kv_offload=ascend_store_memcache` lets Prefill reuse cached prefixes across requests. SSD adds capacity
