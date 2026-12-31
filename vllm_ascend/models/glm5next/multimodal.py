@@ -760,7 +760,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if video_fps is None or not np.isfinite(video_fps) or video_fps <= 0:
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
-        if not metadata.get("do_sample_frames", True):
+        if not metadata.get("do_sample_frames", video_kwargs.get("do_sample_frames", True)):
             indices = metadata.get("frames_indices")
             if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
