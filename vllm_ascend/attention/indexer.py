@@ -58,6 +58,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.ops.quant_lightning_indexer import QuantLightningIndexerPrefill
 from vllm_ascend.ops.rotary_embedding import apply_indexer_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -331,6 +332,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         scale_shape = (*prefix, spec.scale_dim // 2, 2) if spec.cache_sparse_li_c4 else (*prefix, spec.scale_dim)
         return (key_shape, scale_shape), (spec.dtype, spec.scale_dtype)
 
+    _prefill_qli: QuantLightningIndexerPrefill | None = None
+
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
     # fills them. A class-level ``= None`` default would shadow the registered
@@ -408,7 +411,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_config = get_current_vllm_config()
         self.enable_sparse_li_c8, self.enable_sparse_li_c4 = self._resolve_cache_quantization(vllm_config)
         if self.enable_sparse_li_c8:
-            self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
+            self.c8_k_cache_dtype: torch.dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
                 vllm_config.model_config,
             )
@@ -450,6 +453,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._local_topk = False
         # Keep the config reference so the indexer sees the interleave resolved by EngineCore.
         self._parallel_config = vllm_config.parallel_config
+        self._prefill_qli = QuantLightningIndexerPrefill.for_layer(self, model_type)
         if self._sharded_dcp:
             from vllm_ascend.attention.context_parallel.sharded_indexer import MAX_EXACT_FLOAT32_INTEGER
 
@@ -1312,7 +1316,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
-        return DeviceOperator.indexer_select_post_process(
+        select_topk = DeviceOperator.indexer_select_post_process
+        if self._prefill_qli is not None:
+            select_topk = self._prefill_qli.select(
+                indexer_metadata, kv_cache[INDEXER_K_CACHE_SLOT], kv_cache[INDEXER_SCALE_CACHE_SLOT]
+            )
+        return select_topk(
             q_li,
             q_li_scale,
             q_li_shape_ori,
