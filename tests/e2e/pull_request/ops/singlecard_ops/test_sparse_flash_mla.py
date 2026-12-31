@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,7 @@ from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.deepseek_v41.cache_config import DSV41_INT8_CACHE_DTYPE
-from vllm_ascend.utils import enable_custom_op
+from vllm_ascend.utils import bootstrap_custom_op_env, enable_custom_op
 
 PAGE, HEADS, DIM, WINDOW, TOPK = 128, 8, 512, 128, 512
 GROUP_SIZE = 64
@@ -103,6 +104,61 @@ def _page_view(data, stride_bytes):
 
 def _npu_indices(x):
     return x.to(torch.int32).npu()
+
+
+def test_first_sparse_flash_mla_plan_after_determinism_change():
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("Exercises the A2/A3 Sparse Flash MLA schedule")
+    bootstrap_custom_op_env()
+    import_module("vllm_ascend.vllm_ascend_C")
+
+    # Prepare all tensors first. An intervening NPU op could apply the new level
+    # before the metadata workspace query, hiding a stale first plan.
+    inputs = dict(
+        cu_seqlens_q=_npu_indices(torch.tensor([0, 1])),
+        seqused_ori_kv=_npu_indices(torch.tensor([4096])),
+        seqused_cmp_kv=_npu_indices(torch.tensor([1024])),
+        cmp_residual_kv=_npu_indices(torch.tensor([0])),
+        batch_size=1,
+        max_seqlen_q=1,
+        max_seqlen_ori_kv=4096,
+        max_seqlen_cmp_kv=1024,
+        cmp_topk=1024,
+        cmp_ratio=4,
+        ori_mask_mode=4,
+        cmp_mask_mode=3,
+        ori_win_left=WINDOW - 1,
+        ori_win_right=0,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+
+    def plan():
+        metadata = torch.ops._C_ascend.npu_sparse_flash_mla_metadata(16, 1, DIM, **inputs)
+        # Each FA core record starts with its enable flag. Unused fields may be unwritten.
+        record_size = 9
+        return metadata.cpu()[: 3 * record_size : record_size]
+
+    previous = torch.npu._get_deterministic_level()
+    try:
+        torch.npu.set_deterministic_level(0)
+        torch.ones(1, device="npu")
+        default = plan()
+        torch.npu.set_deterministic_level(3)
+        first = plan()
+        torch.ones(1, device="npu")
+        warmed = plan()
+        torch.npu.set_deterministic_level(0)
+        restored = plan()
+    finally:
+        torch.npu.set_deterministic_level(previous)
+        torch.ones(1, device="npu")
+
+    assert not torch.equal(default, warmed), "The input must distinguish the two schedules"
+    assert torch.equal(first, warmed)
+    assert torch.equal(restored, default)
 
 
 def _sample_indices(batch, q, length, ratio, generator):
