@@ -143,12 +143,6 @@ class ServeInstance:
     endpoint: str
     raw_trace_dir: str
     node_index: int = 0
-    endpoints: tuple[str, ...] = ()
-
-    @property
-    def control_endpoints(self) -> tuple[str, ...]:
-        """Return all HTTP endpoints controlled for this profiling target."""
-        return self.endpoints or (self.endpoint,)
 
     @classmethod
     def from_endpoint(
@@ -158,14 +152,13 @@ class ServeInstance:
         *,
         node_index: int = 0,
         root: Path | None = None,
-        endpoints: tuple[str, ...] = (),
     ) -> "ServeInstance":
         """Create an instance with a filesystem-safe raw trace directory."""
         import regex as re
 
         safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", name)
         artifact_root = profile_root() if root is None else root.resolve()
-        return cls(name, endpoint, str(artifact_root / "raw" / safe_name), node_index, tuple(endpoints))
+        return cls(name, endpoint, str(artifact_root / "raw" / safe_name), node_index)
 
 
 @dataclass(frozen=True)
@@ -177,15 +170,7 @@ class ServeManifest:
     def write(self, path: Path) -> None:
         """Write the versioned server inventory to ``path`` as JSON."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        serialized = []
-        for instance in self.instances:
-            item = asdict(instance)
-            if item["endpoints"]:
-                item["endpoints"] = list(item["endpoints"])
-            else:
-                item.pop("endpoints", None)
-            serialized.append(item)
-        path.write_text(json.dumps({"version": 1, "instances": serialized}, indent=2))
+        path.write_text(json.dumps({"version": 1, "instances": [asdict(i) for i in self.instances]}, indent=2))
 
     @classmethod
     def read(cls, path: Path) -> "ServeManifest":
@@ -193,13 +178,7 @@ class ServeManifest:
         data = json.loads(path.read_text())
         if data.get("version") != 1:
             raise ValueError(f"Unsupported serve manifest version: {data.get('version')!r}")
-        instances = []
-        for item in data["instances"]:
-            entry = dict(item)
-            if "endpoints" in entry:
-                entry["endpoints"] = tuple(entry["endpoints"])
-            instances.append(ServeInstance(**entry))
-        return cls(tuple(instances))
+        return cls(tuple(ServeInstance(**item) for item in data["instances"]))
 
 
 def profile_root() -> Path:
@@ -319,26 +298,20 @@ class ProfileController:
         self, operation: Callable[[str], None], targets: tuple[ServeInstance, ...]
     ) -> dict[str, str | None]:
         """Call an operation once per unique endpoint and map errors to targets."""
-        endpoints: dict[str, list[ServeInstance]] = {}
+        endpoints: dict[str, list[str]] = {}
         for target in targets:
-            for endpoint in target.control_endpoints:
-                endpoints.setdefault(endpoint, []).append(target)
-        errors_by_target: dict[str, list[str]] = {target.name: [] for target in targets}
+            endpoints.setdefault(target.endpoint, []).append(target.name)
         with ThreadPoolExecutor(max_workers=len(endpoints) or 1) as pool:
-            futures = {pool.submit(operation, endpoint): (endpoint, bound) for endpoint, bound in endpoints.items()}
+            futures = {pool.submit(operation, endpoint): names for endpoint, names in endpoints.items()}
+            errors_by_target = {}
             for future in as_completed(futures):
-                endpoint, bound = futures[future]
                 try:
                     future.result()
+                    error = None
                 except Exception as exc:
                     error = f"{type(exc).__name__}: {exc}"
-                    for target in bound:
-                        formatted = f"{endpoint}: {error}" if len(target.control_endpoints) > 1 else error
-                        errors_by_target[target.name].append(formatted)
-        return {
-            target.name: "; ".join(sorted(errors_by_target[target.name])) if errors_by_target[target.name] else None
-            for target in targets
-        }
+                errors_by_target.update(dict.fromkeys(futures[future], error))
+            return errors_by_target
 
     def _run_profile_window(self) -> None:
         """Wait for the selected trigger, then capture a fixed-duration window."""

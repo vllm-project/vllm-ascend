@@ -32,7 +32,7 @@ from tests.e2e.common.multi_node.external_dp.runtime import (
     disaggregated_http_ranks,
     format_http_status,
     master_rank_health_url,
-    profile_instances_for_ranks,
+    profile_instance_for_rank,
     proxy_server_health_url,
     wait_master_rank_stopped,
     wait_ranks_ready,
@@ -421,7 +421,9 @@ async def run_external_dp() -> None:
         return
 
     if is_master and profile_spec.enabled:
-        ServeManifest(profile_instances_for_ranks(config, ranks)).write(profile_root() / "serve_manifest.json")
+        ServeManifest(tuple(profile_instance_for_rank(rank) for rank in ranks)).write(
+            profile_root() / "serve_manifest.json"
+        )
 
     kv_pool_manager = create_kv_pool_manager(
         config=config,

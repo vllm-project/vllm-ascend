@@ -830,11 +830,8 @@ main() {
     if [[ "${CONFIG_BASE_PATH:-}" == "${LOG_PREFIX}/recipe" ]]; then
         # Use the same Recipe launcher revision in both Pods, including reused images.
         echo "Multi-node launch path: Recipe (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
-        cp "$CONFIG_BASE_PATH"/external_dp/{external_dp_config,runtime,runner}.py \
+        cp "$CONFIG_BASE_PATH"/external_dp/{external_dp_config,runtime}.py \
             tests/e2e/common/multi_node/external_dp/
-        if [ -f "$CONFIG_BASE_PATH/profiling/capture.py" ] && [ -d tools/profiling ]; then
-            cp "$CONFIG_BASE_PATH/profiling/capture.py" tools/profiling/capture.py
-        fi
     else
         echo "Multi-node launch path: SIT (hardware=$BISECT_SOC, node=${LWS_WORKER_INDEX:-?}, config=${CONFIG_YAML_PATH:-})"
     fi

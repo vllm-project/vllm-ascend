@@ -396,40 +396,11 @@ def create_kv_pool_manager(
     raise TypeError(f"Unsupported KV pool config: {type(config.kv_pool).__name__}")
 
 
-def profile_instance_for_rank(
-    rank: RankInfo,
-    *,
-    endpoints: tuple[str, ...] = (),
-) -> ServeInstance:
+def profile_instance_for_rank(rank: RankInfo) -> ServeInstance:
     """Use the same target identity for server configuration and capture."""
     role = {"prefiller": "prefill", "decoder": "decode"}.get(rank.role, "unified")
-    prefix = role if role != "unified" else "dp"
-    name = f"{prefix}-node{rank.node_index}-dp{rank.dp_rank}"
-    return ServeInstance.from_endpoint(
-        name,
-        f"http://{rank.host}:{rank.port}",
-        node_index=rank.node_index,
-        endpoints=endpoints,
-    )
-
-
-def profile_instances_for_ranks(
-    config: ExternalDPConfig,
-    ranks: list[RankInfo],
-) -> tuple[ServeInstance, ...]:
-    """Build profiling manifest targets for HTTP ranks, deduplicating multi-port supervisors."""
-    http_ranks = [rank for rank in ranks if not rank.is_headless]
-    if not config.data_parallel_multi_port:
-        return tuple(profile_instance_for_rank(rank) for rank in http_ranks)
-    ranks_by_node: dict[int, list[RankInfo]] = {}
-    for rank in http_ranks:
-        ranks_by_node.setdefault(rank.node_index, []).append(rank)
-    instances: list[ServeInstance] = []
-    for node_ranks in ranks_by_node.values():
-        leader = node_ranks[0]
-        endpoints = tuple(f"http://{rank.host}:{rank.port}" for rank in node_ranks) if len(node_ranks) > 1 else ()
-        instances.append(profile_instance_for_rank(leader, endpoints=endpoints))
-    return tuple(instances)
+    name = f"{role}-{rank.dp_rank}" if role != "unified" else f"dp-{rank.dp_rank}"
+    return ServeInstance.from_endpoint(name, f"http://{rank.host}:{rank.port}", node_index=rank.node_index)
 
 
 class ServerCommandBuilder:
