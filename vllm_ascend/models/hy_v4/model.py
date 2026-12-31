@@ -8,18 +8,14 @@ from vllm.forward_context import get_forward_context
 from vllm.models.hy_v4.nvidia.attention import Indexer
 from vllm.models.hy_v4.nvidia.model import HYV4DecoderLayer, HYV4ForCausalLM, HYV4Model
 
-from vllm_ascend.attention.backend_selector import use_sparse_mla_selector
 from vllm_ascend.models.hy_v4.attention import (
     HYV4Backend,
     HYV4IndexerBackend,
-    dequantize_e4m3,
+    indexer_topk,
     quantize_e4m3,
-    read_context,
-    select_hyv4_backend,
+    use_hyv4_backend,
     write_rows,
 )
-
-_INDEXER_CHUNK_SIZE = 64
 
 
 class AscendHYV4Indexer(Indexer):
@@ -62,24 +58,8 @@ class AscendHYV4Indexer(Indexer):
         codes, scales = quantize_e4m3(k, indexer=True)
         cache = self.k_cache.kv_cache
         write_rows(cache, m.slot_mapping, torch.cat((codes, scales.contiguous().view(torch.uint8)), -1))
-        rows = read_context(cache, m)
-        keys = dequantize_e4m3(
-            rows[..., : self.head_dim], rows[..., self.head_dim :].contiguous().view(torch.float32)
-        ).bfloat16()
-        query = dequantize_e4m3(*quantize_e4m3(q, indexer=True)).bfloat16()
-        req = m.req_id_per_token.long()
-        length = m.seq_lens[req] - m.query_start_loc[req + 1] + torch.arange(count, device=q.device) + 1
-        columns = torch.arange(keys.size(1), device=q.device)
         out = self.topk_indices_buffer[:count]
-        out.fill_(-1)
-        width = min(keys.size(1), self.topk_tokens)
-        for start in range(0, count, _INDEXER_CHUNK_SIZE):
-            sl = slice(start, start + _INDEXER_CHUNK_SIZE)
-            scores = torch.bmm(query[sl], keys[req[sl]].transpose(1, 2))
-            scores = (scores.float().relu() * weights[sl, :, None]).sum(1)
-            scores.masked_fill_(columns >= length[sl, None], -torch.inf)
-            _, ids = scores.topk(width, dim=-1)
-            out[sl, :width] = ids.masked_fill(ids >= length[sl, None], -1).int()
+        indexer_topk(q, weights, cache, m, out)
         if m.shardq is not None:
             start = m.shardq.num_decode_tokens
             local = out.index_select(0, m.shardq.local_token_ids + start)
@@ -103,5 +83,5 @@ class AscendHYV4ForCausalLM(HYV4ForCausalLM):
     model_cls = AscendHYV4Model
 
     def __init__(self, *, vllm_config, prefix: str = ""):
-        with use_sparse_mla_selector(select_hyv4_backend):
+        with use_hyv4_backend(vllm_config.attention_config):
             super().__init__(vllm_config=vllm_config, prefix=prefix)

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
 from importlib import import_module, util
 from typing import TYPE_CHECKING
 
@@ -23,6 +21,7 @@ from vllm_ascend.models.config import _MINIMAX_M3_ARCHITECTURES
 
 if TYPE_CHECKING:
     from vllm.config import SpeculativeConfig, VllmConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
 
 _STEP3P5_ARCHITECTURES = frozenset(
@@ -413,28 +412,18 @@ def _validate_fa3_backend(key, _attn_selector_config):
     return True
 
 
-_sparse_mla_selector: ContextVar[Callable[[AttentionSelectorConfig], str | None] | None] = ContextVar(
-    "sparse_mla_selector", default=None
-)
+# Models register once at module import. A model load never changes another
+# model's selection: vLLM includes the requested backend in its cache key.
+_SPARSE_MLA_SELECTORS: dict[AttentionBackendEnum, Callable[[AttentionSelectorConfig], str | None]] = {}
 
 
-@contextmanager
-def use_sparse_mla_selector(selector: Callable[[AttentionSelectorConfig], str | None]) -> Iterator[None]:
-    """Scope a sparse MLA override to model construction, including nested loads."""
-    from vllm.v1.attention.selector import _cached_get_attn_backend
-
-    # TODO(vllm-project/vllm-ascend#26725): Remove both cache clears once vLLM's
-    # backend cache key distinguishes models that own their projections.
-    _cached_get_attn_backend.cache_clear()
-    token = _sparse_mla_selector.set(selector)
-    try:
-        yield
-    finally:
-        _sparse_mla_selector.reset(token)
-        _cached_get_attn_backend.cache_clear()
+def register_sparse_mla_selector(
+    backend: AttentionBackendEnum, selector: Callable[[AttentionSelectorConfig], str | None]
+) -> None:
+    _SPARSE_MLA_SELECTORS[backend] = selector
 
 
-def _select_attn_backend_cls(attn_selector_config) -> str:
+def _select_attn_backend_cls(attn_selector_config, selected_backend=None) -> str:
     use_compress = getattr(attn_selector_config, "use_compress", False)
     use_mla = attn_selector_config.use_mla
     use_sparse = attn_selector_config.use_sparse
@@ -482,8 +471,8 @@ def _select_attn_backend_cls(attn_selector_config) -> str:
             raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
         return pcp_backend
 
-    if backend_key == (True, True, False):
-        selector = _sparse_mla_selector.get()
+    if backend_key == (True, True, False) and selected_backend is not None:
+        selector = _SPARSE_MLA_SELECTORS.get(selected_backend)
         if selector is not None and (backend := selector(attn_selector_config)) is not None:
             return backend
 
