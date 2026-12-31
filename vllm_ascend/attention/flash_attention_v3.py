@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
+    get_blnhc_kv_cache_shapes,
     is_pcp_enabled,
     notify_kv_cache_written,
     split_decodes_and_prefills,
@@ -78,7 +79,8 @@ class AscendFlashAttentionBackend(AttentionBackend):
         layout: KVCacheLayout = KVCacheLayout.LBNHC,
         kernel_block_size: int | None = None,
     ) -> tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]:
-        """Describe FA3 K/V components using AscendAttentionBackend's dense layout."""
+        if layout is KVCacheLayout.BLNHC:
+            return get_blnhc_kv_cache_shapes(spec, num_blocks, kernel_block_size)
         return AscendAttentionBackend.get_runtime_shapes_and_dtypes(
             spec,
             num_blocks,
