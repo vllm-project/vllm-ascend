@@ -65,7 +65,7 @@ For two-host A3 W4A8C8 PD deployment, export `ASCEND_GLOBAL_RESOURCE_CONFIG` and
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_warning.inc.md" %}
 
-Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
+Select an image for your hardware and start a container on each node. Refer to [Using Docker](../../getting_started/installation.md#installation-ascend-docker-runtime) for details.
 
 For PD deployment, use the same vLLM Ascend release image and dependency versions on P and D.
 
@@ -177,7 +177,7 @@ If you want to deploy a multi-node service, set up the same environment on each 
 
 ### 4.2 Source Code Installation
 
-You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-existing-cann-install).
+You can also build and install `vllm-ascend` from source. Refer to [set up using Python](../../getting_started/installation.md#installation-software-environment).
 
 If you want to deploy a multi-node service, install the same version of vLLM and vLLM Ascend on each node.
 
@@ -753,7 +753,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
@@ -1330,7 +1330,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
@@ -1613,7 +1613,7 @@ python3 load_balance_proxy_server_example.py \
   --port 8000
 ```
 
-Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
 ```shell
 unset ftp_proxy
