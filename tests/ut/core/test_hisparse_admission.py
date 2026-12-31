@@ -34,6 +34,7 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.utils import vllm_version_is
 
 
 def _device_managers(coordinator):
@@ -464,13 +465,14 @@ def test_packed_indexer_reset_waits_for_write_back():
     assert manager.get_computed_blocks(second)[1] == 0
 
 
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Deferred block reset is a vLLM main feature")
 def test_packed_indexer_deferred_free_allows_reset():
     manager = _packed_cache_manager(2)
-    get_hisparse_coordinator(manager)
+    coordinator = get_hisparse_coordinator(manager)
     initial_free = manager.block_pool.get_num_free_blocks()
     first = _packed_request("first", 256)
-    manager.new_step_starts()
-    assert manager.allocate_slots(first, 256) is not None
+    pending = _prefill_chunk(manager, coordinator, first, 256)
+    coordinator.update_transfers(pending, pending)
     first.status = RequestStatus.FINISHED_STOPPED
     manager.free(first)
     assert manager.block_pool.get_num_free_blocks() == initial_free
