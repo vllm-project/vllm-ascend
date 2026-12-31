@@ -6,6 +6,7 @@ import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.reload import layerwise
+from vllm.model_executor.model_loader.reload.direct import record_checkpoint_layout
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -24,6 +25,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     _per_expert_nz_weights,
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
+from vllm_ascend.quantization.reload import validate_weight_preservation
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
@@ -53,6 +55,23 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         format_cast = patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
         self.addCleanup(format_cast.stop)
         format_cast.start()
+
+    def test_sleep_preservation_distinguishes_bias_from_repacked_parameters(self):
+        model = nn.Module()
+        model.proj = nn.Linear(128, 8)
+        model.proj.weight_scale = nn.Parameter(torch.ones(8, 4, dtype=torch.uint8), requires_grad=False)
+        self.scheme.process_weights_after_loading(model.proj)
+        patterns = ["draft.proj.bias"]
+        config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=patterns))
+        validate_weight_preservation(model, config, is_draft=True)
+
+        # Updating just the bias still materializes zero-filled weight and scale.
+        patterns[:] = ["draft.proj.weight*"]
+        validate_weight_preservation(model, config)
+        with self.assertRaisesRegex(RuntimeError, "draft.proj.weight"):
+            validate_weight_preservation(model, config, is_draft=True)
+        patterns.append("draft.proj.bias")
+        validate_weight_preservation(model, config, is_draft=True)
 
     def test_modelopt_config_defaults_group_size(self):
         vllm_config = create_mock_vllm_config()
@@ -612,6 +631,27 @@ class TestAscendW8A8MXFP8DSLinearMethod(TestBase):
             with self.subTest(n_local_groups=n_local_groups, o_lora_rank=o_lora_rank, hidden=hidden):
                 self._check_dsa_wo_a_3d_layout(n_local_groups, o_lora_rank, hidden, group_size)
 
+    def test_direct_sleep_preservation_only_rejects_repacked_projections(self):
+        self.scheme.o_lora_rank = 4
+        model = nn.Module()
+        for name in ("wo_a", "wo_b", "q_proj"):
+            layer = nn.Linear(128, 8, bias=False)
+            layer.prefix = f"self_attn.{name}"
+            layer.weight_scale = nn.Parameter(torch.ones(8, 4, dtype=torch.uint8), requires_grad=False)
+            model.add_module(name, layer)
+        record_checkpoint_layout(model)
+        for layer in model.children():
+            self.scheme.process_weights_after_loading(layer)
+
+        patterns = ["q_proj.*"]
+        config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=patterns))
+        validate_weight_preservation(model, config)
+        for pattern in ("wo_a.weight", "wo_b.weight_scale", "wo_b.weight*"):
+            with self.subTest(pattern=pattern):
+                patterns[:] = [pattern]
+                with self.assertRaisesRegex(RuntimeError, "sleep_preserve_parameter_names"):
+                    validate_weight_preservation(model, config)
+
     def _check_dsa_wo_a_3d_layout(self, n_local_groups, o_lora_rank, hidden, group_size):
         output_size = n_local_groups * o_lora_rank
         scale_k_dim = hidden // group_size
@@ -758,6 +798,27 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                 ):
                     scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
                 self.assertEqual(scheme.use_expert_weight_list, expected)
+
+    @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
+    def test_batched_sleep_preservation_depends_on_layout(self, mock_vllm):
+        self.scheme.use_expert_weight_list = False
+        config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=["w2_weight_scale"]))
+        for nz_enabled in (False, True):
+            with (
+                self.subTest(nz_enabled=nz_enabled),
+                patch("vllm_ascend.utils._should_trans_nz", return_value=nz_enabled),
+                patch(
+                    "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.is_internal_npu_format", return_value=nz_enabled
+                ),
+            ):
+                layer = create_mxfp_moe_layer()
+                record_checkpoint_layout(layer)
+                self.scheme.process_weights_after_loading(layer)
+                if nz_enabled:
+                    with self.assertRaisesRegex(RuntimeError, "w2_weight_scale"):
+                        validate_weight_preservation(layer, config)
+                else:
+                    validate_weight_preservation(layer, config)
 
     @patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_current_vllm_config")
     def test_non_eplb_keeps_batched_weights_and_stable_reload_buffers(self, mock_vllm):

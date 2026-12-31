@@ -26,6 +26,7 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
+from vllm_ascend.quantization.reload import WeightReloadGroup
 from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
@@ -1732,6 +1733,39 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.start_weight_update.assert_called_once_with()
         self.assertTrue(worker._weight_update_active)
+
+    @patch("vllm_ascend.worker.worker.get_ascend_config")
+    def test_sleep_preservation_checked_before_checkpoint_writes(self, mock_get_ascend_config):
+        mock_get_ascend_config.return_value.weight_nz_mode = 0
+        engine = MagicMock()
+        worker = self._make_worker(engine=engine)
+        model = torch.nn.Module()
+        model.proj = torch.nn.Linear(4, 4, bias=False)
+        model.proj.weight_scale = torch.nn.Parameter(torch.ones(4))
+        model.proj._weight_reload_group = WeightReloadGroup(names=("weight", "weight_scale"))
+        worker.model_runner.model = model
+        worker.model_runner.get_model.return_value = model
+        worker.vllm_config.model_config = SimpleNamespace(sleep_preserve_parameter_names=["*.weight_scale"])
+        worker.vllm_config.load_config = SimpleNamespace(release_weight_page_cache=False)
+
+        with self.assertRaisesRegex(RuntimeError, "proj.weight_scale"):
+            worker.start_weight_update()
+        engine.start_weight_update.assert_not_called()
+        self.assertFalse(worker.has_incomplete_weight_update())
+
+        weights = iter([("proj.weight", torch.zeros_like(model.proj.weight))])
+        with self.assertRaisesRegex(RuntimeError, "proj.weight_scale"):
+            worker.reload_weights(weights)
+        worker.model_runner.reload_weights.assert_not_called()
+
+        # A disk load can supply a complete checkpoint. Kernel tensors skip repacking.
+        with patch.object(worker, "_refresh_after_weight_update"):
+            worker.reload_weights(weights_path="/tmp/weights")
+            worker.reload_weights(weights, is_checkpoint_format=False)
+        self.assertEqual(
+            worker.model_runner.reload_weights.call_args_list,
+            [call(None, "/tmp/weights", True), call(weights, None, False)],
+        )
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_validates_nested_model_before_dispatch(self, mock_get_ascend_config):
