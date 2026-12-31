@@ -582,10 +582,11 @@ def test_int8_rope_writer_quantizes_and_scatters_real_planes(monkeypatch):
         rows = kv_rows.flatten(0, 2)[: indices.numel()]
         latent, positional = rows[:, :nope_dim].float(), rows[:, nope_dim:].float()
         normed = latent * torch.rsqrt(latent.pow(2).mean(-1, keepdim=True) + 1e-5)
-        nope_pages.flatten(0, 1)[indices] = (normed * stage_weight.float()).to(torch.bfloat16)
+        # Dense pages are [tokens, 1, D]; address them through a [tokens, D] view.
+        nope_pages.flatten(0, 2)[indices] = (normed * stage_weight.float()).to(torch.bfloat16)
         half = rope_dim // 2
         rotated = torch.cat((-positional[:, half:], positional[:, :half]), dim=-1)
-        rope_pages.flatten(0, 1)[indices] = (positional * 0.6 + rotated * 0.8).to(torch.bfloat16)
+        rope_pages.flatten(0, 2)[indices] = (positional * 0.6 + rotated * 0.8).to(torch.bfloat16)
 
     monkeypatch.setattr(mla_v1.torch_npu, "npu_kv_rmsnorm_rope_cache", reference_stage)
 
@@ -610,7 +611,7 @@ def test_int8_rope_writer_quantizes_and_scatters_real_planes(monkeypatch):
     torch.npu.synchronize()
 
     # The stage rotated the positional slice, so the written RoPE is not the raw input.
-    assert not torch.allclose(current_rope.float(), kv[:, 0, 0, nope_dim:].float())
+    assert not torch.allclose(current_rope[:, 0].float(), kv[:, 0, 0, nope_dim:].float())
     for token in range(tokens):
         written = _read_pa_nz_token(nope_plane, slots[token], block_size)
         torch.testing.assert_close(

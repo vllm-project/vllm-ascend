@@ -252,7 +252,6 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
         qk_rope_head_dim=64,
         fa_quant_layer=True,
         dtype=torch.int8,
-        enable_kv_nz=True,
         use_pcp=False,
     )
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
@@ -268,10 +267,8 @@ def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
     config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
 
+    # arch22 has no BAND mask mode, so a windowed DSpark draft keeps a floating cache.
     config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
-    impl.enable_kv_nz = False
-    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
-    impl.enable_kv_nz = True
     impl.sliding_window = 2048
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
 
