@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import fields
 from datetime import timedelta
@@ -38,6 +38,8 @@ from vllm_ascend import ascend_config
 from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
+from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state
+from vllm_ascend.distributed.eplb.packed_rows import register_packed_rows
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy.factory import create_eplb_policy
@@ -282,6 +284,7 @@ def _raise_if_async_worker_stopped(state: Any) -> None:
 class AscendEplbState(_eplb_state.EplbState):
     """Keep Ascend routing and load-recording state around upstream EPLB."""
 
+    _use_packed_rows = False
     cuda_device_index: int | None
     device_index: int | None
     async_worker: threading.Thread | None
@@ -294,6 +297,15 @@ class AscendEplbState(_eplb_state.EplbState):
     ) -> None:
         self._configured_policy = policy
         super().__init__(parallel_config, device)
+        config = parallel_config.eplb_config
+        self._use_packed_rows = (
+            config.communicator == "torch_gloo"
+            and (config.policy or "stair") == "stair"
+            and config.use_async
+            and config.rebalance
+        )
+        if self._use_packed_rows:
+            self.model_state_cls = packed_model_state(self.model_state_cls)
         if policy is not None:
             self.policy = policy
         self.static_mode = False
@@ -380,10 +392,11 @@ class AscendEplbState(_eplb_state.EplbState):
             raise RuntimeError("Cannot add EPLB models after HIXL initialization")
         token = EXPERT_MAPPING_EP_SIZE.set(get_ep_group().world_size)
         try:
-            if vllm_version_is("0.36.0"):
-                super().add_model(model, model_config, model_name=model_name)
-            else:
-                super().add_model(model, model_config, model_name=model_name, is_draft=is_draft)
+            with register_packed_rows(model) if self._use_packed_rows else nullcontext():
+                if vllm_version_is("0.36.0"):
+                    super().add_model(model, model_config, model_name=model_name)
+                else:
+                    super().add_model(model, model_config, model_name=model_name, is_draft=is_draft)
         finally:
             EXPERT_MAPPING_EP_SIZE.reset(token)
         # Snapshot the placement for every profile, not just AllGather. The load

@@ -5,11 +5,137 @@
 
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.distributed.eplb.rebalance_execute import TransferMetadata
+from vllm.logger import logger
+
+from vllm_ascend.distributed.eplb.eplb_communicator import _is_raw_byte_copy_view, _npu_storage_format
+from vllm_ascend.distributed.eplb.packed_rows import PackedExpertRows
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, SWAP_BLOCKS_D2D, swap_blocks_batch_copy
+
+
+def _can_batch_local_rows(weight: torch.Tensor, buffer: torch.Tensor) -> bool:
+    """Only copy complete, tightly packed NPU rows with matching physical layouts."""
+    if (
+        weight.device.type != "npu"
+        or weight.dtype != torch.uint8
+        or not weight.numel()
+        or weight.shape != buffer.shape
+        or weight.dtype != buffer.dtype
+        or weight.device != buffer.device
+    ):
+        return False
+    for tensor in (weight, buffer):
+        if not tensor.is_contiguous() or tensor.storage_offset() or tensor.untyped_storage().nbytes() != tensor.nbytes:
+            return False
+    fmt = _npu_storage_format(weight)
+    if fmt is None or fmt != _npu_storage_format(buffer) or weight.data_ptr() == buffer.data_ptr():
+        return False
+    # The wrapper opts stacked weights into byte copies. Their flattened
+    # scales can share the batch when both views have a linear layout.
+    if _is_raw_byte_copy_view(weight):
+        return weight.ndim == 3 and _is_raw_byte_copy_view(buffer)
+    return weight.ndim == 2 and fmt == ACL_FORMAT_FRACTAL_ND
+
+
+def _copy_rows(
+    weights: Sequence[torch.Tensor | Sequence[torch.Tensor]],
+    buffers: Sequence[torch.Tensor | Sequence[torch.Tensor]],
+    moves: list[tuple[int, int]],
+    *,
+    commit: bool = False,
+) -> None:
+    """Group changed blocks on the caller's stream, reversing direction at commit."""
+    if not moves:
+        return
+    packed = isinstance(weights, PackedExpertRows)
+    stacked = packed or any(_is_raw_byte_copy_view(w) for w in weights)
+    src_ptrs: list[int] = []
+    dst_ptrs: list[int] = []
+    sizes: list[int] = []
+    for weight, buffer in zip(weights, buffers):
+        if (
+            stacked
+            and isinstance(weight, torch.Tensor)
+            and isinstance(buffer, torch.Tensor)
+            and _can_batch_local_rows(weight, buffer)
+        ):
+            # Resolve bases for this transfer only. Weights and buffers can be replaced.
+            src, dst = weight.data_ptr(), buffer.data_ptr()
+            if commit:
+                src, dst = dst, src
+            row_bytes = weight.nbytes // len(weight)
+            for src_slot, dst_slot in moves:
+                src_ptrs.append(src + src_slot * row_bytes)
+                dst_ptrs.append(dst + dst_slot * row_bytes)
+                sizes.append(row_bytes)
+        else:
+            if packed or commit:
+                raise RuntimeError("Packed EPLB row layout changed during transfer")
+            for src_slot, dst_slot in moves:
+                buffer[dst_slot].copy_(weight[src_slot], non_blocking=True)
+    swap_blocks_batch_copy(src_ptrs, dst_ptrs, sizes, SWAP_BLOCKS_D2D)
+
+
+def _transfer_rows(
+    tensors: Sequence[torch.Tensor | Sequence[torch.Tensor]], slot: int, packed: bool
+) -> list[torch.Tensor]:
+    rows = [t[slot] for t in tensors]
+    if packed:
+        # Gloo retains these exact slices until execute(). Mark the slices,
+        # since indexing a plain ND tensor does not preserve its attributes.
+        for row in rows:
+            setattr(row, "_eplb_raw_byte_copy", True)  # noqa: B010
+    return rows
+
+
+@dataclass(slots=True)
+class _PackedTransfer(TransferMetadata):
+    """Only explicit plans provide one source for every destination slot."""
+
+    weights: PackedExpertRows
+    buffers: list[tuple[torch.Tensor, int]]
+    layer: int
+
+
+def packed_model_state(base: Any) -> type:
+    """Keep the installed Ascend map, event and routing lifecycle intact."""
+
+    class PackedModelState(base):
+        def _move_to_workspace(self, ep_rank: int) -> None:
+            result = self.pending_result
+            metadata = getattr(result, "transfer_metadata", None)
+            if not isinstance(metadata, _PackedTransfer):
+                return super()._move_to_workspace(ep_rank)
+
+            weights = self.model.expert_weights[result.layer_idx]
+            buffers = self.communicator.expert_buffer_for_layer(result.layer_idx)
+            if (
+                result.layer_idx != metadata.layer
+                or weights is not metadata.weights
+                or len(buffers) != len(metadata.buffers)
+                or any(b is not saved or b.data_ptr() != ptr for b, (saved, ptr) in zip(buffers, metadata.buffers))
+            ):
+                raise RuntimeError("Packed EPLB layer or receive buffer replaced before commit")
+            weights.validate()
+            rows = np.flatnonzero(~metadata.is_unchanged).tolist()
+            _copy_rows(weights, buffers, [(row, row) for row in rows], commit=True)
+            if rows:
+                logger.info_once("EPLB applied a batched commit to packed NZ experts through ND byte rows.")
+
+            # All changed rows are live. Leave no pending copies for the parent,
+            # which publishes the new maps before it signals buffer reuse.
+            result.transfer_metadata = replace(metadata, is_unchanged=np.ones_like(metadata.is_unchanged))
+            try:
+                return super()._move_to_workspace(ep_rank)
+            finally:
+                result.transfer_metadata = metadata
+
+    return PackedModelState
 
 
 def stage_explicit_layer_transfer(
@@ -86,7 +212,11 @@ def stage_explicit_layer_transfer(
             or len(buffer) != slots_per_rank
         ):
             raise ValueError("each EPLB expert weight and buffer pair must have the same slot-aligned schema")
-        for source_row, buffer_row in zip(weight, buffer):
+        # Stacked tensors have a uniform row schema. Avoid dispatching a
+        # tensor subclass operation for every slot, including unchanged ones.
+        stacked = isinstance(weight, torch.Tensor) and isinstance(buffer, torch.Tensor)
+        pairs = ((weight, buffer),) if stacked else zip(weight, buffer)
+        for source_row, buffer_row in pairs:
             if (
                 not isinstance(source_row, torch.Tensor)
                 or not isinstance(buffer_row, torch.Tensor)
@@ -107,9 +237,18 @@ def stage_explicit_layer_transfer(
     recv_expert_ids = np.full(slots_per_rank, -1, dtype=np.int64)
     recv_dst_rows = np.full(slots_per_rank, -1, dtype=np.int32)
     recv_count = 0
+    packed_buffers: list[tuple[torch.Tensor, int]] = []
+    if isinstance(expert_weights, PackedExpertRows):
+        expert_weights.validate()
+        for weight, buffer in zip(expert_weights, expert_weight_buffers, strict=True):
+            if not isinstance(buffer, torch.Tensor) or not _can_batch_local_rows(weight, buffer):
+                raise RuntimeError("Invalid receive buffer for packed EPLB weights")
+            packed_buffers.append((buffer, buffer.data_ptr()))
+    packed = bool(packed_buffers)
     communicator.set_transfer_context(old, layer_idx)
     destination_ranks = (ep_rank,) if getattr(communicator, "receiver_initiated", False) else range(num_ranks)
 
+    local_moves: list[tuple[int, int]] = []
     with stream if stream is not None else nullcontext():
         for dst_rank in destination_ranks:
             for dst_slot in range(slots_per_rank):
@@ -121,19 +260,31 @@ def stage_explicit_layer_transfer(
                         is_received_locally[dst_slot] = True
                         is_unchanged[dst_slot] = src_slot == dst_slot
                         if src_slot != dst_slot:
-                            for weight, buffer in zip(expert_weights, expert_weight_buffers):
-                                buffer[dst_slot].copy_(weight[src_slot], non_blocking=True)
+                            local_moves.append((src_slot, dst_slot))
                     continue
                 if ep_rank == src_rank:
-                    communicator.add_send([weight[src_slot] for weight in expert_weights], dst_rank, expert)
+                    communicator.add_send(_transfer_rows(expert_weights, src_slot, packed), dst_rank, expert)
                 if ep_rank == dst_rank:
-                    communicator.add_recv([buffer[dst_slot] for buffer in expert_weight_buffers], src_rank, expert)
+                    communicator.add_recv(_transfer_rows(expert_weight_buffers, dst_slot, packed), src_rank, expert)
                     recv_primary_mask[dst_slot] = True
                     recv_expert_ids[recv_count] = expert
                     recv_dst_rows[recv_count] = dst_slot
                     recv_count += 1
 
+        _copy_rows(expert_weights, expert_weight_buffers, local_moves)
     communicator.execute()
+    if isinstance(expert_weights, PackedExpertRows):
+        return _PackedTransfer(
+            is_unchanged,
+            is_received_locally,
+            recv_primary_mask,
+            recv_count,
+            recv_expert_ids,
+            recv_dst_rows,
+            expert_weights,
+            packed_buffers,
+            layer_idx,
+        )
     return TransferMetadata(
         is_unchanged=is_unchanged,
         is_received_locally=is_received_locally,

@@ -16,7 +16,8 @@ from vllm_ascend.distributed.eplb.eplb_communicator import (
     AscendHixlEplbCommunicator,
     _allocate_receive_buffer,
 )
-from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.explicit_transfer import packed_model_state, stage_explicit_layer_transfer
+from vllm_ascend.distributed.eplb.packed_rows import packed_expert_views, register_packed_rows
 from vllm_ascend.ops.fused_moe.routed_experts import (
     AscendRoutedExperts,
     EplbStackedInternalTensor,
@@ -142,6 +143,102 @@ def test_routed_experts_wraps_stacked_internal_format_and_validates_storage(monk
         routed.get_expert_weights()
 
 
+def test_packed_rows_survive_registration_and_commit_mixed_sources(monkeypatch):
+    # CPU storages with two independent descriptors for each NZ allocation.
+    owners = [torch.full((4, 16, 16), i, dtype=torch.uint8) for i in range(2)]
+    owners += [torch.zeros((4, 8), dtype=torch.uint8) for _ in range(2)]
+    for t in owners:
+        for i, row in enumerate(t):
+            row.fill_(i)
+    layer = SimpleNamespace(
+        local_num_experts=4,
+        _deepgemm_mega_moe=object(),
+        w13_weight=owners[0],
+        w2_weight=owners[1],
+        w13_weight_scale=owners[2],
+        w2_weight_scale=owners[3],
+    )
+    model = SimpleNamespace(expert_weights=[])
+    buffers = [torch.zeros_like(t).view(4, -1) for t in owners]
+    _mock_npu_storages(monkeypatch, {t.data_ptr(): 2 for t in owners + buffers})
+    nz = {t.untyped_storage()._cdata for t in owners[:2]}
+    monkeypatch.setattr(torch_npu, "get_npu_format", lambda t: 50 if t.untyped_storage()._cdata in nz else 2)
+    by_ptr = {t.data_ptr(): t for t in owners}
+
+    def storage(ptr, device, nbytes):
+        return torch.from_numpy(by_ptr[ptr].numpy()).untyped_storage()
+
+    def alias(meta, raw):
+        return torch.empty(0, dtype=meta["dtype"]).set_(raw, 0, meta["size"], meta["stride"])
+
+    core = SimpleNamespace(
+        _construct_storage_from_data_pointer=storage, _construct_NPU_Tensor_From_Storage_And_Metadata=alias
+    )
+    monkeypatch.setattr(torch_npu, "_C", core, raising=False)
+    assert packed_expert_views(layer, owners) is None
+    with register_packed_rows(model):
+        # An offset/padded expert stack cannot be split using logical sizes.
+        layer.w13_weight = torch.zeros((5, 16, 16), dtype=torch.uint8)[1:]
+        assert packed_expert_views(layer, [layer.w13_weight, *owners[1:]]) is None
+        layer.w13_weight = owners[0]
+        views = packed_expert_views(layer, owners)
+        assert views is not None
+        model.expert_weights.append([w.view(torch.uint8) for w in views])
+    rows = model.expert_weights[0]
+    assert [t.data_ptr() for t in rows] == [t.data_ptr() for t in owners]
+    assert torch_npu.get_npu_format(rows[0]) == 2 and torch_npu.get_npu_format(owners[0]) == 50
+
+    blocks = {row.data_ptr(): row for t in [*rows, *buffers] for row in t}
+    calls = []
+
+    def copy(src, dst, sizes, direction):
+        calls.append((sizes.tolist(), direction))
+        for s, d in zip(src.tolist(), dst.tolist()):
+            blocks[d].copy_(blocks[s])
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", copy, raising=False)
+    comm = MagicMock(receiver_initiated=False)
+    comm.expert_buffer_for_layer.return_value = buffers
+    new = np.array([[2, 1, 0, 4], [3, 5, 6, 7]])
+    meta = stage_explicit_layer_transfer(
+        torch.arange(8),
+        torch.from_numpy(new.ravel()),
+        new // 4,
+        new % 4,
+        rows,
+        buffers,
+        SimpleNamespace(size=lambda: 2, rank=lambda: 0),
+        comm,
+    )
+    for op in (comm.add_send, comm.add_recv):
+        assert all(row._eplb_raw_byte_copy for row in op.call_args.args[0])
+    for b in buffers:
+        b[3].fill_(4)
+
+    class Parent:
+        def _move_to_workspace(self, ep_rank):
+            assert self.pending_result.transfer_metadata.is_unchanged.all()
+            assert all(t[:, 0].tolist() == [2, 1, 0, 4] for t in rows)
+            self.published = True
+
+    state = packed_model_state(Parent)()
+    state.model, state.communicator = model, comm
+    state.pending_result = SimpleNamespace(transfer_metadata=meta, layer_idx=0)
+    # Refuse to write into a different allocation after staging.
+    layer.w13_weight = owners[0].clone()
+    with pytest.raises(RuntimeError, match="weights changed"):
+        state._move_to_workspace(0)
+    layer.w13_weight = owners[0]
+    comm.expert_buffer_for_layer.return_value = [buffers[0].clone(), *buffers[1:]]
+    with pytest.raises(RuntimeError, match="buffer replaced"):
+        state._move_to_workspace(0)
+    comm.expert_buffer_for_layer.return_value = buffers
+    state._move_to_workspace(0)
+    assert state.published
+    assert calls == [([256] * 4 + [8] * 4, SWAP_BLOCKS_D2D), ([256] * 6 + [8] * 6, SWAP_BLOCKS_D2D)]
+    assert meta.is_unchanged.tolist() == [False, True, False, False]
+
+
 def test_empty_like_preserves_npu_format_and_unwraps_cpu_staging(monkeypatch):
     raw_nz = torch.empty((2, 4, 8), dtype=torch.uint8)
     scale_nd = torch.empty((2, 16), dtype=torch.uint8)
@@ -240,7 +337,8 @@ def test_upstream_copy_rows_move_to_buffer_and_explicit_transfer(monkeypatch):
         ([s1], [d0], [row_bytes], SWAP_BLOCKS_D2D),
         ([s0], [d1], [row_bytes], SWAP_BLOCKS_D2D),
     ]
-    assert calls == expected_pair * 3
+    # Only the explicit policy knows all local moves before dispatching copies.
+    assert calls == expected_pair * 2 + [([s1, s0], [d0, d1], [row_bytes, row_bytes], SWAP_BLOCKS_D2D)]
 
     # 5. Direct D2H / H2D copy_ and invalid mismatch rejection.
     calls.clear()
@@ -253,6 +351,52 @@ def test_upstream_copy_rows_move_to_buffer_and_explicit_transfer(monkeypatch):
     ]
     with pytest.raises(RuntimeError, match="contiguous tensors with matching shape and dtype"):
         dst_nz[0].copy_(torch.empty((8, 4), dtype=torch.uint8))
+
+
+def test_explicit_stage_batches_only_changed_local_weight_and_scale_rows(monkeypatch):
+    weight = EplbStackedInternalTensor.wrap(torch.empty((4, 4, 8), dtype=torch.uint8))
+    buffer = torch.empty_like(weight)
+    scale = torch.empty((4, 8), dtype=torch.uint8)
+    scale_buffer = torch.empty_like(scale)
+    # A strided view must retain tensor copy semantics, even in a stacked layer.
+    strided = torch.arange(32, dtype=torch.uint8).view(4, 8)[:, ::2]
+    strided_buffer = torch.zeros_like(strided)
+    calls = _install_fake_swap_blocks_batch(monkeypatch)
+    _mock_npu_storages(
+        monkeypatch,
+        {
+            weight.data_ptr(): 50,
+            buffer.data_ptr(): 50,
+            scale.data_ptr(): ACL_FORMAT_NCDHW,
+            scale_buffer.data_ptr(): ACL_FORMAT_FRACTAL_ND,
+            strided.data_ptr(): ACL_FORMAT_FRACTAL_ND,
+            strided_buffer.data_ptr(): ACL_FORMAT_FRACTAL_ND,
+        },
+    )
+    comm = MagicMock(receiver_initiated=False)
+    # Rank 0 exchanges slots 0 and 2 locally, keeps 1 and imports slot 3.
+    new = np.array([[2, 1, 0, 4], [3, 5, 6, 7]])
+    meta = stage_explicit_layer_transfer(
+        torch.arange(8),
+        torch.from_numpy(new.ravel()),
+        new // 4,
+        new % 4,
+        [weight, scale, strided],
+        [buffer, scale_buffer, strided_buffer],
+        SimpleNamespace(size=lambda: 2, rank=lambda: 0),
+        comm,
+    )
+    assert calls == [
+        (
+            [weight[2].data_ptr(), weight[0].data_ptr(), scale[2].data_ptr(), scale[0].data_ptr()],
+            [buffer[0].data_ptr(), buffer[2].data_ptr(), scale_buffer[0].data_ptr(), scale_buffer[2].data_ptr()],
+            [32, 32, 8, 8],
+            SWAP_BLOCKS_D2D,
+        )
+    ]
+    assert strided_buffer.tolist() == [strided[2].tolist(), [0] * 4, strided[0].tolist(), [0] * 4]
+    assert meta.recv_dst_rows[: meta.recv_count].tolist() == [3]
+    assert comm.add_recv.call_args.args[0][0].data_ptr() == buffer[3].data_ptr()
 
 
 @pytest.mark.parametrize("num_local_experts", [1, 3])
