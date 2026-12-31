@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -16,7 +15,14 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheTensor, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheTensor,
+    MambaSpec,
+    MLAAttentionSpec,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
@@ -34,6 +40,7 @@ from vllm_ascend.core.kv_cache_config_builder import (
 from vllm_ascend.models.deepseek_v4 import cache_config as v4_config
 from vllm_ascend.models.deepseek_v4.cache_config import (
     DeepseekV4CacheMixin,
+    get_deepseek_v4_cache_layout,
     get_deepseek_v4_groups,
     place_deepseek_v4_cache,
 )
@@ -44,7 +51,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator as _get_kv_cache_coordinator,
 )
-from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 
 # vLLM #60043 removed the leftover `mamba_cache_mode="all"` path and now asserts
 # that prefix caching requires `mamba_cache_mode="align"` in both supported lanes.
@@ -529,10 +535,6 @@ def _make_deepseek_v4_kv_cache_config() -> KVCacheConfig:
         **_ratio_kwargs(128),
         model_version="deepseek_v4",
     )
-    c4_group_spec = {"c4_attn": c4_spec}
-    c128_group_spec = {"c128_attn": c128_spec}
-    assert c4_group_spec is not None
-    assert c128_group_spec is not None
     return KVCacheConfig(
         num_blocks=10,
         kv_cache_tensors=[
@@ -540,8 +542,8 @@ def _make_deepseek_v4_kv_cache_config() -> KVCacheConfig:
             _make_kv_cache_tensor(c128_spec.page_size_bytes * 10, ["c128_attn"]),
         ],
         kv_cache_groups=[
-            make_cache_group(layer_names=["c4_attn"], kv_cache_spec=c4_group_spec),
-            make_cache_group(layer_names=["c128_attn"], kv_cache_spec=c128_group_spec),
+            KVCacheGroup.from_layers({"c4_attn": FullAttentionManager.layer_config(c4_spec)}),
+            KVCacheGroup.from_layers({"c128_attn": FullAttentionManager.layer_config(c128_spec)}),
         ],
     )
 
@@ -872,15 +874,20 @@ def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> No
         **_ratio_kwargs(4),
         model_version="deepseek_v4",
     )
-    swa_spec = AscendSlidingWindowMLASpec(
+    swa_spec = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=128,
         dtype=torch.float16,
-        sliding_window=512,
     )
 
-    groups = get_deepseek_v4_groups(make_layer_cache_configs({"c128": c128_spec, "swa": swa_spec, "c4": c4_spec}))
+    groups = get_deepseek_v4_groups(
+        {
+            "c128": FullAttentionManager.layer_config(c128_spec),
+            "swa": SlidingWindowManager.layer_config(swa_spec, sliding_window=512),
+            "c4": FullAttentionManager.layer_config(c4_spec),
+        }
+    )
     assert groups is not None
     assert [group.block_size for group in groups[:2]] == [512, 16384]
     assert all(group.manager_cls is FullAttentionManager for group in groups[:2])
@@ -1129,6 +1136,8 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         max_in_flight_tokens=1,
         attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=None,
+        kv_transfer_config=None,
     )
 
     planned_config = KVCacheConfig(
@@ -1137,9 +1146,8 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     planner = MagicMock(return_value=planned_config)
     monkeypatch.setattr(v4_config, "place_deepseek_v4_cache", planner)
 
-    result = AscendKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-        vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7
-    )
+    builder = AscendKVCacheConfigBuilder()
+    result = builder.get_kv_cache_config_from_groups(vllm_config, kv_cache_config.kv_cache_groups, num_blocks=7)
 
     planner.assert_called_once_with(vllm_config, kv_cache_config.kv_cache_groups, 7)
     assert result is planned_config
@@ -1149,28 +1157,21 @@ def test_deepseek_v4_main_restores_ascend_shared_tuple_planner(monkeypatch) -> N
     # Admission probes a real one-block placement, not the mocked seven-block result.
     monkeypatch.setattr(v4_config, "place_deepseek_v4_cache", place_deepseek_v4_cache)
     needed_memory = planning._max_memory_usage_bytes_from_groups(
-        AscendKVCacheConfigBuilder(),
+        builder,
         vllm_config,
         kv_cache_config.kv_cache_groups,
     )
-    full_spec = kv_cache_config.kv_cache_groups[0]
-    layer_tuple_bytes = sum(spec.page_size_bytes for spec in full_spec.kv_cache_specs.values())
-    num_layer_tuples = max(
-        max(Counter(spec.page_size_bytes for spec in group.kv_cache_specs.values()).values())
-        for group in kv_cache_config.kv_cache_groups
-    )
-    expected_memory = sum(
-        num_layer_tuples * group.max_allocated_blocks_per_request(vllm_config) * layer_tuple_bytes
-        for group in kv_cache_config.kv_cache_groups
+    layout = get_deepseek_v4_cache_layout(kv_cache_config.kv_cache_groups)
+    expected_memory = layout.pool_bytes_per_block * sum(
+        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_config.kv_cache_groups
     )
     assert needed_memory == expected_memory
 
 
-def test_deepseek_v4_main_planner_uses_shared_backing_geometry(monkeypatch) -> None:
+def test_deepseek_v4_main_planner_uses_shared_backing_geometry() -> None:
     kv_cache_config = _make_deepseek_v4_kv_cache_config()
     groups = kv_cache_config.kv_cache_groups
-    first_group_spec = groups[0]
-    page_size = next(iter(first_group_spec.kv_cache_specs.values())).page_size_bytes
+    page_size = next(iter(groups[0].kv_cache_specs.values())).page_size_bytes
     assert all({spec.page_size_bytes for spec in group.kv_cache_specs.values()} == {page_size} for group in groups)
     expected_num_blocks = 7
     available_memory = page_size * expected_num_blocks
@@ -1207,17 +1208,19 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
         **_ratio_kwargs(4),
         model_version="deepseek_v4",
     )
-    group_spec = {"small_attn": small_page_spec, "large_attn": large_page_spec, "mtp_attn": large_page_spec}
-    assert group_spec is not None
-    kv_cache_groups = [
-        make_cache_group(
-            layer_names=["small_attn", "large_attn", "mtp_attn"],
-            kv_cache_spec=group_spec,
+    native_groups = [
+        KVCacheGroup.from_layers(
+            {
+                "small_attn": FullAttentionManager.layer_config(small_page_spec),
+                "large_attn": FullAttentionManager.layer_config(large_page_spec),
+                "mtp_attn": FullAttentionManager.layer_config(large_page_spec),
+            }
         )
     ]
     vllm_config = SimpleNamespace(
         model_config=cache_model_config(DeepseekV4CacheMixin, hf_config=SimpleNamespace(model_type="deepseek_v4")),
         attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=None,
         kv_transfer_config=None,
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=None,
@@ -1230,7 +1233,6 @@ def test_deepseek_v4_main_rank_replan_preserves_num_blocks() -> None:
     live_module = planning
     expected_num_blocks = 7
     builder = AscendKVCacheConfigBuilder()
-    native_groups = _native_groups_from_layouts(kv_cache_groups)
     ascend_bytes_per_block = _pool_bytes_per_block_from_builder(builder, vllm_config, native_groups)
     upstream_bytes_per_block = live_module._pool_bytes_per_block(vllm_config, native_groups)
     assert ascend_bytes_per_block == 2 * (small_page_spec.page_size_bytes + large_page_spec.page_size_bytes)
@@ -1286,13 +1288,14 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
         model_version="deepseek_v4",
     )
     mtp_name = "mtp.layers.0.self_attn"
-    c4_group = {"c4_attn": c4_spec}
-    c128_group = {"c128_attn": c128_spec, mtp_name: c128_spec}
-    assert c4_group is not None
-    assert c128_group is not None
     kv_cache_groups = [
-        make_cache_group(layer_names=["c4_attn"], kv_cache_spec=c4_group),
-        make_cache_group(layer_names=["c128_attn", mtp_name], kv_cache_spec=c128_group),
+        KVCacheGroup.from_layers({"c4_attn": FullAttentionManager.layer_config(c4_spec)}),
+        KVCacheGroup.from_layers(
+            {
+                "c128_attn": FullAttentionManager.layer_config(c128_spec),
+                mtp_name: FullAttentionManager.layer_config(c128_spec),
+            }
+        ),
     ]
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -1315,14 +1318,9 @@ def test_deepseek_v4_admission_matches_generic_divisor_accounting() -> None:
         vllm_config,
         kv_cache_groups,
     )
-    layer_tuple_bytes = sum(spec.page_size_bytes for spec in c4_group.values())
-    num_layer_tuples = max(
-        max(Counter(spec.page_size_bytes for spec in group.kv_cache_specs.values()).values())
-        for group in kv_cache_groups
-    )
-    expected_bytes = sum(
-        num_layer_tuples * group.max_allocated_blocks_per_request(vllm_config) * layer_tuple_bytes
-        for group in kv_cache_groups
+    layout = get_deepseek_v4_cache_layout(kv_cache_groups)
+    expected_bytes = layout.pool_bytes_per_block * sum(
+        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
     )
 
     assert generic_bytes == expected_bytes
@@ -1500,14 +1498,14 @@ def test_verify_and_split_merges_matching_deepseek_v4_groups() -> None:
     base_config = _make_deepseek_v4_kv_cache_config()
     # Reuse the c128 spec object so the two c128 groups compare equal and merge
     # into one attention group in verify_and_split.
-    c128_group_spec = first_layout(base_config.kv_cache_groups[1])
+    c128_spec = next(iter(base_config.kv_cache_groups[1].kv_cache_specs.values()))
     kv_cache_config = KVCacheConfig(
         num_blocks=base_config.num_blocks,
         kv_cache_tensors=base_config.kv_cache_tensors,
         kv_cache_groups=[
             base_config.kv_cache_groups[0],  # c4   -> gid 0 (distinct spec)
             base_config.kv_cache_groups[1],  # c128 -> gid 1
-            make_cache_group(layer_names=["c128_attn_mtp"], kv_cache_spec=c128_group_spec),  # gid 2
+            KVCacheGroup.from_layers({"c128_attn_mtp": FullAttentionManager.layer_config(c128_spec)}),  # gid 2
         ],
     )
 
@@ -1522,7 +1520,7 @@ def test_verify_and_split_merges_matching_deepseek_v4_groups() -> None:
 
 
 @pytest.mark.parametrize("dcp,pcp", [(1, 1), (2, 1), (2, 4)])
-def test_ascend_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, pcp) -> None:
+def test_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, pcp) -> None:
     mamba_spec = MambaLayout(
         block_size=16,
         shapes=((1,),),
@@ -1545,9 +1543,8 @@ def test_ascend_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, p
     )
     manager_kwargs["scheduler_block_size"] = mamba_spec.block_size
     cache = make_cache_group(["state"], mamba_spec)
-    manager = AscendMambaManager(cache, **manager_kwargs)
+    manager = MambaManager(cache, **manager_kwargs)
 
-    assert AscendMambaManager.__init__ is AscendMambaManager.__base__.__init__
     assert manager.dcp_world_size == 1
     assert not hasattr(manager, "pcp_world_size")
     assert manager.block_size == mamba_spec.block_size
@@ -1562,10 +1559,6 @@ def test_mamba_cache_lookup_uses_native_manager() -> None:
 
     group = make_cache_group(["state"], mamba_spec)
     assert not group.dcp_sharded
-    assert (
-        AscendMambaManager.find_longest_cache_hit.__func__
-        is AscendMambaManager.__base__.find_longest_cache_hit.__func__
-    )
 
 
 def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:

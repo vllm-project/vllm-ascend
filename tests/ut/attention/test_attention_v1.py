@@ -22,12 +22,8 @@ from vllm_ascend.attention.utils import (
     needs_layer_aware_fia_graph_replay,
     using_paged_attention,
 )
-from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
-from vllm_ascend.utils import AscendDeviceType
-
-LARGE_HEAD_PREFILL_PATH = "vllm_ascend.device.utils.npu_large_head_prefill_attention"
+from vllm_ascend.utils import AscendDeviceType, vllm_version_is
 
 
 class TestAttentionGraphHelpers(TestBase):
@@ -45,41 +41,26 @@ class TestAttentionGraphHelpers(TestBase):
             ),
             patch("vllm_ascend.attention.utils.get_ascend_config", return_value=pa_config),
         ):
-            self.assertTrue(using_paged_attention(None, config, head_size=128))
-            self.assertTrue(using_paged_attention(60, config, head_size=128))
-            self.assertFalse(using_paged_attention(31, config, head_size=128))
+            self.assertTrue(using_paged_attention(None, config))
+            self.assertTrue(using_paged_attention(60, config))
+            self.assertFalse(using_paged_attention(31, config))
             config.model_config.is_hybrid = True
-            self.assertTrue(using_paged_attention(None, config, head_size=128))
-            self.assertTrue(using_paged_attention(60, config, head_size=128))
+            self.assertTrue(using_paged_attention(None, config))
+            self.assertTrue(using_paged_attention(60, config))
             config.model_config.is_hybrid = False
             pa_config.pa_shape_list = []
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
+            self.assertFalse(using_paged_attention(None, config))
             pa_config.pa_shape_list = [60]
             config.speculative_config = object()
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
+            self.assertFalse(using_paged_attention(None, config))
             config.speculative_config = None
             config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-            self.assertFalse(using_paged_attention(None, config, head_size=128))
-            self.assertTrue(using_paged_attention(None, config, head_size=512))
-            self.assertTrue(using_paged_attention(60, config, head_size=512))
-            config.speculative_config = object()
-            self.assertFalse(using_paged_attention(None, config, head_size=512))
-            config.speculative_config = None
+            self.assertFalse(using_paged_attention(None, config))
         with patch(
             "vllm_ascend.attention.utils.get_current_hardware_profile",
             return_value=get_hardware_profile(AscendDeviceType.A5),
         ):
-            self.assertFalse(using_paged_attention(None, config, head_size=512))
-
-    def test_large_head_uses_paged_attention_on_a2(self):
-        vllm_config = MagicMock()
-        vllm_config.speculative_config = None
-        with patch(
-            "vllm_ascend.attention.utils.get_current_hardware_profile",
-            return_value=get_hardware_profile(AscendDeviceType.A2),
-        ):
-            self.assertTrue(using_paged_attention(1, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
-            self.assertTrue(using_paged_attention(None, vllm_config, head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE))
+            self.assertFalse(using_paged_attention(None, config))
 
 
 @pytest.mark.parametrize("hnd", [False, True])
@@ -589,19 +570,6 @@ class TestAscendAttentionBackendImpl(TestBase):
             sinks=torch.tensor([-3.4062], dtype=torch.bfloat16),
         )
 
-        self.impl_large_head = AscendAttentionBackendImpl(
-            num_heads=8,
-            head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
-            scale=1.0,
-            num_kv_heads=8,
-            alibi_slopes=None,
-            sliding_window=None,
-            kv_cache_dtype="float16",
-            logits_soft_cap=None,
-            attn_type=self.attention_type.DECODER,
-            kv_sharing_target_layer_name=None,
-        )
-
         self.impl_kv_share = AscendAttentionBackendImpl(
             num_heads=8,
             head_size=64,
@@ -800,46 +768,6 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertEqual(block_size, 128)
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
-    def test_large_head_prefill_uses_device_operator_fallback(self, mock_get_forward_context):
-        query = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        key = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        value = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.PrefillNoCache
-        metadata.actual_seq_lengths_q = [2]
-        metadata.causal = True
-        metadata.attn_mask = None
-        mock_get_forward_context.return_value = MagicMock(capturing=False, additional_kwargs={"capturing": False})
-
-        with (
-            patch.object(attn_module, "DeviceOperator", BaseDeviceAdaptor),
-            patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.ones_like(query), None)) as mock_forward,
-        ):
-            result = self.impl_large_head.forward_impl(query, key, value, (), metadata, output)
-
-        mock_forward.assert_called_once()
-        self.assertIs(result, output)
-        self.assertTrue(torch.equal(result, torch.ones_like(query)))
-
-    def test_supported_head_prefill_uses_fia(self):
-        query = torch.randn(2, 8, 64)
-        key = torch.randn(2, 8, 64)
-        value = torch.randn(2, 8, 64)
-        output = torch.empty_like(query)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.PrefillNoCache
-        metadata.actual_seq_lengths_q = [2]
-
-        self.impl.forward_fused_infer_attention = MagicMock(return_value=output)
-        with patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.empty_like(query), None)) as mock_forward:
-            result = self.impl.forward_impl(query, key, value, (), metadata, output)
-
-        mock_forward.assert_not_called()
-        self.impl.forward_fused_infer_attention.assert_called_once()
-        self.assertIs(result, output)
-
-    @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("torch_npu.npu_fused_infer_attention_score")
     def test_eager_fia_attn_mask_and_sparse_mode(self, mock_fia, mock_get_forward_context):
         """Eager FIA drops the mask only for single-token decode batches.
@@ -948,59 +876,22 @@ class TestAscendAttentionBackendImpl(TestBase):
 
     @patch("vllm_ascend.attention.attention_v1.using_paged_attention", return_value=True)
     def test_decode_uses_paged_attention(self, mock_using_pa):
-        query = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
+        query = torch.randn(2, 8, 64)
         output = torch.empty_like(query)
         metadata = self.attn_metadata
         metadata.attn_state = AscendAttentionState.DecodeOnly
 
-        self.impl_large_head.key_cache = torch.empty(2, 128, 1, query.shape[-1])
-        self.impl_large_head.value_cache = torch.empty_like(self.impl_large_head.key_cache)
-        self.impl_large_head.forward_paged_attention = MagicMock(return_value=output)
-        self.impl_large_head.forward_fused_infer_attention = MagicMock(return_value=output)
+        self.impl.key_cache = torch.empty(2, 128, 1, query.shape[-1])
+        self.impl.value_cache = torch.empty_like(self.impl.key_cache)
+        self.impl.forward_paged_attention = MagicMock(return_value=output)
+        self.impl.forward_fused_infer_attention = MagicMock(return_value=output)
 
-        result = self.impl_large_head.forward_impl(query, None, None, (), metadata, output)
+        result = self.impl.forward_impl(query, None, None, (), metadata, output)
 
-        self.impl_large_head.forward_paged_attention.assert_called_once()
-        self.impl_large_head.forward_fused_infer_attention.assert_not_called()
+        self.impl.forward_paged_attention.assert_called_once()
+        self.impl.forward_fused_infer_attention.assert_not_called()
         self.assertIs(result, output)
         mock_using_pa.assert_called_once()
-
-    @patch("torch_npu.npu_fused_infer_attention_score")
-    def test_a5_device_operator_uses_fia_for_large_head(self, mock_fia):
-        query = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        key = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        value = torch.randn(2, 8, FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE)
-        metadata = self.attn_metadata
-        metadata.attn_state = AscendAttentionState.PrefillNoCache
-        metadata.actual_seq_lengths_q = [2]
-
-        mock_fia.return_value = (torch.ones_like(query), None)
-        with patch(LARGE_HEAD_PREFILL_PATH, return_value=(torch.empty_like(query), None)) as mock_forward:
-            result = A5DeviceAdaptor.npu_fused_infer_attention_score(
-                query=query,
-                key=key,
-                value=value,
-                attn_metadata=metadata,
-                key_cache=None,
-                value_cache=None,
-                current_key=key,
-                current_value=value,
-                num_heads=8,
-                num_key_value_heads=8,
-                head_size=FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE,
-                scale=1.0,
-                is_prefill_no_cache=True,
-                block_table=None,
-                input_layout="TND",
-                block_size=128,
-                actual_seq_lengths=[2],
-                actual_seq_lengths_kv=[2],
-                sparse_mode=3,
-            )
-
-        mock_forward.assert_not_called()
-        mock_fia.assert_called_once()
-        self.assertEqual(result[0].shape, query.shape)
 
     def test_kv_sharing_targets_skip_their_cache_write(self):
         """A KV-consumer layer must not write the producer cache and must
@@ -1095,7 +986,7 @@ class TestAscendAttentionBackendImpl(TestBase):
             patch.object(attn_module, "using_paged_attention", return_value=False),
             patch.object(self.impl, "_reshape_and_cache_pcp", return_value=(query, query, query, output)) as cache,
             patch.object(
-                attn_module.DeviceOperator, "npu_fused_infer_attention_score", return_value=(query[:0], None)
+                attn_module.torch_npu, "npu_fused_infer_attention_score", return_value=(query[:0], None)
             ) as fia,
         ):
             result = self.impl.forward(self.layer_no_quant, query, query, query, kv_cache, metadata, output)

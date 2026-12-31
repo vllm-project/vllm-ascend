@@ -1694,8 +1694,8 @@ def test_gdn_group_reuse_respects_builder_spec_and_step_hooks():
     assert mamba_hybrid_module._partition_gdn_groups(groups) == ([[owner], [], [other_spec, follower], [host]], [])
 
 
-def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
-    """Pin current allocate + reshape for matching hybrid dense K/V and Step5 summary caches."""
+def test_reshape_hybrid_dense(monkeypatch):
+    """Check allocation and reshape for matching hybrid dense K/V caches."""
     num_blocks = 4
     full = AttentionSpec(block_size=128, num_kv_heads=1, head_size=2, head_size_v=2, dtype=torch.float16)
     sliding = AttentionSpec(block_size=128, num_kv_heads=1, head_size=1, head_size_v=1, dtype=torch.float16)
@@ -1762,53 +1762,6 @@ def test_reshape_hybrid_dense_and_step5_summary_characterization(monkeypatch):
     assert v_full.shape == (4, 128, 1, 2)
     assert k_sw.shape == (8, 128, 1, 1)
     assert v_sw.shape == (8, 128, 1, 1)
-
-    # Step5 summary auxiliary cache takes its own tensor-view path without K/V split validation.
-    summary = AttentionSpec(block_size=128, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
-    step_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
-        attention_config=AttentionConfig(indexer_kv_dtype="int8"),
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-        model_config=SimpleNamespace(
-            dtype=torch.bfloat16, hf_config=SimpleNamespace(), hf_text_config=SimpleNamespace(model_type="step5")
-        ),
-        kv_transfer_config=None,
-        additional_config={},
-    )
-    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: step_config)
-    step_specs = {"model.layers.0.self_attn": full, "model.layers.0.self_attn.auxiliary": summary}
-    step_cfg = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            _make_kv_cache_tensor(
-                num_blocks * summary.page_size_bytes,
-                ["model.layers.0.self_attn"],
-                full.page_size_bytes,
-                layer_stride=num_blocks * full.page_size_bytes,
-            ),
-            _make_kv_cache_tensor(
-                num_blocks * summary.page_size_bytes,
-                ["model.layers.0.self_attn.auxiliary"],
-                summary.page_size_bytes,
-                layer_stride=num_blocks * summary.page_size_bytes,
-            ),
-        ],
-        kv_cache_groups=[make_cache_group(layer_names=[name], kv_cache_spec=spec) for name, spec in step_specs.items()],
-    )
-    step_groups = [
-        cache_storage.AttentionGroup(
-            kernel_block_size=None,
-            kv_cache_group_id=i,
-            kv_cache_spec=spec,
-            layer_names=[name],
-            backend=SimpleNamespace() if spec is summary else backend,
-        )
-        for i, (name, spec) in enumerate(step_specs.items())
-    ]
-    step_caches = allocate_cache(
-        step_cfg, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128], attn_groups=step_groups, shared_layers={}
-    )
-    assert isinstance(step_caches["model.layers.0.self_attn.auxiliary"], torch.Tensor)
 
 
 @pytest.mark.parametrize("for_capture", [False, True])

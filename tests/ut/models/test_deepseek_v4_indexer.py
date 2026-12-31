@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability
@@ -655,7 +656,10 @@ def test_mxfp4_indexer_cache_spec_uses_packed_rows_and_keeps_c4_page_bucket(bloc
             cache = AscendDeepseekV4IndexerCache.__new__(AscendDeepseekV4IndexerCache)
             cache.compress_ratio = 4
             cache.cache_config = cache_config
-            spec = cache.get_kv_cache_spec(vllm_config)
+            layer_config = cache.get_kv_cache_config(vllm_config)
+
+    assert layer_config.manager_cls is FullAttentionManager
+    spec = layer_config.spec
 
     assert spec.num_states == block_size
     assert spec.block_size == block_size * 4

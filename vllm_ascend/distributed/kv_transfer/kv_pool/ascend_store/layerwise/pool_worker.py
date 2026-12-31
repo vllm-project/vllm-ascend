@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import numpy.typing as npt
 import torch
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
@@ -215,7 +215,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return self.layerwise_key_layers or self.num_layers
         return self.num_layers
 
-    def _init_key_head_config(self, model_config) -> None:
+    def _init_key_head_config(self, model_config: ModelConfig) -> None:
         super()._init_key_head_config(model_config)
         if self.tp_mismatch:
             raise ValueError(

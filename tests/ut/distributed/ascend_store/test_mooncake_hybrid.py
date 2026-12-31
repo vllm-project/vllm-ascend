@@ -12,7 +12,11 @@ from numpy.typing import NDArray
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
-from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config, make_sliding_group
+from tests.ut.distributed.ascend_store.cache_config_helpers import (
+    make_resolved_cache_config,
+    make_sliding_group,
+    make_vllm_config,
+)
 
 # isort: split
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
@@ -512,9 +516,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         )
         with patch.object(mooncake_layerwise, "hybrid_layout_id", return_value="layout"):
             scheduler.layerwise_keys = scheduler.layerwise_backend.bind_layerwise_keys(
-                vllm_config=SimpleNamespace(
-                    parallel_config=SimpleNamespace(pipeline_parallel_size=1, tensor_parallel_size=2)
-                ),
+                vllm_config=make_vllm_config(pp_size=1, tp_size=2),
                 kv_cache_config=kv_cache_config,
                 model_name=scheduler.model_name,
                 use_hybrid=True,
@@ -531,7 +533,7 @@ class TestMooncakeHybrid(unittest.TestCase):
         scheduler.cache_coordinator.find_reachable_hit_tokens.side_effect = lookup
         scheduler.store_scheduler.exists.side_effect = [[1, 1], [1, 0]]
         req = SimpleNamespace(request_id="r", block_hashes=[b"h0", b"h1"])
-        self.assertEqual(scheduler._lookup_layerwise_with_coordinator(req, 32), 0)
+        self.assertEqual(scheduler._lookup_with_coordinator(req, 32), 0)
         scheduler.store_scheduler.batch_is_exist.assert_not_called()
         scheduler.store_scheduler.batch_get_key_info.assert_not_called()
         keys = scheduler.store_scheduler.exists.call_args_list[0].args[0]

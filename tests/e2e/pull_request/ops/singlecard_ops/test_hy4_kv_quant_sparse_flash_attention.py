@@ -23,7 +23,10 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
     ("batch", "query_rows", "kv_rows", "kv_lengths"),
     [
         pytest.param(1, 512, 4096, None, id="prefill"),
+        pytest.param(1, 21, 21, None, id="short-cold-prefill"),
+        pytest.param(1, 511, 4096, None, id="short-warm-prefill"),
         pytest.param(4, 1, 2048, [2048, 769, 65, 1], id="decode"),
+        pytest.param(2, 511, 127, [127, 0], id="multi-query-short-kv"),
     ],
 )
 @torch.inference_mode()
@@ -214,14 +217,20 @@ def _reference(query, key, value, indices, valid, sinks, scale):
     return (dense_weights.flatten(1, 2) @ value).view(batch, rows, heads, -1)
 
 
-@pytest.mark.parametrize("paged", [False, True], ids=["window-64h", "paged-tail"])
+@pytest.mark.parametrize("slots", [1, 2, 6, 7, 8, 20, 21])
+@pytest.mark.parametrize("kind", ["compact", "window-64h", "paged-tail"])
 @torch.inference_mode()
-def test_hy4_decode_routes_and_outputs(paged):
+def test_hy4_decode_routes_and_outputs(kind, slots):
     assert enable_custom_op()
     batch = 6
-    heads, width, capacity = (32, 2054, 2112) if paged else (64, 512, 512)
+    paged = kind == "paged-tail"
+    heads, width, capacity = {
+        "compact": (32, 2048, 3073),
+        "window-64h": (64, 512, 512),
+        "paged-tail": (32, 2048 + min(slots, 20), 2112),
+    }[kind]
     rng = torch.Generator().manual_seed(1217)
-    query = torch.randn(batch, 1, heads, 576, generator=rng).bfloat16()
+    query = torch.randn(batch, slots, heads, 576, generator=rng).bfloat16()
     payload = (torch.randn(batch, capacity, 512, generator=rng) * 0.25).to(torch.float8_e4m3fn)
     rope = (torch.randn(batch, capacity, 64, generator=rng) * 0.25).bfloat16()
     scales = torch.tensor([0.125, 0.25, 0.5, 1.0]).expand(batch, capacity, 4).contiguous()
@@ -230,17 +239,22 @@ def test_hy4_decode_routes_and_outputs(paged):
     key = torch.cat((value, rope.float()), dim=-1)
     table = None
     if paged:
-        # All six queries share the same physical pages in a non-identity order.
-        table = torch.randperm(33, generator=rng).int().repeat(batch, 1)
+        # Each request has its own page order shared by all its queries.
+        table = torch.stack([torch.randperm(33, generator=rng) for _ in range(batch)]).int()
         packed = packed[0].view(33, 64, 1, C8_ROW_BYTES)
         key = key[0].view(33, 64, 576)[table.long()].reshape(batch, capacity, 576)
         value = key[..., :512]
-    ids = torch.arange(width, dtype=torch.int32).repeat(batch, 1, 1)
+    ids = torch.arange(width, dtype=torch.int32).repeat(batch, slots, 1)
+    # Different holes per token catch a token stride accidentally replaced by a batch stride.
+    for token in range(slots):
+        ids[1, token, token : token + 64] = -1
     ids[0, :, :-6] = -1
     ids[1, :, 5::17] = -1
     ids[2, :, 2:4] = 0
     ids[3, :, :] = -1
-    lengths = torch.tensor([width, width, 65, width, 64, 1], dtype=torch.int32)
+    if kind == "compact":
+        ids[1, :, -1] = capacity - 1
+    lengths = torch.tensor([width, capacity, 65, width, 64, 1], dtype=torch.int32)
     sinks = torch.linspace(-3.0, 6.0, heads)
     layout = dict(
         layout_query="BSND",
@@ -263,12 +277,18 @@ def test_hy4_decode_routes_and_outputs(paged):
     torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
 
 
-@pytest.mark.parametrize("slots", [1, 6])
 @pytest.mark.parametrize(
-    "block,columns", [(64, 37), (64, 16384), (192, 8192), (192, 16383), (320, 33), (4032, 5), (4096, 1)]
+    "slots,block,columns,fuse_metadata",
+    [(slots, 64, 37, True) for slots in (*range(1, 9), 21)]
+    + [(21, 64, 37, False)]
+    + [
+        (slots, block, columns, True)
+        for slots in (1, 6, 8)
+        for block, columns in [(64, 16384), (192, 8192), (192, 16383), (320, 33), (4032, 5), (4096, 1)]
+    ],
 )
 @torch.inference_mode()
-def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
+def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns, fuse_metadata):
     """Compare direct paged reads against the complete pre-fusion IndexPool path."""
     assert enable_custom_op()
     batch, width = 3, 2048
@@ -305,10 +325,65 @@ def test_hy4_raw_paged_decode_matches_compact_pipeline(slots, block, columns):
         positions.flatten(0, 1),
         sink,
         scale,
-        fuse_metadata=True,
+        fuse_metadata=fuse_metadata,
     )
     layer = SimpleNamespace(learnable_sink_param=sink, scale=scale, cache_width=cache.size(1))
     selected = positions.long() if slots == 1 else positions
     actual = AscendHYV4FlashAttention.attend_paged_c8(layer, query.flatten(0, 1), cache, table, block, selected)
     assert actual is not None
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["prefill", "compact", "dfly", "paged", "raw", "window"])
+@torch.inference_mode()
+def test_hy4_qsfa_64k_query_rows(kind):
+    """Run one 64K launch and check boundary rows without a dense 64K x KV reference."""
+    assert enable_custom_op()
+    rows = 65536
+    heads = {"window": 64, "dfly": 4}.get(kind, 32)
+    width = {"window": 512, "paged": 2054, "dfly": 2176}.get(kind, 2048)
+    capacity = {"window": 512, "paged": 2112, "prefill": rows, "dfly": rows}.get(kind, 2048)
+    query = torch.zeros((1, rows, heads, 576), dtype=torch.bfloat16, device="npu")
+    sinks = torch.zeros(heads, dtype=torch.float32, device="npu")
+    ids = torch.full((1, rows, 1, width), -1, dtype=torch.int32, device="npu")
+    ids[..., 0] = 0
+    ids[:, -1, :, -1] = capacity - 1
+    ids[:, -1, :, 1] = capacity - 1
+    scales = torch.ones(capacity, 4)
+    scales[-1] = 2
+    packed = pack_c8_components(
+        torch.ones(capacity, 512).to(torch.float8_e4m3fn),
+        torch.zeros(capacity, 64, dtype=torch.bfloat16),
+        scales,
+    )
+    table = lengths = local = None
+    if kind != "raw":
+        kv = packed.npu().view(torch.float8_e4m3fn).view(1, capacity, 1, 656)
+    else:
+        raw = torch.zeros(capacity, 1000, dtype=torch.uint8)
+        raw[:, :656] = packed
+        kv = raw.npu().view(1, capacity, 1, 1000)
+    if kind in ("paged", "raw"):
+        kv = kv.view(-1, 64, 1, kv.shape[-1])
+        table = torch.arange(capacity // 64, dtype=torch.int32, device="npu").unsqueeze(0)
+    if kind == "dfly":
+        # Select the last local row beyond the 128 candidate slots, and one history row.
+        local = kv.squeeze(2)
+    elif kind not in ("prefill", "raw"):
+        lengths = torch.tensor([capacity], dtype=torch.int32, device="npu")
+    if kind not in ("raw", "dfly"):
+        layout = dict(
+            layout_query="BSND",
+            layout_kv="PA_BSND" if table is not None else "BSND",
+            actual_seq_lengths_kv=lengths,
+            block_table=table,
+        )
+        assert _use_hy4_qsfa(query, kv, ids, sinks, layout)
+    out = torch.ops._C_ascend.npu_hy4_kv_quant_sparse_flash_attention(
+        query, kv, ids, sinks, 576**-0.5, lengths, dfly_kv=local, block_table=table
+    )
+    assert out.shape == (1, rows, heads, 512)
+    # Zero scores and sink: one valid value gives 1/2; the last row gives (1+2+2)/4.
+    for row in (0, 8192, 32768, rows - 2, rows - 1):
+        expected = 1.25 if row == rows - 1 else 0.5
+        assert torch.all(out[0, row].cpu() == expected)

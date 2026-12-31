@@ -18,7 +18,11 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import allocate_mapped_host
-from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+from vllm_ascend.ops.triton.hisparse import (
+    _sync_cached_tokens_kernel,
+    build_urma_descriptors,
+    sync_cached_tokens,
+)
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 requires_950 = pytest.mark.skipif(not is_950(), reason="requires Ascend 950 (A5)")
@@ -357,7 +361,7 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
 @requires_950
 def test_urma_descriptors_match_compact_plan(topk, case):
     """Compare active fields against a CPU reference, including a partial last tile."""
-    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.hisparse.urma.prefetch import UrmaDescriptorFrame, allocate_descriptor_bank
 
     width, page = 656, 128
     # The kernel only forms addresses. Never submit these synthetic packets for transfer.
@@ -395,3 +399,120 @@ def test_urma_descriptors_match_compact_plan(topk, case):
         assert torch.equal(lengths[:used], valid.int() * width)
         assert torch.equal(sources[:used][valid], expected_src[valid])
         assert torch.equal(targets[:used][valid], expected_dst[valid])
+
+
+def _sync_cached_tokens_reference(
+    dgi: torch.Tensor, states: torch.Tensor, source: torch.Tensor, block_size: int
+) -> torch.Tensor:
+    """Exact CPU reference for ``sync_cached_tokens``."""
+    num_states, hot_size = dgi.shape
+    out = torch.full_like(dgi, -1)
+    reqs = min(states.numel(), source.size(0))
+    last_req_for_state: dict[int, int] = {}
+    for r in range(reqs):
+        st = int(states[r])
+        if 0 <= st < num_states:
+            last_req_for_state[st] = r
+    for st, r in last_req_for_state.items():
+        first_page: dict[int, int] = {}
+        for p, blk in enumerate(source[r].tolist()):
+            if blk not in first_page:
+                first_page[blk] = p
+        for slot, tag in enumerate(dgi[st].tolist()):
+            if tag < block_size:
+                continue
+            blk, off = divmod(tag, block_size)
+            page = first_page.get(blk)
+            if page is not None:
+                cand = page * block_size + off
+                if cand <= torch.iinfo(torch.int32).max:
+                    out[st, slot] = cand
+    return out
+
+
+@requires_950
+def test_sync_cached_tokens_exact_boundaries_and_single_specialization():
+    """Verify exact CPU parity, edge layouts, duplicate states >256, and single JIT variant."""
+
+    def _compiled_variants() -> int:
+        if hasattr(_sync_cached_tokens_kernel, "device_caches"):
+            return sum(len(v[0]) for v in _sync_cached_tokens_kernel.device_caches.values())
+        cache = getattr(_sync_cached_tokens_kernel, "cache", {})
+        return sum(len(v) if isinstance(v, dict) else 1 for v in cache.values())
+
+    # Diverse runtime shapes, block sizes, non-multiple-of-128 tail slots, strided source,
+    # and 4-byte unaligned state-slice pointer must compile only one Triton specialization.
+    cases = [
+        (128, 3, 2, 260, 48, True, False),  # >256 requests with duplicate states across REQ_TILE
+        (96, 2, 2, 300, 40, False, True),  # non-pow2 block_size, tail slots, unaligned states[1:]
+        (64, 4, 4, 512, 36, False, False),  # pow2 block_size, strided source, keep-hit + rebuild
+    ]
+    variants_after_first = None
+    for idx, (block, num_states, req_cnt, hot_size, src_cols, dup_gt_256, offset_states) in enumerate(cases):
+        if dup_gt_256:
+            reqs = 260
+            states_cpu = torch.full((reqs,), -1, dtype=torch.int32)
+            states_cpu[0], states_cpu[1], states_cpu[258], states_cpu[259] = 1, 0, 1, num_states
+        else:
+            reqs = req_cnt
+            states_cpu = torch.arange(reqs, dtype=torch.int32)
+        src_full = torch.arange(1, reqs * (src_cols + 4) + 1, dtype=torch.int32).view(reqs, src_cols + 4)
+        src_cpu = src_full[:, :src_cols]  # non-contiguous row stride
+        if dup_gt_256:
+            # Make req 258 use distinct Host blocks from req 0 so last-writer arbitration is observable.
+            src_cpu[258] = torch.arange(50000, 50000 + src_cols, dtype=torch.int32)
+
+        dgi_cpu = torch.full((num_states, hot_size), -1, dtype=torch.int32)
+        cached_init = torch.full((num_states, hot_size), -1, dtype=torch.int32)
+        for st in range(num_states):
+            owner = 258 if (dup_gt_256 and st == 1) else (1 if (dup_gt_256 and st == 0) else min(st, reqs - 1))
+            if dup_gt_256 and st == 2:
+                cached_init[st].fill_(42)  # Untouched state row must stay intact.
+                continue
+            # Page-0 / negative sentinels, unmapped block, keep-hit, and stale rebuild entries.
+            dgi_cpu[st, 0] = 0
+            dgi_cpu[st, 1] = block - 1
+            dgi_cpu[st, 2] = 999999 * block + 3
+            for slot in range(3, min(hot_size, src_cols + 3)):
+                page = (slot - 3) % src_cols
+                off = (slot * 7) % block
+                dgi_cpu[st, slot] = int(src_cpu[owner, page]) * block + off
+                if slot % 2 == 0:
+                    cached_init[st, slot] = page * block + off  # already valid -> keep_hit fast path
+                else:
+                    cached_init[st, slot] = ((page + 1) % src_cols) * block + off  # stale -> must rebuild
+            dgi_cpu[st, hot_size - 1] = int(src_cpu[owner, src_cols - 1]) * block + (block - 1)
+
+        dgi = dgi_cpu.npu()
+        cached = cached_init.clone().npu()
+        src_npu = src_full.npu()[:, :src_cols]
+        if offset_states:
+            states_buf = torch.cat([torch.tensor([-1], dtype=torch.int32), states_cpu]).npu()
+            states_npu = states_buf[1:]
+        else:
+            states_npu = states_cpu.npu()
+
+        sync_cached_tokens(dgi, cached, states_npu, src_npu, block)
+        torch.npu.synchronize()
+
+        expected = _sync_cached_tokens_reference(dgi_cpu, states_cpu, src_cpu, block)
+        if dup_gt_256:
+            expected[2] = cached_init[2]
+        torch.testing.assert_close(cached.cpu(), expected, rtol=0, atol=0)
+        if idx == 0:
+            variants_after_first = _compiled_variants()
+            assert variants_after_first >= 1
+        else:
+            assert _compiled_variants() == variants_after_first
+
+    # Empty no-op and wrapper input validation.
+    dgi_small = torch.full((1, 16), -1, dtype=torch.int32, device="npu")
+    ct_small = torch.full((1, 16), 7, dtype=torch.int32, device="npu")
+    src_small = torch.ones((1, 4), dtype=torch.int32, device="npu")
+    sync_cached_tokens(dgi_small, ct_small, torch.empty((0,), dtype=torch.int32, device="npu"), src_small, 128)
+    assert torch.all(ct_small.cpu() == 7).item()
+    one_state = torch.zeros((1,), dtype=torch.int32, device="npu")
+    with pytest.raises(ValueError):
+        sync_cached_tokens(dgi_small, ct_small, one_state, src_small, 0)
+    with pytest.raises(ValueError):
+        sync_cached_tokens(dgi_small, ct_small[:, :8], one_state, src_small, 128)

@@ -1738,6 +1738,64 @@ def test_int_shared_expert_preserves_output_gate(monkeypatch, quant_type, gate_m
     assert current_stream.wait_event.call_args_list == expected_waits
 
 
+@pytest.mark.parametrize(
+    ("device", "online_gate", "online_down", "limit", "alpha", "beta", "mode", "clamp"),
+    [
+        (AscendDeviceType.A2, True, True, 0.0, 1.702, 1.0, 1, 0.0),
+        (AscendDeviceType.A3, True, True, None, None, None, 1, 0.0),
+        (AscendDeviceType.A5, True, True, None, None, None, 0, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, 0.0, 1.702, 1.0, 1, torch.finfo(torch.float32).max),
+        (AscendDeviceType.A5, True, True, 7.0, None, None, 1, 7.0),
+        (AscendDeviceType.A5, True, False, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, True, 0.0, None, None, 1, 0.0),
+        (AscendDeviceType.A5, False, False, 0.0, None, None, 1, 0.0),
+    ],
+)
+def test_shared_int_swiglu_uses_both_shared_loaders(
+    monkeypatch, device, online_gate, online_down, limit, alpha, beta, mode, clamp
+):
+    from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+    from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+    from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+
+    def linear(online):
+        method = (
+            AscendInt8PerChannelOnlineLinearMethod() if online else AscendLinearMethod(AscendW8A8DynamicLinearMethod())
+        )
+        return SimpleNamespace(quant_method=method, weight=None, weight_scale=None, weight_scale_fp32=None)
+
+    config = SimpleNamespace(
+        hidden_dim=128,
+        in_dtype=torch.bfloat16,
+        is_sequence_parallel=False,
+        swiglu_limit=limit,
+        swiglu_alpha=alpha,
+        swiglu_beta=beta,
+    )
+    with set_current_vllm_config(SimpleNamespace(model_config=SimpleNamespace(dtype=torch.bfloat16))):
+        layer = SimpleNamespace(gate_up_proj=linear(online_gate), down_proj=linear(online_down), act_fn=nn.SiLU())
+    settings = SimpleNamespace(multistream_overlap_shared_expert=False, enable_shared_expert_dp=False)
+    monkeypatch.setattr(shared_experts_module, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    monkeypatch.setattr(shared_experts_module, "get_ascend_config", lambda: settings)
+    monkeypatch.setattr(shared_experts_module, "shared_expert_tp_enable", lambda: False)
+    monkeypatch.setattr(AscendSharedExperts, "_setup_megamoe_shared_fusion", lambda self: None)
+    activate = MagicMock(return_value=(None, None))
+    monkeypatch.setattr(torch.ops, "_C_ascend", SimpleNamespace(npu_dequant_swiglu_quant=activate))
+    monkeypatch.setattr(shared_experts_module.torch_npu, "npu_quant_matmul", MagicMock(), raising=False)
+    # The routed experts' type must not choose the shared projections' layout.
+    shared = AscendSharedExperts(layer, config, QuantType.W4A8, MagicMock())
+    x = torch.ones(1, 128, dtype=torch.bfloat16)
+    submitted = SubmittedSharedExpertGateUp(x, x, torch.ones(1), None, SharedExpertMLPPath.A8_INT_FUSED)
+    shared._finish_shared_mlp(submitted, RoutedMoEMilestones())
+    kwargs = activate.call_args.kwargs
+    assert (kwargs["swiglu_mode"], kwargs["clamp_limit"]) == (mode, clamp)
+    if device == AscendDeviceType.A5:
+        assert "glu_alpha" not in kwargs and "glu_bias" not in kwargs
+    else:
+        assert kwargs["glu_alpha"] == (1.0 if alpha is None else alpha)
+        assert kwargs["glu_bias"] == (0.0 if beta is None else beta)
+
+
 def test_multistream_missing_required_milestone_fails_fast():
     shared_experts = AscendSharedExperts.__new__(AscendSharedExperts)
     shared_experts.multistream_overlap = True

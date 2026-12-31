@@ -58,6 +58,7 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -117,9 +118,6 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, WeightFormat
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
-from vllm_ascend.distributed.pp_transport.pp_util import (
-    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
-)
 from vllm_ascend.models.common.ops.fused_norm_quant import (
     is_fused_add_norm_quant_enabled,
     maybe_fused_add_norm_quant,
@@ -175,6 +173,9 @@ from vllm_ascend.utils import (
     get_ascend_device_type,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
+)
+from vllm_ascend.worker.v2.pp_transport import (
+    make_empty_intermediate_tensors as make_pp_empty_intermediate_tensors,
 )
 
 _FP8_E4M3_MAX = 448.0
@@ -477,7 +478,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             vllm_config, prefix, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
         )
         capacity = 0 if self.main_kv_cache_format == "native" else wire_capacity(vllm_config.kv_transfer_config)
-        self._wire_prefill = capacity > 0
         if self.main_kv_cache_format == "a8c4":
             if capacity:
                 from vllm_ascend.models.minimax_m3.fp8_wire import wire_shape
@@ -794,23 +794,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         mxfp4_scales = None
         if (
             self.indexer.impl.use_mxfp4
-            and (
-                (
-                    self._wire_prefill
-                    and main_meta.num_prefills > 0
-                    and getattr(self.impl, "use_union_attention", False)
-                    and qkv.shape[0] >= 4096
-                    and qkv.shape[0] == main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                    and self.num_idx_heads == 1
-                )
-                or (
-                    main_meta.num_prefills == 0
-                    and self.num_idx_heads == 4
-                    and torch.float8_e4m3fn == key_cache.dtype
-                    and main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                )
-            )
-            and self.num_kv_heads == 1
+            and key_cache.dtype == torch.float8_e4m3fn
+            and self.num_idx_heads in (1, 2, 4)
+            and main_meta.num_actual_tokens == index_meta.num_actual_tokens
             and self.rotary_emb.rotary_dim == 64
             and index_cache.dtype == torch.uint8
             and index_cache.shape[1:] == (128, 64)
@@ -883,11 +869,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
         elif mxfp4_scales is not None:
             packed = index_query.view(-1, self.num_idx_heads, 64)
-            scales = mxfp4_scales[0]
-            if main_meta.num_prefills == 0:
-                actual = index_meta.num_actual_tokens
-                packed, scales = packed[:actual], scales[:actual]
-            packed_query = packed, scales
+            actual = index_meta.num_actual_tokens
+            packed_query = (packed[:actual], mxfp4_scales[0][:actual])
         with attention_transfer_window():
             topk_idx = self.indexer(index_query) if packed_query is None else self.indexer(index_query, packed_query)
             result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
@@ -1223,7 +1206,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             router_logits_dtype=self.gate.out_dtype,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
         )

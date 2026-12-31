@@ -136,7 +136,6 @@
 /vllm_ascend/distributed/kv_transfer/sparse_kv_offload @weiguihua2 @zhangsicheng5 @zhenwenqi2024 @pisceskkk @weijinqian0
 /vllm_ascend/distributed/parallel_state.py @zzzzwwjj
 /vllm_ascend/distributed/utils.py @zzzzwwjj
-/vllm_ascend/distributed/pp_transport/ @LostFox11
 
 # hisparse
 /vllm_ascend/hisparse @weiguihua2 @zhenwenqi2024 @Esir98 @LifeOfCoffee
@@ -244,7 +243,6 @@
 /vllm_ascend/patch/platform/patch_replayssm_config.py @drslark @chenxi-hh @ShyRa1n @Biuapha
 /vllm_ascend/patch/platform/patch_eplb.py @freyfwt
 /vllm_ascend/patch/platform/patch_fused_moe.py @freyfwt
-/vllm_ascend/patch/worker/patch_fused_moe.py @freyfwt
 /vllm_ascend/patch/worker/patch_step3p5.py @earthmanylf
 
 # Worker base
@@ -271,6 +269,7 @@
 /vllm_ascend/worker/v2/kvpp.py @weiguihua2 @pisceskkk @zhaochuang001 @recky-c @li1how
 /vllm_ascend/worker/v2/model_runner.py @yiz-liu @zzzzwwjj @xuchi-0808 @zhenwenqi2024 @drslark
 /vllm_ascend/worker/v2/pcp_manager.py @weiguihua2 @zhenwenqi2024 @pisceskkk @zhaochuang001 @li1how @wzx0726
+/vllm_ascend/worker/v2/pp_transport.py @LostFox11
 /vllm_ascend/worker/v2/states.py @yiz-liu @zzzzwwjj
 /vllm_ascend/worker/v2/utils.py @zzzzwwjj
 

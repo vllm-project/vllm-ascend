@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""FlashInfer Ascend paged attention for GLM-5.4 HiSparse FP8 attention."""
+"""FlashInfer Ascend paged attention for GLM-5.4 FP8 attention."""
 
 from collections.abc import Callable
 from functools import lru_cache
@@ -38,10 +38,62 @@ def load_op(name: str) -> Callable | None:
             return kernels.run_full_miss_fused
         return getattr(glm_v5, name)
     except (ImportError, AttributeError, OSError) as error:
-        logger.warning_once(
-            "FlashInfer Ascend glm_v5.%s unavailable (%s). Using native HiSparse attention.", name, error
-        )
+        logger.warning_once("FlashInfer Ascend glm_v5.%s unavailable (%s).", name, error)
         return None
+
+
+def resident_ops():
+    """Resolve both passes before a producer can accept any requests."""
+    from vllm_ascend.models.glm54.flashinfer import catlass_available
+
+    if catlass_available():
+        qsfa = load_op("quant_sparse_flash_attention")
+        csa = load_op("mixed_quant_sparse_flash_mla")
+        if qsfa is not None and csa is not None:
+            return qsfa, csa
+    raise RuntimeError("GLM-5.4 FP8 KV producer requires FlashInfer Ascend CATLASS QSFA and QSMLA CSA")
+
+
+def resident_attention(op, q, rope, kv, table, logical, query_ends, lengths, scale, *, window=None):
+    """Use the complete local request layout, including short prefills and repeated PCP boundaries."""
+    # SFA stores cumulative ends. FlashInfer requires a leading zero and uses
+    # each rank's visible KV prefix to right-align the local query chunk.
+    offsets = F.pad(query_ends.int(), (1, 0))
+    lengths = lengths.int().contiguous()
+    table = table.int().contiguous()
+    indices = logical.int().contiguous()
+    query = _pack_query(q, rope)
+    if window is None:
+        out, _ = op(
+            query,
+            kv,
+            indices,
+            table,
+            lengths,
+            cu_seqlens_q=offsets,
+            softmax_scale=scale,
+            sparse_mode=3,
+            backend="catlass_dsl",
+        )
+        logger.info_once("GLM-5.4 FlashInfer CATLASS resident QSFA (backend=catlass_dsl)")
+    else:
+        # Both caches use the same logical positions but different page tables.
+        window_kv, window_table = window
+        out, _ = op(
+            query,
+            window_kv,
+            kv,
+            window_table.int().contiguous(),
+            table,
+            indices,
+            lengths,
+            lengths,
+            cu_seqlens_q=offsets,
+            softmax_scale=scale,
+            backend="catlass_dsl",
+        )
+        logger.info_once("GLM-5.4 FlashInfer CATLASS resident QSMLA CSA (backend=catlass_dsl)")
+    return out[:, : q.shape[1]].contiguous()
 
 
 def _supported_query(q, rope):
@@ -81,7 +133,7 @@ class QSFAGather:
         self.gather_qsfa_kernel = gather_qsfa_kernel
         self._host_cache_ref: ReferenceType[torch.Tensor] | None = None
         self._warmed_row_counts: set[int] = set()
-        self._graph_keepalive: list = []
+        self._graph_executors: dict[int, Callable] = {}
 
     def __call__(self, q, rope, cache, slots, plan, host_cache, scale):
         if not _supported_query(q, rope):
@@ -116,7 +168,7 @@ class QSFAGather:
             # Rebinding invalidates the old graphs. Never reuse their warmup state or buffers.
             self._host_cache_ref = ref(host_cache)
             self._warmed_row_counts.clear()
-            self._graph_keepalive.clear()
+            self._graph_executors.clear()
         if capturing and rows not in self._warmed_row_counts:
             return None
 
@@ -125,10 +177,13 @@ class QSFAGather:
         gather_plan = plan.view(-1)[native_plan(plan, GLM54_INDEX_TOPK).numel() :]
         host_indices, device_slots, miss_counts = gather_plan.split((slot_count, slot_count, rows))
         host_indices, device_slots = host_indices.view_as(slots), device_slots.view_as(slots)
-        # Use the wheel's graph launch directly inside the caller's ACLGraph.
-        # Keep padded queries, scratch, outputs and executors alive across DSL cache eviction.
+        # A fresh, full-width query makes the address-keyed launch miss the eager
+        # cache. In particular, TP8 must not borrow the wheel's evictable pad
+        # buffer. Query, output and scratch then all come from the graph pool.
+        query = _pack_query(q, rope) if capturing else torch.cat((q, rope), dim=-1)
+        keepalive: list[object] | None = [] if capturing else None
         out = self.gather_qsfa_kernel(
-            torch.cat((q, rope), dim=-1),
+            query,
             host_cache.data_ptr(),
             host_cache.shape[0],
             hot_pages,
@@ -138,10 +193,18 @@ class QSFAGather:
             softmax_scale=scale,
             sparse_mode=0,
             decode_batch=True,
-            keepalive=self._graph_keepalive if capturing else None,
+            keepalive=keepalive,
         )
-        if not capturing:
+        if keepalive is None:
             self._warmed_row_counts.add(rows)
+        else:
+            # Replay needs the compiled kernel after DSL cache eviction. The
+            # launch arguments (including DLPack views) are submission-only.
+            # Retaining them would pin graph-pool blocks across layers and sizes.
+            for item in keepalive:
+                if callable(item):
+                    self._graph_executors[id(item)] = item
+            out = out[:, : q.shape[1]]
         # The DSL caches its output by input addresses. Give each caller independent storage.
         return out.clone(memory_format=torch.contiguous_format)
 

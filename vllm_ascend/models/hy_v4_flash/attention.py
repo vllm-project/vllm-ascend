@@ -76,6 +76,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.attention_ops import (
 from vllm_ascend.ops.triton.hy_v4_flash.c8_layout import PackedC8KV, dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_rope import apply_indexpool_rope_factors, make_indexpool_rope_factors
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import HY4_QSFA_MAX_DECODE_BATCH
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.ops.triton.hy_v4_flash.write_c8_rows import write_packed_cache_rows
 from vllm_ascend.quantization.methods.base import PreparedLinearInput as _PreparedLinearInput
@@ -1481,18 +1482,15 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         return keys
 
     def attend_paged_c8(self, query, cache, table, block_size, selected):
-        """Try the raw-page kernel for the batch produced by batched sparse decode."""
-        # Batched sparse decode supplies one or six queries and 2048 candidates per query.
-        batch, slots, _ = selected.shape
-        rows = batch * slots
-        if rows > 768 or query.dtype != torch.bfloat16:
+        """Try raw-page QSFA for the selections produced by batched sparse Decode."""
+        batch, slots, width = selected.shape
+        if batch > HY4_QSFA_MAX_DECODE_BATCH or width != 2048:
             return None
         if block_size not in range(64, 4097, 64):
             return None
-        if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
+        if not 0 < cache.shape[0] <= 2**31 - 1:
             return None
-        sink = self.learnable_sink_param
-        if not query.device == cache.device == table.device == selected.device == sink.device:
+        if not cache.is_contiguous() or not 0 < table.size(1) <= 16384 or table.dtype != torch.int32:
             return None
         # PKI produces INT32 directly. Legacy integer selections may need a cast.
         # IDs already encode visibility, including holes within a selected row.
@@ -1500,12 +1498,12 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             query.reshape(batch, slots, 32, 576),
             cache.view(-1, block_size, 1, self.cache_width),
             selected.int().unsqueeze(2),
-            sink,
+            self.learnable_sink_param,
             self.scale,
             None,
             block_table=table.contiguous(),
         )
-        return context.view(rows, 32, 512)
+        return context.view(batch * slots, 32, 512)
 
     def _gather_attention_rows(self, cache, block_table, block_size, positions, *, mask_padding=False):
         # Keep small reads fused, including shared sliding-window histories.

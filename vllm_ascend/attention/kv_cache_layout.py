@@ -84,8 +84,12 @@ def manager_cache_pages(spec: KVCacheSpec, page: torch.Tensor, config=None) -> t
         raise ValueError("Core views must contain whole manager pages.")
     pitch = page.stride(0) * page.element_size() * (page.shape[0] // blocks)
     pages = page.view(torch.int8).as_strided((blocks, spec.page_size_bytes), (pitch, 1))
-    # An indexer's logical block can span several CP ranks.
-    size = page.shape[2] if isinstance(spec, AscendSFAIndexerCacheSpec) else spec.block_size // ratio
+    # Core divides sharded indexer slots by indexer_cp_size; restore rank-local kernel rows.
+    size = (
+        min(spec.num_states, spec.block_size // ratio)
+        if isinstance(spec, AscendSFAIndexerCacheSpec)
+        else spec.block_size // ratio
+    )
     return pages, size
 
 
@@ -128,6 +132,13 @@ def describe_cache_layout(backend, spec, page, config) -> PhysicalCacheLayout | 
     if strategy not in ("gqa", "components", "kernel_slots", "dense"):
         raise ValueError(f"Unsupported KV cache view strategy: {strategy!r}")
     axes = resolve_page_layout(page, config)
+    if strategy == "kernel_slots" and (
+        page.shape[2] >= spec.num_states
+        or page.shape[0] <= 1
+        or page.stride(0) * page.element_size() == page.nbytes // page.shape[0]
+    ):
+        # Contiguous sharded slots within each manager block regroup into rank-local kernel pages.
+        strategy = "components"
     if strategy == "kernel_slots":
         return PhysicalCacheLayout(axes, strategy, False)
     dense = getattr(backend, "get_dense_kv_cache_layout", None)

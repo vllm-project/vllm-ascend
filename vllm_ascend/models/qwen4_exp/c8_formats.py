@@ -3,8 +3,8 @@
 
 Architecture Overview:
 - Layer 1 (Common QSA Framework): ``qsa.py``, ``cache_config.py``,
-  ``input_adapter.py``, ``lightning_indexer.py``, ``union_layout.py``, ``mtp.py``
-  drive scheduling, P/D transfer, MTP mapping, and Union page planning without
+  ``input_adapter.py``, ``lightning_indexer.py``, ``mtp.py``
+  drive scheduling, P/D transfer, MTP mapping, and Union dispatch without
   branching on chip model names.
 - Layer 2 (KV Cache Format Backends): :class:`QSAKVCacheFormat` decouples data
   representation from hardware platform:

@@ -32,10 +32,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa import (  # noqa: E402
     qsa_store_key_position_rows,
 )
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare  # noqa: E402
+from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_kv_rows import store_qsa_c8_kv_rows  # noqa: E402
 from vllm_ascend.ops.triton.qwen4_exp.store_qsa_c8_rows import store_qsa_c8_rows  # noqa: E402
-from vllm_ascend.ops.triton.qwen4_exp.union_cache import materialize_prepared_pages  # noqa: E402
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton  # noqa: E402
 
 _PROFILE = get_current_hardware_profile()
@@ -168,28 +168,18 @@ def test_qwen4_exp_c8_end_to_end(layout: str) -> None:
         out.float().cpu(), _dense_ref(query, kc_tok, vc_tok, ks, table, init_lens, v_scale), rtol=2e-2, atol=2e-2
     )
 
-    part_k, _ = materialize_prepared_pages(
-        (kc, vc, ks),
-        (k_in[:2], v_in[:2]),
-        torch.tensor([3, 1], device="npu"),
-        torch.tensor([128, -1], dtype=torch.int32, device="npu"),
-        v_scale=v_scale,
-    )
-    part_k_tok = part_k.transpose(1, 2) if hnd else part_k
-    exp_k0 = (kc_tok[3].float() * ks[3, :, :, 0].transpose(0, 1).unsqueeze(-1)).bfloat16()
-    torch.testing.assert_close(part_k_tok[0], exp_k0, rtol=0, atol=0)
-    torch.testing.assert_close(part_k_tok[1, 0], k_in[0], rtol=0, atol=0)
-
 
 @_REQUIRES_INT8_C8
 @torch.inference_mode()
-@pytest.mark.parametrize("heads,dim", [(16, 256), (4, 128)])
-def test_c8_query_rounding_at_half_steps(heads: int, dim: int) -> None:
+@pytest.mark.parametrize(
+    "heads,dim,dtype", [(16, 256, torch.bfloat16), (16, 256, torch.float16), (4, 128, torch.bfloat16)]
+)
+def test_c8_query_rounding_at_half_steps(heads: int, dim: int, dtype: torch.dtype) -> None:
     init_device_properties_triton()
     peak = torch.arange(128, 256, dtype=torch.float32, device="cpu") / 128
-    query = torch.zeros(128 // heads + 1, heads, dim, dtype=torch.bfloat16, device="cpu")
+    query = torch.zeros(128 // heads + 1, heads, dim, dtype=dtype, device="cpu")
     query[:-1].view(128, dim)[:, :3] = torch.stack((peak, peak / 2, -peak / 2), dim=1)
-    limit = torch.finfo(torch.bfloat16).max
+    limit = torch.finfo(dtype).max
     query[-1, 0, :4] = torch.tensor([limit, -limit, limit / 2, -limit / 2], device="cpu")
     query[-1, 1, :4] = INT8_C8_SCALE_MIN * torch.tensor([0.5, -0.5, 1.5, -1.5], device="cpu")
 
@@ -236,6 +226,111 @@ def test_c8_fused_indexer_matches_standalone_store() -> None:
 
 @_REQUIRES_INT8_C8
 @torch.inference_mode()
+@pytest.mark.parametrize("layout", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("decode_mode", [False, True])
+def test_qsa_c8_main_prepare_matches_unfused_chain(layout: str, decode_mode: bool) -> None:
+    """Verify qsa_c8_main_prepare matches unfused split+norm+MRoPE, C8 Q quant, and C8 KV page writes."""
+    import vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope  # noqa: F401
+
+    init_device_properties_triton()
+    nq, nkv, niq = (16, 2, 4) if decode_mode else (12, 1, 4)
+    gen = torch.Generator(device="cpu").manual_seed(2026 + int(decode_mode) * 19 + int(layout == "LBHNC"))
+    hdim, idim, rdim = 256, 128, 64
+    q_sz, kv_sz = nq * hdim, nkv * hdim
+    live_rows, total_rows = (15, 17) if decode_mode else (293, 297)
+    exp_w = 2 * q_sz + 2 * kv_sz + (niq + 1) * idim
+
+    proj = torch.randn(total_rows, exp_w, generator=gen, dtype=torch.bfloat16).npu()
+    pos = torch.randint(0, 512, (3, total_rows), generator=gen, dtype=torch.int64).npu()
+    if not decode_mode:
+        pos[:, :189] = torch.arange(2, 191, dtype=torch.int64, device="npu").unsqueeze(0).expand(3, -1)
+    ang = torch.randn(512, 32, generator=gen)
+    cos_sin = torch.cat([ang.cos(), ang.sin()], dim=-1).bfloat16().npu()
+    q_w, k_w = [(torch.randn(hdim, generator=gen, dtype=torch.bfloat16) * 0.1).npu() for _ in range(2)]
+    iq_w = (torch.randn(idim, generator=gen, dtype=torch.bfloat16) * 0.1).npu()
+
+    n_blks = max((live_rows + 127) // 128 + 1, 2)
+    spec = QSAInt8C8Spec(block_size=128, num_kv_heads=nkv, head_size=hdim, head_size_v=hdim, dtype=torch.int8)
+    pitch = spec.page_size_bytes
+    kc_ref, vc_ref, ks_ref = spec.split(
+        torch.zeros((n_blks, pitch), dtype=torch.uint8, device="npu"), 128, layout=KVCacheLayout[layout]
+    )
+    kc_act, vc_act, ks_act = spec.split(
+        torch.zeros((n_blks, pitch), dtype=torch.uint8, device="npu"), 128, layout=KVCacheLayout[layout]
+    )
+    v_scale = (torch.rand(nkv, hdim, generator=gen) * 0.02 + 0.01).npu()
+    main_slots = torch.arange(live_rows, dtype=torch.int64, device="npu") + (0 if decode_mode else 5)
+
+    gate_ref = torch.empty(total_rows, q_sz, dtype=torch.bfloat16, device="npu")
+    q_ref, kv_ref, _, _, _ = torch.ops.vllm.triton_split_qkv_indexer_qk_rmsnorm_mrope_with_gate_out(
+        projection=proj,
+        q_weight=q_w,
+        k_weight=k_w,
+        index_q_weight=iq_w,
+        cos_sin=cos_sin,
+        positions=pos,
+        gate_output=gate_ref,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        index_num_q_heads=niq,
+        index_head_size=idim,
+        eps=1e-6,
+        index_eps=1e-6,
+        mrope_section=[11, 11, 10],
+        rope_dim=rdim,
+        planar_kv=True,
+    )
+    q_ref_3d = q_ref[:live_rows].view(live_rows, nq, hdim)
+    k_ref_3d = kv_ref[:live_rows, 0].view(live_rows, nkv, hdim)
+    v_ref_3d = kv_ref[:live_rows, 1].view(live_rows, nkv, hdim)
+    store_qsa_c8_kv_rows(kc_ref, vc_ref, ks_ref, main_slots, k_ref_3d, v_ref_3d, v_scale)
+
+    gate_act = torch.empty_like(gate_ref)
+    q_act, kv_act, c8_q_act = qsa_c8_main_prepare(
+        proj,
+        positions=pos,
+        cos_sin=cos_sin,
+        q_weight=q_w,
+        k_weight=k_w,
+        gate_output=gate_act,
+        num_live_tokens=live_rows,
+        num_q_heads=nq,
+        num_kv_heads=nkv,
+        head_size=hdim,
+        main_eps=1e-6,
+        rope_dim=rdim,
+        write_bf16_qkv=not decode_mode,
+        fuse_main_c8_query=decode_mode,
+        main_key_cache=kc_act,
+        main_value_cache=vc_act,
+        main_key_scale_cache=ks_act,
+        main_v_scale=v_scale,
+        main_slot_mapping=main_slots,
+    )
+    assert torch.equal(gate_act, gate_ref) and torch.equal(vc_act, vc_ref)
+    torch.testing.assert_close(ks_act, ks_ref, rtol=1e-6, atol=1e-7)
+    kc_tok = (kc_act.transpose(1, 2) if layout == "LBHNC" else kc_act).reshape(-1, nkv, hdim)
+    ks_tok = ks_act.squeeze(-1).transpose(1, 2).reshape(-1, nkv)[main_slots]
+    assert torch.equal(
+        kc_tok[main_slots].cpu(),
+        (k_ref_3d.cpu().float() / ks_tok.cpu().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8),
+    )
+    if decode_mode:
+        _, main_qs_ref = quantize_qsa_query(q_ref_3d)
+        assert q_act is None and kv_act is None and c8_q_act is not None
+        torch.testing.assert_close(c8_q_act[1], main_qs_ref, rtol=1e-6, atol=1e-7)
+        assert torch.equal(
+            c8_q_act[0].cpu(),
+            (q_ref_3d.cpu().float() / c8_q_act[1].cpu().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8),
+        )
+    else:
+        assert q_act is not None and kv_act is not None and c8_q_act is None
+        assert torch.equal(q_act, q_ref) and torch.equal(kv_act, kv_ref)
+
+
+@_REQUIRES_INT8_C8
+@torch.inference_mode()
 @pytest.mark.parametrize("tiled", [False, True])
 def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
     """Verify qsa_indexer_prepare matches unfused Indexer QLI query prep, 4:1 compression, and ring-tail commit."""
@@ -269,20 +364,15 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
         dtype=torch.int64,
         device="npu",
     )
-    comp_slots_list, k_work_list, next_c = [], [], 0
-    for r, (s, e) in enumerate(zip(req_starts[:-1], req_starts[1:])):
-        w = 0
+    comp_slots_list, next_c = [], 0
+    for s, e in zip(req_starts[:-1], req_starts[1:]):
         for tok in range(s, e):
             if (lpos_cpu[tok] + 1) % ratio == 0:
                 comp_slots_list.append(next_c)
-                k_work_list.append([r, w])
-                next_c, w = next_c + 1, w + 1
+                next_c += 1
             else:
                 comp_slots_list.append(-1)
-        if w == 0:
-            k_work_list.append([r, 0])
     compressed_slots = torch.tensor(comp_slots_list, dtype=torch.int64, device="npu")
-    k_work_meta = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
 
     raw_ref = torch.randn(2, state_sz, 1, idim, generator=gen, dtype=torch.bfloat16).npu()
     rope_ref = torch.randint(0, 64, (2, state_sz, 1, 3), generator=gen, dtype=torch.int64).npu()
@@ -348,7 +438,7 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
         query_start_loc=query_start_loc,
         logical_positions=logical_pos,
         compressed_slots=compressed_slots,
-        k_work_metadata=k_work_meta,
+        token_to_req=token_to_req,
         compressed_cache=comp_act,
         num_live_tokens=live_rows,
         index_num_q_heads=niq,
@@ -401,21 +491,16 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
         dtype=torch.int64,
         device="npu",
     )
-    comp_slots_list, k_work_list, next_cslot = [], [], 0
+    comp_slots_list, next_cslot = [], 0
     for r, (s, e) in enumerate(zip(req_starts[:-1], req_starts[1:])):
-        w_idx = 0
         for tok in range(s, e):
             lp = h + tok if r == 0 else tok - n
             if (lp + 1) % ratio == 0:
                 comp_slots_list.append(next_cslot)
-                k_work_list.append([r, w_idx])
-                next_cslot, w_idx = next_cslot + 1, w_idx + 1
+                next_cslot += 1
             else:
                 comp_slots_list.append(-1)
-        if w_idx == 0:
-            k_work_list.append([r, 0])
     compressed_slots = torch.tensor(comp_slots_list, dtype=torch.int64, device="npu")
-    k_work_metadata = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
 
     raw_ref = torch.randn(2, state_size, 1, idx_dim, generator=gen, dtype=torch.bfloat16).npu()
     rope_ref = torch.randint(0, 64, (2, state_size, 1, 3), generator=gen, dtype=torch.int64).npu()
@@ -479,7 +564,7 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
         query_start_loc=query_start_loc,
         logical_positions=logical_pos,
         compressed_slots=compressed_slots,
-        k_work_metadata=k_work_metadata,
+        token_to_req=token_to_req,
         compressed_cache=comp_act,
         num_live_tokens=live_rows,
         index_num_q_heads=idx_q_heads,

@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
-    compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker import utils as worker_utils
@@ -449,8 +448,8 @@ def test_hybrid_attention_layout_preserves_padding(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("sparse_backend", [False, True])
-def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch, sparse_backend):
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_padded_full_attention_allocation_rejects_dcp(monkeypatch, dcp_size):
     name = "model.layers.0.self_attn.attn"
     spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float16, page_size_padded=64)
     config = KVCacheConfig(
@@ -471,14 +470,12 @@ def test_padded_full_attention_allocation_preserves_backend_behavior(monkeypatch
         kv_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         cache_config=SimpleNamespace(cache_dtype="auto"),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=dcp_size),
         quant_config=None,
     )
     impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
     impl.sliding_window = None
-    layer = SimpleNamespace(
-        get_attn_backend=lambda: SparseAttentionBackend if sparse_backend else AscendAttentionBackend,
-        impl=impl,
-    )
+    layer = SimpleNamespace(impl=impl)
     _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled=True)
     assert attention_utils.using_paged_attention(None, vllm_config, spec.head_size)
     monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: vllm_config)
@@ -959,19 +956,15 @@ def test_main_dsv4_materializes_real_planner_geometry_once(monkeypatch):
         model_version="deepseek_v4",
         tokens_per_state=1,
     )
-    full_group_spec = {small_name: small_spec, large_name: large_spec, mtp_name: large_spec}
-    alias_group_spec = {aliased_large_name: large_spec}
-    assert full_group_spec is not None
-    assert alias_group_spec is not None
     groups = [
-        make_cache_group(
-            layer_names=[small_name, large_name, mtp_name],
-            kv_cache_spec=full_group_spec,
+        KVCacheGroup.from_layers(
+            {
+                small_name: FullAttentionManager.layer_config(small_spec),
+                large_name: FullAttentionManager.layer_config(large_spec),
+                mtp_name: FullAttentionManager.layer_config(large_spec),
+            }
         ),
-        make_cache_group(
-            layer_names=[aliased_large_name],
-            kv_cache_spec=alias_group_spec,
-        ),
+        KVCacheGroup.from_layers({aliased_large_name: FullAttentionManager.layer_config(large_spec)}),
     ]
     num_blocks = 3
     tuple_stride = (small_spec.page_size_bytes + large_spec.page_size_bytes) * num_blocks
@@ -3896,141 +3889,6 @@ def test_combined_mla_cache_nonzero_offset_preserves_guards_and_slot_padding(dty
     assert k_cache.storage_offset() * k_cache.element_size() == raw_offset_bytes
     assert v_cache.storage_offset() * v_cache.element_size() == raw_offset_bytes + k_block_bytes
     assert k_cache.untyped_storage().data_ptr() == v_cache.untyped_storage().data_ptr() == backing.data_ptr()
-
-
-STEP5_BLOCK = 128
-# 96 KiB main DSA page: 2 x 4 kv heads x 48 head_size x bf16 x 128 tokens.
-STEP5_MAIN_PAGE = 98304
-# 4 KiB FP8 sparse summary page: 2 x 1 head x 16 head_size x fp8 x 128.
-STEP5_SUMMARY_PAGE = 4096
-# The CSA tail-ring page mirrors the main class (96 KiB, capacity 96 rows):
-# 1 head x 384 head_size x bf16 x 128.
-STEP5_RING_PAGE = STEP5_MAIN_PAGE
-
-STEP5_NUM_BLOCKS = 3
-
-STEP5_L0 = "model.layers.0.self_attn"
-STEP5_L2 = "model.layers.2.self_attn"
-STEP5_RING = f"{STEP5_L0}.csa_tail_ring"
-STEP5_SUMMARY = f"{STEP5_L0}.sparse_summary_cache"
-
-
-def _step5_main_spec() -> AttentionSpec:
-    return AttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=4, head_size=48, head_size_v=48, dtype=torch.bfloat16)
-
-
-def _step5_summary_spec() -> AttentionSpec:
-    return AttentionSpec(block_size=STEP5_BLOCK, num_kv_heads=1, head_size=16, dtype=torch.float8_e4m3fn)
-
-
-def _step5_ring_spec() -> CircularBufferSpec:
-    return CircularBufferSpec(
-        block_size=STEP5_BLOCK,
-        num_kv_heads=1,
-        head_size=384,
-        head_size_v=0,
-        dtype=torch.bfloat16,
-        block_stride_alignment=1024,
-    )
-
-
-def _step5_tensors_and_groups():
-    """Place both main layers and the summary in one pool, overlaid by the ring."""
-    pool_size = (2 * STEP5_MAIN_PAGE + STEP5_SUMMARY_PAGE) * STEP5_NUM_BLOCKS
-    groups = [
-        make_cache_group(
-            [STEP5_L0, STEP5_L2, STEP5_SUMMARY],
-            {STEP5_L0: _step5_main_spec(), STEP5_L2: _step5_main_spec(), STEP5_SUMMARY: _step5_summary_spec()},
-        ),
-        make_cache_group([STEP5_RING], _step5_ring_spec()),
-    ]
-    tensors = [
-        KVCacheTensor(
-            size=pool_size,
-            layers=[STEP5_L0, STEP5_L2],
-            layer_stride=STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_MAIN_PAGE,
-            offset=0,
-        ),
-        KVCacheTensor(
-            size=pool_size,
-            layers=[STEP5_SUMMARY],
-            layer_stride=STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_SUMMARY_PAGE,
-            offset=2 * STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS,
-        ),
-        KVCacheTensor(
-            size=pool_size,
-            layers=[STEP5_RING],
-            layer_stride=STEP5_RING_PAGE * STEP5_NUM_BLOCKS,
-            block_stride=STEP5_RING_PAGE,
-            offset=0,
-        ),
-    ]
-    return tensors, groups
-
-
-def _step5_kv_cache_config(tensors, groups) -> KVCacheConfig:
-    return KVCacheConfig(
-        num_blocks=STEP5_NUM_BLOCKS,
-        kv_cache_tensors=tensors,
-        kv_cache_groups=groups,
-    )
-
-
-def test_step5_allocate_kv_cache_shares_backing():
-    tensors, groups = _step5_tensors_and_groups()
-    raw = worker_utils.allocate_kv_cache(
-        _step5_kv_cache_config(tensors, groups), torch.device("cpu"), KVCacheLayout.LBNHC
-    )
-
-    assert len({t.untyped_storage().data_ptr() for t in raw.values()}) == 1
-    assert raw[STEP5_L0].nbytes == raw[STEP5_L2].nbytes == STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS
-    # Views are contiguous slices at the planned offsets.
-    assert raw[STEP5_L2].data_ptr() == raw[STEP5_L0].data_ptr() + STEP5_MAIN_PAGE * STEP5_NUM_BLOCKS
-
-
-def test_step5_allocate_kv_cache_rejects_non_contiguous_step_views(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    tensors[0] = replace(tensors[0], layer_stride=tensors[0].size)
-    with pytest.raises(RuntimeError, match="out of bounds"):
-        worker_utils.allocate_kv_cache(
-            _step5_kv_cache_config(tensors, groups), torch.device("cpu"), KVCacheLayout.LBNHC
-        )
-
-
-def test_step5_allocate_kv_cache_rejects_step_view_beyond_backing(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    tensors[0] = replace(tensors[0], offset=tensors[0].size)
-    with pytest.raises(RuntimeError, match="out of bounds"):
-        worker_utils.allocate_kv_cache(
-            _step5_kv_cache_config(tensors, groups), torch.device("cpu"), KVCacheLayout.LBNHC
-        )
-
-
-def test_step5_reshape_aux_views_match_compute_layer_shape(monkeypatch) -> None:
-    tensors, groups = _step5_tensors_and_groups()
-    config = _step5_kv_cache_config(tensors, groups)
-    caches = worker_utils.allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC)
-
-    # Auxiliary layers get the typed page view straight from
-    # compute_layer_kv_cache_shape_bytes: one page per block id. The shape's
-    # trailing dim is in bytes, so the typed view halves it for bf16.
-    ring_shape = compute_layer_kv_cache_shape_bytes(_step5_ring_spec(), STEP5_NUM_BLOCKS)
-    assert tuple(caches[STEP5_RING].shape) == (*ring_shape[:3], ring_shape[3] // torch.bfloat16.itemsize)
-    assert caches[STEP5_RING].dtype is torch.bfloat16
-    assert caches[STEP5_RING].element_size() * caches[STEP5_RING].numel() == (STEP5_RING_PAGE * STEP5_NUM_BLOCKS)
-    summary_shape = compute_layer_kv_cache_shape_bytes(_step5_summary_spec(), STEP5_NUM_BLOCKS)
-    assert tuple(caches[STEP5_SUMMARY].shape) == (
-        *summary_shape[:3],
-        summary_shape[3] // torch.float8_e4m3fn.itemsize,
-    )
-    assert caches[STEP5_SUMMARY].dtype is torch.float8_e4m3fn
-    assert caches[STEP5_SUMMARY].element_size() * caches[STEP5_SUMMARY].numel() == (
-        STEP5_SUMMARY_PAGE * STEP5_NUM_BLOCKS
-    )
-    for aux, page_bytes in ((STEP5_RING, STEP5_RING_PAGE), (STEP5_SUMMARY, STEP5_SUMMARY_PAGE)):
-        assert caches[aux].stride(0) * caches[aux].element_size() == page_bytes
 
 
 @pytest.mark.parametrize(

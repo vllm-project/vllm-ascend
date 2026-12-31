@@ -32,6 +32,9 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
+    AscendGDNPCPBackend,
+    AscendGDNPCPHostMetadataBuilder,
+    AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1280,6 +1283,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         device=torch.device("cpu"),
         num_heads=128,
         num_speculative_tokens=0,
+        builder_cls=KimiKDAHostMetadataBuilder,
     )
     builder.vllm_config.model_config.hf_text_config = SimpleNamespace(
         linear_attn_config={"num_heads": 32},
@@ -1292,6 +1296,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         torch.device("cpu"),
     )
 
+    assert not chunk_meta.head_sharded_pcp
     _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens)
 
 
@@ -1365,6 +1370,45 @@ def test_fused_backend_selects_host_metadata_only_when_supported(monkeypatch):
         lambda: SimpleNamespace(world_size=1),
     )
     assert AscendGDNFusedAttentionBackend.get_builder_cls() is AscendGDNAttentionMetadataBuilder
+
+
+@pytest.mark.parametrize(
+    "tp_size,dtype,fused,host_only",
+    [
+        (1, torch.bfloat16, True, True),
+        (1, torch.float16, True, False),
+        (1, torch.bfloat16, False, False),
+        (2, torch.bfloat16, True, False),
+        (1, None, True, False),
+    ],
+)
+def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch, tp_size, dtype, fused, host_only):
+    from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+
+    _patch_missing_runtime_cdiv(monkeypatch)
+    config = _make_vllm_config(num_heads=16)
+    config.parallel_config.tensor_parallel_size = tp_size
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.model_config.dtype = dtype
+    current_config = config if dtype is not None else None
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_vllm_config_or_none", lambda: current_config)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_tp_group", lambda: SimpleNamespace(world_size=tp_size))
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: fused)
+
+    builder_cls = AscendGDNPCPBackend.get_builder_cls()
+    assert builder_cls is (AscendGDNPCPHostMetadataBuilder if host_only else AscendGDNPCPMetadataBuilder)
+    assert issubclass(builder_cls, PCPRecurrentMetadataBuilderMixin)
+    builder = builder_cls.__new__(builder_cls)
+    builder.vllm_config = config
+    cu_seqlens = torch.tensor([0, 4, 269], dtype=torch.int32)
+    chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
+        builder, cu_seqlens, torch.device("cpu"), build_device_metadata=builder.build_device_chunk_metadata
+    )
+    assert chunk_meta.head_sharded_pcp
+    if host_only:
+        assert chunk_meta.chunk_indices_chunk64 is None and chunk_meta.block_indices_cumsum is None
+    else:
+        _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens)
 
 
 def test_fla_prefill_supports_host_metadata(monkeypatch):

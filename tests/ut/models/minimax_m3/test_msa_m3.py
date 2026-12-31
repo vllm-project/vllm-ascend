@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
@@ -349,7 +350,7 @@ def test_sparse_backend_binds_token_major_views(layout, heads):
     physical = pages.view(torch.bfloat16).view(2, 2, heads, 128, 128)
     if layout == "LBNHC":
         physical = physical.view(2, 2, 128, heads, 128).transpose(2, 3)
-    assert physical[:, 1, -1, 3, 5].tolist() == [7, 9]
+    assert physical[1, :, -1, 3, 5].tolist() == [7, 9]
 
 
 @pytest.mark.parametrize("heads,layout", [(2, "LBNHC"), (1, "LBHNC")])
@@ -1551,13 +1552,9 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     ):
         monkeypatch.setattr(msa_m3_module, name, value)
 
-    def fill_local_lengths(source, out, world, owner, page):
-        torch.testing.assert_close(source, global_lengths, rtol=0, atol=0)
-        out.copy_(local_visible_lengths(source, world, owner, page))
-
-    lengths = MagicMock(side_effect=fill_local_lengths)
     remap = MagicMock()
-    monkeypatch.setattr(msa_m3_module, "build_local_key_lengths", lengths)
+    prepare = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "prepare_index_decode", prepare)
     monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
     span = 128 * tp * n
     spec = AscendSFAIndexerCacheSpec(
@@ -1577,7 +1574,6 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         builder.local_seq_lens_buffer,
         builder.local_page_limit_buffer,
         builder.index_slot_mapping,
-        builder.index_query_offsets,
     ]
     assert len({tensor.data_ptr() for tensor in persistent}) == len(persistent)
     from vllm_ascend.worker.v2.attn_metadata import initialize_kernel_block_table_buffers
@@ -1590,12 +1586,10 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     active, addresses = split[2] // query_len, None
     input_lengths = common.seq_lens.clone()
     for step in range(2):
-        lengths.reset_mock()
         remap.reset_mock()
+        prepare.reset_mock()
+        builder.local_page_limit_buffer.fill_(-1)
         common.block_table_tensor.add_(step)
-        global_lengths = common.seq_lens[:active]
-        if local_blocks:
-            global_lengths = (global_lengths - 1).clamp_min(0) // 128 * 128
         metadata = (
             group.build_metadata_for_cudagraph_capture(common)
             if step and not split[1]
@@ -1603,21 +1597,28 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         )
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
         torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
-        remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
-        buffers = [metadata.slot_mapping, builder.context_len_buffer, builder.index_query_offsets]
+        assert metadata.slot_mapping.data_ptr() == builder.index_slot_mapping.data_ptr()
+        assert metadata.slot_mapping.numel() == common.slot_mapping.numel()
+        decode = metadata.decode
+        if active:
+            assert decode.context_lens.data_ptr() == builder.context_len_buffer.data_ptr()
+            assert decode.local_seq_lens.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
+            assert decode.local_page_limits.data_ptr() == builder.local_page_limit_buffer.data_ptr()
+            assert decode.local_page_limits.numel() == active * query_len
+            slots = common.slot_mapping, metadata.slot_mapping
+            lens = decode.seq_lens, decode.context_lens, decode.local_seq_lens
+            prepare.assert_called_once_with(
+                *slots, *lens, builder.local_page_limit_buffer, tp, rank, query_len, local_blocks
+            )
+            remap.assert_not_called()
+        else:
+            prepare.assert_not_called()
+            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+            assert not builder.local_page_limit_buffer.any()
+        buffers = [metadata.slot_mapping, builder.context_len_buffer]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
         if active:
-            decode = metadata.decode
-            lengths.assert_called_once()
-            torch.testing.assert_close(decode.local_seq_lens, local_visible_lengths(global_lengths, tp, rank, 128))
-            assert lengths.call_args.args[0].data_ptr() == builder.local_seq_lens_buffer.data_ptr()
-            visible = (
-                (common.seq_lens[:active, None] - query_len + torch.arange(query_len, dtype=torch.int32) + 128) // 128
-            ).clamp_min(0)
-            expected_limits = local_visible_lengths((visible - local_blocks).clamp_min(0), tp, rank, 1).flatten()
-            torch.testing.assert_close(decode.local_page_limits, expected_limits, rtol=0, atol=0)
-            assert (builder.local_page_limit_buffer[expected_limits.numel() :] == 0).all()
             assert n != 1 or decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
             buffers += [
                 decode.block_table,
@@ -1629,7 +1630,6 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
             if decode.start_loc is not None:
                 buffers.append(decode.start_loc)
         else:
-            lengths.assert_not_called()
             assert metadata.decode is None or metadata.decode.seq_lens.numel() == 0
         pointers = [tensor.data_ptr() for tensor in buffers]
         assert addresses is None or pointers == addresses
@@ -2920,6 +2920,21 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, e
     assert caught.value is failure
     gather.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 2
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,packed_rows,local_only",
+    [(4, 191, None, False), (4, 192, None, True), (5, 192, None, False), (4, 0, 10_000, False)],
+)
+def test_index_page_exchange(monkeypatch, heads, tokens, packed_rows, local_only):
+    group = MagicMock(world_size=4)
+    exchange = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    rows = heads * tokens if packed_rows is None else packed_rows
+    packed = torch.empty(rows, 16, 2, dtype=torch.int32)
+    _, owned = msa_m3_npu_module._exchange_index_pages(packed, tokens, group)
+    assert owned is exchange.called is local_only
+    assert group.all_gather.called is not local_only
 
 
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:

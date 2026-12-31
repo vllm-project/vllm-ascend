@@ -27,10 +27,8 @@ from vllm.models.step5.nvidia.vl import (
     Step5ForConditionalGeneration as UpstreamStep5ForConditionalGeneration,
 )
 
-from vllm_ascend.models.step5.cache_config import Step5CacheMixin
 
-
-class AscendStep5ForConditionalGeneration(Step5CacheMixin, UpstreamStep5ForConditionalGeneration):
+class AscendStep5ForConditionalGeneration(UpstreamStep5ForConditionalGeneration):
     """Upstream Step5 VLM wrapper with the Ascend Step5 text backbone."""
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

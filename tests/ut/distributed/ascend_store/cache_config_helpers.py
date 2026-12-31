@@ -3,8 +3,12 @@
 
 from copy import copy
 from types import SimpleNamespace
+from typing import Any
 
 import torch
+from transformers import PretrainedConfig
+from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
@@ -13,6 +17,60 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 def make_sliding_group(names, spec, window):
     layer = SlidingWindowManager.layer_config(spec, sliding_window=window)
     return KVCacheGroup.from_layers(dict.fromkeys(names, layer))
+
+
+def make_vllm_config(
+    *,
+    pp_size: int = 1,
+    tp_size: int = 2,
+    pcp_size: int = 1,
+    dcp_size: int = 1,
+    rank: int = 0,
+    interleave: int = 1,
+    use_mla: bool = False,
+    num_kv_heads: int = 1,
+    prefix_match_unit: int | None = None,
+    additional_config: dict[str, Any] | None = None,
+) -> VllmConfig:
+    """Build a lightweight real VllmConfig without loading weights or NPU state."""
+    model = ModelConfig.__new__(ModelConfig)
+    model.model = "org/model"
+    model.enforce_eager = False
+    model.multimodal_config = None
+    model.hf_text_config = PretrainedConfig()
+    model.model_arch_config = ModelArchitectureConfig(
+        architectures=["LlamaForCausalLM"],
+        model_type="llama",
+        text_model_type=None,
+        hidden_size=128,
+        total_num_hidden_layers=7,
+        total_num_attention_heads=max(1, num_kv_heads),
+        head_size=16,
+        vocab_size=1024,
+        total_num_kv_heads=num_kv_heads,
+        num_experts=0,
+        num_experts_per_token=0,
+        quantization_config=None,
+        is_deepseek_mla=use_mla,
+        is_mm_prefix_lm=False,
+        rswa_window=None,
+        derived_max_model_len_and_key=(1024, None),
+    )
+    config = VllmConfig(
+        parallel_config=ParallelConfig(
+            pipeline_parallel_size=pp_size,
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=interleave,
+            rank=rank,
+        ),
+        cache_config=CacheConfig(block_size=16, cache_dtype="auto", prefix_match_unit=prefix_match_unit),
+        device_config=DeviceConfig("cpu"),
+        additional_config=dict(additional_config) if additional_config is not None else {},
+    )
+    config.model_config = model
+    return config
 
 
 def make_resolved_cache_config(config, cache=None):

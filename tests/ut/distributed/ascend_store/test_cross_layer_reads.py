@@ -49,6 +49,7 @@ def entry(layer):
 @pytest.mark.parametrize("fixed,packed", [([0], False), ([0], True), ([0, 26], True)])
 def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     config = _runtime(106, 2, "glm_loop_text", layerwise_independent_layers=fixed)
+    config.parallel_config = SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
     config.scheduler_config = SimpleNamespace(disable_hybrid_kv_cache_manager=False)
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.cache_config.prefix_cache_retention_interval = None

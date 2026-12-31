@@ -1,138 +1,250 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""DeepSeek V4 cache grouping and shared KVCacheTensor placement."""
+"""Shared-tuple cache planning geometry for DeepSeek V4."""
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import accumulate
+from types import MappingProxyType
 
 from vllm.config import VllmConfig
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import _approximate_gcd, _bucket_layers
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheLayerConfig, KVCacheTensor
+from vllm.v1.core.kv_cache_planning import _approximate_gcd
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheTensor,
+    ManagerConfig,
+    MLAAttentionSpec,
+)
 
-from vllm_ascend.attention.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.models.deepseek_v4 import get_cache_reuse_policy
+from vllm_ascend.models.deepseek_v41.cache_config import is_deepseek_v41_cache
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
 
-@dataclass(kw_only=True)
-class _C4Group(KVCacheGroup):
-    # Core projects groups with dataclasses.replace. Retain the physical page
-    # sizes even on PP stages whose local C4 layer dictionary is empty.
+@dataclass(frozen=True)
+class DeepseekV4CacheLayout:
+    """Shared-tuple geometry for a DeepSeek V4 set of KV cache groups."""
+
     page_sizes: tuple[int, ...]
+    bucketed: tuple[Mapping[int, tuple[str, ...]], ...]
+    mtp_layer_names: tuple[str, ...]
+    mtp_page_size: int
+    num_layer_tuples: int
+
+    @property
+    def bytes_per_tuple(self) -> int:
+        """Bytes one physical tuple slot occupies across every page bucket."""
+        return sum(self.page_sizes)
+
+    @property
+    def pool_bytes_per_block(self) -> int:
+        """Bytes one global block ID consumes across the shared tuple slots."""
+        return self.num_layer_tuples * self.bytes_per_tuple
 
 
-def is_deepseek_v4_groups(groups: list[KVCacheGroup]) -> bool:
-    if groups and isinstance(groups[0], _C4Group):
-        return True
-    # GLM SFA also uses turboquant_4bit_nc. Its manager pages must stay
-    # layer-contiguous when Core splits them into smaller kernel blocks.
+def _is_swa_mla(layer_config: KVCacheLayerConfig) -> bool:
+    return issubclass(layer_config.manager_cls, SlidingWindowManager) and isinstance(
+        layer_config.spec, MLAAttentionSpec
+    )
+
+
+def group_and_unify_kv_cache_specs(
+    layer_configs: Mapping[str, KVCacheLayerConfig],
+) -> list[dict[str, KVCacheLayerConfig]] | None:
+    """Group DeepSeek-V4 layer configs by block size and allocation policy."""
+    if not any(_is_swa_mla(lc) for lc in layer_configs.values()):
+        return None
+    if not any(
+        isinstance(lc.spec, MLAAttentionSpec) and lc.spec.model_version == "deepseek_v4"
+        for lc in layer_configs.values()
+    ):
+        return None
+
+    logical_block_configs: dict[int, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    grouped_swa_mla_configs: dict[tuple[int, ManagerConfig, bool], dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    for name, lc in layer_configs.items():
+        if _is_swa_mla(lc):
+            grouped_swa_mla_configs[(lc.spec.block_size, lc.manager_config, lc.spec.dcp_sharded)][name] = lc
+        elif isinstance(lc.spec, MLAAttentionSpec):
+            logical_block_configs[lc.spec.block_size][name] = lc
+
+    mla_groups = [logical_block_configs[block_size] for block_size in sorted(logical_block_configs)]
+    swa_groups = list(grouped_swa_mla_configs.values())
+    return [*mla_groups, *swa_groups]
+
+
+def _get_kv_cache_groups_uniform_groups(
+    grouped_configs: list[dict[str, KVCacheLayerConfig]],
+) -> list[KVCacheGroup]:
+    """Generate the KV cache groups from the grouped layer configs."""
+    assert len(grouped_configs) > 0
+    if any(
+        getattr(lc.spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
+        for group in grouped_configs
+        for lc in group.values()
+    ):
+        return tq_cache.group_specs(grouped_configs)
+
+    full_buckets = [g for g in grouped_configs if not _is_swa_mla(next(iter(g.values())))]
+    swa_mla_configs = [g for g in grouped_configs if _is_swa_mla(next(iter(g.values())))]
+    assert full_buckets
+    full_mla_configs = full_buckets[0]
+    assert all(isinstance(lc.spec, MLAAttentionSpec) for lc in full_mla_configs.values())
+    full_groups = [KVCacheGroup.from_layers(bucket) for bucket in full_buckets]
+
+    num_layer_tuples_per_group: list[int] = [
+        Counter(lc.spec.page_size_bytes for lc in group.values()).most_common(1)[0][1] for group in grouped_configs
+    ]
+    num_layer_tuples = _approximate_gcd(num_layer_tuples_per_group, lower_bound=num_layer_tuples_per_group[0])
+
+    assert all(_is_swa_mla(lc) for group in swa_mla_configs for lc in group.values())
+    all_page_sizes = sorted({lc.spec.page_size_bytes for lc in full_mla_configs.values()})
+    swa_mla_groups: list[KVCacheGroup] = []
+    for sm_configs in swa_mla_configs:
+        sm_page_sizes = {lc.spec.page_size_bytes for lc in sm_configs.values()}
+        layers_per_size: dict[int, list[str]] = defaultdict(list)
+        if max(sm_page_sizes) > all_page_sizes[-1]:
+            raise ValueError(
+                f"DeepSeek V4 SWA page size {max(sm_page_sizes)} exceeds the largest C4 page {all_page_sizes[-1]}"
+            )
+
+        size_to_candidate: dict[int, int] = {ps: min(x for x in all_page_sizes if x >= ps) for ps in sm_page_sizes}
+        padded_configs: dict[str, KVCacheLayerConfig] = {}
+        for layer_name, lc in sm_configs.items():
+            current_size = lc.spec.page_size_bytes
+            candidate = size_to_candidate[current_size]
+            if current_size < candidate:
+                lc = replace(lc, spec=replace(lc.spec, page_size_padded=candidate))
+            padded_configs[layer_name] = lc
+            layers_per_size[candidate].append(layer_name)
+        assert len(set(len(layers) for layers in layers_per_size.values())) == 1
+        num_layers_per_size = len(next(iter(layers_per_size.values())))
+
+        num_tuple_groups = cdiv(num_layers_per_size, num_layer_tuples)
+        layer_tuples = list(zip(*layers_per_size.values()))
+        for i in range(num_tuple_groups):
+            group_layer_tuples = layer_tuples[i::num_tuple_groups]
+            group_layer_names = [name for layer_tuple in group_layer_tuples for name in layer_tuple]
+            swa_mla_groups.append(KVCacheGroup.from_layers({name: padded_configs[name] for name in group_layer_names}))
+
+    return [*full_groups, *swa_mla_groups]
+
+
+def get_deepseek_v4_groups(configs: Mapping[str, KVCacheLayerConfig]) -> list[KVCacheGroup] | None:
+    grouped = group_and_unify_kv_cache_specs(configs)
+    if grouped is None or len(grouped) < 2:
+        return None
+    return _get_kv_cache_groups_uniform_groups(grouped)
+
+
+def get_deepseek_v4_cache_layout(
+    kv_cache_groups: Sequence[KVCacheGroup],
+) -> DeepseekV4CacheLayout:
+    """Return the geometry shared by DSV4 planning and memory accounting."""
+    canonical_specs = kv_cache_groups[0].kv_cache_specs.values()
+    if canonical_specs:
+        sorted_page_sizes = sorted({spec.page_size_bytes for spec in canonical_specs})
+    else:
+        sorted_page_sizes = sorted(
+            {spec.page_size_bytes for group in kv_cache_groups for spec in group.kv_cache_specs.values()}
+        )
+
+    mtp_layer_names: list[str] = []
+    mtp_page_sizes: set[int] = set()
+    bucketed: list[Mapping[int, tuple[str, ...]]] = []
+    for group in kv_cache_groups:
+        b: dict[int, list[str]] = defaultdict(list)
+        for name, spec in group.kv_cache_specs.items():
+            page_size = spec.page_size_bytes
+            if page_size not in sorted_page_sizes:
+                raise ValueError(f"DeepSeek V4 layer {name!r} has page size {page_size} outside the full-MLA buckets")
+            if "mtp" not in name:
+                b[page_size].append(name)
+            else:
+                mtp_layer_names.append(name)
+                mtp_page_sizes.add(page_size)
+        bucketed.append(MappingProxyType({page_size: tuple(names) for page_size, names in b.items()}))
+
+    ordinary_slots = max((len(layers) for b in bucketed for layers in b.values()), default=0)
+    num_layer_tuples = ordinary_slots + len(mtp_layer_names)
+
+    assert len(mtp_page_sizes) <= 1, "DeepSeek V4 MTP layers must have a uniform page size"
+    return DeepseekV4CacheLayout(
+        page_sizes=tuple(sorted_page_sizes),
+        bucketed=tuple(bucketed),
+        mtp_layer_names=tuple(mtp_layer_names),
+        mtp_page_size=next(iter(mtp_page_sizes), 0),
+        num_layer_tuples=num_layer_tuples,
+    )
+
+
+def materialize_deepseek_v4_tensors(layout: DeepseekV4CacheLayout, num_blocks: int) -> list[KVCacheTensor]:
+    """Build shared-backing descriptors from a resolved layout and block count."""
+    tuple_stride = layout.bytes_per_tuple * num_blocks
+    backing_size = tuple_stride * layout.num_layer_tuples
+
+    page_offsets: dict[int, int] = {}
+    page_prefix = 0
+    for page_size in layout.page_sizes:
+        page_offsets[page_size] = page_prefix * num_blocks
+        page_prefix += page_size
+
+    tensors: list[KVCacheTensor] = []
+    for group_buckets in layout.bucketed:
+        for page_size in layout.page_sizes:
+            layer_names = group_buckets.get(page_size)
+            if not layer_names:
+                continue
+            tensors.append(
+                KVCacheTensor(
+                    size=backing_size,
+                    layers=list(layer_names),
+                    offset=page_offsets[page_size],
+                    layer_stride=tuple_stride,
+                    block_stride=page_size,
+                )
+            )
+
+    normal_tuple_slots = layout.num_layer_tuples - len(layout.mtp_layer_names)
+    for index, layer_name in enumerate(layout.mtp_layer_names):
+        slot = normal_tuple_slots + index
+        tensors.append(
+            KVCacheTensor(
+                size=backing_size,
+                layers=[layer_name],
+                offset=slot * tuple_stride + page_offsets[layout.mtp_page_size],
+                layer_stride=tuple_stride,
+                block_stride=layout.mtp_page_size,
+            )
+        )
+
+    return tensors
+
+
+def deepseek_v4_cache_config(groups: Sequence[KVCacheGroup], num_blocks: int) -> list[KVCacheTensor]:
+    """Place one shared allocation. Core probes this with one block for sizing."""
+    return materialize_deepseek_v4_tensors(get_deepseek_v4_cache_layout(groups), num_blocks)
+
+
+def is_deepseek_v4_groups(kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
+    if is_deepseek_v41_cache(kv_cache_groups) or not kv_cache_groups:
+        return False
+    # GLM SFA also uses turboquant_4bit_nc. Keep non-DeepSeek V4 groups on Core placement.
     return any(
-        getattr(spec, "model_version", None) == "deepseek_v4"
-        for group in groups
+        isinstance(spec, MLAAttentionSpec) and spec.model_version == "deepseek_v4"
+        for group in kv_cache_groups
         for spec in group.kv_cache_specs.values()
     )
 
 
-def get_deepseek_v4_groups(configs: dict[str, KVCacheLayerConfig]) -> list[KVCacheGroup] | None:
-    """Use Core's block-table compatibility rules, then align V4 shared slots."""
-    if not any(isinstance(layer.spec, AscendSlidingWindowMLASpec) for layer in configs.values()):
-        return None
-    turboquant = any(
-        getattr(layer.spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE for layer in configs.values()
-    )
-    if not any(getattr(layer.spec, "model_version", None) == "deepseek_v4" for layer in configs.values()):
-        return None
-
-    full: list[dict[str, KVCacheLayerConfig]] = []
-    windows: list[dict[str, KVCacheLayerConfig]] = []
-    for bucket in _bucket_layers(configs):
-        first = next(iter(bucket.values()))
-        if issubclass(first.manager_cls, FullAttentionManager):
-            full.append(bucket)
-        else:
-            windows.append(bucket)
-    if not full:
-        return None
-
-    # C4 (main + indexer) precedes C128 even if the first model layer uses C128.
-    full.sort(key=lambda bucket: next(iter(bucket.values())).spec.block_size)
-    if turboquant:
-        return tq_cache.group_specs([KVCacheGroup.from_layers(bucket) for bucket in (*full, *windows)])
-
-    sizes = tuple(sorted({layer.spec.page_size_bytes for layer in full[0].values()}))
-    groups: list[KVCacheGroup] = [_C4Group.from_layers(full[0], page_sizes=sizes)]
-    groups.extend(KVCacheGroup.from_layers(bucket) for bucket in full[1:])
-
-    # Keep each full-attention group whole. Interleave window layers across
-    # groups to balance the number of physical slots per pipeline stage.
-    widths = [
-        max(Counter(layer.spec.page_size_bytes for layer in bucket.values()).values()) for bucket in (*full, *windows)
-    ]
-    width = _approximate_gcd(widths, lower_bound=widths[0])
-    for bucket in windows:
-        by_size: dict[int, list[tuple[str, KVCacheLayerConfig]]] = defaultdict(list)
-        for name, layer in bucket.items():
-            page = layer.spec.page_size_bytes
-            if page > sizes[-1]:
-                raise ValueError(
-                    f"DeepSeek V4 layer {name!r} needs {page} bytes, larger than the largest C4 page {sizes[-1]}"
-                )
-            target = next(size for size in sizes if size >= page)
-            if page < target:
-                layer = replace(layer, spec=replace(layer.spec, page_size_padded=target))
-            by_size[target].append((name, layer))
-        rows = list(zip(*by_size.values(), strict=True))
-        count = cdiv(len(rows), width)
-        for i in range(count):
-            layers = {name: layer for row in rows[i::count] for name, layer in row}
-            groups.append(KVCacheGroup.from_layers(layers))
-    return groups
-
-
-def deepseek_v4_cache_config(groups: list[KVCacheGroup], num_blocks: int) -> list[KVCacheTensor]:
-    """Place one shared allocation. Core probes this with one block for sizing."""
-    first = groups[0]
-    sizes = (
-        first.page_sizes
-        if isinstance(first, _C4Group)
-        else sorted({spec.page_size_bytes for spec in first.kv_cache_specs.values()})
-    )
-    offsets = dict(zip(sizes, accumulate(sizes, initial=0), strict=False))
-    buckets: list[tuple[int, int, list[str]]] = []
-    drafts: list[str] = []
-    draft_size = 0
-    for group in groups:
-        layers: dict[int, list[str]] = defaultdict(list)
-        for name, spec in group.kv_cache_specs.items():
-            size = getattr(spec, "page_size_padded", None) or spec.page_size_bytes
-            if size not in offsets:
-                raise ValueError(f"DeepSeek V4 layer {name!r} has page size {size} outside the full-MLA buckets")
-            if "mtp" in name:
-                assert draft_size in (0, size), "DeepSeek V4 MTP layers must have a uniform page size"
-                draft_size = size
-                drafts.append(name)
-            else:
-                layers[size].append(name)
-        buckets.extend((0, size, layers[size]) for size in sizes if size in layers)
-
-    # Groups share ordinary slots. Each draft reserves a whole trailing slot.
-    slots = max((len(names) for _, _, names in buckets), default=0)
-    stride = sum(sizes) * num_blocks
-    buckets.extend((slot, draft_size, [name]) for slot, name in enumerate(drafts, slots))
-    return [
-        KVCacheTensor(
-            size=stride * (slots + len(drafts)),
-            layers=names,
-            offset=slot * stride + offsets[size] * num_blocks,
-            layer_stride=stride,
-            block_stride=size,
-        )
-        for slot, size, names in buckets
-    ]
+def deepseek_v4_pool_bytes_per_block(kv_cache_groups: Sequence[KVCacheGroup]) -> int:
+    """Bytes one global block ID consumes across the shared tuple slots."""
+    return get_deepseek_v4_cache_layout(kv_cache_groups).pool_bytes_per_block
 
 
 def place_deepseek_v4_cache(
@@ -140,12 +252,12 @@ def place_deepseek_v4_cache(
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> KVCacheConfig:
-    tensors: list[KVCacheTensor]
+    """Materialize shared-tuple or TurboQuant descriptors for DeepSeek V4."""
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         _, tensors = tq_cache.cache_config(kv_cache_groups, num_blocks)
     else:
-        tensors = deepseek_v4_cache_config(kv_cache_groups, num_blocks)
-
+        layout = get_deepseek_v4_cache_layout(kv_cache_groups)
+        tensors = materialize_deepseek_v4_tensors(layout, num_blocks)
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,

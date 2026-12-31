@@ -392,10 +392,11 @@ class TestHYV4Flash(unittest.TestCase):
                     torch.testing.assert_close(actual, expected)
 
 
-def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch):
-    queries, heads, window = 6, 64, 512
+@pytest.mark.parametrize("queries", [6, 7, 8])
+def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypatch, queries):
+    heads, window = 64, 512
     seq_lens = torch.tensor([0, 3, 2000])
-    live = torch.tensor([[False] * queries, [True] * queries, [True] * 4 + [False] * 2])
+    live = torch.tensor([[False] * queries, [True] * queries, [True] * (queries - 2) + [False] * 2])
     meta = SimpleNamespace(
         decode_seq_lens=seq_lens,
         slot_mapping=torch.where(live.flatten(), 0, -1),
@@ -462,6 +463,41 @@ def test_pd_sliding_decode_defaults_to_cann_and_masks_inactive_queries(monkeypat
     assert torch.all(calls[0][2 * queries - 1, 3:] == -1)
 
 
+@pytest.mark.parametrize("queries", range(1, 10))
+def test_shared_window_matches_per_query_reads(monkeypatch, queries):
+    heads, window, page = 8, 512, 64
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.indexer = layer.topk_snapshot = layer.decode_index_scales = None
+    layer.use_pd_decode = layer.use_fp8_cache = False
+    layer.max_model_len, layer.window, layer.local_heads = 1024, window, heads
+    layer.kv_storage_width = layer.latent_dim = 4
+    layer.scale, layer.learnable_sink_param = 0.5, torch.zeros(heads)
+    table = torch.arange(18).flip(0).view(2, 9).int()
+    live = torch.ones(2, queries, dtype=torch.bool)
+    live[1, (queries + 1) // 2 :] = False
+    meta = SimpleNamespace(
+        decode_seq_lens=torch.tensor([3, 520]), slot_mapping=torch.where(live.flatten(), 0, -1), block_table=table
+    )
+    rng = torch.Generator().manual_seed(42)
+    cache = torch.randn(18 * page, 4, generator=rng)
+    query = torch.randn(2 * queries, heads, 4, generator=rng)
+    wv = torch.ones(heads, 4, 1)
+    gather = Mock(wraps=layer._gather_attention_rows)
+    monkeypatch.setattr(layer, "_gather_attention_rows", gather)
+
+    def run(shared):
+        layer.share_swa_c8_reads = shared
+        out = torch.empty(2 * queries, heads)
+        attention_backend._forward_decode_graph(layer, meta, cache, page, None, None, None, query, wv, out)
+        return out
+
+    expected = run(False)
+    torch.testing.assert_close(run(True), expected, rtol=0, atol=0)
+    expected_shape = (window + queries - 1,) if 2 <= queries <= 8 else (queries, window)
+    assert gather.call_args.args[3].shape == expected_shape
+
+
 @pytest.mark.parametrize("with_scores", [False, True])
 @pytest.mark.parametrize("empty_row", [False, True])
 def test_packed_c8_keeps_mask_and_precomputed_score_permutation(with_scores, empty_row):
@@ -520,8 +556,9 @@ def test_rope_cpu_inputs_select_original_cat_path():
 
 
 @pytest.mark.parametrize("batch", [1, 7, 8, 9, 17, 128])
-def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch):
-    queries, width, block_size = 6, 4, 4
+@pytest.mark.parametrize("queries", [6, 8])
+def test_compact_decode_tiles_keep_request_page_tables_and_output_order(monkeypatch, batch, queries):
+    width, block_size = 4, 4
     layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
     torch.nn.Module.__init__(layer)
     layer.learnable_sink_param = torch.zeros(1)
@@ -679,7 +716,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     monkeypatch.setattr(attention_backend, "native_indexpool_select", select_one)
     monkeypatch.setattr(attention_backend, "_head_bmm", lambda context, weight: context)
     out = torch.empty_like(rows)
-    query = torch.zeros(batch * queries, 1, 576)
+    query = torch.zeros(batch * queries, 1, 576, dtype=torch.bfloat16)
     attention_backend._forward_decode_graph(layer, meta, cache, 64, rows, rows, rows.T, query, None, out)
     if batch in (2, 4, 8):
         assert request_tiles == [batch]
@@ -693,7 +730,7 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(
     assert torch.equal(out, rows)
 
 
-@pytest.mark.parametrize("num_queries", [1, 6])
+@pytest.mark.parametrize("num_queries", [1, 6, 8])
 @pytest.mark.parametrize("position_ndim", [1, 2])
 def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatch, num_queries, position_ndim):
     ratio, block_size = 4, 8
@@ -1092,14 +1129,17 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
-@pytest.mark.parametrize("route", ["compact", "paged", "fallback", "error"])
-def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch, route):
+@pytest.mark.parametrize(
+    "route,queries",
+    [("paged", q) for q in range(2, 9)] + [(route, q) for route in ("compact", "fallback", "error") for q in (6, 8)],
+)
+def test_graph_admission_refreshes_fp8_history_before_tail_and_pki(monkeypatch, route, queries):
     """Check admission flags and production dispatch; A5 tests cover numerical refresh."""
     from vllm_ascend.ops.triton.hy_v4_flash import indexpool_cache, select_indexpool
 
-    batch, queries, block = 16, 6, 64
+    batch, block = 16, 64
     rows = torch.zeros(batch * queries, 1)
-    query = torch.zeros(batch * queries, 32, 576)
+    query = torch.zeros(batch * queries, 32, 576, dtype=torch.bfloat16)
     cache = torch.zeros(batch, 1, block, 1000, dtype=torch.uint8)
     layer = _decode_index_layer(cache, c8=True)
     layer.native_decode_attention = layer.decode_data_fusions = True
@@ -1677,7 +1717,7 @@ def test_executor_owned_output_reuses_graph(hash_state, monkeypatch):
     assert len(hash_state._decode_hash_graphs) == 1
 
 
-@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3]])
+@pytest.mark.parametrize("lengths", [[0, 0], [1], [1, 6, 0, 3], [8, 0, 6, 1], [8, 7], [9, 1]])
 @pytest.mark.parametrize("padding", [0, 4])
 def test_hash_results_match_request_local_reference(hash_state, lengths, padding):
     count = sum(lengths)
@@ -1700,7 +1740,9 @@ def test_hash_results_match_request_local_reference(hash_state, lengths, padding
                 hash_state.layout.pad_token_id,
                 hash_state.visual_token_ids,
             )
-    engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+    with patch.object(engram, "batched_hashes", wraps=engram.batched_hashes) as batched:
+        engram.FlashNgramHashState.prepare_batch_hashes(hash_state, ids, history, starts, output)
+        assert batched.call_count == int(all(n <= 8 for n in lengths))
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
@@ -2121,7 +2163,10 @@ def test_dummy_graph_inputs_clear_replayed_rows_without_reallocating():
         (False, 0, [1, 0], [0, 0, 0], False),
         (False, 3, [1, 0, 0], [0, 1, 3], False),
         (False, 3, [[1, 0]], [0, 1, 3], False),
-        (False, 8, [1, 0], [0, 1, 8], False),
+        (False, 8, [1, 0], [0, 1, 8], True),
+        (False, 15, [1, 0], [0, 7, 15], True),
+        (False, 16, [1, 0], [0, 8, 16], True),
+        (False, 10, [1, 0], [0, 1, 10], False),
         (False, 3, [1, 0], [0, 3, 2], False),
     ],
 )

@@ -36,7 +36,6 @@ from vllm_ascend.attention.kv_cache_interface import (
 )
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
-from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_load_kv
 from vllm_ascend.ops.triton.attention_update import prepare_attention_update
 from vllm_ascend.utils import (
@@ -72,6 +71,26 @@ def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
     """Whether an input batch still contains requests computed by the prefill path."""
     flags = apply_prefill_as_decode_mask(batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None))
     return bool(flags.any())
+
+
+def iter_pcp_segment_ranges(segments: list[Any], query_start_loc_np: np.ndarray) -> Iterator[tuple[int, int, int, int]]:
+    """Yield (request index, global start, rank-local start, length) in partition order."""
+    # TODO(vllm-project/vllm#71466): Drop the absolute RankSegment slices and
+    # their import once all supported versions return request-relative QuerySegments.
+    if segments and hasattr(segments[0], "global_batch_slice"):
+        for segment in segments:
+            yield (
+                segment.global_batch_req_idx,
+                segment.global_batch_slice.start,
+                segment.rank_local_batch_slice.start,
+                segment.num_tokens,
+            )
+        return
+
+    local_start = 0
+    for req, offset, length in segments:
+        yield req, int(query_start_loc_np[req]) + offset, local_start, length
+        local_start += length
 
 
 # Native npu_attention_update accepts at most 16 output/LSE pairs.
@@ -381,17 +400,12 @@ def ascend_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
     return MLACommonMetadataBuilder.determine_chunked_prefill_workspace_size(vllm_config)
 
 
-def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, head_size: int | None = None) -> bool:
+def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig) -> bool:
     """Check any configured PA shape for KV allocation when runtime_shape is None."""
     if vllm_config.speculative_config is not None:
         return False
     if not get_current_hardware_profile().supports(HardwareCapability.PAGED_ATTENTION):
         return False
-    # TODO: Remove this fallback when A2/A3 FIA TND supports Gemma4's
-    # 512-dim global attention heads. Decode can use PA directly; prefill is
-    # handled by the device adaptor.
-    if head_size == FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
-        return True
     from vllm.config.compilation import CUDAGraphMode
 
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
@@ -415,7 +429,7 @@ def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: Attent
         # graph capture. Their large heads cannot use strided K/V pages.
         and (
             getattr(impl, "_use_layer_aware_fia_graph_replay", False) is True
-            or (impl.sliding_window is None and using_paged_attention(None, vllm_config, spec.head_size))
+            or (impl.sliding_window is None and using_paged_attention(None, vllm_config))
         )
     )
 

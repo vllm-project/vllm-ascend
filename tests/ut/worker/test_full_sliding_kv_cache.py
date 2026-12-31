@@ -17,6 +17,7 @@ from tests import kv_cache_utils as cache_storage
 from tests.kv_cache_utils import allocate_cache, cache_groups
 from tests.ut.cache_fixtures import make_cache_group
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.kv_cache_binding import KVCacheViewMixin
 from vllm_ascend.worker import worker as worker_module
 
 
@@ -31,10 +32,10 @@ def _config():
     )
 
 
-def _cache_config(sliding_groups=5, dtype=torch.bfloat16):
+def _cache_config(sliding_groups=5, dtype=torch.bfloat16, *, head_size=8):
     # Different head dimensions and block sizes, but equal physical pages.
-    full = AttentionSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=dtype)
-    sliding = AttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=dtype)
+    full = AttentionSpec(block_size=2, num_kv_heads=1, head_size=head_size, dtype=dtype)
+    sliding = AttentionSpec(block_size=4, num_kv_heads=1, head_size=head_size // 2, dtype=dtype)
     assert full.page_size_bytes == sliding.page_size_bytes
     num_blocks = 8
     layer_size = num_blocks * full.page_size_bytes
@@ -258,3 +259,123 @@ def test_step3p5_and_step3p7_unified_full_and_sliding_cache(monkeypatch, model_t
             k, v = caches[name]
             assert torch.all(k[group_id] == group_id + slot + 1)
             assert torch.all(v[group_id] == -group_id - slot - 1)
+
+
+def _make_fake_fa3_backend():
+    class _FakeFA3Backend(KVCacheViewMixin):
+        customize_spec = staticmethod(AscendAttentionBackend.customize_spec)
+        resolve_kv_cache_spec = staticmethod(AscendAttentionBackend.resolve_kv_cache_spec)
+        get_dense_kv_cache_layout = staticmethod(AscendAttentionBackend.get_dense_kv_cache_layout)
+
+        @classmethod
+        def get_name(cls):
+            return "ASCEND_FA3"
+
+        @classmethod
+        def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
+            return AscendAttentionBackend.get_supported_kernel_block_sizes(kv_cache_spec)
+
+        @classmethod
+        def get_supported_kernel_block_sizes_for_layers(cls, kv_cache_spec=None, layer_names=None):
+            return AscendAttentionBackend.get_supported_kernel_block_sizes_for_layers(kv_cache_spec, layer_names)
+
+        @classmethod
+        def full_cls_name(cls):
+            return ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend")
+
+    return _FakeFA3Backend
+
+
+@pytest.mark.parametrize("model_type", ["gemma4", "gemma4_text", "gemma4_mtp", "gemma4_unified", "gemma4_unified_text"])
+@pytest.mark.parametrize("layout_name", ["LBNHC", "LBHNC"])
+@pytest.mark.parametrize("full_backend_kind", ["fa3", "fia"])
+def test_gemma4_uses_unified_kv_cache_and_keeps_blocks_isolated(
+    monkeypatch, model_type, layout_name, full_backend_kind
+):
+    layout = getattr(KVCacheLayout, layout_name)
+    full_backend = _make_fake_fa3_backend() if full_backend_kind == "fa3" else AscendAttentionBackend
+    cache = _cache_config(head_size=512)
+    full_names = set(cache.kv_cache_groups[0].layer_names)
+    full_layer_name = cache.kv_cache_groups[0].layer_names[0]
+    sliding_layer_name = cache.kv_cache_groups[1].layer_names[0]
+
+    owners = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda b=(full_backend if name in full_names else AscendAttentionBackend): b,
+            num_heads=4,
+            kv_sharing_target_layer_name=None,
+        )
+        for name in _specs(cache)
+    }
+    owners["g0.shared"] = SimpleNamespace(
+        get_attn_backend=lambda b=full_backend: b,
+        num_heads=4,
+        kv_sharing_target_layer_name=full_layer_name,
+    )
+    shared_layers = {"g0.shared": full_layer_name}
+
+    config = _config()
+    config.model_config.hf_text_config.model_type = model_type
+    config.cache_config.get_resolved_kv_cache_layout = lambda: layout
+    config.compilation_config = SimpleNamespace(static_forward_context=owners, cudagraph_mode=None)
+
+    monkeypatch.setattr(cache_storage, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(cache_storage, "get_layers_from_vllm_config", lambda *_: owners)
+
+    caches = allocate_cache(
+        cache,
+        torch.device("cpu"),
+        layout,
+        [2] * len(cache.kv_cache_groups),
+        shared_layers=shared_layers,
+    )
+    assert caches["g0.shared"] is caches[full_layer_name]
+    full_k, full_v = caches[full_layer_name]
+    sliding_k, sliding_v = caches[sliding_layer_name]
+    assert full_k.untyped_storage().data_ptr() == sliding_k.untyped_storage().data_ptr()
+    if layout_name == "LBNHC":
+        assert full_k.shape == (8, 2, 1, 512)
+        assert sliding_k.shape == (16, 2, 1, 256)
+    else:
+        assert full_k.shape == (8, 1, 2, 512)
+        assert sliding_k.shape == (16, 1, 2, 256)
+
+    # Verify concrete block strides and K/V byte offsets within each physical page.
+    elem_bytes = full_k.element_size()
+    full_page_bytes = _specs(cache)[full_layer_name].page_size_bytes
+    sliding_page_bytes = _specs(cache)[sliding_layer_name].page_size_bytes
+    assert full_k.stride(0) * elem_bytes == full_page_bytes
+    assert full_v.stride(0) * elem_bytes == full_page_bytes
+    assert (full_v.storage_offset() - full_k.storage_offset()) * elem_bytes == full_page_bytes // 2
+    assert sliding_k.stride(0) * elem_bytes == sliding_page_bytes // 2
+    assert sliding_v.stride(0) * elem_bytes == sliding_page_bytes // 2
+    assert (sliding_v.storage_offset() - sliding_k.storage_offset()) * elem_bytes == sliding_page_bytes // 4
+
+    # Groups overlay slot 0 while distinct layers in the same group advance by layer_stride.
+    first, second = cache.kv_cache_groups[0].layer_names
+    assert caches[first][0].data_ptr() == caches[sliding_layer_name][0].data_ptr()
+    assert caches[second][0].data_ptr() - caches[first][0].data_ptr() == cache.kv_cache_tensors[0].layer_stride
+
+    # Each group owns a distinct manager block ID in the shared pool. Writing live
+    # blocks across all six groups must not clobber any other group's K or V data.
+    for k_cache, v_cache in caches.values():
+        k_cache.zero_()
+        v_cache.zero_()
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        ratio = group.block_size // 2
+        start = group_id * ratio
+        end = start + ratio
+        for slot, name in enumerate(group.layer_names):
+            k_cache, v_cache = caches[name]
+            k_cache[start:end].fill_(10 * group_id + slot + 1)
+            v_cache[start:end].fill_(-10 * group_id - slot - 1)
+    for group_id, group in enumerate(cache.kv_cache_groups):
+        ratio = group.block_size // 2
+        start = group_id * ratio
+        end = start + ratio
+        for slot, name in enumerate(group.layer_names):
+            k_cache, v_cache = caches[name]
+            assert torch.all(k_cache[start:end] == 10 * group_id + slot + 1)
+            assert torch.all(v_cache[start:end] == -10 * group_id - slot - 1)
+            assert torch.count_nonzero(k_cache[-ratio:]) == 0
+            assert torch.count_nonzero(v_cache[-ratio:]) == 0

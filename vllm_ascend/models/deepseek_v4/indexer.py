@@ -41,7 +41,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -140,10 +140,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             else torch.float16
         )
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
-        return FullAttentionManager.layer_config(self.get_kv_cache_spec(vllm_config))
-
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         from vllm_ascend.attention.kv_cache_interface import AscendMLAAttentionSpec
         from vllm_ascend.models.layer.attention.layer import DSV4_BLOCK_SIZES
 
@@ -164,7 +161,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             data_head_size = INDEX_HEAD_DIM
             scale_dim, scale_dtype = 1, torch.float16
             padded_page = None
-        return AscendMLAAttentionSpec(
+        spec = AscendMLAAttentionSpec(
             block_size=num_states * self.compress_ratio,
             num_kv_heads=1,
             head_size=data_head_size,
@@ -176,6 +173,7 @@ class AscendDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             tokens_per_state=self.compress_ratio,
             page_size_padded=padded_page,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def forward(self): ...
 

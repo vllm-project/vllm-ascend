@@ -14,6 +14,7 @@ from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.forward_context import override_forward_context
 from vllm.model_executor import offloader
+from vllm.model_executor.layers.quantization import dequant_linear
 from vllm.model_executor.models import deepseek_v2
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
@@ -43,10 +44,12 @@ from vllm_ascend.models.glm54.loop import (
     use_model_rope,
 )
 from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.models.glm54.quantization import configure_indexer_wk
 from vllm_ascend.ops import mla
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.mla import mla_forward
 from vllm_ascend.patch.worker.patch_deepseek_v2 import _should_skip_indexer_init
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.utils import should_reuse_topk
@@ -131,6 +134,77 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
     with pytest.raises(ValueError, match="GLM-5.4"):
         validate_glm54_config(value)
+
+
+def test_catlass_pcp_producer_requires_compatible_layout_and_roles(monkeypatch):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.model_config.hf_config.num_attention_heads = 64
+    value.model_config.hf_config.index_n_heads = 32
+    value.model_config.hf_config.index_head_dim = 128
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config.indexer_kv_dtype = "mxfp8"
+    children = [
+        {"kv_connector": name, "kv_role": "kv_producer"} for name in ("MooncakeConnectorV2", "AscendStoreConnector")
+    ]
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
+    )
+    profile = SimpleNamespace(device_adaptor_family=glm54_config.DeviceAdaptorFamily.FP8_OPTIMIZED)
+    monkeypatch.setattr(glm54_config, "get_current_hardware_profile", lambda: profile)
+    assert validate_glm54_config(value) == Glm54Layout(2, 2, 2, 6)
+    value.cache_config.block_size = 64
+    with pytest.raises(ValueError, match="128-token"):
+        validate_glm54_config(value)
+    value.cache_config.block_size = 128
+    value.parallel_config.decode_context_parallel_size = 2
+    with pytest.raises(ValueError, match="DCP=1"):
+        validate_glm54_config(value)
+    value.parallel_config.decode_context_parallel_size = 1
+    children = value.kv_transfer_config.kv_connector_extra_config["connectors"]
+    children[1]["kv_connector"] = "MooncakeConnectorV2"
+    with pytest.raises(ValueError, match="MooncakeConnectorV2"):
+        validate_glm54_config(value)
+    children[1]["kv_connector"] = "AscendStoreConnector"
+    children[0]["kv_role"] = "kv_consumer"
+    value.kv_transfer_config.kv_role = "kv_producer"
+    assert not glm54_config.uses_catlass_producer(value)
+
+
+def test_empty_pcp_rank_still_publishes_its_window(monkeypatch):
+    impl = Glm54SFAImpl.__new__(Glm54SFAImpl)
+    impl.is_pcp_decode_sharded = False
+    impl._parallel_o_proj = None
+    impl.preprocess_type = PreprocessType.PROLOG_V3
+    q = torch.ones(2, 1, 2)
+    impl._sfa_preprocess_prolog_v3 = Mock(return_value=(None, q, q, None))
+    impl._sync_pcp_kv_cache = Mock()
+    impl._attend_window = Mock(side_effect=AssertionError("no query on this rank"))
+    impl._v_up_proj = lambda t: t.flatten(1)
+    impl.o_proj = lambda t: (t, None)
+    cache = (torch.empty(1),)
+    slots = torch.IntTensor([-1, -1])
+    meta = SimpleNamespace(
+        pcp_partitioned=True,
+        num_prefills=0,
+        pcp_has_global_prefill=True,
+        num_actual_tokens=0,
+        num_input_tokens=2,
+        pcp_prolog_local_slots=slots,
+        cos=q,
+        sin=q,
+    )
+    layer = glm54_attention.LoopAttentionImpl(SimpleNamespace(impl=impl, layer_name="main", kv_cache=cache), 128)
+    wait, save = Mock(), Mock()
+    monkeypatch.setattr(attention_utils, "maybe_save_kv_layer_to_connector", save)
+    monkeypatch.setattr(attention_utils, "wait_for_kv_layer_from_connector", wait)
+    with override_forward_context(SimpleNamespace(attn_metadata={"main": meta})):
+        result = layer.forward("window", torch.ones(2, 2), cache, meta, torch.ones(2, 2))
+    torch.testing.assert_close(result, torch.zeros_like(result))
+    wait.assert_called_once_with("window")
+    impl._sync_pcp_kv_cache.assert_called_once_with(cache, meta)
+    save.assert_called_once_with("window", list(cache))
 
 
 def test_mtp_is_supported():
@@ -391,26 +465,43 @@ def projection(method_cls):
 
 
 @pytest.mark.parametrize("hisparse", [False, True])
-def test_mxfp8_indexer_wk_decodes_scale_and_preserves_reload_storage(monkeypatch, hisparse):
-    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
-
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
+def test_indexer_wk_load_and_reload_preserve_fused_bf16_rows(monkeypatch, scale_dtype, hisparse):
+    scheme = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
+    scheme.group_size = 32
     wk = nn.Module()
-    wk.weight = nn.Parameter(torch.zeros(1, 160, dtype=torch.float8_e4m3fn), requires_grad=False)
-    encoded = torch.tensor([[0, 126, 127, 128, 255]], dtype=torch.uint8)
-    wk.weight_scale = nn.Parameter(encoded.clone(), requires_grad=False)
-    original_storage = wk.weight_scale.data_ptr()
-    wk.quant_method = DequantLinearMethod(Mock())
-
-    def dequantize(self, layer):
-        torch.testing.assert_close(layer.weight_scale, encoded.view(torch.float8_e8m0fnu).float(), equal_nan=True)
-
-    monkeypatch.setattr(DequantLinearMethod, "process_weights_after_loading", dequantize)
-    monkeypatch.setattr(indexer_module.AscendSFAIndexerBackend, "__init__", lambda *_: None)
+    wk.params_dtype = torch.bfloat16
+    wk.quant_method = dequant_linear.DequantLinearMethod(AscendLinearMethod(scheme))
+    wk.quant_method.bf16_method = Mock()  # Skip platform-specific GEMM packing.
+    monkeypatch.setattr(dequant_linear, "_dequantize", Mock(side_effect=AssertionError("unsupported E8M0 cast")))
+    monkeypatch.setattr(indexer_module.AscendSFAIndexerBackend, "__init__", lambda self, *_: nn.Module.__init__(self))
     backend = glm54_attention.Glm54HiSparseIndexerBackend if hisparse else glm54_attention.Glm54IndexerBackend
     backend(SimpleNamespace(wk=wk), 64)
-    wk.quant_method.process_weights_after_loading(wk)
-    assert wk.weight_scale.data_ptr() == original_storage
-    torch.testing.assert_close(wk.weight_scale, encoded)
+
+    # Core loads FP8 bytes at offset zero. The last row belongs to weights_proj.
+    fused = torch.full((3, 64), 7, dtype=torch.bfloat16)
+    scales = torch.tensor([[126, 128], [127, 255]], dtype=torch.uint8)
+    wk.weight_scale = nn.Parameter(scales.view(scale_dtype), requires_grad=False)
+    for value in (1.5, -2.0):
+        fp8 = fused.view(torch.float8_e4m3fn).reshape(-1, 64)[:2]
+        fp8.copy_(torch.full((2, 64), value).to(fp8.dtype))
+        wk.weight = nn.Parameter(fp8, requires_grad=False)
+        wk.quant_method.process_weights_after_loading(wk)
+        expected = value * scales.view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=1)
+        torch.testing.assert_close(fused[:2], expected.bfloat16(), equal_nan=True)
+        torch.testing.assert_close(fused[2], torch.full_like(fused[2], 7))
+        assert wk.weight.data_ptr() == fused.data_ptr() and wk.weight.dtype == torch.bfloat16
+        assert wk.weight_scale.retired
+
+
+def test_indexer_wk_keeps_other_checkpoint_methods():
+    base = AscendLinearMethod(AscendFp8BlockLinearMethod.__new__(AscendFp8BlockLinearMethod))
+    wrapped = dequant_linear.DequantLinearMethod(base)
+    for method in (wrapped, AscendUnquantizedLinearMethod()):
+        wk = SimpleNamespace(quant_method=method)
+        configure_indexer_wk(SimpleNamespace(wk=wk))
+        assert wk.quant_method is method
+    assert wrapped.base is base
 
 
 def make_sfa_impl(monkeypatch, vllm_config, kv_b_proj, *, hisparse=False):

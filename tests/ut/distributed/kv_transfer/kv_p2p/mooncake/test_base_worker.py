@@ -354,6 +354,7 @@ def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type,
         group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     else:
         group = make_cache_group(list(specs), specs)
+    layout = KVCacheLayout.LBNHC
     # Core splits manager blocks only for layer-compact storage. Pack all
     # layers into the same allocation with a separate page stride per layer.
     total_bytes = 2 * sum(s.page_size_bytes for s in specs.values())
@@ -372,8 +373,11 @@ def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type,
         offset += 2 * layer_spec.page_size_bytes
     config = KVCacheConfig(num_blocks=2, kv_cache_tensors=tensors, kv_cache_groups=[group])
     vllm_config = SimpleNamespace(
-        model_config=None,
-        cache_config=SimpleNamespace(cache_dtype="int8"),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="minimax_m3_vl_text")),
+        cache_config=SimpleNamespace(
+            cache_dtype="int8", get_resolved_kv_cache_layout=lambda: layout, prefix_cache_retention_interval=None
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
         additional_config={},
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config={}),
     )
@@ -387,7 +391,7 @@ def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type,
             "layer.0.indexer": SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend),
         },
     )
-    caches = allocate_cache(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
+    caches = allocate_cache(config, torch.device("cpu"), layout, [128])
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
     worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
@@ -403,7 +407,7 @@ def test_register_c8_caches_preserves_component_strides(monkeypatch, group_type,
     metadata = worker.xfer_handshake_metadata
     assert metadata.layer_names == list(specs)
     assert metadata.block_lens == [[16384, 16384, 512]] * 2 + [[1024, 512]]
-    expected_strides = metadata.block_lens if planes else [[33280] * 3] * 2 + [[1536, 1536]]
+    expected_strides = [[33280] * 3] * 2 + [[1024, 512] if planes else [1536, 1536]]
     assert metadata.block_strides == expected_strides
     assert metadata.block_size_scales == [[2] * 3, [2] * 3, [2, 2]]
     assert caches["layer.0"][2].shape == (4, 1, 128, 1)

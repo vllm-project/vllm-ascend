@@ -156,38 +156,36 @@ def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
     )
 
 
-def _validate_fa3_common_constraints(config, selector) -> bool:
+def _validate_fa3_common_constraints(config, selector, *, allow_mm_prefix: bool = False) -> bool:
     """Validate the selected layer's attention properties and FA3 availability."""
     from vllm.v1.attention.backend import AttentionType
 
+    disallowed_flags = (
+        "has_sink",
+        "use_dcp",
+        *(("use_mm_prefix",) if not allow_mm_prefix else ()),
+        "use_per_head_quant_scales",
+        "use_batch_invariant",
+        "use_adaptive_verification",
+        "use_rswa",
+    )
     return (
         selector.attn_type == AttentionType.DECODER
         and selector.dtype in (torch.float16, torch.bfloat16)
         and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
-        and not any(
-            getattr(selector, flag, False)
-            for flag in (
-                "has_sink",
-                "use_dcp",
-                "use_mm_prefix",
-                "use_per_head_quant_scales",
-                "use_batch_invariant",
-                "use_adaptive_verification",
-                "use_rswa",
-            )
-        )
+        and not any(getattr(selector, flag, False) for flag in disallowed_flags)
         and not getattr(config.speculative_config, "enable_adaptive_verification", False)
         and util.find_spec("flash_attn_npu_3") is not None
     )
 
 
-def _validate_fa3_global_constraints(config, *, allow_local_draft: bool) -> bool:
+def _validate_fa3_global_constraints(config, *, allow_local_draft: bool, allow_pipeline_parallel: bool = False) -> bool:
     """Validate target-global constraints unless a local draft explicitly owns FA3."""
     if allow_local_draft:
         return True
     parallel = config.parallel_config
     return (
-        parallel.pipeline_parallel_size == 1
+        (allow_pipeline_parallel or parallel.pipeline_parallel_size == 1)
         and parallel.decode_context_parallel_size == 1
         and not getattr(config.quant_config, "enable_c8_quant", False)
     )
@@ -239,6 +237,17 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
     config = get_current_vllm_config_or_none()
     if config is None or config.model_config is None:
         return False
+    if _uses_gemma4_fa3(config, selector):
+        _require_gemma4_fa3(config, selector)
+        return True
+    # Step5 SWA can use FA3 without a speculative or draft model.
+    if _uses_step5_fa3(config):
+        return (
+            config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+            and _validate_fa3_common_constraints(config, selector)
+            and _validate_fa3_global_constraints(config, allow_local_draft=False, allow_pipeline_parallel=True)
+        )
+
     spec = config.speculative_config
     if spec is None or spec.draft_model_config is None:
         return False
@@ -271,13 +280,67 @@ def _validate_flash_attn_npu_3(backend_key, selector) -> bool:
         and _is_supported_flash_attn_draft(spec, model_tag)
         and not getattr(selector, "use_pcp", False)
     )
-    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_step5_fa3(config) or _uses_qwen_fa3(config)):
+    if not (local_glm_dflash or _uses_minimax_fa3(config) or _uses_qwen_fa3(config)):
         return False
     return (
         config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
         and _validate_fa3_common_constraints(config, selector)
         and _validate_fa3_global_constraints(config, allow_local_draft=local_glm_dflash)
     )
+
+
+def _uses_gemma4_fa3(config, selector) -> bool:
+    """Select FA3 for A2/A3 Gemma 4 512-dim full-attention decoder layers."""
+    from vllm.v1.attention.backend import AttentionType
+
+    if FlashAttentionNpu3Model.GEMMA4 not in get_current_hardware_profile().flash_attn_npu_3_models:
+        return False
+    if (
+        getattr(selector, "head_size", None) != 512
+        or getattr(selector, "has_sliding_window", False)
+        or getattr(selector, "attn_type", AttentionType.DECODER) != AttentionType.DECODER
+    ):
+        return False
+    hf_text_config = getattr(config.model_config, "hf_text_config", None)
+    return getattr(hf_text_config, "model_type", None) in {
+        "gemma4",
+        "gemma4_text",
+        "gemma4_mtp",
+        "gemma4_unified",
+        "gemma4_unified_text",
+    }
+
+
+def _require_gemma4_fa3(config, selector) -> None:
+    """Reject unsupported full-attention layers before binding the required FA3 backend."""
+    # The inner HF config names Gemma4ForCausalLM. The resolved architecture
+    # preserves SlotDecision even before it sets the document ranges on its layers.
+    # TODO: Allow SlotDecision once FA3 consumes block-bidirectional document ranges.
+    if getattr(config.model_config, "architecture", None) == "Gemma4ForSlotDecision":
+        raise ValueError("A2/A3 Gemma 4 FA3 does not support the document masks required by Gemma4ForSlotDecision.")
+    if getattr(selector, "use_non_causal", False):
+        raise ValueError("A2/A3 Gemma 4 FA3 requires causal full attention (use_non_causal=False).")
+    if util.find_spec("flash_attn_npu_3") is None:
+        raise ValueError(
+            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3), "
+            "but flash_attn_npu_3 is not installed. Please install flash_attn_npu."
+        )
+    # Standard Gemma 4 applies the bidirectional vision mask only to sliding layers.
+    # A query-only MTP layer may still inherit use_mm_prefix on a causal full layer.
+    if not (
+        config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is None
+        and _validate_fa3_common_constraints(config, selector, allow_mm_prefix=True)
+        and _validate_fa3_global_constraints(
+            config,
+            allow_local_draft=False,
+            allow_pipeline_parallel=config.speculative_config is None,
+        )
+    ):
+        raise ValueError(
+            "A2/A3 Gemma 4 512-dim full attention requires flash_attn_npu_3 (FA3) with FP16/BF16 KV cache "
+            "and supported attention/parallelism settings."
+        )
 
 
 def _uses_step5_fa3(config) -> bool:
@@ -319,10 +382,11 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
+    draft_architectures = {"DFlash2DraftModel", "LiLiCorrDraftModel"}
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        and bool(draft_architectures.intersection(spec.draft_model_config.architectures or ()))
     )
 
 

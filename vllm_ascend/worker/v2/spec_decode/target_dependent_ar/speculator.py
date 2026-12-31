@@ -52,6 +52,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.utils import model_supports_dcp
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
@@ -180,6 +181,30 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
         if draft_vocab_size == target_vocab_size:
             draft_model.draft_id_to_target_id = None
 
+    @staticmethod
+    def _restore_draft_attention_output_width(model: torch.nn.Module) -> None:
+        """Restore full attention output width for drafts using OProj TP.
+
+        Upstream derives Attention.num_output_heads from o_proj.tp_size for
+        replicated-Q support. OProjRowParallelOp still expects all local heads and
+        shards them across the OTP group itself.
+        """
+        for module in model.modules():
+            o_proj = getattr(module, "o_proj", None)
+            attn = getattr(module, "attn", None)
+            if o_proj is None or attn is None:
+                continue
+            if not isinstance(getattr(o_proj, "custom_op", None), OProjRowParallelOp):
+                continue
+            if not hasattr(attn, "num_output_heads") or not hasattr(attn, "num_heads"):
+                continue
+            head_size = getattr(attn, "head_size_v", getattr(attn, "head_size", None))
+            if head_size is None:
+                continue
+            if attn.num_heads * head_size != o_proj.input_size:
+                continue
+            attn.num_output_heads = attn.num_heads
+
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         if self.vllm_config.parallel_config.pipeline_parallel_size > 1:
@@ -207,6 +232,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 )
         finally:
             self.vllm_config = target_config
+        if getattr(self, "method", None) in ("eagle", "eagle3"):
+            self._restore_draft_attention_output_width(draft_model)
         # Weight post-processing can determine the final quantization type.
         self.draft_vllm_config.model_config.__dict__["draft_moe_quant_types"] = {
             layer.layer_name: layer.quant_type
