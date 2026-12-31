@@ -93,9 +93,13 @@ local ranks in the order you want them assigned.
 For supported models, decode requests are sharded when
 `--prefill-context-parallel-size` is greater than 1 and
 `--decode-context-parallel-size` is 1. Each decode request in a batch is
-assigned to one PCP rank in round-robin order, including during speculative
-target verification. When `--decode-context-parallel-size` is greater than 1,
-decode requests remain replicated across PCP ranks.
+assigned to one PCP rank. The default `round_robin` policy assigns owners in
+round-robin order. Set `pcp_decode_balance_policy` to `load_balance` in
+`--additional-config` to balance decode ownership by estimated attention work;
+see [PCP decode load balancing](../configuration/additional_config.md#pcp-decode-load-balancing)
+for configuration and fallback rules. Fixed-query speculative verification
+supports both policies. When `--decode-context-parallel-size` is greater than
+1, decode requests remain replicated across PCP ranks.
 
 When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
@@ -108,7 +112,7 @@ GQA models, and DSpark with SFA, Kimi-K3, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA
 model runs with the configured PCP topology, while the draft model is replicated on every PCP rank
 and runs with a logical PCP size of `1`. Configure PCP only for the target
 model. DFlash and DFlash2 also use a replicated draft with logical PCP size `1`.
-DFlash2 candidate selection merges the target LM head's vocabulary shards across
+DFlash2 candidate selection merges the target LM Head's vocabulary shards across
 both PCP and TP before computing the global candidate Top-K.
 For replicated DFlash/DFlash2 with `TP=1` and `DP=1`, keep EPLB disabled.
 

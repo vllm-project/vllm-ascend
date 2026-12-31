@@ -19,6 +19,12 @@ def test_ergo_registration_and_decoder(monkeypatch):
     from vllm.models.ergo.nvidia.ops import allreduce_norm
     from vllm.models.ergo.nvidia.ops.norm import residual_norm
 
+    from vllm_ascend.utils import vllm_version_is
+
+    # vLLM main added pipeline-parallel stages to ErgoModel.forward.
+    if not vllm_version_is("0.36.0"):
+        monkeypatch.setattr(upstream, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+
     # A native instance may already exist when the Ascend adapter is imported.
     native_moe = ErgoMoE.__new__(ErgoMoE)
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())

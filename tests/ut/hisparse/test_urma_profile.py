@@ -14,8 +14,10 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend.feature_validation import _validate_hisparse_config, _validate_hisparse_graph_mode
-from vllm_ascend.hisparse import backend, host_pool, urma_group, urma_prefetch
+from vllm_ascend.hisparse import backend, host_pool
 from vllm_ascend.hisparse.config import validate_urma_prefetch_config
+from vllm_ascend.hisparse.urma import group as urma_group
+from vllm_ascend.hisparse.urma import prefetch as urma_prefetch
 from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 
 
@@ -27,13 +29,14 @@ class _Producer(nullcontext):
 
 def _leader(ptr=11, rows=2048):
     plan = torch.empty((rows, 8), dtype=torch.int32)
-    runtime = NS(kv_dtype=torch.float8_e4m3fn, row_width=656)
+    runtime = NS(device=plan.device, kv_dtype=torch.float8_e4m3fn, row_width=656)
     group = NS(
         leader=runtime,
         followers=[NS(**vars(runtime)) for _ in range(3)],
         copy_stream=_Producer(ptr),
         shared_topk=NS(swap_host_physical_rows=plan),
     )
+    group._ascend_urma_producer_stream = group.copy_stream
     runtime.index_group = group
     cache = NS(runtime=runtime, draft_layer=False)
     cache.index_group_caches = [cache] + [NS(draft_layer=False) for _ in range(3)]
@@ -56,6 +59,7 @@ class TestUrmaProfile(TestCase):
         for target, name, value in (
             (backend, "_allocate_resolver_workspace", object()),
             (backend, "_allocate_attention_lengths", None),
+            (backend, "get_aux_stream", object()),
         ):
             mock = patch.object(target, name, return_value=value)
             mock.start()
@@ -68,17 +72,21 @@ class TestUrmaProfile(TestCase):
 
     def test_urma_opt_in_is_evaluated_on_each_profile(self):
         leader = _leader()
+        producer = leader.runtime.index_group.copy_stream
         self.config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
         self.profile(leader)
+        self.assertIsNot(leader.runtime.index_group.copy_stream, producer)
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
 
         self.config.kv_transfer_config.kv_connector_extra_config["enable_hisparse_urma_prefetch"] = True
         self.profile(leader)
         self.assertIsNotNone(leader.runtime.index_group._ascend_urma_bank)
+        self.assertIs(leader.runtime.index_group.copy_stream, producer)
 
         self.config.kv_transfer_config.kv_connector_extra_config.pop("enable_hisparse_urma_prefetch")
         self.profile(leader)
         self.assertIsNone(leader.runtime.index_group._ascend_urma_bank)
+        self.assertIsNot(leader.runtime.index_group.copy_stream, producer)
 
     def test_profile_shares_only_compatible_banks(self):
         a, b, c, d = _leader(), _leader(rows=1024), _leader(ptr=12), _leader(rows=512)

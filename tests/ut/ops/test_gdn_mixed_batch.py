@@ -138,7 +138,19 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         "a3": AscendDeviceType.A3,
         "other_device": AscendDeviceType._310P,
     }.get(backend, AscendDeviceType.A5)
+    check_gathers = use_recovery and backend == "a5"
     with ExitStack() as stack:
+        if check_gathers:
+            # The core slices off padding, so compare storage addresses, not object identity.
+            gathers = []
+            index_select = torch.Tensor.index_select
+
+            def count_projection_gather(tensor, dim, index):
+                if dim == 0 and tensor.data_ptr() in (a.data_ptr(), b.data_ptr()) and index is prefill_tokens:
+                    gathers.append(tensor.data_ptr())
+                return index_select(tensor, dim, index)
+
+            stack.enter_context(patch.object(torch.Tensor, "index_select", count_projection_gather))
         _get_fla_gdn_prefill_op.cache_clear()
         stack.callback(_get_fla_gdn_prefill_op.cache_clear)
         fla_module = ModuleType("fla_npu.ops.ascendc")
@@ -180,11 +192,11 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         assert [call.args[1].size(0) for call in gating_calls] == (
             [total, len(prefill_tokens)] if backend == "a5" else [total]
         )
+    if check_gathers:
+        assert sorted(gathers) == sorted([a.data_ptr(), b.data_ptr()])
     if use_recovery:
         gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
-        assert [call.kwargs.get("output_raw_beta", False) for call in gating_calls] == (
-            [False, True] if backend == "a5" else [False]
-        )
+        assert [call.kwargs.get("output_raw_beta", False) for call in gating_calls] == [backend == "a5"]
         for gate_call in gating_calls:
             torch.testing.assert_close(gate_call.args[1], a[prefill_tokens])
             torch.testing.assert_close(gate_call.args[2], b[prefill_tokens])
