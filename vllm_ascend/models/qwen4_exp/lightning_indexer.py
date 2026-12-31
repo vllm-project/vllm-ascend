@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any, Protocol, TypeAlias, cast
 
@@ -16,19 +17,26 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.logger import logger
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 
+from vllm_ascend.device.device_config import get_ascend_device_type
+from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.qwen4_exp.capabilities import use_qsa_hotpath
 from vllm_ascend.ops.triton.qwen4_exp.lightning_v2_prepare import prepare_qsa_lightning_v2_inputs
 from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_mxfp4_indexer_keys
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_metadata_inputs import prepare_qli_metadata_inputs
 from vllm_ascend.ops.triton.qwen4_exp.prepare_qli_query import prepare_qli_query
-from vllm_ascend.ops.triton.qwen4_exp.qsa import pack_qsa_group_indices_npu, quantize_qsa_indexer_rows
+from vllm_ascend.ops.triton.qwen4_exp.qsa import (
+    pack_qsa_group_indices_npu,
+    qsa_store_kv_rows,
+    quantize_qsa_indexer_rows,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import INDEXER_MXFP4_KEY_BYTES, INDEXER_MXFP4_SCALE_BYTES
 
 from .c8_formats import QSAIndexerFormat, qsa_int8_c8_indexer_cache_views
 from .qsa_quantization import INDEXER_HEAD_DIM as _HEAD_DIM
 from .qsa_quantization import INDEXER_METADATA_FIELDS, INDEXER_MXFP4_PACKET_BYTES, indexer_quant_mode
 
+_MAX_INDEXER_PAGE_ROWS = 1024
 _QLI_SMALL_PAGE_STATES = 32
 QSAIndexerCache: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 _QLI_METADATA_CACHE_KEY = "_qsa_int8_qli_v2_metadata_cache"
@@ -130,6 +138,52 @@ class QSAIndexerMetadataProtocol(Protocol):
     seq_lens: torch.Tensor
 
 
+def _remap_bf16_indexer_pages(
+    cache: torch.Tensor,
+    block_table: torch.Tensor,
+    remapped_tables: dict[tuple[object, ...], torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expose dense kernel pages in the BF16 slab without moving cache data."""
+    num_pages, page_rows = cache.shape[:2]
+    width = _HEAD_DIM
+    row_stride, misalignment = divmod(cache.stride(0), width)
+    kernel_rows = math.gcd(page_rows, row_stride)
+    if kernel_rows > _MAX_INDEXER_PAGE_ROWS:
+        # HiSparse can pack 1,088 rows at TP1. Split only the operator view.
+        kernel_rows = math.gcd(kernel_rows, _MAX_INDEXER_PAGE_ROWS)
+    if (
+        cache.shape[2:] != (1, width)
+        or cache.stride(1) != width
+        or cache.stride(3) != 1
+        or misalignment
+        or row_stride < page_rows
+        or kernel_rows < 16
+        or kernel_rows % 16
+        or (num_pages - 1) * row_stride + page_rows >= (2**31) * kernel_rows
+    ):
+        if page_rows > _MAX_INDEXER_PAGE_ROWS:
+            raise ValueError(
+                f"Cannot split oversized BF16 LightningIndexerV2 pages (limit {_MAX_INDEXER_PAGE_ROWS} rows): "
+                f"shape={tuple(cache.shape)}, stride={cache.stride()}"
+            )
+        return cache, block_table
+    subpages_per_page = page_rows // kernel_rows
+    kernel_page_stride = row_stride // kernel_rows
+    dense_pages = (num_pages - 1) * kernel_page_stride + subpages_per_page
+    dense = cache.as_strided((dense_pages, kernel_rows, 1, width), (kernel_rows * width, width, width, 1))
+    # Each layer has its own K storage. Only the remapped table is shared.
+    table_view = (block_table.data_ptr(), block_table.shape, block_table.stride())
+    layout = (num_pages, subpages_per_page, kernel_page_stride, table_view)
+    if layout in remapped_tables:
+        return dense, remapped_tables[layout]
+    offsets = torch.arange(subpages_per_page, dtype=block_table.dtype, device=cache.device)
+    local_pages = block_table[..., None] * kernel_page_stride + offsets
+    valid = (block_table >= 0) & (block_table < num_pages)
+    remapped = local_pages.masked_fill_(~valid[..., None], -1).flatten(1)
+    remapped_tables[layout] = remapped
+    return dense, remapped
+
+
 def request_batched_decode_width(metadata: QSAIndexerMetadataProtocol, rows: int) -> int:
     """Return max_seqlen_q for A2/A3 request-batched INT8 QLI (mask_mode=3), or 0 for per-row TND."""
     profile = get_current_hardware_profile()
@@ -159,6 +213,9 @@ def _select_paged_tokens_int8_per_row(
     token_topk: int,
     compress_ratio: int,
     out: torch.Tensor,
+    *,
+    union_only: bool,
+    prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Fallback per-row TND INT8 QuantLightningIndexerV2 (`mask_mode=0`) when the
     request-batched decode path is unavailable."""
@@ -171,7 +228,9 @@ def _select_paged_tokens_int8_per_row(
     positions = attn_metadata.logical_positions[:rows]
     token_to_req = attn_metadata.token_to_req[:rows]
     key, key_scales = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-    query_codes, query_scales, weights = prepare_qli_query(query)
+    query_codes, query_scales, weights = (
+        prequantized_qli_query if prequantized_qli_query is not None else prepare_qli_query(query)
+    )
     block_topk = token_topk // compress_ratio
     max_seqlen_k = request_table.shape[1] * key.shape[1]
     ops = torch.ops.cann_ops_transformer
@@ -233,15 +292,11 @@ def _select_paged_tokens_int8_per_row(
         return_value=0,
         **common,
     )
-    pack_qsa_group_indices_npu(
-        groups.squeeze(1),
-        positions,
-        lengths,
-        token_to_req,
-        compress_ratio,
-        token_topk,
-        out[:rows, : block_topk + compress_ratio - 1],
-    )
+    groups = groups.squeeze(1)
+    if union_only:
+        return groups
+    pack_args = (groups, positions, lengths, token_to_req, compress_ratio, token_topk)
+    pack_qsa_group_indices_npu(*pack_args, out[:rows, : block_topk + compress_ratio - 1])
     return out
 
 
@@ -254,6 +309,7 @@ def _prepare_request_batched_lightning_v2(
     *,
     quant_mode: int,
     decode_width: int,
+    prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -269,7 +325,9 @@ def _prepare_request_batched_lightning_v2(
     if quant_mode == QSAIndexerFormat.INT8_DYNAMIC.quant_mode:
         assert isinstance(compressed_key_cache, torch.Tensor)
         key_view, key_scale = qsa_int8_c8_indexer_cache_views(compressed_key_cache)
-        query_codes, query_scale, weights = prepare_qli_query(query)
+        query_codes, query_scale, weights = (
+            prequantized_qli_query if prequantized_qli_query is not None else prepare_qli_query(query)
+        )
         prepared_inputs = (
             getattr(attn_metadata, "qsa_c8_qli_inputs", None) if rows == attn_metadata.num_actual_tokens else None
         )
@@ -317,7 +375,10 @@ def _prepare_request_batched_lightning_v2(
             weights = weights[:rows, : query.shape[1]]
         if quant_mode:
             compressed_key_cache, key_scale = indexer_cache_views(compressed_key_cache)
-            query, query_scale = quantize_indexer_rows(query, quant_mode)
+            if prequantized_qli_query is not None and quant_mode == QSAIndexerFormat.FP8_E4M3.quant_mode:
+                query, query_scale, _ = prequantized_qli_query
+            else:
+                query, query_scale = quantize_indexer_rows(query, quant_mode)
             quant_args = (
                 query_scale.squeeze(-1) if quant_mode == QSAIndexerFormat.FP8_E4M3.quant_mode else query_scale,
                 key_scale,
@@ -351,6 +412,7 @@ def qsa_select_paged_tokens_lightning_v2(
     out: torch.Tensor | None = None,
     *,
     indexer_format: QSAIndexerFormat | None = None,
+    hisparse_page_tables: dict[tuple[object, ...], torch.Tensor] | None = None,
     read_block_table: torch.Tensor | None = None,
     out_prefilled: bool = False,
     main_key: torch.Tensor | None = None,
@@ -359,6 +421,8 @@ def qsa_select_paged_tokens_lightning_v2(
     main_value_cache: torch.Tensor | None = None,
     main_slot_mapping: torch.Tensor | None = None,
     main_source_row_map: torch.Tensor | None = None,
+    union_only: bool = False,
+    prequantized_qli_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Select QSA groups with native request-batched LightningIndexerV2.
 
@@ -375,6 +439,8 @@ def qsa_select_paged_tokens_lightning_v2(
     requests have zero query length when the caller trims the query tensor.
     Generate the Liv2 schedule from the same boundaries used by the kernel.
 
+    Union-only prefill reuses LI output, including its -1 padding, and leaves
+    the packed buffer untouched. Store main K/V directly when supplied.
     A3 uses a compact INT32 output buffer. Other profiles preserve the
     established wide layout and clear unused columns before packing. Later MTP
     steps continue to reuse the buffer without invoking selection. DCP can
@@ -402,7 +468,14 @@ def qsa_select_paged_tokens_lightning_v2(
     if int8_quantized and not decode_width:
         assert isinstance(compressed_key_cache, torch.Tensor)
         return _select_paged_tokens_int8_per_row(
-            query, compressed_key_cache, attn_metadata, token_topk, compress_ratio, out
+            query,
+            compressed_key_cache,
+            attn_metadata,
+            token_topk,
+            compress_ratio,
+            out,
+            union_only=union_only,
+            prequantized_qli_query=prequantized_qli_query,
         )
 
     # Register CANN Torch operators lazily in the executing worker.
@@ -434,6 +507,7 @@ def qsa_select_paged_tokens_lightning_v2(
         compress_ratio,
         quant_mode=quant_mode,
         decode_width=decode_width,
+        prequantized_qli_query=prequantized_qli_query,
     )
     block_topk = token_topk // compress_ratio
     ops = torch.ops.cann_ops_transformer
@@ -448,6 +522,19 @@ def qsa_select_paged_tokens_lightning_v2(
     )
     if metadata is None or rows != prepared_rows:
         metadata = metadata_op(q_in.shape[1], 1, _HEAD_DIM, block_topk, batch_size=requests, **meta_kwargs, **common)
+    if (
+        not quant_mode
+        and hisparse_page_tables is not None
+        and k_in.dtype == torch.bfloat16
+        and k_in.device.type == "npu"
+        and block_table.dtype == torch.int32
+        and block_table.numel() > 0
+        and (
+            k_in.shape[1] > _MAX_INDEXER_PAGE_ROWS
+            or (get_ascend_device_type() == AscendDeviceType.A3 and not k_in.is_contiguous())
+        )
+    ):
+        k_in, block_table = _remap_bf16_indexer_pages(k_in, block_table[:requests], hisparse_page_tables)
     groups, _ = indexer_op(
         q_in,
         k_in,
@@ -460,8 +547,17 @@ def qsa_select_paged_tokens_lightning_v2(
         return_value=0,
         **common,
     )
+    groups = groups.squeeze(1)
+    if union_only:
+        if main_key is not None:
+            assert main_value is not None and main_slot_mapping is not None
+            assert main_key_cache is not None and main_value_cache is not None
+            assert main_source_row_map is None
+            qsa_store_kv_rows(main_key_cache, main_value_cache, main_slot_mapping, main_key, main_value)
+        return groups
+
     pack_args = (
-        groups.squeeze(1),
+        groups,
         attn_metadata.logical_positions[:rows],
         lengths,
         attn_metadata.token_to_req[:rows],

@@ -28,6 +28,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendSharedExperts")
         names = {
             "_apply_output_gate",
+            "_block_fp8_down_mx_scheme",
             "_can_fuse_w8a8_mxfp_activation",
             "_prepare_w8a8_mxfp_down_input",
             "_prepare_gate_up_input",
@@ -41,6 +42,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         }
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
         constant_names = {
+            "BLOCK_FP8_SWIGLU_MX_MAX_TOKENS",
             "MXFP8_ACTIVATION_GROUP_SIZE",
             "SWIGLU_MX_INPUT_ALIGNMENT",
             "SWIGLU_MX_QUANT_MODE",
@@ -55,14 +57,20 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.quant = QuantType
         self.activation_cls = type("AscendSiluAndMul", (), {})
         self.scheme_cls = type("AscendW8A8MXFP8DynamicLinearMethod", (), {"input_quant_key": lambda self: None})
+        self.block_scheme_cls = type("AscendFp8BlockLinearMethod", (), {})
         scheme_module = ModuleType("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8")
         setattr(scheme_module, self.scheme_cls.__name__, self.scheme_cls)
-        patcher = patch.dict("sys.modules", {scheme_module.__name__: scheme_module})
+        block_module = ModuleType("vllm_ascend.quantization.methods.w8a8.fp8_block")
+        setattr(block_module, self.block_scheme_cls.__name__, self.block_scheme_cls)
+        patcher = patch.dict(
+            "sys.modules", {scheme_module.__name__: scheme_module, block_module.__name__: block_module}
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.prepared_cls = PreparedLinearInput
         self.quantized = SimpleNamespace(shape=(36, 2048))
         self.fused = Mock(return_value=(self.quantized, "scale", None))
+        self.fused_block = Mock(return_value=(self.quantized, "scale"))
         self.torch = SimpleNamespace(
             bfloat16="bf16",
             float8_e4m3fn="fp8",
@@ -70,10 +78,11 @@ class TestSharedMXFPActivation(unittest.TestCase):
         )
         self.namespace: dict[str, Any] = {
             "torch": self.torch,
+            "torch_npu": SimpleNamespace(npu_swiglu_mx_quant=self.fused_block),
             "QuantType": self.quant,
             "Enum": Enum,
             "auto": auto,
-            "SubmittedSharedExpertGateUp": SimpleNamespace,
+            "SubmittedSharedExpertGateUp": lambda **kwargs: SimpleNamespace(routed_output=None, **kwargs),
             "npu_stream_switch": lambda *args, **kwargs: nullcontext(),
             "shared_experts_calculation_stream": lambda: None,
             "PreparedLinearInput": self.prepared_cls,
@@ -81,7 +90,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
             "AscendSiluAndMul": self.activation_cls,
             "F": SimpleNamespace(sigmoid=lambda x: x),
             "logger": Mock(),
-            "as_quantized_activation": lambda x, key: None,
+            "as_quantized_activation": lambda x, key, expected_layout=None: None,
             "kMxfp8Dynamic": object(),
         }
         self.load_ast(source, [paths, *constants, *methods])
@@ -105,6 +114,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor.quant_type = self.quant.W8A8MXFP
         self.executor.lora_context = None
         self.executor.multistream_overlap = True
+        self.executor.enable_block_fp8_swiglu_mx = False
         self.executor.situ_activation = None
         self.executor._a8_int_fused_activation_supported = None
         self.executor.swiglu_limit = 0.0
@@ -115,7 +125,7 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor._wait_for_routed_stage = Mock()
         self.executor._wait_for_milestone = Mock()
         self.events = SimpleNamespace(shared_activation_overlap_start="activation", routed_combine_start="combine")
-        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up)
+        self.submitted = SimpleNamespace(hidden_states="input", gate_up=self.gate_up, routed_output=None)
 
     def load_ast(self, source, nodes):
         module = ast.Module(
@@ -241,6 +251,23 @@ class TestSharedMXFPActivation(unittest.TestCase):
         self.executor.apply_activation.assert_called_once_with(self.gate_up)
         self.executor.layer.down_proj.assert_called_once_with("original_activation")
         self.assertIs(self.executor.quant_type, self.quant.W4A8MXFP)
+
+    def test_opted_in_block_fp8_keeps_shared_activation_fusion(self):
+        self.executor.quant_type = self.quant.W8A8FP
+        self.executor.enable_block_fp8_swiglu_mx = True
+        down = self.executor.layer.down_proj
+        block = self.block_scheme_cls()
+        block.use_mxfp8 = True
+        block.mxfp8_method = down.quant_method.quant_method
+        down.quant_method.quant_method = block
+
+        self.gate_up.shape = (8, self.gate_up.shape[1])
+        self.assertIs(self.executor._select_mlp_path(), self.paths.W8A8_MXFP_LINEAR)
+        self.assertTrue(self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up))
+
+        self.executor.enable_block_fp8_swiglu_mx = False
+        self.assertIs(self.executor._select_mlp_path(), self.paths.LINEAR_WRAPPER)
+        self.assertFalse(self.executor._can_fuse_w8a8_mxfp_activation(self.gate_up))
 
     def test_mixed_gate_up_and_down_schemes_keep_linear_wrappers(self):
         scheme = self.executor.layer.down_proj.quant_method.quant_method

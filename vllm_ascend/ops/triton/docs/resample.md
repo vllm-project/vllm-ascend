@@ -52,6 +52,8 @@ The operator supports:
 5. **Greedy non-bonus rejection**: does not overwrite the target argmax already written by the verification kernel; it only advances `num_sampled`.
 
 Individual `-inf` vocabulary entries are valid and contribute zero probability mass.
+When the entire random residual is empty, vLLM main draws from the target distribution
+with a Gumbel-max scan in the existing fallback path. v0.36.0 keeps the target argmax.
 
 ### Two-stage categorical flow
 
@@ -164,7 +166,8 @@ Workspace dtype is independent of the input logits dtype. Target/draft logits ar
 - `num_reqs == 0` is supported as a no-op.
 - `vocab_size == 0` is rejected.
 - Individual `-inf` logits are supported and represent zero-mass tokens. Padded vocabulary lanes are masked to zero mass and cannot be sampled.
-- NaN, `+inf`, and rows containing only `-inf` do not receive a stronger exceptional-value contract than the previous Triton Gumbel resample path. Normal masked `-inf` entries are part of the supported path.
+- For target logits, NaN, `+inf`, and rows containing only `-inf` do not receive a stronger exceptional-value contract than the previous Triton Gumbel resample path. Normal masked `-inf` entries are part of the supported path.
+- On vLLM main, when full draft logits are present and the rejected draft row has a NaN logsumexp (including all-NaN or all-`-inf` draft logits, a NaN padded tail block, or NaNs starting from step 1), both resample kernels fall back to the normalized target distribution and the verification kernel rejects the affected residual prefix (`h = 0`), so recovered tokens come from the target support. Release 0.36.0 retains the prior behavior without this fallback.
 - Full-draft residual mass is fp32 `max(p - q, 0)`. Extremely small positive residuals can be lost when `p` and `q` are nearly equal; there is no fp64 residual mode in this Triton operator.
 - `pos` is cast to int32 for the current Ascend Philox path, so valid logical positions must fit in int32.
 - Callers own index validity. In particular:
@@ -260,7 +263,7 @@ Covered behavior:
 Run on an Ascend environment with Triton enabled:
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_resample.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_resample.py
 ```
 
 Performance is validated separately with `msprof op`; the numerical UT does not use Python wall time as an operator-performance metric.

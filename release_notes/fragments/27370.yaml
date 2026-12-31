@@ -1,0 +1,8 @@
+pr: 27370
+entries:
+  - category: feature
+    text: >-
+      Qwen3.8-Flash-Next HiSparse supports Mooncake MemFabric Pull and
+      layerwise Push between TP2 and TP4 in either direction. Pull is the
+      default. For Push, set `use_layerwise` to `true` on both sides and
+      use the Decode-first proxy.

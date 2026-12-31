@@ -58,10 +58,6 @@ msgid "Common fields are:"
 msgstr "常见字段如下："
 
 msgid ""
-"To restrict the operators that are captured, configure the `list` block:"
-msgstr "如需限制捕获的算子范围，可配置 `list` 块："
-
-msgid ""
 "The `level` setting determines what can be provided—modules when `level=L0`,"
 " APIs when `level=L1`, and either modules or APIs when `level=mix`."
 msgstr ""
@@ -419,12 +415,6 @@ msgstr "- `dump.json`：详见 [dump.json 文件描述](#dumpjson-file-descripti
 msgid "`msprobe` supports three dump levels:"
 msgstr "`msprobe` 支持三种 dump 级别："
 
-msgid "### 1.1 Install msprobe"
-msgstr "### 1.1 安装 msprobe"
-
-msgid "If you need to dump CUDA graphs, you need to install from source code:"
-msgstr "如果需要 dump CUDA graph，则需要从源码安装："
-
 msgid "## 2. Collecting Data with msprobe"
 msgstr "## 2. 使用 msprobe 采集数据"
 
@@ -459,6 +449,18 @@ msgid ""
 msgstr ""
 "`output = self.conv2(input) # self.conv2 = torch.nn.Conv2d(16, 32, 5, "
 "bias=True)`"
+
+msgid "### 1.1 Install msProbe"
+msgstr "### 1.1 安装 msProbe"
+
+msgid ""
+"If you need to dump aclgraph data, you need to install from source code:"
+msgstr "如果需要转储 aclgraph 数据，则需要从源码安装："
+
+msgid ""
+"To restrict the operators that are captured, configure the `scope` and "
+"`list` fields in the `statistics` block:"
+msgstr "要限制捕获的算子，请在 `statistics` 块中配置 `scope` 和 `list` 字段："
 
 #~ msgid ""
 #~ "An L0 `dump.json` contains forward I/O for modules together with parameters."

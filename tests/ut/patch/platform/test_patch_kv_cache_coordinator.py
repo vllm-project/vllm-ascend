@@ -24,7 +24,6 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     AscendHybridKVCacheCoordinator,
 )
-from vllm_ascend.utils import vllm_version_is
 
 HASH_BLOCK_SIZE = 128
 
@@ -96,7 +95,7 @@ def _make_coordinator(
 
 @pytest.mark.parametrize("retention_interval", [None, 0, 384])
 def test_coordinator_uses_resolved_retention_interval(retention_interval):
-    if retention_interval == 384 and not vllm_version_is("0.35.0"):
+    if retention_interval == 384:
         with pytest.raises(ValueError, match="must be 0 or None"):
             _make_coordinator(use_eagle=False, retention_interval=retention_interval)
         return
@@ -396,7 +395,7 @@ def test_per_group_lookup_uses_native_manager_policy():
 
 
 def test_per_group_lookup_matches_scheduler_call_convention():
-    # RecomputeScheduler / DyntraLBScheduler / BalanceScheduler all call with
+    # RecomputeScheduler / DyntraLBScheduler both call with
     # exactly two positional args: (request.block_hashes, request.num_tokens-1).
     coordinator = _make_lookup_coordinator()
     block_hashes = ["hash-0", "hash-1"]

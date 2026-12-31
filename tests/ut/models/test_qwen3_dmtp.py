@@ -36,7 +36,7 @@ def _tiny_model(activation="silu") -> Qwen3DMTPForCausalLM:
     nn.Module.__init__(wrapper)
     model = Qwen3DMTPModel.__new__(Qwen3DMTPModel)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(hidden_size=4, dflash_config={})
+    model.config = SimpleNamespace(hidden_size=4, dflash_config={"block_size": 8})
     wrapper.config = model.config
     model._context_kv_proj = None
     model.embed_tokens = nn.Embedding(32, 4, dtype=torch.bfloat16)

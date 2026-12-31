@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from copy import deepcopy
 from dataclasses import asdict
 from types import SimpleNamespace
@@ -113,6 +114,14 @@ def test_deep_ep_engram_host_offload_auto_selection(
     monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
     monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _group: [same_node] * max(dp, 1))
     monkeypatch.setattr(edp_buffer, "deep_ep_host_storage_supported", lambda: wheel_ok)
+    monkeypatch.setattr(edp_buffer, "_engram_group_has_clos", lambda _: True)
+
+    def probe(device_group):
+        assert group is not None
+        assert expected and device_group is group.device_group
+        return 1, dp
+
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(get_physical_domain_size=probe))
     vc = SimpleNamespace(
         model_config=SimpleNamespace(enable_sleep_mode=sleep),
         parallel_config=SimpleNamespace(
@@ -132,6 +141,82 @@ def test_deep_ep_engram_host_offload_auto_selection(
 
 
 @pytest.mark.parametrize(
+    ("topology", "expected"),
+    [
+        ("clos", True),
+        ("single_rank_entry", True),
+        ("multi_domain", False),
+        ("missing", False),
+        ("non_clos", False),
+        ("unmatched_device", "Cannot identify physical device 7"),
+        ("mixed", "disagree"),
+        ("device_error", "TopoAddrInfoGet failed"),
+        ("peer_error", "rank 1 probe failed: device"),
+        ("timeout", "timed out"),
+    ],
+)
+def test_deep_ep_host_topology(monkeypatch, topology, expected):
+    import torch
+
+    from vllm_ascend.models.deepseek_v41.engram import edp_buffer
+
+    group = SimpleNamespace(world_size=2, device_group=object(), cpu_group=object())
+    clos: dict[str, object] = {"net_layer": "1", "net_type": "CLOS"}
+    mesh = {"net_layer": 0, "net_type": "TOPO_FILE_DESC"}
+
+    def read():
+        if topology == "device_error":
+            raise RuntimeError("TopoAddrInfoGet failed")
+        if topology == "single_rank_entry":
+            return 3, {"rank_list": [{"level_list": [mesh, clos]}]}
+        levels = [mesh] if topology in ("mixed", "missing") else [mesh, clos]
+        if topology == "non_clos":
+            levels = [mesh, {"net_layer": 1, "net_type": "TOPO_FILE_DESC"}]
+        physical = 7 if topology == "unmatched_device" else 3
+        ranks = [{"device_id": 0, "level_list": [clos]}, {"device_id": "3", "level_list": levels}]
+        return physical, {"rank_list": ranks}
+
+    def gather(reports, status, **kwargs):
+        assert kwargs["group"] is group.cpu_group
+        if topology == "timeout":
+            raise RuntimeError("ProcessGroup allgather timed out")
+        peer = {"mixed": "clos", "peer_error": "probe failed: device"}.get(topology, status)
+        reports[:] = [status, peer]
+
+    def probe(device_group):
+        assert device_group is group.device_group
+        assert topology in ("clos", "single_rank_entry", "multi_domain"), "must not enter the native probe without CLOS"
+        return (2, 1) if topology == "multi_domain" else (1, 2)
+
+    monkeypatch.setattr(edp_buffer, "_read_engram_topology", read)
+    monkeypatch.setattr(edp_buffer.dist, "all_gather_object", gather)
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(get_physical_domain_size=probe))
+    monkeypatch.setattr(edp_buffer, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5))
+    monkeypatch.setattr(edp_buffer, "get_engram_dp_group", lambda: group)
+    monkeypatch.setattr(edp_buffer, "in_the_same_node_as", lambda _: [True, True])
+    monkeypatch.setattr(edp_buffer, "deep_ep_host_storage_supported", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enable_sleep_mode=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, prefill_context_parallel_size=1, data_parallel_size=2),
+    )
+
+    def select():
+        return edp_buffer.should_use_deep_ep_host_offload(
+            config,
+            cpu_offload=True,
+            dp_shared_memory=True,
+            storage_dtypes=(torch.float8_e4m3fn,),
+            has_shared_pool=False,
+        )
+
+    if isinstance(expected, str):
+        with pytest.raises(RuntimeError, match=expected):
+            select()
+    else:
+        assert select() is expected
+
+
+@pytest.mark.parametrize(
     ("mode", "expected"),
     [
         ("missing", False),
@@ -143,8 +228,6 @@ def test_deep_ep_engram_host_offload_auto_selection(
     ],
 )
 def test_deep_ep_host_storage_probe(monkeypatch, mode, expected):
-    import sys
-
     from vllm_ascend.models.deepseek_v41.engram.edp_buffer import deep_ep_host_storage_supported
 
     if mode == "missing":

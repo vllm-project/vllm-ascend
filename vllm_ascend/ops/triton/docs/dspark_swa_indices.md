@@ -62,5 +62,5 @@ Accuracy tests use the real inference shapes of DeepSeek V4.1 DSpark drafting (`
 The fixed-row regression reuses the same 90-row buffers with six request slots for 90, 30, and zero active rows. It checks exact active values, cleared padding, and stable output addresses for both direct launches and ACL graph replay.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dspark_swa_indices.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_dspark_swa_indices.py
 ```

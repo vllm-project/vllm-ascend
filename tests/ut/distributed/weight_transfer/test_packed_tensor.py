@@ -28,7 +28,7 @@ from __future__ import annotations
 import sys
 import types
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -135,6 +135,7 @@ def _stub_torch_npu():
             patch.object(torch, "npu", fake_npu, create=True),
             patch.object(torch, "empty", _fake_empty),
             patch.object(torch.accelerator, "current_device_index", return_value=0),
+            patch.object(torch.accelerator, "device_index", side_effect=lambda index: nullcontext()),
             patch.object(torch.accelerator, "current_stream", side_effect=lambda *args, **kwargs: active),
             patch.object(torch, "Event", MagicMock()),
             patch.object(torch.Tensor, "record_stream", return_value=None),
@@ -305,6 +306,37 @@ def test_packed_broadcast_consumer_multiple_tensors_one_buffer():
     assert torch.equal(received[0][1].cpu(), a)
     assert received[1][0] == "b"
     assert torch.equal(received[1][1].cpu(), b)
+
+
+def test_packed_consumer_borrows_only_aligned_planned_inputs():
+    """Fallback loaders may keep tensors even after the receive slot is overwritten."""
+    packed = torch.arange(17, dtype=torch.uint8)
+    inputs = {"direct": packed[:4], "fallback": packed[4:8], "skip": packed[8:12], "unaligned": packed[13:]}
+    plan = MagicMock()
+    plan.get_dest.side_effect = {
+        "direct": [object()],
+        "fallback": None,
+        "skip": [],
+        "unaligned": [object()],
+    }.__getitem__
+    retained = []
+
+    def unpack(iterator, group, src, callback, *args, **kwargs):
+        callback([(name, inputs[name]) for name, _ in iterator])
+        packed.zero_()
+
+    def load(weights):
+        for name, tensor in weights:
+            assert (tensor.data_ptr() == inputs[name].data_ptr()) == (name in {"direct", "skip"})
+            assert torch.equal(tensor.view(torch.uint8), inputs[name])
+            if name == "fallback":
+                retained.append(tensor)
+
+    with patch(f"{_MODULE}.upstream.packed_nccl_broadcast_consumer", side_effect=unpack):
+        packed_broadcast_consumer(
+            iter((name, ([1], torch.float32)) for name in inputs), _make_group_mock(), 0, load, load_plan=plan
+        )
+    assert torch.equal(retained[0].view(torch.uint8), torch.arange(4, 8, dtype=torch.uint8))
 
 
 def test_packed_broadcast_consumer_empty_iterator():
@@ -1294,6 +1326,7 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     with (
         patch.object(torch.npu, "Stream", side_effect=streams),
         patch.object(torch.npu, "stream", side_effect=StreamContext) as context,
+        patch.object(torch.accelerator, "current_stream") as caller,
         patch.object(torch.npu, "current_stream", side_effect=lambda device=None: active[-1] if active else streams[0]),
     ):
         width = 4
@@ -1303,7 +1336,10 @@ def test_packed_producer_passes_packing_stream_to_broadcast(num_buffers):
     expected = [streams[i % num_buffers] for i in range(7)]
     assert [call.kwargs["stream"] for call in group.broadcast.call_args_list] == expected
     contexts = [call.args[0] for call in context.call_args_list]
-    assert contexts[1::2] == expected
+    # The producer enters the caller stream directly for packing.
+    assert caller.return_value.__enter__.call_count == len(expected)
+    assert caller.return_value.__exit__.call_count == len(expected)
+    assert contexts == expected
     assert active == []
     assert pending == []
     assert packed_items == 7

@@ -18,46 +18,66 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 
+from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.ascend_forward_context import MoECommType
 from vllm_ascend.attention.attention_c8_mxfp import (
-    AscendC8MXFPAttentionBackendImpl,
-    fill_mxfp_v_scale_cache,
     mxfp_paged_cache_views,
     mxfp_v_scale_cache_shape,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mxfp_v_scale import (
+    MXFPVScale,
+    QSAMXFPVScale,
+    bound_mxfp_v_scales,
+    fill_mxfp_v_scale_cache,
+    restore_mxfp_v_scales,
+)
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
+from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
-from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
+from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode import pcp_utils as draft_pcp_utils
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as ascend_dflash
 from vllm_ascend.worker.v2.spec_decode.dspark import speculator as ascend_dspark
-from vllm_ascend.worker.v2.utils import C8KVBlockZeroer, C8VScaleCacheEntry
 
 
-def _make_runner(*args, **kwargs):
+def _make_runner():
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.model = torch.nn.Module()
     runner._is_diffusion_gemma = False
     runner.ascend_config = SimpleNamespace(
+        pcp_decode_balance_policy="round_robin",
+        pcp_decode_balance_flatten_guard_tau=0.10,
         scheduler_config=SimpleNamespace(),
         sparse_kv_offload_config=SimpleNamespace(enabled=False),
         kvpp_config=SimpleNamespace(size=1),
     )
     runner.vllm_config = SimpleNamespace(
+        speculative_config=None,
         kv_transfer_config=None,
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            pcp_shard_decode_requests=False,
+        ),
     )
     runner.max_num_tokens = 16
     runner.max_num_reqs = 16
@@ -78,10 +98,10 @@ def _make_runner(*args, **kwargs):
     runner.is_last_pp_rank = False
     runner.is_pooling_model = False
     # Dump contract from the production initializer; helpers no-op on None.
-    runner.debugger = None
-    runner._debugger_started = False
+    runner._msprobe = None
     runner.attn_groups = []
     runner._target_uses_flashmla = False
+    runner.pcp_manager = None
     runner.adaptive_verification = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
@@ -115,9 +135,12 @@ _SKIP_SCOPES_FULL_TUPLES = [
 
 
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.dcp_size = dcp_size
-    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    runner.vllm_config.speculative_config = SimpleNamespace(
+        method="dspark", uses_dynamic_speculative_decoding=lambda: False
+    )
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={}, skip_drafts=True)
     active = set()
     events: list[str | tuple[str, bool]] = []
 
@@ -131,8 +154,10 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
 
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(module + "requires_collective_draft_step", lambda _: True)
     monkeypatch.setattr(
-        module + "should_skip_allreduce_across_dp_group", lambda _config, *, includes_draft_vote: base_can_skip
+        module + "should_skip_allreduce_across_dp_group",
+        lambda _config, *, require_fused_mc2_for_decode, **kwargs: require_fused_mc2_for_decode and base_can_skip,
     )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
@@ -149,6 +174,8 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
+        assert runner.model_state.force_draft is (expected_skip and not profile)
+        assert scheduler_output.skip_drafts is (not (dummy and expected_skip and not profile))
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
@@ -337,16 +364,20 @@ def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla
 
 
 @pytest.mark.parametrize(
-    "computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
+    "dcp_size,computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
     [
-        (127, 0, [True, False], True, 1),
-        (127, 3, [True, False], True, 4),
-        (0, 0, None, False, 2),
-        (0, 3, None, False, 6),
+        (1, 127, 0, [True, False], True, 1),
+        (1, 127, 3, [True, False], True, 4),
+        (1, 0, 0, None, False, 2),
+        (1, 0, 3, None, False, 6),
+        (2, 127, 0, [True, False], True, 2),
+        (2, 127, 5, [True, False], True, 12),
+        (2, 0, 5, None, False, 10),
     ],
 )
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
 def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
+    dcp_size,
     computed_prefill,
     expected_mask,
     expected_graph_eligible,
@@ -355,20 +386,22 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
     draft_tokens,
 ):
     runner = _make_runner()
+    runner.dcp_size = dcp_size
     runner.model_config.use_mla = backend != "other"
     runner._target_uses_flashmla = backend == "flashmla"
     runner.vllm_config = SimpleNamespace(
         model_config=runner.model_config,
         parallel_config=ParallelConfig(
             prefill_context_parallel_size=2,
-            decode_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
         ),
     )
     runner.pcp_manager = AscendPCPManager(
         2,
         0,
         torch.device("cpu"),
-        shard_decode_requests=True,
+        shard_decode_requests=dcp_size == 1,
+        dcp_world_size=dcp_size,
     )
     runner.pcp_manager.vllm_config = runner.vllm_config
     batch_state = _make_batch_state(
@@ -413,6 +446,7 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
     manager.vllm_config = runner.vllm_config
     runner.pcp_manager = manager
+    assert not hasattr(runner, "req_states")
     batch_state = _make_batch_state([0, 64, 127, 128], [1, 9, 4, 4], [1, 73, 128, 128])._replace(
         num_draft_tokens_np=np.array([0, 0, 3, 3], dtype=np.int32),
         prefill_runs_as_decode_np=None,
@@ -441,19 +475,9 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
     )
-    if vllm_version_is("0.35.0"):
-        # Release looks up each count by request ID after sorting.
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(
-                {"req-0": 3, "req-1": 1, "req-2": 0, "req-3": 0},
-                {"req-0": 1, "req-1": 1, "req-2": 4, "req-3": 1},
-                2,
-            )
-        )
-    else:
-        runner.adaptive_verification = SimpleNamespace(
-            _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
-        )
+    runner.adaptive_verification = SimpleNamespace(
+        _batch_budget=(batch.num_draft_tokens_np, np.array([1, 1, 4, 1], dtype=np.int32), 2)
+    )
 
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
         gathered, _ = runner.gather_batch_req_state(SimpleNamespace(), False)
@@ -461,9 +485,6 @@ def test_flashmla_reorders_adaptive_budget_with_requests():
     assert gathered.req_ids == ["req-1", "req-3", "req-0", "req-2"]
     scheduled, base, budget = runner.adaptive_verification._batch_budget
     assert budget == 2
-    if vllm_version_is("0.35.0"):
-        scheduled = [scheduled[req_id] for req_id in gathered.req_ids]
-        base = [base[req_id] for req_id in gathered.req_ids]
     np.testing.assert_array_equal(scheduled, [1, 0, 3, 0])
     np.testing.assert_array_equal(base, [1, 1, 1, 4])
 
@@ -597,10 +618,8 @@ def test_pd_recompute_preserves_decode_graph_eligible_prefill(prefill_runs_as_de
 
 
 def test_execute_model_skips_dp_coordination_when_safe():
-    runner = _make_runner(need_timing=False)
-    scheduler_output = SimpleNamespace(
-        disable_profiling_timing=True, total_num_scheduled_tokens=0, num_scheduled_tokens={}
-    )
+    runner = _make_runner()
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     coordination_context = MagicMock()
 
     with (
@@ -616,7 +635,7 @@ def test_execute_model_skips_dp_coordination_when_safe():
     ):
         runner.execute_model(scheduler_output)
 
-    mock_should_skip.assert_called_once_with(runner.vllm_config, includes_draft_vote=True)
+    mock_should_skip.assert_called_once_with(runner.vllm_config, require_fused_mc2_for_decode=False)
     mock_skip_context.assert_called_once_with()
     coordination_context.__enter__.assert_called_once_with()
     coordination_context.__exit__.assert_called_once()
@@ -734,34 +753,27 @@ def test_prepare_inputs_preserves_pcp_tokens_and_forwards_graph_padding():
     assert partition_call.keywords == []
 
 
-def _make_dump_runner(debugger=None):
-    runner = _make_runner(need_timing=False)
-    runner.debugger = debugger
+def _make_dump_runner(debugger=None, *, started=False):
+    runner = _make_runner()
+    runner._msprobe = None if debugger is None else MsProbeDumper(debugger)
+    if runner._msprobe is not None:
+        # Graph-mode dumping opens its window in load_model(); tests that do not
+        # get there seed the open window directly.
+        runner._msprobe._started = started
     runner.model = Mock()
     runner.prompt_logprobs_worker = None
-    runner._debugger_started = False
     return runner
 
 
-def test_start_dump_data_starts_debugger_and_forwards_kwargs():
+def test_dump_helpers_forward_model_and_kwargs_to_dumper():
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
 
     runner._start_dump_data(scheduled_tokens={0: 4})
+    runner._finalize_dump_data(dump=False)
 
     debugger.start.assert_called_once_with(runner.model, scheduled_tokens={0: 4})
-    assert runner._debugger_started is True
-
-
-def test_start_dump_data_noop_when_already_started():
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._start_dump_data()
-
-    debugger.start.assert_not_called()
-    debugger.step.assert_not_called()
+    debugger.step.assert_called_once_with(dump=False)
 
 
 def test_dump_helpers_noop_without_debugger():
@@ -772,36 +784,11 @@ def test_dump_helpers_noop_without_debugger():
     runner._finalize_dump_data(dump=False)
 
 
-def test_finalize_dump_data_stops_stop_capable_debugger():
-    debugger = Mock()
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.stop.assert_called_once_with()
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is False
-
-
-def test_finalize_dump_data_keeps_window_open_for_graph_debugger():
-    # AclGraphDumper has no stop(); the window stays open across steps and
-    # each step only calls step() (v1 parity).
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
-
-    runner._finalize_dump_data()
-
-    debugger.step.assert_called_once_with()
-    assert runner._debugger_started is True
-
-
 @pytest.fixture
 def stub_dp_skip_gate(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
 
 
@@ -809,7 +796,6 @@ def test_execute_model_opens_dump_window_for_real_step(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -827,7 +813,6 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=0,
         num_scheduled_tokens={},
     )
@@ -843,7 +828,6 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "stop", "step"])
     runner = _make_dump_runner(debugger)
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -857,11 +841,9 @@ def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
 
 def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=True)
     # Graph dumping starts in load_model() before capture/profile dummy runs.
-    runner._debugger_started = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={"_dummy_req_0": 4},
     )
@@ -876,11 +858,9 @@ def test_execute_model_closes_graph_dummy_run_without_writing(stub_dp_skip_gate)
 @pytest.mark.parametrize("graph_dump", [False, True])
 def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_skip_gate):
     debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=graph_dump)
     runner.pcp_manager = None
-    runner._debugger_started = graph_dump
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
@@ -901,31 +881,36 @@ def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_sk
         assert debugger.stop.call_count == 2
 
 
-def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_gate):
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+@pytest.mark.parametrize("graph_dump", [False, True])
+def test_pp_pooling_dump_finalizes_once_per_step(graph_dump, stub_dp_skip_gate):
+    debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
+    runner = _make_dump_runner(debugger, started=graph_dump)
     runner.is_pooling_model = True
     scheduler_output = SimpleNamespace(
-        disable_profiling_timing=False,
         total_num_scheduled_tokens=4,
         num_scheduled_tokens={0: 4},
     )
     intermediate = IntermediateTensors({"hidden": torch.zeros(1, 2)})
 
-    with patch.object(GPUModelRunner, "execute_model", return_value=intermediate):
-        output = runner.execute_model(scheduler_output)
+    with (
+        patch.object(GPUModelRunner, "execute_model", return_value=intermediate),
+        patch.object(GPUModelRunner, "pool", return_value="pooled"),
+    ):
+        for step in range(2):
+            assert runner.execute_model(scheduler_output) is intermediate
+            assert debugger.step.call_count == step
+            assert runner.pool() == "pooled"
+            assert debugger.step.call_count == step + 1
 
-    assert output is intermediate
-    debugger.start.assert_called_once()
-    # Non-last pooling ranks return before the worker calls pool().
-    debugger.step.assert_called_once_with()
+    assert debugger.start.call_count == (0 if graph_dump else 2)
+    if not graph_dump:
+        assert debugger.stop.call_count == 2
 
 
 def test_sample_tokens_closes_dump_cycle_on_last_rank():
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+    runner = _make_dump_runner(debugger, started=True)
     runner.pcp_manager = None
-    runner._debugger_started = True
 
     with patch.object(GPUModelRunner, "sample_tokens", return_value="out"):
         result = runner.sample_tokens("grammar")
@@ -991,7 +976,7 @@ def test_load_model_skips_dump_in_eager_mode():
 def test_load_model_joins_warmups_when_weight_loading_fails():
     # The background warmup threads touch the NPU device, so a failed load must
     # not leave them running.
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
 
     with (
         patch.object(GPUModelRunner, "load_model", side_effect=RuntimeError("OOM")),
@@ -1008,7 +993,7 @@ def test_load_model_joins_warmups_when_weight_loading_fails():
 
 @pytest.mark.parametrize("with_draft", [False, True])
 def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with_draft):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.device = torch.device("cpu")
     runner.load_config = SimpleNamespace(load_format="auto")
     runner.pp_handler = None
@@ -1023,7 +1008,12 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.compilation_config.static_forward_context = {}
     runner.compilation_config.mode = CompilationMode.NONE
     runner.req_states = Mock()
-    runner.parallel_config = SimpleNamespace(enable_batch_sharded_sampling=False)
+    runner.parallel_config = SimpleNamespace(
+        enable_batch_sharded_sampling=False,
+        _pcp_attention_auto=False,
+        decode_context_parallel_size=1,
+        decode_context_parallel_group_sizes={},
+    )
     runner.eplb = Mock(
         maybe_register_model=Mock(return_value=False), maybe_register_speculator=Mock(return_value=False)
     )
@@ -1040,7 +1030,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
-    model = SimpleNamespace()
+    model = SimpleNamespace(modules=lambda: ())
     allocated_bytes = 0
     profiling = False
     profile_count = 0
@@ -1141,12 +1131,94 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
         layer.impl._build_prolog_v3_weights.assert_called_once_with()
 
 
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_pool_non_last_pp_rank_counts_each_chunk_once(monkeypatch, use_pcp):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = True
+    counts = torch.zeros(1, dtype=torch.int32)
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=counts))
+    kv_output = KVConnectorOutput(finished_sending={"done"})
+    runner.kv_connector = Mock()
+    runner.kv_connector.post_forward.return_value = kv_output
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    if use_pcp:
+        runner.pcp_manager = Mock()
+
+    def update_counts(indices, counts, offsets):
+        counts.index_add_(0, indices, offsets.diff())
+
+    monkeypatch.setattr(vllm_model_runner, "post_update_num_computed_tokens", update_counts)
+    for chunk_size, expected in [(64, 64), (64, 128), (28, 156)]:
+        batch = SimpleNamespace(
+            idx_mapping=torch.tensor([0]), query_start_loc=torch.tensor([0, chunk_size], dtype=torch.int32)
+        )
+        if use_pcp:
+            runner.pcp_manager.global_batch = batch
+            # The two local segments belong to the same global request.
+            batch = SimpleNamespace(
+                idx_mapping=torch.tensor([0, 0]),
+                query_start_loc=torch.tensor([0, chunk_size // 4, chunk_size // 2], dtype=torch.int32),
+            )
+        runner.execute_model_state = ExecuteModelState(batch, None, None, None, None, None, {"done"}, None, None, 0)
+
+        output = runner.pool()
+
+        assert counts.tolist() == [expected]
+        assert runner.execute_model_state is None
+        assert output.kv_connector_output is kv_output
+
+    assert runner.kv_connector.post_forward.call_args_list == [call({"done"})] * 3
+    if use_pcp:
+        runner.pcp_manager.restore_hidden_states.assert_not_called()
+
+
+def test_pool_last_pp_rank_restores_pcp_token_order(monkeypatch):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = runner.is_last_pp_rank = True
+    runner.req_states = Mock()
+    runner.kv_connector = Mock()
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    runner.main_stream = runner.output_copy_stream = Mock()
+    runner.pooling_runner = Mock()
+    runner.pooling_runner.pool.return_value = ([], [True])
+    runner.postprocess_num_computed_tokens = Mock()
+    monkeypatch.setattr(
+        vllm_model_runner, "AsyncPoolingOutput", lambda model_runner_output, **kwargs: model_runner_output
+    )
+
+    manager = AscendPCPManager(2, 0, torch.device("cpu"))
+    runner.pcp_manager = manager
+    global_batch = SimpleNamespace(req_ids=["q"], num_tokens=7, num_tokens_after_padding=7)
+    manager._global_batch = global_batch
+    manager._hidden_restore_idx = torch.tensor([0, 1, 4, 5, 6, 7, 2])
+    local_batch = SimpleNamespace(req_ids=["q", "q"])
+    local_hidden = torch.tensor([[0.0], [1.0], [6.0], [-1.0]])
+    runner.execute_model_state = ExecuteModelState(
+        local_batch, None, None, local_hidden, None, None, set(), None, None, 0
+    )
+
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
+        gather = group.return_value.all_gather
+        gather.return_value = torch.cat([local_hidden, torch.arange(2, 6).float().view(-1, 1)])
+        output = runner.pool()
+        assert runner.execute_model_state is None
+        assert runner.pool() is None
+
+    gather.assert_called_once_with(local_hidden, dim=0)
+    runner.pooling_runner.pool.assert_called_once()
+    hidden, batch, req_states = runner.pooling_runner.pool.call_args.args
+    torch.testing.assert_close(hidden, torch.arange(7).float().view(-1, 1))
+    assert batch is global_batch
+    assert req_states is runner.req_states
+    assert output.req_ids == ["q"]
+    runner.postprocess_num_computed_tokens.assert_called_once_with(global_batch)
+
+
 def test_pool_closes_dump_cycle_for_pooling_models():
     # Pooling models never reach sample_tokens(): the worker calls pool()
     # directly, so the dump cycle must be closed there.
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
+    runner = _make_dump_runner(debugger, started=True)
 
     with patch.object(GPUModelRunner, "pool", return_value="pooled") as parent_pool:
         result = runner.pool()
@@ -1161,8 +1233,7 @@ def test_pool_closes_dump_cycle_for_pooling_models():
 @pytest.mark.parametrize("capturing", [False, True])
 def test_dummy_run_flushes_dump_window_without_writing(is_profile, lmhead_tp, capturing):
     debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
-    runner._debugger_started = True
+    runner = _make_dump_runner(debugger, started=True)
     runner.max_num_tokens = runner.max_num_reqs = 8
     runner.speculator = None
     runner.kv_block_zeroer = Mock()
@@ -1228,7 +1299,9 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner._draft_workspace_lane = int(speculator_cls is ascend_dspark.AscendDSparkSpeculator)
     speculator = object.__new__(speculator_cls)
     speculator.num_query_per_req, speculator.supports_mm_inputs = 3, False
-    speculator.pcp_manager = None  # KV cache initialization has not run.
+    speculator.pcp_manager = None
+    if not is_profile:
+        speculator.model_state = SimpleNamespace(force_draft=False)
     speculator.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
     speculator.use_dcp, speculator.max_num_tokens = False, 32
     speculator.input_buffers = InputBuffers(2, 32, runner.device)
@@ -1300,13 +1373,16 @@ def test_pcp_dummy_refreshes_captured_buffers_after_real_batch(num_reqs, num_tok
     }
     for name, value in captured.items():
         value.fill_(False if name == "is_padding" else 99)
-    input_buffers.seq_lens_np.fill(99)
     with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
         dummy = AscendInputBatch.make_dummy(num_reqs, num_tokens, runner.input_buffers)
 
     # execute_model stages dummy inputs before preparing attention metadata.
-    stage_name = "prepare_inputs_for_capture_or_profile"
-    staged = getattr(manager, stage_name)(dummy)
+    if vllm_version_is("0.36.0"):
+        staged = manager.prepare_inputs_for_capture_or_profile(dummy)
+    else:
+        assert not manager.should_partition_profile(is_profile=True)
+        staged, sync_state = manager.prepare_inputs_for_capture_or_profile(dummy)
+        assert sync_state is None
     block_tables, slots = runner.prepare_dummy_attn(staged)
 
     for name, value in captured.items():
@@ -1385,7 +1461,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
 ):
     from vllm_ascend.worker.v2.model_states import default
 
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     events: list[object] = []
     runner.kvpp = SimpleNamespace(
         scheduler=object() if enabled else None,
@@ -1438,7 +1514,7 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     monkeypatch.setattr(GPUModelRunner, "execute_model", forward)
     monkeypatch.setattr(
         "vllm_ascend.worker.v2.model_runner.should_skip_allreduce_across_dp_group",
-        lambda _config, *, includes_draft_vote: False,
+        lambda _config, *, require_fused_mc2_for_decode: False,
     )
     scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
     assert runner.execute_model(scheduler_output, dummy_run=dummy_run, is_profile=is_profile) is metadata
@@ -1446,29 +1522,44 @@ def test_kvpp_history_ignores_padding_and_dummy_work(
     assert state.kvpp_is_dummy_run is False
 
 
-def test_pcp_manager_cls():
-    assert _make_runner().pcp_manager_cls is AscendPCPManager
+@pytest.mark.parametrize(
+    "policy,dcp_size,expected",
+    [
+        ("round_robin", 1, AscendPCPManager),
+        ("load_balance", 1, AscendPCPDecodeBalanceManager),
+        ("load_balance", 2, AscendPCPManager),
+    ],
+)
+def test_pcp_manager_cls(policy, dcp_size, expected):
+    runner = _make_runner()
+    runner.ascend_config.pcp_decode_balance_policy = policy
+    runner.vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=2,
+        decode_context_parallel_size=dcp_size,
+    )
+    assert runner.pcp_manager_cls is expected
 
 
 def _pp_handler_with_group(group):
-    if vllm_version_is("0.35.0"):
-        return SimpleNamespace(broadcast_group=group)
-
     from vllm.distributed.pp_transport import NcclBroadcast
 
     device = torch.device("cpu")
+    sampled = {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}
+    drafts = {"drafts": (torch.int64, 4)}
+    if vllm_version_is("0.36.0"):
+        # v0.36.0 binds every broadcast to the PP broadcast device group and source rank.
+        return SimpleNamespace(
+            broadcasts={
+                "sampled": NcclBroadcast(group, 1, sampled, device),
+                "drafts": NcclBroadcast(group, 1, drafts, device),
+            },
+        )
     return SimpleNamespace(
         broadcasts={
-            "sampled": NcclBroadcast(group, 0, {"tokens": (torch.int64, 4), "counts": (torch.int32, 4)}, device),
-            "drafts": NcclBroadcast(group, 0, {"drafts": (torch.int64, 4)}, device),
+            "sampled": NcclBroadcast(sampled, device),
+            "drafts": NcclBroadcast(drafts, device),
         },
     )
-
-
-def _pp_handler_groups(handler):
-    if vllm_version_is("0.35.0"):
-        return (handler.broadcast_group,)
-    return tuple(channel.group for channel in handler.broadcasts.values())
 
 
 def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=False, use_pp=False):
@@ -1492,9 +1583,9 @@ def _parent_init(self, vllm_config, device, *, full_graph=False, speculative=Fal
     vllm_config.num_spec_tokens_for_verification = self.num_speculative_steps
     self.vocab_size = 16
     self.dtype = torch.float16
-    self.req_states = object()
+    self.req_states = SimpleNamespace(num_computed_tokens_np=np.zeros(self.max_num_reqs, dtype=np.int32))
     self.input_buffers = object()
-    self.speculator = object()
+    self.speculator = object() if speculative else None
 
 
 @pytest.mark.parametrize(
@@ -1517,6 +1608,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     ascend_config = SimpleNamespace(
         finegrained_tp_config=FinegrainedTPConfig(),
         dump_config_path=None,
+        tree_spec_config=None,
     )
     copy_stream = object()
     parent_offloader = None
@@ -1524,7 +1616,8 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     @contextmanager
     def cuda_wrapper():
         # Model the CUDA-to-NPU stream mapping only for the duration of the wrapper.
-        with patch.object(torch.cuda, "Stream", return_value=copy_stream):
+        stream_target = torch.cuda if vllm_version_is("0.36.0") else torch
+        with patch.object(stream_target, "Stream", return_value=copy_stream):
             yield
 
     def parent_init(self, config, device):
@@ -1540,9 +1633,7 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
             patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
             patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", side_effect=cuda_wrapper),
             patch.object(GPUModelRunner, "__init__", parent_init),
-            patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
             patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController"),
-            patch("vllm_ascend.worker.v2.model_runner.AscendRequestState"),
             patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
             patch("vllm_ascend.worker.v2.model_runner.set_mc2_mask"),
@@ -1583,10 +1674,15 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         monkeypatch.setenv("HCCL_BUFFSIZE", env_buffer_size)
 
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=0,
         parallel_config=SimpleNamespace(enable_eplb=False, pipeline_parallel_size=2 if use_pp else 1),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="all"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="all"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1607,13 +1703,9 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
         if use_pp:
             self.pp_handler = pp_handler
 
-    def destroy_old_group(group):
-        assert group is old_group
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(pp_handler))
-
     get_backend = Mock(return_value=backend_name)
     new_subgroups = Mock(return_value=(new_group, [new_group, torch.distributed.GroupMember.NON_GROUP_MEMBER]))
-    destroy_group = Mock(side_effect=destroy_old_group)
+    destroy_group = Mock()
     broadcast = Mock()
     monkeypatch.setattr(torch.distributed, "get_backend", get_backend)
     monkeypatch.setattr(torch.distributed, "new_subgroups_by_enumeration", new_subgroups)
@@ -1627,12 +1719,10 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=None),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(GPUModelRunner, "__init__", parent_init),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb"),
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req"),
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1651,7 +1741,7 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     ):
         runner = NPUModelRunner(vllm_config, torch.device("cpu"))
     assert runner.eplb == "eplb"
-    assert runner.req_states == "req"
+    assert not hasattr(runner.req_states, "num_computed_tokens_cpu")
     assert runner.input_buffers == "buf"
     assert runner.speculator is None
     assert runner.pd_dspark_aux_layer_ids == ()
@@ -1659,33 +1749,59 @@ def test_init_without_speculation(monkeypatch, use_pp, backend_name, env_buffer_
     assert runner.sync_spec_pp_cpu_counts is False
     assert runner.decode_query_len == 1
     broadcast.assert_not_called()
-    if backend_name == "hccl":
+    if vllm_version_is("0.36.0") and backend_name == "hccl":
+        # v0.36.0 builds pp_broadcast outside Ascend's GroupCoordinator patch,
+        # so the runner re-creates it with the HCCL options.
         options = new_subgroups.call_args.kwargs["pg_options"]
         new_subgroups.assert_called_once_with(
             group_ranks, timeout=timeout, backend="hccl", pg_options=options, group_desc="pp_broadcast"
         )
         assert options.hccl_config == {"group_name": "pp_broadcast", "hccl_buffer_size": 200}
         destroy_group.assert_called_once_with(old_group)
-        assert all(channel_group is new_group for channel_group in _pp_handler_groups(runner.pp_handler))
+        assert pp_handler.broadcasts["sampled"].group is new_group
     else:
+        # Main creates pp_broadcast through a GroupCoordinator that already
+        # applies the Ascend HCCL options, so nothing is rebuilt.
         new_subgroups.assert_not_called()
         destroy_group.assert_not_called()
-        assert all(channel_group is old_group for channel_group in _pp_handler_groups(pp_handler))
-    if use_pp:
+        if vllm_version_is("0.36.0"):
+            assert pp_handler.broadcasts["sampled"].group is old_group
+    if use_pp and vllm_version_is("0.36.0"):
         get_backend.assert_called_once_with(old_group)
-        assert runner.pp_handler is pp_handler
     else:
         get_backend.assert_not_called()
-        assert runner.pp_handler is None
+    assert runner.pp_handler is (pp_handler if use_pp else None)
+    if use_pp:
+        tokens = torch.tensor([1])
+        if vllm_version_is("0.36.0"):
+            # Release broadcasts over the sibling device group bound at build time,
+            # which the runner swaps for the HCCL-optioned one under PP.
+            expected_group = new_group if backend_name == "hccl" else old_group
+            with patch("torch.distributed.broadcast") as dist_broadcast:
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            dist_broadcast.assert_called_once_with(tokens, src=1, group=expected_group)
+        else:
+            coordinator = Mock(world_size=2)
+            with patch("vllm.distributed.parallel_state.get_pp_broadcast_group", return_value=coordinator):
+                runner.pp_handler.broadcasts["sampled"].send({"tokens": tokens})
+            coordinator.broadcast.assert_called_once_with(tokens, src=1)
 
 
-@pytest.mark.parametrize("method", ["mtp", "ngram", "ngram_gpu"])
-def test_init_spec_pp_full_graph_and_speculator(method):
+@pytest.mark.parametrize(
+    ("method", "scheduled_tokens"),
+    [("mtp", 1), ("ngram", 1), ("ngram_gpu", 1), ("dspark", 1), ("dspark", 0), ("custom", 1)],
+)
+def test_init_spec_pp_full_graph_and_speculator(method, scheduled_tokens):
     vllm_config = SimpleNamespace(
+        num_scheduled_spec_tokens=scheduled_tokens,
         parallel_config=SimpleNamespace(enable_eplb=True, pipeline_parallel_size=2),
         offload_config=OffloadConfig(),
     )
-    ascend_config = SimpleNamespace(eplb_config=SimpleNamespace(load_collection_phase="decode"), dump_config_path=None)
+    ascend_config = SimpleNamespace(
+        eplb_config=SimpleNamespace(load_collection_phase="decode"),
+        dump_config_path=None,
+        tree_spec_config=None,
+    )
 
     # Complete the fake with the fields NPUModelRunner reads (mirrors FinegrainedTPConfig).
     ascend_config.finegrained_tp_config = FinegrainedTPConfig(
@@ -1697,15 +1813,41 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     spec_pp = SimpleNamespace(needs_aux_hidden_states=True)
     speculator = SimpleNamespace()
     broadcast_group = object()
+    pp_handler = _pp_handler_with_group(broadcast_group)
+
+    # vLLM selects both buffers before Ascend initializes its speculator.
+    history = torch.zeros((2, 32), dtype=torch.int32)
+    lookahead = torch.zeros((2 if method == "mtp" else 1, 2), dtype=torch.int32)
+
+    registrations = []
+
+    def custom_constructor(config, device, req_states):
+        registrations.append(req_states)
+        return speculator
 
     def parent_init(self, cfg, dev):
         _parent_init(self, cfg, dev, full_graph=True, speculative=True, use_pp=True)
+        self.req_states.all_token_ids = history
+        self.req_states.next_prefill_tokens = lookahead
         self.speculative_config.method = method
-        self.pp_handler = _pp_handler_with_group(broadcast_group)
+        cfg.speculative_config = self.speculative_config
+        self.speculative_config.custom_method = "custom" if method == "custom" else None
+        self.speculative_config.enforce_eager = False
+        if method == "custom":
+            self.speculative_config.speculator_config = SimpleNamespace(speculator_class="custom.Speculator")
+            self.speculator = custom_constructor(cfg, dev, self.req_states)
+        elif method in ("ngram", "ngram_gpu"):
+            self.speculative_config.speculator_config = NgramSpeculatorConfig
+            self.speculator = speculator
+        elif method == "dspark":
+            self.speculative_config.speculator_config = DSparkSpeculatorConfig
+            self.model_config.architecture = "KimiK3ForCausalLM"
+        else:
+            self.speculative_config.speculator_config = MTPSpeculatorConfig
+        self.pp_handler = pp_handler
 
     with (
         patch("vllm_ascend.worker.v2.model_runner.get_ascend_config", return_value=ascend_config),
-        patch("vllm_ascend.worker.v2.model_runner.set_potential_max_tokens"),
         patch("vllm_ascend.worker.v2.model_runner.resolve_spec_pp_support", return_value=spec_pp),
         patch("vllm_ascend.worker.v2.model_runner.torch_cuda_wrapper", return_value=nullcontext()),
         patch.object(
@@ -1715,8 +1857,11 @@ def test_init_spec_pp_full_graph_and_speculator(method):
         ),
         patch("torch.distributed.get_backend", return_value="gloo"),
         patch("vllm_ascend.worker.v2.model_runner.AscendEPLBController", return_value="eplb") as eplb_cls,
-        patch("vllm_ascend.worker.v2.model_runner.init_speculator", return_value=speculator) as speculator_factory,
-        patch("vllm_ascend.worker.v2.model_runner.AscendRequestState", return_value="req") as request_state_cls,
+        patch(
+            "vllm_ascend.worker.v2.model_runner.init_speculator",
+            side_effect=custom_constructor if method == "custom" else None,
+            return_value=speculator,
+        ) as speculator_factory,
         patch("vllm_ascend.worker.v2.model_runner.AscendInputBuffers", return_value="buf"),
         patch("vllm_ascend.worker.v2.model_runner.set_cos_and_sin"),
         patch("vllm_ascend.worker.v2.model_runner.set_mc2_tokens_capacity"),
@@ -1740,11 +1885,24 @@ def test_init_spec_pp_full_graph_and_speculator(method):
     assert runner.speculator is speculator
     assert runner.pd_dspark_aux_layer_ids == ()
     assert runner._dspark_prefill_progress == {}
-    speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
-    assert request_state_cls.call_args.kwargs["use_dense_all_token_ids"] is (method in ("ngram", "ngram_gpu"))
+    if method == "custom":
+        assert len(registrations) == 1 and registrations[0] is runner.req_states
+    elif method in ("ngram", "ngram_gpu"):
+        speculator_factory.assert_not_called()
+    else:
+        speculator_factory.assert_called_once_with(vllm_config, runner.device, runner.req_states)
+    assert runner.req_states.all_token_ids is history
+    assert runner.req_states.next_prefill_tokens is lookahead
     assert speculator.update_stream is runner.update_stream
-    assert runner.sync_spec_pp_cpu_counts is True
-    assert all(channel_group is broadcast_group for channel_group in _pp_handler_groups(runner.pp_handler))
+    assert runner.sync_spec_pp_cpu_counts is (scheduled_tokens > 0)
+    with (
+        patch.object(GPUModelRunner, "postprocess_num_computed_tokens"),
+        patch.object(runner, "_copy_num_computed_tokens_to_cpu") as copy_counts,
+    ):
+        runner.postprocess_num_computed_tokens(SimpleNamespace())
+    assert copy_counts.call_count == int(scheduled_tokens > 0)
+    assert runner.pp_handler is pp_handler
+    assert set(runner.pp_handler.broadcasts) == {"sampled", "drafts"}
     assert runner.update_stream is not None
     assert runner.decode_query_len == 2
 
@@ -1774,8 +1932,10 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
         kv_transfer_config=None,
     )
     runner.max_num_reqs = runner.vllm_config.scheduler_config.max_num_seqs
-    runner.pcp_manager = MagicMock(spec=AscendPCPManager)
+    runner.pcp_manager = MagicMock(spec=AscendPCPDecodeBalanceManager)
     runner.pcp_manager.input_buffers = SimpleNamespace(max_num_reqs=16)
+    runner.ascend_config.pcp_decode_balance_policy = "load_balance"
+    runner.ascend_config.pcp_decode_balance_flatten_guard_tau = 0.10
     runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
     runner.speculator = SimpleNamespace()
     runner.model_config = SimpleNamespace(architecture=architecture, hf_config=SimpleNamespace())
@@ -1830,7 +1990,9 @@ def test_initialize_kv_cache_installs_aclgraph_factory_and_pcp(a5, architecture)
     create_kvpp.assert_called_once()
     assert runner.kvpp == "kvpp"
     assert runner.model_state.kvpp_runtime == "kvpp"
-    runner.pcp_manager.set_runner_state.assert_called_once_with(runner.vllm_config, seen["cfg"], runner.input_buffers)
+    runner.pcp_manager.set_runner_state.assert_called_once_with(
+        runner.vllm_config, seen["cfg"], runner.input_buffers, runner.ascend_config
+    )
     runner.pcp_manager.set_speculator.assert_not_called()
     assert runner.model_state.pcp_manager is runner.pcp_manager
 
@@ -1943,6 +2105,69 @@ def test_initialize_kv_cache_forwards_allocation_context():
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
     assert called is True
     assert captured_kwargs["kv_cache_allocation_context"] is allocation_context
+
+
+@pytest.mark.parametrize(
+    ("manager_cls", "expected_prepared"),
+    [
+        (CircularBufferManager, True),
+        (AscendCircularBufferManager, True),
+        (FullAttentionManager, False),
+    ],
+)
+def test_initialize_kv_cache_prepares_v41_ring_compressor_for_circular_managers(manager_cls, expected_prepared):
+    """Prepare C2 ring compressors for both CircularBufferManager (A3) and AscendCircularBufferManager (A5)."""
+    from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
+
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+    )
+    runner.max_num_reqs = 8
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    runner.model_config = SimpleNamespace(architecture="DeepseekV41ForCausalLM", hf_config=SimpleNamespace())
+    runner.vllm_config.model_config = runner.model_config
+    compressor = DeepseekV41Compressor.__new__(DeepseekV41Compressor)
+    torch.nn.Module.__init__(compressor)
+    compressor.ratio = 2
+    runner.model.add_module("compressor", compressor)
+    spec = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=64, dtype=torch.float32, head_size_v=0, dcp_sharded=False
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"model.layers.2.self_attn.compressor.state_cache": manager_cls.layer_config(spec)}
+            )
+        ],
+    )
+
+    def _super(self, cfg, kv_cache_allocation_context=None):
+        self.kv_cache_config = cfg
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch("vllm_ascend.ops.triton.compressor.compressor_triton._cube_core_num", return_value=24),
+        patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy"),
+        patch.object(GPUModelRunner, "initialize_kv_cache", _super),
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+
+    if expected_prepared:
+        assert compressor._ring_num_cores == 24
+    else:
+        assert not hasattr(compressor, "_ring_num_cores")
 
 
 @pytest.mark.parametrize("moe_type", [MoECommType.MC2, MoECommType.FUSED_MC2])
@@ -2099,7 +2324,6 @@ def _prepare_inputs_runner(*, draft=False, full_cg=False, use_dcp=False, use_pp=
     runner.input_buffers.dcp_local_seq_lens = torch.zeros(4, dtype=torch.int32)
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r0": 0, "r1": 1},
-        num_computed_tokens_cpu=torch.tensor([1, 2, 0, 0], dtype=torch.int32),
         num_computed_tokens_np=np.array([1, 2, 0, 0], dtype=np.int32),
         num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32)),
         next_prefill_tokens=MagicMock(),
@@ -2188,11 +2412,9 @@ def _run_prepare_inputs(
         patch("vllm_ascend.worker.v2.model_runner.update_cos_sin"),
     ):
         prepared = runner.prepare_inputs(scheduler_output, batch_req_state, batch_desc, 0)
+        batch.constructor_kwargs = make_batch.call_args.kwargs
         batch.is_padding = make_batch.call_args.kwargs["is_padding"]
-        if vllm_version_is("0.35.0"):
-            assert "mamba_prefill_checkpoints" not in make_batch.call_args.kwargs
-        else:
-            batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
+        batch.mamba_prefill_checkpoints = make_batch.call_args.kwargs["mamba_prefill_checkpoints"]
         assert make_batch.call_args.kwargs["decode_graph_eligible"] == batch_req_state.decode_graph_eligible
         assert make_batch.call_args.kwargs["prefill_runs_as_decode_np"] is batch_req_state.prefill_runs_as_decode_np
         assert make_batch.call_args.kwargs["max_seq_len_np"] is batch_req_state.max_seq_len_np
@@ -2206,10 +2428,45 @@ def test_prepare_inputs_common_path():
     batch_req_state.max_seq_len_np = np.array([8, 8], dtype=np.int32)
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
-    if not vllm_version_is("0.35.0"):
-        assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
+    assert out.mamba_prefill_checkpoints == {1: {1: (2, 7)}}
     runner.eplb.set_batch_phase.assert_called_once_with(True)
     np.testing.assert_array_equal(runner.input_buffers.seq_lens_cpu[:2], np.array([3, 4], dtype=np.int32))
+
+
+@pytest.mark.parametrize(
+    ("mode", "dispatch_num_reqs", "dispatch_num_tokens", "has_prefill", "expected_tokens"),
+    [
+        pytest.param(CUDAGraphMode.NONE, 1, 2, False, 4, id="eager-local-rows"),
+        pytest.param(CUDAGraphMode.NONE, 2, 4, True, 4, id="eager-global-rows"),
+        pytest.param(CUDAGraphMode.PIECEWISE, None, 6, True, 6, id="piecewise"),
+        pytest.param(CUDAGraphMode.FULL, 3, 6, False, 8, id="full"),
+    ],
+)
+def test_prepare_inputs_validates_dispatch_and_sizes_global_request_arrays(
+    mode, dispatch_num_reqs, dispatch_num_tokens, has_prefill, expected_tokens
+):
+    full_graph = mode == CUDAGraphMode.FULL
+    runner, scheduler, state, desc = _prepare_inputs_runner(full_cg=full_graph)
+    desc.cg_mode = mode
+    desc.num_reqs = dispatch_num_reqs
+    desc.num_tokens = dispatch_num_tokens
+    state.has_prefill = has_prefill
+    state.is_prefilling_np[:] = has_prefill
+    state.decode_graph_eligible = not has_prefill
+    if not has_prefill:
+        state.num_computed_prefill_tokens_np[:] = state.prefill_len_np
+    if full_graph:
+        desc.uniform_token_count = 2
+    manager = MagicMock(spec=AscendPCPDecodeBalanceManager)
+    manager.get_global_graph_num_reqs = Mock(return_value=4 if full_graph else None)
+    manager.partition_batch = Mock(side_effect=lambda batch, descriptor: batch)
+    runner.pcp_manager = manager
+    out, batch = _run_prepare_inputs(runner, scheduler, state, desc)
+    assert out is batch
+    manager.partition_batch.assert_called_once_with(batch, desc)
+    # Retain the two global requests or pad to the global FULL graph capacity.
+    assert batch.constructor_kwargs["num_reqs_after_padding"] == (4 if full_graph else 2)
+    assert batch.constructor_kwargs["num_tokens_after_padding"] == expected_tokens
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -2319,7 +2576,7 @@ def test_prepare_inputs_covers_draft_full_dcp_pp_and_rswa():
     out, partitioned = _run_prepare_inputs(runner, scheduler_output, batch_req_state, batch_desc)
     assert out is partitioned
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
-    assert runner.req_states.num_computed_tokens_cpu[0] == 3
+    assert runner.req_states.num_computed_tokens_np[0] == 3
 
 
 def test_postprocess_sampled_copies_only_with_speculator():
@@ -2375,13 +2632,6 @@ def _c8_mxfp_runner(layers: dict, num_blocks: int = 2) -> NPUModelRunner:
     return runner
 
 
-def _c8_mxfp_layer(num_kv_heads: int = 2, v_dim: int = 64):
-    return SimpleNamespace(
-        v_cache_scale=torch.arange(num_kv_heads * v_dim, dtype=torch.int32).remainder(251).to(torch.uint8),
-        impl=object.__new__(AscendC8MXFPAttentionBackendImpl),
-    )
-
-
 def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2):
     """Real packet views with padding, a nonzero offset and registered entries."""
     heads, block = 2, 512
@@ -2389,46 +2639,37 @@ def _c8_packet(ratio: int, k_dim: int = 64, v_dim: int = 64, num_pages: int = 2)
     pitch = heads * block * (k_dim + v_dim + (k_dim + v_dim) // 32) + 256
     raw = torch.full((128 + kernel_blocks * pitch + 128,), 37, dtype=torch.int8)
     views = mxfp_paged_cache_views(raw[128:-128], kernel_blocks, heads, k_dim, v_dim, block, page_stride_bytes=pitch)
-    layer = _c8_mxfp_layer(heads, v_dim)
-    layer.kv_cache = views
+    layer = make_mxfp_layer(heads, v_dim)
     runner = _c8_mxfp_runner({"attn": layer}, num_blocks=num_pages)
-    runner._fill_c8_mxfp_v_scale_caches()
+    bind_kv_cache_to_layers({"attn": views}, runner.compilation_config.static_forward_context)
     return raw, views, layer, runner, pitch
 
 
-def test_fill_c8_mxfp_v_scale_caches_registers_only_page_owners():
+def test_binding_c8_v_scales_initializes_only_page_owners():
     backing = torch.zeros((2, *mxfp_v_scale_cache_shape(2, 128, 2, 64)), dtype=torch.uint8)
-    first, second, alias = (_c8_mxfp_layer() for _ in range(3))
-    first.kv_cache = (None, None, None, backing[0])
-    second.kv_cache = (None, None, None, backing[1])
+    first, second, alias = (make_mxfp_layer() for _ in range(3))
     second.v_cache_scale.fill_(17)
     alias.kv_sharing_target_layer_name = "first"
-    alias.kv_cache = first.kv_cache
     alias.v_cache_scale.fill_(42)
-    runner = _c8_mxfp_runner({"first": first, "alias": alias, "second": second})
+    layers = {"first": first, "alias": alias, "second": second}
+    shared = (None, None, None, backing[0])
+    bind_kv_cache_to_layers({"first": shared, "alias": shared, "second": (None, None, None, backing[1])}, layers)
 
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    entries = runner._c8_mxfp_v_scale_caches
+    assert alias.kv_cache is first.kv_cache is shared
+    entries = bound_mxfp_v_scales(layers.values())
     for entry, layer in zip(entries, (first, second), strict=True):
-        assert isinstance(entry, C8VScaleCacheEntry)
+        assert isinstance(entry, MXFPVScale)
         assert entry.value_scale is layer.v_cache_scale
         assert entry.value_scale_cache is layer.kv_cache[3]
-        assert entry.kernel_blocks_per_page == 1
         assert entry.value_scale_cpu.device.type == "cpu"
         assert torch.equal(entry.value_scale_cpu, layer.v_cache_scale)
         assert torch.equal(entry.value_scale_cache[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
-    assert not hasattr(runner, "kv_block_zeroer")
 
 
-def test_fill_c8_mxfp_v_scale_caches_skips_non_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
-    assert not hasattr(runner, "kv_block_zeroer")
+def test_binding_plain_cache_skips_scale_setup():
+    layer = SimpleNamespace(impl=object())
+    bind_kv_cache_to_layers({"plain": (MagicMock(), MagicMock())}, {"plain": layer})
+    assert list(bound_mxfp_v_scales([layer])) == []
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
@@ -2442,19 +2683,9 @@ def test_restore_c8_mxfp_v_scale_caches_refills_all_pages(ratio, k_dim, v_dim):
     )
     fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
 
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
 
     assert torch.equal(raw, expected)
-
-
-def test_restore_c8_mxfp_v_scale_caches_is_noop_without_c8_layers():
-    layer = SimpleNamespace(impl=object(), kv_cache=(MagicMock(), MagicMock()))
-    runner = _c8_mxfp_runner({"plain": layer})
-    runner._fill_c8_mxfp_v_scale_caches()
-
-    runner.restore_c8_mxfp_v_scale_caches()
-
-    assert runner._c8_mxfp_v_scale_caches == []
 
 
 def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_scale():
@@ -2464,30 +2695,29 @@ def test_restore_c8_mxfp_v_scale_caches_survives_discarded_or_unmapped_weight_sc
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
     fill_mxfp_v_scale_cache(layer.v_cache_scale.clone(), expected_views[3])
 
-    assert len(runner._c8_mxfp_v_scale_caches) == 1
-    cpu_copy = runner._c8_mxfp_v_scale_caches[0].value_scale_cpu
+    cpu_copy = layer.mxfp_v_scale.value_scale_cpu
     assert cpu_copy.device.type == "cpu"
     assert cpu_copy.untyped_storage().data_ptr() != layer.v_cache_scale.untyped_storage().data_ptr()
 
     # Simulate discarded weight scale (level-2 sleep) and released KV pages.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # Simulate unmapped weight storage (partial KV wake while weights stay asleep).
     raw.zero_()
     layer.v_cache_scale.untyped_storage().resize_(0)
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
 
 def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zero():
-    raw, _, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
+    raw, views, layer, runner, pitch = _c8_packet(ratio=1, k_dim=64, v_dim=64)
     updated_scale = ((torch.arange(layer.v_cache_scale.numel(), dtype=torch.int32) + 17) % 250 + 1).to(torch.uint8)
     layer.v_cache_scale.copy_(updated_scale)
 
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
 
     expected = torch.zeros_like(raw)
     expected_views = mxfp_paged_cache_views(expected[128:-128], 2, 2, 64, 64, 512, page_stride_bytes=pitch)
@@ -2497,62 +2727,54 @@ def test_refresh_c8_mxfp_v_scale_cpu_copies_updates_nonzero_and_preserves_on_zer
     # later zeroed, restore_c8_mxfp_v_scale_caches publishes the refreshed scales.
     raw.zero_()
     layer.v_cache_scale.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layer.mxfp_v_scale.restore_cache()
     assert torch.equal(raw, expected)
 
     # A subsequent refresh while the live tensor is still all-zero (e.g. a
     # level-2 discarded page untouched by a partial update) must keep the
     # previous valid CPU snapshot instead of overwriting it with zeros.
-    runner.refresh_c8_mxfp_v_scale_cpu_copies()
+    layer.mxfp_v_scale.refresh(kv_resident=False)
     raw.zero_()
-    runner.restore_c8_mxfp_v_scale_caches()
+    layers = runner.compilation_config.static_forward_context
+    restore_mxfp_v_scales(layers.values(), ["kv_cache"])
     assert torch.equal(raw, expected)
 
-
-@pytest.mark.parametrize("ratio", [1, 2, 4])
-@pytest.mark.parametrize(("k_dim", "v_dim"), [(64, 64), (64, 128)])
-def test_zero_block_ids_restores_reassigned_page_v_scales(ratio, k_dim, v_dim):
-    # A Mamba group writes over the whole physical page while it owns the
-    # block; zeroing and restoring must bring the static V scales back.
-    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim, v_dim)
-    raw[128 + ratio * pitch : 128 + 2 * ratio * pitch].fill_(73)
-    expected = raw.clone()
-    expected_views = mxfp_paged_cache_views(
-        expected[128:-128], 2 * ratio, 2, k_dim, v_dim, 512, page_stride_bytes=pitch
-    )
-    fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][ratio : 2 * ratio])
-    events = []
-
-    delegate = MagicMock()
-    delegate.zero_block_ids.side_effect = lambda ids: events.append("zero")
-
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    # Recycle one page after wake-up. Refills read the live parameter.
+    views[3][1].fill_(73)
+    _init_c8_zeroer(runner)
     runner.kv_block_zeroer.zero_block_ids([1])
-
-    assert events == ["zero"]
-    # The refill is one indexed copy per entry; the per-block fill callback
-    # is no longer invoked.
-    fill.assert_not_called()
     assert torch.equal(raw, expected)
+    assert torch.equal(layer.v_cache_scale, updated_scale)
 
 
-@pytest.mark.parametrize("ratio", [1, 2, 4])
-@pytest.mark.parametrize("block_ids", [[0], [1], [0, 1], [1, 0]])
-def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, block_ids):
-    # Every page of every reassigned block must be refilled (a block spans
-    # `kernel_blocks_per_page` kernel pages), and only reassigned blocks.
-    raw, _, layer, runner, pitch = _c8_packet(ratio, k_dim=64, v_dim=64)
-    # Corrupt every page, as a Mamba group would while owning the blocks.
+def _init_c8_zeroer(runner):
+    runner.device = torch.device("cpu")
+    runner.attn_groups = []
+    runner.kernel_block_sizes = [512]
+    with patch("vllm_ascend.worker.v2.model_runner.AscendV2KVBlockZeroer") as generic:
+        runner._init_kv_zero_meta()
+    return generic.return_value
+
+
+@pytest.mark.parametrize(
+    ("ratio", "v_dim", "block_ids"),
+    [(1, 64, [0]), (1, 128, [1, 0]), (2, 64, [0, 1]), (2, 128, [1]), (4, 64, [1, 0]), (4, 128, [0])],
+)
+def test_zero_block_ids_refills_whole_blocks_vectorized(ratio, v_dim, block_ids):
+    raw, views, layer, runner, pitch = _c8_packet(ratio, v_dim=v_dim)
+    # A Mamba group may overwrite the entire shared packet.
     raw[128:-128].fill_(73)
     expected = raw.clone()
-    expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, 64, 512, page_stride_bytes=pitch)
+    expected_views = mxfp_paged_cache_views(expected[128:-128], 2 * ratio, 2, 64, v_dim, 512, page_stride_bytes=pitch)
     for block_id in block_ids:
         fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3][block_id * ratio : (block_id + 1) * ratio])
 
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    def zero_overlapping_pages(ids):
+        # Clearing these bytes would erase a refill performed before the delegate.
+        views[3].unflatten(0, (-1, ratio))[ids] = 0
+
+    delegate = _init_c8_zeroer(runner)
+    delegate.zero_block_ids.side_effect = zero_overlapping_pages
     runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_called_once_with(block_ids)
@@ -2567,7 +2789,6 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
     raws, pitches = [raw1, raw2], [pitch1, pitch2]
     for raw, pitch in zip(raws, pitches):
         raw[128:-128].fill_(73)
-    entries = runner1._c8_mxfp_v_scale_caches + runner2._c8_mxfp_v_scale_caches
     expecteds = []
     for layer, raw, pitch in zip([layer1, layer2], raws, pitches):
         expected = raw.clone()
@@ -2577,10 +2798,9 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
         fill_mxfp_v_scale_cache(layer.v_cache_scale, expected_views[3])
         expecteds.append(expected)
 
-    delegate = MagicMock()
-    fill = MagicMock()
-    zeroer = C8KVBlockZeroer(delegate, entries, fill)
-    zeroer.zero_block_ids([0, 1])
+    runner = _c8_mxfp_runner({"first": layer1, "second": layer2})
+    _init_c8_zeroer(runner)
+    runner.kv_block_zeroer.zero_block_ids([0, 1])
 
     for raw, expected in zip(raws, expecteds):
         assert torch.equal(raw, expected)
@@ -2588,73 +2808,75 @@ def test_zero_block_ids_refills_all_entries_with_shared_indices():
 
 def test_zero_block_ids_with_empty_ids_is_noop():
     _, _, _, runner, _ = _c8_packet(ratio=1)
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    delegate = _init_c8_zeroer(runner)
 
     runner.kv_block_zeroer.zero_block_ids([])
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
 
 
 @pytest.mark.parametrize(("block_ids", "bad_id"), [([-1], -1), ([2], 2), ([0, 2], 2)])
 def test_zero_block_ids_validates_ids_before_writes(block_ids, bad_id):
     raw, _, _, runner, _ = _c8_packet(ratio=1)
     before = raw.clone()
-    delegate = MagicMock()
-    fill = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, runner._c8_mxfp_v_scale_caches, fill)
+    delegate = _init_c8_zeroer(runner)
 
-    entry = runner._c8_mxfp_v_scale_caches[0]
-    num_blocks = entry.value_scale_cache.shape[0] // entry.kernel_blocks_per_page
+    num_blocks = runner.kv_cache_config.num_blocks
     with pytest.raises(IndexError, match=rf"out of range: {bad_id} \(num_blocks={num_blocks}\)"):
         runner.kv_block_zeroer.zero_block_ids(block_ids)
 
     delegate.zero_block_ids.assert_not_called()
-    fill.assert_not_called()
     assert torch.equal(raw, before)
 
 
-def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages():
-    import vllm_ascend.worker.v2.model_runner as model_runner_mod
+@pytest.mark.parametrize("with_shared", [False, True])
+def test_init_kv_zero_meta_refills_only_shared_mxfp8_pages(with_shared):
+    class DedicatedMXFPVScale(MXFPVScale):
+        shared_pages = False
 
-    _, views, layer, runner, _ = _c8_packet(ratio=1)
-    dense = views[3]
+    _, views, layer, _, _ = _c8_packet(ratio=1)
+    key, value, key_scale, dense = views
     dedicated = torch.zeros_like(dense)
-
-    class QSA:
-        def get_mxfp_v_scale_cache_entry(self):
-            return layer.v_cache_scale, dedicated, None
-
-    runner.compilation_config.static_forward_context["qsa"] = QSA()
-    runner._fill_c8_mxfp_v_scale_caches()
+    dedicated_layer = torch.nn.Module()
+    dedicated_layer.v_cache_scale = layer.v_cache_scale
+    DedicatedMXFPVScale.bind(dedicated_layer, (key, value, key_scale, dedicated))
     assert torch.equal(dedicated, dense)
-    dedicated.fill_(37)  # Only page reuse must leave dedicated scales untouched.
-    assert len(runner._c8_mxfp_v_scale_caches) == 2
-    runner.device = torch.device("cpu")
-    runner.attn_groups = []
-    runner.kernel_block_sizes = [512]
-    runner.cache_config = runner.vllm_config.cache_config
+    dedicated.fill_(37)
 
-    with patch.object(model_runner_mod, "AscendV2KVBlockZeroer") as cls:
-        runner._init_kv_zero_meta()
+    qsa_scales = torch.zeros_like(dense)
+    owner = torch.nn.Module()
+    owner.attn = layer
+    owner._v_scale_view = lambda cache: cache[3]
+    QSAMXFPVScale.bind(owner, (key, value, key_scale, qsa_scales))
+    assert owner.mxfp_v_scale.shared_pages is True
+    assert torch.equal(qsa_scales, dense)
 
-    cls.assert_called_once()
-    kwargs = cls.call_args.kwargs
-    assert kwargs["kernel_block_sizes"] == [512]
-    assert isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
-    assert runner.kv_block_zeroer.delegate is cls.return_value
-    expected = dense[1].clone()
+    layers = {"dedicated": dedicated_layer}
+    if with_shared:
+        layers["dense"] = layer
+        layers["qsa"] = owner
+    runner = _c8_mxfp_runner(layers)
+    delegate = _init_c8_zeroer(runner)
+    if not with_shared:
+        assert runner.kv_block_zeroer is delegate
+
+    expected = dense[1].clone() if with_shared else torch.zeros_like(dense[1])
     dense.zero_()
+    qsa_scales.zero_()
+    runner.kv_block_zeroer.warmup(2)
+    delegate.warmup.assert_called_once_with(2)
     runner.kv_block_zeroer.zero_block_ids([1])
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert not dense[0].any()
+    assert not qsa_scales[0].any()
     assert torch.all(dedicated == 37)
     runner._zero_null_block()
-    cls.return_value.zero_block_ids.assert_called_with([0])
+    delegate.zero_block_ids.assert_called_with([0])
     assert torch.equal(dense[0], expected)
     assert torch.equal(dense[1], expected)
+    assert torch.equal(qsa_scales[0], expected)
+    assert torch.equal(qsa_scales[1], expected)
     assert torch.all(dedicated == 37)
 
 
@@ -2676,7 +2898,6 @@ def test_init_kv_zero_meta_uses_tuple_aware_zeroer_without_mxfp8():
 
     generic_cls.assert_called_once()
     assert runner.kv_block_zeroer is generic_cls.return_value
-    assert not isinstance(runner.kv_block_zeroer, C8KVBlockZeroer)
 
 
 def test_init_kv_zero_meta_excludes_only_registered_topk_components():
@@ -2702,20 +2923,53 @@ def test_init_kv_zero_meta_excludes_only_registered_topk_components():
     assert "runner_only_attn_layers" not in cls.call_args.kwargs
 
 
-def test_shutdown_releases_c8_views_and_unwraps_zeroer():
-    _, _, _, runner, _ = _c8_packet(ratio=1)
-    runner.ascend_config = SimpleNamespace(ascend_compilation_config=SimpleNamespace(enable_static_kernel=False))
-    entries = runner._c8_mxfp_v_scale_caches
-    wrapper_entries = list(entries)
-    delegate = MagicMock()
-    runner.kv_block_zeroer = C8KVBlockZeroer(delegate, wrapper_entries, fill_mxfp_v_scale_cache)
+def test_invalid_dense_c8_binding_preserves_existing_cache():
+    layer = make_mxfp_layer()
+    layers = {"attn": layer}
+    pages = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    cache = (None, None, None, pages)
+    bind_kv_cache_to_layers({"attn": cache}, layers)
+    state = layer.mxfp_v_scale
+    expected = pages.clone()
 
-    with patch.object(GPUModelRunner, "shutdown") as parent:
-        runner.shutdown()
+    for invalid in (torch.empty(4), cache[:2], (*cache, None)):
+        with pytest.raises(ValueError, match="K/V and two scale caches"):
+            bind_kv_cache_to_layers({"attn": invalid}, layers)
+        assert layer.kv_cache is cache
+        assert layer.mxfp_v_scale is state
 
-    parent.assert_called_once_with()
-    assert entries == [] and wrapper_entries == []
-    assert runner.kv_block_zeroer is delegate
+    # The tuple is valid, but its V-scale view requires 256 channels instead of 128.
+    incompatible = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 128), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="shape"):
+        bind_kv_cache_to_layers({"attn": (None, None, None, incompatible)}, layers)
+    assert layer.kv_cache is cache
+    assert layer.mxfp_v_scale is state
+
+    pages.zero_()
+    restore_mxfp_v_scales(layers.values(), ["kv_cache"])
+    assert torch.equal(pages, expected)
+
+
+def test_c8_scale_state_releases_pages_on_rebind_and_detach():
+    from weakref import ref
+
+    layer = make_mxfp_layer()
+    first = torch.empty(mxfp_v_scale_cache_shape(2, 128, 2, 64), dtype=torch.uint8)
+    second = torch.empty_like(first)
+    bind_kv_cache_to_layers({"attn": (None, None, None, first)}, {"attn": layer})
+    runner = _c8_mxfp_runner({"attn": layer})
+    _init_c8_zeroer(runner)
+    old_pages = ref(first)
+    del first
+    bind_kv_cache_to_layers({"attn": (None, None, None, second)}, {"attn": layer})
+    assert old_pages() is None
+    assert torch.equal(second[0, :, :, 0, :, 0].reshape(-1), layer.v_cache_scale)
+    new_pages = ref(second)
+    del second
+    layer.kv_cache = []
+    assert new_pages() is None
+    assert list(bound_mxfp_v_scales([layer])) == []
+    runner.kv_block_zeroer.zero_block_ids([0])
 
 
 @pytest.mark.parametrize("failure", [None, "parent", "unsynchronized", "synchronized"])
@@ -2851,7 +3105,9 @@ def test_cpu_length_sync_preserves_original_condition_except_v41(model_type, spe
     runner._update_seq_lens_cpu(output, batch)
     assert runner.num_computed_tokens_event.synchronize.call_count == int(expected)
     if expected:
-        torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu[:2], runner.num_computed_tokens_cpu[:2])
+        np.testing.assert_array_equal(
+            runner.req_states.num_computed_tokens_np[:2], runner.num_computed_tokens_cpu[:2].numpy()
+        )
 
 
 def test_device_only_postprocess_keeps_device_update_without_d2h():
@@ -2868,10 +3124,10 @@ def test_device_only_postprocess_keeps_device_update_without_d2h():
 def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
-    before = runner.req_states.num_computed_tokens_cpu.clone()
+    before = runner.req_states.num_computed_tokens_np.copy()
     runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.synchronize.assert_not_called()
-    torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
+    np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, before)
     for i, req_id in enumerate(batch.req_ids):
         index = runner.req_states.req_id_to_index[req_id]
         assert runner.input_buffers.seq_lens_cpu[i] == before[index] + output.num_scheduled_tokens[req_id]
@@ -2890,7 +3146,7 @@ def test_flashmla_async_dspark_syncs_rejected_lengths_for_colocated_batches(conn
     runner.vllm_config.kv_transfer_config = (
         None if connector is None else SimpleNamespace(kv_connector=connector, kv_role=role)
     )
-    before = runner.req_states.num_computed_tokens_cpu.clone()
+    before = runner.req_states.num_computed_tokens_np.copy()
 
     runner._update_seq_lens_cpu(output, batch)
 
@@ -2926,7 +3182,9 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     "target_arch,draft_arch,draft_uses_fa3,kv_transfer,expected",
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", False, None, False),
         ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),
@@ -3218,10 +3476,43 @@ def test_m3_dspark_device_length_policy_falls_back(m3_device_length_runner, unsu
 def _glm_mla_device_length_runner():
     runner, output, batch = _m3_device_length_runner()
     runner.model_config.architecture = "GlmMoeDsaForCausalLM"
+    runner.model_config.use_mla = True
+    runner.model_config.hf_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=2048)
+    runner.model_config.hf_text_config = runner.model_config.hf_config
+    runner.vllm_config.model_config = runner.model_config
+    runner.vllm_config.parallel_config = runner.parallel_config
     runner.speculator.use_flashmla = True
     runner.speculator.attn_backends = {"draft.0": AscendMLABackend}
     runner.speculative_config.draft_model_config.architectures = ["Glm5DSparkForCausalLM"]
     return runner, output, batch
+
+
+@pytest.mark.parametrize(
+    "case,skip",
+    [("sfa", True), ("kv_consumer", True), ("dense_mla", False), ("mla_disabled", False), ("draft_fia", False)],
+)
+def test_glm_dcp_length_snapshot(case, skip):
+    runner, output, batch = _glm_mla_device_length_runner()
+    runner.parallel_config.decode_context_parallel_size = 2
+    if case == "kv_consumer":
+        runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    elif case == "dense_mla":
+        del runner.model_config.hf_text_config.index_topk
+    elif case == "mla_disabled":
+        runner.model_config.use_mla = False
+    elif case == "draft_fia":
+        runner.speculator.use_flashmla = False
+
+    # Rejection crosses a KV block boundary. Only host consumers need the corrected count.
+    runner.req_states.num_computed_tokens_np[0] = 129
+    runner.req_states.num_computed_tokens.gpu[0] = 124
+    runner.num_computed_tokens_stream = Mock()
+    with patch("torch.cuda.current_stream"), patch("torch.npu.stream", return_value=nullcontext()):
+        runner._copy_num_computed_tokens_to_cpu()
+    runner._update_seq_lens_cpu(output, batch)
+    assert runner.num_computed_tokens_event.record.call_count == int(not skip)
+    assert runner.num_computed_tokens_event.synchronize.call_count == int(not skip)
+    assert runner.input_buffers.seq_lens_cpu[0] == (131 if skip else 126)
 
 
 @pytest.mark.parametrize(
@@ -3240,6 +3531,7 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 @pytest.mark.parametrize(
     "unsupported",
     [
+        "no_spec_config",
         "no_speculator",
         "method",
         "target_arch",
@@ -3247,9 +3539,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
         "no_draft_config",
         "no_backends",
         "draft_fia",
+        "minimax_dcp",
         "pipeline_parallel_size",
         "prefill_context_parallel_size",
-        "decode_context_parallel_size",
         "sparse_offload",
         "adaptive",
         "pp_exact_counts",
@@ -3258,7 +3550,9 @@ def test_glm_mla_dspark_flashmla_can_skip_cpu_length_sync(architecture, eager, k
 def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
     runner, _, _ = _glm_mla_device_length_runner()
     runner.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
-    if unsupported == "no_speculator":
+    if unsupported == "no_spec_config":
+        runner.speculative_config = None
+    elif unsupported == "no_speculator":
         runner.speculator = None
     elif unsupported == "method":
         runner.speculative_config.method = "eagle3"
@@ -3272,6 +3566,9 @@ def test_glm_mla_dspark_requires_cpu_length_sync(unsupported):
         runner.speculator.attn_backends = {}
     elif unsupported == "draft_fia":
         runner.speculator.use_flashmla = False
+    elif unsupported == "minimax_dcp":
+        runner.model_config.architecture = "MiniMaxM3SparseForCausalLM"
+        runner.parallel_config.decode_context_parallel_size = 2
     elif unsupported.endswith("parallel_size"):
         setattr(runner.parallel_config, unsupported, 2)
     elif unsupported == "sparse_offload":
@@ -3376,7 +3673,7 @@ def test_mla_dspark_fallback_copies_and_waits(target):
     runner._update_seq_lens_cpu(output, batch)
     runner.num_computed_tokens_event.record.assert_called_once_with()
     runner.num_computed_tokens_event.synchronize.assert_called_once_with()
-    assert runner.req_states.num_computed_tokens_cpu[0] == 98
+    assert runner.req_states.num_computed_tokens_np[0] == 98
     assert runner.input_buffers.seq_lens_cpu[0] == 100
 
 
@@ -3396,7 +3693,7 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
     runner.vllm_config.kv_transfer_config = None if kv_role is None else SimpleNamespace(kv_role=kv_role)
     runner.num_computed_tokens_cpu.fill_(-99)  # An old staging snapshot must never be read.
     runner.input_buffers.seq_lens_cpu.fill_(777)
-    runner.req_states.num_computed_tokens_cpu[:] = torch.tensor([100, 200, 0, 0])
+    runner.req_states.num_computed_tokens_np[:] = [100, 200, 0, 0]
     runner.req_states.num_computed_tokens.gpu[:] = torch.tensor([98, 195, 0, 0])
     expected_device = runner.req_states.num_computed_tokens.gpu.clone()
 
@@ -3405,7 +3702,7 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
 
     for req_ids in (["r1", "r0"], ["r0", "r1"]):
         expected_device[:2] -= rejected
-        before = runner.req_states.num_computed_tokens_cpu.clone()
+        before = runner.req_states.num_computed_tokens_np.copy()
         with patch.object(GPUModelRunner, "postprocess_sampled", reject):
             runner.postprocess_sampled(torch.tensor([1, 0]), None, 1, rejected)
         batch_req_state = SimpleNamespace(
@@ -3415,14 +3712,14 @@ def _run_rejection_reorder_and_padding(rejected, draft, kv_role):
         )
         runner._update_seq_lens_cpu(output, batch_req_state)
         torch.testing.assert_close(runner.req_states.num_computed_tokens.gpu, expected_device)
-        torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
+        np.testing.assert_array_equal(runner.req_states.num_computed_tokens_np, before)
         assert runner.input_buffers.seq_lens_cpu[:2].tolist() == [
             int(before[runner.req_states.req_id_to_index[req_id]]) + output.num_scheduled_tokens[req_id]
             for req_id in req_ids
         ]
         assert runner.input_buffers.seq_lens_cpu[2:].tolist() == [777, 777]
         # Simulate the upstream optimistic host count advancing to the next step.
-        runner.req_states.num_computed_tokens_cpu[:2] += 6
+        runner.req_states.num_computed_tokens_np[:2] += 6
         runner.req_states.num_computed_tokens.gpu[:2] += 6
         expected_device[:2] += 6
     runner.num_computed_tokens_event.record.assert_not_called()
@@ -3452,7 +3749,7 @@ def test_device_length_rejected_position_sweep(rejected):
 )
 def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, device, expected_sync):
     num_reqs = len(host) - 1
-    host_queries = np.full(num_reqs + 3, -1, dtype=np.int32)
+    host_queries: np.ndarray = np.full(num_reqs + 3, -1, dtype=np.int32)
     host_queries[: num_reqs + 1] = host
     device_queries = MagicMock()
     transfer = device_queries.__getitem__.return_value.cpu
@@ -3469,11 +3766,7 @@ def test_adaptive_fia_syncs_only_partial_budget(scheduled, admitted, host, devic
 
 def test_adaptive_cost_diagnostics_reads_only_cpu_budget_inputs():
     manager = SimpleNamespace(
-        _batch_budget=(
-            ({"a": 2, "b": 1}, {"a": 1, "b": 4}, 1)
-            if vllm_version_is("0.35.0")
-            else (np.array([2, 1]), np.array([1, 4]), 1)
-        ),
+        _batch_budget=(np.array([2, 1]), np.array([1, 4]), 1),
         req_states=SimpleNamespace(req_id_to_index={"a": 1, "b": 0}),
         _stale_confidences=[SimpleNamespace(np=np.array([[0.5, 0.01], [0.9, 0.8]]))],
         _stale_idx=0,
@@ -3509,7 +3802,7 @@ def test_lmhead_padding_reads_versioned_dp_sync_state(dcp_size, tokens, expected
 @pytest.mark.parametrize("lmhead_tp", [False, True])
 @pytest.mark.parametrize("first_call_fails", [False, True])
 def test_sample_tokens_refreshes_lmhead_padding_each_step(monkeypatch, lmhead_tp, first_call_fails):
-    runner = _make_runner(need_timing=False)
+    runner = _make_runner()
     runner.pcp_manager = None
     runner.max_num_reqs = 16
     runner.decode_query_len = 1

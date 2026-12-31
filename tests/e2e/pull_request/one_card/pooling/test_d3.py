@@ -1,85 +1,49 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Text-only D3 API coverage on one Ascend card."""
 
-import contextlib
+import hashlib
 import importlib.util
 import json
-from collections.abc import Iterator
-from typing import Any
+from pathlib import Path
 
 import huggingface_hub
 import pytest
 import requests
 import torch
 from modelscope import snapshot_download  # type: ignore[import-untyped]
-from transformers import AutoModel, modeling_utils
 from vllm.utils.network_utils import get_open_port
 
 from tests.e2e.conftest import RemoteOpenAIServer
 
-# Probe for the feature instead of a version: native D3 (vLLM #61565, #61778) is in neither v0.31.0 nor v0.32.0.
 pytestmark = pytest.mark.skipif(
     importlib.util.find_spec("vllm.model_executor.models.d3") is None,
     reason="D3 needs a vLLM revision with native D3 support",
 )
 
 D3_REPO = "vllm-sr/d3-edge"
-# Allow for numerical differences between the Ascend and reference runtimes.
+# Generate from the pinned checkpoint's CPU runtime: prepare the questions, run logits on the ordered
+# batch, then softmax over each question's valid options.
+REFERENCE_PATH = Path(__file__).with_name("d3_edge_reference.json")
+REQUEST_TIMEOUT_SECONDS = 45
 SOFTMAX_ATOL = 0.03
-# These tests only send text, so media inputs are switched off. Keep every D3 run on one setting: the torch.compile
-# cache key of vLLM ignores `limit_mm_per_prompt`, and a graph compiled with the other setting crashes graph-mode
-# startup when it is reused.
-NO_MEDIA = {"image": 0, "video": 0}
-STATE = "A customer reports a damaged delivery and asks for a replacement."
-QUESTIONS: dict[str, dict[str, Any]] = {
-    "route": {
-        "type": "choice",
-        "instructions": "Which team should handle the request?",
-        "criteria": {
-            "returns": "Refunds and replacements",
-            "billing": "Payments and invoices",
-            "technical": "Product setup and faults",
-        },
-    },
-    "receipt": {
-        "type": "noul",
-        "instructions": "Does the customer ask for a replacement?",
-    },
-    "urgency": {
-        "type": "score",
-        "instructions": "How urgent is this request?",
-        "criteria": ["Routine", "Soon", "Today"],
-    },
-}
-
-
-@contextlib.contextmanager
-def _without_cpu_device_map() -> Iterator[None]:
-    """Load the checkpoint's reference runtime on the CPU without `accelerate`.
-
-    The runtime always loads its backbone with `device_map={"": <device>}`, and transformers needs `accelerate`
-    for any `device_map`. On the CPU that map is only the default placement, so it is dropped there.
-    """
-    check_device_map = modeling_utils.check_and_set_device_map
-
-    def without_cpu_map(device_map):
-        if device_map == {"": "cpu"}:
-            device_map = None
-        return check_device_map(device_map)
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(modeling_utils, "check_and_set_device_map", without_cpu_map)
-        yield
 
 
 @pytest.fixture(scope="module")
-def model_name():
-    yield snapshot_download(D3_REPO, local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE)
+def d3_reference():
+    return json.loads(REFERENCE_PATH.read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")
-def d3_server(model_name):
-    # Shared by both tests below: starting the engine is the expensive part of this
-    # file, and both tests only need HTTP access to the same running server.
+def d3_server(d3_reference):
+    model_path = snapshot_download(D3_REPO, local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE)
+    # ModelScope can return an older cached revision in offline CI.
+    manifest = Path(model_path) / "MODEL_MANIFEST.json"
+    assert manifest.is_file(), f"Missing D3 checkpoint manifest in {model_path}"
+    assert hashlib.sha256(manifest.read_bytes()).hexdigest() == d3_reference["manifest_sha256"], (
+        f"Expected D3 checkpoint {d3_reference['modelscope_revision']} in {model_path}. "
+        "Refresh the cache or regenerate the CPU reference."
+    )
+
     host = "127.0.0.1"
     port = get_open_port()
     server_args = [
@@ -87,81 +51,73 @@ def d3_server(model_name):
         host,
         "--port",
         str(port),
+        "--served-model-name",
+        D3_REPO,
+        "--enforce-eager",
         "--max-model-len",
-        "4096",
+        "512",
+        "--max-num-batched-tokens",
+        "512",
+        "--max-num-seqs",
+        "4",
         "--limit-mm-per-prompt",
-        json.dumps(NO_MEDIA),
+        '{"image": 0, "video": 0}',
     ]
-    with RemoteOpenAIServer(model_name, server_args, server_host=host, server_port=port, auto_port=False) as server:
+    with RemoteOpenAIServer(
+        model_path, server_args, server_host=host, server_port=port, auto_port=False, max_wait_seconds=240
+    ) as server:
         yield server
 
 
-def test_d3_pooling_matches_checkpoint_runtime(model_name, d3_server):
-    with _without_cpu_device_map():
-        reference_model = AutoModel.from_pretrained(model_name, trust_remote_code=True, device="cpu")
-    runtime = reference_model.runtime
-    prepared = runtime.prepare(STATE, QUESTIONS)
-    runnable_keys = prepared.runnable
-    option_counts = [len(prepared.questions[key].keys) for key in runnable_keys]
-    prompt_ids = [prepared.sequences[key] for key in runnable_keys]
-    reference_logits = list(runtime.logits(prompt_ids, option_counts).cpu())
-    del reference_model, runtime
-
+def test_d3_pooling_matches_checkpoint_runtime(d3_server, d3_reference):
+    cases = d3_reference["cases"]
     response = requests.post(
         d3_server.url_for("classify"),
-        json={"model": model_name, "input": prompt_ids},
-        timeout=120,
+        json={"model": D3_REPO, "input": [case["input_ids"] for case in cases]},
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
     assert response.status_code == 200, response.text
     outputs = response.json()["data"]
 
-    assert len(outputs) == len(option_counts)
-    for reference, output, option_count in zip(reference_logits, outputs, option_counts):
-        ascend_logits = torch.tensor(output["probs"])
-        assert ascend_logits.shape == (255,)
-        assert torch.isfinite(ascend_logits).all()
+    for case, output in zip(cases, outputs, strict=True):
+        logits = torch.tensor(output["probs"], dtype=torch.float32)
+        expected = torch.tensor(case["probabilities"], dtype=torch.float32)
+        assert logits.shape == (255,)
+        assert torch.isfinite(logits).all()
         torch.testing.assert_close(
-            torch.softmax(ascend_logits[:option_count].float(), dim=-1),
-            torch.softmax(reference[:option_count].float(), dim=-1),
+            logits[: expected.numel()].softmax(-1),
+            expected,
             atol=SOFTMAX_ATOL,
             rtol=0,
+            msg=lambda message, question=case["question"]: f"{question}: {message}",
         )
 
 
-def test_d3_systemone_endpoint(model_name, d3_server):
-    request = {
-        "model": model_name,
-        "state": STATE,
-        "questions": QUESTIONS,
-    }
+def test_d3_systemone_endpoint(d3_server, d3_reference):
+    questions = d3_reference["questions"]
     response = requests.post(
         d3_server.url_for("v1", "systemone"),
-        json=request,
-        timeout=600,
+        json={"model": D3_REPO, "state": d3_reference["state"], "questions": questions},
+        timeout=REQUEST_TIMEOUT_SECONDS,
     )
-
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["object"] == "structured_decision"
-    assert set(payload["answers"]) == set(QUESTIONS)
+    answers = payload["answers"]
+    assert set(answers) == set(questions)
 
-    choice = payload["answers"]["route"]
-    assert choice["type"] == "choice"
-    assert choice["choice"] in QUESTIONS["route"]["criteria"]
-    assert set(choice["probabilities"]) == set(QUESTIONS["route"]["criteria"])
-
-    noul = payload["answers"]["receipt"]
-    assert noul["type"] == "noul"
-    assert set(noul["probabilities"]) == {"yes", "no"}
-    assert noul["noul"] == pytest.approx(noul["probabilities"]["yes"])
-
-    score = payload["answers"]["urgency"]
-    assert score["type"] == "score"
-    assert set(score["probabilities"]) == {"0", "1", "2"}
-
-    for answer in payload["answers"].values():
-        probabilities = list(answer["probabilities"].values())
-        assert all(torch.isfinite(torch.tensor(probabilities)))
-        assert all(probability >= 0 for probability in probabilities)
-        assert sum(probabilities) == pytest.approx(1.0, abs=1e-5)
+    expected_keys = {
+        "route": set(questions["route"]["criteria"]),
+        "receipt": {"yes", "no"},
+        "urgency": {"0", "1", "2"},
+    }
+    for key, answer in answers.items():
+        assert answer["type"] == questions[key]["type"]
+        probabilities = answer["probabilities"]
+        assert set(probabilities) == expected_keys[key]
+        assert all(value >= 0 for value in probabilities.values())
+        assert sum(probabilities.values()) == pytest.approx(1.0, abs=1e-5)
         assert 0 <= answer["confidence"] <= 1
+
+    assert answers["route"]["choice"] in expected_keys["route"]
+    assert answers["receipt"]["noul"] == pytest.approx(answers["receipt"]["probabilities"]["yes"])

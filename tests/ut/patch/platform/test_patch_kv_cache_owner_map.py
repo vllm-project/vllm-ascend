@@ -2,149 +2,89 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import unittest
-from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from vllm.v1 import kv_cache_interface as kvi
-
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.patch.platform import patch_kv_cache_owner_map
-from vllm_ascend.patch.platform.patch_kv_cache_owner_map import attach_group_owner_stages, collect_group_owner_stages
 
 
 class TestPatchKVCacheOwnerMap(unittest.TestCase):
-    def test_get_kv_cache_configs_attaches_owner_map(self):
-        configs = [
-            SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[])]),
-            SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=["layer.0"])]),
-        ]
-        vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                tensor_parallel_size=1,
-                prefill_context_parallel_size=1,
-            )
-        )
-        for spec_kwarg in ("kv_cache_specs", "layer_configs"):
-            with self.subTest(spec_kwarg=spec_kwarg):
-                with patch.object(
-                    patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs
-                ) as original:
-                    result = patch_kv_cache_owner_map._get_kv_cache_configs(
-                        vllm_config=vllm_config,
-                        **{spec_kwarg: []},
-                        available_memory=[],
-                        global_kv_cache_groups=[],
-                    )
-                original.assert_called_once()
-                self.assertIs(result, configs)
-                self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
-                self.assertEqual(result[1].pp_group_owner_stages, {0: (1,)})
+    def _planner_wrapper(self):
+        # v0.36.0 and vLLM main both plan via plan_kv_cache, which returns a
+        # (scheduler_config, worker_configs) tuple.
+        return patch_kv_cache_owner_map._plan_kv_cache, "_OriginalPlanKVCache"
 
-    def test_owner_map_survives_real_config_copy(self):
-        def make_config(layer_names):
-            spec = FullAttentionSpec(
-                block_size=16,
-                num_kv_heads=1,
-                head_size=1,
-                dtype="uint8",
-            )
-            if hasattr(kvi, "KVCacheGroup"):
-                from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-
-                group = kvi.KVCacheGroup(
-                    {name: spec for name in layer_names},
-                    FullAttentionManager.config(),
-                    spec.block_size,
-                )
-            else:
-                group = kvi.KVCacheGroupSpec(layer_names, spec)
-            return kvi.KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group])
-
-        configs = [make_config([]), make_config(["layer.0"])]
-        vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                pipeline_parallel_size=2,
-                tensor_parallel_size=1,
-                prefill_context_parallel_size=1,
-            )
-        )
-        with patch.object(patch_kv_cache_owner_map, "_OriginalGetKVCacheConfigs", return_value=configs):
-            result = patch_kv_cache_owner_map._get_kv_cache_configs(
+    def test_planner_returns_worker_configs_untouched(self):
+        configs = [SimpleNamespace(kv_cache_groups=[])]
+        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=2))
+        wrapper, original_name = self._planner_wrapper()
+        original_return = (SimpleNamespace(), configs)
+        with patch.object(patch_kv_cache_owner_map, original_name, return_value=original_return) as original:
+            scheduler_config, result = wrapper(
                 vllm_config=vllm_config,
                 layer_configs=[],
                 available_memory=[],
                 global_kv_cache_groups=[],
             )
-        self.assertEqual(result[0].pp_group_owner_stages, {0: (1,)})
-        self.assertEqual(deepcopy(result[0]).pp_group_owner_stages, {0: (1,)})
+        original.assert_called_once()
+        self.assertIs(result, configs)
+        # The patch only carries annotations; it must not invent PP ownership.
+        self.assertFalse(hasattr(result[0], "pp_group_owner_stages"))
 
 
-def _config(groups: list[list[str]]) -> SimpleNamespace:
-    return SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=names) for names in groups],
-    )
-
-
-class TestKVCacheOwnerMap(unittest.TestCase):
-    def test_collects_actual_stage_owners(self):
-        configs = [
-            # PP0: two TP ranks. KVPP splits group 2 across the two ranks.
-            _config([["a"], [], ["c"]]),
-            _config([["a"], [], ["d"]]),
-            # PP1: the global-only group 1 lives here.
-            _config([["a"], ["b"], []]),
-            _config([["a"], ["b"], []]),
-        ]
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=1)
-        self.assertEqual(
-            collect_group_owner_stages(configs, parallel),
-            {0: (0, 1), 2: (0,), 1: (1,)},
+class TestSchedulerAnnotationForwarding(unittest.TestCase):
+    def test_copies_ascend_annotations(self):
+        transfer = SimpleNamespace(kv_role="kv_both")
+        worker = SimpleNamespace(
+            kv_transfer_config=transfer,
+            dspark_context_group_ids=(0, 2),
+            dspark_draft_only_group_ids=(4,),
         )
-        attach_group_owner_stages(configs, parallel)
-        self.assertTrue(all(config.pp_group_owner_stages == {0: (0, 1), 2: (0,), 1: (1,)} for config in configs))
+        scheduler = SimpleNamespace()
 
-    def test_uses_pp_stage_stride_with_pcp(self):
-        configs = []
-        for stage in range(2):
-            for _ in range(4):
-                configs.append(_config([["a"], ["b"] if stage else []]))
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=2)
-        self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
+        patch_kv_cache_owner_map._carry_scheduler_annotations(scheduler, [worker])
 
-    def test_repeats_stage_layout_across_data_parallel_groups(self):
-        configs = [
-            _config([["a"], []]),
-            _config([["a"], ["b"]]),
-            _config([["a"], []]),
-            _config([["a"], ["b"]]),
-        ]
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=1, prefill_context_parallel_size=1)
-        self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
+        self.assertIs(scheduler.kv_transfer_config, transfer)
+        self.assertEqual(scheduler.dspark_context_group_ids, (0, 2))
+        self.assertEqual(scheduler.dspark_draft_only_group_ids, (4,))
 
-    def test_dcp_does_not_expand_pp_stage_stride(self):
-        # DCP reuses TP/PCP ranks; it does not add a process dimension.
-        configs = []
-        for stage in range(2):
-            for _ in range(4):
-                configs.append(_config([["a"], ["b"] if stage else []]))
-        parallel = SimpleNamespace(
-            pipeline_parallel_size=2,
-            tensor_parallel_size=2,
-            prefill_context_parallel_size=2,
-            decode_context_parallel_size=2,
+    def test_leaves_absent_annotations_absent(self):
+        worker = SimpleNamespace(kv_transfer_config=None)
+        scheduler = SimpleNamespace()
+
+        patch_kv_cache_owner_map._carry_scheduler_annotations(scheduler, [worker])
+
+        self.assertIsNone(scheduler.kv_transfer_config)
+        self.assertFalse(hasattr(scheduler, "dspark_context_group_ids"))
+        self.assertFalse(hasattr(scheduler, "dspark_draft_only_group_ids"))
+
+    def test_honors_builder_declared_fields(self):
+        transfer = SimpleNamespace(kv_role="kv_both")
+        worker = SimpleNamespace(kv_transfer_config=transfer, scheduler_metadata_fields=())
+        scheduler = SimpleNamespace()
+
+        patch_kv_cache_owner_map._carry_scheduler_annotations(scheduler, [worker])
+
+        # The QSA HiSparse path declares no forwarded fields.
+        self.assertFalse(hasattr(scheduler, "kv_transfer_config"))
+
+    def test_wrapper_carries_annotations_from_first_worker(self):
+        transfer = SimpleNamespace(kv_role="kv_both")
+        worker = SimpleNamespace(
+            kv_transfer_config=transfer,
+            dspark_context_group_ids=(1,),
         )
-        self.assertEqual(collect_group_owner_stages(configs, parallel), {0: (0, 1), 1: (1,)})
+        scheduler = SimpleNamespace()
+        vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=1))
 
-    def test_rejects_partial_stage_cycle(self):
-        configs = [_config([["a"]]) for _ in range(6)]
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=1)
-        self.assertEqual(collect_group_owner_stages(configs, parallel), {})
+        with patch.object(
+            patch_kv_cache_owner_map,
+            "_OriginalPlanKVCache",
+            return_value=(scheduler, [worker]),
+        ) as original:
+            result = patch_kv_cache_owner_map._plan_kv_cache(vllm_config)
 
-    def test_rejects_incomplete_worker_list(self):
-        configs = [_config([["a"]]) for _ in range(2)]
-        parallel = SimpleNamespace(pipeline_parallel_size=2, tensor_parallel_size=2, prefill_context_parallel_size=1)
-        self.assertEqual(collect_group_owner_stages(configs, parallel), {})
-        attach_group_owner_stages(configs, parallel)
-        self.assertTrue(all(config.pp_group_owner_stages == {} for config in configs))
+        original.assert_called_once()
+        self.assertIs(result[0], scheduler)
+        self.assertIs(scheduler.kv_transfer_config, transfer)
+        self.assertEqual(scheduler.dspark_context_group_ids, (1,))

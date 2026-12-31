@@ -1,26 +1,35 @@
 from __future__ import annotations
 
 import threading
+import time
 import zlib
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
+from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
+import numpy.typing as npt
 import torch
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
 )
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
+    KVCacheGroup,
     MambaSpec,
 )
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -56,6 +65,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     LayerwiseCacheConfig,
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
+    get_loop_layer_indices,
     has_shared_kv_sources,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
@@ -68,6 +78,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     sliding_window_pages,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes import make_data_plane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.block_key import BlockKeyDataPlane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    LAYERWISE_READ_LEASE_TTL_MS,
+    GvaDataPlane,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
     AscendStoreKVConnectorWorkerMetadata,
@@ -84,14 +99,22 @@ if TYPE_CHECKING:
     from .planes.block_key_offload import BlockKeySnapshot
 
 
+# Keep the first-layer read submitted during metadata binding within the
+# measured batch sizes.
+_MIN_FIRST_GET_KEYS = 512
+_MAX_FIRST_GET_KEYS = 2048
+_FIRST_MERGED_GET_LAYER = 2
+
+
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     pcp_size: int = 1
+    dcp_replicated_group_ids: frozenset[int] = frozenset()
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         use_layerwise: bool,
-        kv_cache_config: KVCacheConfig | None = None,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
         super().__init__(vllm_config, use_layerwise, kv_cache_config)
         self.external_slot_release_waiter: Callable[[int], None] | None = None
@@ -110,7 +133,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.dspark_prefix_cache: DSparkPrefixCache | None = None
         self._init_layerwise_config()
 
-    def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
+    def _init_kv_transfer_config(
+        self, vllm_config: VllmConfig, extra_config, use_layerwise: bool, kv_cache_config: KVCacheConfig
+    ) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
         self.layerwise_backend = get_backend_class(backend_name)
         self.layerwise_data_plane = (
@@ -118,6 +143,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
+        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
@@ -138,6 +164,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        if self.use_layerwise_transfer and self.dcp_size > 1:
+            # Replicas share one payload even when other groups are DCP-sharded.
+            self.dcp_replicated_group_ids = frozenset(
+                i for i, group in enumerate(kv_cache_config.kv_cache_groups) if not group.dcp_sharded
+            )
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
             frozenset(getattr(kv_cache_config, "dflash_draft_layer_names", ()))
@@ -167,9 +198,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # in tests keep affecting it.
         self._data_plane = make_data_plane(self)
 
-    def _compute_use_hybrid(self, vllm_config, kv_cache_groups) -> bool:
+    def _extract_physical_layer_index(self, layer_name: str) -> int:
+        layer = getattr(self, "_execution_index_by_cache_name", {}).get(layer_name)
+        if layer is not None:
+            return layer
+        return super()._extract_physical_layer_index(layer_name)
+
+    def _compute_use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: Sequence[KVCacheGroup]) -> bool:
         return super()._compute_use_hybrid(vllm_config, kv_cache_groups) or (
-            self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
+            self.use_block_key_layerwise and len(kv_cache_groups) > 1
         )
 
     def _get_num_local_layers(self) -> int:
@@ -177,7 +214,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return self.layerwise_key_layers or self.num_layers
         return self.num_layers
 
-    def _init_key_head_config(self, model_config) -> None:
+    def _init_key_head_config(self, model_config: ModelConfig) -> None:
         super()._init_key_head_config(model_config)
         if self.tp_mismatch:
             raise ValueError(
@@ -208,6 +245,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_layerwise_config(self) -> None:
         reuse_layout = get_layerwise_reuse_layout(self.kv_cache_config)
+        self._layerwise_reuse_layout = reuse_layout
 
         # Build mapping: physical_layer -> [(group_id, layer_idx_in_group), ...]
         # layer_idx_in_group is the index of the physical layer within the
@@ -218,6 +256,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._reused_layers_by_group: dict[int, set[int]] = {}
         self._recurrent_layers: set[int] = set()
         stage_num_layers = self.num_layers
+        total_layers = getattr(self, "total_layers", None)
         dflash_draft_names = set(getattr(self, "dflash_draft_layer_names", ()))
         self._dflash_draft_start_layer: int | None = None
         # Defaults for partial initialization (unit tests construct the worker
@@ -232,7 +271,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # layer ids derived from its actual stage start, so producers and
         # consumers share one global layer key space regardless of which
         # stage computed the layer.
-        if getattr(self, "pp_size", 1) > 1 and getattr(self, "total_layers", None) is not None:
+        if getattr(self, "pp_size", 1) > 1 and total_layers is not None:
             self.layerwise_key_layers = self.num_layers
             self.layerwise_key_layer_offset = self.pp_layer_offset
             logger.info(
@@ -247,58 +286,66 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layerwise_key_layers = self.num_layers
             self.layerwise_key_layer_offset = 0
 
-        if self.kv_cache_config is not None:
-            draft_names = getattr(self, "_dspark_draft_layer_names", ())
-            layer_specs = get_layerwise_kv_cache_specs(self.kv_cache_config)
-            target_specs = {name: spec for name, spec in layer_specs.items() if name not in draft_names}
-            if draft_names and reuse_layout is None and getattr(self, "_dspark_prefix_keys", None) is None:
-                # Draft KV stays in the pool and must be saved after the speculator writes it.
-                dflash_draft_names.update(draft_names)
-                self._dspark_draft_layer_names = draft_names = set()
-                target_specs = layer_specs
-            physical_layers = {
-                self._extract_physical_layer_index(layer_name)
-                for group_spec in self.kv_cache_config.kv_cache_groups
-                for layer_name in group_spec.layer_names
-                if layer_name not in draft_names
+        draft_names = getattr(self, "_dspark_draft_layer_names", ())
+        layer_specs = get_layerwise_kv_cache_specs(self.kv_cache_config)
+        if reuse_layout is not None:
+            self._execution_index_by_cache_name = reuse_layout.cache_layer_indices
+        else:
+            base_layers = (
+                total_layers
+                if isinstance(total_layers, int)
+                else getattr(self.hf_config, "num_hidden_layers", stage_num_layers)
+            )
+            self._execution_index_by_cache_name = get_loop_layer_indices(layer_specs, base_layers, self.hf_config)
+        target_specs = {name: spec for name, spec in layer_specs.items() if name not in draft_names}
+        if draft_names and reuse_layout is None and getattr(self, "_dspark_prefix_keys", None) is None:
+            # Draft KV stays in the pool and must be saved after the speculator writes it.
+            dflash_draft_names.update(draft_names)
+            self._dspark_draft_layer_names = draft_names = set()
+            target_specs = layer_specs
+        physical_layers = {
+            self._extract_physical_layer_index(layer_name)
+            for group_spec in self.kv_cache_config.kv_cache_groups
+            for layer_name in group_spec.layer_names
+            if layer_name not in draft_names
+        }
+        incoming_mirrors = set()
+        if getattr(self, "has_shared_kv", False):
+            if self.pp_size > 1 and self.pp_layer_end is not None:
+                start = self.pp_layer_offset
+                incoming_mirrors = {layer for layer in physical_layers if layer < start}
+                physical_layers.difference_update(incoming_mirrors)
+                physical_layers.update(range(start, self.pp_layer_end))
+                self.num_layers = len(physical_layers)
+            else:
+                # Execution layers include holes; group ordinals stay dense.
+                physical_layers.update(range(getattr(self.hf_config, "num_hidden_layers", self.num_layers)))
+                self.num_layers = max(physical_layers) + 1
+        if physical_layers:
+            self._global_to_local_layer = {
+                global_layer: local_layer for local_layer, global_layer in enumerate(sorted(physical_layers))
             }
-            incoming_mirrors = set()
-            if getattr(self, "has_shared_kv", False):
-                if self.pp_size > 1 and self.pp_layer_end is not None:
-                    start = self.pp_layer_offset
-                    incoming_mirrors = {layer for layer in physical_layers if layer < start}
-                    physical_layers.difference_update(incoming_mirrors)
-                    physical_layers.update(range(start, self.pp_layer_end))
-                    self.num_layers = len(physical_layers)
-                else:
-                    # Execution layers include holes; group ordinals stay dense.
-                    physical_layers.update(range(getattr(self.hf_config, "num_hidden_layers", self.num_layers)))
-                    self.num_layers = max(physical_layers) + 1
-            if physical_layers:
-                self._global_to_local_layer = {
-                    global_layer: local_layer for local_layer, global_layer in enumerate(sorted(physical_layers))
+            # PP receive writes incoming mirrors before the first local forward.
+            # Service their prefix transfers there without inventing a callback.
+            self._global_to_local_layer.update(dict.fromkeys(incoming_mirrors, 0))
+            if getattr(self, "use_layerwise", False) or self.use_layerwise_transfer:
+                self._recurrent_layers = {
+                    self._global_to_local_layer[self._extract_physical_layer_index(name)]
+                    for name, spec in target_specs.items()
+                    if isinstance(spec, MambaSpec)
                 }
-                # PP receive writes incoming mirrors before the first local forward.
-                # Service their prefix transfers there without inventing a callback.
-                self._global_to_local_layer.update(dict.fromkeys(incoming_mirrors, 0))
-                if getattr(self, "use_layerwise", False) or self.use_layerwise_transfer:
-                    self._recurrent_layers = {
-                        self._global_to_local_layer[self._extract_physical_layer_index(name)]
-                        for name, spec in target_specs.items()
-                        if isinstance(spec, MambaSpec)
-                    }
-                effective_num_layers = max(self.num_layers, len(physical_layers))
-                if effective_num_layers != self.num_layers:
-                    logger.info(
-                        "KVPoolWorker: updated num_layers %d -> %d from cache group layout.",
-                        self.num_layers,
-                        effective_num_layers,
-                    )
-                    self.num_layers = effective_num_layers
-                # Connector defers these DFlash/DSpark layers to finish_forward and wait_for_save.
-                self.dflash_draft_layer_names = frozenset(target_specs.keys() & dflash_draft_names)
-                self._init_dflash_draft_layers(self.dflash_draft_layer_names)
-        if self.kv_cache_config is not None and self.num_kv_cache_groups > 1:
+            effective_num_layers = max(self.num_layers, len(physical_layers))
+            if effective_num_layers != self.num_layers:
+                logger.info(
+                    "KVPoolWorker: updated num_layers %d -> %d from cache group layout.",
+                    self.num_layers,
+                    effective_num_layers,
+                )
+                self.num_layers = effective_num_layers
+            # Connector defers these DFlash/DSpark layers to finish_forward and wait_for_save.
+            self.dflash_draft_layer_names = frozenset(target_specs.keys() & dflash_draft_names)
+            self._init_dflash_draft_layers(self.dflash_draft_layer_names)
+        if self.num_kv_cache_groups > 1:
             for group_id, group_spec in enumerate(self.kv_cache_config.kv_cache_groups):
                 if group_id not in self.cacheable_group_ids:
                     continue
@@ -352,10 +399,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         elif self.use_layerwise_transfer:
             stage_start = self.layerwise_key_layer_offset
             stage_layers = range(stage_start, stage_start + stage_num_layers)
-            total_layers = getattr(self, "total_layers", None)
-            base_layers = getattr(self.hf_config, "num_hidden_layers", stage_num_layers)
             layerwise_settings = LayerwiseCacheConfig.parse(
-                total_layers if isinstance(total_layers, int) else base_layers,
+                base_layers,
                 self._extra_config,
                 stage_layers=stage_layers,
             )
@@ -372,6 +417,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     raise ValueError("layerwise_prefetch_layers must be a positive integer") from exc
                 if self.num_prefetch_layers <= 0:
                     raise ValueError("layerwise_prefetch_layers must be a positive integer")
+        self._stagger_gva_reads = (
+            self.pcp_size > 1
+            and self.pcp_rank > 0
+            and self.backend_name == "memcache"
+            and self.num_kv_cache_groups == 1
+            and not self.layerwise_offload
+        )
         self.sync_save_events: list[torch.npu.Event] | None = None
 
         logger.info(
@@ -420,29 +472,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layerwise_key_layers = self.num_layers
         for group_id in range(self.num_kv_cache_groups):
             group_num_layers = self.group_num_layers.get(group_id, self.num_layers)
-            group_page_size = (
-                sum(self.group_block_len[group_id])
-                if self.use_block_key_layerwise
-                else self._global_group_alloc_size(group_id)
-            )
-            # Byte offsets within each GVA object:
-            #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
-            #       hold different context shards of the same logical block
-            #       and share ONE region; shard d's payload starts at d * shard_stride
-            #       within [d * shard_stride, (d+1) * shard_stride), where the stride
-            #       is the group byte total aligned up to the GVA hugepage
-            #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
-            layer_byte_offset = 0
-            gbl = self.group_block_len.get(group_id) or []
-            if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
-                    # Derive shard origins from the same aligned allocation size.
-                    shard_stride = group_page_size // self.dcp_size
-                    shard_idx = self.dcp_rank
-                    layer_byte_offset += shard_idx * shard_stride
+            group_page_size, layer_byte_offset = self._data_plane.group_object_layout(group_id)
             builders.append(
                 LayerBatchBuilder(
                     self.token_database,
@@ -457,7 +487,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def configure_dspark_prefix_cache(self, keys: DSparkPrefixKeys) -> None:
         self._dspark_prefix_keys = keys
         self._dspark_draft_layer_names = set(getattr(self.kv_cache_config, "dspark_draft_layer_names", ()))
-        assert self.kv_cache_config is not None
         # Companion objects own draft-only groups; retain original group IDs
         # and the existing cacheability policy for the ordinary target pool.
         self.cacheable_group_ids = [
@@ -495,6 +524,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 if result != 0:
                     logger.error("AscendStore shutdown lease cleanup returned %s", result)
                 self._step_load_keys.clear()
+            plane = getattr(self, "_data_plane", None)
+            if isinstance(plane, GvaDataPlane):
+                plane.finish_sessions()
         finally:
             self.m_store.close()
         self._closed = True
@@ -589,10 +621,41 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         target_caches = (
             {name: cache for name, cache in kv_caches.items() if name not in draft_names} if draft_names else kv_caches
         )
-        self._set_num_blocks(target_caches)
+        self.num_blocks = self.kv_cache_config.num_blocks
         self._register_dspark_prefix_cache(draft_caches)
         auxiliary_caches = draft_caches if getattr(self, "dspark_prefix_cache", None) is not None else None
         self._register_kv_caches(target_caches, auxiliary_caches, draft_names)
+        self._register_entry_reads()
+
+    def _register_entry_reads(self) -> None:
+        # Group ID -> {source entry: local reader layers}.
+        self._restore_sources_by_group: dict[int, dict[str, list[int]]] = {}
+        layout = getattr(self, "_layerwise_reuse_layout", None)
+        restore_entries = getattr(layout, "restore_entries", None)
+        if not self.use_layerwise_transfer or not restore_entries:
+            return
+
+        readers = defaultdict(list)
+        for layer, names in restore_entries.items():
+            for name in names:
+                readers[name].append(self._global_to_local_layer[layer])
+
+        # Pack each source entry once, even when several layers read it.
+        # Only the local rank's restored entries occupy the temporary page.
+        self._temporary_entry_offsets: dict[str, int] = {}
+        self._temporary_page_sizes: dict[int, int] = {}
+        for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            sources = {name: readers[name] for name in group.layer_names if name in readers}
+            if not sources:
+                continue
+            self._restore_sources_by_group[group_id] = sources
+            page_size = 0
+            for name in sources:
+                # The registered range indexes buffers. The page offset is in bytes.
+                start, end = self.offsets_by_cache_entry[name]
+                self._temporary_entry_offsets[name] = page_size
+                page_size += sum(self.group_block_len[group_id][start:end])
+            self._temporary_page_sizes[group_id] = page_size
 
     def _register_dspark_prefix_cache(self, draft_caches: dict[str, torch.Tensor]) -> None:
         prefix_keys: DSparkPrefixKeys | None = getattr(self, "_dspark_prefix_keys", None)
@@ -605,7 +668,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.hash_block_size,
                 self._copy_dspark_prefix,
             )
-            assert self.kv_cache_config is not None
             layer_group_ids = {
                 name: group_id
                 for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
@@ -628,15 +690,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             for req_id in finished_req_ids | meta.preempted_req_ids:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
-        if (self._step_load_keys or self._uses_scheduler_lease) and self.kv_recv_thread is not None:
-            self._drain_attention_transfers(full=True)
-        if self._step_load_keys:
-            keys, self._step_load_keys = list(self._step_load_keys), set()
-            result = self.m_store.batch_remove_lease(keys)
-            if result != 0:
-                logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        plane = getattr(self, "_data_plane", None)
+        if (
+            self._step_load_keys
+            or self._uses_scheduler_lease
+            or (isinstance(plane, GvaDataPlane) and plane.has_temporary_saves)
+        ):
+            if self.kv_recv_thread is not None:
+                self._drain_attention_transfers(full=True)
+            if isinstance(plane, GvaDataPlane):
+                plane.finish_sessions(writes_complete=True)
+            if self._step_load_keys:
+                keys, self._step_load_keys = list(self._step_load_keys), set()
+                result = self.m_store.batch_remove_lease(keys)
+                if result != 0:
+                    logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
-            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+            self._release_layerwise_requests_terminal(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
         if scheduler_lease is not None:
             self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
@@ -677,7 +747,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        # Record a deadline before the step allocates its write leases.
+        if getattr(self, "_restore_sources_by_group", None):
+            self._write_lease_deadline = time.monotonic() + LAYERWISE_READ_LEASE_TTL_MS / 1000
         try:
+            # A preempted ID can resume in this step with a new block table.
+            if self.use_block_key_layerwise and metadata.preempted_req_ids:
+                self._release_layerwise_requests_terminal(metadata.preempted_req_ids)
             store_masks = [self._compute_reachable_store_masks(request) for request in metadata.requests]
         finally:
             # Every rank must reach the publication barrier even when local
@@ -704,15 +780,95 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # This step may use none of the addresses in the scheduler lease.
         # _lease_step_load_gvas sets the flag when a request is ready to load and uses one of them.
         self._uses_scheduler_lease = False
-        self.process_layer_data(metadata.requests, store_masks=store_masks)
+        if (
+            metadata.requests
+            and self._supports_independent_mooncake_prefetch()
+            and self.vllm_config.model_config.enforce_eager
+            and is_forward_context_available()
+            and get_forward_context().attn_metadata is not None
+        ):
+            try:
+                self.process_layer_data(metadata.requests, store_masks=store_masks, prefetch_first_layer=True)
+            except Exception:
+                self._layer_load_aborted.set()
+                if self.next_layer_to_submit:
+                    with suppress(Exception):
+                        self._drain_attention_transfers(full=True)
+                    # The receiver signals even an aborted GET. Clear it after the drain
+                    # so a retry waits for its own first layer.
+                    assert self.layer_load_finished_events is not None
+                    self.layer_load_finished_events[0].clear()
+                # GET sessions open before the prefetch event is recorded.
+                with suppress(Exception):
+                    self._data_plane.finish_sessions()
+                raise
+        else:
+            self.process_layer_data(metadata.requests, store_masks=store_masks)
+
+    def _supports_independent_mooncake_prefetch(self) -> bool:
+        return (
+            getattr(self, "use_block_key_layerwise", False)
+            and not self.layerwise_offload
+            and self.kv_role == "kv_producer"
+            and self.num_kv_cache_groups == 1
+            and not self.use_kvpp
+            and not self.has_shared_kv
+            and self._dflash_draft_start_layer is None
+        )
+
+    def _prefetch_first_layer(self, requests: list[ReqMeta], num_get_slots: int) -> None:
+        if not _MIN_FIRST_GET_KEYS <= num_get_slots <= _MAX_FIRST_GET_KEYS:
+            return
+        recv_thread = self.kv_recv_thread
+        if (
+            not isinstance(recv_thread, KVCacheStoreLayerRecvingThread)
+            or recv_thread.load_disabled.is_set()
+            or self._layer_load_aborted.is_set()
+            or self.layer_load_finished_events is None
+            or self.layer_load_finished_events[0].is_set()
+        ):
+            return
+        recv_thread.raise_if_failed()
+        self._process_load_for_layer_batch(requests, 0, 0, 0)
+        tasks = self.layer_load_tasks[0]
+        if not tasks:
+            return
+        task = tasks[0]
+        shared = recv_thread.build_shared_data(task)
+        if shared is None or not shared.block_keys:
+            return
+        task.shared_block_data = shared
+        # Step page initialization is already queued on the model stream.
+        # Wait on the receiver so PUT preparation can continue on this thread.
+        boundary = torch.npu.Event()
+        boundary.record()
+        recv_thread.add_request(
+            LayerLoadTask(
+                wait_for_save_layers=(),
+                transfer_tasks=tasks,
+                layer_id=0,
+                compute_boundary=boundary,
+                uses_scheduler_lease=self._uses_scheduler_lease,
+            )
+        )
+        self.next_layer_to_submit = 1
+
+    @property
+    def _is_stacked_pcp_dcp(self) -> bool:
+        return self.pcp_size > 1 and self.dcp_size > 1
 
     def _is_layerwise_save_leader(self) -> bool:
         """Elect the writer for the backend's KV layout."""
+        # stacked PCP+DCP: one DCP shard, one KV pool key
+        if self._is_stacked_pcp_dcp:
+            if self.dcp_size == self.pcp_size:
+                # num_kvcache_replica = PCP * put_step / DCP = put_step, so "% put_step"
+                # tp_rank % put_step: Which TP replica am I among these identical KV copies?
+                # dcp_rank % put_step: Which TP replica is elected to save this dcp_rank shard?
+                return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
+            # DCP = PCP x TP: no duplicated KV cache; each rank writes its own key.
+            return True
         if self.use_block_key_layerwise:
-            if self.dcp_size > 1 and self.pcp_size > 1:
-                if self.dcp_size == self.pcp_size:
-                    return self.tp_rank % self.put_step == self.dcp_rank % self.put_step
-                return True
             return self.tp_rank % self.put_step < self.dcp_size
 
         if self.dcp_size <= 1:
@@ -726,12 +882,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return True
         return self.tp_rank == min(peers)
 
+    def _group_uses_dcp_keys(self, group_id: int) -> bool:
+        layerwise_keys = getattr(self, "layerwise_keys", None)
+        if layerwise_keys is not None:
+            return layerwise_keys.uses_dcp_keys(group_id)
+        return self.dcp_size > 1
+
     def _is_layerwise_save_owner(self, group_id: int = 0) -> bool:
         if not is_kv_save_role(self.kv_role, self.save_decode_cache):
             return False
 
-        # With PCP, the block mask selects a writer among the KV replicas.
-        if self.pcp_size > 1 and self.dcp_size == 1:
+        # With PCP, the block mask selects a writer among replicas that share keys.
+        if self.pcp_size > 1 and not self._group_uses_dcp_keys(group_id):
             return True
 
         # KVPP owners persist disjoint layer shards; every owner saves.
@@ -742,10 +904,23 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
+        if group_id in self.dcp_replicated_group_ids:
+            # PCP replicas were handled above. Align-state keys are per TP rank,
+            # while replicated windows share a key across ranks of the same head.
+            return self.group_uses_align_state[group_id] or self.tp_rank % self.put_step == 0
+
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
+    def _uses_pcp_save_mask(self, group_id: int) -> bool:
+        return (
+            self.pcp_size > 1
+            and not self._group_uses_dcp_keys(group_id)
+            and not self.use_kvpp
+            and group_id not in self.sharded_mamba_group_ids
+        )
+
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
-        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+        if not self._uses_pcp_save_mask(group_id):
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
         writer_count = self.pcp_size * tp_replicas
@@ -848,6 +1023,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return None
 
         return full_blocks, get_saved_key
+
+    def _layerwise_key_batches(self, keys: list[str]) -> list[list[str]]:
+        batch_size = self.layerwise_max_transfer_blocks if self.layerwise_max_transfer_blocks > 0 else max(1, len(keys))
+        return [keys[start : start + batch_size] for start in range(0, len(keys), batch_size)]
 
     def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.
@@ -1116,7 +1295,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         unique_keys = list(dict.fromkeys(keys))
         return set(self._probe_pool_missing_keys(unique_keys, self.m_store.batch_is_exist, "Pool"))
 
-    def _build_shared_save_data(self) -> None:
+    def _build_shared_save_data(self) -> dict[int, SharedBlockData]:
         """Build shared block data once and attach to all layer save tasks.
 
         For the layerwise send thread (KVCacheStoreLayerSendingThread):
@@ -1124,7 +1303,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         In multi-group mode, shared data is built per-group because each
         group has different block_ranges (different effective_block_size).
+        Return those same tables for cross-layer reads in this step.
         """
+        saves_by_group: dict[int, SharedBlockData] = {}
         for tasks in self.layer_save_tasks:
             for task in tasks:
                 task.block_ranges = [br for br in task.block_ranges if br.request.can_save is not False]
@@ -1143,6 +1324,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     continue
                 shared = self.kv_send_thread.build_shared_data(first_task)
                 if shared is not None:
+                    saves_by_group[group_id] = shared
                     all_save_keys.extend(shared.save_keys)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_save_tasks[layer_id]:
@@ -1156,14 +1338,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         last_task = task
             if last_task is not None:
                 last_task.write_finish_keys.extend(dict.fromkeys(all_save_keys))
+        return saves_by_group
 
     def _get_continuation_window_pages(
         self, request: ReqMeta, end: int
     ) -> list[tuple[int, int, Sequence[int] | np.ndarray, slice]]:
         """Return logical page ranges needed to resume each rotating sliding-window group."""
-        # This calculation uses the spec page size. AscendStore also scales
-        # sliding-window group page sizes under DCP, so require DCP=1 here.
-        if not self.layerwise_offload or self.cache_coordinator is None or self.dcp_size != 1:
+        if not self.layerwise_offload or self.cache_coordinator is None:
             return []
         if not self._reused_layers_by_group or end <= 0 or not request.num_prompt_tokens:
             return []
@@ -1171,22 +1352,28 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if request.transfer.block_ids_by_group_np is not None:
             blocks = request.transfer.block_ids_by_group_np
         pages = []
-        for spec, groups, manager in self.cache_coordinator.attention_groups:
-            if manager is not SlidingWindowManager:
+        for lookup in self.cache_coordinator.attention_groups:
+            if lookup.manager_cls is not SlidingWindowManager:
                 continue
-            window = sliding_window_pages(end, spec.num_retained_tokens, spec.block_size)
-            for group in groups:
+            retained_tokens = SlidingWindowManager.sliding_window_reach(lookup.manager_config)
+            window = sliding_window_pages(end, retained_tokens, lookup.block_size)
+            for group in lookup.group_ids:
                 if group not in self._reused_layers_by_group:
                     continue
+                # The coordinator spec already uses the DCP-scaled block size.
+                if self.dcp_size != 1 and self.grouped_block_size[group] != self.original_block_size[group]:
+                    continue
                 ids = blocks[group]
-                pages.append((group, spec.block_size, ids, window))
+                pages.append((group, lookup.block_size, ids, window))
         return pages
 
     @staticmethod
     def _validate_window_endpoint(
         request: ReqMeta, group: int, ids: Sequence[int] | np.ndarray, window: slice, *, private_tail: bool = False
     ) -> None:
-        if (window.start < window.stop or private_tail) and (window.stop > len(ids) or ids[window.stop - 1] == 0):
+        if (window.start < window.stop or private_tail) and (
+            window.stop > len(ids) or ids[window.stop - 1] == NULL_BLOCK_ID
+        ):
             raise ValueError(f"Window endpoint has no allocated page: request={request.req_id} group={group}")
 
     def _apply_sliding_window_masks(
@@ -1197,19 +1384,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         *,
         include_checkpoint: bool,
     ) -> None:
-        """Select allocated live-window pages and optionally retain checkpoint pages."""
+        """Select live-window pages and optionally retain checkpoint pages for saving."""
         private_tail = include_checkpoint and (
             request.target_token_len > len(request.block_hashes) * self.hash_block_size
         )
         for group, block_size, ids, window in windows:
             self._validate_window_endpoint(request, group, ids, window, private_tail=private_tail)
-            mask = np.zeros(len(ids), dtype=np.bool_)
+            mask: npt.NDArray[np.bool_] = np.zeros(len(ids), dtype=np.bool_)
 
             if include_checkpoint:
                 checkpoint = masks[group]
                 limit = min(len(ids), request.save_end_token // block_size)
                 if checkpoint is None:
-                    np.not_equal(ids[:limit], 0, out=mask[:limit])
+                    mask[:limit] = True
                 else:
                     limit = min(limit, len(checkpoint))
                     # Skip checkpoint pages before the save range used by allocation and transfer tasks.
@@ -1220,10 +1407,30 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         mask[start:limit] = np.fromiter(
                             checkpoint[start:limit] if start else checkpoint, dtype=np.bool_, count=limit - start
                         )
-                        mask[start:limit] &= np.not_equal(ids[start:limit], 0)
 
-            np.not_equal(ids[window], 0, out=mask[window])
+            mask[window] = True
             masks[group] = cast(Sequence[bool], mask)
+
+    def _include_push_checkpoint(
+        self, request: ReqMeta, masks: tuple[Sequence[bool] | None, ...]
+    ) -> tuple[Sequence[bool] | None, ...]:
+        """Publish the backed replay history on both GVA and block-key paths."""
+        checkpoint = getattr(request, "prefix_cache_checkpoint_tokens", 0)
+        if not (
+            request.can_save and self.can_put and type(checkpoint) is int and 0 < checkpoint <= request.target_token_len
+        ):
+            return masks
+        result = list(masks)
+        for group, _, ids, window in self._get_continuation_window_pages(request, checkpoint):
+            mask = masks[group]
+            # A private partial page has no public hash yet. Never promote it
+            # or a reclaimed page just because the target reaches a checkpoint.
+            if mask is None or window.stop > min(len(ids), len(mask)) or not all(ids[window]):
+                continue
+            selected = list(mask)
+            selected[window] = [True] * (window.stop - window.start)
+            result[group] = selected
+        return tuple(result)
 
     def _compute_reachable_store_masks(
         self,
@@ -1234,11 +1441,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         Start with the coordinator's checkpoint mask. Rotating sliding-window
         groups also save the live pages the next step will need.
         """
+        masks: tuple[Sequence[bool] | None, ...] | None = None
         if getattr(self, "block_key_hybrid", False) and request.can_save and request.save_end_token > 0:
             if self.cache_coordinator is None or request.save_end_token % self.cache_transfer_granularity:
                 raise ValueError("Block-key hybrid saves require a coordinator-aligned full-block boundary")
-            return self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
-        masks = None
+            masks = self.token_database.store_mask(request.save_end_token, request.num_prompt_tokens)
+            assert masks is not None
+            return self._include_push_checkpoint(request, masks)
         if (
             self.cache_coordinator is not None
             and request.save_end_token > 0
@@ -1256,20 +1465,19 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.can_save and self.can_put
             else []
         )
+        if masks is not None:
+            masks = self._include_push_checkpoint(request, masks)
         if not windows and not any(align_groups):
             return masks
         result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups
         if windows:
             self._apply_sliding_window_masks(request, windows, result, include_checkpoint=True)
-        # Mamba align slots can be null even when their token range is
-        # reachable. They do not contain a state snapshot. Do not allocate
-        # readable pool keys or copy block zero for these holes; the
-        # non-layerwise path applies the same skip_null_blocks rule.
         for group_id, uses_align in enumerate(align_groups):
             if not uses_align:
                 continue
-            block_ids = request.block_ids_by_group[group_id]
             original_mask = result[group_id]
+            if original_mask is None:
+                continue
             num_blocks = request.save_end_token // self.grouped_block_size[group_id]
             if self.layerwise_offload:
                 num_blocks = self._layerwise_save_full_end(request, self.grouped_block_size[group_id], None)
@@ -1282,30 +1490,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 and (self.layerwise_offload or request.save_end_token % self.cache_transfer_granularity == 0)
                 and 0 < request.target_token_len < request.num_prompt_tokens
             )
-            if request.transfer.block_ids_by_group_np is not None:
-                block_ids_array = request.transfer.block_ids_by_group_np[group_id]
-                present = min(num_blocks, len(block_ids_array))
+            # Extend the logical mask for offload. The write path checks physical allocation.
+            if chunk_checkpoint or len(original_mask) < num_blocks:
                 reachable: np.ndarray = np.zeros(num_blocks, dtype=np.bool_)
-                if original_mask is None:
-                    reachable[:present] = True
-                else:
-                    mask_end = min(present, len(original_mask))
-                    reachable[:mask_end] = original_mask[:mask_end]
-                    if chunk_checkpoint and num_blocks == present:
-                        reachable[num_blocks - 1] = True
-                reachable[:present] &= block_ids_array[:present] != 0
+                mask_end = min(num_blocks, len(original_mask))
+                reachable[:mask_end] = original_mask[:mask_end]
+                if chunk_checkpoint:
+                    reachable[-1] = True
                 result[group_id] = cast(Sequence[bool], reachable)
-                continue
-            result[group_id] = [
-                index < len(block_ids)
-                and block_ids[index] != 0
-                and (
-                    original_mask is None
-                    or (index < len(original_mask) and original_mask[index])
-                    or (chunk_checkpoint and index == num_blocks - 1)
-                )
-                for index in range(num_blocks)
-            ]
         return tuple(result)
 
     def _process_load_for_layer_batch(
@@ -1320,10 +1512,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         request_block_ranges = []
         for request in requests:
             if self.use_block_key_layerwise:
-                # Block-key sessions retain committed block ownership across
-                # chunked-prefill steps.  A later chunk can therefore have no
-                # new load_spec while still needing to restore the previously
-                # committed prefix into its newly allocated local blocks.
+                # Recovery can require reads even without a new scheduler load spec.
                 if (
                     self.layerwise_offload
                     and request.load_spec is not None
@@ -1456,13 +1645,24 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # have a resident copy to fall back to after a failed PUT or GET.
             if self._save_disabled.is_set() or (self.kv_recv_thread and self.kv_recv_thread.load_disabled.is_set()):
                 self._layer_load_aborted.set()
-                raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
-        # A hybrid block ID can belong to SWA, compressed KV or compressor
-        # state. Do not feed partially restored state to the attention kernel.
+                logger.error("Layerwise offload transfer failed at layer %d", self.current_layer)
+        # A hybrid block ID can belong to SWA, compressed KV or compressor state.
         with self._invalid_block_ids_lock:
             if self._invalid_block_ids or (self.layerwise_offload and self._failed_requests):
                 self._layer_load_aborted.set()
-                raise RuntimeError("Layerwise transfer failed; refusing incomplete KV/state")
+                logger.error("Incomplete KV/state at layer %d", self.current_layer)
+
+    def _stagger_shared_read(self, shared: SharedBlockData) -> None:
+        """Rotate paired GVA sources and block destinations once per shared load batch."""
+        ids, gvas = shared.block_ids_arr, shared.block_gvas_arr
+        if ids is None or gvas is None or ids.ndim != 1 or ids.shape != gvas.shape:
+            return
+        # With repeated destinations the copy order can affect the result.
+        if ids.size < self.pcp_size or np.unique(ids).size != ids.size:
+            return
+        shift = -(ids.size * self.pcp_rank // self.pcp_size)
+        shared.block_ids_arr = np.roll(ids, shift)
+        shared.block_gvas_arr = np.roll(gvas, shift)
 
     def _build_shared_load_data(self) -> None:
         """Share load metadata, preserving layer-specific selections for reuse."""
@@ -1482,8 +1682,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         break
                 if first_task is None:
                     continue
-                shared = self.kv_recv_thread.build_shared_data(first_task)
+                # Early block-key GET can prebuild these rows. GVA reads
+                # build fresh rows before applying the PCP rotation.
+                shared = first_task.shared_block_data if first_task.use_key_major_ranges else None
+                if shared is None:
+                    shared = self.kv_recv_thread.build_shared_data(first_task)
                 if shared is not None:
+                    if self._stagger_gva_reads:
+                        self._stagger_shared_read(shared)
                     for layer_id in range(self.num_layers):
                         for task in self.layer_load_tasks[layer_id]:
                             if task.group_id == group_id:
@@ -1557,7 +1763,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             mask = [False] * len(block_ids)
             full_blocks, tail_tokens = divmod(cached_tokens, self.grouped_block_size[group_id])
             last_full_block = full_blocks - 1
-            if tail_tokens == 0 and 0 <= last_full_block < len(block_ids) and block_ids[last_full_block] != 0:
+            if tail_tokens == 0 and 0 <= last_full_block < len(block_ids):
                 mask[last_full_block] = True
             result[group_id] = mask
         return tuple(result)
@@ -1570,8 +1776,72 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._wait_for_final_layer_save(self._get_num_local_layers())
         self._attention_saved_layers.clear()
 
+    def _bind_entry_reads(self, requests: list[ReqMeta], saves_by_group: dict[int, SharedBlockData]) -> None:
+        assert self._layerwise_reuse_layout is not None
+        plane = cast(GvaDataPlane, self._data_plane)
+        for group, sources in self._restore_sources_by_group.items():
+            # Report failures for the full read, including pages saved in this step.
+            block_size = self.grouped_block_size[group]
+            block_ranges = [
+                LayerBlockRange(request, 0, (request.target_token_len + block_size - 1) // block_size)
+                for request in requests
+                if request.target_token_len
+            ]
+            temporary_save_data = None
+            step_save_data = saves_by_group.get(group)
+            # A peer's fresh public write cannot be leased until publication,
+            # but the next loop needs its KV before this step finishes.
+            if self.can_put and (not self._is_layerwise_save_owner(group) or self._uses_pcp_save_mask(group)):
+                temporary_save_data = plane.allocate_temporary_saves(requests, group, step_save_data)
+            # Sources that load the same block ranges already share a load table.
+            loads_by_table: dict[int, tuple[SharedBlockData, SharedBlockData]] = {}
+            for name, readers in sources.items():
+                source_layer = self._global_to_local_layer[self._layerwise_reuse_layout.cache_layer_indices[name]]
+                source_load_task = next(
+                    (
+                        task
+                        for task in self.layer_load_tasks[source_layer]
+                        if task.layer_id == source_layer and task.group_id == group
+                    ),
+                    None,
+                )
+                layer_idx = dict(self._groups_for_layerwise_transfer(source_layer))[group]
+                offsets = self.offsets_by_cache_entry[name]
+                temporary_offset = None
+                if temporary_save_data is not None:
+                    temporary_offset = self._temporary_entry_offsets[name]
+                    data = replace(temporary_save_data, entry_span=offsets, temporary_entry_offset=temporary_offset)
+                    self.layer_save_tasks[source_layer].append(
+                        LayerTransferTask(source_layer, [], data, group, layer_idx)
+                    )
+
+                load_table_id = id(source_load_task.shared_block_data if source_load_task is not None else None)
+                if load_table_id not in loads_by_table:
+                    loads_by_table[load_table_id] = plane.build_cross_layer_load_data(
+                        requests, group, source_load_task, step_save_data, temporary_save_data
+                    )
+                leased, written = loads_by_table[load_table_id]
+                transfers = []
+                if leased.block_ids_arr.size:
+                    data = replace(leased, entry_span=offsets)
+                    transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
+                if written.block_ids_arr.size:
+                    data = replace(
+                        written,
+                        entry_span=offsets,
+                        temporary_entry_offset=temporary_offset,
+                        write_lease_deadline=self._write_lease_deadline,
+                    )
+                    transfers.append(LayerTransferTask(source_layer, block_ranges, data, group, layer_idx))
+                for consumer in readers:
+                    self.layer_load_tasks[consumer].extend(transfers)
+
     def process_layer_data(
-        self, requests: list[ReqMeta], *, store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None
+        self,
+        requests: list[ReqMeta],
+        *,
+        store_masks: list[tuple[Sequence[bool] | None, ...] | None] | None = None,
+        prefetch_first_layer: bool = False,
     ) -> None:
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
@@ -1579,6 +1849,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         self.layer_load_tasks = [[] for _ in range(self.num_layers)]
         if not requests:
+            # An empty step also breaks continuity for single-group prefix reads.
+            if self.use_block_key_layerwise and not self.block_key_hybrid and not self.layerwise_offload:
+                self._data_plane.prepare_sessions([])
             return
         # Mooncake uses the projected stage-local cache layout, including any
         # draft layers. The GVA plane retains its existing PP key count.
@@ -1587,14 +1860,22 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             store_masks = [self._compute_reachable_store_masks(request) for request in requests]
         for request, masks in zip(requests, store_masks, strict=True):
             request.transfer.store_masks = masks
-        group_requests = self._data_plane.prepare_sessions(requests)
+        if prefetch_first_layer:
+            assert isinstance(self._data_plane, BlockKeyDataPlane)
+            group_requests = self._data_plane.prepare_sessions(
+                requests, on_get_sessions_ready=partial(self._prefetch_first_layer, requests)
+            )
+        else:
+            group_requests = self._data_plane.prepare_sessions(requests)
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_save_for_layer_batch(
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
                 )
-        self._build_shared_save_data()
+        saves_by_group = self._build_shared_save_data()
         for local_layer in range(num_local):
+            if local_layer == 0 and self.layer_load_tasks[0]:
+                continue
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
                 self._process_load_for_layer_batch(
                     group_requests.get(group_id, requests), local_layer, group_id, layer_idx_in_group
@@ -1607,6 +1888,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._build_shared_load_data()
         if self.layerwise_offload:
             self._check_hybrid_load_errors()
+        if getattr(self, "_restore_sources_by_group", None):
+            try:
+                self._bind_entry_reads(requests, saves_by_group)
+            except Exception:
+                self._data_plane.finish_sessions()
+                raise
 
     def _finish_attention_window(self) -> None:
         try:
@@ -1692,11 +1979,44 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             # Errors are still surfaced per layer by wait_for_layer_load.
             self._check_hybrid_load_errors()
 
+    def _adjacent_range_loads(self, layer_id: int, max_layers: int) -> tuple[LayerTransferTask, ...]:
+        # Group only prefetched reads and leave the stage boundary reads independent.
+        if layer_id < _FIRST_MERGED_GET_LAYER or layer_id <= self.current_layer:
+            return ()
+        layer_tasks = self.layer_load_tasks[layer_id : min(layer_id + max_layers, self.num_layers - 1)]
+        if len(layer_tasks) < 2 or len(layer_tasks[0]) != 1:
+            return ()
+        shared = layer_tasks[0][0].shared_block_data
+        if shared is None or not shared.block_keys:
+            return ()
+        merged_tasks = []
+        for candidate_layer, candidates in enumerate(layer_tasks, start=layer_id):
+            if len(candidates) != 1:
+                break
+            task = candidates[0]
+            if not (
+                task.use_key_major_ranges
+                and task.group_id == 0
+                and not task.final_group_layer
+                and task.layer_idx_in_group == task.layer_id == candidate_layer
+                and task.shared_block_data is shared
+            ):
+                break
+            merged_tasks.append(task)
+        return tuple(merged_tasks[1:])
+
     def _submit_ready_layer_loads(self, compute_boundary: torch.npu.Event | None = None) -> None:
         assert self.kv_recv_thread is not None
         recv_thread = self.kv_recv_thread
+        merge_layers = 1
+        if self._supports_independent_mooncake_prefetch():
+            config = get_ascend_config()
+            if not config.kv_pool_range_debug:
+                merge_layers = min(config.kv_pool_get_merge_layers, self.num_prefetch_layers)
 
-        def submit_layer_load(layer_id: int, boundary: torch.npu.Event | None) -> bool:
+        def submit_layer_load(
+            layer_id: int, boundary: torch.npu.Event | None, merged_layer_tasks: tuple[LayerTransferTask, ...]
+        ) -> bool:
             reuse_sources = self.prefetch_layer_map.get(layer_id, ())
             if not self.layer_load_tasks[layer_id] and not reuse_sources:
                 return False
@@ -1715,6 +2035,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     load_gate=load_gate,
                     compute_boundary=boundary,
                     uses_scheduler_lease=self._uses_scheduler_lease,
+                    merged_layer_tasks=merged_layer_tasks,
                 )
             )
             return True
@@ -1743,8 +2064,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 window_end = self.current_layer
         while self.next_layer_to_submit <= window_end:
             layer_id = self.next_layer_to_submit
-            self.next_layer_to_submit += 1
-            if submit_layer_load(layer_id, compute_boundary):
+            merged_layer_tasks = self._adjacent_range_loads(layer_id, merge_layers) if merge_layers > 1 else ()
+            last_layer = layer_id + len(merged_layer_tasks)
+            if last_layer > window_end:
+                # Wait until the whole batch fits in the current prefetch window.
+                break
+            self.next_layer_to_submit = last_layer + 1
+            if submit_layer_load(layer_id, compute_boundary, merged_layer_tasks):
                 compute_boundary = None
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
@@ -1799,6 +2125,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Only extend the window for the persistent full-attention pages.
         return (
             self.has_shared_kv
+            and self.block_key_hybrid
             and getattr(self._data_plane, "_retain_running_prefix", False)
             and not self.prefetch_layer_map
         )

@@ -4,7 +4,7 @@ This guide shows how to use Speculative Decoding with vLLM Ascend, covering the 
 
 ## Feature Introduction
 
-This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
+Speculative decoding is a technique that improves inter-token latency in memory-bound LLM inference.
 
 ### Working Principle
 
@@ -22,7 +22,8 @@ vLLM Ascend follows upstream vLLM's **speculator-verifier** architecture for spe
 | [`eagle`](#eagle) | A matching EAGLE checkpoint |
 | [`eagle3`](#eagle-3) | A matching EAGLE-3 checkpoint |
 | [`mtp`](#mtp) | Multi-Token Prediction weights built into the target or supplied by a matching assistant checkpoint |
-| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), or [DSpine](#dspine) checkpoint |
+| [`dmtp`](#dmtp-experimental) | A supported Qwen target with native MTP weights and a matching DMTP draft |
+| [`dflash`](#dflash) | A DFlash, [DFlash2](#dflash2), [LiLiCorr](#lilicorr), [DSpine](#dspine), or [XPress](#xpress) checkpoint |
 | [`dspark`](#dspark) | A matching DSpark checkpoint |
 | [`draft_model`](#standalone-draft-model) | A compatible standalone draft LLM with the same vocabulary size |
 | [`extract_hidden_states`](#hidden-state-extraction) | Target hidden states for draft-model training |
@@ -330,6 +331,84 @@ For a target that uses an assistant, such as Gemma 4, set `model` in the
     DeepSeek checkpoints with one MTP prediction layer reuse it for longer
     drafts. Start with `K=1` and check accuracy and throughput before increasing it.
 
+#### DMTP (experimental)
+
+DMTP combines the target's native MTP layer with a separate DFlash2 draft.
+Use the matching model pair and the shared KV cache implementation from
+[vLLM PR #71185](https://github.com/vllm-project/vllm/pull/71185).
+Until that PR merges, apply its changes to the vLLM revision in
+`.github/vllm-main-verified.commit` before installing vLLM and vLLM Ascend.
+The following commands assume sibling source checkouts.
+
+```bash
+cd vllm
+git switch --detach "$(cat ../vllm-ascend/.github/vllm-main-verified.commit)"
+curl -fL https://github.com/vllm-project/vllm/pull/71185.diff -o ../dmtp.diff
+git apply --check ../dmtp.diff
+git apply ../dmtp.diff
+```
+
+| Target | DMTP checkpoint | Draft architecture |
+| --- | --- | --- |
+| Qwen3.6-27B | [Piggy12/Qwen3.6-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP) | T1 residual |
+| Qwen3.8-27B | [Piggy12/Qwen3.8-27B-DMTP](https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP) | Low-rank T1 residual |
+| Qwen4-35B-A3B | [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) | Four hyper-connection streams and a low-rank T1 residual |
+
+The native layer predicts T1 from the target's hidden states. The block draft
+receives the last emitted token, T1 and six masks. It uses a learned residual
+from the native layer to condition T1. The target verifies the first
+`num_speculative_tokens` candidates. Choose a fixed value from 1 to 7.
+Smaller values still run the full eight-row draft forward because attention is
+bidirectional. The Qwen4 checkpoint counts the anchor in its block total,
+so it also offers seven candidates.
+
+Use BF16 compute and KV cache, matching target and draft TP sizes, and one
+rank each for PP, DP, PCP and DCP. The target checkpoint must contain its
+native `mtp.*` weights. The draft must be unquantized. Standard verification
+supports greedy and random target sampling. KV transfer and LoRA are unsupported.
+The requested context must fit the draft's effective position limit after
+vLLM applies the target's RoPE cache override.
+
+For Qwen3.6 or Qwen3.8, use eager execution or install a compatible
+`flash_attn_npu_3` on supported hardware for graph execution.
+
+```bash
+vllm serve Qwen/Qwen3.6-27B \
+  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only \
+  --no-async-scheduling --no-enable-prefix-caching \
+  --max-model-len 3072 --max-num-seqs 4 --enforce-eager \
+  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.6-27B-DMTP","num_speculative_tokens":7}'
+```
+
+To try a Qwen3-family Ascend W8A8 target, use its local checkpoint, pass
+`--quantization ascend` and opt in through `speculator_options`. The main
+model and its native MTP layer must use compatible ModelSlim weights.
+Check greedy output and acceptance against the same quantized target with
+speculative decoding disabled. This path is experimental.
+
+```bash
+--speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.8-27B-DMTP","num_speculative_tokens":3,"speculator_options":{"allow_quantized_target":true}}'
+```
+
+For Qwen4-35B-A3B on Ascend 950, use text inputs and the original draft
+configuration. The plugin recognizes the dual-anchor residual and selects
+the `hc_mix` hidden states. The native predictor uses QSA. Use
+`--enforce-eager` or the following decode-only graph settings.
+
+```bash
+vllm serve /path/to/Qwen4-35B-A3B \
+  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only --tokenizer-mode qwen4 \
+  --no-async-scheduling --no-enable-prefix-caching --mamba-ssm-cache-dtype bfloat16 \
+  --max-model-len 2048 --max-num-batched-tokens 2048 --max-num-seqs 2 \
+  --compilation-config '{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}' \
+  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen4-35B-A3B-dmtp","num_speculative_tokens":7}'
+```
+
+Check `vllm:spec_decode_num_accepted_tokens_per_pos` for acceptance beyond
+T1. For a throughput comparison, use the same requests, target, hardware,
+scheduling and graph settings after warmup. The mean acceptance length is
+`1 + accepted_tokens / num_drafts` over the measured requests.
+
 #### DFlash
 
 Set `method` to `dflash` and `model` to a checkpoint trained for the target.
@@ -340,6 +419,17 @@ The checkpoint's architecture selects the DFlash variant.
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
 full-vocabulary LM head. The checkpoint supplies the candidate selector
 settings and supported draft lengths.
+
+**Supported model examples**
+
+| Target model | DFlash2 draft checkpoint | `aux_hidden_state` |
+| --- | --- | --- |
+| Qwen3.8-27B | `z-lab/Qwen3.8-27B-DFlash2` | Not required |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-DFlash2` | `hc_mix` |
+
+For models that require `aux_hidden_state`, use the source the draft was
+trained on. If the draft configuration omits this field, set it via
+`--hf-overrides`, for example `--hf-overrides '{"aux_hidden_state":"hc_mix"}'`.
 
 **Offline inference**
 
@@ -386,7 +476,14 @@ Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
 trained block size minus one. Both plain and convolutional checkpoints support
 greedy and probabilistic drafting with standard TP.
 
-Set `"enforce_eager": true` in `speculative_config`.
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --tensor-parallel-size 2 \
+  --max-model-len 4096 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{"method":"dflash","model":"niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0","num_speculative_tokens":7}'
+```
+
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
@@ -419,6 +516,33 @@ refinement projections in ND format. Fine-grained LM head TP, PCP vocabulary
 weight sharding, QuaRot targets, FP64 Gumbel sampling and batch-sharded draft
 logits are unsupported. The DFlash restrictions on pipeline and context
 parallelism also apply.
+
+##### XPress
+
+To serve Qwen3-8B on Ascend A3, pass the target checkpoint to `vllm serve`
+and the matching Qwen3-8B-XPress-b16 draft checkpoint to `speculative_config.model`.
+Use `"method": "dflash"`. vLLM selects XPress from the draft checkpoint's architecture.
+
+```shell
+vllm serve /path/to/Qwen3-8B \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{
+    "method": "dflash",
+    "model": "/path/to/Qwen3-8B-XPress-b16",
+    "num_speculative_tokens": 15,
+    "draft_sample_method": "greedy",
+    "enforce_eager": false,
+    "enable_adaptive_verification": true
+  }'
+```
+
+- **Draft length.** The b16 checkpoint supports 1 to 15 speculative tokens, including shorter settings such as 3 or 7. Slot 0 holds the verified anchor. The draft tokens and anchor must fit the resolved XPress head capacity (`num_speculative_tokens + 1 <= head.block_size`).
+- **Draft sampling.** Set `draft_sample_method` to `greedy`. Draft checkpoints must use the fill-in layout (`sample_from_anchor=false`).
+- **Parallelism.** Prefill context parallelism (PCP) requires upstream vLLM's replicated DFlash draft support, which is unavailable in the vLLM 0.34.0 and 0.35.0 releases. On supported revisions, enable PCP via `--prefill-context-parallel-size` with DCP set to 1 and adaptive verification disabled. Each PCP rank runs a replicated draft eagerly. Fine-grained LM head TP is unsupported. Keep `finegrained_tp_config.lmhead_tensor_parallel_size` at its default of `1`.
+- **Graph mode.** XPress supports full decode ACLGraphs as shown above. Draft capture requires a draft attention backend that supports full graph capture for uniform decode batches.
+- **Adaptive verification.** Set `enable_adaptive_verification` to `true` to let the verifier choose a draft length per request using the final refinement logits. `enable_adaptive_verification` and `use_local_argmax_reduction` cannot both be `true`.
 
 #### DSpark
 
@@ -604,8 +728,7 @@ vllm serve Qwen/Qwen3-8B \
 
 #### Block Verification
 
-Add this to `speculative_config` to verify draft tokens as a block while
-preserving the target sampling distribution.
+Add this to `speculative_config` to verify draft tokens as a block.
 
 ```json
 {
@@ -644,16 +767,17 @@ vllm serve Qwen/Qwen3-8B \
   }'
 ```
 
-Greedy requests retain greedy verification. Use Block Verification separately
-from Entropy Verify and synthetic rejection sampling.
+Greedy requests retain greedy verification. Block Verification preserves the
+target distribution when Entropy Verify is disabled. Synthetic rejection
+sampling uses a separate verification method.
 
 #### Entropy Verify
 
 Entropy Verify changes the acceptance threshold for
 non-greedy requests to improve throughput.
 
-Keep `rejection_sample_method` at its default, `"standard"`, and add this to
-`additional_config` (`--additional-config` for online serving).
+Set `rejection_sample_method` to `"standard"` (the default) or `"block"` and add
+the following to `additional_config` (`--additional-config` for online serving).
 
 ```json
 {
@@ -712,10 +836,18 @@ vllm serve Qwen/Qwen3-8B \
 The threshold per position is `min(exp(-entropy * posterior_alpha), posterior_threshold)`,
 using entropy computed after request sampling settings.
 
+To combine the two features, change `"rejection_sample_method": "standard"` to
+`"rejection_sample_method": "block"` in either example above. Each draft
+prefix uses the entropy at its last position. Rejected tokens still use
+block verification's recovery distribution.
+
 !!! warning
 
-    Changing the acceptance threshold can change generated tokens. Evaluate
-    output quality on your workload before using Entropy Verify in production.
+    Entropy Verify can change the sampling distribution in both standard and
+    block verification. Increasing `posterior_alpha` can lower the acceptance
+    threshold for high-entropy tokens. This may improve throughput but reduce
+    output quality. Evaluate both on your workload before using Entropy Verify
+    in production.
 
 #### Synthetic Rejection Sampling
 
@@ -973,6 +1105,45 @@ Use DP=1 and DCP=1. With DP greater than 1, the engine falls back to a fixed
 draft length. Ascend rejects DCP greater than 1 when the dynamic schedule is
 active.
 
+#### Draft Temperature Scale
+
+Set `draft_temperature_scale` in `speculative_config` to scale the request
+temperature for draft tokens only. With probabilistic drafting and a scale
+of `0.5`, a request temperature of `0.8` gives a draft temperature of `0.4`.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.5-4B",
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+        "draft_temperature_scale": 0.5,
+    },
+)
+sampling_params = SamplingParams(temperature=0.8, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.5-4B \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 3,
+    "draft_sample_method": "probabilistic",
+    "draft_temperature_scale": 0.5
+  }'
+```
+
+Ascend 310P does not support draft temperature scaling.
+
 ### Verifying the Feature
 
 For online serving, check the draft-token counter before and after sending a generation request to the same server.
@@ -992,61 +1163,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
-
-## DMTP (experimental)
-
-Requires vLLM [PR #71185](https://github.com/vllm-project/vllm/pull/71185).
-Use the [DMTP revision](https://github.com/vllm-project/vllm/commit/b5398a98fadb5b6f92fe870ab247e219361be8e6)
-with the [vLLM revision verified by Ascend](https://github.com/vllm-project/vllm/commit/ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71).
-The two revisions are combined on the
-[companion branch](https://github.com/SkychenLee/vllm/tree/dmtp_adn).
-Update vLLM and vLLM-Ascend together. Older revisions of the PR used a different
-native MTP cache interface.
-
-The BF16 [Qwen3.6-27B DMTP draft](https://huggingface.co/Piggy12/Qwen3.6-27B-DMTP)
-uses the target's native MTP layer to predict the first candidate. DFlash2 receives
-the last emitted token, the MTP candidate and six masks. It scores six more
-candidates and the target verifies all seven together. Drafting is greedy.
-For requests with a positive temperature, the standard verifier uses the
-target distribution to accept or resample tokens.
-
-Use BF16 text generation on Ascend A3 with TP2 and a context within the draft
-model's limit (3,072 tokens for this checkpoint). The runtime requires seven
-draft tokens even though the companion branch permits other values during
-configuration parsing. Target and draft TP sizes must match. PP, DP, PCP and
-DCP must each be one. Other TP sizes, multimodal inputs and low-rank residual
-checkpoints require separate validation.
-
-vLLM batches native MTP rows and manages their KV blocks alongside the target
-cache. The native layer at position i consumes the token at i + 1. Prefix
-cache reuse therefore requires the token following a cached block to match.
-The NPU plugin uses the upstream selector and residual projection, Ascend
-DFlash2 attention and vocabulary-parallel TopK.
-
-Non-eager execution requires a compatible `flash_attn_npu_3` installation.
-On supported A3 hardware, FA3 runs the target's full-attention layers, native
-MTP and all five DFlash2 layers. With `FULL_DECODE_ONLY`, uniform decode batches
-can replay all three ACL graphs. Native MTP reuses the target's FA3 metadata
-for matching buckets. Prefill, mixed batches and unmatched buckets use batched
-native MTP outside the graph. Use `--enforce-eager` to disable graph execution.
-
-The target verifies each proposed token. On A3 with BF16, the target can rank
-near-tied tokens differently when it processes the same prefix incrementally or
-in a single prefill. Greedy output can therefore diverge from a target-only run.
-
-```bash
-vllm serve Qwen/Qwen3.6-27B \
-  --tensor-parallel-size 2 --dtype bfloat16 --language-model-only \
-  --no-async-scheduling --no-enable-prefix-caching \
-  --max-model-len 3072 --max-num-seqs 4 \
-  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
-  --speculative-config '{"method":"dmtp","model":"Piggy12/Qwen3.6-27B-DMTP","num_speculative_tokens":7}'
-```
-
-To compare DMTP with target-only decoding, run the same requests on the same
-two NPUs with the same graph and scheduling settings, omitting
-`--speculative-config` for the baseline. After warmup, divide total generated
-tokens by wall time for each run. The pooled acceptance length is
-`1 + accepted_tokens / num_drafts`, using the differences in
-`vllm:spec_decode_num_accepted_tokens_total` and `vllm:spec_decode_num_drafts_total`
-from `/metrics` over the measured requests.
+| `draft_temperature_scale` | `float` or `None` | `None` | No | Finite, non-negative scale for model-based drafts. Positive values require probabilistic drafting. Zero selects greedy drafting. See [Draft Temperature Scale](#draft-temperature-scale). |

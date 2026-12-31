@@ -36,6 +36,7 @@ if HAS_TRITON:
         matmul_batch_invariant,
         mm_batch_invariant,
     )
+    from vllm_ascend.ops.triton.batch_invariant.mean import mean_batch_invariant
     from vllm_ascend.ops.triton.batch_invariant.softmax import softmax_batch_invariant
 
 
@@ -118,7 +119,9 @@ def reduce_sum(
     # is None, CPU tensors, unsupported dtypes, explicit dtype) falls back to the
     # saved native torch.sum.
     if dtype is None and x.device.type == "npu" and (dim == -1 or dim == x.dim() - 1) and x.dtype in _SUPPORTED_DTYPES:
-        return torch.ops.batch_invariant_ops.npu_reduce_sum_batch_invariant(x, dim, keepdim)
+        # ReduceSum expects int[] instead of int in the PyTorch 2.13 extension.
+        # Use the package-provided Python wrapper for compatibility with both parameter types.
+        return batch_invariant_ops.npu_reduce_sum_batch_invariant(x, dim, keepdim)
     if dtype is None:
         return torch_sum(x, dim, keepdim)
     return torch_sum(x, dim, keepdim, dtype=dtype)
@@ -166,6 +169,7 @@ def enable_batch_invariant_mode():
     if HAS_TRITON:
         _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "NPU")
+        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::softmax", softmax_batch_invariant, "NPU")
         _batch_invariant_LIB.impl("aten::_softmax", softmax_batch_invariant, "NPU")
 

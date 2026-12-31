@@ -3,7 +3,7 @@
 
 The model skeleton (projections, MoE wiring, weight loading, MTP metadata,
 the decoder-layer residual flow) is inherited from the upstream
-implementation shipped in vLLM 0.33 (``vllm.models.step5.nvidia.model``);
+implementation (``vllm.models.step5.nvidia.model``);
 only the compute that upstream pins to CUDA is swapped:
 
 * DSA (full-attention) layers run ``AscendStep5DSAAttention``: the fused
@@ -89,10 +89,10 @@ from vllm.models.step5.nvidia.model import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector, wait_for_kv_layer_from_connector
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_all_gather,
@@ -104,6 +104,7 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5DSABackend,
     AscendStep5DSAImpl,
     AscendStep5SparseSummaryCacheLayer,
+    AscendStep5SWABackend,
 )
 from vllm_ascend.ops.triton.step5.fused_add_rms_norm import (
     can_use_fused_add_rms_norm_cast,
@@ -443,10 +444,8 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
             self.rope_cos = None
             self.rope_sin = None
 
-        # Upstream ring/summary layers, reused verbatim: the summary page
-        # (one FP8 summary per closed region, sharing this layer's block
-        # ids) and the per-request CSA tail ring (deterministic slot
-        # addressing derived from the block table).
+        # Summaries share the DSA block IDs. The ring uses a per-request slot
+        # derived from the block table. Both keep the upstream cache geometry.
         self.sparse_summary_cache = AscendStep5SparseSummaryCacheLayer(
             prefix=f"{prefix}.attn.sparse_summary_cache",
             target_impl=self.impl,
@@ -463,16 +462,7 @@ class AscendStep5DSAAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AscendStep5DSABackend]:
         return self.attn_backend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
-        return FullAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
-            num_kv_heads=self.num_kv_heads,
-            head_size=self.head_dim,
-            head_size_v=self.head_dim,
-            dtype=self.kv_cache_torch_dtype,
-        )
-
-    def get_kv_cache_config(self, vllm_config: VllmConfig):
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
@@ -773,8 +763,6 @@ class AscendStep5Attention(nn.Module):
             dtype=norm_dtype,
         )
 
-        # The vLLM Attention layer resolves the backend through the platform
-        # selector (AscendFlashAttentionBackend for GQA/SWA on NPU).
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -785,6 +773,9 @@ class AscendStep5Attention(nn.Module):
             prefix=f"{prefix}.attn",
             per_layer_sliding_window=sliding_window,
         )
+        # Only the generic fallback needs Step5's page-local K/V views.
+        if self.attn.attn_backend is AscendAttentionBackend:
+            self.attn.attn_backend = AscendStep5SWABackend
 
         self.use_fused_qknorm_rope = self.use_rope and self.head_dim == 192
         if self.use_fused_qknorm_rope:

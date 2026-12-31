@@ -1,8 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from vllm_ascend.models.qwen4_exp import mtp
+import torch
+from vllm.models.qwen4_exp.amd import hyperconnection
+
+from vllm_ascend.models.qwen4_exp import hc_fused, mtp
+
+
+@torch.no_grad()
+def test_mtp_mixer_is_local_to_ascend_predictor(monkeypatch) -> None:
+    upstream = mtp.AscendQwen4ExpMultiTokenPredictor.__bases__[0]
+    original = hc_fused.GatedResidual
+
+    def init_mixer(self, config):
+        torch.nn.Module.__init__(self)
+        self.config = config
+        self.use_combine = False
+        self.input_mix_weight_down = torch.nn.Linear(4, 2)
+        self.input_mix_weight_up = torch.nn.Linear(2, 4)
+
+    def init_predictor(self, *, vllm_config, prefix=""):
+        torch.nn.Module.__init__(self)
+        self.hyper_connection_mixer = mtp.upstream_mtp.GatedResidual(vllm_config)
+        self.original_weights = {}
+        for projection in ("down", "up"):
+            name = f"hyper_connection_mixer.input_mix_weight_{projection}.weight"
+            weight = self.get_parameter(name)
+            weight.weight_loader = Mock(wraps=torch.Tensor.copy_)
+            self.original_weights[name] = weight, weight.weight_loader
+
+    monkeypatch.setattr(original, "__init__", init_mixer)
+    monkeypatch.setattr(upstream, "__init__", init_predictor)
+    config = SimpleNamespace(hc_per_branch_norm=True)
+    predictor = mtp.AscendQwen4ExpMultiTokenPredictor(vllm_config=config)
+    mixer = predictor.hyper_connection_mixer
+    assert isinstance(mixer, hc_fused.AscendTextGatedResidual)
+    params = dict(predictor.named_parameters())
+    for name, (weight, loader) in predictor.original_weights.items():
+        param = params[name]
+        assert param is weight and param.weight_loader is loader
+        value = torch.ones_like(param)
+        param.weight_loader(param, value)
+        torch.testing.assert_close(param, value)
+    assert mixer.input_mix_weight_down.skip_weight_nz_conversion
+    assert mixer.input_mix_weight_up.skip_weight_nz_conversion
+    assert mtp.upstream_mtp.GatedResidual is hyperconnection.GatedResidual is original
+    assert type(upstream(vllm_config=config).hyper_connection_mixer) is original
 
 
 def _make_long_context_config(
@@ -34,6 +79,7 @@ def _make_long_context_config(
         max_model_len=draft_max_position_embeddings,
     )
     vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=draft_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -146,6 +192,7 @@ def test_draft_config_remaps_modelslim_description(monkeypatch) -> None:
         )
     )
     target_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1),
         ),
@@ -195,6 +242,7 @@ def test_text_target_preserves_mtp_rope(monkeypatch) -> None:
     target_model_config = _rope_model_config(uses_mrope=False)
     draft_model_config = _rope_model_config(uses_mrope=True)
     config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=target_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -218,6 +266,7 @@ def test_mrope_target_preserves_mrope_on_mtp_draft(monkeypatch) -> None:
     target_model_config = _rope_model_config(uses_mrope=True)
     draft_model_config = _rope_model_config(uses_mrope=True)
     config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=target_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
