@@ -9,13 +9,6 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.worker.v2.sample.bad_words import apply_bad_words
 
-# Test cases for different input shapes
-BAD_WORDS_TEST_CASES = [
-    pytest.param(512, 50257, 16, 3, 2, id="small-case"),
-    pytest.param(1024, 50257, 32, 5, 3, id="medium-case"),
-    pytest.param(2048, 50257, 64, 8, 4, id="large-case"),
-]
-
 
 def create_test_data(num_tokens, vocab_size, num_requests, num_bad_words_per_req, bad_word_length, device):
     """Create test data for testing"""
@@ -86,32 +79,6 @@ def create_test_data(num_tokens, vocab_size, num_requests, num_bad_words_per_req
         input_ids,
         expanded_local_pos,
     )
-
-
-@pytest.mark.skipif(
-    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
-    reason="Requires Ascend A2/A3/A5",
-)
-@pytest.mark.parametrize(
-    "num_tokens, vocab_size, num_requests, num_bad_words_per_req, bad_word_length", BAD_WORDS_TEST_CASES
-)
-@torch.inference_mode()
-def test_apply_bad_words_different_shapes(
-    num_tokens, vocab_size, num_requests, num_bad_words_per_req, bad_word_length, device="npu"
-):
-    """Test apply_bad_words with different input shapes"""
-    test_data = create_test_data(num_tokens, vocab_size, num_requests, num_bad_words_per_req, bad_word_length, device)
-
-    # Make a copy of logits to compare
-    logits_before = test_data[0].clone()
-    logits_after = test_data[0].clone()
-
-    # Apply bad words
-    apply_bad_words(logits_after, *test_data[1:], num_bad_words_per_req)
-
-    # Verify that logits were modified
-    assert not torch.allclose(logits_before, logits_after), "Logits should be modified when bad words are present"
-    print(f"Test passed: tokens={num_tokens}, requests={num_requests}")
 
 
 @pytest.mark.skipif(

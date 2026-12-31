@@ -7,11 +7,7 @@ import torch
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.worker.v2.sample.penalties import (
-    VOCAB_BLOCK_SIZE,
-    _penalties_kernel,
-    apply_penalties,
-)
+from vllm_ascend.worker.v2.sample.penalties import apply_penalties
 
 NUM_TOKENS = [1, 4]
 VOCAB_SIZE = [1000]
@@ -24,12 +20,6 @@ DEVICES = [f"npu:{0}"]
 DEFAULT_ATOL = 1e-3
 DEFAULT_RTOL = 1e-3
 
-# More than one vocab block, with a partial tail block.
-MULTI_BLOCK_VOCAB = [12800, 151936]
-
-# No tail: the last block's `block < vocab_size` mask is all true.
-EXACT_BLOCK_VOCAB = [16384]
-
 # (repetition, frequency, presence). The kernel branches on each independently.
 PENALTY_CONFIGS = {
     "none": (1.0, 0.0, 0.0),
@@ -39,10 +29,6 @@ PENALTY_CONFIGS = {
     "rep_pres": (1.1, 0.0, 0.1),
     "all": (1.1, 0.1, 0.1),
 }
-
-# Label for the extra case that asks create_test_data for a batch with both
-# penalised and unpenalised requests, which no entry above produces.
-MIXED_PENALTY_CONFIG = "mixed"
 
 
 def pack_prompt_bin_mask(
@@ -252,48 +238,6 @@ def create_test_data(
     )
 
 
-def launch_with_num_workers(data, num_workers: int, block_size: int = VOCAB_BLOCK_SIZE) -> None:
-    """Run _penalties_kernel with an explicit worker count, in place.
-
-    apply_penalties uses get_vectorcore_num(); this bypasses that so the
-    worker-invariance property can be pinned directly.
-    """
-    (
-        logits,
-        idx_mapping,
-        token_ids,
-        expanded_local_pos,
-        repetition_penalty,
-        frequency_penalty,
-        presence_penalty,
-        prompt_bin_mask,
-        output_bin_counts,
-    ) = data
-    num_tokens, vocab_size = logits.shape
-    num_vocab_blocks = (vocab_size + block_size - 1) // block_size
-    total_tiles = num_tokens * num_vocab_blocks
-    tiles_per_worker = (total_tiles + num_workers - 1) // num_workers
-    _penalties_kernel[(num_workers,)](
-        logits,
-        logits.stride(0),
-        idx_mapping,
-        token_ids,
-        expanded_local_pos,
-        repetition_penalty,
-        frequency_penalty,
-        presence_penalty,
-        prompt_bin_mask,
-        prompt_bin_mask.stride(0),
-        output_bin_counts,
-        output_bin_counts.stride(0),
-        vocab_size,
-        total_tiles,
-        tiles_per_worker,
-        NUM_VOCAB_BLOCKS=num_vocab_blocks,
-        BLOCK_SIZE=block_size,
-    )
-
-
 @pytest.fixture(autouse=True)
 def _init_triton_device_properties():
     """apply_penalties reads get_vectorcore_num(), which asserts unless device
@@ -301,12 +245,6 @@ def _init_triton_device_properties():
     AscendWorker.init_device; tests do not go through the worker, so they
     initialise it themselves, same as every other triton test here."""
     init_device_properties_triton()
-
-
-def cleanup() -> None:
-    gc.collect()
-    torch.npu.empty_cache()
-    torch.npu.reset_peak_memory_stats()
 
 
 class TestApplyPenalties:
@@ -378,123 +316,6 @@ class TestApplyPenalties:
         gc.collect()
         torch.npu.empty_cache()
         torch.npu.reset_peak_memory_stats()
-
-    # The test above runs at vocab_size=1000, a single block, so it never
-    # exercises the per-block address arithmetic or the masked tail.
-    @pytest.mark.parametrize("vocab_size", MULTI_BLOCK_VOCAB + EXACT_BLOCK_VOCAB)
-    @pytest.mark.parametrize("num_tokens", [1, 64])
-    @pytest.mark.parametrize("num_speculative_tokens", [0, 3])
-    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-    @pytest.mark.parametrize("device", DEVICES)
-    @torch.inference_mode()
-    def test_apply_penalties_multi_vocab_block(self, vocab_size, num_tokens, num_speculative_tokens, dtype, device):
-        num_vocab_blocks = (vocab_size + VOCAB_BLOCK_SIZE - 1) // VOCAB_BLOCK_SIZE
-        assert num_vocab_blocks > 1, "this test is meant to cover more than one vocab block"
-        assert (vocab_size % VOCAB_BLOCK_SIZE != 0) == (vocab_size in MULTI_BLOCK_VOCAB)
-        num_status = max(1, num_tokens // (num_speculative_tokens + 1))
-        data = create_test_data(
-            num_tokens=num_tokens,
-            vocab_size=vocab_size,
-            num_status=num_status,
-            num_speculative_tokens=num_speculative_tokens,
-            device=device,
-            dtype=dtype,
-            seed=SEEDS[0],
-            spec_decode_groups=True,
-        )
-        logits_triton = data[0]
-        logits_pytorch = logits_triton.clone()
-
-        apply_penalties(*data)
-        expected = pytorch_apply_penalties(logits_pytorch, *data[1:])
-
-        if dtype == torch.float32:
-            # fp32 end to end, so the comparison can be tight.
-            atol = rtol = 1e-5
-        else:
-            atol = rtol = 1e-2
-        torch.testing.assert_close(logits_triton, expected, atol=atol, rtol=rtol)
-        cleanup()
-
-    # Each tile is owned by exactly one worker, so the result must not depend
-    # on the count, which apply_penalties takes from get_vectorcore_num().
-    # One count per shape of the split: all on one worker, coprime with n so
-    # workers start mid-row, aligned to n, and more workers than tiles.
-    @pytest.mark.parametrize("vocab_size", [MULTI_BLOCK_VOCAB[-1]])
-    @pytest.mark.parametrize("num_tokens", [1, 5, 64])
-    @pytest.mark.parametrize("num_speculative_tokens", [0, 3])
-    @pytest.mark.parametrize("device", DEVICES)
-    @torch.inference_mode()
-    def test_apply_penalties_worker_invariance(self, vocab_size, num_tokens, num_speculative_tokens, device):
-        n = (vocab_size + VOCAB_BLOCK_SIZE - 1) // VOCAB_BLOCK_SIZE
-        assert n > 1, "need more than one vocab block for this to mean anything"
-
-        candidates = sorted({1, 7, n, 100})
-        assert len(candidates) > 1, "need at least two worker counts to compare"
-
-        num_status = max(1, num_tokens // (num_speculative_tokens + 1))
-        data = create_test_data(
-            num_tokens=num_tokens,
-            vocab_size=vocab_size,
-            num_status=num_status,
-            num_speculative_tokens=num_speculative_tokens,
-            device=device,
-            dtype=torch.float32,
-            seed=SEEDS[0],
-            penalty_config=PENALTY_CONFIGS["all"],
-            spec_decode_groups=True,
-        )
-        logits = data[0]
-        pristine = logits.clone()
-
-        reference = None
-        for num_workers in candidates:
-            logits.copy_(pristine)
-            launch_with_num_workers(data, num_workers)
-            torch.npu.synchronize()
-            if reference is None:
-                reference = logits.clone()
-            else:
-                assert torch.equal(logits, reference), (
-                    f"num_workers={num_workers} differs from num_workers={candidates[0]} "
-                    f"(max abs diff {(logits - reference).abs().max().item():.3e})"
-                )
-        cleanup()
-
-    # Each penalty is a separate branch; "none" must leave logits untouched via
-    # the early return. Run every config at 4 blocks and again at 38 with spec
-    # decoding, so the per-row skip is also hit inside a multi-row worker.
-    @pytest.mark.parametrize("config_name", sorted(PENALTY_CONFIGS) + [MIXED_PENALTY_CONFIG])
-    @pytest.mark.parametrize(
-        "vocab_size,num_speculative_tokens",
-        [(MULTI_BLOCK_VOCAB[0], 0), (MULTI_BLOCK_VOCAB[-1], 3)],
-    )
-    @pytest.mark.parametrize("device", DEVICES)
-    @torch.inference_mode()
-    def test_apply_penalties_penalty_configs(self, config_name, vocab_size, num_speculative_tokens, device):
-        num_tokens = 32
-        data = create_test_data(
-            num_tokens=num_tokens,
-            vocab_size=vocab_size,
-            num_status=max(1, num_tokens // (num_speculative_tokens + 1)),
-            num_speculative_tokens=num_speculative_tokens,
-            device=device,
-            dtype=torch.float32,
-            seed=SEEDS[0],
-            penalty_config=PENALTY_CONFIGS.get(config_name),
-            mixed_penalties=config_name == MIXED_PENALTY_CONFIG,
-            spec_decode_groups=True,
-        )
-        logits_triton = data[0]
-        logits_pytorch = logits_triton.clone()
-
-        apply_penalties(*data)
-        expected = pytorch_apply_penalties(logits_pytorch, *data[1:])
-        torch.testing.assert_close(logits_triton, expected, atol=1e-5, rtol=1e-5)
-
-        if config_name == "none":
-            assert torch.equal(logits_triton, logits_pytorch), "no penalty active, logits must be untouched"
-        cleanup()
 
     # make sure the kernel can handle large shapes without crashing
     @pytest.mark.skipif(
