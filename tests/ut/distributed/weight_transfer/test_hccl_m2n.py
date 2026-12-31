@@ -14,7 +14,11 @@ from vllm.distributed.weight_transfer.m2n_common import M2NLayout, M2NMesh
 
 from vllm_ascend.distributed.device_communicators.pyhccl import HcclSendRecvType, PyHcclCommunicator
 from vllm_ascend.distributed.device_communicators.pyhccl_wrapper import HCCLLibrary, hcclDataTypeEnum
-from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import plan_rank_transfers, transfer_parameter
+from vllm_ascend.distributed.weight_transfer.hccl_m2n_transport import (
+    TransferPiece,
+    plan_rank_transfers,
+    transfer_parameter,
+)
 
 
 class _MemoryP2P:
@@ -313,3 +317,31 @@ def test_transfer_parameter_keepalive_and_sync_on_error(monkeypatch):
     assert len(keepalive) == 3 and keepalive[0] is tensor
     transfer_parameter(Mock(), cast(Any, err_stream), tensor, (), send=True, keepalive=keepalive)
     failed_sync.assert_called_once()
+
+    staged_bufs: list[torch.Tensor] = []
+
+    def fail_recv(buffers, *, send, stream):
+        assert not send
+        for _, buf in buffers:
+            buf.fill_(9.0)
+            staged_bufs.append(buf)
+        raise RuntimeError("recv boom")
+
+    dst = torch.zeros((4, 4), dtype=torch.float32)
+    recv_pieces = (TransferPiece(peer=0, local_slice=(slice(0, 4), slice(0, 2))),)
+    assert not dst[recv_pieces[0].local_slice].is_contiguous()
+    recv_stream = _FakeStream()
+    recv_keepalive: list[torch.Tensor] = []
+    with pytest.raises(RuntimeError, match="recv boom"):
+        transfer_parameter(
+            cast(Any, SimpleNamespace(batch_send_recv=fail_recv)),
+            cast(Any, recv_stream),
+            dst,
+            recv_pieces,
+            send=False,
+            sync=True,
+            keepalive=recv_keepalive,
+        )
+    assert torch.equal(dst, torch.zeros((4, 4), dtype=torch.float32))
+    assert len(recv_keepalive) == 2 and recv_keepalive[0] is dst and recv_keepalive[1] is staged_bufs[0]
+    assert recv_stream.synced == 1
