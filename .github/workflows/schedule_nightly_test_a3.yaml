@@ -42,10 +42,6 @@ on:
         required: false
         default: 'all'
         type: string
-      run_on_recipe:
-        description: 'Run the published Recipe for the A3 dual-node PD pilot'
-        type: boolean
-        default: false
       request_id:
         description: 'Unique request ID from the triggering workflow for run identification'
         required: false
@@ -323,7 +319,7 @@ jobs:
       name: ${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       vllm_ascend_ref: ${{ inputs.vllm_ascend_ref || needs.parse-trigger.outputs.ref }}
       vllm_ref: ${{ inputs.vllm_ref || '' }}
-      aop_multi_enabled: ${{ inputs.aop_enabled }}
+      aop_multi_enabled: ${{ inputs.aop_enabled && matrix.test_config['run-on-recipe'] != true }}
       testcase_timeout: 120
       job_timeout: 360
       profile_options_json: ${{ needs.setup-vars.outputs.profile_options }}
@@ -436,6 +432,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       should_run: >-
@@ -490,6 +487,7 @@ jobs:
       tests: ${{ matrix.test_config.tests }}
       config_file_path: ${{ matrix.test_config.config_file_path }}
       config_base_path: ${{ matrix.test_config.config_base_path }}
+      run_on_recipe: ${{ matrix.test_config['run-on-recipe'] == true }}
       name: ${{ matrix.test_config.name }}
       vllm_ascend_branch: ${{ matrix.vllm_ascend_branch }}
       testcase_timeout: ${{ matrix.test_config.testcase_timeout || 120 }}
@@ -539,7 +537,7 @@ jobs:
     uses: ./.github/workflows/_e2e_profile_parse.yaml
     with:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3${{ inputs.image_tag_suffix }}"
-      prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
+      prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       should_run: >-
         ${{ needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
@@ -563,7 +561,7 @@ jobs:
     uses: ./.github/workflows/_e2e_profile_parse.yaml
     with:
       image: "swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend${{ inputs.image_repo_suffix }}:nightly-ci-${{ matrix.vllm_ascend_branch }}-a3${{ inputs.image_tag_suffix }}"
-      prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ matrix.test_config.name }}
+      prefix: nightly-profiling/${{ github.repository }}/${{ github.run_id }}/${{ github.run_attempt }}/multi-node/${{ matrix.vllm_ascend_branch }}-${{ format('{0}{1}', matrix.test_config.name, matrix.test_config['run-on-recipe'] == true && '-Recipe' || '') }}
       should_run: >-
         ${{ needs.parse-trigger.outputs.filter == 'all' ||
             contains(needs.parse-trigger.outputs.filter, format(',{0},', matrix.test_config.name)) }}
