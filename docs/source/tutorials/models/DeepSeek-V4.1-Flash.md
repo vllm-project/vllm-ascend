@@ -2343,6 +2343,425 @@ Select the tab for the target hardware.
     For Memcache configuration, capacity tuning, and troubleshooting, refer to the
     [KV Cache Pool guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
 
+=== "A2 series"
+
+    #### 5.3.3 Memcache KV Cache Pool
+
+    This configuration extends the A2 deployment in [Section 5.2.3](#523-a2-deployment)
+    with a Memcache KV Cache Pool. `MooncakeHybridConnector` continues to transfer
+    KV cache from Prefill to Decode, while `AscendStoreConnector` stores reusable
+    KV cache in Memcache. Both connectors are configured as children of
+    `MultiConnector`.
+
+    DeepSeek-V4.1-Flash does not support layerwise KV Cache Pool access because its
+    CED hybrid-attention model structure is incompatible with layer-by-layer KV
+    save and load. Keep `use_layerwise` set to `false` on both Prefill and Decode.
+
+    Before starting vLLM, follow the
+    [Memcache backend guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend)
+    to install `memfabric-hybrid` and `memcache-hybrid`. Keep the
+    `/etc/hccn.conf` container mount from [Section 4.1](#41-docker-image-installation).
+    Because the pool pins host DRAM through `host_tcp`, start the container with
+    `--ulimit memlock=-1` and raise the locked-memory limit in the shells that
+    start the standalone process and the engines.
+
+    This example uses separated Memcache deployment on all four A2 servers so
+    that the pool reserves host memory before vLLM loads the model. One
+    standalone Memcache process runs on each server and contributes 64 GB of host
+    DRAM, for a total pool capacity of 256 GiB. Prepare one MetaService
+    configuration on the first Prefill server and two LocalService configurations
+    on every server.
+
+    ##### 5.3.3.1 Prepare the Memcache Services
+
+    Create `meta.conf` on the server that runs MetaService. The example uses the
+    first Prefill server:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8000
+    ock.mmc.log_level = error
+    ```
+
+    Create `mmc-local.conf` on every Prefill and Decode server for the
+    LocalService embedded in vLLM. It contributes no DRAM. `hcom_url` is the TCP
+    endpoint on which the server's LocalServices communicate inside the pool; use
+    a port that is free on that server and reachable from the other three
+    servers. The examples below use `9200` on Prefill servers and `19000` on
+    Decode servers.
+
+    On each Prefill server:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = error
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = host_tcp
+    ock.mmc.local_service.hcom_url = tcp://<LOCAL_PREFILL_NODE_IP>:9200
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 64GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    On each Decode server, use the same file with the local Decode IP and port
+    `19000`:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = error
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = host_tcp
+    ock.mmc.local_service.hcom_url = tcp://<LOCAL_DECODE_NODE_IP>:19000
+    ock.mmc.local_service.dram.size = 0GB
+    ock.mmc.local_service.max.dram.size = 64GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    Create `mmc-local-standalone.conf` on every server for the standalone
+    Memcache process. It uses the same endpoints, world size, protocol, and
+    `hcom_url` as that server's `mmc-local.conf`, but it contributes the host
+    DRAM used by the pool:
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5000
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6000
+    ock.mmc.log_level = error
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = host_tcp
+    ock.mmc.local_service.hcom_url = tcp://<LOCAL_NODE_IP>:<LOCAL_HCOM_PORT>
+    ock.mmc.local_service.dram.size = 64GB
+    ock.mmc.local_service.max.dram.size = 64GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    `world_size` is the maximum number of LocalServices that can join the pool, not
+    the DP size. Changing it after LocalServices connect requires restarting
+    MetaService. On A2 this example uses `host_tcp` rather than a device protocol:
+    the pool contributes 64 GB of host DRAM per server, while a single rank can
+    register only about 1 GB of device memory region. The `64GB` value per server
+    is a sizing choice; set it according to the host memory available after
+    reserving capacity for the operating system and vLLM. `max.dram.size` must be
+    at least the largest `dram.size` contributed by any LocalService.
+
+    Start MetaService with `meta.conf`:
+
+    ```shell
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    Save the following script as `memcache_standalone.py` on all four servers:
+
+    ```python
+    import time
+
+    from memcache_hybrid import DistributedObjectStore
+
+
+    store = DistributedObjectStore()
+    result = store.init(0)
+    if result != 0:
+        raise RuntimeError(f"Failed to initialize Memcache: {result}")
+    print("Successfully initialized Memcache")
+
+    while True:
+        time.sleep(1)
+    ```
+
+    After MetaService is ready, start the standalone Memcache process on every
+    server and wait for successful initialization:
+
+    ```shell
+    ulimit -l unlimited
+    export MMC_LOCAL_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-local-standalone.conf"
+    python3 memcache_standalone.py
+    ```
+
+    After all four processes report `Successfully initialized Memcache`, check the
+    pool capacity from the MetaService metrics endpoint. Four servers contributing
+    64 GB each report a total of `274877906944` bytes and four segments:
+
+    ```shell
+    curl -s --noproxy '*' http://<META_SERVICE_IP>:8000/metrics | \
+        grep -E '^memcache_(total_capacity_bytes|segment_capacity_bytes)'
+    ```
+
+    For additional parameters and capacity constraints, refer to
+    [Memcache and vLLM separated deployment](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#Memcache-and-vLLM-Separated-Deployment).
+
+    Reuse `launch_online_dp.py` from [Section 5.2.3.1](#5231-prepare-the-dp-launcher).
+    Set `MEMCACHE_INSTALL_PATH` and `MEMFABRIC_INSTALL_PATH` to the `Location`
+    reported by `pip show memcache_hybrid` and `pip show memfabric_hybrid`, and
+    set `MEMCACHE_CONFIG_DIR` to the absolute directory containing the
+    configuration files above. Both libraries must be on `LD_LIBRARY_PATH`;
+    `host_tcp` fails to load the host RDMA extension when the `memfabric_hybrid`
+    library is missing.
+
+    ##### 5.3.3.2 Start the Prefill Servers with Pooling
+
+    On each Prefill server, save the following script as `run_dp_template.sh`. Set
+    `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`,
+    `MEMFABRIC_INSTALL_PATH`, and `MEMCACHE_CONFIG_DIR` for the local environment.
+
+    ```shell
+    #!/usr/bin/env bash
+
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+    export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_1_IP>,<PREFILL_NODE_2_IP>,<DECODE_NODE_1_IP>,<DECODE_NODE_2_IP>"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<LOCAL_PREFILL_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MEMCACHE_INSTALL_PATH="<MEMCACHE_INSTALL_PATH>"
+    MEMFABRIC_INSTALL_PATH="<MEMFABRIC_INSTALL_PATH>"
+    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=0
+    export VLLM_ENGINE_READY_TIMEOUT_S=360000
+    export HCCL_BUFFSIZE=1024
+    export HCCL_CONNECT_TIMEOUT=1200
+    export HCCL_OP_EXPANSION_MODE="AIV"
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Memcache KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    ulimit -l unlimited 2>/dev/null || true
+    export LD_LIBRARY_PATH="$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib:$MEMFABRIC_INSTALL_PATH/memfabric_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 4096 \
+        --max-num-seqs 16 \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark"}' \
+        --trust-remote-code \
+        --block-size 128 \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.9 \
+        --quantization ascend \
+        --enforce-eager \
+        --enable-prefix-caching \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "enable_cpu_binding":true,
+            "enable_dsa_cp":true,
+            "enable_flashcomm1":true,
+            "enable_shared_expert_dp":true
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_producer",
+            "kv_port":"30000",
+            "engine_id":"0",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeHybridConnector",
+                        "kv_role":"kv_producer",
+                        "kv_port":"30000",
+                        "kv_connector_extra_config":{
+                            "prefill":{"dp_size":4,"tp_size":4},
+                            "decode":{"dp_size":8,"tp_size":2}
+                        }
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_producer",
+                        "kv_connector_extra_config":{
+                            "backend":"memcache",
+                            "lookup_rpc_port":"0",
+                            "use_layerwise":false
+                        }
+                    }
+                ]
+            }
+        }'
+    ```
+
+    Start the two DP4/TP4 Prefill engines on each Prefill server with the launcher
+    commands from [Section 5.2.3.2](#5232-start-the-prefill-nodes).
+
+    ##### 5.3.3.3 Start the Decode Servers with Pooling
+
+    On each Decode server, save the following script as `run_dp_template.sh`. Set
+    `LOCAL_IP`, `NIC_NAME`, `MODEL_PATH`, `MEMCACHE_INSTALL_PATH`,
+    `MEMFABRIC_INSTALL_PATH`, and `MEMCACHE_CONFIG_DIR` for the local environment.
+
+    ```shell
+    #!/usr/bin/env bash
+
+    set -euo pipefail
+    unset https_proxy
+    unset http_proxy
+    export no_proxy="127.0.0.1,localhost,<PREFILL_NODE_1_IP>,<PREFILL_NODE_2_IP>,<DECODE_NODE_1_IP>,<DECODE_NODE_2_IP>"
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/local/lib/"
+
+    NIC_NAME="<NETWORK_INTERFACE>"
+    LOCAL_IP="<LOCAL_DECODE_NODE_IP>"
+    MODEL_PATH="<YOUR_MODEL_PATH>"
+    MEMCACHE_INSTALL_PATH="<MEMCACHE_INSTALL_PATH>"
+    MEMFABRIC_INSTALL_PATH="<MEMFABRIC_INSTALL_PATH>"
+    MEMCACHE_CONFIG_DIR="<MEMCACHE_CONFIG_DIR>"
+
+    export HCCL_IF_IP="$LOCAL_IP"
+    export GLOO_SOCKET_IFNAME="$NIC_NAME"
+    export TP_SOCKET_IFNAME="$NIC_NAME"
+    export HCCL_SOCKET_IFNAME="$NIC_NAME"
+    export VLLM_USE_V2_MODEL_RUNNER=0
+    export VLLM_ENGINE_READY_TIMEOUT_S=360000
+    export HCCL_BUFFSIZE=1800
+    export HCCL_CONNECT_TIMEOUT=1200
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export ASCEND_RT_VISIBLE_DEVICES=$1
+
+    # Parameters required by the Memcache KV Cache Pool.
+    export PYTHONHASHSEED=0
+    export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"
+    ulimit -l unlimited 2>/dev/null || true
+    export LD_LIBRARY_PATH="$MEMCACHE_INSTALL_PATH/memcache_hybrid/lib:$MEMFABRIC_INSTALL_PATH/memfabric_hybrid/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    vllm serve "$MODEL_PATH" \
+        --host 0.0.0.0 \
+        --port $2 \
+        --data-parallel-size $3 \
+        --data-parallel-rank $4 \
+        --data-parallel-address $5 \
+        --data-parallel-rpc-port $6 \
+        --tensor-parallel-size $7 \
+        --enable-expert-parallel \
+        --seed 1024 \
+        --served-model-name dsv41 \
+        --max-model-len 1048576 \
+        --max-num-batched-tokens 400 \
+        --max-num-seqs 32 \
+        --async-scheduling \
+        --block-size 128 \
+        --no-enable-prefix-caching \
+        --trust-remote-code \
+        --tokenizer-mode deepseek_v41 \
+        --reasoning-parser deepseek_v41 \
+        --tool-call-parser deepseek_v41 \
+        --enable-auto-tool-choice \
+        --safetensors-load-strategy lazy \
+        --gpu-memory-utilization 0.95 \
+        --quantization ascend \
+        --speculative-config '{"num_speculative_tokens":5,"method":"dspark","enforce_eager":true}' \
+        --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+        --engram-config '{"cpu_offload":true,"dp_shared_memory":true}' \
+        --additional-config '{
+            "ascend_compilation_config":{
+                "enable_npugraph_ex":true,
+                "enable_static_kernel":false
+            },
+            "enable_cpu_binding":true,
+            "multistream_overlap_shared_expert":true,
+            "recompute_scheduler_enable":true
+        }' \
+        --kv-transfer-config '{
+            "kv_connector":"MultiConnector",
+            "kv_role":"kv_consumer",
+            "kv_port":"30100",
+            "engine_id":"1",
+            "kv_connector_extra_config":{
+                "connectors":[
+                    {
+                        "kv_connector":"MooncakeHybridConnector",
+                        "kv_role":"kv_consumer",
+                        "kv_port":"30100",
+                        "kv_connector_extra_config":{
+                            "prefill":{"dp_size":4,"tp_size":4},
+                            "decode":{"dp_size":8,"tp_size":2}
+                        }
+                    },
+                    {
+                        "kv_connector":"AscendStoreConnector",
+                        "kv_role":"kv_consumer",
+                        "kv_connector_extra_config":{
+                            "backend":"memcache",
+                            "lookup_rpc_port":"1",
+                            "use_layerwise":false
+                        }
+                    }
+                ]
+            }
+        }'
+    ```
+
+    Start the four DP8/TP2 Decode engines on each Decode server with the launcher
+    commands from [Section 5.2.3.3](#5233-start-the-decode-nodes).
+
+    ##### 5.3.3.4 Startup and Verification
+
+    Start the components in this order: Memcache MetaService, standalone Memcache
+    on all four servers, the eight Decode engines, the four Prefill engines, and
+    then the PD proxy.
+
+    Wait until all four standalone Memcache processes report successful
+    initialization before starting the Decode engines. Start the two Decode
+    servers together, then wait until every Decode engine reports `Application
+    startup complete` before starting Prefill. Start the two Prefill servers
+    together as well. After every Prefill engine is ready, start the proxy with
+    the same endpoint mapping described in
+    [Section 5.2.3.4](#5234-deploy-the-pd-proxy).
+
+    To confirm that the pool is used, send the same request with a reusable prefix
+    to the first Prefill server, then replay it against the second Prefill server.
+    The second engine has a cold local HBM cache, so a hit there is served from
+    the L2 DRAM pool. Confirm that the second Prefill engine's
+    `vllm:external_prefix_cache_hits_total` and the MetaService
+    `memcache_get_hits_dram_total` increase, and that Decode logs still show
+    normal Prefill-to-Decode KV transfer.
+
+    Do not use a repeated request on the same rank as evidence for a pool read,
+    because that request is served from the local HBM cache. Do not use the Decode
+    engines' external hits either, because they include the Prefill-to-Decode
+    transfer.
+
+    Key pooling parameters:
+
+    - `MultiConnector` combines live P-to-D transfer through
+      `MooncakeHybridConnector` with persistent prefix reuse through
+      `AscendStoreConnector`.
+    - `backend: "memcache"` selects Memcache as the KV Cache Pool backend.
+    - `lookup_rpc_port` is `0` on Prefill and `1` on Decode, following the
+      Memcache backend example.
+    - `use_layerwise: false` is required for DeepSeek-V4.1-Flash. Do not enable
+      layerwise pooling for this model because its CED hybrid-attention structure
+      is not supported by the layerwise path.
+    - `host_tcp` and `hcom_url` are used because a 64 GB per-server pool exceeds
+      the device memory region that a single rank can register. Keep the same
+      protocol and world size in `mmc-local.conf` and
+      `mmc-local-standalone.conf`, and keep the container's locked-memory limit
+      unlimited.
+
+    For Memcache configuration, capacity tuning, and troubleshooting, refer to the
+    [KV Cache Pool guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+
 ### 5.4 1P1D Deployment with Mooncake KV Cache Pool
 
 Select the tab for the target hardware.
