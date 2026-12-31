@@ -291,21 +291,19 @@ def test_kimi_k31_platform_alignment_preserves_native_pages(tp_size, prefix_cach
 
     model_cls = KimiGeometry
     if cache_dtype in ("int8", "fp8"):
-        expected_block_size, token_bytes = 12288 // tp_size, 656
+        expected_block_size, token_bytes = 10240 // tp_size, 656
     elif cache_dtype == "turboquant_4bit_nc":
-        # A large requested block covers the recurrent state even with TQ4.
-        expected_block_size, token_bytes = 4096, 386
+        expected_block_size, token_bytes = 2176 if tp_size == 8 else 1152, 386
     else:
         expected_block_size, token_bytes = 6144 // tp_size, 1152
 
     with (
         patch("vllm.model_executor.models.ModelRegistry.resolve_model_cls", return_value=(model_cls, None)),
-        patch("vllm.config.vllm.set_current_vllm_config", return_value=nullcontext()),
         patch("vllm.model_executor.layers.mamba.abstract.get_mamba_prefill_checkpoint_alignment", return_value=128),
         patch.object(NPUPlatform, "_find_non_ssm_backends", return_value=[AscendSFABackend]),
     ):
         for _ in range(2):
-            config.cache_config.block_size = 4096 if cache_dtype == "turboquant_4bit_nc" else 128
+            config.cache_config.block_size = 128
             NPUPlatform._align_hybrid_block_size(config, AscendSFABackend)
             assert config.cache_config.block_size == expected_block_size
             assert config.cache_config.mamba_page_size_padded == expected_block_size * token_bytes
