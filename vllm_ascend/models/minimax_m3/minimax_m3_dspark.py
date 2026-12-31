@@ -228,6 +228,8 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
     def precompute_and_store_context_kv(self, context_states, context_positions, context_slot_mapping=None):
         # Use the actual norm modules (including Gemma's +1) and assign RoPE's
         # returned output. This remains correct for out-of-place NPU RoPE.
+        if isinstance(context_slot_mapping, (list, tuple)) and len(context_slot_mapping) != len(self.layers):
+            raise ValueError("Expected one context slot mapping per draft layer")
         length = context_states.shape[0]
         normalized = self.hidden_norm(context_states)
         if (

@@ -101,22 +101,31 @@ class DSparkPPTransport:
         wire, handles, callbacks = received
         # An unsharded full batch (e.g. a mixed prefill/decode step) and a
         # short tail both use the ordinary upstream receive path.
-        if num_tokens != PREFILL_ROWS or wire["hidden_states"].shape[0] == PREFILL_ROWS:
+        if num_tokens != PREFILL_ROWS or (wire and all(t.shape[:1] == (PREFILL_ROWS,) for t in wire.values())):
             yield AsyncIntermediateTensors(wire, handles, callbacks)
             return
 
-        tp = get_tp_group()
         rows = PREFILL_ROWS // _TP_SIZE
         waited = 0
 
         def wait_until(end: int) -> None:
             nonlocal waited
+            first_error = None
             while waited < end:
                 handle = handles[waited]
                 waited += 1
-                handle.wait()
+                try:
+                    handle.wait()
+                except Exception as exc:
+                    # A failed receive must not leave other buffers in flight.
+                    if first_error is None:
+                        first_error = exc
+                    end = len(handles)
+            if first_error is not None:
+                raise first_error
 
         try:
+            tp = get_tp_group()
             dest = runner.intermediate_tensors.tensors
             if (
                 callbacks

@@ -335,11 +335,22 @@ def test_model_loader_passes_bf16_weights_to_the_existing_dspark_loader(
     torch.nn.Module.__init__(model)
     config, tensors = checkpoint
     model.config = SimpleNamespace(to_dict=lambda: config)
-    loaded = model.load_weights(iter(tensors.items()))
+    model.model = SimpleNamespace(_dspark_kv=object())
+
+    def reload_weights():
+        assert model.model._dspark_kv is None
+        yield from tensors.items()
+
+    loaded = model.load_weights(reload_weights())
     assert len(loaded) == 62
     for name, tensor in tensors.items():
         normalized = next(MiniMaxM3DSparkForCausalLM._rename_checkpoint_weights([(name, tensor)]))[0]
         assert model.received[normalized] is tensor
+
+    model.model._dspark_kv = object()
+    with torch.inference_mode(), pytest.raises(ValueError, match="Tensor schema mismatch"):
+        model.load_weights(iter(()))
+    assert model.model._dspark_kv is None
 
 
 def test_mxfp8_context_kv_uses_native_quantized_projection(adapter_model_module, monkeypatch):

@@ -112,16 +112,26 @@ def test_only_main_states_block_forward_and_persistent_buffers_survive(pipeline)
     transport, runner, received, waits, tp = pipeline
     pp = runner.pp_handler
     batch = SimpleNamespace(num_tokens=8, num_tokens_after_padding=8)
+
+    def gather(tensor, dim):
+        assert dim == 0 and waits == ["hidden_states", "residual"]
+        return torch.cat([tensor + i * 10 for i in range(4)])
+
+    tp.all_gather.side_effect = gather
     with transport(runner, 8, received) as inputs:
         assert not waits
         views = pp.prepare_intermediate_tensors(runner.intermediate_tensors, inputs, torch.arange(8), batch)
         assert waits == ["hidden_states", "residual"]
-        assert torch.all(views["hidden_states"] == 0) and torch.all(views["residual"] == 1)
-        local = [torch.ones(8, 2, dtype=torch.bfloat16)] * 3
+        expected = torch.arange(4, dtype=torch.bfloat16).repeat_interleave(2)[:, None].expand(8, 2) * 10
+        torch.testing.assert_close(views["hidden_states"], expected)
+        torch.testing.assert_close(views["residual"], expected + 1)
+        local = [torch.full((8, 2), i, dtype=torch.bfloat16) for i in (4, 5, 6)]
         _, parts = pp.add_upstream_aux_hidden_states(views, (views["hidden_states"], local))
         runner.execute_model_state = SimpleNamespace(input_batch=batch, aux_hidden_states=parts)
     assert waits == list(received[0])
     assert tp.all_gather.call_count == 2
+    assert len(parts) == 5
+    torch.testing.assert_close(parts[2:], local)
     for key, part in zip(pp.upstream_aux_keys, parts[:2]):
         assert part is received[0][key]
         assert runner.intermediate_tensors[key].shape == (8, 2)
@@ -141,13 +151,37 @@ def test_receive_drains_all_work_on_failure(pipeline):
     assert waits == list(received[0])
 
 
-def test_bad_wire_order_fails_before_copying(pipeline):
+@pytest.mark.parametrize("failed", [0, 2])
+def test_failed_wait_still_drains_remaining_receives(pipeline, failed):
     transport, runner, received, waits, tp = pipeline
     wire, handles, _ = received
-    with (
-        pytest.raises(RuntimeError, match="receive buffers"),
-        transport(runner, 8, (dict(reversed(wire.items())), handles, [])),
-    ):
+    wait = handles[failed].wait
+
+    def fail():
+        wait()
+        raise RuntimeError("receive failed")
+
+    handles[failed].wait = fail
+    with pytest.raises(RuntimeError, match="receive failed"), transport(runner, 8, received) as inputs:
+        _ = inputs["hidden_states"]
+        assert failed == 2
+    assert waits == list(wire)
+    assert tp.all_gather.call_count == (0 if failed == 0 else 2)
+
+
+@pytest.mark.parametrize("layout", ["reordered", "missing", "mixed"])
+def test_bad_wire_layout_fails_before_copying(pipeline, layout):
+    transport, runner, received, waits, tp = pipeline
+    wire, handles, _ = received
+    if layout == "reordered":
+        wire = dict(reversed(wire.items()))
+        handles = handles[::-1]
+    elif layout == "missing":
+        del wire["hidden_states"]
+        handles = handles[1:]
+    else:
+        wire["hidden_states"] = wire["hidden_states"].repeat(4, 1)
+    with pytest.raises(RuntimeError, match="receive buffers"), transport(runner, 8, (wire, handles, [])):
         pytest.fail("Invalid layout entered forward")
     assert waits == list(wire)
     tp.all_gather.assert_not_called()
@@ -155,32 +189,37 @@ def test_bad_wire_order_fails_before_copying(pipeline):
 
 def test_local_projection_matches_full_fc_in_token_order(pipeline):
     *_, tp = pipeline
-    parts = [torch.arange(16, dtype=torch.bfloat16).reshape(8, 2) + i for i in range(5)]
+    generator = torch.Generator().manual_seed(42)
+    parts = [torch.randint(-4, 5, (8, 2), generator=generator).bfloat16() for _ in range(5)]
     weight = torch.arange(20, dtype=torch.bfloat16).reshape(2, 10)
     expected = torch.nn.functional.linear(torch.cat(parts, -1), weight)
-    shards = []
 
     def gather(tensor, dim):
         assert dim == 0
-        shards.append(tensor)
-        return expected
+        # Only the other ranks are simulated. Keep this rank's actual projection.
+        shards = list(expected.chunk(4))
+        shards[tp.rank_in_group] = tensor
+        return torch.cat(shards, dim=dim)
 
     tp.all_gather.side_effect = gather
     for rank in range(4):
         tp.rank_in_group = rank
         mixed = [t.chunk(4)[rank] for t in parts[:2]] + parts[2:]
-        dspark_pp.project_local_rows(lambda x: torch.nn.functional.linear(x, weight), mixed, tp)
-    torch.testing.assert_close(torch.cat(shards), expected, rtol=0, atol=0)
+        output = dspark_pp.project_local_rows(lambda x: torch.nn.functional.linear(x, weight), mixed, tp)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert tp.all_gather.call_count == 4
 
 
-@pytest.mark.parametrize("actual", [7, 8])
-def test_sender_checks_prefill_metadata_before_skipping_gathers(pipeline, monkeypatch, actual):
+@pytest.mark.parametrize(("actual", "prefill", "reuse"), [(7, 7, False), (7, 7, True), (8, 7, True), (8, 8, True)])
+def test_sender_checks_prefill_metadata_before_skipping_gathers(pipeline, monkeypatch, actual, prefill, reuse):
     from vllm_ascend.models.minimax_m3 import minimax_m3 as m3
 
     class Layer(torch.nn.Module):
         use_sequence_parallel = True
 
-        def forward(self, positions, hidden, residual, input_is_sequence_parallel):
+        def forward(self, positions, hidden, residual, input_is_sequence_parallel, prev_layer_aux=None):
+            if prev_layer_aux is not None:
+                prev_layer_aux.append(m3.sp_all_gather(hidden + residual))
             return hidden[:2] + 1, hidden[:2] * 2
 
     model = m3.MiniMaxM3Model.__new__(m3.MiniMaxM3Model)
@@ -188,13 +227,13 @@ def test_sender_checks_prefill_metadata_before_skipping_gathers(pipeline, monkey
     model.start_layer, model.end_layer = 0, 31
     model.layers = torch.nn.ModuleList(Layer() for _ in range(31))
     model.aux_hidden_state_layers = (4, 18, 32, 46, 60)
-    model._reuse_gathered_aux = actual == 8
+    model._reuse_gathered_aux = reuse
     group = SimpleNamespace(is_first_rank=True, is_last_rank=False)
     meta = Mock(
         spec=m3.AscendMiniMaxM3SparseMetadata,
         num_prefills=1,
         num_actual_tokens=actual,
-        num_prefill_tokens=actual,
+        num_prefill_tokens=prefill,
         prefill=object(),
     )
     ctx = SimpleNamespace(attn_metadata={"attention": meta}, is_padding=None)
@@ -209,9 +248,9 @@ def test_sender_checks_prefill_metadata_before_skipping_gathers(pipeline, monkey
     with dspark_pp.DSparkPPTransport(model)(runner, 8, None):
         out = model.forward(None, torch.arange(8), None, torch.zeros(8, 2, dtype=torch.bfloat16))
     assert tuple(out.tensors) == ("hidden_states", "residual", *runner.pp_handler.local_aux_keys)
-    assert gather.call_count == (0 if actual == 8 else 4)
+    assert gather.call_count == (0 if prefill == 8 else 4)
     for tensor, value in zip(out.tensors.values(), (31, 60, 10, 52)):
-        assert tensor.shape == (2 if actual == 8 else 8, 2)
+        assert tensor.shape == (2 if prefill == 8 else 8, 2)
         assert torch.all(tensor == value)
 
 
@@ -228,10 +267,20 @@ def test_draft_projection_scopes_full_batch_to_one_proposal(pipeline, monkeypatc
     batch = SimpleNamespace(num_tokens=8, num_tokens_after_padding=8)
     parts = [torch.ones(rows, 2, dtype=torch.bfloat16) for rows in (2, 2, 8, 8, 8)]
     last = torch.zeros_like(parts[-1])
-    with pytest.raises(RuntimeError, match="draft failed"), project(draft, batch, last, parts) as (hidden, aux):
+    from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator, DSparkSpeculator
+
+    draft.project_sharded_context = project.__get__(draft)
+    spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model, spec.model_state, spec.pcp_manager = draft, SimpleNamespace(force_draft=False), None
+
+    def propose(self, input_batch, metadata, mappings, hidden, aux, *args, **kwargs):
         assert aux is None and model._full_pp_prefill
         assert hidden.shape == last.shape and torch.all(hidden == 10)
         raise RuntimeError("draft failed")
+
+    monkeypatch.setattr(DSparkSpeculator, "propose", propose)
+    with pytest.raises(RuntimeError, match="draft failed"):
+        spec.propose(batch, {}, {}, last, parts, *[torch.zeros(1)] * 6)
     assert not model._full_pp_prefill
     model.token_parallel_fc = False
     with project(draft, batch, last, parts) as (hidden, aux):
