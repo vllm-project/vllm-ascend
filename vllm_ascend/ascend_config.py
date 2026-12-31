@@ -1052,6 +1052,26 @@ class AscendConfig:
         self.ascend_log_path = self.ascend_log_path or _DEFAULT_ASCEND_LOG_PATH
         return self
 
+    def _disable_dsv41_tp_engram_overlap(self, vllm_config: VllmConfig) -> None:
+        parallel_config = getattr(vllm_config, "parallel_config", None)
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        if (
+            self.multistream_engram_overlap
+            and parallel_config is not None
+            and parallel_config.tensor_parallel_size > 1
+            and getattr(vllm_config, "model_config", None) is not None
+            and has_deepseek_v41_engram(vllm_config)
+            and "multistream_engram_overlap" not in additional_config
+        ):
+            logger.warning(
+                "Disabling multistream_engram_overlap for DeepSeek-V4.1 with TP=%d to avoid "
+                "cross-stream HCCL AllGather/AllReduce deadlock on the TP group "
+                "(affects both eager and ACLGraph execution). "
+                "Set additional_config.multistream_engram_overlap explicitly to override.",
+                parallel_config.tensor_parallel_size,
+            )
+            self.multistream_engram_overlap = False
+
     # ---- derivations + cross-config downgrades/mutex ----
     # This is not a Pydantic after-validator. init_ascend_config calls it
     # explicitly to preserve validation order across dependent configuration updates.
@@ -1129,6 +1149,7 @@ class AscendConfig:
             )
         self._derive_eplb_config(vc)
         self._check_mooncake_c8_kv_cache_quant(vc)
+        self._disable_dsv41_tp_engram_overlap(vc)
 
         # enable_shared_expert_dp = val and ep and tp>1
         from vllm_ascend.utils import enable_sp

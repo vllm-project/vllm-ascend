@@ -62,6 +62,7 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     SUPPORTED_KV_CACHE_LAYOUTS,
     uses_a5_packed_cache,
 )
+from vllm_ascend.models.deepseek_v41.mqsmla_fast_path import validate_a5_smla_runtime_gate
 from vllm_ascend.ops.rope_dsv4 import (
     get_cos_and_sin_dsa,
     get_full_cos_and_sin_dsa_for_layer,
@@ -70,6 +71,7 @@ from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
 from vllm_ascend.utils import (
     get_config_value,
     get_potential_max_tokens,
+    is_deepseek_v41_vllm_config,
     npu_stream_switch,
     oproj_tp_enable,
     use_deepselect_indexer,
@@ -219,6 +221,10 @@ class AscendDSAV41Metadata(AttentionMetadata):
     replay_cache_offsets: torch.Tensor | None = None
     smla_metadata: torch.Tensor | None = None
     a5_smla_plans: dict[int, torch.Tensor] | None = None
+    # Local Q head count the A5 SMLA plan was built with. qsmla asserts the
+    # runtime q head count matches this sidecar so 8- and 64-head plans cannot
+    # be confused under graph capture/replay.
+    a5_smla_num_heads: int | None = None
     qli_metadata: torch.Tensor | None = None
     cmp_residual: torch.Tensor | None = None
     c2_ring_metadata: torch.Tensor | None = None
@@ -1175,6 +1181,9 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
             self._a5_smla_length_rows = None
         self._a5_smla_plans: dict[int, torch.Tensor] = {}
         self._a5_smla_plan_lengths: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # First A5 build pins the local head count; later builds must match so
+        # shared plans (cached across graph warmups) stay head-consistent.
+        self._a5_num_heads: int | None = None
         self._c2_ring_metadata = torch.zeros(5 * compressor_reqs, dtype=torch.int32, device=device)
         self._c2_complete_mask = torch.zeros(compressor_tokens, dtype=torch.bool, device=device)
         self._c2_source_positions = torch.zeros(compressor_tokens, dtype=torch.int64, device=device)
@@ -1887,6 +1896,20 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             and self._a5_smla_metadata is not None
             and self._a5_smla_length_rows is not None
         ):
+            # DS41 on the A5 packed-cache path supports 1..64 local Q heads
+            # (64-head TP1 stock and sharded TP>1 heads). The attention kernel reads its head count
+            # from q.shape[1]; the metadata planner must publish the same count,
+            # and shared plans must never mix head counts.
+            if is_deepseek_v41_vllm_config(self.vllm_config):
+                validate_a5_smla_runtime_gate(
+                    local_q_heads=n_local_heads,
+                    uses_a5_packed_cache=self._uses_a5_packed_cache,
+                )
+            if self._a5_num_heads is None:
+                self._a5_num_heads = n_local_heads
+            elif self._a5_num_heads != n_local_heads:
+                raise RuntimeError(f"A5 SMLA head count changed across builds: {self._a5_num_heads} -> {n_local_heads}")
+            req.a5_smla_num_heads = n_local_heads
             # One plan per distinct visibility contract, in first-use order.
             # Produce on DeviceMetadataExecutor's stream, never inside qsmla.
             # Index identities are score-dependent; their cardinality is not
@@ -1915,7 +1938,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
             visible = None
             visible_submission = None
             for plan_ratio in ratios:
-                plan_key = f"smla:a5:w{self._window_size}:mask{mask_key}:c{plan_ratio}"
+                plan_key = f"smla:a5:w{self._window_size}:h{n_local_heads}:mask{mask_key}:c{plan_ratio}"
                 shared_plan = self.common_v41_smla_metadata.get(plan_key)
                 if shared_plan is not None:
                     req.a5_smla_plans[plan_ratio] = shared_plan
@@ -1979,7 +2002,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                         cmp,
                         cu_seqlens_q=common.query_start_loc[: req.num_reqs + 1].int().contiguous(),
                         batch_size=req.num_reqs,
-                        num_heads_q=64,
+                        num_heads_q=n_local_heads,
                         num_heads_kv=1,
                         head_dim=512,
                         quant_mode=1,
@@ -1993,6 +2016,7 @@ class AscendDSAV41AttentionMetadataBuilder(AscendDSAV41MetadataBuilder):
                             else self._window_size
                         ),
                         cmp_topk=index_topk if plan_ratio else 0,
+                        cmp_ratio=plan_ratio if plan_ratio else 1,
                     )
                     plan_buffer.copy_(value)
 

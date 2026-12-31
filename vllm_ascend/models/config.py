@@ -218,6 +218,16 @@ def _validate_deepseek_v4_tp_config(vllm_config: VllmConfig) -> None:
         raise ValueError(f"DeepSeek {variant} supports at most TP{max_tp_size}. Got tp_size={tp_size}.")
 
 
+def _validate_deepseek_v41_mqsmla_tp_config(vllm_config: VllmConfig) -> None:
+    from vllm_ascend.models.deepseek_v41.mqsmla_fast_path import ensure_dsv41_mqsmla_tp_config
+
+    if ensure_dsv41_mqsmla_tp_config(vllm_config):
+        logger.info_once(
+            "DeepSeek-V4.1 A5 mqsmla attention TP=%d path enabled.",
+            vllm_config.parallel_config.tensor_parallel_size,
+        )
+
+
 def _validate_indexer_pp_config(vllm_config: VllmConfig) -> None:
     pp_size = vllm_config.parallel_config.pipeline_parallel_size
     if pp_size <= 1:
@@ -318,6 +328,7 @@ def validate_model_constraints(vllm_config: VllmConfig, ascend_config: AscendCon
     validate_model_config(vllm_config, ascend_config)
     _validate_indexer_pp_config(vllm_config)
     _validate_deepseek_v4_tp_config(vllm_config)
+    _validate_deepseek_v41_mqsmla_tp_config(vllm_config)
     _validate_engram_config(vllm_config)
 
 

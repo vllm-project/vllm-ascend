@@ -465,7 +465,7 @@ torch.library.define(
     "(Tensor ori_topk_length, Tensor cmp_topk_length, *, Tensor? cu_seqlens_q=None, Tensor? seqused_q=None, "
     "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, int? batch_size=None, int? max_seqlen_q=None, "
     "int? max_seqlen_ori_kv=None, int? max_seqlen_cmp_kv=None, int? ori_topk=None, int? cmp_topk=None, "
-    "int num_heads_q, int num_heads_kv, int "
+    "int cmp_ratio=1, int num_heads_q, int num_heads_kv, int "
     'head_dim, int quant_mode, str layout_q="TND", str layout_kv="PA_BBND", bool has_ori_kv=True, bool '
     "has_cmp_kv=True) -> Tensor",
 )
@@ -477,7 +477,7 @@ torch.library.define(
     "cmp_sparse_indices=None, Tensor? ori_block_table=None, Tensor? cmp_block_table=None, Tensor? "
     "cu_seqlens_q=None, Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
     "Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
-    'int quant_mode, float? softmax_scale=None, str layout_q="TND", str layout_kv="PA_BBND", bool '
+    'int quant_mode, float? softmax_scale=None, int cmp_ratio=1, str layout_q="TND", str layout_kv="PA_BBND", bool '
     "return_softmax_lse=False) -> (Tensor, Tensor)",
 )
 
@@ -497,6 +497,7 @@ def _mixed_quant_sparse_flash_mla_metadata_fake(
     max_seqlen_cmp_kv: int | None = None,
     ori_topk: int | None = None,
     cmp_topk: int | None = None,
+    cmp_ratio: int = 1,
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
@@ -529,6 +530,7 @@ def _mixed_quant_sparse_flash_mla_fake(
     metadata=None,
     quant_mode,
     softmax_scale=None,
+    cmp_ratio=1,
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
@@ -561,6 +563,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
     max_seqlen_cmp_kv: int | None = None,
     ori_topk: int | None = None,
     cmp_topk: int | None = None,
+    cmp_ratio: int = 1,
     num_heads_q: int,
     num_heads_kv: int,
     head_dim: int,
@@ -589,6 +592,7 @@ def _mixed_quant_sparse_flash_mla_metadata_impl(
         max_seqlen_cmp_kv=max_seqlen_cmp_kv,
         ori_topk=ori_topk,
         cmp_topk=cmp_topk,
+        cmp_ratio=cmp_ratio,
         layout_q=layout_q,
         layout_kv=layout_kv,
         has_ori_kv=has_ori_kv,
@@ -622,6 +626,7 @@ def _mixed_quant_sparse_flash_mla_impl(
     metadata=None,
     quant_mode,
     softmax_scale=None,
+    cmp_ratio=1,
     layout_q="TND",
     layout_kv="PA_BBND",
     return_softmax_lse=False,
@@ -649,6 +654,7 @@ def _mixed_quant_sparse_flash_mla_impl(
             metadata=metadata,
             rope_head_dim=_DSV41_ROPE_HEAD_DIM,
             softmax_scale=softmax_scale,
+            cmp_ratio=cmp_ratio,
             layout_q=layout_q,
             layout_kv=layout_kv,
             return_softmax_lse=return_softmax_lse,
