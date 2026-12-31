@@ -15,7 +15,7 @@ from vllm_ascend.ec_manager.score_ec_manager import (
     ScoreEncoderCacheConfig,
     ScoreEncoderCacheManager,
 )
-from vllm_ascend.utils import is_score_encoder_cache_manager
+from vllm_ascend.utils import is_score_encoder_cache_manager, vllm_version_is
 
 SCORE_MANAGER_CLS = "vllm_ascend.ec_manager.score_ec_manager.ScoreEncoderCacheManager"
 
@@ -270,6 +270,13 @@ def test_allocate_reuse_promote_free_and_reset_preserve_invariants():
     request = _build_request("request", "image", 2)
 
     assert manager.get_cached_num_encoder_embeds(request, 0) is None
+    if not vllm_version_is("0.36.0"):
+        callbacks = manager.reserve_loads(request, [0])
+        assert callbacks is not None
+        assert manager.get_cached_num_encoder_embeds(request, 0) is None
+        assert manager.get_cached_num_encoder_embeds(request, 0, include_pending=True) == 2
+        callbacks["image"](False)
+        assert manager.get_cached_num_encoder_embeds(request, 0, include_pending=True) is None
     assert manager.can_allocate(request, 0, 2, 0)
     manager.allocate(request, 0)
     manager._check_invariant()

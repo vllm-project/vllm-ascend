@@ -6,10 +6,32 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+from vllm.config import ParallelConfig
 from vllm.model_executor.models.deepseek_v2 import GlmMoeDsaForCausalLM
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP, AscendGlmMoeDsaForCausalLM
-from vllm_ascend.utils import adapt_patch
+from vllm_ascend.utils import adapt_patch, vllm_version_is
+
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Per-group TP sizes require vLLM main")
+@pytest.mark.parametrize("q_tp", [None, 1, 2])
+def test_sfa_dcp_preserves_only_explicit_q_proj_sizes(q_tp):
+    from vllm.config import ParallelGroup
+
+    from vllm_ascend.models.glm_moe_dsa_config import AscendGlmMoeDsaConfig
+
+    parallel = ParallelConfig(tensor_parallel_size=2, decode_context_parallel_size=2)
+    if q_tp is not None:
+        parallel.tensor_parallel_group_sizes[ParallelGroup.Q_PROJ] = q_tp
+    config = SimpleNamespace(
+        parallel_config=parallel,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        lora_config=None,
+    )
+    AscendGlmMoeDsaConfig.verify_and_update_config(config)
+    assert parallel.dcp_comm_backend == "a2a"
+    assert parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ) == q_tp
 
 
 @pytest.mark.parametrize("pp_size,local_layers", [(1, 75), (2, 39), (2, 36), (2, 0), (3, 24)])

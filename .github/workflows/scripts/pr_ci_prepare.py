@@ -35,6 +35,7 @@ import fnmatch
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from functools import cache
@@ -127,6 +128,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/scripts/ci_gate_status.py",
         ".github/workflows/scripts/ci_gate.py",
         ".github/workflows/scripts/codeql_gate.py",
+        ".github/workflows/scripts/main2main_automerge.py",
         ".github/workflows/scripts/selection_mode.py",
         ".github/workflows/scripts/resolve_vllm_refs.py",
         ".github/workflows/configs/test_config.yaml",
@@ -167,7 +169,7 @@ def gh_request(
     body: dict[str, Any] | None = None,
     method: str | None = None,
 ) -> tuple[int, Any]:
-    """Execute one GitHub REST API request and return (status_code, parsed_json)."""
+    """Return (status_code, parsed_json), retrying timed-out GitHub reads."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Accept": "application/vnd.github+json",
@@ -178,6 +180,20 @@ def gh_request(
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # A write may have succeeded even if its response timed out.
+    if req.get_method() == "GET":
+        for delay in (2, 4):
+            try:
+                return _send_request(req)
+            except (TimeoutError, urllib.error.URLError) as exc:
+                if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
+                    raise
+                print(f"::warning::GitHub GET {req.selector} timed out, retrying in {delay}s", file=sys.stderr)
+                time.sleep(delay)
+    return _send_request(req)
+
+
+def _send_request(req: urllib.request.Request) -> tuple[int, Any]:
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8").strip()

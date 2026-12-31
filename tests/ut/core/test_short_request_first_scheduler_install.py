@@ -16,24 +16,28 @@
 """Tests for installing ShortRequestFirst on a standard scheduler."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.short_request_first_scheduler import (
     ShortRequestFirstAsyncScheduler,
     ShortRequestFirstRequestQueue,
+    ShortRequestFirstScheduler,
     install_short_request_first_waiting_queue,
 )
 
 
-def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS):
+def make_scheduler(policy: SchedulingPolicy = SchedulingPolicy.FCFS, *, tally: QueuedWorkloadTally | None = None):
     return SimpleNamespace(
         policy=policy,
-        waiting=create_request_queue(policy),
+        queued_workload_tally=tally,
+        waiting=create_request_queue(policy, tally),
     )
 
 
@@ -44,8 +48,8 @@ def make_request(
     *,
     status: RequestStatus = RequestStatus.WAITING,
     num_output_tokens: int = 0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> Mock:
+    return Mock(
         request_id=request_id,
         num_prompt_tokens=prompt_len,
         num_tokens=prompt_len + num_output_tokens,
@@ -83,6 +87,32 @@ def test_cache_aware_admission_window(policy, window, expected):
     assert scheduler.cache_aware_window == expected
     assert scheduler.cache_config.enable_prefix_caching
     assert warning.called == (window != expected)
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "sjf"])
+def test_install_preserves_queued_workload_across_all_lanes(policy):
+    tally = QueuedWorkloadTally()
+    scheduler = make_scheduler(tally=tally)
+    queue = install_short_request_first_waiting_queue(
+        scheduler, threshold=256, long_max_wait_ms=0.0, short_queue_policy=policy
+    )
+    short = make_request("short", 128)
+    long = make_request("long", 1024)
+    recovery = make_request("recovery", 512, computed=384, status=RequestStatus.PREEMPTED)
+
+    queue.add_request(long)
+    queue.add_request(short)
+    queue.prepend_request(recovery)
+    workload = tally.summary()
+    assert (workload.num_prefill_requests, workload.sum_prefill_tokens) == (2, 1152)
+    assert (workload.num_decode_requests, workload.sum_decode_kv_tokens) == (1, 384)
+
+    assert queue.pop_request() is recovery
+    assert tally.summary().num_decode_requests == 0
+    assert queue.pop_request() is short
+    assert tally.summary().sum_prefill_tokens == 1024
+    queue.remove_requests([long])
+    assert tally.summary().num_prefill_requests == 0
 
 
 def test_install_is_idempotent():
@@ -126,8 +156,14 @@ def test_rejects_installation_after_request_admission():
         )
 
 
-@pytest.mark.parametrize("enabled,policy", [(False, "sjf"), (True, "fcfs"), (True, "sjf")])
-def test_async_scheduler_only_installs_queue_when_enabled(enabled, policy):
+@pytest.mark.parametrize(
+    "enabled,policy,expected", [(False, "sjf", "long"), (True, "fcfs", "first"), (True, "sjf", "tiny")]
+)
+@pytest.mark.parametrize(
+    ("scheduler_cls", "base_cls"),
+    [(ShortRequestFirstScheduler, Scheduler), (ShortRequestFirstAsyncScheduler, AsyncScheduler)],
+)
+def test_scheduler_only_installs_queue_when_enabled(enabled, policy, expected, scheduler_cls, base_cls):
     vllm_config = SimpleNamespace()
     ascend_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
@@ -140,21 +176,31 @@ def test_async_scheduler_only_installs_queue_when_enabled(enabled, policy):
         )
     )
 
-    def initialize_async_scheduler(scheduler, *args, **kwargs):
+    def initialize_scheduler(scheduler, *args, **kwargs):
         scheduler.vllm_config = kwargs["vllm_config"]
         scheduler.policy = SchedulingPolicy.FCFS
+        scheduler.queued_workload_tally = None
         scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
 
     with (
-        patch.object(AsyncScheduler, "__init__", initialize_async_scheduler),
-        patch("vllm_ascend.ascend_config.init_ascend_config", return_value=ascend_config),
+        patch.object(base_cls, "__init__", initialize_scheduler),
+        patch("vllm_ascend.core.short_request_first_scheduler.init_ascend_config", return_value=ascend_config),
     ):
-        scheduler = ShortRequestFirstAsyncScheduler(vllm_config=vllm_config)
+        scheduler = scheduler_cls(vllm_config=vllm_config)
 
     assert isinstance(scheduler.waiting, ShortRequestFirstRequestQueue) is enabled
+    scheduler.waiting.add_request(make_request("long", 1024))
     scheduler.waiting.add_request(make_request("first", 32))
     scheduler.waiting.add_request(make_request("tiny", 4))
-    assert scheduler.waiting.pop_request().request_id == ("tiny" if enabled and policy == "sjf" else "first")
+    assert scheduler.waiting.pop_request().request_id == expected
+
+
+@pytest.mark.parametrize(
+    ("scheduler_cls", "base_cls"),
+    [(ShortRequestFirstScheduler, Scheduler), (ShortRequestFirstAsyncScheduler, AsyncScheduler)],
+)
+def test_scheduler_preserves_upstream_schedule(scheduler_cls, base_cls):
+    assert scheduler_cls.schedule is base_cls.schedule
 
 
 @pytest.mark.parametrize(

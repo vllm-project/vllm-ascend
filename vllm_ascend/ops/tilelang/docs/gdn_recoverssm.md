@@ -98,5 +98,5 @@ Single-card Ascend 950 tests check W2/W3/W4, padded and short requests, strided 
 
 ```bash
 pytest -sv \
-  tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_gdn_recoverssm.py
+  tests/e2e/pull_request/ops/tilelang/test_tilelang_gdn_recoverssm.py
 ```

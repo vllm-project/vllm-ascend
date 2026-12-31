@@ -18,7 +18,9 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.offloader.base import NoopOffloader, get_offloader, set_offloader
 from vllm.model_executor.offloader.base import create_offloader as create_vllm_offloader
 from vllm.sequence import IntermediateTensors
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_runner import BatchReqState, ExecuteModelState, GPUModelRunner
@@ -44,6 +46,7 @@ from vllm_ascend.attention.mxfp_v_scale import (
     fill_mxfp_v_scale_cache,
     restore_mxfp_v_scales,
 )
+from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.model_executor.offloader import AscendPrefetchOffloader
 from vllm_ascend.observability.msprobe_dumper import MsProbeDumper
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
@@ -869,9 +872,10 @@ def test_pp_decoding_dump_finalizes_once_per_sampled_step(graph_dump, stub_dp_sk
         assert debugger.stop.call_count == 2
 
 
-def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_gate):
-    debugger = Mock(spec=["start", "step"])
-    runner = _make_dump_runner(debugger)
+@pytest.mark.parametrize("graph_dump", [False, True])
+def test_pp_pooling_dump_finalizes_once_per_step(graph_dump, stub_dp_skip_gate):
+    debugger = Mock(spec=["start", "step"] if graph_dump else ["start", "stop", "step"])
+    runner = _make_dump_runner(debugger, started=graph_dump)
     runner.is_pooling_model = True
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=4,
@@ -879,13 +883,19 @@ def test_execute_model_finalizes_dump_for_pooling_pp_non_last_rank(stub_dp_skip_
     )
     intermediate = IntermediateTensors({"hidden": torch.zeros(1, 2)})
 
-    with patch.object(GPUModelRunner, "execute_model", return_value=intermediate):
-        output = runner.execute_model(scheduler_output)
+    with (
+        patch.object(GPUModelRunner, "execute_model", return_value=intermediate),
+        patch.object(GPUModelRunner, "pool", return_value="pooled"),
+    ):
+        for step in range(2):
+            assert runner.execute_model(scheduler_output) is intermediate
+            assert debugger.step.call_count == step
+            assert runner.pool() == "pooled"
+            assert debugger.step.call_count == step + 1
 
-    assert output is intermediate
-    debugger.start.assert_called_once()
-    # Non-last pooling ranks return before the worker calls pool().
-    debugger.step.assert_called_once_with()
+    assert debugger.start.call_count == (0 if graph_dump else 2)
+    if not graph_dump:
+        assert debugger.stop.call_count == 2
 
 
 def test_sample_tokens_closes_dump_cycle_on_last_rank():
@@ -989,7 +999,12 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.compilation_config.static_forward_context = {}
     runner.compilation_config.mode = CompilationMode.NONE
     runner.req_states = Mock()
-    runner.parallel_config = SimpleNamespace(enable_batch_sharded_sampling=False)
+    runner.parallel_config = SimpleNamespace(
+        enable_batch_sharded_sampling=False,
+        _pcp_attention_auto=False,
+        decode_context_parallel_size=1,
+        decode_context_parallel_group_sizes={},
+    )
     runner.eplb = Mock(
         maybe_register_model=Mock(return_value=False), maybe_register_speculator=Mock(return_value=False)
     )
@@ -1006,7 +1021,7 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     )
     runner.is_first_pp_rank = True
     runner._draft_workspace_lane = object()
-    model = SimpleNamespace()
+    model = SimpleNamespace(modules=lambda: ())
     allocated_bytes = 0
     profiling = False
     profile_count = 0
@@ -1105,6 +1120,89 @@ def test_load_model_original_profiler_counts_post_load_weights(monkeypatch, with
     runner.get_kv_cache_spec.assert_not_called()
     for layer in layers.values():
         layer.impl._build_prolog_v3_weights.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_pool_non_last_pp_rank_counts_each_chunk_once(monkeypatch, use_pcp):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = True
+    counts = torch.zeros(1, dtype=torch.int32)
+    runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=counts))
+    kv_output = KVConnectorOutput(finished_sending={"done"})
+    runner.kv_connector = Mock()
+    runner.kv_connector.post_forward.return_value = kv_output
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    if use_pcp:
+        runner.pcp_manager = Mock()
+
+    def update_counts(indices, counts, offsets):
+        counts.index_add_(0, indices, offsets.diff())
+
+    monkeypatch.setattr(vllm_model_runner, "post_update_num_computed_tokens", update_counts)
+    for chunk_size, expected in [(64, 64), (64, 128), (28, 156)]:
+        batch = SimpleNamespace(
+            idx_mapping=torch.tensor([0]), query_start_loc=torch.tensor([0, chunk_size], dtype=torch.int32)
+        )
+        if use_pcp:
+            runner.pcp_manager.global_batch = batch
+            # The two local segments belong to the same global request.
+            batch = SimpleNamespace(
+                idx_mapping=torch.tensor([0, 0]),
+                query_start_loc=torch.tensor([0, chunk_size // 4, chunk_size // 2], dtype=torch.int32),
+            )
+        runner.execute_model_state = ExecuteModelState(batch, None, None, None, None, None, {"done"}, None, None, 0)
+
+        output = runner.pool()
+
+        assert counts.tolist() == [expected]
+        assert runner.execute_model_state is None
+        assert output.kv_connector_output is kv_output
+
+    assert runner.kv_connector.post_forward.call_args_list == [call({"done"})] * 3
+    if use_pcp:
+        runner.pcp_manager.restore_hidden_states.assert_not_called()
+
+
+def test_pool_last_pp_rank_restores_pcp_token_order(monkeypatch):
+    runner = _make_runner()
+    runner.use_pp = runner.is_pooling_model = runner.is_last_pp_rank = True
+    runner.req_states = Mock()
+    runner.kv_connector = Mock()
+    runner.kv_connector.add_kv_checksums.side_effect = lambda output: output
+    runner.main_stream = runner.output_copy_stream = Mock()
+    runner.pooling_runner = Mock()
+    runner.pooling_runner.pool.return_value = ([], [True])
+    runner.postprocess_num_computed_tokens = Mock()
+    monkeypatch.setattr(
+        vllm_model_runner, "AsyncPoolingOutput", lambda model_runner_output, **kwargs: model_runner_output
+    )
+
+    manager = AscendPCPManager(2, 0, torch.device("cpu"))
+    runner.pcp_manager = manager
+    global_batch = SimpleNamespace(req_ids=["q"], num_tokens=7, num_tokens_after_padding=7)
+    manager._global_batch = global_batch
+    manager._hidden_restore_idx = torch.tensor([0, 1, 4, 5, 6, 7, 2])
+    local_batch = SimpleNamespace(req_ids=["q", "q"])
+    local_hidden = torch.tensor([[0.0], [1.0], [6.0], [-1.0]])
+    runner.execute_model_state = ExecuteModelState(
+        local_batch, None, None, local_hidden, None, None, set(), None, None, 0
+    )
+
+    with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
+        gather = group.return_value.all_gather
+        gather.return_value = torch.cat([local_hidden, torch.arange(2, 6).float().view(-1, 1)])
+        output = runner.pool()
+        assert runner.execute_model_state is None
+        assert runner.pool() is None
+
+    gather.assert_called_once_with(local_hidden, dim=0)
+    runner.pooling_runner.pool.assert_called_once()
+    hidden, batch, req_states = runner.pooling_runner.pool.call_args.args
+    torch.testing.assert_close(hidden, torch.arange(7).float().view(-1, 1))
+    assert batch is global_batch
+    assert req_states is runner.req_states
+    assert output.req_ids == ["q"]
+    runner.postprocess_num_computed_tokens.assert_called_once_with(global_batch)
 
 
 def test_pool_closes_dump_cycle_for_pooling_models():
@@ -1495,7 +1593,8 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     @contextmanager
     def cuda_wrapper():
         # Model the CUDA-to-NPU stream mapping only for the duration of the wrapper.
-        with patch.object(torch.cuda, "Stream", return_value=copy_stream):
+        stream_target = torch.cuda if vllm_version_is("0.36.0") else torch
+        with patch.object(stream_target, "Stream", return_value=copy_stream):
             yield
 
     def parent_init(self, config, device):
@@ -1979,6 +2078,69 @@ def test_initialize_kv_cache_forwards_allocation_context():
     prepare_kda.assert_called_once_with(runner.compilation_config.static_forward_context, 8)
     assert called is True
     assert captured_kwargs["kv_cache_allocation_context"] is allocation_context
+
+
+@pytest.mark.parametrize(
+    ("manager_cls", "expected_prepared"),
+    [
+        (CircularBufferManager, True),
+        (AscendCircularBufferManager, True),
+        (FullAttentionManager, False),
+    ],
+)
+def test_initialize_kv_cache_prepares_v41_ring_compressor_for_circular_managers(manager_cls, expected_prepared):
+    """Prepare C2 ring compressors for both CircularBufferManager (A3) and AscendCircularBufferManager (A5)."""
+    from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
+
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.vllm_config = SimpleNamespace(
+        attention_config=AttentionConfig(),
+        compilation_config=runner.compilation_config,
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=None,
+    )
+    runner.max_num_reqs = 8
+    runner.model_state = SimpleNamespace(pcp_manager=None, kvpp_runtime=None)
+    runner.model_config = SimpleNamespace(architecture="DeepseekV41ForCausalLM", hf_config=SimpleNamespace())
+    runner.vllm_config.model_config = runner.model_config
+    compressor = DeepseekV41Compressor.__new__(DeepseekV41Compressor)
+    torch.nn.Module.__init__(compressor)
+    compressor.ratio = 2
+    runner.model.add_module("compressor", compressor)
+    spec = AttentionSpec(
+        block_size=32, num_kv_heads=1, head_size=64, dtype=torch.float32, head_size_v=0, dcp_sharded=False
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {"model.layers.2.self_attn.compressor.state_cache": manager_cls.layer_config(spec)}
+            )
+        ],
+    )
+
+    def _super(self, cfg, kv_cache_allocation_context=None):
+        self.kv_cache_config = cfg
+        self.attn_groups = []
+        self.block_tables = SimpleNamespace(block_tables=[])
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.uses_a5_packed_cache", return_value=False),
+        patch("vllm_ascend.ops.triton.compressor.compressor_triton._cube_core_num", return_value=24),
+        patch("vllm_ascend.ops.kda_state_copy_plan.initialize_kda_state_copy"),
+        patch.object(GPUModelRunner, "initialize_kv_cache", _super),
+        patch("vllm_ascend.worker.v2.model_runner.ModelAclGraphManager", return_value="acl"),
+        patch("vllm_ascend.worker.v2.model_runner.KVPPRuntime.create_from_kv_cache", return_value="kvpp"),
+    ):
+        runner.initialize_kv_cache(kv_cache_config)
+
+    if expected_prepared:
+        assert compressor._ring_num_cores == 24
+    else:
+        assert not hasattr(compressor, "_ring_num_cores")
 
 
 @pytest.mark.parametrize("moe_type", [MoECommType.MC2, MoECommType.FUSED_MC2])
@@ -2956,7 +3118,9 @@ def test_glm_dflash2_device_lengths_do_not_require_attention_groups(model_type):
     "target_arch,draft_arch,draft_uses_fa3,kv_transfer,expected",
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, None, True),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", True, None, True),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", False, None, False),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", False, None, False),
         ("Qwen3_5MoeForConditionalGeneration", "DFlash2DraftModel", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", True, None, False),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", True, SimpleNamespace(), False),

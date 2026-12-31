@@ -1,0 +1,10 @@
+pr: 28665
+entries:
+  - category: performance
+    hardware: [A3, A5]
+    model: Kimi-K3.1-Pro
+    text: >-
+      Packed multiple C8 Indexer pages per device block in HiSparse to
+      reduce KV cache padding, lowering per-rank peak active device KV
+      usage on Kimi K3.1 Pro (TP8, single ~128K-token request) by 34.64%
+      on A3 (INT8) and 39.18% on A5 (FP8).
