@@ -27,12 +27,11 @@ def test_projection_tp_uses_live_metadata(monkeypatch, needs_output_buffer):
         padded = torch.nn.functional.pad(hidden, (0, 0, 0, 1))
         return padded * 2, torch.zeros(1, 3, 1, 4), torch.zeros(1, 3, 1), torch.zeros(3, 1, 4)
 
-    def core(qkv_proj_states, g1, beta, core_attn_out):
+    def core(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         seen.append(("core", context.attn_metadata))
         if context.attn_metadata is None:
-            core_attn_out.zero_()
-        else:
-            core_attn_out.copy_(qkv_proj_states.view(1, 3, 1, 4))
+            return core_attn_out.zero_()
+        return qkv_proj_states.view(1, 3, 1, 4)
 
     def norm(output, gate):
         seen.append(("norm", context.attn_metadata))
@@ -148,10 +147,14 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         layer.o_proj = projection
     seen = []
 
-    def run_kda(qkv_proj_states, g1, beta, core_attn_out):
+    def run_kda(qkv_proj_states, g1, beta, core_attn_out, output_gate):
+        assert (output_gate is None) == (pcp_size == 1 and needs_output_buffer)
         seen.extend(qkv_proj_states[:, 0].tolist())
-        core_attn_out[0, :, 0, 0] = qkv_proj_states[:, 0]
-        core_attn_out[0, :, 0, 1].zero_()
+        # Pure PCP prefill may return a different raw attention tensor.
+        result = torch.empty_like(core_attn_out) if pcp_size > 1 and is_prefilling == [True] else core_attn_out
+        result[0, :, 0, 0] = qkv_proj_states[:, 0]
+        result[0, :, 0, 1].zero_()
+        return result
 
     layer._forward_core = run_kda
     mixed = is_prefilling == [False, True]
@@ -177,7 +180,9 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
     monkeypatch.setattr(
         model_kda,
         "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata={"layer": metadata}),
+        lambda: SimpleNamespace(
+            attn_metadata={"layer": metadata}, cudagraph_runtime_mode=model_kda.CUDAGraphMode.PIECEWISE
+        ),
     )
     gathered = torch.tensor(gathered_rows, dtype=torch.float32)[:, None].expand(-1, 2).clone()
     pcp_group = SimpleNamespace(
@@ -234,7 +239,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
-    def recurrent(qkv_proj_states, g1, beta, core_attn_out):
+    def recurrent(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
         assert qkv_proj_states.shape[0] == len(metadata.request_ids)
@@ -242,6 +247,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
         for row, req in enumerate(metadata.request_ids):
             state[req] = state.get(req, 0) + qkv_proj_states[row, 0].item()
             core_attn_out[0, row, 0, 0] = state[req]
+        return core_attn_out
 
     layer._forward_core = recurrent
     steps = [
@@ -328,17 +334,7 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
     history = 3 + layer.num_spec
     state_shape = (8, 384, history) if dim_first else (8, history, 384)
     layer.kv_cache = (torch.zeros(state_shape, dtype=torch.bfloat16), torch.zeros(8, 1, 128, 128))
-    layer.recoverssm_records = (
-        SimpleNamespace(
-            correction=torch.zeros(1, 1, layer.num_spec + 1, 128),
-            key_gate=torch.zeros(1, 1, layer.num_spec + 1, 256, dtype=torch.bfloat16),
-            decay_cache=None,
-            normalized_key_cache=None,
-            chunked_workspace=None,
-        )
-        if recover
-        else None
-    )
+    layer.recoverssm_records = object() if recover else None
     layer._conv_state_dim_first = dim_first
     layer._merged_conv_weight = None
     # Checkpoints retain FP32 convolution weights; AscendC needs the activation
@@ -526,9 +522,8 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
 
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
 
-    def verify(q, k, v, gate, beta, a_log, bias, bound, state, correction, kg, starts, indices, capacity, **kwargs):
-        assert correction is layer.recoverssm_records.correction and kg is layer.recoverssm_records.key_gate
-        assert capacity == layer.num_spec + 1 and a_log.shape == (1,)
+    def verify(q, k, v, gate, beta, a_log, bias, bound, state, records, starts, indices, **kwargs):
+        assert records is layer.recoverssm_records and a_log is layer.A_log
         torch.testing.assert_close(indices, metadata.spec_state_indices_tensor[:, 0])
         assert state is layer.kv_cache[1]
         assert q.shape[1] == 2
@@ -539,19 +534,39 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(monkeypatch
         calls.append("recover_verify")
         # RecoverSSM verification records compact updates without mutating the
         # persistent checkpoint. The accepted updates are committed later.
+        assert beta.stride(1) == (projection.stride(1) if spec_only else beta.shape[-1])
+        if spec_only:
+            assert kwargs["out"].data_ptr() == out.data_ptr()
+            return kwargs["out"].copy_(q * 2)
+        assert kwargs["out"] is None
         return q * 2
 
-    monkeypatch.setattr(model_kda, "kda_recoverssm_verify", verify)
+    fused = Mock(return_value=False)
+    if recover:
+        layer.kda_verify = SimpleNamespace(try_fused=fused, verify=verify)
     monkeypatch.setattr(model_kda, "chunk_kda", prefill)
     # Distinguish tokens, channels and Q/K/V so swaps and partial writes fail.
     query = torch.arange(1, tokens + 1, dtype=torch.bfloat16)[:, None]
     query = query + torch.arange(128, dtype=torch.bfloat16)[None, :] / 128
     qkv = torch.cat((query, query + 8, query + 16), dim=-1)
     out = torch.full((1, tokens + 1, 1, 128), float("nan"), dtype=torch.bfloat16)
-    layer._forward_core(qkv, torch.zeros(1, tokens, 1, 128), torch.zeros(1, tokens, 1), out)
+    projection = torch.zeros(1, tokens, qkv.shape[1] + 1 + 2 * 128, dtype=qkv.dtype)
+    beta = projection[..., qkv.shape[1] : qkv.shape[1] + 1]
+    gate = torch.zeros(tokens, 1, 128)
+    inputs = (qkv, torch.zeros(1, tokens, 1, 128), beta, out, gate)
+    if recover and spec_only:
+        fused.return_value = True
+        assert layer._forward_core(*inputs) is None
+        assert events == [("load", "layer"), "save"] and not conv_calls
+        events.clear()
+        fused.reset_mock()
+        fused.return_value = False
+    raw = layer._forward_core(*inputs)
+    assert raw is out
     expected = query * 3
     recurrent_tokens = 2 if speculative else 1
     expected[:recurrent_tokens] = query[:recurrent_tokens] * 2
+    assert fused.call_count == int(recover and spec_only)
     torch.testing.assert_close(out[:, :tokens], expected[None, :, None, :], rtol=0, atol=0)
     # Rows outside the scheduled token groups are left untouched.
     assert torch.isnan(out[:, tokens:]).all()
@@ -605,7 +620,7 @@ def test_profile_does_not_touch_the_connector(monkeypatch, metadata):
     monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", unexpected)
     monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", unexpected)
     output = torch.ones(1)
-    layer._forward_core(None, None, None, output)
+    assert layer._forward_core(None, None, None, output) is output
     assert output.item() == 0
 
 
@@ -667,7 +682,8 @@ def test_plain_decode_writes_padded_destination_directly(monkeypatch, empty):
 
     monkeypatch.setattr(model_kda, "recurrent_kda", recurrent)
     qkv = torch.arange(4 * 384, dtype=torch.float32).reshape(4, 384)
-    layer._forward_core(qkv, torch.zeros(1, 4, 1, 128), torch.zeros(1, 4, 1), target)
+    raw = layer._forward_core(qkv, torch.zeros(1, 4, 1, 128), torch.zeros(1, 4, 1), target)
+    assert raw is target
     assert events == (["load", "save"] if empty else ["load", "state_write", "save"])
     if empty:
         assert calls == []

@@ -11,6 +11,7 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import divide, get_pcp_group
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
@@ -39,6 +40,7 @@ from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjecti
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
+from vllm_ascend.ops import kda_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
     HeadParallelMergedColumnLinear,
@@ -49,8 +51,6 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
-from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
-from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
 if TYPE_CHECKING:
     from vllm.models.glm5next.common.kda import _Glm5NextMergedColumnParallelLinear
@@ -213,6 +213,7 @@ def _fused_qkv_conv1d(
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
+    binds_materialized_kv_cache = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
 
@@ -221,6 +222,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
+    recoverssm_records: "AscendKDARecords | None" = None
+    kda_verify: kda_recoverssm.Verify | None = None
 
     def get_state_dtype(
         self,
@@ -247,21 +250,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             conv_kernel_size=self.conv_size,
             num_spec=self.num_spec,
         )
-
-    def _init_chunked_verify_workspace(self, max_num_seqs: int) -> KDAChunkedVerifyWorkspace | None:
-        if self.pcp_size != 1:
-            return None
-        if not get_current_hardware_profile().supports(HardwareCapability.KDA_CHUNKED_VERIFY):
-            return None
-        if self.get_state_dtype()[1] != torch.bfloat16:
-            return None
-
-        workspace = KDAChunkedVerifyWorkspace.for_worker(
-            max_num_seqs, self.local_num_heads, self.A_log.device, window=self.num_spec + 1
-        )
-        if workspace is not None:
-            logger.info_once("Enabled KDA RecoverSSM chunked verification for MTP%d.", self.num_spec)
-        return workspace
 
     def __init__(
         self,
@@ -362,25 +350,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         self.A_log = nn.Parameter(torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32))
         set_weight_attrs(self.A_log, {"weight_loader": self._a_log_weight_loader})
-        self.recoverssm_records: AscendKDARecords | None = None
         if self.use_recoverssm:
-            # Importing Kimi's package can load FLA and initialize an NPU.
-            # Defer it until the worker has selected its device.
-            from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords as KDARecords
-
-            max_num_seqs = vllm_config.scheduler_config.max_num_seqs
-            chunked_workspace = self._init_chunked_verify_workspace(max_num_seqs)
-            # Preserve decay and normalized-key precision across both verify paths.
-            self.recoverssm_records = KDARecords.allocate(
-                max_num_seqs,
-                self.local_num_heads,
-                self.num_spec + 1,
-                self.head_dim,
-                vllm_config.model_config.dtype,
-                self.A_log.device,
-                verify_dtype=torch.float32,
-                chunked_workspace=chunked_workspace,
-            )
+            self.recoverssm_records, self.kda_verify = kda_recoverssm.prepare_verify(vllm_config, self)
 
         self.g_b_proj = column_linear(
             self.head_dim,
@@ -422,6 +393,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
+    def bind_kv_cache(self, kv_cache) -> None:
+        if isinstance(kv_cache, torch.Tensor):
+            super().bind_kv_cache(kv_cache)
+        else:
+            self.kv_cache = kv_cache
+        self._bind_verify()
+
+    def _cache_views(self):
+        history, state = self.kv_cache
+        return (history.transpose(-1, -2) if self._conv_state_dim_first else history), state
+
+    def _bind_verify(self, *, refit=False):
+        if self.kda_verify is not None:
+            cache = self._cache_views() if getattr(self, "kv_cache", None) else None
+            self.kda_verify.bind(self, cache, self._merged_conv_weight, refit=refit)
+
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
         """Refresh the q|k|v convolution after initial loading and weight refits.
@@ -442,6 +429,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+        self._bind_verify(refit=True)
 
     def _dt_bias_weight_loader(self, param, loaded_weight):
         load_head_shard(param, loaded_weight, self.tp_rank)
@@ -485,9 +473,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             device=hidden_states.device,
         )
 
-        self._forward_core(qkv, g1, beta, core_attn_out)
-
-        output = self.o_norm(core_attn_out, g2)
+        # A piecewise replay can switch between prefill and decode. Keep the
+        # norm in the captured segment when the core is an eager break.
+        output_gate = g2
+        if self._needs_output_buffer and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            output_gate = None
+        raw = self._forward_core(qkv, g1, beta, core_attn_out, output_gate)
+        output = core_attn_out if raw is None else self.o_norm(raw, g2)
         output = output.reshape(output.size(1), -1)
         return self.o_proj(output)[0]
 
@@ -575,15 +567,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
 
         # The inner break executes inline while the outer break has paused capture.
-        self._forward_core(
-            qkv_proj_states=qkv,
-            g1=g1,
-            beta=beta,
-            core_attn_out=core_attn_out,
-        )
+        raw = self._forward_core(qkv, g1, beta, core_attn_out, g2)
         return self._output_projection(
-            core_attn_out,
-            g2,
+            core_attn_out if raw is None else raw,
+            None if raw is None else g2,
             local_num_tokens=hidden_states.size(0),
             output_buffer=output_buffer,
             pcp_context=pcp_context,
@@ -592,12 +579,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _output_projection(
         self,
         core_attn_out: torch.Tensor,
-        g2: torch.Tensor,
+        g2: torch.Tensor | None,
         local_num_tokens: int,
         output_buffer: torch.Tensor | None,
         pcp_context=None,
     ) -> torch.Tensor | None:
-        """Normalize and project in request order or directly into rank-local output rows."""
+        """A fused result needs no gate but still needs the PCP row mapping before ReduceScatter."""
         indices: torch.Tensor | slice | None = None
         if pcp_context is not None:
             if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
@@ -609,7 +596,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ):
                 indices = pcp_context.padded_gather_idx
         if (
-            indices is not None
+            g2 is not None
+            and indices is not None
             and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
             and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
             and getattr(self.o_norm, "supports_token_indices", False)
@@ -617,7 +605,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
             # Indexed RMSNorm already produced the rows in scatter order.
             indices = slice(None)
-        else:
+        elif g2 is not None:
             core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.squeeze(0).flatten(1)
         if indices is not None:
@@ -647,20 +635,22 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        output_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Return raw attention, or None if fused Verify wrote normalized output to core_attn_out."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
         if attn_metadata_raw is None:
             core_attn_out.zero_()
-            return
+            return core_attn_out
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
             core_attn_out.zero_()
-            return
+            return core_attn_out
         from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
@@ -683,11 +673,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
-        conv_state, recurrent_state = self.kv_cache
-        # AscendC consumes [cache, state_len, dim]. Preserve the original storage.
-        # Layout is process-global and resolved once at init (see __init__).
-        if self._conv_state_dim_first:
-            conv_state = conv_state.transpose(-1, -2)
+        conv_state, recurrent_state = self._cache_views()
 
         # One merged short-conv over q|k|v instead of three separate calls. The
         # 1D conv is independent per channel, so concatenating q/k/v along the
@@ -702,34 +688,40 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # are one-per-request. Mirrors olmo_gdn_linear_attn.py. Projections are
         # [n, *] (token dim 0); g1/beta are [1, n, h, d] (token dim 1).
         if use_spec:
-            # In a pure spec-verify step (no non-spec tokens) the metadata
-            # builder sets spec_token_indx = arange(num_actual_tokens), making
-            # the index_select calls below identity copies. Skip them on this
-            # steady-state decode hot path. The outputs alias the inputs here;
-            # the downstream conv/recurrent kernels read them without mutating
-            # in place, so the aliasing is safe.
-            if non_spec_token_indx is None or non_spec_token_indx.numel() == 0:
-                qkv_spec = qkv_proj_states
-                g1_spec = g1
-                beta_spec = beta
-            else:
+            assert spec_state_indices_tensor is not None
+            assert num_accepted_tokens is not None
+            verifier = self.kda_verify
+            if non_spec_token_indx is not None and non_spec_token_indx.numel() > 0:
                 qkv_spec = qkv_proj_states.index_select(0, spec_token_indx)
                 g1_spec = g1.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)
-            if non_spec_token_indx is not None and non_spec_token_indx.numel() > 0:
                 qkv_ns = qkv_proj_states.index_select(0, non_spec_token_indx)
                 g1_ns = g1.index_select(1, non_spec_token_indx)
                 beta_ns = beta.index_select(1, non_spec_token_indx)
             else:
+                # Commit already compacted the accepted history. Fixed and adaptive
+                # verification use the same device offsets, including empty rows.
+                if (
+                    output_gate is not None
+                    and verifier is not None
+                    and verifier.try_fused(
+                        qkv_proj_states,
+                        g1,
+                        beta,
+                        output_gate[:num_actual_tokens],
+                        conv_state,
+                        recurrent_state,
+                        self.recoverssm_records,
+                        spec_query_start_loc,
+                        spec_state_indices_tensor[:, 0],
+                        core_attn_out[:, :num_actual_tokens],
+                    )
+                ):
+                    maybe_save_kv_layer_to_connector(self.prefix, [])
+                    return None
+                qkv_spec, g1_spec, beta_spec = qkv_proj_states, g1, beta
                 qkv_ns = g1_ns = beta_ns = None
-        else:
-            qkv_spec = g1_spec = beta_spec = None
-            qkv_ns, g1_ns, beta_ns = qkv_proj_states, g1, beta
 
-        # --- causal conv1d: spec (draft-verify) path ---
-        if use_spec:
-            assert spec_state_indices_tensor is not None
-            assert num_accepted_tokens is not None
             spec_meta = attn_metadata_narrowed.spec_decode_metadata
             conv_meta = spec_meta.spec_causal_conv1d
             qkv_spec = causal_conv1d(
@@ -745,6 +737,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 max_query_len=self.num_spec + 1,
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
+
+        else:
+            qkv_ns, g1_ns, beta_ns = qkv_proj_states, g1, beta
 
         # --- causal conv1d: non-spec path (prefill or plain decode) ---
         q_ns = k_ns = v_ns = None
@@ -785,29 +780,27 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Prefill copies its output and speculative dispatch scatters both token
         # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
-            if self.use_recoverssm:
+            verify_out = None
+            if verifier is not None:
                 records = self.recoverssm_records
                 assert records is not None
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
-                spec_output = kda_recoverssm_verify(
+                verify_out = core_attn_out[:, : v_spec.shape[0]] if q_ns is None else None
+                spec_output = verifier.verify(
                     rearrange(q_spec),
                     rearrange(k_spec),
                     rearrange(v_spec),
                     g1_spec,
                     beta_spec,
-                    self.A_log.reshape(-1),
+                    self.A_log,
                     self.dt_bias,
                     lower_bound,
                     recurrent_state,
-                    records.correction,
-                    records.key_gate,
+                    records,
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
-                    self.num_spec + 1,
-                    decay_cache=records.decay_cache,
-                    normalized_key_cache=records.normalized_key_cache,
-                    chunked_workspace=records.chunked_workspace,
+                    out=verify_out,
                 )
             else:
                 spec_output = recurrent_kda(
@@ -825,14 +818,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     num_accepted_tokens,
                     use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
-            if spec_token_indx is None:
-                core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
-            else:
-                core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
+            if spec_output is not verify_out:
+                if spec_token_indx is None:
+                    core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
+                else:
+                    core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return core_attn_out
         q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
         metadata = attn_metadata_narrowed
         decode_tokens = metadata.num_decode_tokens if metadata.num_prefills > 0 else q_ns.shape[1]
@@ -871,9 +865,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         assert output is not None
         if direct_output:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return core_attn_out
         if use_spec:
             core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        return core_attn_out
