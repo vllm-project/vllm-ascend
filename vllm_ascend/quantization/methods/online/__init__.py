@@ -24,7 +24,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 
 from vllm_ascend.quantization.method_adapters import AscendOnlineFusedMoEMethod, AscendOnlineLinearMethod
 
-from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
+from .int8 import (
+    AscendInt8PerChannelOnlineLinearMethod,
+    AscendInt8PerChannelOnlineMoEMethod,
+    AscendOnlineW8A16LinearMethod,
+)
 
 # Only an omitted activation selects the default. Explicit null is a distinct key.
 DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey] = {kInt8StaticChannelSym: kInt8DynamicTokenSym}
@@ -34,5 +38,9 @@ ONLINE_METHODS: dict[tuple[QuantKey, QuantKey | None], _MethodPair] = {
     (kInt8StaticChannelSym, kInt8DynamicTokenSym): (
         AscendInt8PerChannelOnlineLinearMethod,
         AscendInt8PerChannelOnlineMoEMethod,
+    ),
+    (kInt8StaticChannelSym, None): (
+        AscendOnlineW8A16LinearMethod,
+        None,
     ),
 }

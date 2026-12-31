@@ -151,11 +151,16 @@ vllm serve /path/to/Qwen3-30B-A3B --quantization online \
     --quantization-config '{"linear":"int8_per_channel_static","moe":"int8_per_channel_static"}'
 ```
 
-To select only Linear layers, use `--quantization online` and set only `linear`. Use `moe` alone for routed experts. Leave the activation field unset for dynamic per-token INT8. Weight-only quantization and explicit `"activation": null` are unsupported. Avoid the `int8_per_channel_weight_only` shorthand, which some vLLM versions normalize to W8A8.
+To select only Linear layers, use `--quantization online` and set only `linear`. Use `moe` alone for routed experts. Leave the activation field unset for dynamic per-token INT8 (W8A8). For dense Linear layers, setting explicit `"activation": null` selects weight-only INT8 (`W8A16` with NZ weight layout via `npu_weight_quant_batchmatmul`), keeping activations in BF16; routed experts (`moe`) do not support `"activation": null`. Avoid the `int8_per_channel_weight_only` shorthand, which some vLLM versions normalize to W8A8.
 
 ```bash
+# W8A8 dynamic online quantization for dense Linear layers
 vllm serve /path/to/Qwen3-8B --quantization online \
     --quantization-config '{"linear":"int8_per_channel_static"}'
+
+# W8A16 weight-only online quantization (NZ) for dense Linear layers
+vllm serve /path/to/Qwen3-8B --quantization online \
+    --quantization-config '{"linear":{"weight":"int8_per_channel_static","activation":null}}'
 ```
 
 Use `ignore` to skip layers or `targets` to select individual projections. Explicit `targets` replace the shorthand's defaults. Use a weight specification inside `targets` and reserve `int8_per_channel` for the top-level `--quantization` option. All shards of a fused layer must use the same recipe. MLA/SFA consumes `kv_b_proj` in floating point. Broad recipes skip it and explicit requests to quantize it are rejected. The following example selects only the routed experts.
