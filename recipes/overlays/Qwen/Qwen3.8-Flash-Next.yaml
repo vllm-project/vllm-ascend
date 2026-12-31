@@ -1,6 +1,6 @@
 # Overlay for Qwen/Qwen3.8-Flash-Next on Huawei Ascend.
 # Aligned with docs/source/tutorials/models/Qwen3.8-Flash-Next.md (v0.35.0rc1 / main):
-# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (two-node 1P1D TP4xPP2 + TP2xDP4)
+# - A2 (ascend_910b): Eco-Tech/Qwen3.8-Flash-Next-w4a8 (two-node 1P1D TP2xPP4 + TP2xDP4)
 # - A3 (ascend_910c): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8 default (colocated TP8, single-host 1P1D TP2xPP4 + TP2xDP4)
 # - 950DT (ascend_950dt): Eco-Tech/Qwen3.8-Flash-Next-w4a8c8-mxfp default (colocated TP4, single-host 1P1D TP2xDP2 + TP2xDP2)
 meta:
@@ -321,8 +321,9 @@ presets:
       - ascend_w4a8
     workload: Prefill/decode disaggregation, 141312 context, MTP
     default: true
+    router_port: 30000
     description: >-
-      Prefill: 1 host, topo TP4 × PP2; Decode: 1 host, topo TP2 × DP4. 910B hosts (64GB × 8 NPUs each); qwen3_5_mtp
+      Prefill: 1 host, topo TP2 × PP4; Decode: 1 host, topo TP2 × DP4. 910B hosts (64GB × 8 NPUs each); qwen3_5_mtp
       speculative decoding with 3 draft tokens.
     select:
       pd_router: ascend
@@ -339,9 +340,11 @@ presets:
       prefill:
         nodes: 1
         parallelism: tep
-        tp: 4
-        pp: 2
+        tp: 2
+        pp: 4
         args:
+          - '--data-parallel-size'
+          - '1'
           - '--engram-config'
           - '{"cpu_offload":true,"dp_shared_memory":false}'
           - '--enforce-eager'
@@ -360,8 +363,8 @@ presets:
             kv_connector_extra_config:
               prefill:
                 dp_size: 1
-                tp_size: 4
-                pp_size: 2
+                tp_size: 2
+                pp_size: 4
               decode:
                 dp_size: 4
                 tp_size: 2
@@ -378,7 +381,7 @@ presets:
           - '--compilation-config'
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - '--additional-config'
-          - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+          - '{"enable_flashcomm1":true,"enable_cpu_binding":true,"enable_shared_expert_dp":true,"multistream_overlap_shared_expert":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"fuse_norm_quant":false,"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
         json_args:
           --speculative-config:
             enforce_eager: false
@@ -390,8 +393,8 @@ presets:
             kv_connector_extra_config:
               prefill:
                 dp_size: 1
-                tp_size: 4
-                pp_size: 2
+                tp_size: 2
+                pp_size: 4
               decode:
                 dp_size: 4
                 tp_size: 2
@@ -408,7 +411,7 @@ presets:
 
       ## Config rationale
 
-      Prefill: 1 host, topo TP4 × PP2; Decode: 1 host, topo TP2. `--max-model-len` is 141312. `--speculative-config` runs `qwen3_5_mtp` with 3 draft tokens.
+      Prefill: 1 host, topo TP2 × PP4; Decode: 1 host, topo TP2. `--max-model-len` is 141312. `--speculative-config` runs `qwen3_5_mtp` with 3 draft tokens.
 
   a3_single_node:
     label: 1 node Colocated 140K
@@ -865,7 +868,7 @@ notes:
       hardware: [ascend_910b, ascend_910c, ascend_950dt]
       variants: [ascend_w4a8, ascend_w4a8c8, ascend_a5_w4a8c8_mxfp]
     body: |-
-      `enable_static_kernel` is set to `false` by default to shorten cold-start compilation time. To further improve decode performance in long-running deployments, set `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` on single-node services or on the PD Decode role (expect longer initial graph capture and static-kernel compilation).
+      The two-node A2 PD Decode role sets `"enable_static_kernel": true` under `ascend_compilation_config` in `--additional-config` for higher decode performance (expect longer initial graph capture and static-kernel compilation). The single-node and other presets set `enable_static_kernel` to `false` by default to shorten cold-start compilation time; to further improve decode performance in long-running deployments, set `"enable_static_kernel": true` on single-node services or on the PD Decode role.
 hardware_notes:
   ascend_910b:
     title: Atlas A2 setup (nightly-main and 128g shm)
@@ -913,11 +916,12 @@ guide_sections:
       port `28087`.
     - **Atlas A2 (`ascend_910b`, default `W4A8`)**: `Eco-Tech/Qwen3.8-Flash-Next-w4a8` on
       `quay.io/ascend/vllm-ascend:nightly-main` (`--shm-size=128g`), supporting
-      two-node 1P1D (`TP4 x PP2` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
+      two-node 1P1D (`TP2 x PP4` Prefill on node 1 + `TP2 x DP4` Decode on node 2).
 
-    `enable_static_kernel` is set to `false` across all presets by default to avoid multi-hour
-    cold-start compilation; enable `"enable_static_kernel": true` on Decode or single-node services
-    when tuning steady-state decode throughput.
+    The two-node A2 PD Decode role sets `"enable_static_kernel": true` under `ascend_compilation_config`
+    in `--additional-config`. The single-node and other presets set `enable_static_kernel` to `false`
+    by default to avoid multi-hour cold-start compilation; enable `"enable_static_kernel": true`
+    on single-node services or on the PD Decode role when tuning steady-state decode throughput.
 
     #### Two-node A2 1P1D prerequisites and placeholders
 
