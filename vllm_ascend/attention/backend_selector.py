@@ -374,10 +374,11 @@ def _uses_qwen_fa3(config: VllmConfig) -> bool:
         return False
     # DFlash keeps the target model config while loading the draft.
     spec = config.speculative_config
+    draft_architectures = {"DFlash2DraftModel", "LiLiCorrDraftModel"}
     return (
         backends.model_tag in ("backbone", "dflash_head")
         and spec.method == "dflash"
-        and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+        and bool(draft_architectures.intersection(spec.draft_model_config.architectures or ()))
     )
 
 

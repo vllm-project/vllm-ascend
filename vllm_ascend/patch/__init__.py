@@ -305,31 +305,17 @@
 #    Future Plan:
 #       Remove this patch once upstream supports 310P-aligned mamba block sizing.
 #
-# ** 13. File: platform/patch_mamba_manager.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.core.single_type_kv_cache_manager.MambaManager`
-#    Why:
-#       1. Upstream MambaManager#get_num_blocks_to_allocate give the
-#          wrong number of blocks when an external cache hit occurred
-#    How:
-#       1. Override the get_num_blocks_to_allocate method to fix the number of blocks
-#          when hitting the external cache and loading synchronously
-#    Related PR (if no, explain why):
-#       1. https://github.com/vllm-project/vllm/pull/46892
-#    Future Plan:
-#       1. Remove this patch once upstream accept 46892 pr or fixed the bug by other pr.
-#
 # ** 18. File: platform/patch_speculative_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.speculative.SpeculativeConfig.hf_config_override`
 #    Why:
 #       Upstream vLLM remaps most MTP/DSpark draft model_types/architectures
 #       natively (including MiniMax DSpark subfolder discovery and architecture
-#       preservation in vllm#64111). The remaining Ascend deltas are legacy
-#       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
-#       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
-#       with checkpoint layer numbers instead of expanded loop slots.
+#       preservation in vllm#64111, and Qwen3 DSpark remapping). The remaining
+#       Ascend deltas are legacy checkpoint normalizations upstream does not
+#       cover (Kimi K2.5 DFlash YaRN amplitude and the VL glm5_next_text
+#       wrapper). GLM Loop also needs a text-only draft with checkpoint layer
+#       numbers instead of expanded loop slots.
 #    How：
 #       Build the GLM Loop draft from the text config before architecture
 #       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
@@ -662,6 +648,7 @@
 #   1. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3Model.precompute_and_store_context_kv`
 #   2. `vllm.model_executor.models.lilicorr.DFlash2Qwen3DecoderLayer`
 #   3. `vllm.model_executor.models.qwen3_dflash.DFlashQwen3ForCausalLM._read_mask_embedding`
+#   4. `vllm.model_executor.models.lilicorr.LiLiCorrHead`
 #    Why:
 #       The function directly calls the ops.rms_norm and ops.rotary_imbedding operators,
 #       but NPU does not have a corresponding implementation.
@@ -671,6 +658,7 @@
 #       import, so a subclass factory alone cannot select the Ascend layer.
 #       ModelScope raises NotExistError when optional mask_embedding.pt is absent,
 #       instead of returning None as the upstream helper expects.
+#       Ascend SDPA can specialize a batch dimension marked dynamic by LiLiCorrHead.
 #    How：
 #       Replace ops.* with the internal implementation of vllm-ascend.
 #       Consume returned RoPE keys for both in-place and out-of-place NPU backends,
@@ -681,12 +669,14 @@
 #       it adds no tensor operations or synchronization to inference.
 #       Treat only ModelScope's missing mask_embedding.pt error as an absent
 #       override; preserve errors for malformed data and other missing files.
+#       Skip Dynamo compilation for LiLiCorrHead so ACL Graph captures its original ops.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/57934
 #    Future Plan:
 #       Remove this patch when vllm-ascend supports pattern matching for ops.*.
 #       Remove the LiLiCorr binding when upstream exposes a platform decoder factory.
 #       Remove the mask file wrapper when vLLM handles ModelScope's absence error.
+#       Remove the compile bypass when Ascend SDPA supports the head's dynamic batch.
 #
 # ** 16. File: worker/patch_spec_decode_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -728,19 +718,7 @@
 # ** 17. File: worker/patch_qwen3vl.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.model_executor.models.qwen3_vl.Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`
-#   2. `vllm.model_executor.models.qwen3_vl_moe.Qwen3MoeLLMForCausalLM.start_layer`,
-#      `vllm.model_executor.models.qwen3_vl_moe.Qwen3MoeLLMForCausalLM.end_layer`
-#    Why:
-#       Qwen3-VL-MoE checks the language-model pipeline boundary on non-first
-#       PP ranks, but Qwen3MoeLLMForCausalLM keeps start_layer/end_layer only
-#       on the inner model object.
-#    How:
-#       Expose start_layer/end_layer properties on Qwen3MoeLLMForCausalLM and
-#       forward them to the inner model.
-#    Future Plan:
-#       Remove this patch when upstream vLLM exposes these PP layer boundaries
-#       on the Qwen3-VL-MoE language-model wrapper.
-#   3. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
+#   2. `vllm.model_executor.models.qwen3.Qwen3Attention.forward` and
 #      `vllm.model_executor.models.qwen3_moe.Qwen3MoeAttention.forward`
 #    Why:
 #       support triton_split_qkv_rmsnorm_mrope fused kernel for Qwen3Attention and Qwen3MoeAttention.
@@ -1268,68 +1246,6 @@
 #       for regular and online-quantized loading, migrate parameter producers
 #       to it and remove this guard. Verify preserved bytes and owner/follower
 #       initialization, including when dummy_weight_value is also set.
-#
-# ** File: platform/patch_qwen4_config.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.transformers_utils.config._CONFIG_REGISTRY` (`"qwen4_moe"`)
-#   2. `vllm.model_executor.models.config.MODELS_CONFIG_MAP` (`"Qwen4MoeForConditionalGeneration"`)
-#   3. `vllm.config.engram._NGRAM_LAYER_FIELDS` (`"Qwen4MoeForConditionalGeneration"`)
-#   4. `TokenizerRegistry`, `RENDERER_REGISTRY`, `ReasoningParserManager`,
-#      `ToolParserManager` (`"qwen4"`)
-#    Why:
-#       Released Qwen4 MoE checkpoints use `qwen4_moe` config types,
-#       `Qwen4MoeForConditionalGeneration`, and native Qwen4 chat/parser rules
-#       while the paired vLLM revisions predate upstream PR #71659.
-#    How:
-#       Apply narrow compatibility registrations via `setdefault` / existence
-#       checks without overriding upstream entries: normalize `qwen4_moe` to
-#       `Qwen4ExpConfig`, register a `Qwen4MoeForConditionalGeneration` verifier
-#       that reuses the Qwen4Exp verifier and defaults `tokenizer_mode="auto"`
-#       to `"qwen4"` during ModelConfig construction, register `ple_layer_ids`
-#       in `_NGRAM_LAYER_FIELDS`, and lazily
-#       register the `"qwen4"` frontend components from `patch_qwen4_renderer.py`
-#       and `patch_qwen4_parser.py`.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       After all supported vLLM versions include PR #71659, verify each native
-#       coverage item and remove `patch_qwen4_config.py` while retaining Ascend
-#       model binding validation.
-#
-# ** File: platform/patch_qwen4_renderer.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `Qwen4Renderer` (lazily registered under `RENDERER_REGISTRY["qwen4"]`)
-#   2. `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
-#    Why:
-#       Paired vLLM revisions predate upstream PR #71659 and lack both the native
-#       Qwen4 chat renderer and the `validate_request_chat_template_kwargs` hook.
-#    How:
-#       Backport `Qwen4Renderer` from vLLM PR #71659. When the base renderer does
-#       not provide `validate_request_chat_template_kwargs`, wrap
-#       `OnlineRenderer.preprocess_chat` and `PoolingIOProcessor._validate_chat_template`
-#       to reject server-owned tokenizer kwargs on Qwen4 requests before server
-#       defaults are merged.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       Remove `patch_qwen4_renderer.py` once all supported vLLM versions include
-#       PR #71659 natively.
-#
-# ** File: platform/patch_qwen4_parser.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `Qwen4Parser`, `Qwen4ParserReasoningAdapter`, `Qwen4EngineToolParser`
-#      (lazily registered under `ReasoningParserManager` / `ToolParserManager` `"qwen4"`)
-#    Why:
-#       Paired vLLM revisions predate upstream PR #71659 and lack Qwen4's native
-#       thinking-toggle and `<tool_call>`-gated parser rules.
-#    How:
-#       Backport `qwen4_config`, `Qwen4Parser`, and its reasoning/tool adapters
-#       from vLLM PR #71659.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/71659
-#    Future Plan:
-#       Remove `patch_qwen4_parser.py` once all supported vLLM versions include
-#       PR #71659 natively.
 #
 # ** File: platform/patch_deepseek_v41_encoding.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

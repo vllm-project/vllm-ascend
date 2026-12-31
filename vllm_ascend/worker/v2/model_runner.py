@@ -1622,7 +1622,11 @@ class NPUModelRunner(GPUModelRunner):
                     and spec is not None
                     and spec.method == "dflash"
                     and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and bool(
+                        {"DFlash2DraftModel", "LiLiCorrDraftModel"}.intersection(
+                            spec.draft_model_config.architectures or ()
+                        )
+                    )
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )
