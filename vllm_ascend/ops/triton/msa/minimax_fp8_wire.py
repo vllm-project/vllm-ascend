@@ -16,7 +16,6 @@ def _pack_fp8_wire_kernel(
     Plan,
     K_STRIDE: tl.constexpr,
     V_STRIDE: tl.constexpr,
-    SLOTS: tl.constexpr,
     TILE: tl.constexpr,
 ):
     program = tl.program_id(0)
@@ -36,7 +35,8 @@ def _pack_fp8_wire_kernel(
     codes, scales = _fp4_codes(x.reshape(TILE * 8, 16))
     low, high = tl.split(codes.reshape(TILE * 64, 2))
     payload = (low | (high << 4)).to(tl.uint8)
-    target = dst + plane * SLOTS
+    # Each destination slot contains its K page followed by its V page.
+    target = dst * 2 + plane
     tl.store(
         Codes + target * 10240 + row[:, None] * 64 + tl.arange(0, 64)[None, :], payload.reshape(TILE, 64), keep[:, None]
     )
@@ -56,8 +56,10 @@ def pack_wire(k, v, dst, plan):
         or tuple(k.shape[1:]) != (128, 1, 128)
     ):
         raise ValueError("MiniMax wire packing requires native E4M3 D128 KV")
-    if not k[0].is_contiguous() or not v[0].is_contiguous() or dst.dtype != torch.uint8 or not dst.is_contiguous():
-        raise ValueError("Expected dense KV rows and a contiguous C4 wire buffer")
+    if not k[0].is_contiguous() or not v[0].is_contiguous():
+        raise ValueError("Expected dense KV rows")
+    if dst.dtype != torch.uint8 or dst.shape[1:] != (2, 128, 1, 80) or not dst.is_contiguous():
+        raise ValueError("Expected a contiguous uint8 C4 wire buffer with shape [slots, 2, 128, 1, 80]")
     if not plan.shape[0]:
         return
     _pack_fp8_wire_kernel[(4 * plan.shape[0],)](
@@ -68,7 +70,6 @@ def pack_wire(k, v, dst, plan):
         plan,
         k.stride(0),
         v.stride(0),
-        dst.shape[1],
         64,
         enable_fp_fusion=False,
     )

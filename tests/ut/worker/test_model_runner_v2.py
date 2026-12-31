@@ -1593,7 +1593,8 @@ def test_init_selects_prefetch_offloader(enforce_eager, offload_backend, use_asc
     @contextmanager
     def cuda_wrapper():
         # Model the CUDA-to-NPU stream mapping only for the duration of the wrapper.
-        with patch.object(torch.cuda, "Stream", return_value=copy_stream):
+        stream_target = torch.cuda if vllm_version_is("0.36.0") else torch
+        with patch.object(stream_target, "Stream", return_value=copy_stream):
             yield
 
     def parent_init(self, config, device):

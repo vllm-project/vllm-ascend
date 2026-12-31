@@ -726,7 +726,10 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
-        worker._incomplete_weight_updates = set()
+        if vllm_version_is("0.36.0"):
+            worker._incomplete_weight_updates = set()
+        else:
+            worker._weight_update_states = {}
         worker._kv_cache_reclaimable = False
         worker._weight_update_kv_cache_loan = ExitStack()
         worker.use_v2_model_runner = True

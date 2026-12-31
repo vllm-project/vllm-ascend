@@ -369,20 +369,15 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
         dtype=torch.int64,
         device="npu",
     )
-    comp_slots_list, k_work_list, next_c = [], [], 0
-    for r, (s, e) in enumerate(zip(req_starts[:-1], req_starts[1:])):
-        w = 0
+    comp_slots_list, next_c = [], 0
+    for s, e in zip(req_starts[:-1], req_starts[1:]):
         for tok in range(s, e):
             if (lpos_cpu[tok] + 1) % ratio == 0:
                 comp_slots_list.append(next_c)
-                k_work_list.append([r, w])
-                next_c, w = next_c + 1, w + 1
+                next_c += 1
             else:
                 comp_slots_list.append(-1)
-        if w == 0:
-            k_work_list.append([r, 0])
     compressed_slots = torch.tensor(comp_slots_list, dtype=torch.int64, device="npu")
-    k_work_meta = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
 
     raw_ref = torch.randn(2, state_sz, 1, idim, generator=gen, dtype=torch.bfloat16).npu()
     rope_ref = torch.randint(0, 64, (2, state_sz, 1, 3), generator=gen, dtype=torch.int64).npu()
@@ -448,7 +443,7 @@ def test_qsa_c8_indexer_prepare_matches_unfused_chain(tiled: bool) -> None:
         query_start_loc=query_start_loc,
         logical_positions=logical_pos,
         compressed_slots=compressed_slots,
-        k_work_metadata=k_work_meta,
+        token_to_req=token_to_req,
         compressed_cache=comp_act,
         num_live_tokens=live_rows,
         index_num_q_heads=niq,
@@ -501,21 +496,16 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
         dtype=torch.int64,
         device="npu",
     )
-    comp_slots_list, k_work_list, next_cslot = [], [], 0
+    comp_slots_list, next_cslot = [], 0
     for r, (s, e) in enumerate(zip(req_starts[:-1], req_starts[1:])):
-        w_idx = 0
         for tok in range(s, e):
             lp = h + tok if r == 0 else tok - n
             if (lp + 1) % ratio == 0:
                 comp_slots_list.append(next_cslot)
-                k_work_list.append([r, w_idx])
-                next_cslot, w_idx = next_cslot + 1, w_idx + 1
+                next_cslot += 1
             else:
                 comp_slots_list.append(-1)
-        if w_idx == 0:
-            k_work_list.append([r, 0])
     compressed_slots = torch.tensor(comp_slots_list, dtype=torch.int64, device="npu")
-    k_work_metadata = torch.tensor(k_work_list, dtype=torch.int32, device="npu")
 
     raw_ref = torch.randn(2, state_size, 1, idx_dim, generator=gen, dtype=torch.bfloat16).npu()
     rope_ref = torch.randint(0, 64, (2, state_size, 1, 3), generator=gen, dtype=torch.int64).npu()
@@ -579,7 +569,7 @@ def test_mxfp8_indexer_prepare_and_state_commit(n: int, h: int) -> None:
         query_start_loc=query_start_loc,
         logical_positions=logical_pos,
         compressed_slots=compressed_slots,
-        k_work_metadata=k_work_metadata,
+        token_to_req=token_to_req,
         compressed_cache=comp_act,
         num_live_tokens=live_rows,
         index_num_q_heads=idx_q_heads,
