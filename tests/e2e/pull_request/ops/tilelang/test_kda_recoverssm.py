@@ -368,6 +368,8 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
 
     for widths, prefix in ((lengths, accepted), ((1,), (1,))):
         replay = len(widths) > 1
+        untouched = [0] if align and replay else [0, capacity]
+        untouched_before = checkpoint.cpu()[untouched]
         offsets = list(accumulate(widths, initial=0))
         pages = [*range(capacity - 1, 0, -1), 0] if replay else [1]
         tokens = capacity * window if replay else 1
@@ -429,7 +431,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
         assert torch.equal(conv[:, :3].cpu(), history[:, :3])
         assert torch.equal(conv.cpu()[0], history[0])
         assert torch.equal(conv.cpu()[capacity, 3:], history[capacity, 3:])
-        assert torch.equal(checkpoint.cpu()[[0, capacity]], state[[0, capacity]])
+        assert torch.equal(checkpoint.cpu()[untouched], untouched_before)
 
     split_inputs = qkv.to(device).view(1, 1, 3 * heads, dim).chunk(3, dim=2)
     inputs = (*split_inputs, g, beta_npu[None], layer.A_log, layer.dt_bias, layer.kda_lower_bound, checkpoint)
