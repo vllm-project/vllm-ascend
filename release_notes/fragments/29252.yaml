@@ -1,0 +1,8 @@
+pr: 29252
+entries:
+  - category: performance
+    text: >-
+      Mistral Large 4 redistributes eligible prefill queries across
+      tensor-parallel ranks on Ascend 950DT to reduce sparse attention latency.
+      With MXFP4 weights, TP8 and no prefix reuse, a single 128K-token
+      request reached its first token in 17.85 seconds instead of 33.97 seconds.

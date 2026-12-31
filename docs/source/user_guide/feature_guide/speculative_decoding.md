@@ -397,7 +397,14 @@ Use a matching `LiLiCorrDraftModel` checkpoint and set `K` at or below the
 trained block size minus one. Both plain and convolutional checkpoints support
 greedy and probabilistic drafting with standard TP.
 
-Set `"enforce_eager": true` in `speculative_config`.
+```shell
+vllm serve Qwen/Qwen3.8-27B \
+  --tensor-parallel-size 2 \
+  --max-model-len 4096 \
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+  --speculative-config '{"method":"dflash","model":"niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0","num_speculative_tokens":7}'
+```
+
 Fine-grained embedding or LM-head TP and PCP vocabulary sharding are
 unsupported. Quantized draft weights require an Ascend-supported format.
 
@@ -494,9 +501,9 @@ vllm serve Qwen/Qwen3-8B \
   --speculative-config '{"method":"dspark","model":"deepseek-ai/dspark_qwen3_8b_block7","num_speculative_tokens":7}'
 ```
 
-On 950DT, GLM with a compatible GQA draft can use CANN FlashAttn.
+On 950DT, GLM with a compatible GQA draft can use CANN Flash Attention.
 Compatible MLA drafts can use FlashMLA. Both paths require FP16 or BF16
-queries and an unquantized draft KV cache. FlashAttn pads 192-wide GQA heads
+queries and an unquantized draft KV cache. Flash Attention pads 192-wide GQA heads
 to 256, using one third more draft KV cache memory for those heads. MLA
 drafts fall back to FIA if the FlashMLA query-head layout is unsupported.
 

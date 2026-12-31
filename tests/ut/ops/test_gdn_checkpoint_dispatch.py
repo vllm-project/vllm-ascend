@@ -174,12 +174,15 @@ def test_producer_allows_additional_connector_options():
 
 
 @pytest.mark.parametrize("producer", [False, True])
-def test_initialize_gdn_checkpoints(monkeypatch, producer):
+@pytest.mark.parametrize("native", [False, True])
+def test_initialize_gdn_checkpoints(monkeypatch, producer, native):
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    monkeypatch.setattr(gdn, "use_fla_checkpoint_prefill", lambda: native)
+    monkeypatch.setattr(gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata=None))
     config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
     monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
-    monkeypatch.setattr(
-        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
-    )
     layer = torch.nn.Module()
     layer.vllm_config = producer_config()
     if producer:
@@ -188,12 +191,19 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
         layer.vllm_config.kv_transfer_config = None
     layer.head_k_dim = layer.head_v_dim = 128
     layer.conv_kernel_size = 4
+    layer._exports_checkpoints = True
+    layer.num_v_heads = layer.tp_size = 1
+    layer.vllm_config.scheduler_config.max_num_seqs = 2
+    layer.vllm_config.compilation_config = SimpleNamespace()
 
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
 
     assert layer._ascend_internal_checkpoint_enabled
+    assert layer._ascend_gdn_prefill_backend == ("fla" if native else "triton")
     assert layer._checkpoint_alignment == 64
     assert layer._checkpoint_exporter.state_len == 3
+    gdn.AscendGatedDeltaNetAttention._forward_core(layer, *(torch.empty(1) for _ in range(4)))
+    assert (layer._ascend_checkpoint_workspace is None) is native
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
@@ -204,7 +214,7 @@ def test_chunk32_checkpoint_requires_fla_on_producer(monkeypatch, available, tp_
     monkeypatch.setattr(
         gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
-    monkeypatch.setattr(gdn, "_get_fla_gdn_prefill_op", lambda: Mock() if available else None)
+    monkeypatch.setattr(gdn, "use_fla_checkpoint_prefill", lambda: available)
     layer = torch.nn.Module()
     layer.vllm_config = producer_config()
     layer.tp_size = tp_size
@@ -223,64 +233,6 @@ def test_chunk32_projection_preserves_single_prefill_boundary(offsets, decodes, 
     x = torch.arange(75).view(-1, 1)
     result = gdn_checkpoint.project_checkpoint_output(lambda t: (t + len(t), None), x, metadata)
     torch.testing.assert_close(result, torch.cat([part + size for part, size in zip(x.split(sizes), sizes)]))
-
-
-@pytest.mark.parametrize("offsets", [[64], [64, 0, 128]])
-def test_fla_checkpoint_preserves_row_order_and_cached_precision(offsets):
-    lengths = [73, 5, 141][: len(offsets)]
-    chunk = gdn_checkpoint._segment_metadata(tuple(lengths))
-    tokens = torch.arange(sum(lengths)).reshape(1, -1, 1, 1).to(torch.bfloat16)
-    initial = torch.arange(len(lengths)).float().reshape(-1, 1, 1, 1)
-    states = torch.empty_like(initial)
-    checkpoint = SimpleNamespace(offsets=offsets, checkpoint_offsets=torch.tensor(offsets))
-    calls = []
-
-    def forward(q, k, v, g, beta, *, initial_state, cu_seqlens, disable_recompute, **kwargs):
-        assert disable_recompute
-        calls.append((cu_seqlens, initial_state.clone()))
-        return v.reshape(1, -1, 1, 1), initial_state + 0.333
-
-    output, final = gdn_checkpoint._run_fla_prefill(
-        (tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16, forward
-    )
-    active = [i for i, offset in enumerate(offsets) if offset]
-    rounded = (initial + 0.333).bfloat16().float()
-    expected = initial + 0.333
-    expected[active] = rounded[active] + 0.333
-    assert len(calls) == 2
-    assert calls[1][0] == ((0, 9) if len(offsets) == 1 else (0, 9, 22))
-    torch.testing.assert_close(calls[1][1], rounded[active], rtol=0, atol=0)
-    torch.testing.assert_close(states[active], rounded[active], rtol=0, atol=0)
-    torch.testing.assert_close(output, tokens)
-    torch.testing.assert_close(final, expected)
-
-
-def test_fla_checkpoint_keeps_unreserved_fp32_row_unsplit():
-    chunk = gdn_checkpoint._segment_metadata((73, 69))
-    tokens = torch.arange(142).reshape(1, -1, 1, 1).to(torch.bfloat16)
-    initial = torch.zeros(2, 1, 1, 1, dtype=torch.bfloat16)
-    states = torch.empty(2, 1, 1, 1, dtype=torch.float32)
-    checkpoint = SimpleNamespace(
-        offsets=[64, 64],
-        checkpoint_offsets=torch.tensor([64, 0], dtype=torch.int32),
-    )
-    calls = []
-
-    def forward(q, k, v, beta, g, *, initial_state, cu_seqlens, disable_recompute, **kwargs):
-        calls.append(initial_state)
-        return v.reshape(1, -1, 1, 1), initial_state.float() + 0.333
-
-    _, final = gdn_checkpoint._run_fla_prefill(
-        (tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16, forward
-    )
-
-    assert len(calls) == 3
-    assert calls[1].dtype == torch.bfloat16
-    assert calls[1].shape[0] == 1
-    assert calls[2].dtype == torch.float32
-    assert calls[2].shape[0] == 1
-    assert states[1].item() == pytest.approx(0.333)
-    assert final[1].item() == pytest.approx(0.666)
 
 
 def test_workspace_sharing_and_fallback():
@@ -347,3 +299,95 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+def test_split_fla_shares_contiguous_qkv_between_stages(monkeypatch):
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    plan = SimpleNamespace(pack=None, first_tokens=128, first=0, second=1, tail_rows=None)
+    meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(fla_checkpoint_plan=plan),
+        checkpoint=None,
+        prefill_query_start_loc=None,
+    )
+    qkv = [torch.randn(1, heads, 145, 8).transpose(1, 2) for heads in (2, 2, 4)]
+    spans = []
+
+    def prefill(q, k, v, g, beta, state, *args, **kwargs):
+        assert kwargs["disable_recompute"]
+        spans.append((q, k, v))
+        return v, state
+
+    monkeypatch.setattr(DeviceOperator, "fla_gdn_prefill", prefill)
+    monkeypatch.setattr(gdn_checkpoint, "_write_gdn_checkpoint", lambda *args: None)
+    gates = torch.zeros(1, 145, 4)
+    initial = torch.zeros(1, 4, 8, 8)
+    output, _ = gdn_checkpoint.run_fla_checkpoint_prefill(None, meta, None, *qkv, gates, gates, initial, None)
+    torch.testing.assert_close(output, qkv[2])
+    for first, tail, source in zip(*spans, qkv, strict=True):
+        assert first.is_contiguous() and tail.is_contiguous()
+        assert first.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
+        torch.testing.assert_close(first, source[:, :128])
+        torch.testing.assert_close(tail, source[:, 128:])
+
+
+@pytest.mark.parametrize("offsets", [[64, 0, 128], [0, 64, 145], [64, 0, 0]])
+def test_packed_final_states_without_full_h(monkeypatch, offsets):
+    from vllm_ascend.attention import gdn_attn_builder as builder
+    from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator
+
+    lengths = [129, 64, 145]
+    starts = torch.tensor([0, 129, 193, 338])
+    calls = []
+
+    def chunks(_, cu, device, build_device_metadata):
+        indices = tuple(i for r, n in enumerate(cu.diff().tolist()) for c in range((n + 63) // 64) for i in (r, c))
+        return SimpleNamespace(cu_seqlens_host=tuple(cu.tolist()), chunk_indices_chunk64_host=indices, keep_meta=None)
+
+    monkeypatch.setattr(builder, "_build_non_spec_chunked_prefill_metadata", chunks)
+    monkeypatch.setattr(DeviceOperator, "fla_gdn_prefill", staticmethod(BaseDeviceAdaptor.fla_gdn_prefill))
+    plan = builder.plan_fla_checkpoints(None, lengths, offsets, torch.device("cpu"))
+    meta = SimpleNamespace(
+        non_spec_prefill_metadata=SimpleNamespace(
+            chunk=chunks(None, starts, torch.device("cpu"), False),
+            fla_checkpoint_plan=plan,
+        ),
+        checkpoint=SimpleNamespace(checkpoint_offsets=torch.tensor(offsets)),
+        prefill_query_start_loc=starts,
+    )
+    saved = []
+    state_ptrs: list[int] = []
+
+    def save(layer, checkpoint, raw_qkv, states, cu_seqlens):
+        assert states.dtype == torch.bfloat16 and states.is_contiguous()
+        assert states.data_ptr() == state_ptrs[0]
+        saved.append(states.clone())
+
+    monkeypatch.setattr(gdn_checkpoint, "_write_gdn_checkpoint", save)
+
+    def kernel(q, k, v, g, beta, **kwargs):
+        assert kwargs["chunk_size"] == 64 and kwargs["output_final_state"] and kwargs["disable_recompute"]
+        assert not {"checkpoint_offsets", "checkpoint_state", "return_intermediate_states"}.intersection(kwargs)
+        cu = kwargs["cu_seqlens"]
+        calls.append(len(cu) - 1)
+        y = v if kwargs["layout"] == "BSND" else v.transpose(1, 2)
+        parts = [
+            y[:, lo:hi].cumsum(1) + kwargs["initial_state"][i]
+            for i, (lo, hi) in enumerate(zip(cu[:-1], cu[1:], strict=True))
+        ]
+        last = torch.cat([x[:, -1:] for x in parts], 0)
+        state_ptrs.append(last.data_ptr())
+        return torch.cat(parts, 1), last
+
+    x = torch.ones(1, 338, 1, 1, dtype=torch.bfloat16)
+    init = torch.tensor([1, 2, 3], dtype=x.dtype).view(3, 1, 1, 1)
+    output, final = gdn_checkpoint.run_fla_checkpoint_prefill(
+        None, meta, None, x, x, x, x[..., 0], x[..., 0], init, kernel
+    )
+    tails = sum(0 < off < n for n, off in zip(lengths, offsets, strict=True))
+    assert calls == ([3, tails] if tails else [3])
+    assert saved[0].flatten().tolist() == [
+        i + (off or n) for i, (n, off) in enumerate(zip(lengths, offsets, strict=True), 1)
+    ]
+    assert final.flatten().tolist() == [130, 66, 148]
+    assert output.flatten().tolist() == [i + t for i, n in enumerate(lengths, 1) for t in range(1, n + 1)]

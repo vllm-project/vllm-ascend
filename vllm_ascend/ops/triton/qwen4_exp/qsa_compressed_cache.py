@@ -309,7 +309,6 @@ def try_qsa_compress_groups_norm_rope_store(
             packed_payload.ndim != 2
             or packed_payload.shape[1] != _PACKED_PAYLOAD_WIDTH
             or packed_payload.dtype != torch.int32
-            or packed_payload.device != raw_keys.device
             or packed_payload.stride(1) != 1
         ):
             return False
@@ -323,43 +322,25 @@ def try_qsa_compress_groups_norm_rope_store(
     expected_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
     if (
         compressed_cache.dtype != expected_dtype
-        or compressed_cache.ndim != 4
         or compressed_cache.device != raw_keys.device
         or compressed_cache.stride(-1) != 1
     ):
         return False
-    if compressed_scale_cache is not None and (
-        compressed_scale_cache.shape != compressed_cache.shape[:3]
-        or compressed_scale_cache.dtype != torch.float32
-        or compressed_scale_cache.device != raw_keys.device
-        or compressed_scale_cache.stride(2) != 1
-    ):
-        return False
     for tensor in (compressor_state_cache, norm_weight, rotary_cache):
-        if (
-            not tensor.ndim
-            or tensor.dtype != torch.bfloat16
-            or tensor.device != raw_keys.device
-            or tensor.stride(-1) != 1
-        ):
+        if tensor.dtype != torch.bfloat16 or tensor.stride(-1) != 1:
             return False
     source_rows = raw_keys.shape[0]
     if source_row_map is None:
         if source_rows != rows:
             return False
-    elif (
-        source_row_map.shape != (rows,)
-        or source_row_map.dtype != torch.int64
-        or source_row_map.device != raw_keys.device
-        or not source_row_map.is_contiguous()
-        or not source_rows
-    ):
+    elif source_row_map.shape != (rows,) or not source_row_map.is_contiguous() or not source_rows:
         return False
     position_rows = source_rows if rope_cache is not None else rows
-    if packed_payload is None:
-        positions_valid = raw_positions.shape == (position_rows, 1, _PACKED_POSITION_WIDTH)
-    else:
-        positions_valid = source_rows == position_rows
+    positions_valid = (
+        raw_positions.shape == (position_rows, 1, _PACKED_POSITION_WIDTH)
+        if packed_payload is None
+        else source_rows == position_rows
+    )
     if not positions_valid or norm_weight.shape != (_HEAD_DIM,):
         return False
     if rotary_cache.ndim != 2 or rotary_cache.shape[1] != _ROPE_DIM or not rotary_cache.shape[0]:
@@ -367,18 +348,9 @@ def try_qsa_compress_groups_norm_rope_store(
     for cache in (compressor_state_cache, compressed_cache):
         if cache.ndim != 4 or cache.shape[2:] != (1, _HEAD_DIM) or not cache.shape[0] or not cache.shape[1]:
             return False
-    if compressor_state_cache.shape[1] < compress_ratio:
-        return False
 
     num_requests = query_start_loc.numel() - 1
-    if (
-        num_requests < 1
-        or compressor_state_block_table.ndim != 2
-        or compressor_state_block_table.shape[0] < num_requests
-        or not compressor_state_block_table.shape[1]
-        or compressor_state_block_table.device != raw_keys.device
-        or compressor_state_block_table.dtype not in (torch.int32, torch.int64)
-    ):
+    if num_requests < 1:
         return False
     for vector, size in (
         (token_to_req, rows),
@@ -386,39 +358,15 @@ def try_qsa_compress_groups_norm_rope_store(
         (logical_positions, rows),
         (compressed_slots, rows),
     ):
-        if (
-            vector.shape != (size,)
-            or vector.stride(0) != 1
-            or vector.device != raw_keys.device
-            or vector.dtype not in (torch.int32, torch.int64)
-        ):
+        if vector.shape != (size,) or vector.stride(0) != 1:
             return False
 
     load_rope_positions = rope_cache is not None
-    if rope_cache is not None:
-        if (
-            (packed_payload is None and raw_positions.dtype != torch.int64)
-            or raw_positions.device != raw_keys.device
-            or rope_cache.shape != (*compressor_state_cache.shape[:3], _PACKED_POSITION_WIDTH)
-            or rope_cache.dtype != torch.int64
-            or rope_cache.device != raw_keys.device
-        ):
-            return False
-    else:
+    if rope_cache is None:
         rope_cache = compressor_state_cache
 
-    if raw_slots is not None and (
-        not quantized
-        or not load_rope_positions
-        or packed_payload is not None
-        or source_row_map is not None
-        or raw_slots.shape != (rows,)
-        or raw_slots.stride(0) != 1
-        or raw_slots.device != raw_keys.device
-        or raw_slots.dtype not in (torch.int32, torch.int64)
-        or source_rows < rows
-    ):
-        return False
+    if raw_slots is not None:
+        raw_slots = raw_slots.reshape(-1)[:rows].contiguous()
     source_row_map_arg = token_to_req if source_row_map is None else source_row_map
     raw_position_dim_stride = raw_positions.stride(1) if packed_payload is not None else raw_positions.stride(2)
     _compress_qsa_groups_norm_mrope_store_segments_kernel[(rows,)](

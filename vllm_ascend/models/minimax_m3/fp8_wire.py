@@ -16,7 +16,8 @@ WIRE_PAGE_BYTES = A8C4_TOKENS_PER_PAGE * COMPACT_A8C4_PHYSICAL_HEAD_SIZE
 
 
 def wire_shape(capacity: int) -> tuple[int, ...]:
-    return (2, capacity, A8C4_TOKENS_PER_PAGE, 1, COMPACT_A8C4_PHYSICAL_HEAD_SIZE)
+    # Match the decode page order so V2 can read adjacent K/V components in one range.
+    return (capacity, 2, A8C4_TOKENS_PER_PAGE, 1, COMPACT_A8C4_PHYSICAL_HEAD_SIZE)
 
 
 class WireWriter:
@@ -59,7 +60,7 @@ class WireWriter:
             ):
                 raise ValueError(f"MiniMax incompatible P layout for {name}")
             layers[name] = buffer
-            view[name] = [buffer[0], buffer[1]]
+            view[name] = [buffer[:, 0], buffer[:, 1]]
         if not layers:
             raise ValueError("No MiniMax wire layers registered")
         logger.info("FP8_WIRE_READY layers=%s slots=%d", list(layers), capacity)
@@ -74,7 +75,7 @@ class WireWriter:
                 continue
             if (
                 metadata.block_lens[index] != [WIRE_PAGE_BYTES] * 2
-                or metadata.block_strides[index] != [WIRE_PAGE_BYTES] * 2
+                or metadata.block_strides[index] != [2 * WIRE_PAGE_BYTES] * 2
             ):
                 raise ValueError(f"MiniMax incompatible transfer page for {name}")
             # The slot count differs from num_blocks, but both tables use

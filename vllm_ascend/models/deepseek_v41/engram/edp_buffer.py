@@ -52,7 +52,8 @@ def _local_engram_has_clos() -> bool:
 def _engram_group_has_clos(group) -> bool:
     # Some wheels abort inside get_physical_domain_size when layer 1 is absent.
     # Agree on the CPU group first so no rank enters a native collective alone.
-    # TODO: Remove this pre-check once supported DeepEP wheels can probe mesh without aborting.
+    # TODO: Remove this pre-check once all supported DeepEP wheels expose
+    # EngramBuffer.SUPPORTS_L0_MESH and can probe mesh safely without aborting.
     try:
         status = "clos" if _local_engram_has_clos() else "missing"
     except (OSError, ImportError, AttributeError, ValueError, TypeError, KeyError, RuntimeError) as exc:
@@ -65,6 +66,15 @@ def _engram_group_has_clos(group) -> bool:
     if len(set(reports)) != 1:
         raise RuntimeError("Engram ranks disagree on layer 1 CLOS availability")
     return reports[0] == "clos"
+
+
+def deep_ep_l0_mesh_supported() -> bool:
+    """Return whether the installed deep_ep wheel supports L0 full-mesh Engram UBMEM."""
+    try:
+        from deep_ep import EngramBuffer  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    return bool(getattr(EngramBuffer, "SUPPORTS_L0_MESH", False))
 
 
 def deep_ep_host_storage_supported() -> bool:
@@ -141,7 +151,7 @@ def should_use_deep_ep_host_offload(
             "using native HostRegister UVA offload."
         )
         return False
-    if not _engram_group_has_clos(group):
+    if not deep_ep_l0_mesh_supported() and not _engram_group_has_clos(group):
         logger.warning_once("No layer 1 CLOS on the Engram group. Using native HostRegister UVA offload.")
         return False
     from deep_ep import get_physical_domain_size

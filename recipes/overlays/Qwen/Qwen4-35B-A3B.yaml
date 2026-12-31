@@ -11,7 +11,7 @@ meta:
     ascend_910c: ascend_w4a8c8
     ascend_950dt: ascend_a5_w4a8c8_mxfp
   supported_variants:
-    ascend_910b: [bf16, ascend_w4a8]
+    ascend_910b: [bf16, ascend_w4a8, ascend_w4a8_pd]
     ascend_910c: [ascend_w4a8c8]
     ascend_950dt: [ascend_a5_w4a8c8_mxfp]
 strategy_hardware:
@@ -639,13 +639,16 @@ presets:
       Prefill: 1 instance, topo TP1; Decode on the same host, topo TP1. KV cache uses `--kv-cache-dtype mxfp8`. `--max-model-len` is 143360. `--speculative-config` runs `mtp` with 2 draft tokens.
 
   pd_measured:
-    label: 'PD disaggregation (measured): prefill DP1 + TP1 + PP2, decode DP2 + TP1'
+    label: 2 nodes PD 1024K
+    description: >-
+      Prefill: 1 host with 2 NPUs, topo TP1 × DP1 × PP2.
+      Decode: 1 host with 2 NPUs, topo TP1 × DP2.
     hardware: ascend_910b
     strategy: pd_cluster
-    image: quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc
+    image: quay.io/ascend/vllm-ascend:v0.35.0rc1
     default: true
     variants:
-    - ascend_w4a8
+    - ascend_w4a8_pd
     shared_node: false
     router_port: 18510
     select:
@@ -663,6 +666,7 @@ presets:
         dp: 1
         tp: 1
         pp: 2
+        devices: [0, 1]
         instances:
         - engine_id: p0
         remove_args:
@@ -713,7 +717,7 @@ presets:
           VLLM_USE_FASTOKENS: '1'
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '1024'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '2400'
@@ -732,6 +736,7 @@ presets:
         tp: 1
         pp: 1
         data_parallel_lb: internal
+        devices: [0, 1]
         instances:
         - engine_id: d0
         remove_env: [HCCL_OP_EXPANSION_MODE, OMP_PROC_BIND, OPENBLAS_NUM_THREADS]
@@ -785,7 +790,7 @@ presets:
         env:
           VLLM_USE_V2_MODEL_RUNNER: '1'
           ASCEND_ENABLE_USE_FABRIC_MEM: '1'
-          PYTORCH_NPU_ALLOC_CONF: pinned_mem_register:True
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
           HCCL_BUFFSIZE: '768'
           VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
           VLLM_ENGINE_READY_TIMEOUT_S: '4800'
@@ -799,26 +804,46 @@ presets:
           TP_SOCKET_IFNAME: $IFACE_NAME
           HCCL_IF_IP: $DECODE_NODE_1
     runbook: |-
-      Run both workers on the measured PD deployment on Ascend 910B.
-      In Endpoints, set `PREFILL_NODE_1` and `DECODE_NODE_1` to the pool node IPs
-      (same service IP for colocated 1P1D) and `IFACE_NAME` to its data network interface.
+      Measured on Ascend 910B with quay.io/ascend/vllm-ascend:v0.35.0rc1.
 
-      1. Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend) for the
-         KV transfer (MooncakeConnectorV2), then in each serving shell prepend its
-         library path and unset proxy variables:
+      ## Deployment
 
-         ```bash
-         export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
-         ```
+      Two A2 hosts: Prefill uses NPUs 0,1 of one host and Decode uses NPUs 0,1
+      of the other. In Endpoints, set `PREFILL_NODE_1`, `DECODE_NODE_1` to each
+      host's service IP and `IFACE_NAME` to its data network interface.
+      Prepare [Mooncake](https://github.com/vllm-project/vllm-ascend) for the
+      KV transfer (MooncakeConnectorV2), then in each serving shell prepend its
+      library path and unset proxy variables:
 
-      2. Start Prefill (port `18611`) and Decode (port `18613`), then verify both backends:
+      ```bash
+      export LD_LIBRARY_PATH="$(python -c 'import mooncake; print(next(iter(mooncake.__path__)))'):${LD_LIBRARY_PATH:-}"
+      ```
 
-         ```bash
-         curl --fail "http://${PREFILL_NODE_1}:18611/v1/models"
-         curl --fail "http://${DECODE_NODE_1}:18613/v1/models"
-         ```
+      Start Prefill (port `18611`) and Decode (port `18613`), then verify both
+      backends:
 
-      3. Start the Ascend Router on port `18510` and send a test request against it.
+      ```bash
+      curl --fail "http://${PREFILL_NODE_1}:18611/v1/models"
+      curl --fail "http://${DECODE_NODE_1}:18613/v1/models"
+      ```
+
+      Once both are ready, start the Ascend Router on port `18510` and verify
+      end-to-end service with a chat request:
+
+      ```bash
+      curl --fail "http://${PREFILL_NODE_1}:18510/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Hello"}],"max_tokens":32}'
+      ```
+
+      ## Config rationale
+
+      Prefill runs PP2 (two pipeline stages across its 2 NPUs); Decode runs DP2
+      behind one internal load-balanced HTTP entry (both DP ranks share port
+      `18613`). Speculative decoding uses MTP with 3 draft tokens. KV is
+      transferred directly between the roles via MooncakeConnectorV2 — no
+      offload store. The W4A8 ModelSlim checkpoint requires `--quantization
+      ascend`.
 
 
 variants:
@@ -869,6 +894,63 @@ variants:
         docker_shm_size: "512g"
         install:
           pip: false
+  ascend_w4a8_pd:
+    model_id: Eco-Tech/Qwen4-35B-A3B-w4a8
+    hub: modelscope
+    precision: int4
+    vram_minimum_gb: 26
+    label: W4A8 (Ascend)
+    description: >-
+      Eco-Tech ModelSlim W4A8 checkpoint for Qwen4-35B-A3B on Ascend 910B.
+      This checkpoint includes MTP weights.
+      https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8
+    supported_hardware: [ascend_910b]
+    supported_frontends: [python]
+    tp:
+      ascend_910b: 1
+    extra_args:
+    - --quantization
+    - ascend
+    hardware_overrides:
+      ascend_910b:
+        extra_args:
+        - --served-model-name
+        - Qwen4-35B-A3B
+        - --trust-remote-code
+        - --quantization
+        - ascend
+        - --dtype
+        - bfloat16
+        - --enable-expert-parallel
+        - --mamba-ssm-cache-dtype
+        - bfloat16
+        - --prefix-match-unit
+        - '128'
+        - --max-model-len
+        - '1048576'
+        - --max-num-batched-tokens
+        - '8192'
+        - --gpu-memory-utilization
+        - '0.9'
+        extra_env:
+          VLLM_USE_V2_MODEL_RUNNER: '1'
+          ASCEND_ENABLE_USE_FABRIC_MEM: '1'
+          PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+          HCCL_BUFFSIZE: '1024'
+          VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '3000'
+          VLLM_ENGINE_READY_TIMEOUT_S: '2400'
+          TASK_QUEUE_ENABLE: '1'
+          OMP_NUM_THREADS: '1'
+          VLLM_KV_CACHE_LAYOUT: BLHNC
+          HCCL_SOCKET_IFNAME: $IFACE_NAME
+          GLOO_SOCKET_IFNAME: $IFACE_NAME
+          TP_SOCKET_IFNAME: $IFACE_NAME
+          VLLM_USE_MODELSCOPE: 'True'
+        docker_image: quay.io/ascend/vllm-ascend:v0.35.0rc1
+        docker_serve_command: vllm serve
+        install:
+          pip: false
+        docker_shm_size: 512g
   ascend_w4a8c8:
     model_id: Eco-Tech/Qwen4-35B-A3B-w4a8c8
     hub: modelscope
@@ -1020,7 +1102,7 @@ guide_sections:
 
     ### Huawei Atlas 800I A2 (Ascend 910B) W4A8 PD disaggregation (measured) (vLLM Ascend)
 
-    Verified with `quay.io/ascend/vllm-ascend:nightly-releases-v0.35.0rc` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
+    Verified with `quay.io/ascend/vllm-ascend:v0.35.0rc1` on Atlas 800I A2 (Ascend 910B), as a prefill/decode PD cluster (measured pools: 1 prefill + 1 decode nodes); full per-role runbook below.
 
     Served W4A8 checkpoint: [Eco-Tech/Qwen4-35B-A3B-w4a8](https://modelscope.cn/models/Eco-Tech/Qwen4-35B-A3B-w4a8).
 
@@ -1040,7 +1122,7 @@ guide_sections:
     export VLLM_USE_FASTOKENS=1
     export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=1024
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=2400
@@ -1091,7 +1173,7 @@ guide_sections:
     export IFACE_NAME=<cluster-nic-name>   # e.g. eth7 / bond0 of the RoCE plan
     export VLLM_USE_V2_MODEL_RUNNER=1
     export ASCEND_ENABLE_USE_FABRIC_MEM=1
-    export PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     export HCCL_BUFFSIZE=768
     export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
     export VLLM_ENGINE_READY_TIMEOUT_S=4800

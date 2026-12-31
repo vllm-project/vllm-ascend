@@ -22,11 +22,13 @@ Run `pytest tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.p
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
+import torch
 from vllm import SamplingParams
+from vllm.config import PoolerConfig
 from vllm.inputs import TokensPrompt
 
 from tests.e2e.common.cp_test_utils import check_cp_accuracy, check_cp_spec_decode
@@ -47,6 +49,16 @@ ACCURACY_PROMPTS = [
     "The capital of France is",
     "Hello, my name is Tom, I am",
     "The president of United States is",
+]
+# With PCP=2 and three decode requests, round-robin assigns the long request
+# and one short request to the same rank (peak ~3L). Load balancing assigns
+# the long request alone and both short requests to the other rank (peak 2L),
+# which beats round-robin and passes the default 10% flatten guard.
+PCP_DECODE_BALANCE_BASE_PROMPT = "Context parallel attention distributes decode work across ranks. "
+PCP_DECODE_BALANCE_PROMPTS = [
+    PCP_DECODE_BALANCE_BASE_PROMPT * 16,
+    PCP_DECODE_BALANCE_BASE_PROMPT * 8 + "First variant.",
+    PCP_DECODE_BALANCE_BASE_PROMPT * 8 + "Second variant.",
 ]
 DSV3_2_SFA_DCP_GOLDENS = (
     [
@@ -234,8 +246,39 @@ DSV3_2_SFA_PCP_DP_CASE = InferenceCase(
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
 def test_dsv3_2_sfa_pcp_model_runner_v2_graph() -> None:
-    """Guard MRV2 SFA PCP full-decode-only graph execution."""
-    _run_inference_case(DSV3_2_SFA_PCP_CASE)
+    """Verify load-balanced decode preserves round-robin output on skewed contexts."""
+    outputs_by_policy: dict[str, list[list[int]]] = {}
+    for balance_policy in ("round_robin", "load_balance"):
+        kwargs = dict(DSV3_2_SFA_PCP_CASE.runner_kwargs)
+        kwargs["additional_config"] = {
+            **kwargs.get("additional_config", {}),
+            "pcp_decode_balance_policy": balance_policy,
+        }
+        with VllmRunner(DSV3_2_MODEL, **kwargs) as runner:
+            if balance_policy == "round_robin":
+                tokenizer = runner.model.get_tokenizer()
+                prompt_lens = [len(tokenizer.encode(prompt)) for prompt in PCP_DECODE_BALANCE_PROMPTS]
+                longest = max(prompt_lens)
+                other_total = sum(prompt_lens) - longest
+                # For three decodes on PCP=2, the load-balanced peak is
+                # max(longest, other_total). With tau=0.10, the flatten guard
+                # accepts it when 9/11 <= longest / other_total <= 11/9.
+                assert 11 * longest >= 9 * other_total and 9 * longest <= 11 * other_total, (
+                    f"Skewed PCP decode prompts do not enable load balancing: token lengths {prompt_lens}"
+                )
+            outputs = runner.generate_greedy_logprobs(
+                PCP_DECODE_BALANCE_PROMPTS,
+                DSV3_2_SFA_PCP_CASE.max_tokens,
+                num_logprobs=None,
+            )
+        assert len(outputs) == len(PCP_DECODE_BALANCE_PROMPTS)
+        token_outputs = []
+        for token_ids, output_text, _ in outputs:
+            assert len(token_ids) >= 2, "Each request should decode at least two generated tokens"
+            assert output_text, "Each request should return non-empty text"
+            token_outputs.append(token_ids)
+        outputs_by_policy[balance_policy] = token_outputs
+    assert outputs_by_policy["load_balance"] == outputs_by_policy["round_robin"]
 
 
 @pytest.mark.e2e_model(DSV3_2_MODEL)
@@ -398,3 +441,57 @@ def test_gqa_pcp_pd_model_runner_v2_graph() -> None:
         async_scheduling=True,
     )
     assert output == " Alex, and I am"
+
+
+@pytest.mark.e2e_model("Qwen/Qwen3-Embedding-0.6B")
+@pytest.mark.e2e_coverage(
+    arch="embedding",
+    feature="pooling,chunked_prefill,mixed_lengths",
+    parallel="PP,PCP",
+    deploy="pd_mix",
+    hardware="A3",
+    quantization="BF16",
+    graph_mode="eager",
+)
+@pytest.mark.parametrize("task", ["embed", "token_embed"])
+@patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
+@wait_until_npu_memory_free(target_free_percentage=0.7)
+def test_pp_pcp_chunked_pooling(task: Literal["embed", "token_embed"]) -> None:
+    """Compare LAST and per-token pooling across PP stages and PCP shards."""
+    # The long prompt spans three steps. The short one shares its final step.
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(start, start + length))) for start, length in ((1024, 156), (2048, 7))
+    ]
+
+    def encode(pp: int, pcp: int) -> list[torch.Tensor]:
+        with VllmRunner(
+            "Qwen/Qwen3-Embedding-0.6B",
+            runner="pooling",
+            pooler_config=PoolerConfig(task=task),
+            pipeline_parallel_size=pp,
+            prefill_context_parallel_size=pcp,
+            distributed_executor_backend="mp",
+            dtype="bfloat16",
+            enforce_eager=True,
+            max_model_len=512,
+            max_num_batched_tokens=64,
+            max_num_seqs=len(prompts),
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.6,
+        ) as runner:
+            outputs = runner.model.encode(prompts, pooling_task=task, use_tqdm=False)
+            return [out.outputs.data.float() for out in outputs]
+
+    reference = encode(pp=1, pcp=1)
+    for pcp in (1, 2):
+        actual = encode(pp=2, pcp=pcp)
+        for prompt, result, expected in zip(prompts, actual, reference, strict=True):
+            length = len(prompt["prompt_token_ids"])
+            assert result.shape == expected.shape
+            if task == "token_embed":
+                assert result.ndim == 2 and result.shape[0] == length
+            else:
+                assert result.ndim == 1
+            min_cosine = torch.nn.functional.cosine_similarity(result, expected, dim=-1).min()
+            assert min_cosine >= 0.99, (task, pcp, length, min_cosine)
