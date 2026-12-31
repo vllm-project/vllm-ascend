@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 from vllm.config import get_current_vllm_config_or_none
@@ -22,9 +22,10 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.utils import bootstrap_custom_op_env
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle
 
-    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseMetadata
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadata
     from vllm_ascend.hisparse.plan_pipeline import AicpuPlanStream
     from vllm_ascend.hisparse.qlih_fe import EvictionStream, QlihFeGroup
 
@@ -63,7 +64,13 @@ _decode_reason: Any = _UNRESOLVED
 _LIM_SCALE_DTYPES = {torch.int8: torch.float16, torch.float8_e4m3fn: torch.float32}
 
 
-def _config_unsupported_reason(config: Any) -> str | None:
+class _OpsNamespace(Protocol):
+    """What this module needs from ``torch.ops.<namespace>``: lookup by operator name."""
+
+    def __getattr__(self, name: str) -> Any: ...
+
+
+def _config_unsupported_reason(config: VllmConfig) -> str | None:
     """What the fused HiSparse decode needs and this vLLM config lacks, else None."""
     if config.attention_config.hisparse_config is None:
         return "HiSparse"
@@ -101,7 +108,7 @@ def _config_unsupported_reason(config: Any) -> str | None:
     return None
 
 
-def fused_ops_unsupported_reason(config: Any = None) -> str | None:
+def fused_ops_unsupported_reason(config: VllmConfig | None = None) -> str | None:
     """What the vLLM config lacks for the fused HiSparse decode, or None when it has it all.
 
     Layers are not built yet where the config settles page alignment and URMA, so
@@ -115,11 +122,11 @@ def fused_ops_unsupported_reason(config: Any = None) -> str | None:
     return _config_unsupported_reason(config)
 
 
-def fused_ops_enabled(config: Any = None) -> bool:
+def fused_ops_enabled(config: VllmConfig | None = None) -> bool:
     return fused_ops_unsupported_reason(config) is None
 
 
-def layer_fused_unsupported_reason(impl: Any) -> str | None:
+def layer_fused_unsupported_reason(impl: AscendHiSparseImpl) -> str | None:
     """What one HiSparse layer lacks for the fused kernels, or None when it fits."""
     if not impl.enable_sparse_sfa_c8:
         return "a C8 sparse SFA layer"
@@ -130,7 +137,7 @@ def layer_fused_unsupported_reason(impl: Any) -> str | None:
     return None
 
 
-def resolve_fused_decode(vllm_config: Any, forward_context: dict[str, Any]) -> str | None:
+def resolve_fused_decode(vllm_config: VllmConfig, forward_context: dict[str, Any]) -> str | None:
     """Settle once whether this worker takes the fused HiSparse decode.
 
     Runs once every layer is built. The kernels must fit each HiSparse layer and
@@ -173,7 +180,7 @@ def resolve_fused_decode(vllm_config: Any, forward_context: dict[str, Any]) -> s
     return reason
 
 
-def fused_decode_unsupported_reason(config: Any = None) -> str | None:
+def fused_decode_unsupported_reason(config: VllmConfig | None = None) -> str | None:
     """Why this worker keeps upstream's HiSparse decode, or None when it takes the fused one.
 
     Before `resolve_fused_decode` has run, the config alone answers."""
@@ -182,11 +189,11 @@ def fused_decode_unsupported_reason(config: Any = None) -> str | None:
     return fused_ops_unsupported_reason(config)
 
 
-def fused_decode_enabled(config: Any = None) -> bool:
+def fused_decode_enabled(config: VllmConfig | None = None) -> bool:
     return fused_decode_unsupported_reason(config) is None
 
 
-def _missing_native_ops(namespace: Any) -> list[str]:
+def _missing_native_ops(namespace: _OpsNamespace) -> list[str]:
     return [name for name in _REQUIRED_OPS if not hasattr(namespace, name)]
 
 
@@ -195,7 +202,7 @@ def _stream_capturing() -> bool:
     return torch.npu.is_current_stream_capturing()
 
 
-def _extension_namespace() -> Any:
+def _extension_namespace() -> _OpsNamespace:
     """The vllm-ascend extension's torch namespace, importing the package once to register it."""
     namespace = getattr(torch.ops, _NATIVE_NAMESPACE)
     if not hasattr(namespace, "hisparse_mapped_host_view"):

@@ -42,7 +42,12 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.fast_residency import build_fast_residency_inputs, supports_fast_residency
-from vllm_ascend.hisparse.fused_ops import fused_decode_enabled, fused_ops_enabled, layer_fused_unsupported_reason
+from vllm_ascend.hisparse.fused_ops import (
+    FusedPlan,
+    fused_decode_enabled,
+    fused_ops_enabled,
+    layer_fused_unsupported_reason,
+)
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.hisparse.urma.group import (
     register_urma_index_layer,
@@ -327,7 +332,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         ):
             self.ascend_hisparse_cache_handle = AscendHiSparseCacheHandle(self.hisparse_cache)
         self._mtp_last_token_indices: torch.Tensor | None = None
-        self._fused_plan: Any | None = None
+        self._fused_plan: FusedPlan | None = None
         self._fused_ops_current: Any | None = None
         max_rows = max(
             self.vllm_config.scheduler_config.max_num_batched_tokens,
@@ -624,7 +629,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if plan is not None and plan.pipeline is None and plan.eviction is not None:
                 plan.eviction.join()
 
-    def _execute_fused(self, fused_plan, ql_nope, q_pe, logical):
+    def _execute_fused(
+        self,
+        fused_plan: FusedPlan,
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor | None,
+        logical: torch.Tensor,
+    ) -> torch.Tensor:
         """Copy-SFA on the decode rows of a fused forward; ``[T,N,512]``."""
         fused = self._fused_ops_current
         assert fused is not None
