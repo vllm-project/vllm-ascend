@@ -91,6 +91,7 @@ def test_dispatch_without_progress_checks_lease_age(elapsed, prefill_seconds, le
         with patch.object(asyncio.get_running_loop(), "time", return_value=100.0):
             if accepted:
                 assert await timing.dispatch({"prompt": "x"}, prefill, decode) == "ok"
+                assert decode.await_args is not None
                 assert decode.await_args.args[0]["kv_transfer_params"] == params
             else:
                 with pytest.raises(HTTPException, match="lease") as error:
