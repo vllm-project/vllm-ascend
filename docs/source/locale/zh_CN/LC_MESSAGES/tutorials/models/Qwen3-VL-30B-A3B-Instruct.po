@@ -158,7 +158,7 @@ msgid "2. After execution, you can get the result."
 msgstr "2. 执行后，即可获取结果。"
 
 msgid "| dataset | version | metric | mode | result |"
-msgstr "| dataset | version | metric | mode | result |"
+msgstr "| 数据集 | 版本 | 指标 | 模式 | 结果 |"
 
 msgid "## 8 Performance Evaluation"
 msgstr "## 8 性能评估"

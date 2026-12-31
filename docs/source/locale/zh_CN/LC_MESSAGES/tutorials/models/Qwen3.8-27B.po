@@ -114,7 +114,7 @@ msgstr ""
 "[使用AISBench](../../developer_guide/evaluation/using_ais_bench.md)。"
 
 msgid "| dataset | model | metric | mode | vllm-api-general-chat |"
-msgstr "| dataset | model | metric | mode | vllm-api-general-chat |"
+msgstr "| 数据集 | 模型 | 指标 | 模式 | vllm-api-general-chat |"
 
 msgid "| GPQA Diamond | Qwen3.8-27B | accuracy | gen | 90.40 |"
 msgstr "| GPQA Diamond | Qwen3.8-27B | accuracy | gen | 90.40 |"

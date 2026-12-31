@@ -96,7 +96,7 @@ msgid "### 7.1 Using AISBench"
 msgstr "### 7.1 使用 AISBench"
 
 msgid "| Hardware | Dataset | Metric | Score |"
-msgstr "| Hardware | Dataset | Metric | Score |"
+msgstr "| 硬件 | 数据集 | 指标 | 得分 |"
 
 msgid "## 8 Performance Evaluation"
 msgstr "## 8 性能评估"
