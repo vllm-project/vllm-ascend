@@ -92,7 +92,7 @@ from vllm_ascend.device.paged_mla_cache_read import load_mla_cache_context_rows,
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     uses_sfa_dspark_kv_transfer,
 )
-from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla
+from vllm_ascend.ops.rotary_embedding import gather_mla_rope, get_cos_and_sin_mla, get_mla_rotary_buffers
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.quantization.methods import (
     AscendW8A8DynamicLinearMethod,
@@ -640,6 +640,7 @@ class AscendMLADecodeMetadata:
     # Owned by the metadata builder, so it is None for every model that does
     # not need it.
     nope_zero_rope_cache: dict[tuple, torch.Tensor] | None = None
+    draft_index: int = 0
 
 
 @dataclass
@@ -697,6 +698,14 @@ class AscendMLAMetadata:
     external_flashmla: FlashMLADecode | None = None
 
 
+class ModelMLARotary:
+    """The model supplies cos/sin in the shared MLA buffers."""
+
+    def update(self, attn_metadata: AscendMLAMetadata) -> None:
+        # By default, reuse the coefficients written by an earlier layer.
+        pass
+
+
 M = TypeVar("M", bound=AscendMLAMetadata)
 
 
@@ -707,6 +716,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     """
 
     decode_metadata_cls: type[AscendMLADecodeMetadata] = AscendMLADecodeMetadata
+    model_rotary: ModelMLARotary | None = None
     prefill_flash_attn: MLAPrefillFlashAttn | None = None
 
     def __init__(
@@ -760,6 +770,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         impls = [static_forward_context[name].impl for name in layer_names]
         impl = impls[0] if impls else None
         self.use_mla_rope = impl.use_mla_rope if impl is not None else True
+        self.model_rotary = getattr(impl, "model_rotary", None)
         self.prefill_flash_attn = MLAPrefillFlashAttn.select(impls, self.model_config.dtype)
         if self.prefill_flash_attn is not None:
             logger.info("MLA prefill backend for group starting at %s: CANN flash_attn", layer_names[0])
@@ -1082,6 +1093,13 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
     def _get_metadata_rope(
         self, positions: torch.Tensor, *, kind: str, use_cache: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.model_rotary is not None:
+            # The model fills these views before MLA consumes them.
+            cos, sin = get_mla_rotary_buffers()
+            start = self.num_decode_tokens if kind == "prefill" else 0
+            end = start + positions.size(0)
+            return cos[start:end], sin[start:end]
+
         if self.rope_metadata_source is None:
             return get_cos_and_sin_mla(positions, use_cache=use_cache)
 
@@ -1328,6 +1346,7 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             cos = sin = None
         decode_metadata = self.decode_metadata_cls(
             input_positions=input_positions,
+            draft_index=common_attn_metadata.draft_index,
             block_table=self.block_table,
             seq_lens=self.seq_lens,
             seq_lens_list=seq_lens_list,
@@ -1479,6 +1498,7 @@ class AscendMLAImpl(MLAAttentionImpl):
     W_UV: torch.Tensor
     W_UK_T: torch.Tensor
     _dcp_current_kv_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+    model_rotary: ModelMLARotary | None = None
 
     def __init__(
         self,
@@ -2514,16 +2534,34 @@ class AscendMLAImpl(MLAAttentionImpl):
             and self._supports_strided_mla_projection()
         )
 
+    def _needs_hybrid_kv_workspace(self) -> bool:
+        """Stage hybrid MLA writes without PCP or DCP when PROLOG_V3 is unavailable."""
+        config = getattr(self, "vllm_config", None)
+        return (
+            config is not None
+            and getattr(config.model_config, "is_hybrid", False)
+            and not self.use_pcp
+            and not self.use_dcp
+            and self.use_mla_rope
+            and self.qk_rope_head_dim > 0
+            and self.dtype == torch.bfloat16
+            and not self.supports_prolog_v3_writer()
+        )
+
+    def _has_regular_kv_workspace(self) -> bool:
+        # DSpARK's FlashMLA workspace is valid only for specific cache views and calls.
+        return getattr(self, "_strided_kv_workspace", None) is not None and not getattr(
+            self, "_flashmla_strided_kv_writer", False
+        )
+
     def supports_strided_mla_writer(self) -> bool:
         """Allocation requires either PROLOG_V3 or a prepared writer adapter."""
-        return self.supports_prolog_v3_writer() or (
-            self._uses_strided_kv_adapter() and getattr(self, "_strided_kv_workspace", None) is not None
-        )
+        return self.supports_prolog_v3_writer() or self._has_regular_kv_workspace()
 
     def _should_use_strided_kv_writer(
         self, kv_cache, slots: torch.Tensor, num_tokens: int, *, allow_flashmla: bool = True
     ) -> bool:
-        if self._uses_strided_kv_adapter():
+        if self._has_regular_kv_workspace() or self._uses_strided_kv_adapter():
             return any(not cache.is_contiguous() for cache in kv_cache)
         if not allow_flashmla or not getattr(self, "_flashmla_strided_kv_writer", False):
             return False
@@ -2558,6 +2596,9 @@ class AscendMLAImpl(MLAAttentionImpl):
             # Mistral uses a separate KV-A projection. W_UV is on the layer's
             # execution device by the time the weight-loading hook runs.
             device = self.W_UV.device
+        elif self._needs_hybrid_kv_workspace():
+            assert self.kv_a_layernorm is not None
+            device = self.kv_a_layernorm.weight.device
         else:
             return
         capacity = max(
@@ -4100,11 +4141,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         kv_cache: torch.Tensor | tuple[torch.Tensor, ...],
         attn_metadata: M,
         output: torch.Tensor | None = None,
+        *,
+        skip_o_proj: bool = False,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
         if attn_metadata is None:
             # Profiling run.
             return output.fill_(0)
+
+        model_rotary = getattr(self, "model_rotary", None)
+        if model_rotary is not None:
+            model_rotary.update(attn_metadata)
 
         num_actual_tokens = self.get_num_actual_tokens(attn_metadata)
         assert (
@@ -4131,8 +4178,12 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
-        o_proj_input_shape = (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim)
-        o_proj_input = torch.zeros(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
+        if skip_o_proj:
+            # Write directly into the caller's buffer and leave graph padding zeroed.
+            o_proj_input = output.zero_()
+        else:
+            o_proj_input_shape = (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim)
+            o_proj_input = torch.zeros(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
 
         gate = None
         # ``use_output_gate`` is True whenever a standalone ``g_proj`` exists on
@@ -4264,8 +4315,8 @@ class AscendMLAImpl(MLAAttentionImpl):
                     self._load_context_chunk(kv_cache, attn_metadata, i, self.qk_rope_head_dim, torch.bfloat16)
         if gate is not None:
             flash_attention_gate(o_proj_input, gate)
-        # O proj
-        output[...] = self.o_proj(o_proj_input)[0]
+        if not skip_o_proj:
+            output[...] = self.o_proj(o_proj_input)[0]
 
         del o_proj_input
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))

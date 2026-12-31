@@ -42,7 +42,7 @@
 ## Test Cases
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_mamba_graph_state.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_mamba_graph_state.py
 ```
 
 The test compares destinations and clear tables with torch goldens using exact equality; it covers 1-D/2-D layouts, partial batches, custom padding, clear tables, multiple groups and a zero-row update.

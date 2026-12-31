@@ -31,5 +31,5 @@ The A2 and A3 tests cover single-axis and multi-axis accuracy, FP16 overflow,
 public `torch.mean` dispatch, batch invariance and NPU compatibility cases.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k test_mean
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_batch_invariant_ops.py -k test_mean
 ```

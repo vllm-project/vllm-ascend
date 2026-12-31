@@ -3,7 +3,6 @@
 
 import inspect
 import math
-from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -365,18 +364,7 @@ class AscendIndexerKPoolSpec(AscendMLAAttentionSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
-class AscendPackedAttentionSpec(FullAttentionSpec, ABC):
-    """Attention with multiple components in each kernel cache page."""
-
-    @abstractmethod
-    def get_packed_cache_layout(
-        self, kernel_block_size: int
-    ) -> tuple[tuple[tuple[int, ...], ...], tuple[torch.dtype, ...]]:
-        """Return the in-page component shapes and dtypes in storage order."""
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendMiniMaxM3Int8CacheSpec(AscendPackedAttentionSpec):
+class AscendMiniMaxM3Int8CacheSpec(FullAttentionSpec):
     """INT8 K/V with one FP32 GBSA K scale per token and head."""
 
     @staticmethod

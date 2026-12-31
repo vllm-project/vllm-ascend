@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,10 @@ import vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.cpu_npu import (
     NPUOffloadingWorker,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import NPUOffloadingSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.npu import (
+    NPUOffloadingSpec,
+    NPUTieringOffloadingSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.native.offloading_connector import (
     AscendOffloadingConnector,
     AscendOffloadingConnectorWorker,
@@ -110,7 +114,15 @@ def test_npu_tiering_validates_shared_mmap_option() -> None:
         "pin_shared_mmap": True,
         "secondary_tiers": [],
     }
-    validate_extra_config(_make_config(options))
+    config = _make_config(options)
+    validate_extra_config(config)
+    if not vllm_version_is("0.36.0"):
+        # TP ranks can share a canonical KV row even when DCP is disabled.
+        for dcp_size, replicas in ((1, 1), (1, 4), (2, 2)):
+            parallel = replace(config.parallel, world_size=4, local_world_size=4, tp_size=4, dcp_size=dcp_size)
+            compact = replace(config, parallel=parallel, canonical_layout=True, canonical_kv_replicas=replicas)
+            with pytest.raises(ValueError, match="canonical_layout"):
+                NPUTieringOffloadingSpec(compact)
     with pytest.raises(ValueError, match="pin_shared_typo"):
         validate_extra_config(_make_config({**options, "pin_shared_typo": True}))
 

@@ -25,7 +25,7 @@ The following table summarizes the deployment configuration. The 1P1D configurat
 | Feature | 1P1D Prefill | 1P1D Decode |
 | --- | --- | --- |
 | Parallelism  | TP1, DP4, EP | TP1, DP8, EP |
-| Execution  | Eager | `FULL_DECODE_ONLY` |
+| Execution  | Eager | FULL_DECODE_ONLY |
 | Speculative decoding  | Disabled | DFly 5 |
 | Prefix caching | Enabled | Enabled |
 | Hybrid KV cache management  | Enabled | Enabled |
@@ -124,7 +124,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
 
     #### Topology and Prerequisites
 
-    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
+    Use two 950DT hosts: host P runs four Prefill ranks and the MemCache services; host D runs eight Decode ranks and the Coordinator. Both roles use TP1 and EP. Prefill runs eagerly; Decode uses `FULL_DECODE_ONLY` graphs and five-token Fuse012 DFly.
 
     | Role | Host / NPUs | TP / DP | API Ports | DP RPC Port | KV Port |
     | --- | --- | --- | --- | ---: | ---: |
@@ -457,7 +457,7 @@ Select the hardware tab and follow the steps in order. Run the commands inside t
         --tp-size 1 --pcp-size 1 --pp-size 1
     ```
 
-    Wait for all four Prefill and eight Decode endpoints to report `Application startup complete` and return HTTP 200 from `/health` before starting the coordinator.
+    Wait for all four Prefill and eight Decode endpoints to report `Application startup complete` and return HTTP 200 from `/health` before starting the Coordinator.
 
     #### Start the Coordinator
 

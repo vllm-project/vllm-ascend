@@ -57,16 +57,16 @@ before normalizing Q or writing KV.
 
 [CPU tests](../../../../tests/ut/ops/tilelang/test_nope_decode_norm.py)
 check warmup, executor reuse, capture misses and both slot index types.
-The [Ascend 950 test](../../../../tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_nope_decode_norm.py)
+The [Ascend 950 test](../../../../tests/e2e/pull_request/ops/tilelang/test_tilelang_nope_decode_norm.py)
 replays a decode graph with new inputs and slots. It compares Q, MXFP8
 projection inputs and packed KV bytes with native SFA.
 
 [Forward dispatch](../../../../tests/ut/attention/test_sfa_nope_forward.py) checks the fused write against one native normalization, KV computation and cache store on a decline. Compare BF16 Q and every code, scale and untouched cache byte exactly.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_nope_decode_norm.py
+pytest -sv tests/e2e/pull_request/ops/tilelang/test_tilelang_nope_decode_norm.py
 ```
 
 ## Example
 
-For 192 MXFP8 decode rows with INT64 slots, 64 tasks return Q and packed projection inputs. A slot of `-1` leaves its cache row intact. The [replay test](../../../../tests/e2e/nightly/single_node/ops/tilelang/test_tilelang_nope_decode_norm.py) checks changed inputs and slots. With the same layout and a missing executable during capture, [SFA](../../../../tests/ut/attention/test_sfa_nope_forward.py) selects the native path before any write.
+For 192 MXFP8 decode rows with INT64 slots, 64 tasks return Q and packed projection inputs. A slot of `-1` leaves its cache row intact. The [replay test](../../../../tests/e2e/pull_request/ops/tilelang/test_tilelang_nope_decode_norm.py) checks changed inputs and slots. With the same layout and a missing executable during capture, [SFA](../../../../tests/ut/attention/test_sfa_nope_forward.py) selects the native path before any write.

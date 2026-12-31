@@ -1,7 +1,7 @@
 # Source: https://github.com/vllm-project/vllm-ascend/pull/28216
 meta:
   hardware:
-    ascend_950dt: supported
+    ascend_950dt: verified
   default_variant:
     ascend_950dt: ascend_w4a4_w4a8_950dt
   supported_variants:
