@@ -698,7 +698,7 @@ presets:
       pd_router: ascend
       pd_connector: mooncake_ascend
       frontend: python
-      features: { spec_decoding: true }
+      features: { spec_decoding: true, tool_calling: true }
       kv_offload: 'off'
     remove_args: ['--enable-expert-parallel', '--safetensors-load-strategy']
     args:
@@ -709,9 +709,6 @@ presets:
       - '--served-model-name'
       - qwen3.6
       - '--enable-prefix-caching'
-      - '--enable-auto-tool-choice'
-      - '--tool-call-parser'
-      - qwen3_xml
       - '--no-disable-hybrid-kv-cache-manager'
     json_args:
       --additional-config:
