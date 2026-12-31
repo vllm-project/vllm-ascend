@@ -9,7 +9,18 @@ add_modules_sources(
     OPTYPE hisparse_resolve_residency
     ACLNNTYPE aclnn
 )
-add_ops_compile_options(
-    OP_NAME HisparseResolveResidency
-    OPTIONS -Wno-deprecated-declarations --cce-auto-sync=off
-)
+if ("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+    add_ops_compile_options(
+        OP_NAME HisparseResolveResidency
+        COMPUTE_UNIT ascend950
+        OPTIONS -Wno-deprecated-declarations --cce-auto-sync=off
+                -mllvm -cce-vf-remove-membar=false
+                -mllvm -cce-aicore-hoist-movemask=false
+    )
+endif()
+if (NOT ASCEND_COMPUTE_UNIT STREQUAL "ascend950")
+    add_ops_compile_options(
+        OP_NAME HisparseResolveResidency
+        OPTIONS -Wno-deprecated-declarations --cce-auto-sync=off
+    )
+endif()

@@ -1,0 +1,7 @@
+pr: 28928
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp prefill workers in disaggregated deployments now read supported C4 and C8 KV caches
+      directly, avoiding temporary BF16 copies. With C8, compatible layers also share attention
+      scheduling metadata to reduce prefill overhead.

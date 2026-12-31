@@ -8,6 +8,7 @@ from vllm_ascend.ops.gbsa import (
     generic_block_sparse_attention,
     generic_block_sparse_attention_metadata,
 )
+from vllm_ascend.ops.triton.qwen4_exp.gate import qsa_masked_sigmoid_mul_out
 from vllm_ascend.ops.triton.qwen4_exp.gbsa_input_preparation import prepare_qsa_gbsa_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     GBSA_COMPRESS_RATIO,
@@ -41,12 +42,15 @@ def qsa_gbsa_attention(
     query_start_loc: torch.Tensor | None = None,
     max_query_len: int | None = None,
     saved_row_lengths: bool = False,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     q_scale: torch.Tensor | None = None,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     p_scale: torch.Tensor | None = None,
     used_q: torch.Tensor | None = None,
     has_visible: torch.Tensor | None = None,
+    gate_out: torch.Tensor | None = None,
+    full_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute BF16, A5 MXFP8/MXFP4, or A2/A3 INT8 GBSA attention over 128-token paged QSA caches."""
     if key_cache.ndim != 4 or value_cache.ndim != 4:
@@ -57,7 +61,7 @@ def qsa_gbsa_attention(
         raise ValueError("QSA GBSA requires matching Q/K head dimensions")
     is_int8 = p_scale is not None
     if is_int8 and not query.shape[0]:
-        output.zero_()
+        (full_output if full_output is not None else output).zero_()
         return output
     if is_int8:
         block_table = block_table[: seq_lens.shape[0]]
@@ -70,8 +74,10 @@ def qsa_gbsa_attention(
     if p_scale is not None:
         if k_scale is not None and k_scale.ndim == 4 and k_scale.shape[-1] == 1:
             k_scale = k_scale.squeeze(-1)
-        if query.dtype != torch.bfloat16 or key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
-            raise ValueError("QSA INT8 GBSA requires BF16 query and INT8 K/V cache")
+        if query.dtype not in (torch.float16, torch.bfloat16) or output.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError("QSA INT8 GBSA requires FP16/BF16 query and output")
+        if key_cache.dtype != torch.int8 or value_cache.dtype != torch.int8:
+            raise ValueError("QSA INT8 GBSA requires INT8 K/V cache")
         if (
             k_scale is None
             or k_scale.shape != (key_cache.shape[0], num_kv_heads, GBSA_PAGE_SIZE)
@@ -214,7 +220,7 @@ def qsa_gbsa_attention(
         is_consistent_topk=False,
     )
     if is_int8:
-        q_input, q_scale = quantize_qsa_query(query)
+        q_input, q_scale = prequantized_c8_query if prequantized_c8_query is not None else quantize_qsa_query(query)
     else:
         q_input = query.contiguous()
     metadata = prepared_metadata
@@ -264,7 +270,12 @@ def qsa_gbsa_attention(
             mask = ((logical_positions >= 0) & (kv_lengths[req_idx] > 0)).view(-1, 1, 1)
         else:
             mask = (kv_lengths > 0).view(-1, 1, 1)
-        torch.where(mask, result, result.new_zeros(()), out=output)
+        if gate_out is not None and output.device.type == "npu":
+            qsa_masked_sigmoid_mul_out(
+                result, gate_out, mask, full_output if full_output is not None else output, result.shape[0]
+            )
+        else:
+            torch.where(mask, result, result.new_zeros(()), out=output)
     elif not use_direct_output:
         output.copy_(result)
     return output
@@ -284,12 +295,16 @@ def qsa_int8_c8_attention(
     p_scale: torch.Tensor,
     *,
     key_scales: torch.Tensor,
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None,
     prefill_kv_length: int | None = None,
     layer: object = None,
     attn_metadata: object = None,
+    gate_out: torch.Tensor | None = None,
+    full_output: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
+        (full_output if full_output is not None else output).zero_()
         return output
     num_tokens = query.shape[0]
     reuse_selection = bool(layer is not None and getattr(getattr(layer, "indexer", None), "skip_topk", False))
@@ -350,11 +365,14 @@ def qsa_int8_c8_attention(
         query_start_loc=cu_q,
         max_query_len=max_q,
         saved_row_lengths=saved_row_lengths,
+        prequantized_c8_query=prequantized_c8_query,
         k_scale=key_scales,
         v_scale=v_scale,
         p_scale=p_scale,
         used_q=used_q,
         has_visible=has_vis,
+        gate_out=gate_out,
+        full_output=full_output,
     )
 
 

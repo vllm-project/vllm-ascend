@@ -69,6 +69,6 @@ the segment boundaries after capture. The [operator accuracy criteria](../../../
 also bound the maximum FP32 absolute error at 0.01.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_lora_shrink.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_lora_shrink.py
 pytest -q tests/ut/lora/test_punica_npu.py
 ```

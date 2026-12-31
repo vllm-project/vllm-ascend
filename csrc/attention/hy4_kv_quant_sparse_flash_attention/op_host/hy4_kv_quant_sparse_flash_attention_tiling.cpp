@@ -40,38 +40,43 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
         return ge::GRAPH_FAILED;
     }
 
-    // DFly shares one paged history across requests and prepends a tile of local causal slots.
+    if (sq <= 0 || sq > qsfa_a5_bsnd::MaxQueryRows || batch <= 0 || batch > qsfa_a5_bsnd::MaxDecodeRows / sq) {
+        return ge::GRAPH_FAILED;
+    }
+    // DFly shares one paged history across requests. The 128 local slots per query
+    // bound the number of selected IDs, not the request's query or local KV length.
     if (draft) {
         const auto& local = draft->GetStorageShape();
-        if (lengths || batch < 1 || sq < 1 || sq > 128 || batch > 768 / sq ||
+        if (lengths || batch > qsfa_a5_bsnd::MaxDecodeBatch ||
             k.GetDim(0) != 1 || sk < 1 || sk > INT32_MAX || k.GetDim(3) < 656 || k.GetDim(3) > INT32_MAX ||
             k.GetDim(3) % sizeof(uint32_t) || ids.GetDim(3) != 2048 + 128 ||
             local.GetDimNum() != 3 || local.GetDim(0) != batch || local.GetDim(1) != sq || local.GetDim(2) != 656) {
             return ge::GRAPH_FAILED;
         }
     }
-    const bool dense = !draft && !table && k.GetDim(0) == batch && k.GetDim(3) == 656;
+    const bool dense = !draft && !table && k.GetDim(0) == batch && k.GetDim(3) == 656 &&
+                       sk > 0 && sk <= std::numeric_limits<int32_t>::max();
     const bool original = dense && heads == 32 && width == 2048;
     const bool window = dense && heads == 64 && width == 512 && sk == 512;
     const bool validTable = table && table->GetStorageShape().GetDimNum() == 2 &&
                             table->GetStorageShape().GetDim(0) == batch;
-    const bool paged = validTable && k.GetDim(3) == 656 && sk == 64 && heads == 32 && width == 2054 &&
+    const bool paged = validTable && k.GetDim(3) == 656 && sk == 64 && heads == 32 &&
+                       width > 2048 && width <= qsfa_a5_bsnd::MaxPagedIndexWidth &&
                        k.GetDim(0) > 0 && k.GetDim(0) <= INT32_MAX / 64 &&
                        table->GetStorageShape().GetDim(1) == 33;
     const bool rawPaged = validTable && !lengths && k.GetDim(3) == qsfa_a5_bsnd::RawCacheBytes &&
                           sk >= qsfa_a5_bsnd::PageUnit && sk <= qsfa_a5_bsnd::MaxPageSize &&
                           sk % qsfa_a5_bsnd::PageUnit == 0 && k.GetDim(0) > 0 && k.GetDim(0) <= INT32_MAX / sk &&
-                          heads == 32 && width == 2048 && (sq == 1 || sq == 6) && batch > 0 && batch <= 768 / sq &&
+                          heads == 32 && width == 2048 && batch <= qsfa_a5_bsnd::MaxDecodeBatch &&
                           table->GetStorageShape().GetDim(1) > 0 &&
                           table->GetStorageShape().GetDim(1) <= qsfa_a5_bsnd::MaxTablePages;
     const auto* kvDesc = context->GetInputDesc(1);
     if (kvDesc == nullptr || kvDesc->GetDataType() != (rawPaged ? ge::DT_UINT8 : ge::DT_FLOAT8_E4M3FN)) {
         return ge::GRAPH_FAILED;
     }
-    const bool prefill = original && lengths == nullptr && batch == 1 && sq >= 512 && sq <= 8192 &&
-                         sk >= 2048 && sk <= std::numeric_limits<int32_t>::max();
-    const bool decode = (original || window || paged) && lengths != nullptr && batch > 0 && batch <= 768 &&
-                        sq == 1 && (!original || sk == 2048) &&
+    // Lengths distinguish compact Decode from Prefill even when both have the same S1.
+    const bool prefill = original && lengths == nullptr && batch == 1;
+    const bool decode = (original || window || paged) && lengths != nullptr &&
                         lengths->GetStorageShape().GetDimNum() == 1 &&
                         lengths->GetStorageShape().GetDim(0) == batch;
     if (!prefill && !decode && !draft && !rawPaged) {
@@ -90,7 +95,8 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
 
     auto platform = platform_ascendc::PlatformAscendC(platformInfo);
     const uint32_t rows = static_cast<uint32_t>(batch * sq * (window ? 2 : 1));
-    const uint32_t maximum = std::min({platform.GetCoreNumAic(), 32U, rows});
+    // Each MIX_AIC_1_2 work group needs one Cube core and two Vector cores.
+    const uint32_t maximum = std::min({platform.GetCoreNumAic(), platform.GetCoreNumAiv() / 2U, rows});
     if (maximum == 0) {
         return ge::GRAPH_FAILED;
     }
@@ -110,7 +116,8 @@ static ge::graphStatus Tiling(gert::TilingContext* context) {
     *data = {static_cast<int32_t>(batch), static_cast<int32_t>(sq),
              columns ? static_cast<int32_t>(columns * sk) : static_cast<int32_t>(sk), *scale,
              static_cast<int32_t>(k.GetDim(3)), static_cast<int32_t>(heads),
-             columns ? static_cast<int32_t>(k.GetDim(0)) : 0, columns, pageSize, multiplier};
+             columns ? static_cast<int32_t>(k.GetDim(0)) : 0, columns, pageSize, multiplier,
+             static_cast<int32_t>(width)};
     return ge::GRAPH_SUCCESS;
 }
 
