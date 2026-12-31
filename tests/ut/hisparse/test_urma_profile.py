@@ -14,7 +14,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.workspace import WorkspaceManager
 
 from vllm_ascend.feature_validation import _validate_hisparse_config, _validate_hisparse_graph_mode
-from vllm_ascend.hisparse import backend, host_pool
+from vllm_ascend.hisparse import backend, fused_ops, host_pool
 from vllm_ascend.hisparse.config import validate_urma_prefetch_config
 from vllm_ascend.hisparse.urma import group as urma_group
 from vllm_ascend.hisparse.urma import prefetch as urma_prefetch
@@ -60,6 +60,8 @@ class TestUrmaProfile(TestCase):
             (backend, "_allocate_resolver_workspace", object()),
             (backend, "_allocate_attention_lengths", None),
             (backend, "get_aux_stream", object()),
+            # URMA prefetch keeps upstream's decode; test_fused_ops_gate.py covers the fused one.
+            (fused_ops, "fused_ops_unsupported_reason", "URMA prefetch"),
         ):
             mock = patch.object(target, name, return_value=value)
             mock.start()

@@ -53,6 +53,11 @@ _NATIVE_PACKAGE = "vllm_ascend.vllm_ascend_C"
 _NATIVE_NAMESPACE = "_C_ascend"
 _REQUIRED_OPS = _FUSED_OPS + ("hisparse_mapped_host_view",)
 
+# Why this worker keeps upstream's HiSparse decode, once `resolve_fused_decode` has
+# settled it. A worker process serves one vLLM config.
+_UNRESOLVED = object()
+_decode_reason: Any = _UNRESOLVED
+
 # Dequant scale dtype the LIM kernel takes for each index-key dtype: the INT8
 # C8 indexer (A3) stores FP16 scales, the FP8 E4M3FN one (A5) stores FP32.
 _LIM_SCALE_DTYPES = {torch.int8: torch.float16, torch.float8_e4m3fn: torch.float32}
@@ -81,6 +86,8 @@ def _config_unsupported_reason(config: Any) -> str | None:
         return "an A3 or A5 device"
     if config.cache_config.cache_dtype != qlih_dtype or config.attention_config.indexer_kv_dtype != qlih_dtype:
         return f"kv cache and indexer KV dtype {qlih_dtype}"
+    if config.cache_config.block_size not in (None, LIM_CACHE_BLOCK_SIZE):
+        return f"block_size {LIM_CACHE_BLOCK_SIZE}"
     speculative = config.speculative_config
     if speculative is not None and (speculative.num_speculative_tokens or 0) > 13:
         return "at most 13 speculative tokens"
@@ -95,9 +102,10 @@ def _config_unsupported_reason(config: Any) -> str | None:
 
 
 def fused_ops_unsupported_reason(config: Any = None) -> str | None:
-    """Why the fused HiSparse decode is off, or None when it is on.
+    """What the vLLM config lacks for the fused HiSparse decode, or None when it has it all.
 
-    Whenever a reason is returned, HiSparse takes the default path of upstream vLLM."""
+    Layers are not built yet where the config settles page alignment and URMA, so
+    this is necessary only. `fused_decode_unsupported_reason` settles the rest."""
     if config is None:
         from vllm_ascend.ascend_config import _INIT_VLLM_CONFIG
 
@@ -109,6 +117,73 @@ def fused_ops_unsupported_reason(config: Any = None) -> str | None:
 
 def fused_ops_enabled(config: Any = None) -> bool:
     return fused_ops_unsupported_reason(config) is None
+
+
+def layer_fused_unsupported_reason(impl: Any) -> str | None:
+    """What one HiSparse layer lacks for the fused kernels, or None when it fits."""
+    if not impl.enable_sparse_sfa_c8:
+        return "a C8 sparse SFA layer"
+    if impl.topk != LIM_TOPK:
+        return f"TopK {LIM_TOPK}"
+    if impl.qk_rope_head_dim != 64:
+        return "qk_rope_head_dim 64"
+    return None
+
+
+def resolve_fused_decode(vllm_config: Any, forward_context: dict[str, Any]) -> str | None:
+    """Settle once whether this worker takes the fused HiSparse decode.
+
+    Runs once every layer is built. The kernels must fit each HiSparse layer and
+    the draft model must share its TopK; otherwise every layer keeps upstream's decode.
+    """
+    global _decode_reason
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+
+    reason = fused_ops_unsupported_reason(vllm_config)
+    layers = [layer for layer in forward_context.values() if getattr(layer, "hisparse_cache", None) is not None]
+    if reason is None:
+        for layer in layers:
+            impl = getattr(layer, "impl", None)
+            if not isinstance(impl, AscendHiSparseImpl):
+                reason = "an Ascend HiSparse SFA layer"
+            else:
+                reason = layer_fused_unsupported_reason(impl)
+            if reason is not None:
+                break
+    if reason is None:
+        drafts = sum(getattr(layer, "is_draft_layer", False) for layer in layers)
+        speculative = vllm_config.speculative_config or SimpleNamespace()
+        draft_hf_config = getattr(getattr(speculative, "draft_model_config", None), "hf_config", None)
+        shares_topk = getattr(speculative, "method", None) == "mtp" and getattr(
+            draft_hf_config, "index_share_for_mtp_iteration", False
+        )
+        if drafts > 1:
+            reason = "one HiSparse draft layer"
+        elif drafts and not shares_topk:
+            reason = "a draft model that shares its TopK indices"
+    for layer in layers:
+        impl = getattr(layer, "impl", None)
+        if isinstance(impl, AscendHiSparseImpl):
+            impl._fused_enabled = reason is None
+    _decode_reason = reason
+    logger.info(
+        "[hisparse] fused decode %s",
+        "on" if reason is None else f"off, it needs {reason}; keeping upstream's decode",
+    )
+    return reason
+
+
+def fused_decode_unsupported_reason(config: Any = None) -> str | None:
+    """Why this worker keeps upstream's HiSparse decode, or None when it takes the fused one.
+
+    Before `resolve_fused_decode` has run, the config alone answers."""
+    if _decode_reason is not _UNRESOLVED:
+        return _decode_reason
+    return fused_ops_unsupported_reason(config)
+
+
+def fused_decode_enabled(config: Any = None) -> bool:
+    return fused_decode_unsupported_reason(config) is None
 
 
 def _missing_native_ops(namespace: Any) -> list[str]:

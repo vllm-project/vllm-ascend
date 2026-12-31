@@ -542,14 +542,17 @@ The Decode Store contributes capacity without reading or saving request KV.
 #### Fused C8 decode with QLIH and Copy-SFA
 
 On A3 and Ascend 950, the same C8 decode takes the fused path by default;
-there is no flag to set. A deployment the fused path does not support keeps
-the default path and uses HisparseResolveResidency. On eligible Ascend 950 C8
-workloads, the default path overlaps refills with attention and prefetches KV
-rows for layers that reuse the index. The fused path turns that separate
-overlap path off for the group. The fused path needs Model Runner V2,
-HiSparseConnector (directly or nested in MultiConnector), PCP=1, PP=1, block
-size 128, TopK 2048 and a C8 cache. Rebuild the extension and custom operators
-together when updating a source installation.
+there is no flag to set. On eligible Ascend 950 C8 workloads, the default
+path overlaps refills with attention and prefetches KV rows for layers that
+reuse the index. The fused path turns that separate overlap path off for the
+group. The fused path needs Model Runner V2, HiSparseConnector (directly or
+nested in MultiConnector), PCP=1, PP=1, block size 128, TopK 2048 and a C8
+cache. Every HiSparse layer must be a C8 sparse SFA layer with TopK 2048 and
+`qk_rope_head_dim` 64, and an MTP draft model must share its TopK indices
+through one draft attention layer. A deployment outside this list keeps the
+default path and uses HisparseResolveResidency. The fused LIM and Copy-SFA
+operators come from flashinfer, and the vllm-ascend extension supplies the
+host pool view. Update both together when updating a source installation.
 
 For GLM-5.2, add `--spec-method mtp --spec-tokens 3` to the colocated example.
 On A3, set `--kv-cache-dtype int8` and `"indexer_kv_dtype":"int8"` in the
@@ -558,17 +561,18 @@ attention configuration. On Ascend 950, use FP8 for both caches.
 - A3 and Ascend 950 prepare block tables and fill flags for the next index
   group on AICPU during pure decode. Mixed batches, piecewise graphs and
   microbatches use the Torch planner. All layers in the group share one
-  selection and refill plan. Unsupported fused decode layouts raise an error.
+  selection and refill plan.
 - QLIH selects TopK tokens and identifies misses on AI Core. FE updates
   slot mappings and selects eviction candidates on AICPU while Copy-SFA
-  refills the cache and computes attention. Use zero to three speculative
-  tokens and a multiple of 32 hot slots per request.
+  refills the cache and computes attention. The fused path takes up to 13
+  speculative tokens. Use a multiple of 32 hot slots per request.
 - Both caches must use INT8 on A3 or FP8 on Ascend 950. An unsupported device
   or cache dtype keeps the default path. Missing native operators fail at
   startup.
 - With MTP3, keep `index_share_for_mtp_iteration` enabled for the single
-  draft attention layer. The first draft pass selects rows. The next two
-  reuse the source IDs and destination slots of the accepted row.
+  draft attention layer. With it disabled, the deployment keeps the default
+  path. The first draft pass selects rows. The next two reuse the source IDs
+  and destination slots of the accepted row.
 
 On Ascend 950 the private pinned Host pool is allocated on CPUs local to
 the NPU when the worker's CPU mask permits it. The worker restores its CPU

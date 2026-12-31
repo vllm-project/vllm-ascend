@@ -126,7 +126,11 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
 def test_hisparse_glm_mtp_indexer_inherits_fp8(layer, dtype, fp8_supported, quant_description, expected, monkeypatch):
     from vllm_ascend.attention import indexer as indexer_module
 
-    monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: NS(is_sparse_li_c8_layer=lambda _: False))
+    monkeypatch.setattr(
+        indexer_module,
+        "get_ascend_config",
+        lambda: NS(is_sparse_li_c8_layer=lambda _: False, is_sparse_li_c4_layer=lambda _: False),
+    )
     monkeypatch.setattr(indexer_module, "get_current_hardware_profile", lambda: NS(supports=lambda _: fp8_supported))
     backend = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
     torch.nn.Module.__init__(backend)
@@ -141,6 +145,29 @@ def test_hisparse_glm_mtp_indexer_inherits_fp8(layer, dtype, fp8_supported, quan
     )
 
     assert backend._uses_c8_cache(config) is expected
+    # __init__ resolves both flags through this hook; the C8 override must reach it.
+    assert backend._resolve_cache_quantization(config) == (expected, False)
+
+
+def test_hisparse_indexer_keeps_the_quantization_the_config_names(monkeypatch):
+    from vllm_ascend.attention import indexer as indexer_module
+
+    named = NS(c8=True, c4=True)
+    monkeypatch.setattr(
+        indexer_module,
+        "get_ascend_config",
+        lambda: NS(is_sparse_li_c8_layer=lambda _: named.c8, is_sparse_li_c4_layer=lambda _: named.c4),
+    )
+    backend = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
+    backend.k_cache = NS(prefix="model.layers.3.self_attn.indexer.k_cache")
+    config = NS(
+        model_config=NS(hf_config=NS(model_type="glm_moe_dsa")),
+        attention_config=NS(indexer_kv_dtype="bf16"),
+        speculative_config=None,
+    )
+    assert backend._resolve_cache_quantization(config) == (True, True)
+    named.c8 = named.c4 = False
+    assert backend._resolve_cache_quantization(config) == (False, False)
 
 
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
@@ -1071,7 +1098,7 @@ def prefill_mask_builder(monkeypatch, request):
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
-    builder._fused_decode_rows = getattr(request, "param", False)
+    builder._fused_decode = getattr(request, "param", False)
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
@@ -1471,14 +1498,9 @@ def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     indirect=["prefill_mask_builder"],
     ids=["fused", "unfused"],
 )
-def test_longest_decode_row_is_read_only_for_the_fused_planner(prefill_mask_builder, fused):
-    # From the scheduler's CPU query boundaries: [15, 1] must not pass as an
-    # average of 8 rows. Unfused, the builder leaves the field at its default.
-    expected = 15 if fused else 0
-    decode = prefill_mask_builder([0, 15, 16], 16, num_decodes=2)
-    assert decode.max_decode_query_len == expected
-    assert decode.c8_overlap is not fused
-    assert prefill_mask_builder([0, 4], 4, num_decodes=0).max_decode_query_len == 0
+def test_the_fused_decode_turns_off_the_separate_overlap_path(prefill_mask_builder, fused):
+    # The fused decode plans its own refills.
+    assert prefill_mask_builder([0, 15, 16], 16, num_decodes=2).c8_overlap is not fused
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])

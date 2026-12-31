@@ -13,7 +13,7 @@ import numpy as np
 from vllm.logger import logger
 from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 
-from vllm_ascend.hisparse.fused_ops import fused_ops_unsupported_reason
+from vllm_ascend.hisparse.fused_ops import fused_decode_unsupported_reason
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -75,7 +75,7 @@ class FusedHiSparseDecode:
 
 def bind_fused_hisparse_decode(runner: Any, draft_layer_names: set[str]) -> FusedHiSparseDecode | None:
     """Bind the fused HiSparse decode for ``runner``, or ``None`` where HiSparse keeps upstream's path."""
-    reason = fused_ops_unsupported_reason(runner.vllm_config)
+    reason = fused_decode_unsupported_reason(runner.vllm_config)
     if reason is not None:
         logger.info("HiSparse keeps the default decode path: the fused one needs %s", reason)
         return None

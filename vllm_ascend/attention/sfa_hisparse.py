@@ -42,7 +42,7 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.hisparse.fast_residency import build_fast_residency_inputs, supports_fast_residency
-from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+from vllm_ascend.hisparse.fused_ops import fused_decode_enabled, fused_ops_enabled, layer_fused_unsupported_reason
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.hisparse.urma.group import (
     register_urma_index_layer,
@@ -163,15 +163,6 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
     c8_overlap: bool = False
-    # Query rows of the longest decode request; 0 when there is none.
-    max_decode_query_len: int = 0
-
-
-def _max_decode_query_len(common_attn_metadata, num_decodes: int) -> int:
-    if num_decodes <= 0:
-        return 0
-    boundaries = common_attn_metadata.query_start_loc_cpu
-    return int(torch.diff(boundaries[: num_decodes + 1].to(torch.int64)).max())
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -196,18 +187,14 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
-        # Only the fused decode planner reads the longest decode request; the
-        # default path leaves the field at 0 and skips the read.
-        self._fused_decode_rows = fused_ops_enabled()
+        # The fused decode plans its own refills, so the group's separate
+        # overlap path stays off.
+        self._fused_decode = fused_decode_enabled()
 
     def _build(self, common_attn_metadata, draft_index=None):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index))
         metadata.num_reqs = common_attn_metadata.num_reqs
-        metadata.c8_overlap = metadata.num_decode_tokens > 0 and not self._fused_decode_rows
-        # From the scheduler's CPU query boundaries: no device read.
-        metadata.max_decode_query_len = (
-            _max_decode_query_len(common_attn_metadata, metadata.num_decodes) if self._fused_decode_rows else 0
-        )
+        metadata.c8_overlap = metadata.num_decode_tokens > 0 and not self._fused_decode
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -322,12 +309,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
         # Without the model shape the fused kernels take, the layer keeps upstream's decode.
-        self._fused_enabled = (
-            fused_ops_enabled(self.vllm_config)
-            and self.enable_sparse_sfa_c8
-            and self.topk == 2048
-            and self.qk_rope_head_dim == 64
-        )
+        self._fused_enabled = fused_ops_enabled(self.vllm_config) and layer_fused_unsupported_reason(self) is None
         eligible = (
             not self._fused_enabled
             and self.enable_sparse_sfa_c8

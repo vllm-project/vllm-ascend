@@ -1345,6 +1345,12 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
 
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        # The config alone misses a GLM MTP draft under FP8. Its C8 override lives in
+        # _uses_c8_cache, and __init__ reaches that only through this hook.
+        enable_c8, enable_c4 = super()._resolve_cache_quantization(vllm_config)
+        return enable_c8 or self._uses_c8_cache(vllm_config), enable_c4
+
     def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
         if super()._uses_c8_cache(vllm_config):
             return True

@@ -13,7 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
-from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+from vllm_ascend.hisparse.fused_ops import fused_decode_enabled, fused_ops_enabled, resolve_fused_decode
 from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
@@ -136,7 +136,9 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     leaders = []
-    fused = fused_ops_enabled()
+    # Settles here, where the config alone has said "on" but a built layer does
+    # not fit: every layer then takes the resolver workspace profiled below.
+    fused = resolve_fused_decode(vllm_config, forward_context) is None
     hisparse_layers = [
         layer for layer in forward_context.values() if getattr(layer, "hisparse_cache", None) is not None
     ]
@@ -278,7 +280,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
         leader_ops = None
-        fused = fused_ops_enabled()
+        fused = fused_decode_enabled()
         if runtime is group.leader:
             workspace = None
             if not fused:
@@ -345,6 +347,9 @@ class AscendHiSparseBackend(HiSparseBackend):
 
             if not is_c8:
                 raise ValueError("HiSparse QLIH requires C8 cache storage")
+            # Upstream can initialize the KV caches again and unbind the first
+            # ones. The group state outlives them; the model runner binds the
+            # fused decode again at the end of its initialize_kv_cache.
             state = getattr(group, "_ascend_profiled_fused", None)
             if state is not None and runtime is group.leader:
                 state.on_rebind()
