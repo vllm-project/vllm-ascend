@@ -81,7 +81,7 @@ def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, con
     runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
-    runner.debugger = None
+    runner._msprobe = None
     runner.adaptive_verification = adaptive_verification
     runner.ascend_config = SimpleNamespace(xlite_graph_config=SimpleNamespace(enabled=False))
     runner.eplb = Mock()

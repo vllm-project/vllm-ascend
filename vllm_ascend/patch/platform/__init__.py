@@ -17,6 +17,7 @@
 
 import vllm_ascend.patch.platform.patch_deepseek_v41_encoding  # noqa
 import vllm_ascend.patch.platform.patch_distributed  # noqa
+import vllm_ascend.patch.platform.patch_glm54_config  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
@@ -43,6 +44,8 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
 import vllm_ascend.patch.platform.patch_example_connector  # noqa
+
+import vllm_ascend.patch.platform.patch_preload  # noqa: F401
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -112,6 +115,8 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # pool. Uncapped allocation and full-attention managers retain upstream
 # behavior. Main uses upstream's recycling-aware admission calculation.
 # Upstream plan: remove this patch once v0.36.0 support ends.
+
+import vllm_ascend.patch.platform.patch_single_type_kv_cache_manager  # noqa: F401,E402
 
 import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa: F401,E402
 

@@ -31,7 +31,7 @@ def runner(buffers):
     runner._target_uses_flashmla = False
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None, speculative_config=None)
     runner.input_buffers = buffers
-    runner.debugger = None
+    runner._msprobe = None
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.PIECEWISE)
     runner.decode_query_len = 2
     runner.pcp_manager = None

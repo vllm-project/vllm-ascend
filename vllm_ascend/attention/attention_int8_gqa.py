@@ -30,16 +30,18 @@ import torch
 import torch_npu
 from vllm.logger import logger
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
+from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackendImpl,
     AscendMetadata,
 )
+from vllm_ascend.attention.context_parallel.common_cp import get_pcp_num_replicated_tokens
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
-    is_pcp_enabled,
     notify_kv_cache_written,
 )
+from vllm_ascend.compilation.updatable_graph import get_capture_resource
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -136,12 +138,13 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             "call per step for decode and prefill alike. KV written via "
             "the triton scatter kernels over the packet views."
         )
-        # Capture-safe constant: created lazily on first use (the eager
-        # warmup run always precedes graph capture) and then reused at a
-        # stable address -- replaying a graph must never repeat a
-        # host->device copy (aclrtMemcpy is rejected in GLOBAL capture).
-        self._p_scale = None
-        self._ones_v_scale = None
+        # Build the constants eagerly so their host-to-device copies happen
+        # during module setup instead of inside a graph capture window
+        # (aclrtMemcpy is rejected in GLOBAL capture). The helpers below keep
+        # the lazy device-change fallback.
+        device = torch.device("npu", torch.npu.current_device())
+        self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
+        self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
 
     def _validate_supported_config(self) -> None:
         """Reject unsupported combinations up front (review findings).
@@ -150,12 +153,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         actionable startup error instead of a cryptic operator or numerics
         failure later in the serve path.
         """
-        if is_pcp_enabled(self.vllm_config):
-            raise NotImplementedError(
-                "A3 QFA INT8 does not support prefill context parallelism: the "
-                "packed write path scatters only the local rank's K/V, while the "
-                "regular GQA path gathers the other ranks' K/V first."
-            )
         if self.vllm_config.cache_config.kv_cache_dtype_skip_layers:
             raise NotImplementedError(
                 "A3 QFA INT8 does not support --kv-cache-dtype-skip-layers: cache "
@@ -179,6 +176,14 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     # the step cache, c8_mxfp pattern)
     # ------------------------------------------------------------------
     def _step_cache(self, attn_metadata: AscendMetadata) -> dict:
+        # Static Kernel collects operators in a temporary plain NPUGraph that
+        # is never replayed. There is no active UpdatableGraph capture then,
+        # so get_capture_resource() hands out a fresh dict and keeps tensors
+        # produced by the dump out of both the shared step cache and the
+        # replayable graph. During a real FULL graph capture it owns the dict
+        # on the UpdatableGraph instead, preserving cross-layer reuse.
+        if torch.npu.is_current_stream_capturing():
+            return get_capture_resource(("qfa_int8_step_cache", id(attn_metadata)), dict)
         cache = getattr(attn_metadata, "qfa_int8_step_cache", None)
         if cache is None:
             cache = {}
@@ -240,25 +245,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
     def _step_paged_metadata(
         self,
         attn_metadata: AscendMetadata,
-        cu_seqlens_q: torch.Tensor,
-        seqused_kv: torch.Tensor,
-        max_seqlen_q: int,
-        mask_mode: int,
+        options: dict,
     ) -> torch.Tensor:
-        """Per-step V6 paged metadata, shared across layers.
+        """Build V6 paged metadata using the same options as attention.
 
-        Builds the metadata tensor via ``quant_flash_attn_metadata`` with the
-        same geometry as the upcoming main call (lengths, heads, mask and
-        layouts must match). The op runs inside the captured graph through
-        the step cache, so replayed graphs re-derive the plan from the actual
-        per-step lengths.
+        Captured graphs derive the plan from the live lengths on replay.
+        When the step cache is available, layers share the plan.
         """
         cache = self._step_cache(attn_metadata)
         meta = cache.get("paged_metadata")
         if meta is None:
             import flashinfer
 
-            options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             meta = flashinfer.quant_flash_attn_metadata(
                 self.num_heads,
                 self.num_kv_heads,
@@ -301,8 +299,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # (``self.reshape_and_cache(q, k, v, kv_cache, meta, output)``), so it
         # lands in ``*args`` here, not ``kwargs``.
         output = args[0] if args else kwargs.get("output")
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        if key is None or value is None or num_actual_tokens == 0:
+        if key is None or value is None or (not attn_metadata.pcp_partitioned and attn_metadata.num_actual_tokens == 0):
             return query, key, value, output
 
         if len(kv_cache) != 3:
@@ -311,8 +308,26 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
         k_nz, k_descale, v_nz = kv_cache
 
+        if attn_metadata.pcp_partitioned:
+            local_tokens = attn_metadata.pcp_local_num_input_tokens
+            assert local_tokens is not None
+            if key.shape[0] < local_tokens or value.shape[0] < local_tokens:
+                raise RuntimeError(
+                    "PCP GQA input is shorter than the rank-local padded batch: "
+                    f"key={key.shape[0]}, value={value.shape[0]}, expected at least {local_tokens}."
+                )
+            (key, value), slot_mapping = _gather_prefill_cache_inputs(
+                (key[:local_tokens], value[:local_tokens]),
+                attn_metadata.slot_mapping,
+                get_pcp_num_replicated_tokens(attn_metadata.num_decode_tokens, self.is_pcp_decode_sharded),
+            )
+        else:
+            n = attn_metadata.num_actual_tokens
+            key, value = key[:n], value[:n]
+            slot_mapping = attn_metadata.slot_mapping[:n]
+
         # Per-token-head dynamic K quantization: payload + FP32 descale [T, N].
-        k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key[:num_actual_tokens], dst_type=torch.int8)
+        k_int8, k_descale_tok = torch_npu.npu_dynamic_quant(key, dst_type=torch.int8)
         # V static per-head scale: the calibrated fa_v.scale channel
         # (layer.v_cache_scale, ones fallback for uncalibrated weights). The
         # fused npu_quantize replaces the manual round/clamp/cast chain
@@ -323,9 +338,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         v_scale = kwargs.get("v_scale")
         if v_scale is None:
             v_scale = self._layer_v_scale(None)
-        v_int8 = torch_npu.npu_quantize(value[:num_actual_tokens], v_scale, None, torch.int8, axis=1, div_mode=True)
+        v_int8 = torch_npu.npu_quantize(value, v_scale, None, torch.int8, axis=1, div_mode=True)
 
-        slot_mapping = attn_metadata.slot_mapping[:num_actual_tokens]
         pages, pos = self._step_slot_index(attn_metadata, slot_mapping, k_nz.shape[3])
 
         # Padded rows arrive clamped to slot 0 (null block), keeping shapes
@@ -387,14 +401,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
         num_tokens = attn_metadata.num_actual_tokens
-        if num_tokens <= 0:
-            # The window contract holds on an idle step too: a layer that
-            # returns without recording its load gate leaves the layerwise
-            # pool waiting for it. attention_v1.forward_impl() enters the
-            # window before its own zero-token return for the same reason.
-            with attention_transfer_window():
-                return output
-
         k_nz, k_descale_4d, v_nz = kv_cache
         # The operator expects the 3-D (Bn, N, Bs) descale; the trailing
         # singleton exists only for Mooncake's per-block shape dispatch.
@@ -406,8 +412,18 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
 
         # KV-sharing consumer layers reuse another layer's cache; writing
         # their (dummy) K/V would corrupt the shared slots.
-        if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
+        if (
+            (num_tokens > 0 or attn_metadata.pcp_partitioned)
+            and key is not None
+            and value is not None
+            and self.kv_sharing_target_layer_name is None
+        ):
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output, v_scale=v_scale)
+
+        if num_tokens <= 0:
+            # Idle ranks still participate in PCP cache writes and the layerwise load gate.
+            with attention_transfer_window():
+                return output
 
         # Attention on the quantized cache.
         import flashinfer
@@ -424,11 +440,8 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         cu_seqlens_q = cu_seqlens_q[: batch_size + 1]
         seqused_kv = seqused_kv[:batch_size]
         with attention_transfer_window():
-            # The metadata op and the main call must see the same geometry
-            # (lengths, heads, mask, layouts); both consume these slices.
-            paged_metadata = self._step_paged_metadata(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
-
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
+            paged_metadata = self._step_paged_metadata(attn_metadata, options)
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,

@@ -196,6 +196,25 @@ class AscendSharedExperts:
         self.swiglu_beta = 0.0 if moe_config.swiglu_beta is None else moe_config.swiglu_beta
         self.is_sequence_parallel = moe_config.is_sequence_parallel
         self.situ_activation = layer.act_fn if isinstance(layer.act_fn, SituAndMul) else None
+        if (
+            self.situ_activation is None
+            and self.swiglu_limit == 0.0
+            and get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP)
+        ):
+            # Import locally to avoid a cycle. method_adapters loads this module
+            # via ops.fused_moe before defining the base classes used by methods.online.
+            from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+
+            # Shared linears can use a different recipe from the routed experts.
+            # Use contiguous [gate, up] for online INT8 and leave checkpoint layouts untouched.
+            if all(
+                isinstance(getattr(proj, "quant_method", None), AscendInt8PerChannelOnlineLinearMethod)
+                for proj in (layer.gate_up_proj, layer.down_proj)
+            ):
+                mode = 0 if self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0 else 1
+                # TODO: Remove the finite bound once all supported aclnn V2 builds accept
+                # zero as "no clipping" in both modes (EZ0026 on Ascend 950).
+                self._online_int8_swiglu = (mode, torch.finfo(torch.float32).max)
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
@@ -810,6 +829,18 @@ class AscendSharedExperts:
         split_out = self.part2(test_input, down_input)
 
         if not torch.allclose(integrated_out, split_out):
+            # On 310P, split-K rounding can shift the FP16 gate by one ULP before sigmoid.
+            if (
+                self.in_dtype == torch.float16
+                and integrated_out.dtype == split_out.dtype == torch.float16
+                and getattr(self.layer, "expert_gate", None) is not None
+                and get_current_hardware_profile().supports(HardwareCapability.FUSED_MOE_COMPATIBILITY)
+                and torch.allclose(integrated_out, split_out, rtol=1e-3, atol=8e-6)
+            ):
+                logger.warning_once(
+                    "310P FP16 shared expert validation passed only with relaxed tolerances (rtol=1e-3, atol=8e-6)."
+                )
+                return
             diff = (integrated_out - split_out).abs()
             logger.error(
                 "[fused_moe/layer] Shared expert split computation validation failed."
@@ -1233,6 +1264,7 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
+            mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,
@@ -1243,8 +1275,8 @@ class AscendSharedExperts:
                 group_index=None,
                 activate_left=True,
                 quant_mode=1,
-                swiglu_mode=1,
-                clamp_limit=self.swiglu_limit,
+                swiglu_mode=mode,
+                clamp_limit=limit,
                 **(
                     {}
                     if not get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_TUNING_ARGS)

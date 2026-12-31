@@ -1,6 +1,7 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, ClassVar, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import torch
 import torch_npu
@@ -74,6 +75,8 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
+from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
+from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_eligibility import supports_decode_norm_layer
 from vllm_ascend.ops.triton.flash_attention_output import flash_attention_gate, register_flash_attention_gate_warmup
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
 from vllm_ascend.quantization.methods import (
@@ -82,6 +85,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -95,6 +99,9 @@ from vllm_ascend.utils import (
     maybe_trans_nz,
 )
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
+
+if TYPE_CHECKING:
+    from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_preprocess import DecodeNormLaunch, NoPEDecodeNorm
 
 # NoPE sparse MLA operator helpers.
 SMLA_METADATA_SIZE = 2048
@@ -938,6 +945,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     # SFA consumes top-k indices itself and has no native dense-MHA entrypoint.
     is_sparse: ClassVar[bool] = True
+    _decode_norm: "NoPEDecodeNorm | None" = None
     supports_dense_mha_prefill: bool = False
 
     # ``W_UV``/``W_UK_T`` are injected during ``process_weights_after_loading``
@@ -1031,7 +1039,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         kv_transfer_config = self.vllm_config.kv_transfer_config
         self.is_kv_producer = kv_transfer_config is not None and kv_transfer_config.is_kv_producer
         self.is_kv_consumer = kv_transfer_config is not None and kv_transfer_config.is_kv_consumer
-
         self.sfa_qsfa_tile_size = SFA_QSFA_TILE_SIZE
         self.sfa_qsfa_packed_kv_head_dim = 0
         self.sfa_qsfa_k_nope_clip_alpha: torch.Tensor | None = None
@@ -1251,6 +1258,45 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.hif8_kv_descale = layer.hif8_kv_descale
         self.hif8_q_scale_reciprocal = layer.hif8_q_scale_reciprocal
         self.hif8_kv_scale_reciprocal = layer.hif8_kv_scale_reciprocal
+
+    def configure_decode_norm(self, act_dtype: torch.dtype, *, quantize_q: bool) -> None:
+        self._decode_norm = None
+        q_norm = self.q_a_layernorm
+        kv_norm = self.kv_a_layernorm
+        if not (
+            self.is_kv_consumer
+            and not self.is_kv_producer
+            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and self.enable_sparse_sfa_c8
+            and type(self) is AscendSFAImpl
+            and self.preprocess_type == PreprocessType.NATIVE
+            and not self.use_pcp
+            and self.vllm_config.parallel_config.decode_context_parallel_size == 1
+            and self.c8_cache_dtype == torch.float8_e4m3fn
+            and act_dtype == torch.bfloat16
+            and q_norm is not None
+            and kv_norm is not None
+            and not getattr(q_norm, "bias_loaded", False)
+            and get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
+        ):
+            return
+        if not (
+            supports_decode_norm_layer(
+                self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim, q_norm.weight, kv_norm.weight
+            )
+            and is_ascend_tilelang_available()
+        ):
+            return
+
+        from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_preprocess import get_nope_decode_norm
+
+        norm = get_nope_decode_norm(
+            torch.npu.current_device(), q_norm.variance_epsilon, kv_norm.variance_epsilon, quantize_q
+        )
+        kernel_config = getattr(self.vllm_config, "kernel_config", None)
+        if getattr(kernel_config, "enable_jit_warmup", True):
+            norm.register_warmup()
+        self._decode_norm = norm
 
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):
@@ -1662,6 +1708,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         slot_mapping: torch.Tensor,
         *,
         attn_metadata: M | None = None,
+        use_indexer: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1689,7 +1736,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             rmsnorm_gamma_ckv=self.kv_a_layernorm.weight.data,
             rmsnorm_epsilon_cq=self.q_a_layernorm.variance_epsilon,
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
-            query_norm_flag=self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
+            query_norm_flag=use_indexer and self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
             qc_qr_scale=1.0,
             kc_scale=1.0,
             cache_mode="PA_BSND",
@@ -1771,6 +1818,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
 
+        if not use_indexer:
+            return hidden_states, ql_nope, q_pe, None
         if getattr(self, "_nope_native_indexer_query", False):
             # KPool consumes the original BF16 query; Prolog's INT8 query would change its top-k inputs.
             assert self.fused_qkv_a_proj is not None
@@ -1964,21 +2013,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         group = get_pcp_group()
         gathered = group.all_gather(packed, dim=0)
         if self.enable_sparse_sfa_c8:
-            # Preserve packed K, RoPE and scale bytes, including FP8 storage.
-            # The paired scatter writes the same payload to the same cache.
-            packed_kv = gathered.unsqueeze(1)
-            cache_bytes = main_cache[0].view(torch.int8)
-            key, value = packed_kv, packed_kv
-            key_cache, value_cache = cache_bytes, cache_bytes
-        else:
-            k_nope, k_pe = gathered.split([kv_cache[0].shape[-1], kv_cache[1].shape[-1]], dim=-1)
-            key, value = k_nope.unsqueeze(1), k_pe.unsqueeze(1)
-            key_cache, value_cache = kv_cache[0], kv_cache[1]
+            # C8 packs K, RoPE and scales in one row. Preserve the raw bytes even with FP8 storage.
+            _write_paged_cache(main_cache[0].view(torch.int8), gathered, global_slots)
+            return
+
+        k_nope, k_pe = gathered.split([kv_cache[0].shape[-1], kv_cache[1].shape[-1]], dim=-1)
         DeviceOperator.reshape_and_cache(
-            key=key,
-            value=value,
-            key_cache=key_cache,
-            value_cache=value_cache,
+            key=k_nope.unsqueeze(1),
+            value=k_pe.unsqueeze(1),
+            key_cache=kv_cache[0],
+            value_cache=kv_cache[1],
             slot_mapping=global_slots,
         )
 
@@ -2064,6 +2108,23 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert attn_metadata.pcp_slot_mapping is not None
             return attn_metadata.pcp_slot_mapping
         return attn_metadata.slot_mapping
+
+    def _select_decode_norm(
+        self, qkv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor
+    ) -> "DecodeNormLaunch | None":
+        norm = self._decode_norm
+        if norm is None:
+            return None
+        context = get_forward_context()
+        mode = context.cudagraph_runtime_mode
+        if mode == CUDAGraphMode.NONE:
+            # The merged draft graph records decode steps with runtime mode NONE.
+            extra = context.additional_kwargs
+            if not (extra.get("capturing") and extra.get("is_draft_model") and not extra.get("is_draft_model_prefill")):
+                return None
+        elif mode != CUDAGraphMode.FULL:
+            return None
+        return norm.prepare(qkv, slots, cache, self.sfa_qsfa_packed_kv_head_dim)
 
     def _compose_sfa_kv_cache(self, kv_cache) -> tuple[torch.Tensor, ...] | None:
         """Compose split cache handles into the tuple expected by SFA kernels.
@@ -2183,11 +2244,19 @@ class AscendSFAImpl(MLAAttentionImpl):
         assert output is not None, "Output tensor must be provided."
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
-        pcp_partitioned = attn_metadata is not None and attn_metadata.pcp_partitioned
-        has_prefill = pcp_partitioned and self._has_pcp_prefill_for_o_proj(attn_metadata)
-        needs_global_metadata = pcp_partitioned and (has_prefill or self.is_pcp_decode_sharded)
-        with self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill):
+        with self._o_proj_batch(attn_metadata):
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
+
+    def _o_proj_batch(self, attn_metadata: M | None):
+        """Use the same projection mode on every PCP rank, including ranks with no local queries."""
+        if self._parallel_o_proj is None:
+            return nullcontext()
+        has_prefill = False
+        needs_global_metadata = False
+        if attn_metadata is not None and attn_metadata.pcp_partitioned:
+            has_prefill = self._has_pcp_prefill_for_o_proj(attn_metadata)
+            needs_global_metadata = has_prefill or self.is_pcp_decode_sharded
+        return self._parallel_o_proj.batch(needs_global_metadata=needs_global_metadata, has_prefill=has_prefill)
 
     def _forward_impl(
         self,
@@ -2298,17 +2367,20 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
         else:
+            decode_norm = None
             if self.prepare_native_inputs_hook is not None:
                 q_c, kv_no_split = self.prepare_native_inputs_hook(hidden_states)
             else:
                 assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
                 qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-                q_c, kv_no_split = qkv_lora.split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
-                assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-                q_c = self.q_a_layernorm(q_c)
+                decode_norm = self._select_decode_norm(qkv_lora, slot_mapping_sfa, kv_cache[0])
+                if decode_norm is None:
+                    q_c, kv_no_split = qkv_lora.split(
+                        [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                        dim=-1,
+                    )
+                    assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+                    q_c = self.q_a_layernorm(q_c)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2320,19 +2392,21 @@ class AscendSFAImpl(MLAAttentionImpl):
                 # Wait before the first main or indexer cache access.
                 self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
 
-            kv_outputs: Callable[[], tuple] | tuple | None
-            if kv_no_split is None:
-                # A sharing layer reads the latent cache its neighbour owns, so
-                # it must neither recompute KV nor write the cache itself. It
-                # still reaches the written hook below.
-                kv_outputs = None
-                k_pe = k_nope = knope_scale = None
+            kv_outputs: Callable[[], tuple] | tuple | None = None
+            if decode_norm is not None:
+                assert self.q_a_layernorm is not None and self.kv_a_layernorm is not None
+                q_c, quantized_q = decode_norm(self.q_a_layernorm.weight, self.kv_a_layernorm.weight)
+                q_input = q_c if quantized_q is None else PreparedLinearInput(*quantized_q, q_c.dtype)
             else:
-                kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
-                # Preserve immediate non-PCP writes, including offload subclass commits.
-                kv_outputs = (
-                    self.exec_kv(*kv_args, defer_wait=True) if attn_metadata.pcp_partitioned else self.exec_kv(*kv_args)
-                )
+                q_input = q_c
+                if kv_no_split is not None:
+                    kv_args = (kv_no_split, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata)
+                    # Preserve immediate non-PCP writes, including offload subclass commits.
+                    kv_outputs = (
+                        self.exec_kv(*kv_args, defer_wait=True)
+                        if attn_metadata.pcp_partitioned
+                        else self.exec_kv(*kv_args)
+                    )
             # Prioritize cache inputs before weights consumed after attention.
             if self.runtime_has_indexer and hasattr(type(self.indexer), "prepare_pcp_hidden"):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
@@ -2344,7 +2418,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 q_nope, q_pe = prepare_query(self.q_proj(q_c)[0], cos, sin, decode_only)
                 ql_nope = self._absorb_query(q_nope)
             else:
-                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
+                ql_nope, q_pe = self._q_proj_and_k_up_proj(q_input)
             if kv_outputs is not None:
                 if callable(kv_outputs):
                     kv_outputs = kv_outputs()
