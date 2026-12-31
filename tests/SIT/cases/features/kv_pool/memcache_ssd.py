@@ -219,6 +219,10 @@ def make_memcache_ssd_hit_probe(
     metrics_url: str,
     underfs_root: str,
     *,
+    pressure_batches: list[list[list[int]]] | None = None,
+    pressure_settle_seconds: float = 0.0,
+    reset_local_cache: bool = False,
+    reference_prompt_ids: Sequence[int] | None = None,
     tag: str = "",
     timeout_seconds: float = 120.0,
     poll_seconds: float = 5.0,
@@ -226,9 +230,11 @@ def make_memcache_ssd_hit_probe(
 ) -> Callable[[str], None]:
     """Gate memcache SSD write and read across R1-R3 via a ``storage_probe``.
 
-    Record the baseline after R1, require eviction/flush/UnderFS data and drained
-    eviction before R2, and require SSD->DRAM reads after R3. Missing storage
-    activity is a watch setup failure, not a pool assertion.
+    When ``pressure_batches`` is set, the ``before_r2`` stage sends each batch
+    (one distinct prompt per replica) and waits ``pressure_settle_seconds``
+    before gating. Record the baseline after R1, require eviction/flush/UnderFS
+    data and drained eviction before R2, and require SSD->DRAM reads after R3.
+    Missing storage activity is a watch setup failure, not a pool assertion.
     """
     window: dict[str, Any] = {}
 
@@ -240,6 +246,22 @@ def make_memcache_ssd_hit_probe(
             baseline = window.get("after_r1")
             if baseline is None:
                 raise WatchSetupError(f"[{tag}] tier-3 probe saw R2 without an R1 baseline")
+            if pressure_batches:
+                if reference_prompt_ids is None:
+                    raise WatchSetupError(f"[{tag}] tier-3 pressure needs the R1 prompt for isolation")
+                pressure_samples = [prompt for batch in pressure_batches for prompt in batch]
+                assert_distinct_prompts(reference_prompt_ids, pressure_samples, tag=tag)
+                for index, batch in enumerate(pressure_batches):
+                    if reset_local_cache:
+                        reset_local_prefix_cache(runner)
+                    runner.generate_greedy(batch, 1)
+                    print(
+                        f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_batches)} "
+                        f"prompts={len(batch)} tokens={len(batch[0])}",
+                        flush=True,
+                    )
+                if pressure_settle_seconds > 0:
+                    time.sleep(pressure_settle_seconds)
             deadline = time.monotonic() + timeout_seconds
             metrics = baseline
             evict_delta = 0.0

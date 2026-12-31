@@ -161,7 +161,7 @@ def assert_hit_tokens_at_least(
 
 
 def assert_no_hit(before: PoolSnapshot, after: PoolSnapshot, *, tag: str = "") -> None:
-    """R4: a disjoint prompt must not hit (key isolation)."""
+    """A disjoint prompt must not hit (key isolation)."""
     dh = before.delta_hits(after)
     assert dh == 0, (
         f"[{tag}] isolation failed: expected 0 external hits for a disjoint prompt, "
@@ -276,6 +276,16 @@ def build_pool_accuracy_prompt(
     return ids
 
 
+def build_pool_watch_prompts(
+    tokenizer: Any, target_tokens: int, max_model_len: int, secret: str = POOL_SECRET
+) -> tuple[list[int], list[int]]:
+    """Keep the measured hit prompt unchanged and give accuracy a distinct first block."""
+    prefix = tokenizer.encode("Accuracy check.\n", add_special_tokens=False)
+    hit_ids = build_pool_accuracy_prompt(tokenizer, target_tokens, max_model_len - len(prefix), secret)
+    assert prefix and prefix[0] != hit_ids[0], "Accuracy must not warm the first cache block of R1"
+    return prefix + hit_ids, hit_ids
+
+
 def extract_pool_answer(text: str) -> str:
     match = POOL_ANSWER_RE.search(text)
     if match is not None:
@@ -353,17 +363,18 @@ def run_pool_hit_sequence(
     expected_hit_tokens: int | None = None,
     min_hit_tokens: int | None = None,
     reset_local_cache: bool = False,
+    check_cold_miss: bool = False,
     check_output: bool = False,
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
-    # DP pressure batches: one distinct prompt per replica; pool keys omit DP rank.
-    pressure_batches: list[list[list[int]]] | None = None,
     pressure_settle_seconds: float = 0.0,
     storage_probe: Callable[[str], None] | None = None,
     tolerance: float = 0.9,
     tag: str = "",
 ) -> dict[str, Any]:
     """Run R1 cold write -> R2/R3 hit -> R4 disjoint miss.
+
+    Set ``check_cold_miss`` to verify that R1 reused no external cache blocks.
 
     ``prompt_ids`` supplies a measured long natural-language prompt;
     ``answer_secret`` asserts the cold and hit answers. ``replicas`` scales with
@@ -381,8 +392,6 @@ def run_pool_hit_sequence(
     grows the working set. ``pressure_settle_seconds`` lets an asynchronously
     offloading backend finish its write-back before the hit rounds read the
     prefix back (0 keeps the sequence tight for synchronous tiers).
-    ``pressure_batches`` is an alternative for DP cases that need a distinct
-    pressure prompt per replica; every batch is sent as one request group.
     ``storage_probe`` is called with ``"after_r1"`` once the first round has
     written the shared prefix, with ``"before_r2"`` once the pressure prompts
     have settled and with ``"after_r3"`` right after the third round, so a
@@ -433,17 +442,14 @@ def run_pool_hit_sequence(
             tag=round_full_tag,
         )
 
-    if pressure_prompts and pressure_batches:
-        raise ValueError("pass pressure_prompts or pressure_batches, not both")
-    pressure_samples = list(pressure_prompts or [])
-    for batch in pressure_batches or []:
-        pressure_samples.extend(batch)
-
     # R1: cold start writes the pool; writes are visible when generate() returns.
-    if pressure_samples:
-        assert_distinct_prompts(prompt_a, pressure_samples, tag=tag)
+    if pressure_prompts:
+        assert_distinct_prompts(prompt_a, pressure_prompts, tag=tag)
+    before_cold = snapshot_metrics(runner) if check_cold_miss else None
     cold, cold_texts = _generate(prompt_a)
     snap1 = snapshot_metrics(runner)
+    if before_cold is not None:
+        assert_no_hit(before_cold, snap1, tag=f"{tag} R1")
     if storage_probe is not None:
         storage_probe("after_r1")
 
@@ -451,15 +457,6 @@ def run_pool_hit_sequence(
     # the DRAM tier past its eviction watermark, spilling the oldest pages -
     # the shared prefix - down to the storage tier. The pressure prompts are
     # disjoint content, so they add no external hits to the R1->R2 delta.
-    for index, batch in enumerate(pressure_batches or []):
-        _reset_local()
-        runner.generate_greedy(batch, 1)
-        print(
-            f"[kv_pool_pressure] {tag} {index + 1}/{len(pressure_batches or [])} "
-            f"prompts={len(batch)} tokens={len(batch[0])}",
-            flush=True,
-        )
-
     prompts: list[list[int]] = pressure_prompts or []
     for index, pressure_ids in enumerate(prompts):
         _generate(pressure_ids)
@@ -467,7 +464,7 @@ def run_pool_hit_sequence(
             f"[kv_pool_pressure] {tag} {index + 1}/{len(prompts)} tokens={len(pressure_ids)}",
             flush=True,
         )
-    if (prompts or pressure_batches) and pressure_settle_seconds > 0:
+    if prompts and pressure_settle_seconds > 0:
         time.sleep(pressure_settle_seconds)
     if storage_probe is not None:
         storage_probe("before_r2")

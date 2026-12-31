@@ -40,6 +40,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     WatchSetupError,
     assert_hit_tokens_at_least,
     build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
@@ -694,7 +695,9 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
     os.makedirs(underfs_root, exist_ok=True)
     metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(DSV41_MODEL), trust_remote_code=True)
-    prefix = build_pool_accuracy_prompt(tokenizer, COLOCATION_PROMPT_TOKENS, COLOCATION_MAX_MODEL_LEN, secret="7391")
+    accuracy_ids, prefix = build_pool_watch_prompts(
+        tokenizer, COLOCATION_PROMPT_TOKENS, COLOCATION_MAX_MODEL_LEN, secret="7391"
+    )
     case_tag = "nightly-dsv41-flash-colocation"
     pressure_batches = [
         [
@@ -709,14 +712,22 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
     ]
 
     def accuracy(runner: Any) -> list[float]:
-        outputs = runner.generate_greedy([prefix], max_tokens=SECRET_ACC_MAX_TOKENS)
+        outputs = runner.generate_greedy([accuracy_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
         answer = extract_pool_answer(outputs[0][1])
         assert answer == "7391", answer
         print(f"[kv_pool_acc] secret answer={answer}", flush=True)
         return [1.0]
 
     def hit(runner: Any) -> dict[str, Any]:
-        ssd_probe = make_memcache_ssd_hit_probe(runner, metrics_url, underfs_root, tag=case_tag)
+        ssd_probe = make_memcache_ssd_hit_probe(
+            runner,
+            metrics_url,
+            underfs_root,
+            pressure_batches=pressure_batches,
+            pressure_settle_seconds=COLOCATION_SSD_PRESSURE_SETTLE_SECONDS,
+            reference_prompt_ids=prefix,
+            tag=case_tag,
+        )
         summary = run_pool_hit_sequence(
             runner,
             block_size=128,
@@ -729,9 +740,8 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             min_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
             max_tokens=SECRET_ACC_MAX_TOKENS,
             answer_secret="7391",
-            pressure_batches=pressure_batches,
-            pressure_settle_seconds=COLOCATION_SSD_PRESSURE_SETTLE_SECONDS,
             storage_probe=ssd_probe,
+            check_cold_miss=True,
             tag=case_tag,
         )
         summary["hit_outputs"] = summary["hit_outputs"][:1]

@@ -21,7 +21,7 @@ from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManag
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
-    build_pool_accuracy_prompt,
+    build_pool_watch_prompts,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
@@ -167,10 +167,10 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
     os.makedirs(underfs_root, exist_ok=True)
     metrics_url = f"http://127.0.0.1:{get_open_port()}"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(QWEN38_MODEL), trust_remote_code=True)
-    prompt_ids = build_pool_accuracy_prompt(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
+    accuracy_ids, prompt_ids = build_pool_watch_prompts(tokenizer, QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_MAX_MODEL_LEN)
     case_tag = "nightly-qwen38-27B-w8a8-align"
-    pressure_prompts = [
-        build_ssd_pressure_prompt(QWEN_POOL_PROMPT_TOKENS, index, f"{case_tag}-hit")
+    pressure_batches = [
+        [build_ssd_pressure_prompt(QWEN_POOL_PROMPT_TOKENS, index, f"{case_tag}-hit")]
         for index in range(QWEN_POOL_SSD_PRESSURE_PROMPTS)
     ]
     state: dict[str, int] = {}
@@ -215,13 +215,22 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
         answer = runner.model.generate([prompt], SamplingParams(temperature=0, max_tokens=32), use_tqdm=False)
         assert answer[0].outputs[0].text.strip() == "5959", answer
 
-        planted_outputs = runner.generate_greedy([prompt_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
+        planted_outputs = runner.generate_greedy([accuracy_ids], max_tokens=SECRET_ACC_MAX_TOKENS)
         planted_answer = extract_pool_answer(planted_outputs[0][1])
         assert planted_answer == POOL_SECRET, planted_answer
         print(f"[kv_pool_acc] planted answer_len={len(planted_answer)}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
-        ssd_probe = make_memcache_ssd_hit_probe(runner, metrics_url, underfs_root, tag=case_tag)
+        ssd_probe = make_memcache_ssd_hit_probe(
+            runner,
+            metrics_url,
+            underfs_root,
+            pressure_batches=pressure_batches,
+            pressure_settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
+            reset_local_cache=True,
+            reference_prompt_ids=prompt_ids,
+            tag=case_tag,
+        )
         summary = run_pool_hit_sequence(
             runner,
             block_size=state["block_size"],
@@ -233,9 +242,8 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
             max_tokens=SECRET_ACC_MAX_TOKENS,
             reset_local_cache=True,
             answer_secret=POOL_SECRET,
-            pressure_prompts=pressure_prompts,
-            pressure_settle_seconds=QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS,
             storage_probe=ssd_probe,
+            check_cold_miss=True,
             tag=case_tag,
         )
         pool_hit = int(summary["r3"])
