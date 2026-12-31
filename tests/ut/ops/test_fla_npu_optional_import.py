@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib
+import subprocess
 import sys
+import textwrap
 from contextlib import contextmanager
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +16,38 @@ import torch
 from vllm_ascend.ops.fla_utils import make_missing_fla_op
 
 _FLA_MODULE_NAMES = ("fla_npu", "fla_npu.ops", "fla_npu.ops.ascendc")
+_MISSING = object()
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
+
+
+def _snapshot_parent_attrs(module_names: set[str]) -> dict[tuple[str, str], object]:
+    """Capture existing submodule attributes on already-imported parent packages."""
+    saved: dict[tuple[str, str], object] = {}
+    for name in module_names:
+        if "." not in name:
+            continue
+        parent_name, attr_name = name.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            saved[(parent_name, attr_name)] = getattr(parent, attr_name, _MISSING)
+    return saved
+
+
+def _restore_parent_attrs(module_names: set[str], saved_attrs: dict[tuple[str, str], object]) -> None:
+    """Restore parent package attributes mutated by importlib.import_module."""
+    for name in module_names:
+        if "." not in name:
+            continue
+        parent_name, attr_name = name.rsplit(".", 1)
+        parent = sys.modules.get(parent_name)
+        if parent is None:
+            continue
+        prev = saved_attrs.get((parent_name, attr_name), _MISSING)
+        if prev is _MISSING:
+            if hasattr(parent, attr_name):
+                delattr(parent, attr_name)
+        else:
+            setattr(parent, attr_name, prev)
 
 
 @contextmanager
@@ -23,6 +58,8 @@ def _import_without_fla(target_modules: tuple[str, ...]):
     for name in list(sys.modules):
         if name in _FLA_MODULE_NAMES or name.startswith("fla_npu.") or name in keys_to_clear:
             saved_modules[name] = sys.modules[name]
+    tracked_names = keys_to_clear | set(_FLA_MODULE_NAMES) | set(saved_modules)
+    saved_parent_attrs = _snapshot_parent_attrs(tracked_names)
 
     try:
         for name in keys_to_clear:
@@ -32,11 +69,12 @@ def _import_without_fla(target_modules: tuple[str, ...]):
         with patch("vllm.utils.torch_utils.direct_register_custom_op"):
             yield {name: importlib.import_module(name) for name in target_modules}
     finally:
-        for name in keys_to_clear | set(_FLA_MODULE_NAMES):
+        for name in tracked_names:
             sys.modules.pop(name, None)
         for name, mod in saved_modules.items():
             if mod is not None:
                 sys.modules[name] = mod
+        _restore_parent_attrs(tracked_names, saved_parent_attrs)
 
 
 def test_make_missing_fla_op_raises_actionable_import_error():
@@ -82,14 +120,49 @@ def test_modules_import_without_fla_npu_and_raise_on_invoke(module_name: str, op
 
 
 def test_patch_qwen3_5_imports_without_fla_npu():
-    with _import_without_fla(("vllm_ascend.attention.gdn", "vllm_ascend.patch.worker.patch_qwen3_5")) as loaded:
-        gdn_mod = loaded["vllm_ascend.attention.gdn"]
-        patch_mod = loaded["vllm_ascend.patch.worker.patch_qwen3_5"]
+    """Import patch_qwen3_5 in a subprocess so class patches cannot leak into later tests."""
+    script = textwrap.dedent(
+        """
+        import importlib
+        import sys
+        from unittest.mock import patch
+
+        repo_root = sys.argv[1]
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        import tests.ut.conftest  # noqa: F401
+
+        for name in list(sys.modules):
+            if name == "fla_npu" or name.startswith("fla_npu."):
+                sys.modules.pop(name, None)
+        for name in ("fla_npu", "fla_npu.ops", "fla_npu.ops.ascendc"):
+            sys.modules[name] = None
+        for name in ("vllm_ascend.attention.gdn", "vllm_ascend.patch.worker.patch_qwen3_5"):
+            sys.modules.pop(name, None)
+
+        with patch("vllm.utils.torch_utils.direct_register_custom_op"):
+            gdn_mod = importlib.import_module("vllm_ascend.attention.gdn")
+            patch_mod = importlib.import_module("vllm_ascend.patch.worker.patch_qwen3_5")
+
         assert hasattr(patch_mod, "enable_dense_sp")
+        assert patch_mod.AscendGatedDeltaNetAttention is gdn_mod.AscendGatedDeltaNetAttention
         gdn_mod._get_fla_gdn_prefill_op.cache_clear()
         gdn_mod._supports_fused_recurrent_gdn.cache_clear()
         assert gdn_mod._get_fla_gdn_prefill_op() is None
         assert gdn_mod._supports_fused_recurrent_gdn() is False
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, _REPO_ROOT],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Subprocess failed with exit code {result.returncode}\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+    )
 
 
 def test_glm5next_causal_conv1d_upstream_path_works_without_fla_npu():
@@ -114,10 +187,9 @@ def test_glm5next_causal_conv1d_upstream_path_works_without_fla_npu():
 
 def test_missing_single_symbol_from_fla_npu_raises_on_invoke():
     empty_ascendc = ModuleType("fla_npu.ops.ascendc")
-    saved = {
-        "fla_npu.ops.ascendc": sys.modules.get("fla_npu.ops.ascendc"),
-        "vllm_ascend.ops.kda": sys.modules.get("vllm_ascend.ops.kda"),
-    }
+    tracked_names = {"fla_npu.ops.ascendc", "vllm_ascend.ops.kda"}
+    saved_parent_attrs = _snapshot_parent_attrs(tracked_names)
+    saved = {name: sys.modules.get(name) for name in tracked_names}
     try:
         sys.modules.pop("vllm_ascend.ops.kda", None)
         sys.modules["fla_npu.ops.ascendc"] = empty_ascendc
@@ -130,3 +202,4 @@ def test_missing_single_symbol_from_fla_npu_raises_on_invoke():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+        _restore_parent_attrs(tracked_names, saved_parent_attrs)
