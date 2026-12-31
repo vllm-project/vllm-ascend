@@ -60,7 +60,7 @@ class TestUrmaProfile(TestCase):
             (backend, "_allocate_resolver_workspace", object()),
             (backend, "_allocate_attention_lengths", None),
             (backend, "get_aux_stream", object()),
-            # URMA prefetch keeps upstream's decode; test_fused_ops_gate.py covers the fused one.
+            # URMA prefetch keeps upstream's decode; test_fused_ops.py covers the fused one.
             (fused_ops, "fused_ops_unsupported_reason", "URMA prefetch"),
         ):
             mock = patch.object(target, name, return_value=value)

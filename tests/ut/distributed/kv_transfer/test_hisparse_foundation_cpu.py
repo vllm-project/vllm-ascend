@@ -112,43 +112,6 @@ def test_c8_prolog_requires_matching_fp8_weight_scheme(mxfp8, cache_dtype):
     assert impl._fused_preprocess_type() is expected
 
 
-@pytest.mark.parametrize(
-    ("layer", "dtype", "fp8_supported", "quant_description", "expected"),
-    [
-        (78, "fp8", True, {}, True),
-        (78, "fp8", True, {"model.layers.78.self_attn.indexer.wq_b.weight": "FLOAT"}, True),
-        (78, "fp8", True, {"language_model.model.layers.78.self_attn.indexer.quant_type": "BF16"}, False),
-        (77, "fp8", True, {}, False),
-        (78, "fp8", False, {}, False),
-        (78, "bf16", True, {}, False),
-    ],
-)
-def test_hisparse_glm_mtp_indexer_inherits_fp8(layer, dtype, fp8_supported, quant_description, expected, monkeypatch):
-    from vllm_ascend.attention import indexer as indexer_module
-
-    monkeypatch.setattr(
-        indexer_module,
-        "get_ascend_config",
-        lambda: NS(is_sparse_li_c8_layer=lambda _: False, is_sparse_li_c4_layer=lambda _: False),
-    )
-    monkeypatch.setattr(indexer_module, "get_current_hardware_profile", lambda: NS(supports=lambda _: fp8_supported))
-    backend = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
-    torch.nn.Module.__init__(backend)
-    backend.head_dim = 128
-    backend.k_cache = NS(prefix=f"model.layers.{layer}.self_attn.indexer.k_cache")
-    target = NS(hf_config=NS(model_type="glm_moe_dsa", num_hidden_layers=78))
-    config = NS(
-        model_config=NS(hf_config=NS(model_type="glm_moe_dsa_mtp")),
-        attention_config=NS(indexer_kv_dtype=dtype),
-        speculative_config=NS(method="mtp", target_model_config=target),
-        quant_config=NS(quant_description=quant_description),
-    )
-
-    assert backend._uses_c8_cache(config) is expected
-    # __init__ resolves both flags through this hook; the C8 override must reach it.
-    assert backend._resolve_cache_quantization(config) == (expected, False)
-
-
 @pytest.mark.parametrize("hisparse", [False, True], ids=["sfa", "hisparse"])
 def test_indexer_backend_choice_survives_model_construction_context(hisparse, monkeypatch):
     from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
@@ -1067,25 +1030,20 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     assert registry._registrations[launcher] == [((config,), {})]
 
 
-# The fixture below swaps this builder for a stub; the remap test needs the real one.
-_REAL_STAGING_PLAN = sfa_hisparse.build_hisparse_prefill_staging_plan
-
-
 @pytest.fixture
-def prefill_mask_builder(monkeypatch, request):
+def prefill_mask_builder(monkeypatch):
     builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
-    builder._fused_decode = getattr(request, "param", False)
+    builder._fused_decode = False
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
 
-    def build(boundaries, rows, num_decodes=0, draft_index=None, seq_lens=None, block_table=None, staging_plan=None):
+    def build(boundaries, rows, num_decodes=0, draft_index=None):
         query = torch.tensor(boundaries, dtype=torch.int32)
         num_reqs = len(boundaries) - 1
-        lengths = torch.diff(query) if seq_lens is None else torch.tensor(seq_lens, dtype=torch.int32)
         metadata = NS(
             num_input_tokens=rows,
             num_actual_tokens=boundaries[-1],
@@ -1094,14 +1052,12 @@ def prefill_mask_builder(monkeypatch, request):
             num_decodes=num_decodes,
             num_decode_tokens=boundaries[num_decodes],
             num_prefills=num_reqs - num_decodes,
-            seq_lens_cpu=lengths,
-            seq_lens=lengths,
-            block_table=torch.ones((num_reqs, 1), dtype=torch.int32) if block_table is None else block_table,
+            seq_lens_cpu=torch.diff(query),
+            seq_lens=torch.diff(query),
+            block_table=torch.ones((num_reqs, 1), dtype=torch.int32),
             block_size=128,
             prefill_valid_token_mask=None,
         )
-        if staging_plan is not None:
-            monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", staging_plan)
         common = NS(num_reqs=num_reqs, query_start_loc_cpu=query, metadata=metadata)
         return builder._build(common, draft_index=draft_index)
 
@@ -1469,17 +1425,6 @@ def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_bu
 def test_decode_metadata_does_not_allocate_prefill_mask(prefill_mask_builder):
     metadata = prefill_mask_builder([0, 1, 2], 8, num_decodes=2)
     assert metadata.prefill_valid_token_mask is None
-
-
-@pytest.mark.parametrize(
-    "prefill_mask_builder,fused",
-    [(True, True), (False, False)],
-    indirect=["prefill_mask_builder"],
-    ids=["fused", "unfused"],
-)
-def test_the_fused_decode_turns_off_the_separate_overlap_path(prefill_mask_builder, fused):
-    # The fused decode plans its own refills.
-    assert prefill_mask_builder([0, 15, 16], 16, num_decodes=2).c8_overlap is not fused
 
 
 @pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])

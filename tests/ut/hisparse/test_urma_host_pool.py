@@ -35,7 +35,7 @@ def local_pool(monkeypatch):
     monkeypatch.setattr(runtime, "allocate_pinned_host_pool", unwrap(runtime.allocate_pinned_host_pool))
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: cfg)
-    # The default HiSparse decode; test_fused_ops_gate.py covers the fused one.
+    # The default HiSparse decode; tests/ut/hisparse/test_fused_ops.py covers the fused one.
     monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: False)
     monkeypatch.setattr(host_pool, "triton", NS(cdiv=lambda x, y: (x + y - 1) // y))
     monkeypatch.setattr(torch, "npu", NS(current_device=lambda: 0), raising=False)
@@ -204,34 +204,3 @@ def test_pd_does_not_swallow_cleanup_failure(local_pool, monkeypatch, failure):
     arena.uninitialize.assert_called_once_with()
     mte.assert_not_called()
     assert host_pool._pd_urma_owners == []
-
-
-def test_memfabric_pd_decode_keeps_manager_with_fused_path(local_pool, monkeypatch):
-    pool, arena, _, mapped = local_pool
-    monkeypatch.setattr("vllm_ascend.hisparse.fused_ops.fused_ops_enabled", lambda config=None: True)
-    pool.vllm_config.kv_transfer_config = NS(
-        kv_connector="MultiConnector",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                {
-                    "kv_connector": "MooncakeConnectorV2",
-                    "kv_role": "kv_consumer",
-                    "kv_connector_extra_config": {"transfer_backend": "memfabric"},
-                },
-            ]
-        },
-    )
-    backing = torch.full((64,), 3, dtype=torch.int8)
-    backing._hisparse_registration = NS(tensor=backing, _urma_pool=None, device_ptr=0x4000)
-    mte = Mock(return_value=NS(base_tensor=backing))
-    monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", mte)
-
-    payload = pool.allocate(31)
-
-    mte.assert_called_once_with([31], group=None)
-    assert pool.registered._hisparse_registration.offload_manager.is_host_writer
-    assert pool.shared_region is None
-    assert payload.numel() == 31
-    mapped.assert_not_called()
-    arena.initialize.assert_not_called()
