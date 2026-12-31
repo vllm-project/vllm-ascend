@@ -244,7 +244,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
         )
-        if not vllm_version_is("0.35.0"):
+        if not vllm_version_is("0.36.0"):
             engine._apply_pause_config(init_info)
         # Only the sender joins the trainer-to-worker group and drives the
         # inference side; the other trainer ranks just join the trainer-side
@@ -267,7 +267,7 @@ class HCCLTrainerWeightTransferEngine(NCCLTrainerWeightTransferEngine):
         executor = ThreadPoolExecutor(max_workers=1)
         try:
             # Keep the HCCL warmup collective separate from live inference.
-            with nullcontext() if vllm_version_is("0.35.0") else engine._pause_for_init():
+            with nullcontext() if vllm_version_is("0.36.0") else engine._pause_for_init():
                 future = executor.submit(client.init_weight_transfer_engine, worker_init_payload(worker_init_info))
                 engine.model_update_group = hccl_common.trainer_init(init_info, rank=init_info.rank)
                 future.result()

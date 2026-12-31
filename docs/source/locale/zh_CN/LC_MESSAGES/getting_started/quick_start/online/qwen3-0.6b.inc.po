@@ -18,40 +18,6 @@ msgstr ""
 "Plural-Forms: nplurals=1; plural=0;\n"
 "Generated-By: detect_po_changes.py\n"
 
-msgid "If you see the following logs:"
-msgstr "如果您看到以下日志："
-
-msgid "You can query the model list:"
-msgstr "您可以查询模型列表："
-
-msgid "You can also send a prompt to the model:"
-msgstr "您还可以向模型发送提示："
-
-msgid ""
-"vLLM is running as a background process. You can use `kill -2 $VLLM_PID` to "
-"stop it gracefully, which is similar to pressing `Ctrl+C` for a foreground "
-"vLLM process:"
-msgstr "vLLM作为后台进程运行。您可以使用`kill -2 $VLLM_PID`优雅地停止它，这类似于在前台vLLM进程中按`Ctrl+C`："
-
-msgid "???+ warning \"Confirm the process before stopping the service\""
-msgstr "???+ warning \"停止服务前请确认进程\""
-
-msgid ""
-"If other `vllm serve` processes are running in the current environment, "
-"`pgrep -f \"vllm serve\"` may also match those vLLM services."
-msgstr "如果当前环境中运行着其他`vllm serve`进程，`pgrep -f \"vllm serve\"`也可能匹配到这些vLLM服务。"
-
-msgid ""
-"Before running `kill`, confirm that `VLLM_PID` is the service started by "
-"this example to avoid stopping another running vLLM process by mistake."
-msgstr "在运行`kill`之前，请确认`VLLM_PID`是本示例启动的服务，以免误停其他正在运行的vLLM进程。"
-
-msgid "The output is as follows:"
-msgstr "输出如下："
-
-msgid "Finally, press `Ctrl+D` to exit the container."
-msgstr "最后，按`Ctrl+D`退出容器。"
-
 msgid ""
 "Confirm that the response contains nonempty generated text in `choices[0].text`.\n"
 "An error response or an empty completion does not confirm successful inference."
@@ -60,9 +26,22 @@ msgstr ""
 "错误响应或空补全不能确认推理成功。"
 
 msgid ""
-"The following Qwen3-0.6B example has been validated using the default model "
-"loading configuration. Start the vLLM server with the following command:"
-msgstr "以下 Qwen3-0.6B 示例已使用默认模型加载配置验证通过。使用以下命令启动 vLLM 服务器："
+"Start the vLLM server in the foreground inside the container. This example "
+"uses the default model loading configuration."
+msgstr "在容器内以前台方式启动 vLLM 服务。本示例使用默认的模型加载配置。"
 
-msgid "Congratulations. You have successfully started the vLLM server."
-msgstr "恭喜，您已成功启动 vLLM 服务器。"
+msgid ""
+"Wait for the server to finish starting. The logs should look like this."
+msgstr "等待服务启动完成。日志输出应类似如下内容。"
+
+msgid "Open a second terminal on the same host and query the model list."
+msgstr "在同一主机上打开第二个终端，查询模型列表。"
+
+msgid "In the second terminal, send a prompt to the model."
+msgstr "在第二个终端中，向模型发送一条提示词。"
+
+msgid "To stop the server, return to the first terminal and press `Ctrl+C`."
+msgstr "要停止服务，请返回第一个终端并按下 `Ctrl+C`。"
+
+msgid "When the shell prompt returns, press `Ctrl+D` to exit the container."
+msgstr "当 shell 提示符返回时，按下 `Ctrl+D` 退出容器。"

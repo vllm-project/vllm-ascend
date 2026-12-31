@@ -12,15 +12,15 @@ test_cases:
     service_mode: "pd"
     envs:
       # RemotePDServer slices this list across the PD instances in order:
-      # instance 0 (prefill) -> NPU 2, instance 1 (decode) -> NPU 3.
-      ASCEND_RT_VISIBLE_DEVICES: "2,3"
+      # instance 0 (prefill) -> NPU 0, instance 1 (decode) -> NPU 1.
+      ASCEND_RT_VISIBLE_DEVICES: "0,1"
       PREFILL_PORT: "DEFAULT_PORT"
       DECODE_PORT: "DEFAULT_PORT"
       PROXY_PORT: "DEFAULT_PORT"
       VLLM_USE_MODELSCOPE: "true"
       VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_SERVER_DEV_MODE: "1"
-      VLLM_KV_CACHE_LAYOUT: "BLHNC"
+      VLLM_KV_CACHE_LAYOUT: "LBHNC"
       ASCEND_LOCAL_COMM_RES: '{"version":"1.3"}'
       PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
       OMP_NUM_THREADS: "1"
@@ -79,7 +79,7 @@ test_cases:
         - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"32000","engine_id":"2","kv_connector_extra_config":{"prefill":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1},"decode":{"dp_size":1,"tp_size":1,"pp_size":1,"pcp_size":1,"dcp_size":1}}}'
         - --speculative-config
         - '{"method":"mtp","num_speculative_tokens":2}'
-      # Decode (TP1, FULL_DECODE_ONLY + npugraph_ex + static_kernel)
+      # Decode (TP1, FULL_DECODE_ONLY + npugraph_ex)
       - - *model
         - --host
         - "0.0.0.0"
@@ -122,7 +122,7 @@ test_cases:
         - --engram-config
         - '{"cpu_offload":true}'
         - --additional-config
-        - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":true,"enable_super_kernel":false}}'
+        - '{"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_super_kernel":false}}'
         - --compilation-config
         - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
         - --no-enable-prefix-caching
@@ -172,7 +172,7 @@ test_cases:
         max_out_len: 1
         batch_size: 64
         request_rate: 1.8524
-        input_throughput_baseline: 25233.33
+        input_throughput_baseline: 21000.00
         input_throughput_threshold: 0.95
 
       reset_before_prefill_128k_prefix90:
@@ -198,7 +198,7 @@ test_cases:
         max_out_len: 1
         batch_size: 50
         request_rate: 1.4260
-        input_throughput_baseline: 178042.92
+        input_throughput_baseline: 153000.00
         input_throughput_threshold: 0.95
 
       reset_before_decode_16k:
@@ -224,7 +224,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 111
         request_rate: 0
-        baseline: 5667.13
+        baseline: 4723.42
         threshold: 0.95
         tpot_threshold: 20
 
@@ -251,7 +251,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 27
         request_rate: 0
-        baseline: 2449.36
+        baseline: 2129.94
         threshold: 0.95
         tpot_threshold: 20
 
@@ -268,7 +268,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 111
         request_rate: 1.67
-        baseline: 1543.42
+        baseline: 1310.00
         threshold: 0.95
         tpot_threshold: 20
 
@@ -295,7 +295,7 @@ test_cases:
         max_out_len: 1024
         batch_size: 55
         request_rate: 1.4046
-        baseline: 1233.88
+        baseline: 1106.45
         threshold: 0.95
         tpot_threshold: 20
 

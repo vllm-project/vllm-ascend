@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,36 @@ import pr_ci_prepare as prep
 
 
 class TestPrCiPrepare(unittest.TestCase):
+    @mock.patch("time.sleep")
+    @mock.patch("urllib.request.urlopen")
+    def test_gh_request_retries_get_timeouts(self, urlopen, sleep) -> None:
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.read.side_effect = [TimeoutError(), b'[{"filename": "test.py"}]']
+        urlopen.side_effect = [urllib.error.URLError(TimeoutError()), response, response]
+
+        self.assertEqual(prep.fetch_pr_changed_files("org/repo", 42, "token"), ["test.py"])
+        self.assertEqual(sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_gh_request_propagates_failures(self) -> None:
+        for method, error, attempts in (
+            ("GET", urllib.error.URLError(TimeoutError()), 3),
+            ("GET", urllib.error.URLError("unknown host"), 1),
+            ("POST", TimeoutError(), 1),
+            ("PATCH", urllib.error.URLError(TimeoutError()), 1),
+        ):
+            with (
+                self.subTest(method=method, error=error),
+                mock.patch("time.sleep") as sleep,
+                mock.patch("urllib.request.urlopen", side_effect=error) as urlopen,
+            ):
+                with self.assertRaises(type(error)) as raised:
+                    prep.gh_request("https://api.github.com/repos/org/repo/check-runs", "token", method=method)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(urlopen.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
     def test_extract_run_id(self) -> None:
         self.assertEqual(
             prep.extract_run_id("https://github.com/vllm-project/vllm-ascend/actions/runs/123456789"),
@@ -55,8 +86,10 @@ class TestPrCiPrepare(unittest.TestCase):
             (["vllm_ascend/worker/model_runner.py"], False, True, True, False, False),
             # Requirements change: lint_tracker + src + non_ut_src + ci_pipeline_logic
             (["requirements.txt"], True, True, True, True, False),
+            ([".github/workflows/scripts/main2main_automerge.py"], False, False, False, True, False),
             # Workflow-only CI logic change: ci_pipeline_logic=True, ut_relevant=True, src=False
             ([".github/workflows/pr_test.yaml"], False, False, False, True, True),
+            ([".github/workflows/pr_cancel_command.yml"], False, False, False, True, True),
             # Dockerfile: ut_relevant=True
             (["Dockerfile.a3"], False, False, False, False, True),
         ]
@@ -91,74 +124,59 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(json.loads(rel_out["vllm_versions"]), ["v0.19.0"])
         self.assertEqual(json.loads(rel_out["cpu_ut_versions"]), ["v0.19.0"])
 
-        for bad_tag in ("0.19.0", "v1.2", "v1.2.x", ""):
+        # PEP 440 rc pins (e.g. v0.36.0rc0) are valid release tags.
+        rc_out = prep.resolve_vllm_refs("main", True, "v0.36.0rc0", "ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71")
+        self.assertEqual(
+            json.loads(rc_out["vllm_versions"]),
+            ["ebf0f0c00ceaff5d77d097b8aedd73dfe8d06c71", "v0.36.0rc0"],
+        )
+
+        for bad_tag in ("0.19.0", "v1.2", "v1.2.x", "", "v0.36.0rc"):
             with self.subTest(bad_tag=bad_tag), self.assertRaises(ValueError):
                 prep.resolve_vllm_refs("main", False, bad_tag, "ebf0f0c0")
         for bad_sha in ("123456", "not-a-hex-sha", "ABCDEF12", ""):
             with self.subTest(bad_sha=bad_sha), self.assertRaises(ValueError):
                 prep.resolve_vllm_refs("main", False, "v0.19.0", bad_sha)
 
-    def test_classify_e2e_guard(self) -> None:
-        # Active pending run -> busy
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {"ci-basic": ("pending", "https://github.com/o/r/actions/runs/1")},
-                {"ci-basic"},
-                has_ready_precise=False,
-                has_main2main=False,
-            ),
-            "busy",
-        )
-        # Stale pending (cancelled run, not in active_contexts) -> idle (not busy, not passed)
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {"ci-basic": ("pending", "https://github.com/o/r/actions/runs/1")},
-                set(),
-                has_ready_precise=False,
-                has_main2main=False,
-            ),
-            "idle",
-        )
-        # Fresh commit on unlabeled PR (no statuses yet) -> idle (must NOT be already_passed!)
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {},
-                set(),
-                has_ready_precise=False,
-                has_main2main=False,
-            ),
-            "idle",
-        )
-        # Unlabeled PR with green ci-basic -> already_passed
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {"ci-basic": ("success", "")},
-                set(),
-                has_ready_precise=False,
-                has_main2main=False,
-            ),
-            "already_passed",
-        )
-        # Precise passed -> already_passed (no more incremental A5 suite)
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {"ci-basic": ("success", ""), "ci-e2e": ("success", "")},
-                set(),
-                has_ready_precise=True,
-                has_main2main=False,
-            ),
-            "already_passed",
-        )
-        # Failed required suite -> already_failed
-        self.assertEqual(
-            prep.classify_e2e_guard(
-                {"ci-basic": ("success", ""), "ci-e2e": ("failure", "")},
-                set(),
-                has_ready_precise=True,
-                has_main2main=False,
-            ),
-            "already_failed",
-        )
+    def test_release_tag_gate_is_version_agnostic(self) -> None:
+        # The gate is a grammar check, not a version allowlist: any
+        # vMAJOR.MINOR.PATCH with an optional PEP 440 rc pre-release (rc0,
+        # rc1, ...) must pass. A few representative tags cover the grammar;
+        # future pins (v0.38.0, v0.39.0rc0, ...) follow the same shape.
+        for tag in ("v0.35.0", "v0.36.0rc0", "v0.39.0rc1", "v1.0.0rc12"):
+            with self.subTest(tag=tag):
+                self.assertTrue(prep.is_valid_release_tag(tag), tag)
+        for bad in (
+            "0.19.0",
+            "v1.2",
+            "v1.2.x",
+            "v0.36.0rc",
+            "v0.36.0rcx",
+            "",
+            "vv0.36.0",
+            "v\u0660.36.0",
+            "v0.36.0\u00b2",
+            "v0.36.0rc\u0660",
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(prep.is_valid_release_tag(bad), bad)
+
+    def test_resolve_suites_guard(self) -> None:
+        passed = ("success", "")
+        pending = ("pending", "https://github.com/o/r/actions/runs/1")
+        cases = [
+            (set(), {"ci-basic": pending}, True, "busy", []),
+            # A cancelled run can leave a stale pending status.
+            (set(), {"ci-basic": pending}, False, "idle", ["ci-basic"]),
+            (set(), {"ci-basic": passed}, False, "already_passed", []),
+            ({"ready-precise"}, {"ci-basic": passed, "ci-e2e": passed}, False, "already_passed", []),
+            ({"ready-precise"}, {"ci-basic": passed, "ci-e2e": ("failure", "")}, False, "already_failed", []),
+            ({"main2main"}, {"ci-basic": passed, "ci-e2e-main2main": passed}, False, "already_passed", []),
+            ({"main2main"}, {"ci-basic": ("failure", "")}, False, "already_failed", []),
+        ]
+        for labels, statuses, busy, guard, missing in cases:
+            with self.subTest(labels=labels, statuses=statuses, busy=busy):
+                self.assertEqual(prep.resolve_suites(labels, statuses, busy), (guard, missing))
 
     def test_is_actor_authorized(self) -> None:
         # Any PR author (including first-time contributors) -> allowed
@@ -182,6 +200,10 @@ class TestPrCiPrepare(unittest.TestCase):
     def test_resolve_lint_image(self) -> None:
         self.assertTrue(prep.resolve_lint_image("main").endswith(":lint-main"))
         self.assertTrue(prep.resolve_lint_image("releases/v0.35.0").endswith(":lint-releases-v0.35.0"))
+
+    def test_resolve_codeql_image(self) -> None:
+        self.assertTrue(prep.resolve_codeql_image("main").endswith(":codeql-main"))
+        self.assertTrue(prep.resolve_codeql_image("releases/v0.35.0").endswith(":codeql-releases-v0.35.0"))
 
     def test_codeql_gate_is_ci_pipeline_logic(self) -> None:
         res = prep.evaluate_path_filters([".github/workflows/scripts/codeql_gate.py"])
@@ -207,7 +229,6 @@ class TestPrCiPrepare(unittest.TestCase):
                 "EVENT_NAME": "pull_request",
                 "GITHUB_REPOSITORY": "o/r",
                 "GITHUB_RUN_ID": "10",
-                "PR_LABELS_JSON": '["ready-precise"]',
                 "PR_NUMBER_EV": "42",
                 "PR_HEAD_SHA_EV": "deadbeef",
                 "PR_HEAD_REPO_EV": "fork/r",
@@ -219,7 +240,7 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(out["mode"], "basic")
         self.assertEqual(out["proceed"], "true")
-        self.assertEqual(out["has_ready_precise"], "true")
+        self.assertEqual(out["basic_missing"], "true")
 
     @staticmethod
     def _make_pr(state="open", merged=False, base_ref="main", author="alice", labels=()):
@@ -234,179 +255,115 @@ class TestPrCiPrepare(unittest.TestCase):
             "labels": [{"name": lbl} for lbl in labels],
         }
 
-    def test_cmd_resolve_dispatch_refusals_and_inflight_basic(self) -> None:
-        base_env = {
+    @staticmethod
+    def _dispatch_env() -> dict[str, str]:
+        return {
             "EVENT_NAME": "repository_dispatch",
-            "EVENT_ACTION": "pr-ci-run",
             "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_RUN_ID": "99",
             "GITHUB_TOKEN": "tok",
+            "CHECK_TOKEN": "gh-tok",
             "PAYLOAD_PR": "42",
+            "PAYLOAD_HEAD_SHA": "abc1234",
             "PAYLOAD_COMMENT": "77",
             "PAYLOAD_ACTOR": "alice",
         }
-        make_pr = self._make_pr
 
-        # Unauthorized non-author
+    def test_cmd_resolve_dispatch_refusals(self) -> None:
+        env = self._dispatch_env()
         with mock.patch.object(
             prep,
             "gh_request",
             side_effect=[
-                (200, make_pr(author="bob")),
+                (200, self._make_pr(author="bob", labels=["main2main"])),
                 (200, {"role_name": "read"}),
             ],
         ):
-            rc, out = self._run_cmd(prep.cmd_resolve, base_env)
+            rc, out = self._run_cmd(prep.cmd_resolve, env)
         self.assertEqual((rc, out["proceed"], out["refuse_state"]), (0, "false", "unauthorized"))
 
-        # Merged PR / uncovered base branch
-        for pr_obj in (make_pr(merged=True), make_pr(state="closed"), make_pr(base_ref="feature/x")):
-            with mock.patch.object(prep, "gh_request", return_value=(200, pr_obj)):
-                rc, out = self._run_cmd(prep.cmd_resolve, base_env)
+        for pr in (
+            self._make_pr(merged=True),
+            self._make_pr(state="closed"),
+            self._make_pr(base_ref="feature/x"),
+            self._make_pr(base_ref="legacy-dev"),
+        ):
+            with mock.patch.object(prep, "gh_request", side_effect=[(200, pr)]):
+                rc, out = self._run_cmd(prep.cmd_resolve, env)
             self.assertEqual((rc, out["proceed"], out["refuse_state"]), (0, "false", "refused"))
 
-        # In-flight basic-mode run blocks /ci run as busy (F010)
-        with mock.patch.object(
-            prep,
-            "gh_request",
-            side_effect=[
-                (200, make_pr()),
-                (200, {"state": "pending", "statuses": []}),
-                (
-                    200,
-                    {
-                        "workflow_runs": [
-                            {
-                                "id": 55,
-                                "path": ".github/workflows/pr_test.yaml",
-                                "event": "pull_request",
-                                "status": "in_progress",
-                            }
-                        ]
-                    },
-                ),
-            ],
-        ):
-            rc, out = self._run_cmd(prep.cmd_resolve, base_env)
-        self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
-
-        # Idle e2e run writes pending ci-basic AND resets ci-gate check run to queued
-        posted_contexts: list[str] = []
-        responses = iter(
-            [
-                (200, make_pr()),
-                (200, {"state": "pending", "statuses": []}),
-                (200, {"workflow_runs": []}),
-                (201, {}),
-                (200, {"check_runs": []}),
-                (201, {}),
-            ]
-        )
-
-        def fake_req(url, token, body=None, method=None):
-            if method == "POST" and isinstance(body, dict) and "context" in body:
-                posted_contexts.append(f"{body['context']}:{body['state']}:{token}")
-            elif method == "POST" and isinstance(body, dict) and body.get("name") == "ci-gate":
-                posted_contexts.append(f"ci-gate:{body['status']}:{token}")
-            return next(responses)
-
-        with mock.patch.object(prep, "gh_request", side_effect=fake_req):
-            rc, out = self._run_cmd(prep.cmd_resolve, {**base_env, "CHECK_TOKEN": "gh-tok"})
-        self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
-        self.assertEqual(posted_contexts, ["ci-basic:pending:gh-tok", "ci-gate:queued:gh-tok"])
+        # A queued request for an earlier head must not start suites or reset the new head's gate.
+        env["PAYLOAD_HEAD_SHA"] = "deadbeef"
+        with mock.patch.object(prep, "gh_request", side_effect=[(200, self._make_pr(labels=["main2main"]))]):
+            rc, out = self._run_cmd(prep.cmd_resolve, env)
+        self.assertEqual((rc, out["proceed"], out["refuse_state"]), (0, "false", "refused"))
+        self.assertIn("head changed", out["refuse_reason"])
 
     def test_cmd_resolve_accepts_legacy_write_permission_fallback(self) -> None:
-        base_env = {
-            "GITHUB_REPOSITORY": "o/r",
-            "GITHUB_TOKEN": "tok",
-            "CHECK_TOKEN": "gh-tok",
-            "GITHUB_SERVER_URL": "https://github.com",
-            "GITHUB_RUN_ID": "10",
-            "EVENT_NAME": "repository_dispatch",
-            "EVENT_ACTION": "pr-ci-run",
-            "PAYLOAD_PR": "42",
-            "PAYLOAD_COMMENT": "77",
-            "PAYLOAD_ACTOR": "reviewer",
-        }
-        responses = iter(
-            [
-                (200, self._make_pr(labels=["ready-precise"])),
-                (200, {"role_name": "custom-writer", "permission": "write"}),
-                (200, {"state": "success", "statuses": [{"context": "ci-basic", "state": "success"}]}),
-                (200, {"workflow_runs": []}),
-                (201, {}),
-                (200, {"check_runs": []}),
-                (201, {}),
-            ]
-        )
-        with mock.patch.object(prep, "gh_request", side_effect=lambda *a, **k: next(responses)):
-            rc, out = self._run_cmd(prep.cmd_resolve, base_env)
+        responses = [
+            (200, self._make_pr(labels=["ready-precise"])),
+            (200, {"role_name": "custom-writer", "permission": "write"}),
+            (200, {"statuses": [{"context": "ci-basic", "state": "success"}]}),
+            (201, {}),
+            (200, {"check_runs": []}),
+            (201, {}),
+        ]
+        with mock.patch.object(prep, "gh_request", side_effect=responses):
+            rc, out = self._run_cmd(prep.cmd_resolve, {**self._dispatch_env(), "PAYLOAD_ACTOR": "reviewer"})
         self.assertEqual((rc, out["proceed"], out["accepted"]), (0, "true", "true"))
 
-    def test_cmd_resolve_main2main_guard_and_gate_reset(self) -> None:
-        cases = [
-            # ci-e2e-main2main pending and in flight: the duplicate guard returns
-            # early with no writes.
-            (
-                "pr-ci-main2main",
-                ["main2main"],
-                [
-                    {"context": "ci-basic", "state": "success"},
-                    {
-                        "context": "ci-e2e-main2main",
-                        "state": "pending",
-                        "target_url": "https://github.com/o/r/actions/runs/888",
-                    },
-                ],
-                [(200, {"status": "in_progress"})],
-                "false",
-                [],
-            ),
-            # ci-basic green, ci-e2e-main2main never posted (idle): the suite
-            # posts its own pending status and resets ci-gate to queued.
-            (
-                "pr-ci-main2main",
-                ["main2main"],
-                [{"context": "ci-basic", "state": "success"}],
-                [(201, {}), (200, {"check_runs": []}), (201, {})],
-                "true",
-                ["ci-e2e-main2main:pending", "ci-gate:queued"],
-            ),
+    def test_cmd_resolve_busy_main2main(self) -> None:
+        pending = {
+            "context": "ci-e2e-main2main",
+            "state": "pending",
+            "target_url": "https://github.com/o/r/actions/runs/888",
+        }
+        responses = [
+            (200, self._make_pr(labels=["main2main"])),
+            (200, {"statuses": [pending]}),
+            (200, {"status": "in_progress"}),
         ]
-        for action, labels, statuses, extra_responses, expected_proceed, expected_posts in cases:
-            with self.subTest(action=action, statuses=statuses):
-                env = {
-                    "GITHUB_REPOSITORY": "o/r",
-                    "GITHUB_TOKEN": "tok",
-                    "CHECK_TOKEN": "gh-tok",
-                    "GITHUB_SERVER_URL": "https://github.com",
-                    "GITHUB_RUN_ID": "10",
-                    "EVENT_NAME": "repository_dispatch",
-                    "EVENT_ACTION": action,
-                    "PAYLOAD_PR": "42",
-                    "PAYLOAD_COMMENT": "0",
-                    "PAYLOAD_ACTOR": "alice",
-                }
-                posted_contexts: list[str] = []
-                responses = iter(
-                    [
-                        (200, self._make_pr(labels=labels)),
-                        (200, {"state": "pending", "statuses": statuses}),
-                        *extra_responses,
-                    ]
+        with mock.patch.object(prep, "gh_request", side_effect=responses):
+            rc, out = self._run_cmd(prep.cmd_resolve, self._dispatch_env())
+        self.assertEqual((rc, out["proceed"], out["guard"]), (0, "false", "busy"))
+
+    def test_cmd_resolve_selected_suites_share_one_run(self) -> None:
+        cases = [
+            ([], [], "basic", ["ci-basic"]),
+            (["ready-precise"], [], "e2e", ["ci-basic", "ci-e2e"]),
+            (["ready-precise"], ["ci-basic"], "e2e", ["ci-e2e"]),
+            (["ready-precise"], ["ci-e2e"], "basic", ["ci-basic"]),
+            (["main2main", "ready-precise"], [], "main2main", ["ci-basic", "ci-e2e-main2main"]),
+            (["main2main"], ["ci-basic"], "main2main", ["ci-e2e-main2main"]),
+            (["main2main"], ["ci-e2e-main2main"], "basic", ["ci-basic"]),
+        ]
+        for labels, passed, mode, expected in cases:
+            with self.subTest(labels=labels, passed=passed):
+                statuses = [{"context": ctx, "state": "success"} for ctx in passed]
+                responses = [
+                    (200, self._make_pr(labels=labels)),
+                    (200, {"statuses": statuses}),
+                    *[(201, {}) for _ in expected],
+                    (200, {"check_runs": []}),
+                    (201, {}),
+                ]
+                with mock.patch.object(prep, "gh_request", side_effect=responses) as api:
+                    rc, out = self._run_cmd(prep.cmd_resolve, self._dispatch_env())
+                self.assertEqual((rc, out["proceed"], out["accepted"], out["mode"]), (0, "true", "true", mode))
+                self.assertEqual(out["basic_missing"], str("ci-basic" in expected).lower())
+                posts = [call.args for call in api.call_args_list if call.kwargs.get("method") == "POST"]
+                run_url = "https://github.com/o/r/actions/runs/99"
+                self.assertEqual([body["context"] for _, _, body in posts[:-1]], expected)
+                for url, token, body in posts[:-1]:
+                    self.assertTrue(url.endswith("/statuses/abc1234"))
+                    self.assertEqual((token, body["state"], body["target_url"]), ("gh-tok", "pending", run_url))
+                gate_url, gate_token, gate = posts[-1]
+                self.assertTrue(gate_url.endswith("/check-runs"))
+                self.assertEqual(
+                    (gate_token, gate["name"], gate["status"], gate["details_url"]),
+                    ("gh-tok", "ci-gate", "queued", run_url),
                 )
-
-                def fake_req(url, token, body=None, method=None, _responses=responses, _posted=posted_contexts):
-                    if method == "POST" and isinstance(body, dict) and "context" in body:
-                        _posted.append(f"{body['context']}:{body['state']}")
-                    elif method == "POST" and isinstance(body, dict) and body.get("name") == "ci-gate":
-                        _posted.append(f"ci-gate:{body['status']}")
-                    return next(_responses)
-
-                with mock.patch.object(prep, "gh_request", side_effect=fake_req):
-                    rc, out = self._run_cmd(prep.cmd_resolve, env)
-                self.assertEqual((rc, out["proceed"]), (0, expected_proceed))
-                self.assertEqual(posted_contexts, expected_posts)
 
     def test_write_gate_pending_patches_existing_and_falls_back_on_422(self) -> None:
         existing_run = {
@@ -468,6 +425,7 @@ class TestPrCiPrepare(unittest.TestCase):
         self.assertEqual(out["src"], "true")
         self.assertEqual(out["has_codeql"], "true")
         self.assertTrue(out["lint_image"].endswith(":lint-main"))
+        self.assertTrue(out["codeql_image"].endswith(":codeql-main"))
 
 
 if __name__ == "__main__":

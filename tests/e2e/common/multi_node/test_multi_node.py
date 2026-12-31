@@ -9,18 +9,13 @@ from tests.e2e.common.multi_node.dp_mode import resolve_dp_load_balancing
 async def test_multi_node() -> None:
     mode = resolve_dp_load_balancing()
 
-    # Import only the selected runtime. The two implementations have different
-    # dependencies and startup paths, and remain unchanged during this migration.
+    # Load only the dependencies required by the selected DP mode.
     if mode == "external":
-        from tests.e2e.common.multi_node.external_dp.test_external_dp import (
-            test_external_dp,
-        )
+        from tests.e2e.common.multi_node.external_dp.runner import run_external_dp
 
-        test_external_dp()
+        await run_external_dp()
         return
 
-    from tests.e2e.common.multi_node.internal_dp.test_multi_node import (
-        test_multi_node as test_internal_dp,
-    )
+    from tests.e2e.common.multi_node.internal_dp.runner import run_internal_dp
 
-    await test_internal_dp()
+    await run_internal_dp()
