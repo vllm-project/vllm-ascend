@@ -837,18 +837,20 @@ def test_categorical_sample_use_fp64_is_not_supported():
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3),
     reason="Requires Ascend A2/A3",
 )
-def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch):
+@pytest.mark.parametrize("vocab_size", [8192, 8305, 16384, 16385, 32768, VOCAB_SIZE])
+def test_categorical_sample_fused_matches_two_kernel_path(monkeypatch, vocab_size):
     """Fused and two-kernel paths must replay token-for-token under one seed.
 
     The fused kernel preserves the exact once-per-token RNG call order, so
     forcing the two-kernel path through the vocabulary bound must not change
-    any sampled token id.
+    any sampled token id. Cover one through four coarse blocks, including
+    partial blocks, as well as the long-vocabulary case.
     """
     torch.manual_seed(8)
     num_tokens = 16
     logits = torch.randn(
         num_tokens,
-        VOCAB_SIZE,
+        vocab_size,
         dtype=torch.float32,
         device=DEVICE,
     )
@@ -997,6 +999,7 @@ def test_categorical_sample_fused_draft_step_seed_matches_two_kernel(monkeypatch
 @pytest.mark.parametrize(
     "vocab_size,num_tokens,capability_enabled,expect_fused",
     [
+        (8305, 32, True, True),  # Small vocabularies must still use the fused path.
         (458752, 1, True, True),  # 56 coarse blocks -> padded 64 == bound -> fused
         (524289, 1, True, False),  # 65 coarse blocks -> padded 128 > bound -> two-kernel
         (151936, 64, True, True),  # Batch size does not restrict fused dispatch.
