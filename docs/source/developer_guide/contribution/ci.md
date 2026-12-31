@@ -109,7 +109,7 @@ python3 .github/workflows/scripts/select_tests.py \
 
 ## Reading the results
 
-- **Suite statuses and `ci-gate` commit status.** Each suite has its own commit status (`ci-basic`, `ci-e2e`, `ci-e2e-main2main`), even when two suites share a run. The aggregated `ci-gate` commit status decides whether the pull request can merge. All of them appear in the PR's Checks tab.
+- **Suite statuses and `ci-gate` commit status.** Each suite has its own commit status (`ci-basic`, `ci-e2e`, `ci-e2e-main2main`), even when two suites share a run. The aggregated `ci-gate` commit status decides whether the pull request can merge. All of them appear in the PR's merge status box.
 - **Gate comment.** When the gate fails or is pending, a bot posts one comment headed `ci-gate: failure` (or `pending`). It lists every reason: a failed suite, a missing test label, or files that wait for an owner approval. The comment is updated in place after each evaluation, and its header states the commit it describes and the time of that evaluation (UTC+8), so a stale verdict is visible as such. When the gate passes, it flips to a `success` note. Read this comment first.
 - **Coverage comment.** After the tests, a bot posts the lines of your change that the tests did not cover.
 - **Job logs.** Open the failed workflow run in the Checks tab for the log of the failing job.
