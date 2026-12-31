@@ -259,7 +259,7 @@ msgid "### logits_finite"
 msgstr "### logits_finite"
 
 msgid "| Key | Type | Default | Description |"
-msgstr "| Key | Type | Default | Description |"
+msgstr "| 键 | 类型 | 默认值 | 描述 |"
 
 msgid ""
 "| `enabled` | bool | `false` | Alert on NaN/Inf logits before sampling |"

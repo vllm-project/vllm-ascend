@@ -813,3 +813,9 @@ msgstr ""
 
 msgid "# Balance Scheduling Refactor"
 msgstr "# 均衡调度重构"
+
+msgid "| 3     | Collapse config probing to two fallbacks (AscendConfig → additional_config); remove the direct env-var read (still parsed centrally by AscendConfig) | Low  | Phase 1        | ✅ Done       |"
+msgstr "| 3     | 将配置探测收敛为两个回退（AscendConfig → additional_config）；移除直接读取环境变量（仍由 AscendConfig 集中解析） | 低  | 阶段 1        | ✅ 已完成       |"
+
+msgid "| 1     | Hook gather onto `_has_global_unfinished_reqs` (after the cross-rank all-reduce — avoids both the schedule()-skip deadlock and the _process_engine_step wave-boundary deadlock); slim `BalanceDPEngineCoreProc` to that hook; delete the `run_engine_core`/`run_busy_loop` copies; `run_engine_core` wrapper conditionally activates `DPEngineCoreProc`; module-level `Scheduler` swap | Low  | none           | ✅ Done       |"
+msgstr "| 1     | 将 gather 挂接到 `_has_global_unfinished_reqs`（位于跨 rank all-reduce 之后——同时避免 `schedule()` 跳过死锁和 `_process_engine_step` 波边界死锁）；将 `BalanceDPEngineCoreProc` 精简为该挂接点；删除 `run_engine_core`/`run_busy_loop` 副本；`run_engine_core` 包装器按条件激活 `DPEngineCoreProc`；模块级 `Scheduler` 替换 | 低  | 无           | ✅ 已完成       |"
