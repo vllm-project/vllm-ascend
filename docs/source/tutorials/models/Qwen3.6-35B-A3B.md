@@ -1877,6 +1877,435 @@ export PYTHONHASHSEED=0
       --additional-config '{"enable_cpu_binding":true,"enable_fused_mc2":0,"enable_flashcomm1":false,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
     ```
 
+=== "A2 Series"
+
+    This tab extends the single-host A2 deployment in [Section 5.2](#52-a2-series) with a shared Memcache DRAM KV cache pool. On A2 the pool provider is the Prefill worker itself: the first Prefill instance that registers takes pool rank 0 and contributes host DRAM, so no standalone LocalService process is needed.
+
+    The example uses four Prefill instances and one Decode instance (`4P1D`) over six NPUs, which matches the production A2 PD shape used for long-context serving. Two independent Prefill instances are also valid; keep the port and rank tables consistent with the number of instances you start.
+
+    | Service | Physical NPU | TP | DP | HTTP port | Mooncake KV port | Memcache lookup |
+    | ------- | ------------ | -- | -- | --------- | ---------------- | --------------- |
+    | Prefill 0 | 0 | 1 | 1 | 30080 | 55440 | Enabled |
+    | Prefill 1 | 1 | 1 | 1 | 30180 | 55540 | Enabled |
+    | Prefill 2 | 2 | 1 | 1 | 30280 | 55640 | Enabled |
+    | Prefill 3 | 3 | 1 | 1 | 30380 | 55740 | Enabled |
+    | Decode | 4,5 | 1 | 2 | 30570 | 56960 | Disabled |
+
+    The Prefill launcher takes the instance index as its first argument, so a single script starts all four instances; the port, Mooncake KV port, and lookup RPC port are derived from that index. The Decode instance is one DP2 group with two ranks behind one HTTP endpoint. A proxy in front of the four Prefill endpoints distributes prefill work, as described in [Section 5.2](#52-a2-proxy-and-functional-verification).
+
+    ##### Prepare the A2 container
+
+    Use the A2 container from [Section 5.2](#52-a2-series) and reserve host DRAM for the pool. Keep `/etc/hccn.conf` and `/usr/local/Ascend/driver` available inside the container so that MemFabric can initialize.
+
+    A2 uses `device_rdma` over RoCE, not `device_sdma` or `device_urma`. Confirm that the RoCE ports used by the workers are active:
+
+    ```bash
+    for dev in mlx5_0 mlx5_1 mlx5_2 mlx5_3; do
+        printf '%s: ' "$dev"
+        cat "/sys/class/infiniband/${dev}/ports/1/state" 2>/dev/null || echo "not present"
+    done
+    ```
+
+    Each listed port should report `4: ACTIVE`.
+
+    !!! note "MemFabric driver requirement on A2"
+
+        A2 KV pooling requires a driver that MemFabric accepts. Check the reported innerversion before starting the pool:
+
+        ```bash
+        grep -i innerversion /usr/local/Ascend/driver/version.info
+        ```
+
+        If the Memcache store fails to initialize and the log reports a detected innerversion below what MemFabric requires, upgrade the NPU driver on the host. The pool cannot start on an older driver even when the CANN version is new enough.
+
+    Save the following two files in `<MEMCACHE_CONFIG_DIR>`. Replace `<META_SERVICE_IP>` with the IP address of the host running MetaService. On A2 the host runs P, D, and MetaService together, so this is normally the service IP of the host, or `127.0.0.1` when all processes share one network namespace.
+
+    **`mmc-meta.conf` — MetaService**
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5110
+    ock.mmc.meta_service.config_store_url = tcp://<META_SERVICE_IP>:6110
+    ock.mmc.meta_service.metrics_url = http://<META_SERVICE_IP>:8110
+    ock.mmc.log_level = info
+    ```
+
+    **`mmc-local.conf` — P and D vLLM workers**
+
+    All three A2 workers use this file. The Prefill worker that registers first takes pool rank 0 and contributes `64GB` of host DRAM; the remaining workers contribute nothing. Adjust `dram.size` to the host memory available after reserving memory for vLLM and the operating system.
+
+    ```ini
+    ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5110
+    ock.mmc.local_service.config_store_url = tcp://<META_SERVICE_IP>:6110
+    ock.mmc.log_level = info
+    ock.mmc.local_service.world_size = 256
+    ock.mmc.local_service.protocol = device_rdma
+    ock.mmc.local_service.dram.size = 64GB
+    ock.mmc.local_service.max.dram.size = 1024GB
+    ock.mmc.local_service.storage.enabled = false
+    ```
+
+    ##### Start MetaService
+
+    Start MetaService first and leave it running in its own terminal.
+
+    ```bash
+    source "<MEMCACHE_CONFIG_DIR>/memcache-env.sh"
+    export MMC_META_CONFIG_PATH="<MEMCACHE_CONFIG_DIR>/mmc-meta.conf"
+    python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+    ```
+
+    In another terminal, check that both TCP endpoints and the metrics endpoint respond.
+
+    ```bash
+    export META_SERVICE_IP="<META_SERVICE_IP>"
+    python3 - <<'PY'
+    import os
+    import socket
+
+    host = os.environ["META_SERVICE_IP"]
+    for port in (5110, 6110):
+        with socket.create_connection((host, port), timeout=5):
+            print(f"TCP {host}:{port} is reachable")
+    PY
+    curl --noproxy '*' --fail --silent --show-error --max-time 5 "http://${META_SERVICE_IP}:8110/metrics/summary"
+    ```
+
+    ##### Update the P and D launchers
+
+    Apply the pooling fragment below to both `run_p.sh` and `run_d.sh` from Section 5.2. Insert it after the existing environment exports and before `vllm serve`. This wraps the existing Mooncake configuration in `MultiConnector`, keeps the engine ID on the outer config, and adds `AscendStoreConnector` as the second connector.
+
+    Two A2-specific settings are required:
+
+    - `VLLM_KV_CACHE_LAYOUT`. `Qwen3.6-35B-A3B-w8a8` has two KV heads. With `TP=1`, Mooncake's default `NHD` handling rejects the block shape and the worker aborts during KV cache registration with `MooncakeConnector NHD requires exactly one KV head per TP rank`. Set `HND` to match the PD example in Section 5.2; it produces a four-dimensional block shape and skips that check. If your Mooncake build still rejects `HND`, fall back to `BLHNC`.
+    - A distinct `lookup_rpc_port` per worker. All A2 workers share one container, so each worker needs its own IPC name. Derive it from the instance index rather than hard-coding a list.
+
+    ```bash
+    memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
+    source "$memcache_config_dir/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="$memcache_config_dir/mmc-local.conf"
+    export PYTHONHASHSEED=0
+    export VLLM_KV_CACHE_LAYOUT=HND
+
+    kv_config=$(python3 - "$kv_config" "<LOOKUP_RPC_PORT>" <<'PY'
+    import json
+    import sys
+
+    mooncake = json.loads(sys.argv[1])
+    engine_id = mooncake.pop("engine_id")
+    role = mooncake["kv_role"]
+
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": role,
+        "kv_connector_extra_config": {
+            "backend": "memcache",
+            "lookup_rpc_port": sys.argv[2],
+            "use_layerwise": False,
+        },
+    }
+    config = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "kv_load_failure_policy": "fail",
+        "kv_port": mooncake["kv_port"],
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {"connectors": [mooncake, store]},
+    }
+    print(json.dumps(config))
+    PY
+    )
+    ```
+
+    With four Prefill instances and one Decode group, use `47` through `50` for Prefill 0 through Prefill 3 and `51` for the Decode worker — `lookup_rpc_port=$((47 + die))` in the Prefill launcher derives the same values. Each Prefill takes its own `engine_id` (`p0` to `p3`) so the Memcache pool can tell the four Prefill workers apart; keep the `engine_id` only on the outer `MultiConnector` and drop it from the inner `MooncakeConnectorV2` entry, because a second copy raises `TypeError: got multiple values for keyword argument 'engine_id'`.
+
+    ##### Complete Prefill launcher {: #53-a2-pooled-prefill-launcher }
+
+    Save the following as `run_p_pool.sh`. It replaces `run_p.sh` from Section 5.2. The first argument selects the Prefill instance, so run `bash run_p_pool.sh 0` through `bash run_p_pool.sh 3` in four separate terminals. Each instance derives its own NPU, HTTP port, Mooncake KV port, and lookup RPC port from that index.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -eo pipefail
+
+    if command -v conda >/dev/null 2>&1 && [ "${CONDA_SHLVL:-0}" -gt 0 ]; then
+      conda deactivate
+    fi
+
+    nic_name="<SERVICE_NIC>"
+    local_ip="<LOCAL_SERVICE_IP>"
+    memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
+    model=<YOUR_MODEL_PATH>
+
+    # Instance layout: NPUs 0-3 run Prefill, NPUs 4-5 run Decode.
+    case "${1:-}" in
+      0) die=0; http_port=30080; kv_port=55440; engine_id=p0 ;;
+      1) die=1; http_port=30180; kv_port=55540; engine_id=p1 ;;
+      2) die=2; http_port=30280; kv_port=55640; engine_id=p2 ;;
+      3) die=3; http_port=30380; kv_port=55740; engine_id=p3 ;;
+      *) echo "Usage: bash run_p_pool.sh {0|1|2|3}" >&2; exit 2 ;;
+    esac
+
+    lookup_rpc_port=$((47 + die))
+
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
+    export ASCEND_RT_VISIBLE_DEVICES="$die"
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+
+    export IP_ADDRESS="$local_ip"
+    export NETWORK_CARD_NAME="$nic_name"
+    export HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_HOST_IP="$local_ip"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+    # HND is required for pooled A2: the W8A8 checkpoint has two KV heads and
+    # Mooncake rejects the default NHD block shape when TP=1.
+    export VLLM_KV_CACHE_LAYOUT=HND
+
+    kv_config=$(cat <<EOF
+    {
+      "kv_connector": "MooncakeConnectorV2",
+      "kv_buffer_device": "npu",
+      "kv_role": "kv_producer",
+      "kv_port": "$kv_port",
+      "engine_id": "$engine_id",
+      "kv_connector_extra_config": {
+        "prefill": {"dp_size": 1, "tp_size": 1},
+        "decode": {"dp_size": 2, "tp_size": 1}
+      }
+    }
+    EOF
+    )
+
+    # Configure Memcache pooling.
+    source "$memcache_config_dir/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="$memcache_config_dir/mmc-local.conf"
+    export PYTHONHASHSEED=0
+
+    kv_config=$(python3 - "$kv_config" "$lookup_rpc_port" <<'PY'
+    import json
+    import sys
+
+    mooncake = json.loads(sys.argv[1])
+    engine_id = mooncake.pop("engine_id")
+    role = mooncake["kv_role"]
+
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": role,
+        "kv_connector_extra_config": {
+            "backend": "memcache",
+            "lookup_rpc_port": sys.argv[2],
+            "use_layerwise": False,
+            "enable_lookup": True,
+        },
+    }
+    config = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "kv_load_failure_policy": "fail",
+        "kv_port": mooncake["kv_port"],
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {"connectors": [mooncake, store]},
+    }
+    print(json.dumps(config))
+    PY
+    )
+
+    vllm serve "$model" \
+      --host "$local_ip" \
+      --port "$http_port" \
+      --served-model-name qwen3.6 \
+      --tokenizer "$model" \
+      --trust-remote-code \
+      --quantization ascend \
+      --allowed-local-media-path /mnt/mmmu-pro \
+      --tensor-parallel-size 1 \
+      --data-parallel-size 1 \
+      --max-model-len 262144 \
+      --max-num-seqs 128 \
+      --max-num-batched-tokens 16384 \
+      --gpu-memory-utilization 0.90 \
+      --seed 1024 \
+      --enable-prefix-caching \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+      --additional-config '{
+        "enable_cpu_binding": true,
+        "enable_fused_mc2": 0,
+        "enable_flashcomm1": false,
+        "multistream_overlap_shared_expert": true,
+        "ascend_compilation_config": {
+          "enable_npugraph_ex": true,
+          "enable_static_kernel": false,
+          "enable_super_kernel": false
+        }
+      }' \
+      --distributed-executor-backend mp \
+      --no-disable-hybrid-kv-cache-manager \
+      --kv-transfer-config "$kv_config"
+    ```
+
+    FlashComm1 stays disabled here, matching the A3 PD example. Enabling it in a disaggregated deployment can abort startup during the memory-profiling pass.
+
+    ##### Complete Decode launcher {: #53-a2-pooled-decode-launcher }
+
+    Save the following as `run_d_pool.sh`. It replaces `run_d.sh` from Section 5.2. Decode keeps Memcache lookups disabled: it reads through its own local prefix cache and receives pooled prefixes from Prefill, so it does not query the store. Both DP ranks share one HTTP endpoint and one KV base port; the rank offset is applied by Mooncake.
+
+    ```bash
+    #!/usr/bin/env bash
+    set -eo pipefail
+
+    if command -v conda >/dev/null 2>&1 && [ "${CONDA_SHLVL:-0}" -gt 0 ]; then
+      conda deactivate
+    fi
+
+    nic_name="<SERVICE_NIC>"
+    local_ip="<LOCAL_SERVICE_IP>"
+    memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
+    model=<YOUR_MODEL_PATH>
+
+    # Decode owns NPUs 4 and 5 as one DP2 group, so its lookup port follows the
+    # four Prefill instances.
+    lookup_rpc_port=51
+    kv_port=56960
+    http_port=30570
+
+    export VLLM_SERVER_DEV_MODE=1
+    export VLLM_USE_FASTOKENS=1
+    export ASCEND_RT_VISIBLE_DEVICES=4,5
+    export VLLM_USE_V2_MODEL_RUNNER=1
+    export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000
+    export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+    export OMP_PROC_BIND=false
+    export OMP_NUM_THREADS=1
+    export OPENBLAS_NUM_THREADS=1
+    export TASK_QUEUE_ENABLE=1
+
+    export IP_ADDRESS="$local_ip"
+    export NETWORK_CARD_NAME="$nic_name"
+    export HCCL_IF_IP="$local_ip"
+    export GLOO_SOCKET_IFNAME="$nic_name"
+    export TP_SOCKET_IFNAME="$nic_name"
+    export HCCL_SOCKET_IFNAME="$nic_name"
+    export HCCL_BUFFSIZE=1024
+    export HCCL_EXEC_TIMEOUT=204
+    export HCCL_CONNECT_TIMEOUT=120
+    export VLLM_HOST_IP="$local_ip"
+    if ! mooncake_dir="$(python3 -c 'import mooncake; print(mooncake.__path__[0])')"; then
+      printf '%s\n' 'Could not find the installed Mooncake package directory.' >&2
+      exit 1
+    fi
+    export LD_LIBRARY_PATH="${mooncake_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+    # HND is required for pooled A2: the W8A8 checkpoint has two KV heads and
+    # Mooncake rejects the default NHD block shape when TP=1.
+    export VLLM_KV_CACHE_LAYOUT=HND
+
+    kv_config=$(cat <<EOF
+    {
+      "kv_connector": "MooncakeConnectorV2",
+      "kv_buffer_device": "npu",
+      "kv_role": "kv_consumer",
+      "kv_port": "$kv_port",
+      "engine_id": "100",
+      "kv_connector_extra_config": {
+        "prefill": {"dp_size": 1, "tp_size": 1},
+        "decode": {"dp_size": 2, "tp_size": 1}
+      }
+    }
+    EOF
+    )
+
+    # Configure Memcache pooling.
+    source "$memcache_config_dir/memcache-env.sh"
+    export MMC_LOCAL_CONFIG_PATH="$memcache_config_dir/mmc-local.conf"
+    export PYTHONHASHSEED=0
+
+    kv_config=$(python3 - "$kv_config" "$lookup_rpc_port" <<'PY'
+    import json
+    import sys
+
+    mooncake = json.loads(sys.argv[1])
+    engine_id = mooncake.pop("engine_id")
+    role = mooncake["kv_role"]
+
+    store = {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": role,
+        "kv_connector_extra_config": {
+            "backend": "memcache",
+            "lookup_rpc_port": sys.argv[2],
+            "use_layerwise": False,
+            "enable_lookup": False,
+        },
+    }
+    config = {
+        "kv_connector": "MultiConnector",
+        "kv_role": role,
+        "kv_load_failure_policy": "fail",
+        "kv_port": mooncake["kv_port"],
+        "engine_id": engine_id,
+        "kv_connector_extra_config": {"connectors": [mooncake, store]},
+    }
+    print(json.dumps(config))
+    PY
+    )
+
+    vllm serve "$model" \
+      --data-parallel-size 2 \
+      --data-parallel-size-local 2 \
+      --tensor-parallel-size 1 \
+      --host "$local_ip" \
+      --port "$http_port" \
+      --served-model-name qwen3.6 \
+      --tokenizer "$model" \
+      --trust-remote-code \
+      --quantization ascend \
+      --allowed-local-media-path /mnt/mmmu-pro \
+      --max-model-len 262144 \
+      --max-num-seqs 128 \
+      --max-num-batched-tokens 16384 \
+      --gpu-memory-utilization 0.90 \
+      --seed 1024 \
+      --enable-prefix-caching \
+      --enable-auto-tool-choice \
+      --tool-call-parser qwen3_xml \
+      --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE"}' \
+      --additional-config '{
+        "enable_cpu_binding": true,
+        "enable_fused_mc2": 0,
+        "enable_flashcomm1": false,
+        "multistream_overlap_shared_expert": true,
+        "ascend_compilation_config": {
+          "enable_npugraph_ex": true,
+          "enable_static_kernel": false,
+          "enable_super_kernel": false
+        }
+      }' \
+      --distributed-executor-backend mp \
+      --no-disable-hybrid-kv-cache-manager \
+      --kv-transfer-config "$kv_config"
+    ```
+
 <a id="543-start-and-verify-the-pooled-service"></a>
 
 #### 5.3.3 Start and verify the pooled service {: #533-start-and-verify-the-pooled-service }
@@ -1884,6 +2313,7 @@ export PYTHONHASHSEED=0
 1. Complete the startup and readiness checks in the tab for your hardware. On A3, start the workers only after the standalone LocalService has registered its DRAM.
 
     - **A3:** Run `bash run_p_pool.sh 0`, `bash run_p_pool.sh 1`, `bash run_d_pool.sh 0`, and `bash run_d_pool.sh 1` in four separate terminals. If you applied the pooling fragment directly to `run_p.sh` and `run_d.sh`, use those filenames with the same arguments.
+    - **A2:** Start MetaService first, then run `bash run_p_pool.sh 0` through `bash run_p_pool.sh 3` in four separate terminals, and finally `bash run_d_pool.sh` in a fifth. All five share one container and one network namespace. Starting the Prefill instances first keeps the pool provider registration deterministic and lets the Decode worker find a populated pool.
     - **950DT:** Run `bash run_p.sh` in the Prefill container and `bash run_d.sh` in the Decode container.
 
     Verify LocalService registration and DRAM capacity in the Memcache logs or at the configured MetaService metrics endpoint.
