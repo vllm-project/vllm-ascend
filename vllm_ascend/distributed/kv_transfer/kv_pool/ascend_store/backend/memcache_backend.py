@@ -34,8 +34,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     buffer_arrays,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.cache_config import (
-    get_sharded_mamba_group_ids,
     infer_group_block_sizes,
+    infer_sharded_mamba_group_ids,
+    native_pp_group_owners,
 )
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
@@ -368,13 +369,20 @@ class MemcacheBackend(Backend):
         tp_size = parallel.tensor_parallel_size
         pcp_size = parallel.prefill_context_parallel_size
         dcp_size = parallel.decode_context_parallel_size
-        pcp_sharded_group_ids = get_sharded_mamba_group_ids(kv_cache_config)
+        owners = {}
+        global_groups = getattr(kv_cache_config, "global_kv_cache_groups", ())
+        if pp_size > 1 and global_groups:
+            owners = native_pp_group_owners(kv_cache_config)
+            if any(not owners.get(i) for i in range(len(global_groups))):
+                raise ValueError("Missing PP ownership for a layerwise cache group")
+        uneven = any(len(stages) != pp_size for stages in owners.values())
+        kv_cache_groups = global_groups if uneven else kv_cache_config.kv_cache_groups
+        pcp_sharded_group_ids = infer_sharded_mamba_group_ids(kv_cache_groups)
 
         # With PCP + DCP, each context shard commits independently. Give each
         # shard its own object so an early commit cannot hide a missing shard.
         # Sharded recurrent states already have separate PCP head-shard keys.
         is_stacked_pcp_dcp = pcp_size > 1 and dcp_size > 1
-        kv_cache_groups = kv_cache_config.kv_cache_groups
         dcp_sharded_group_ids: set[int] | None = None
         if is_stacked_pcp_dcp:
             _validate_stacked_pcp_dcp_topology(vllm_config, tp_size, pcp_size, dcp_size)
@@ -385,12 +393,13 @@ class MemcacheBackend(Backend):
                 if group.dcp_sharded and group_id not in pcp_sharded_group_ids
             }
         raw_block_sizes = infer_group_block_sizes(1, kv_cache_groups)
-        corrected_state_spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size) != [
-            size * dcp_size for size in raw_block_sizes
-        ]
+        spans = infer_group_block_sizes(1, kv_cache_groups, dcp_size=dcp_size)
+        if uneven and list(grouped_block_size) != spans:
+            raise ValueError("Layerwise group spans differ from the PP cache plan")
+        corrected_state_spans = spans != [size * dcp_size for size in raw_block_sizes]
         namespace = (
             _cp_layout_namespace(vllm_config, kv_cache_config, grouped_block_size)
-            if is_stacked_pcp_dcp or corrected_state_spans
+            if uneven or is_stacked_pcp_dcp or corrected_state_spans
             else ""
         )
         namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
@@ -407,6 +416,7 @@ class MemcacheBackend(Backend):
             dcp_sharded_group_ids=dcp_sharded_group_ids,
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
+            owner_stages=owners,
         )
 
     def __init__(
