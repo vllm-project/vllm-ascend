@@ -1,0 +1,9 @@
+pr: 29568
+entries:
+  - category: performance
+    text: >-
+      Reduced CPU overhead when preparing MXFP4 expert weights for grouped
+      matrix multiplication. In a DeepSeek V4.1 Flash benchmark with static
+      EPLB and TP4/EP4 on four Ascend 950DT NPUs, eager output throughput
+      improved by 13.1% at concurrency 1 and 11.9% at concurrency 16
+      with 128 input and 64 output tokens per request.
