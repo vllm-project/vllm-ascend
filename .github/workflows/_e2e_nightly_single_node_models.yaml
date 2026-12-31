@@ -198,7 +198,6 @@ jobs:
         working-directory: /vllm-workspace/vllm-ascend
         env:
           MAX_JOBS: ${{ env.MAX_JOBS }}
-          PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi https://triton-ascend.osinfra.cn/pypi/simple https://download.pytorch.org/whl/cpu/"
         run: |
           git config --global --add safe.directory /vllm-workspace/vllm-ascend
           pip install uc-manager
@@ -210,7 +209,7 @@ jobs:
           # GitHub's bash runs with `-e -o pipefail`.
           grep -vE '^(torch|torch-npu|torchvision|torchaudio|triton-ascend|memfabric_hybrid|memcache_hybrid)[=<>!]' \
             requirements.txt > /tmp/requirements-runtime.txt || true
-          uv pip install -r /tmp/requirements-runtime.txt
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r /tmp/requirements-runtime.txt
           uv pip install -e . --no-deps
 
       - name: Install tensorflow (for Molmo-7B-D-0924)

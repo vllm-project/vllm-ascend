@@ -568,10 +568,10 @@ jobs:
           MAX_JOBS: '184'
         run: |
           pip install uc-manager
-          uv pip install -r requirements-dev.txt
-          uv pip install 'mooncake-transfer-engine-npu===0.3.14.post1'
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple 'mooncake-transfer-engine-npu===0.3.14.post1'
           # Reinstall triton-ascend last so its files win over upstream triton in the shared triton/ dir.
-          uv pip install --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://pypi.org/simple --force-reinstall --no-deps 'triton-ascend==3.6.0.post4'
           if [ "$CSRC_CACHE_HIT" = "true" ]; then
             echo "csrc cache hit: skip kernel compilation"
             COMPILE_CUSTOM_KERNELS=0 uv pip install -e .
@@ -585,8 +585,8 @@ jobs:
         run: |
           set -euo pipefail
           # Match the exact mirror pin used by selected/upstream A3 tests.
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
-          uv pip install --no-deps flashinfer-ascend-a3===0.1.0b4
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi/nightly --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
+          UV_EXTRA_INDEX_URL="" uv pip install --index-url https://repo.huaweicloud.com/ascend/repos/pypi --no-deps flashinfer-ascend-a3===0.1.0b4
           # Fail the job here rather than letting the flow rediscover a
           # missing kernel op as an "adaptation failure" hours later.
           python3 -c "import fla_npu.ops.ascendc"

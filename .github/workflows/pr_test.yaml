@@ -293,7 +293,7 @@ jobs:
         run: |
           pip install uv
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          uv pip install -r requirements-dev.txt
+          UV_EXTRA_INDEX_URL=https://repo.huaweicloud.com/ascend/repos/pypi/nightly UV_TORCH_BACKEND=cpu uv pip install -r requirements-dev.txt
 
       - name: Install and run Gitleaks Secret Scan
         env:
