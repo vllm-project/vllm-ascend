@@ -573,7 +573,7 @@ COLOCATION_MAX_NUM_BATCHED_TOKENS = 16384
 COLOCATION_MAX_MODEL_LEN = max(COLOCATION_PROMPT_TOKENS, COLOCATION_PERF_PROMPT_TOKENS) + 128
 COLOCATION_REPLICAS = 4
 SECRET_ACC_MAX_TOKENS = 32
-# Tier-3 pressure is injected between R1 and R2, one distinct prompt per DP replica.
+
 COLOCATION_SSD_PRESSURE_PROMPTS = 64
 COLOCATION_SSD_PRESSURE_SETTLE_SECONDS = 10.0
 
@@ -587,12 +587,10 @@ MEMCACHE_ENV: dict[str, dict[str, Any]] = {
         "ock.mmc.log_level": "error",
         "ock.mmc.local_service.world_size": 256,
         "ock.mmc.local_service.protocol": "device_sdma",
-        # Per-worker value; standalone_dram_size below sets the provider total.
         "ock.mmc.local_service.dram.size": "1GB",
     },
 }
 
-# Host DRAM reserved for the UBSIO write cache in front of the local-disk SSD tier.
 MEMCACHE_UBSIO_MEM_GB = 10
 
 
@@ -601,7 +599,6 @@ def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoo
         "meta": {
             **MEMCACHE_ENV["meta"],
             "ock.mmc.meta_service.metrics_url": metrics_url,
-            # Promote SSD-only keys back to DRAM before the load returns.
             "ock.mmc.storage.prefetch.enabled": True,
             "ock.mmc.storage.pending_wait.timeout": 30000,
         },
@@ -618,8 +615,6 @@ def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoo
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=config,
-        # 16GB keeps the 64K perf set below the 70% watermark while the 64 unique
-        # pressure prompts spill the shared prefix to SSD.
         standalone_dram_size="16GB",
     )
 
@@ -735,8 +730,6 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             prompt_ids=prefix,
             replicas=COLOCATION_REPLICAS,
             lcm_block_size=COLOCATION_LCM_BLOCK_SIZE,
-            # Pool-side reusable tokens: whole pages minus the trailing page the
-            # engine never exposes.
             min_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
             max_tokens=SECRET_ACC_MAX_TOKENS,
             answer_secret="7391",
@@ -773,8 +766,6 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             prompt_ids=prefix,
             token_identity=False,
             acceptance_ratio=None,
-            # Perf: 64K/request; both legs reuse 59,008 tokens (90.04%) and recompute a unique tail.
-            # Seed ends one page after the prefix to align the last reusable pool page.
             perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
             perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
             perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,

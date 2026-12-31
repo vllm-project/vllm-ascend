@@ -52,8 +52,7 @@ QWEN_POOL_MAX_MODEL_LEN = max(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_PERF_PROMPT_TOK
 QWEN_TP_SIZE = 2
 QWEN_REPLICAS = 1
 SECRET_ACC_MAX_TOKENS = 32
-# One 64K prompt is ~4GiB of full-attention KV on this hybrid model; 8 prompts
-# cross the 30GB tier's watermark before R2.
+
 QWEN_POOL_SSD_PRESSURE_PROMPTS = 8
 QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS = 10.0
 QWEN_POOL_SSD_EVICT_HIGH = 70
@@ -73,7 +72,6 @@ MEMCACHE_ENV: dict[str, dict[str, Any]] = {
     },
 }
 
-# Host DRAM reserved for the UBSIO write cache in front of the local-disk SSD tier.
 MEMCACHE_UBSIO_MEM_GB = 10
 
 
@@ -82,7 +80,6 @@ def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoo
         "meta": {
             **MEMCACHE_ENV["meta"],
             "ock.mmc.meta_service.metrics_url": metrics_url,
-            # Promote SSD-only keys back to DRAM before the load returns.
             "ock.mmc.storage.prefetch.enabled": True,
             "ock.mmc.storage.pending_wait.timeout": 30000,
         },
@@ -285,9 +282,6 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
             hit=hit,
             prompt_ids=prompt_ids,
             token_identity=False,
-            # Perf: 64K/request; both legs reuse 66 blocks (59,136 tokens, 90.2%) plus a
-            # unique 6,400-token tail. Seed ends one block after the prefix to align the
-            # hybrid checkpoint; both legs must report equal per-request hits before timing.
             perf_prompt_tokens=QWEN_POOL_PERF_PROMPT_TOKENS,
             perf_shared_tokens=QWEN_POOL_PERF_SHARED_TOKENS,
             perf_seed_block_tokens=QWEN_POOL_LCM_BLOCK_SIZE,
