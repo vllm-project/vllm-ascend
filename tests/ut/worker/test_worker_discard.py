@@ -16,8 +16,9 @@
 #
 """NPUWorker.discard, the worker half of LLM.release_kv_cache_memory()."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ from vllm.v1.worker import gpu_worker
 from tests.ut.worker.mxfp_utils import make_mxfp_layer
 from vllm_ascend.attention.attention_c8_mxfp import mxfp_paged_cache_views
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages, MXFPVScale
+from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker import worker as worker_module
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -163,6 +165,7 @@ def test_extra_cleanup_pending_on_sleep_failure(monkeypatch, worker, calls, fail
 @pytest.mark.parametrize("first_tag", ["weights", "test_tag"])
 def test_non_kv_wake_leaves_restore_pending_until_kv_wakes(monkeypatch, worker, calls, first_tag):
     set_extra_cleanup(monkeypatch, enabled=True)
+    calls.sleep_wakeup_manager.wakeup.side_effect = lambda tags: tags is None or "kv_cache" in tags
 
     worker.sleep(level=1)
     worker.wake_up([first_tag])
@@ -179,6 +182,7 @@ def test_non_kv_wake_leaves_restore_pending_until_kv_wakes(monkeypatch, worker, 
 @pytest.mark.parametrize("v2", [False, True])
 def test_wake_restores_scales_before_regular_null_block_clear(worker, calls, tags, v2):
     worker._extra_cleanup_pending = True
+    calls.sleep_wakeup_manager.wakeup.return_value = True
     if v2:
         worker.model_runner.kv_block_zeroer = Mock()
     else:
@@ -453,3 +457,41 @@ def test_sleep_wake_delegates_loader_hooks(monkeypatch, worker, calls):
         call.synchronize_device(),
     ]
     calls.connector.restore_kv_caches.assert_not_called()
+
+
+@pytest.mark.parametrize("level", [1, 2])
+def test_kv_first_wake_keeps_pending_until_manager_recovers(monkeypatch, worker, calls, level):
+    set_extra_cleanup(monkeypatch, enabled=True)
+    graph_runner = MagicMock(use_aclgraph=True)
+    manager = SleepWakeupManager(MagicMock(), MagicMock(), lambda: graph_runner)
+    manager.acl_graph.reset_graph = MagicMock()
+    manager.acl_graph.reset_graph_manager = MagicMock()
+    manager.hccl.sleep = MagicMock()
+    manager.hccl.wakeup = MagicMock()
+    manager.hccl.release_lifecycle_anchor = MagicMock()
+    worker.sleep_wakeup_manager = manager
+    monkeypatch.setattr(gpu_worker.Worker, "_discardable_parameters", lambda self, model: set())
+    worker.model_config = SimpleNamespace(sleep_preserve_parameter_names=[])
+
+    with (
+        patch(
+            "vllm_ascend.device_allocator.sleep_mem_optimized.torch.npu.mem_get_info",
+            side_effect=[(10, 20), (12, 20)],
+        ),
+        patch(
+            "vllm_ascend.device_allocator.sleep_mem_optimized.set_current_vllm_config",
+            return_value=nullcontext(),
+        ),
+    ):
+        worker.sleep(level=level)
+        # Every sleep level unmaps the weights pool, so a KV-first wake cannot
+        # recapture graphs or clear the pending state at either level; only
+        # the weights wake completes the recovery.
+        worker.wake_up(["kv_cache"])
+        assert worker._extra_cleanup_pending
+        graph_runner.capture_model.assert_not_called()
+        worker.wake_up(["weights"])
+
+    assert not worker._extra_cleanup_pending
+    graph_runner.capture_model.assert_called_once_with()
+    manager.hccl.release_lifecycle_anchor.assert_called_once_with()

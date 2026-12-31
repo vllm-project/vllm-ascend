@@ -26,6 +26,7 @@ from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import _groups, get_world_group, init_model_parallel_group
 from vllm.logger import logger
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from vllm_ascend.compilation import acl_graph
@@ -37,20 +38,58 @@ class SleepWakeupManager:
         self.acl_graph = AclGraphSleepWakeupManager(vllm_config, model_runner_getter)
         self.hccl = HcclSleepWakeupManager(vllm_config, worker)
         self._model_runner_getter = model_runner_getter
+        self._asleep = False
+        # Set before any fallible cleanup so a partial teardown can still be
+        # recovered through wakeup().
+        self._hccl_needs_restore = False
+        # Separate from _hccl_needs_restore: records that HCCL teardown
+        # completed, so a sleep() retried after a half-finished attempt tears
+        # HCCL down again instead of reusing the failed attempt.
+        self._hccl_cleanup_done = False
+        # Single source of truth for pool readiness in this sleep cycle.
+        self._weights_ready = False
+        self._kv_ready = False
 
     @staticmethod
-    def _measure_memory_released(cleanup: Callable[[], None]) -> int:
-        free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
-        cleanup()
-        free_bytes_after_cleanup = torch.npu.mem_get_info()[0]
-        return max(free_bytes_after_cleanup - free_bytes_before_cleanup, 0)
+    def _needs_graph_cleanup(model_runner: Any) -> bool:
+        if getattr(model_runner, "use_aclgraph", False):
+            return True
+        # Encoder-only captures (cudagraph_mode=NONE, cudagraph_mm_encoder=True)
+        # have use_aclgraph=False but still own graph managers.
+        needs = getattr(model_runner, "needs_cudagraph_capture", None)
+        return bool(callable(needs) and needs())
 
     def sleep(self) -> None:
+        """Tear down extra-cleanup state for a sleep cycle.
+
+        Recovery from a partial failure is worker-level: the executor records
+        sleeping tags only after its sleep RPC succeeds, so the executor's
+        wake_up() returns early and cannot recover this. Calling wakeup() on
+        this manager directly (the worker-level recovery path) restores HCCL
+        and recaptures graphs from the recorded state.
+        """
         model_runner = self._model_runner_getter()
+        # Mark the cycle active before any fallible cleanup so a partial
+        # teardown is still recoverable through wakeup().
+        self._asleep = True
+        # Every sleep level unmaps the weights pool: level 1 backs the weights
+        # up to CPU before unmapping them, level 2 discards them. Neither pool
+        # is resident after sleep(), so a KV-only wake must never recapture
+        # graphs over unmapped weights.
+        self._weights_ready = False
+        self._kv_ready = False
         free_bytes_before_cleanup = torch.npu.mem_get_info()[0]
-        if model_runner.use_aclgraph:
+        if self._needs_graph_cleanup(model_runner):
+            # AclGraphSleepWakeupManager.sleep() is idempotent and skips
+            # repeated graph cleanup once it is complete for this cycle.
             self.acl_graph.sleep()
-        self.hccl.sleep()
+        if not self._hccl_cleanup_done:
+            # Record the attempted teardown before the call so wakeup() still
+            # restores communicators if hccl.sleep() raises halfway. Cleanup
+            # completion is tracked separately from the attempt itself.
+            self._hccl_needs_restore = True
+            self.hccl.sleep()
+            self._hccl_cleanup_done = True
         free_bytes_after_cleanup = torch.npu.mem_get_info()[0]
         free_mem = free_bytes_after_cleanup - free_bytes_before_cleanup
         logger.info(
@@ -58,22 +97,66 @@ class SleepWakeupManager:
             free_mem / GiB_bytes,
         )
 
-    def wakeup(self, tags: list[str] | None = None) -> None:
-        self.hccl.wakeup()
-        model_runner = self._model_runner_getter()
-        if model_runner.use_aclgraph:
-            self.acl_graph.wakeup(tags)
-        if tags is None or "kv_cache" in tags:
-            # Keep the anchor alive until graph recapture is complete. For
-            # staged level-2 wakeup, weights are restored first and recapture
-            # happens only after the KV cache is restored.
-            self.hccl.release_lifecycle_anchor()
+    def wakeup(self, tags: list[str] | None = None) -> bool:
+        """Advance wake recovery for one wake call.
+
+        Returns True once the whole sleep cycle is recovered: HCCL restored,
+        both pools resident and any graph recapture completed. Callers clear
+        their pending state from this result instead of from the wake tags.
+        """
+        if not self._asleep:
+            logger.info("wakeup() called without a preceding sleep(); skipping wake recovery.")
+            return False
+        if tags is None:
+            self._weights_ready = True
+            self._kv_ready = True
+        else:
+            if "weights" in tags:
+                self._weights_ready = True
+            if "kv_cache" in tags:
+                self._kv_ready = True
+        if self._hccl_needs_restore:
+            # If restore fails halfway, keep both flags recoverable: the next
+            # wake retries hccl.wakeup() and the next sleep() re-runs teardown.
+            self._hccl_cleanup_done = False
+            self.hccl.wakeup()
+            self._hccl_needs_restore = False
+        # Pool readiness is tracked only here, so a raising hccl.wakeup()
+        # cannot leave the graph manager on a stale ready set. Recapture runs
+        # once both pools are resident regardless of wake order.
+        if not (self._weights_ready and self._kv_ready):
+            # Either pool is still suspended: no recapture this wake, and the
+            # sleep cycle cannot complete yet.
+            return False
+        self.acl_graph.wakeup()
+        # A non-raising acl_graph.wakeup() means recapture is complete (or was
+        # never needed); a failure propagates and keeps the cycle recoverable.
+        self.hccl.release_lifecycle_anchor()
+        self._asleep = False
+        self._weights_ready = False
+        self._kv_ready = False
+        return True
 
 
 class AclGraphSleepWakeupManager:
+    """Release and recapture ACL graphs for one sleep cycle.
+
+    Pool readiness is tracked by SleepWakeupManager, which calls wakeup() only
+    after both pools are resident.
+    """
+
+    _GRAPH_MANAGER_ATTRS = (
+        "cudagraph_manager",
+        "prefill_cudagraph_manager",
+        "decode_cudagraph_manager",
+        "query_cudagraph_manager",
+    )
+
     def __init__(self, vllm_config: VllmConfig, model_runner_getter: Callable[[], Any]):
         self.vllm_config = vllm_config
         self._model_runner_getter = model_runner_getter
+        self._needs_recapture = False
+        self._cleanup_done = False
 
     @classmethod
     def reset_graph(cls) -> None:
@@ -81,28 +164,99 @@ class AclGraphSleepWakeupManager:
             wrapper.concrete_aclgraph_entries.clear()
             wrapper.first_run_finished = False
 
-    @staticmethod
-    def reset_graph_manager(model_runner: Any) -> None:
-        if model_runner.cudagraph_manager is not None:
-            model_runner.cudagraph_manager.release_graphs()
+    @classmethod
+    def _iter_graph_managers(cls, model_runner: Any):
+        """Yield every manager that may own captured ACL graphs."""
+        seen: set[int] = set()
 
+        def add(manager: Any):
+            if manager is None or id(manager) in seen:
+                return None
+            release = getattr(manager, "release_graphs", None)
+            if callable(release):
+                seen.add(id(manager))
+                return manager
+            clear = getattr(manager, "clear", None)
+            # Only EncoderCudaGraphManager is released via clear(); never clear
+            # an arbitrary object (e.g. a dict) because it has clear().
+            if isinstance(manager, EncoderCudaGraphManager) and callable(clear):
+                seen.add(id(manager))
+                return manager
+            logger.info("Skipping non-graph manager %s", type(manager).__name__)
+            return None
+
+        def visit(owner: Any):
+            if owner is None:
+                return
+            for attr in cls._GRAPH_MANAGER_ATTRS:
+                manager = add(getattr(owner, attr, None))
+                if manager is not None:
+                    yield manager
+
+        yield from visit(model_runner)
         speculator = getattr(model_runner, "speculator", None)
-        for attr in vars(speculator).values() if speculator else ():
-            if isinstance(attr, CudaGraphManager):
-                attr.release_graphs()
+        if speculator is not None:
+            for attr in vars(speculator).values():
+                if isinstance(attr, CudaGraphManager):
+                    manager = add(attr)
+                    if manager is not None:
+                        yield manager
+            yield from visit(speculator)
+        model_state = getattr(model_runner, "model_state", None)
+        yield from visit(getattr(model_state, "encoder_runner", None))
+
+    @classmethod
+    def _release_graph_manager(cls, manager: Any) -> None:
+        release = getattr(manager, "release_graphs", None)
+        if callable(release):
+            logger.debug("Releasing graph manager %s via release_graphs()", type(manager).__name__)
+            release()
+            return
+        # _iter_graph_managers() only admits EncoderCudaGraphManager without a
+        # release_graphs() contract, so clear() is scoped to that type.
+        logger.debug("Releasing graph manager %s via clear()", type(manager).__name__)
+        manager.clear()
+
+    @classmethod
+    def reset_graph_manager(cls, model_runner: Any) -> None:
+        for manager in cls._iter_graph_managers(model_runner):
+            cls._release_graph_manager(manager)
+
+    def _cleanup_graphs(self) -> None:
+        """Release captured ACL graphs for the current cycle.
+
+        ``_cleanup_done`` is set only after both resets succeed, so a failing
+        reset keeps the flags saying graph cleanup still has to run.
+        """
+        model_runner = self._model_runner_getter()
+        self.reset_graph()
+        self.reset_graph_manager(model_runner)
+        self._cleanup_done = True
 
     def sleep(self) -> None:
-        self.reset_graph()
-        self.reset_graph_manager(self._model_runner_getter())
-
-    def wakeup(self, tags: list[str] | None = None) -> None:
-        if tags is not None and "kv_cache" not in tags:
-            # Level-2 wakeup restores weights before external weight loading;
-            # recapture graphs only after KV cache is restored.
+        if self._cleanup_done:
             return
-        model_runner = self._model_runner_getter()
-        with set_current_vllm_config(self.vllm_config):
-            model_runner.capture_model()
+        self._needs_recapture = True
+        self._cleanup_graphs()
+
+    def wakeup(self) -> None:
+        if not self._needs_recapture:
+            return
+        if not self._cleanup_done:
+            # A previous sleep() failed partway through graph teardown;
+            # finish the cleanup before capturing again.
+            self._cleanup_graphs()
+        # Clear before capture so a rollback that raises leaves the flags
+        # saying graph cleanup still needs to run on the next wake.
+        self._cleanup_done = False
+        try:
+            with set_current_vllm_config(self.vllm_config):
+                self._model_runner_getter().capture_model()
+        except Exception:
+            logger.exception("ACL graph recapture failed during wakeup(); rolling back partial graphs.")
+            self._cleanup_graphs()
+            raise
+        self._needs_recapture = False
 
 
 class HcclSleepWakeupManager:
