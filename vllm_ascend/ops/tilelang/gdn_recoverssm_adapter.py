@@ -223,7 +223,21 @@ def gdn_recoverssm_verify(
     kernels = _resolve_ops(checkpoint_state, q.shape[2], spec_query_len) if use_tilelang else None
     if out is not None and (out.shape != v.shape or out.dtype != v.dtype or not out.is_contiguous()):
         out = None
-    if kernels is not None and kernels.can_use_chunked_verify(q, k, checkpoint_state, spec_query_len):
+    if kernels is not None and kernels.can_use_chunked_verify(
+        q,
+        k,
+        checkpoint_state,
+        spec_query_len,
+        A_log=A_log,
+        a=a,
+        b=b,
+        dt_bias=dt_bias,
+        v=v,
+        replay_cache=replay_cache,
+        query_start_loc=query_start_loc,
+        state_indices=state_indices,
+        out=out,
+    ):
         verify = kernels.verify
     else:
         verify = _triton_recurrent_verify

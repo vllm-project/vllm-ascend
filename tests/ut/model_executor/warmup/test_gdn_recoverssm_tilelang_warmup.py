@@ -53,8 +53,9 @@ def npu_warmup_env(monkeypatch):
         jit.compile = compiler
 
         # Use the real capture guard to reject a runtime key missing from warmup.
+        # Outer strides on T.StridedTensor are dynamic runtime scalars, not compile-key fields.
         def parse_args(*args, key):
-            layout = tuple((a.dtype, a.stride()) if hasattr(a, "stride") else type(a) for a in args)
+            layout = tuple(a.dtype if hasattr(a, "dtype") else type(a) for a in args)
             return (key, layout), {}
 
         def launch(*args, **kwargs):
@@ -89,7 +90,7 @@ def npu_warmup_env(monkeypatch):
 def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     npu, compiler = npu_warmup_env
     kernels = resolve_tilelang_ops(
-        GDNRecoverSSMContract(2, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48),
+        GDNRecoverSSMContract(4, 8, "bfloat16", max_cube_blocks=24, max_vector_blocks=48),
     )
     assert _default_chunked_kernel(0) is not _default_chunked_kernel(1)
     assert _default_commit_kernels(0)[0] is not _default_commit_kernels(1)[0]
@@ -105,8 +106,8 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
     ):
         kw.kernel_warmup(worker)
 
-    # Two chunked layouts, two plans, compact and state.
-    assert compiler.call_count == 6
+    # One chunked verify kernel (dynamic outer strides), two plans, compact and state.
+    assert compiler.call_count == 5
     compiler.reset_mock()
 
     # Preserve the real input layout and dispatch. Only the returned device and JIT are simulated.
@@ -118,9 +119,9 @@ def test_chunked_verify_and_dynamic_commit_reuse_warmed_kernels(npu_warmup_env):
         _, cfg, views = prepare(*args, **kwargs)
         return SimpleNamespace(device=SimpleNamespace(type="npu"), numel=lambda: 1), cfg, views
 
-    packed = torch.empty(1, 4, 12, 128, dtype=torch.bfloat16)
-    q, k, v = packed.split((2, 2, 8), dim=2)
-    unaligned_k = torch.empty(packed.numel() + 1, dtype=k.dtype)[1:].view_as(packed)[:, :, 2:4]
+    packed = torch.empty(1, 4, 16, 128, dtype=torch.bfloat16)
+    q, k, v = packed.split((4, 4, 8), dim=2)
+    unaligned_k = torch.empty(packed.numel() + 1, dtype=k.dtype)[1:].view_as(packed)[:, :, 4:8]
     gate = torch.empty(4, 8, dtype=torch.bfloat16)
     chunked = _default_chunked_kernel(0).kernel()
     args = (torch.zeros(8), gate, gate, torch.zeros(8, dtype=torch.bfloat16), q, k, v)

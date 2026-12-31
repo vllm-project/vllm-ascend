@@ -96,8 +96,8 @@ def test_gate_parameter_conversion_in_kernel():
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("window", [2, 3, 4])
-def test_strided_qkv_and_tail_blocks(window):
+@pytest.mark.parametrize("hk,hv,window", [(8, 24, 2), (8, 24, 3), (8, 24, 4), (8, 16, 4)])
+def test_strided_qkv_and_tail_blocks(hk, hv, window):
     pytest.importorskip("torch_npu")
     pytest.importorskip("tilelang.ascend.language")
     from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
@@ -108,8 +108,8 @@ def test_strided_qkv_and_tail_blocks(window):
 
     device = npu_device()
     torch.manual_seed(20261208)
-    batch, hk, hv = 10, 8, 24
-    lengths = [window, 2, window, 1, window - 1, window, 2]
+    batch = 10
+    lengths = [window, 2, window, 1, window - 1, window, 2, window]
     total_tokens = batch * window
     active_tokens = sum(lengths)
     packed_qkv = torch.randn((total_tokens, (2 * hk + hv) * 128), device=device, dtype=torch.bfloat16) * 0.05
@@ -123,14 +123,21 @@ def test_strided_qkv_and_tail_blocks(window):
     bias = torch.randn(hv, device=device, dtype=torch.bfloat16) * 0.1
     checkpoint = torch.randn((batch + 1, hv, 128, 128), device=device, dtype=torch.bfloat16) * 0.02
     replay = torch.zeros((batch + 1, hv, window, 257), device=device, dtype=torch.float32)
-    ids = torch.tensor([1, 2, 3, 4, 5, 6, 7, 0, 0, 0], device=device, dtype=torch.int32)
+    # Row 7 has page=0 with a non-empty span (begin < end) in wave >= 1 to exercise null-page zeroing.
+    # Also use stride=2 on state_indices to cover GDNWarmupLayout(index_stride > 1).
+    ids_backing = torch.tensor(
+        [1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9, 7, 9, 0, 9, 0, 9, 0, 9],
+        device=device,
+        dtype=torch.int32,
+    )
+    ids = ids_backing[::2]
     prefix = [0]
     for ln in lengths:
         prefix.append(prefix[-1] + ln)
     while len(prefix) < batch + 1:
         prefix.append(active_tokens)
     offsets = torch.tensor(prefix, device=device, dtype=torch.int32)
-    output = torch.zeros((1, total_tokens, hv, 128), device=device, dtype=torch.bfloat16)
+    output = torch.full((1, total_tokens, hv, 128), 7.0, device=device, dtype=torch.bfloat16)
 
     result = verify(
         al,
@@ -158,7 +165,101 @@ def test_strided_qkv_and_tail_blocks(window):
         atol=8e-3,
         rtol=8e-3,
     )
-    assert (output[:, active_tokens:] == 0).all()
+    assert (output[:, active_tokens:] == 7.0).all()
+    assert torch.count_nonzero(replay[0]).item() == 0
+    for page, expected in ref_records.items():
+        torch.testing.assert_close(
+            replay[page, :, : expected.shape[1]].cpu().float(),
+            expected.float(),
+            atol=2e-4,
+            rtol=2e-4,
+        )
+
+
+def test_ratio4_falls_back_to_triton_verify():
+    pytest.importorskip("torch_npu")
+    pytest.importorskip("tilelang.ascend.language")
+    from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test_utils import (
+        cpu_reference,
+        npu_device,
+    )
+    from vllm_ascend.ops.tilelang.gdn_recoverssm.verify import can_use_chunked_verify
+    from vllm_ascend.ops.tilelang.gdn_recoverssm_adapter import gdn_recoverssm_verify
+
+    device = npu_device()
+    torch.manual_seed(20261208)
+    hk, hv, window, batch = 8, 32, 4, 10
+    lengths = [window, 2, window, 1, window - 1, window, 2, window]
+    total_tokens = batch * window
+    active_tokens = sum(lengths)
+    packed_qkv = torch.randn((total_tokens, (2 * hk + hv) * 128), device=device, dtype=torch.bfloat16) * 0.05
+    q_raw, k_raw, v_raw = packed_qkv.split((hk * 128, hk * 128, hv * 128), dim=-1)
+    q = q_raw.view(1, total_tokens, hk, 128)
+    k = k_raw.view(1, total_tokens, hk, 128)
+    v = v_raw.view(1, total_tokens, hv, 128)
+    al = torch.randn(hv, device=device, dtype=torch.float32) * 0.2
+    a = torch.randn((1, total_tokens, hv), device=device, dtype=torch.bfloat16) * 0.2
+    b = torch.randn((1, total_tokens, hv), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn(hv, device=device, dtype=torch.bfloat16) * 0.1
+    checkpoint = torch.randn((batch + 1, hv, 128, 128), device=device, dtype=torch.bfloat16) * 0.02
+    replay = torch.zeros((batch + 1, hv, window, 257), device=device, dtype=torch.float32)
+    ids_backing = torch.tensor(
+        [1, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6, 9, 7, 9, 0, 9, 0, 9, 0, 9],
+        device=device,
+        dtype=torch.int32,
+    )
+    ids = ids_backing[::2]
+    prefix = [0]
+    for ln in lengths:
+        prefix.append(prefix[-1] + ln)
+    while len(prefix) < batch + 1:
+        prefix.append(active_tokens)
+    offsets = torch.tensor(prefix, device=device, dtype=torch.int32)
+    output = torch.full((1, total_tokens, hv, 128), 7.0, device=device, dtype=torch.bfloat16)
+
+    assert not can_use_chunked_verify(
+        q,
+        k,
+        checkpoint,
+        window,
+        A_log=al,
+        a=a,
+        b=b,
+        dt_bias=bias,
+        v=v,
+        replay_cache=replay,
+        query_start_loc=offsets,
+        state_indices=ids,
+        out=output,
+    )
+    result = gdn_recoverssm_verify(
+        al,
+        a,
+        b,
+        bias,
+        q,
+        k,
+        v,
+        checkpoint_state=checkpoint,
+        replay_cache=replay,
+        query_start_loc=offsets,
+        state_indices=ids,
+        spec_query_len=window,
+        use_tilelang=True,
+        out=output,
+    )
+    torch.npu.synchronize()
+    assert result is output
+    ref_inputs = (al, a, b, bias, q.contiguous(), k.contiguous(), v.contiguous())
+    ref_out, _, ref_records = cpu_reference(ref_inputs, checkpoint, offsets.cpu().tolist(), ids.cpu().tolist())
+    torch.testing.assert_close(
+        output[:, :active_tokens].cpu().float(),
+        ref_out[:, :active_tokens].float(),
+        atol=8e-3,
+        rtol=8e-3,
+    )
+    assert (output[:, active_tokens:] == 7.0).all()
+    assert torch.count_nonzero(replay[0]).item() == 0
     for page, expected in ref_records.items():
         torch.testing.assert_close(
             replay[page, :, : expected.shape[1]].cpu().float(),

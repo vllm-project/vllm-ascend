@@ -187,16 +187,8 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
         block_cap = contract.max_vector_blocks
         cube_block_cap = contract.max_cube_blocks
 
-        # Verify warmup: cover both strided packed-conv QKV views and contiguous QKV views.
-        packed_row_stride = (2 * hk + hv) * HEAD_DIM
-        qkv_layouts = (
-            (layout.qkv_strides,)
-            if layout.qkv_strides is not None
-            else (
-                ((packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1), (packed_row_stride, HEAD_DIM, 1)),
-                ((hk * HEAD_DIM, HEAD_DIM, 1), (hk * HEAD_DIM, HEAD_DIM, 1), (hv * HEAD_DIM, HEAD_DIM, 1)),
-            )
-        )
+        # Verify warmup: outer strides are dynamic T.StridedTensor scalars, so one key covers
+        # both packed-conv and contiguous QKV views as well as positive index strides.
         if supports_chunked_verify(window, state_dt, hv // hk, checkpoint_stride, checkpoint_offset):
             chunked_kernel.register_warmup(
                 [
@@ -205,18 +197,7 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
                         bias_dt,
                         off_dt,
                         idx_dt,
-                        (1,),
-                        (hv, 1),
-                        (hv, 1),
-                        (1,),
-                        qs,
-                        ks,
-                        vs,
-                        tuple(checkpoint_stride),
-                        tuple(replay_stride),
-                        (1,),
-                        index_stride,
-                        (hv * HEAD_DIM, HEAD_DIM, 1),
+                        checkpoint_stride[0],
                         hk,
                         hv,
                         window,
@@ -226,7 +207,6 @@ def resolve_tilelang_ops(contract: GDNRecoverSSMContract, *, device_index: int =
                         float(softplus_beta),
                         float(softplus_threshold),
                     )
-                    for qs, ks, vs in qkv_layouts
                 ]
             )
 

@@ -92,12 +92,59 @@ def test_verify_rejects_invalid_page_or_span(pages, offsets, error):
 def test_chunked_verify_cache_requirements():
     stride = (8 * 128 * 128, 128 * 128, 128, 1)
     supports = verify.supports_chunked_verify
-    assert all(supports(w, "bfloat16", 4, stride, 0) for w in (2, 3, 4))
-    assert not any(supports(w, "bfloat16", 4, stride, 0) for w in (1, 5))
-    assert not supports(4, "float32", 4, stride, 0)
-    assert not supports(4, "bfloat16", 5, stride, 0)
-    assert not supports(4, "bfloat16", 4, stride, 1)
-    assert not supports(4, "bfloat16", 4, (stride[0] + 1, *stride[1:]), 0)
+    assert all(supports(w, "bfloat16", 3, stride, 0) for w in (2, 3, 4))
+    assert not any(supports(w, "bfloat16", 3, stride, 0) for w in (1, 5))
+    assert not supports(4, "float32", 3, stride, 0)
+    assert not supports(4, "bfloat16", 4, stride, 0)
+    assert not supports(4, "bfloat16", 3, stride, 1)
+    assert not supports(4, "bfloat16", 3, (stride[0] + 1, *stride[1:]), 0)
+
+
+def test_chunked_verify_rejects_non_dense_qk_head_and_non_contiguous_dma_views():
+    checkpoint = torch.empty(4, 8, 128, 128, dtype=torch.bfloat16)
+    replay = torch.empty(4, 8, 4, 257, dtype=torch.float32)
+    q = torch.empty(1, 4, 4, 128, dtype=torch.bfloat16)
+    k = torch.empty(1, 4, 4, 128, dtype=torch.bfloat16)
+    v = torch.empty(1, 4, 8, 128, dtype=torch.bfloat16)
+    gate = torch.empty(4, 8, dtype=torch.bfloat16)
+    al = torch.zeros(8, dtype=torch.float32)
+    bias = torch.zeros(8, dtype=torch.bfloat16)
+    offsets = torch.tensor([0, 4], dtype=torch.int32)
+    indices = torch.tensor([1], dtype=torch.int32)
+
+    assert verify.can_use_chunked_verify(
+        q,
+        k,
+        checkpoint,
+        4,
+        A_log=al,
+        a=gate,
+        b=gate,
+        dt_bias=bias,
+        v=v,
+        replay_cache=replay,
+        query_start_loc=offsets,
+        state_indices=indices,
+    )
+    # GQA ratio=4 (hv=8, hk=2) must fall back to Triton.
+    q_ratio4 = torch.empty(1, 4, 2, 128, dtype=torch.bfloat16)
+    assert not verify.can_use_chunked_verify(q_ratio4, q_ratio4, checkpoint, 4)
+    # Non-dense head stride on Q (e.g. interleaved QK head_stride=256) must be rejected.
+    interleaved_q = torch.empty(1, 4, 8, 128, dtype=torch.bfloat16)[:, :, ::2, :]
+    assert not verify.can_use_chunked_verify(interleaved_q, k, checkpoint, 4)
+    # Strided state_indices (index_stride > 1) stays supported.
+    strided_indices = torch.tensor([1, 0, 2, 0], dtype=torch.int32)[::2]
+    assert verify.can_use_chunked_verify(q, k, checkpoint, 4, query_start_loc=offsets, state_indices=strided_indices)
+    # Non-contiguous V or padded replay row stride must be rejected so callers fall back to Triton.
+    non_dense_v = torch.empty(1, 4, 16, 128, dtype=torch.bfloat16)[:, :, ::2, :]
+    assert not verify.can_use_chunked_verify(q, k, checkpoint, 4, v=non_dense_v)
+    padded_replay = torch.empty(4, 8, 4, 264, dtype=torch.float32)[..., :257]
+    assert not verify.can_use_chunked_verify(q, k, checkpoint, 4, replay_cache=padded_replay)
+    # Oversized strided page pools (> int32.max elements) must fall back to 64-bit Triton verify.
+    meta_base = torch.empty(1, dtype=torch.bfloat16, device="meta")
+    oversized_ckpt = meta_base.as_strided((131073, 8, 128, 128), (8 * 16384, 16384, 128, 1))
+    meta_q = torch.empty(1, 4, 4, 128, dtype=torch.bfloat16, device="meta")
+    assert not verify.can_use_chunked_verify(meta_q, meta_q, oversized_ckpt, 4)
 
 
 def test_compact_tiles_fit_unified_buffer():
