@@ -3,13 +3,84 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.v1.worker.utils import clear_layer_kv_caches
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
+from vllm_ascend.ascend_forward_context import override_mrv2_in_profile_run
+from vllm_ascend.attention.gdn_attn_builder import _build_non_spec_chunked_prefill_metadata
+from vllm_ascend.models.glm5next import kda as model_kda
+from vllm_ascend.models.glm5next.gdn_metadata import KdaPrefillBuffers, KdaPrefillMetadata
+from vllm_ascend.ops.tilelang.kda import prefill_policy
+from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+
+@patch("vllm_ascend.ops.tilelang.kda.causal_conv1d.register_kda_conv_warmup")
+@patch("vllm_ascend.ops.tilelang.kda.prefill.register_kda_prefill_warmup")
+def test_glm_cache_binding_registers_only_the_serving_layout(prefill_warmup, conv_warmup, monkeypatch):
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    layer.local_num_heads, layer.head_dim = 8, 128
+    shape = (2, 8, 128, 128)
+    stride = 8 * 128**2 + 128
+    state = torch.empty_strided(shape, (stride, 128**2, 128, 1), dtype=torch.bfloat16)
+    cache = (torch.empty(2, 3, 8 * 128 * 3, dtype=torch.bfloat16), state)
+    profiling_cache = (None, torch.empty(shape, dtype=torch.float32))
+    layer.pcp_size, layer.projection_tp = 8, None
+    layer.conv_size = 4
+    layer.kernel_config = SimpleNamespace(enable_jit_warmup=False)
+    monkeypatch.setattr(prefill_policy, "is_ascend_tilelang_available", lambda: True)
+
+    def bind(kv_cache):
+        bind_kv_cache_to_layers({"kda": kv_cache}, {"kda": layer})
+
+    bind(cache)
+    layer.kernel_config.enable_jit_warmup = True
+    with override_mrv2_in_profile_run(True):
+        bind(profiling_cache)
+    assert layer.kv_cache is profiling_cache
+    prefill_warmup.assert_not_called()
+    conv_warmup.assert_not_called()
+    bind(cache)
+
+    prefill_warmup.assert_called_once_with(state.device, 8, 128, stride, torch.bfloat16)
+    conv_warmup.assert_called_once_with(state.device, 8 * 128, layer.conv_size)
+    bind(cache)
+    assert layer.prefill_kernels.recurrence is prefill_warmup.return_value
+    assert layer.prefill_kernels.conv is conv_warmup.return_value
+    prefill_warmup.side_effect = ImportError("Prepare unavailable")
+    bind(cache)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
+    prefill_warmup.side_effect = None
+    conv_warmup.side_effect = OSError("Conv unavailable")
+    bind(cache)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(None, prefill_warmup.return_value)
+    conv_warmup.side_effect = None
+    bind((cache[0], state.transpose(-1, -2)))
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
+    layer.local_num_heads = 6
+    bind((cache[0][:, :, : 6 * 128 * 3], state[:, :6]))
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(conv_warmup.return_value, None)
+    conv_warmup.assert_called_with(state.device, 6 * 128, layer.conv_size)
+    layer.local_num_heads = 8
+    layer.projection_tp = object()
+    bind(cache)
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels(None, prefill_warmup.return_value)
+    bind(profiling_cache)
+    prefill_warmup.assert_called_with(state.device, 8, 128, profiling_cache[1].stride(0), torch.float32)
+    assert layer.prefill_kernels.conv is None
+    clear_layer_kv_caches([layer])
+    assert layer.kv_cache == []
+    bind([])
+    assert layer.prefill_kernels == prefill_policy.KdaPrefillKernels()
+    layer.kernel_config.enable_jit_warmup = False
+    bind(cache)
+    assert layer.prefill_kernels.recurrence is None and layer.prefill_kernels.conv is None
 
 
 @pytest.mark.parametrize(
@@ -141,15 +212,9 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
     q = torch.ones(1, 3, 1, 128, dtype=torch.bfloat16)
     state = torch.arange(4 * 128 * 128, dtype=torch.float32).reshape(4, 1, 128, 128).to(state_dtype)
     saved = state.clone()
-    indices = torch.tensor([3, 1], dtype=torch.int32)
-    has_initial = torch.tensor([True, False])
-    keep = torch.tensor([0]) if compact else None
-    metadata = SimpleNamespace(
-        keep_meta=keep,
-        cu_seqlens_host=(0, 3) if compact else (0, 1, 3),
-        cu_seqlens_kern=None,
-        chunk_indices_chunk64_host=(0, 0) if compact else (0, 0, 1, 0),
-    )
+    indices = torch.tensor([3] if compact else [3, 1], dtype=torch.int32)
+    has_initial = torch.tensor([True] if compact else [True, False])
+    metadata = _chunk_metadata((0, 3) if compact else (0, 1, 3))
 
     def chunk(q_arg, k_arg, v, g, beta, scale, chunk_size, **kwargs):
         assert kwargs["state_v_first"] and kwargs["use_gate_in_kernel"] and kwargs["safe_gate"]
@@ -157,7 +222,6 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         assert kwargs["chunk_indices"] is metadata.chunk_indices_chunk64_host
         assert kwargs["initial_state"].dtype == torch.float32
         assert kwargs["use_qk_l2norm_in_kernel"] is True
-        assert l2norm.call_count == 0
         torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
         if not compact:
             assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
@@ -165,19 +229,122 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         return v, torch.full_like(kwargs["initial_state"], 17)
 
     monkeypatch.setattr(kda_ops, "chunk_kda_fwd", chunk)
-    l2norm = MagicMock(side_effect=lambda x: x)
+    l2norm = MagicMock(side_effect=AssertionError("CANN should normalize Q and K"))
     monkeypatch.setattr("vllm.third_party.flash_linear_attention.ops.l2norm.l2norm_fwd", l2norm)
-    out = kda.chunk_kda(
-        q, q, q, q, torch.zeros(1, 3, 1), state, indices, has_initial, metadata, torch.zeros(1), torch.zeros(128), -4
-    )
-    for call in l2norm.call_args_list:
-        assert call.args[0].is_contiguous()
-        torch.testing.assert_close(call.args[0], q)
+    prefill = KdaPrefillMetadata(None, metadata, torch.tensor(metadata.cu_seqlens_host), indices, has_initial)
+    out = kda.paged_chunk_kda(q, q, q, q, torch.zeros(1, 3, 1), state, prefill, torch.zeros(1), torch.zeros(128), -4)
     torch.testing.assert_close(out, q)
     assert (state[3] == 17).all()
-    torch.testing.assert_close(state[0], saved[0])
-    torch.testing.assert_close(state[2], saved[2])
+    torch.testing.assert_close(state[[0, 2]], saved[[0, 2]])
     if compact:
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+def _chunk_metadata(starts):
+    return _build_non_spec_chunked_prefill_metadata(
+        SimpleNamespace(host_chunk64_only=True),
+        torch.tensor(starts, dtype=torch.int32),
+        torch.device("cpu"),
+        build_device_metadata=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "capturing", "conv_warm", "recurrence", "expected"),
+    [
+        (4096, False, True, "warm", "queued"),
+        (4096, True, True, "warm", "direct"),
+        (4097, False, True, "warm", "direct"),
+        (4097, False, True, "cold", "native"),
+        (4097, False, False, "warm", "direct"),
+        (4097, False, True, "disabled", "native"),
+        (4097, False, False, "disabled", "native"),
+    ],
+)
+def test_prefill_stages_update_history_and_vk_once(monkeypatch, tokens, capturing, conv_warm, recurrence, expected):
+    heads, dim = 8, 128
+    width = heads * dim
+    starts = torch.tensor([0, 2048, 2048, tokens], dtype=torch.int32)
+    slots = torch.tensor([2, 0, 1], dtype=torch.int32)
+    flags = torch.tensor([True, False, False])
+    chunk = _chunk_metadata(starts.tolist())
+    conv_meta = SimpleNamespace(query_start_loc=starts, cache_indices=slots, initial_state_mode=flags)
+    metadata = SimpleNamespace(
+        prefill_query_start_loc=starts,
+        prefill_state_indices=slots,
+        prefill_has_initial_state=flags,
+        non_spec_prefill_metadata=SimpleNamespace(chunk=chunk, causal_conv1d=conv_meta),
+    )
+    batch = KdaPrefillBuffers(3, starts.device).prepare(metadata).non_spec_prefill_metadata
+    history = torch.zeros(3, 8, 3 * width, dtype=torch.bfloat16)
+    state = torch.full((3, heads, dim, dim), 3.0)
+    projected = torch.ones(tokens, 3 * width + heads + 2 * dim, dtype=torch.bfloat16)
+    x = projected[:, : 3 * width]
+    beta = projected[:, 3 * width : 3 * width + heads].unsqueeze(0).contiguous()
+    events = []
+
+    def convolve(x, weight, cache, flags, offsets, indices):
+        if not conv_warm:
+            return None
+        torch.testing.assert_close(indices, slots[[0, 2]])
+        cache[1:, :3].add_(1)
+        events.append("conv")
+        return torch.stack(x.chunk(3, -1))
+
+    def native_conv(x, weight, bias, **kwargs):
+        assert kwargs["conv_states"] is history
+        history[1:, :3].add_(1)
+        events.append("native_conv")
+        return torch.stack(x.chunk(3, -1)) if kwargs.get("head_num") == 3 else x
+
+    def direct(q, k, v, gate, beta, cache, indices, flags, a_log, bias, lower_bound, out, **kwargs):
+        assert q.is_contiguous() and beta.is_contiguous()
+        assert kwargs["cu_seqlens_host"] is batch.offsets and kwargs["cu_tokens"] is batch.query_start_loc
+        assert kwargs["chunk_indices_host"] is chunk.chunk_indices_chunk64_host
+        assert indices is batch.state_indices and flags is batch.has_initial_state
+        if recurrence == "cold":
+            return None
+        cache[indices[0]].add_(1)
+        cache[indices[1]].fill_(1)
+        events.append("direct")
+        return out.copy_(v)
+
+    def native(q, k, v, gate, cann_beta, *args, initial_state, **kwargs):
+        assert kwargs["cu_seqlens"] is chunk.cu_seqlens_kern
+        torch.testing.assert_close(initial_state[:, 0, 0, 0], torch.tensor([3.0, 0.0]))
+        if kwargs.get("use_beta_sigmoid_in_kernel"):
+            assert cann_beta is beta
+            events.append("queued")
+        else:
+            assert cann_beta.dtype == torch.float32
+            events.append("native")
+        return v, initial_state + 1
+
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: capturing))
+    monkeypatch.setattr("vllm_ascend.models.glm5next.ops.causal_conv1d.causal_conv1d_fn", native_conv)
+    monkeypatch.setattr(kda_ops, "chunk_kda_fwd", native)
+    kernels = prefill_policy.KdaPrefillKernels(convolve, None if recurrence == "disabled" else direct)
+    qkv = model_kda.prefill_qkv(x, None, history, batch, kernels, pure_prefill=True)
+    q, k, v = (part.view(1, tokens, heads, dim) for part in qkv)
+    destination = torch.empty_like(q)
+    output = kda.paged_chunk_kda(
+        q,
+        k,
+        v,
+        q,
+        beta,
+        state,
+        batch,
+        torch.zeros(heads),
+        torch.zeros(width),
+        -5.0,
+        tilelang_prefill=kernels.recurrence,
+        output_buffer=destination,
+    )
+    assert events == ["conv" if conv_warm else "native_conv", expected]
+    assert (output == 1).all()
+    assert (output is destination) == (expected == "direct")
+    torch.testing.assert_close(state, torch.tensor([3.0, 1.0, 4.0])[:, None, None, None].expand_as(state))
+    assert (history[1:, :3] == 1).all() and not history[0].any() and not history[:, 3:].any()

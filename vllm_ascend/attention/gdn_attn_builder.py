@@ -333,7 +333,10 @@ def _build_non_spec_chunked_prefill_metadata(
     cu_seqlens_host = tuple(cu_seqlens_cpu.to(torch.int64).reshape(-1).tolist())
     # Pre-compute compact cu_seqlens for AscendC kernels so each layer
     # can reuse them instead of calling _compact_empty_segments again.
-    cu_seqlens_kern, _, keep_meta = _compact_empty_segments(cu_seqlens_host, None, device=device)
+    host_chunk64_only = getattr(builder, "host_chunk64_only", False)
+    cu_seqlens_kern, _, keep_meta = _compact_empty_segments(
+        cu_seqlens_host, None, device=None if host_chunk64_only else device
+    )
     if keep_meta is None:
         cu_seqlens_kern = None
     else:
@@ -342,7 +345,7 @@ def _build_non_spec_chunked_prefill_metadata(
     # Use the same index builder as chunk64, with the compacted sequence IDs
     # passed to the A5 kernel. Every GDN layer reuses this metadata instance.
     chunk_indices_chunk32_host = None
-    if get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
+    if not host_chunk64_only and get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32):
         chunk_cu_seqlens_cpu = cu_seqlens_cpu if cu_seqlens_kern is None else cu_seqlens_cpu.new_tensor(cu_seqlens_kern)
         if chunk_cu_seqlens_cpu.numel() > 1:
             chunk_indices_chunk32 = prepare_chunk_indices(chunk_cu_seqlens_cpu, _GDN_CHUNK32_SIZE)

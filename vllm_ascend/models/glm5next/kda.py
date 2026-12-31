@@ -29,6 +29,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -36,8 +37,8 @@ from vllm_ascend.attention.utils import (
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
-from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
-from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
+from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d, prefill_qkv
+from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, paged_chunk_kda, recurrent_kda
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.head_parallel import (
     HeadParallelColumnLinear,
@@ -49,6 +50,7 @@ from vllm_ascend.ops.head_parallel import (
     load_head_shard,
 )
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
+from vllm_ascend.ops.tilelang.kda.prefill_policy import KdaPrefillKernels
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
 
@@ -213,8 +215,11 @@ def _fused_qkv_conv1d(
 
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
+    binds_materialized_kv_cache = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
+    prefill_kernels = KdaPrefillKernels()
+    _PREFILL_RECURRENCE_HEADS = (2, 4, 8, 16, 32, 64)
 
     tp_size: int
     head_dim: int
@@ -315,6 +320,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.local_projection_size = divide(projection_size, self.tp_size)
         iproj_group = None
         self.projection_tp: KDAInputProjectionTP | None = None
+        self.kernel_config = vllm_config.kernel_config
         qkv_iproj_tp_size = get_ascend_config().finegrained_tp_config.qkv_iproj_tensor_parallel_size
         if qkv_iproj_tp_size > 1:
             iproj_group = get_qkv_iproj_tp_group()
@@ -422,6 +428,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Only piecewise capture needs a stable output address across the eager break.
         self._needs_output_buffer = compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
 
+    def bind_kv_cache(self, kv_cache) -> None:
+        if isinstance(kv_cache, torch.Tensor):
+            super().bind_kv_cache(kv_cache)
+        else:
+            self.kv_cache = kv_cache
+        self.prefill_kernels = KdaPrefillKernels()
+        if self.kv_cache and self.kernel_config.enable_jit_warmup and not get_mrv2_in_profile_run():
+            conv_state, state = self.kv_cache
+            self.prefill_kernels = KdaPrefillKernels.bind(
+                conv_state if self.projection_tp is None else None,
+                state if self.local_num_heads in self._PREFILL_RECURRENCE_HEADS else None,
+                heads=self.local_num_heads,
+                head_dim=self.head_dim,
+                kernel_size=self.conv_size,
+                dtype=self.model_config.dtype,
+            )
+
     @torch.inference_mode()
     def process_weights_after_loading(self, act_dtype: torch.dtype | None = None) -> None:
         """Refresh the q|k|v convolution after initial loading and weight refits.
@@ -485,7 +508,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             device=hidden_states.device,
         )
 
-        self._forward_core(qkv, g1, beta, core_attn_out)
+        core_attn_out = self._forward_core(qkv, g1, beta, core_attn_out)
 
         output = self.o_norm(core_attn_out, g2)
         output = output.reshape(output.size(1), -1)
@@ -530,11 +553,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             dim=-1,
         )
 
-        # Beta stays raw (bf16) here: the recurrent kernel sigmoids it in fp32
-        # at load (SIGMOID_BETA), and only the chunked prefill path needs the
-        # pre-computed fp32 sigmoid — computed lazily in _forward_core. Pure decode
-        # / spec-verify steps then skip the separate sigmoid and its fp32
-        # intermediate entirely.
+        # Keep raw logits so each backend can fuse sigmoid when supported.
         beta = beta_raw.unsqueeze(0)
         g1 = self.f_b_proj(f_a)[0]
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
@@ -575,7 +594,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
 
         # The inner break executes inline while the outer break has paused capture.
-        self._forward_core(
+        core_attn_out = self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
@@ -647,20 +666,21 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+    ) -> torch.Tensor:
+        """Return raw attention, preserving the fixed core output address when required."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
         if attn_metadata_raw is None:
             core_attn_out.zero_()
-            return
+            return core_attn_out
 
         assert isinstance(attn_metadata_raw, dict)
         attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
             # Profile/warmup dummy runs may omit mamba-family metadata.
             core_attn_out.zero_()
-            return
+            return core_attn_out
         from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
@@ -748,20 +768,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         # --- causal conv1d: non-spec path (prefill or plain decode) ---
         q_ns = k_ns = v_ns = None
-        if attn_metadata_narrowed.num_prefills > 0:
+        metadata = attn_metadata_narrowed
+        if metadata.num_prefills > 0:
             assert qkv_ns is not None
-            conv_meta = attn_metadata_narrowed.non_spec_prefill_metadata.causal_conv1d
-            qkv_ns = causal_conv1d(
+            prefill_metadata = metadata.non_spec_prefill_metadata
+            kernels = self.prefill_kernels.for_batch(
+                prefill_metadata.offsets, qkv_ns.shape[0] - metadata.num_decode_tokens
+            )
+            q_ns, k_ns, v_ns = prefill_qkv(
                 qkv_ns,
                 conv_weights,
                 conv_state,
-                conv_meta.query_start_loc,
-                conv_meta.cache_indices,
-                run_mode=0,
-                initial_state_mode=conv_meta.initial_state_mode,
+                prefill_metadata,
+                kernels,
+                pure_prefill=metadata.num_decodes == 0 and not use_spec,
             )
-            q_ns, k_ns, v_ns = qkv_ns.split(self.local_projection_size, dim=-1)
-        elif attn_metadata_narrowed.num_decodes > 0:
+            if kernels.recurrence is not None:
+                beta_ns = beta_ns.contiguous()
+        elif metadata.num_decodes > 0:
             assert non_spec_state_indices_tensor is not None
             conv_meta = attn_metadata_narrowed.non_spec_decode_metadata.causal_conv1d
             qkv_ns = causal_conv1d(
@@ -782,8 +806,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         direct_output = (
             not use_spec and attn_metadata_narrowed.num_prefills == 0 and attn_metadata_narrowed.num_decodes > 0
         )
-        # Prefill copies its output and speculative dispatch scatters both token
-        # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
             if self.use_recoverssm:
                 records = self.recoverssm_records
@@ -832,9 +854,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         if q_ns is None:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return core_attn_out
         q_ns, k_ns, v_ns = rearrange(q_ns), rearrange(k_ns), rearrange(v_ns)
-        metadata = attn_metadata_narrowed
         decode_tokens = metadata.num_decode_tokens if metadata.num_prefills > 0 else q_ns.shape[1]
         output = None
         if metadata.num_decodes > 0:
@@ -853,27 +874,51 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 output_buffer=core_attn_out if direct_output else None,
             )
         if metadata.num_prefills > 0:
-            prefill_output = chunk_kda(
+            # Only regular TP exposes the core output to a separate graph segment.
+            allow_output_alias = not self._needs_output_buffer or self.pcp_size != 1 or self.projection_tp is not None
+            prefill_buffer = None if use_spec else core_attn_out[:, decode_tokens : q_ns.shape[1]]
+            prefill_output = paged_chunk_kda(
                 q_ns[:, decode_tokens:],
                 k_ns[:, decode_tokens:],
                 v_ns[:, decode_tokens:],
                 g1_ns[:, decode_tokens:],
                 beta_ns[:, decode_tokens:],
                 recurrent_state,
-                metadata.prefill_state_indices,
-                metadata.prefill_has_initial_state,
-                metadata.non_spec_prefill_metadata.chunk,
+                prefill_metadata,
                 self.A_log,
                 self.dt_bias,
                 lower_bound,
+                tilelang_prefill=kernels.recurrence,
+                output_buffer=prefill_buffer,
             )
-            output = prefill_output if output is None else torch.cat((output, prefill_output), dim=1)
-        assert output is not None
+            if prefill_output is prefill_buffer:
+                if output is not None:
+                    core_attn_out[:, :decode_tokens].copy_(output)
+                direct_output = True
+            elif output is None:
+                output = prefill_output
+                if (
+                    allow_output_alias
+                    and not use_spec
+                    and prefill_output.shape == core_attn_out.shape
+                    and prefill_output.dtype == core_attn_out.dtype
+                    and prefill_output.is_contiguous()
+                ):
+                    core_attn_out = prefill_output
+                    direct_output = True
+            elif use_spec:
+                output = torch.cat((output, prefill_output), dim=1)
+            else:
+                destination = core_attn_out[:, : decode_tokens + prefill_output.shape[1]]
+                output = torch.cat((output, prefill_output), dim=1, out=destination)
+                direct_output = True
         if direct_output:
             maybe_save_kv_layer_to_connector(self.prefix, [])
-            return
+            return core_attn_out
+        assert output is not None
         if use_spec:
             core_attn_out[0].index_copy_(0, non_spec_token_indx, output[0])
         else:
             core_attn_out[0, : output.shape[1]].copy_(output[0])
         maybe_save_kv_layer_to_connector(self.prefix, [])
+        return core_attn_out
