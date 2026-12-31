@@ -516,30 +516,42 @@ def test_independent_window_decode_boundary(monkeypatch):
     assert pool.get_num_free_blocks() == 14
 
 
-@pytest.mark.parametrize("tp", [2, 4])
-def test_prefix_hit_preserves_block_ownership(monkeypatch, tp):
+@pytest.mark.parametrize("tp,unit", [(2, None), (4, None), (2, 128), (4, 128), (2, 512)])
+def test_prefix_hit_preserves_block_ownership(monkeypatch, tp, unit):
     config, layers = _hybrid(monkeypatch, tp)
-    plan = _plan(config, layers, num_blocks=20)
+    config.cache_config.prefix_match_unit = unit
+    plan = _plan(config, layers, num_blocks=64)
+    # Leave one prompt token for logits after the final reusable hash.
+    boundary = BLOCK + (unit or 0)
     scheduler, hashing = resolve_kv_cache_block_sizes(plan, config)
     manager = KVCacheManager(plan, max_model_len=8192, scheduler_block_size=scheduler, hash_block_size=hashing)
     coordinator = manager.coordinator
     request = SimpleNamespace(
         request_id="first",
-        num_prompt_tokens=BLOCK + 1,
-        num_computed_tokens=BLOCK,
-        num_tokens=BLOCK + 1,
+        num_prompt_tokens=boundary + 1,
+        num_computed_tokens=boundary,
+        num_tokens=boundary + 1,
         num_in_flight_tokens=0,
         shared_prefix_boundary=None,
-        block_hashes=[f"prefix-{i}".encode() for i in range(BLOCK // hashing)],
+        block_hashes=[f"prefix-{i}".encode() for i in range(boundary // hashing)],
     )
     lookahead = config.speculative_config.num_speculative_tokens
-    coordinator.allocate_new_blocks("first", BLOCK + lookahead, BLOCK)
-    coordinator.cache_blocks(request, BLOCK)
+    coordinator.allocate_new_blocks("first", boundary + lookahead, boundary)
+    coordinator.cache_blocks(request, boundary)
     coordinator.new_step_starts()
-    hits, matched, *_ = coordinator.find_longest_cache_hit(request.block_hashes, BLOCK, BLOCK + 1)
-    assert matched == BLOCK
-    coordinator.allocate_new_computed_blocks("second", hits, matched, 0, BLOCK + 1)
-    coordinator.allocate_new_blocks("second", BLOCK + 1 + lookahead, BLOCK + 1)
+    hits, matched, *_ = coordinator.find_longest_cache_hit(request.block_hashes, boundary, boundary + 1)
+    assert matched == boundary
+    coordinator.allocate_new_computed_blocks("second", hits, matched, 0, boundary + 1)
+    coordinator.allocate_new_blocks("second", boundary + 1 + lookahead, boundary + 1)
+
+    if unit:
+        # Full attention must copy its partial tail. A retained 4608-token
+        # draft page has a partial hit as well, unlike a 512-token split.
+        for idx in (0, -1):
+            if boundary % plan.kv_cache_groups[idx].block_size:
+                first = coordinator.get_blocks("first")[idx][1]
+                second = coordinator.get_blocks("second")[idx][1]
+                assert not first.is_null and not second.is_null and first.block_id != second.block_id
 
     # Requests may share a cached block, but only within the same group.
     owners = {}
