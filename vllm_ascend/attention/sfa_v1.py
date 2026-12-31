@@ -982,6 +982,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) = None
     # None in the KV lane means this layer borrows the cache.
     prepare_native_inputs_hook: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor | None]] | None = None
+    prefill_sfa_hook: Callable[..., torch.Tensor | None] | None = None
     use_mistral_k_rope: bool = False
 
     def __init__(
@@ -1969,6 +1970,20 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
                 if output is not None:
                     return output
+        if self.prefill_sfa_hook is not None and attn_metadata.num_prefills:
+            output = self.prefill_sfa_hook(
+                self,
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                actual_seq_lengths_key,
+                block_table=block_table,
+            )
+            if output is not None:
+                return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
