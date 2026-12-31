@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import math
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import wraps
@@ -38,14 +39,14 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_shared_expert_tp_group
 from vllm_ascend.lora.fused_moe import has_lora, has_wrapped_shared_expert_lora
-from vllm_ascend.ops.activation import AscendSiluAndMul
+from vllm_ascend.ops.activation import AscendSiluAndMul, AscendSiluAndMulWithClamp
 from vllm_ascend.ops.fused_moe import moe_utils
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MegamoeSharedExpertFusion, MegamoeSharedWeights
 from vllm_ascend.ops.fused_moe.dataclass.shared_experts import (
     PreparedSharedExpertInput,
     RoutedMoEMilestones,
 )
-from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat
+from vllm_ascend.ops.fused_moe.moe_utils import _pad_tokens_with_cat, maybe_normalize_mxfp_scale_layout
 from vllm_ascend.ops.linear_op import (
     SharedExpertColumnParallelOp,
     SharedExpertRowParallelOp,
@@ -77,6 +78,85 @@ SWIGLU_MX_QUANT_MODE = 2
 # required to keep each reduction within a single output row.
 DEQUANT_SWIGLU_QUANT_DSK_ALIGNMENT = 64
 DEQUANT_SWIGLU_QUANT_DSK_MIN_WIDTH = 128
+
+
+def can_fuse_clipped_swiglu_mxfp8(
+    gate_up: torch.Tensor,
+    act_fn: torch.nn.Module | None,
+    down_proj: torch.nn.Module,
+    gate_up_proj: torch.nn.Module | None = None,
+) -> bool:
+    """Check whether clamped SwiGLU + MXFP8 quant can fuse via npu_swiglu_mx_quant."""
+    if not isinstance(act_fn, AscendSiluAndMulWithClamp):
+        return False
+    if getattr(down_proj, "requires_unquantized_input", False):
+        return False
+    if gate_up_proj is not None:
+        if getattr(gate_up_proj, "requires_unquantized_input", False):
+            return False
+        gate_up_method = getattr(gate_up_proj, "quant_method", None)
+        gate_up_scheme = getattr(gate_up_method, "quant_method", gate_up_method)
+        if getattr(gate_up_scheme, "quant_type", None) is not QuantType.W8A8MXFP:
+            return False
+    limit = getattr(act_fn, "swiglu_limit", None)
+    alpha = getattr(act_fn, "alpha", 1.0)
+    beta = getattr(act_fn, "beta", 0.0)
+    if (
+        not isinstance(limit, (int, float))
+        or isinstance(limit, bool)
+        or not math.isfinite(limit)
+        or limit <= 0.0
+        or not isinstance(alpha, (int, float))
+        or isinstance(alpha, bool)
+        or not math.isfinite(alpha)
+        or not isinstance(beta, (int, float))
+        or isinstance(beta, bool)
+        or not math.isfinite(beta)
+        or not hasattr(torch_npu, "npu_swiglu_mx_quant")
+    ):
+        return False
+
+    # Lazy import: the quantization module imports routed/shared MoE code.
+    from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
+        AscendW8A8MXFP8DSDynamicLinearMethod,
+        AscendW8A8MXFP8DynamicLinearMethod,
+    )
+
+    scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
+    return (
+        type(scheme) in (AscendW8A8MXFP8DynamicLinearMethod, AscendW8A8MXFP8DSDynamicLinearMethod)
+        and scheme.dynamic_mx_quant_scale_alg in (0, 1)
+        and scheme.group_size == MXFP8_ACTIVATION_GROUP_SIZE
+        and not any(getattr(down_proj, "mxfp8_tp_padding", (0, 0)))
+        and getattr(down_proj, "input_is_parallel", False)
+        and gate_up.dtype == torch.bfloat16
+        and gate_up.ndim == 2
+        and gate_up.is_contiguous()
+        and gate_up.shape[0] > 0
+        and gate_up.shape[-1] > 0
+        and gate_up.shape[-1] % SWIGLU_MX_INPUT_ALIGNMENT == 0
+    )
+
+
+def prepare_clipped_swiglu_mxfp8_input(
+    gate_up: torch.Tensor,
+    act_fn: torch.nn.Module,
+    down_proj: torch.nn.Module,
+) -> PreparedLinearInput:
+    """Execute fused clamped SwiGLU + MXFP8 quantization (swiglu_mode=2)."""
+    scheme = down_proj.quant_method.quant_method
+    quantized_x, scale = torch_npu.npu_swiglu_mx_quant(
+        gate_up,
+        activate_left=True,
+        swiglu_mode=2,
+        clamp_limit=float(act_fn.swiglu_limit),
+        glu_alpha=float(getattr(act_fn, "alpha", 1.0)),
+        glu_bias=float(getattr(act_fn, "beta", 0.0)),
+        dst_type=torch.float8_e4m3fn,
+        scale_alg=scheme.dynamic_mx_quant_scale_alg,
+    )
+    scale = maybe_normalize_mxfp_scale_layout(scale)
+    return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
 
 
 class SharedExpertParallelMode(Enum):
@@ -1184,6 +1264,7 @@ class AscendSharedExperts:
             not self.multistream_overlap
             or has_lora(self.lora_context)
             or getattr(self, "_force_lora_linear_path", False)
+            or getattr(layer, "requires_unquantized_input", False)
         ):
             return hidden_states
         if not isinstance(hidden_states, torch.Tensor):
@@ -1385,12 +1466,19 @@ class AscendSharedExperts:
         if self._select_mlp_path() is not SharedExpertMLPPath.W8A8_MXFP_LINEAR:
             return False
 
+        down_proj = self.layer.down_proj
+        if getattr(down_proj, "requires_unquantized_input", False):
+            return False
+        block_mx = self._block_fp8_down_mx_scheme()
+        if block_mx is None and can_fuse_clipped_swiglu_mxfp8(
+            gate_up, self.layer.act_fn, down_proj, self.layer.gate_up_proj
+        ):
+            return True
+
         # Lazy import: the quantization module imports routed/shared MoE code.
         from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 
-        down_proj = self.layer.down_proj
         scheme = getattr(getattr(down_proj, "quant_method", None), "quant_method", None)
-        block_mx = self._block_fp8_down_mx_scheme()
         if block_mx is not None:
             if (
                 gate_up.ndim != 2
@@ -1430,6 +1518,9 @@ class AscendSharedExperts:
                 )
                 logger.info_once("Block-FP8 shared expert SwiGLU MX fusion active")
                 return PreparedLinearInput(quantized_x, scale, gate_up.dtype)
+            act_fn = getattr(self.layer, "act_fn", None)
+            if act_fn is not None and isinstance(act_fn, AscendSiluAndMulWithClamp):
+                return prepare_clipped_swiglu_mxfp8_input(gate_up, act_fn, self.layer.down_proj)
             quantized_x, scale, _ = torch.ops._C_ascend.npu_swiglu_group_quant(
                 gate_up,
                 topk_weight=None,
