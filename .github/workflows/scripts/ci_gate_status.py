@@ -151,7 +151,7 @@ class GateVerdict:
 
     state: str  # "success", "failure" or "pending"
     # The full first reason: the Problems list quotes every reason whole and
-    # the Checks API title (a surface without the report body) carries
+    # the commit status description (a surface without the report body) carries
     # status_description()'s one-line cut, never mid-word. The comment banner
     # shows the problem count instead of quoting.
     description: str
@@ -977,7 +977,7 @@ def gather_and_evaluate(
     effective_check_token = check_token or token
     suites, has_existing_gate = get_commit_statuses(repo, sha, token)
     if not has_existing_gate:
-        has_existing_gate = bool(find_gate_check_runs(repo, sha, token))
+        has_existing_gate = bool(find_gate_check_runs(repo, sha, effective_check_token))
     labels = {label.get("name", "") for label in pull.get("labels", [])}
     # Ownership guard: leave PRs the new flow does not own untouched,
     # including release-branch PRs on the old check-run flow.
