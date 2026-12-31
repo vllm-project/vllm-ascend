@@ -16,7 +16,9 @@ from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods import AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
 
 
-@pytest.mark.parametrize("case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather"])
+@pytest.mark.parametrize(
+    "case", ["mxfp8", "bf16", "main_bf16", "index_bf16", "other_shape", "unpacked", "gather", "fp32_w", "lora"]
+)
 def test_indexer_qw_selection(monkeypatch, case):
     from vllm_ascend.models.deepseek_v41 import indexer
 
@@ -33,7 +35,7 @@ def test_indexer_qw_selection(monkeypatch, case):
         SimpleNamespace(quant_method=None if case in ("bf16", "main_bf16") else mx, gather_output=case == "gather")
     )
     index_q = SimpleNamespace(quant_method=None if case in ("bf16", "index_bf16") else SimpleNamespace(quant_method=mx))
-    weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.bfloat16))
+    weights_proj = SimpleNamespace(weight=torch.empty(0, dtype=torch.float32 if case == "fp32_w" else torch.bfloat16))
     monkeypatch.setattr(indexer, "ReplicatedLinear", Mock(side_effect=[index_q, weights_proj]))
     monkeypatch.setattr(
         indexer.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: None if case == "unpacked" else True
@@ -42,9 +44,11 @@ def test_indexer_qw_selection(monkeypatch, case):
     monkeypatch.setattr(indexer._QUANTIZE_INDEXER_QUERY_KERNEL, "register_warmup", Mock())
     kernel = Mock()
     module = SimpleNamespace(indexer_prologue_qw=kernel) if case == "mxfp8" else None
-    monkeypatch.setitem(sys.modules, "ops.indexer_prologue_qw_vllm", module)
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer.ops.ds41", module)
 
     vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=16384))
+    if case == "lora":
+        vllm_config.lora_config = object()
     layer = indexer.DeepseekV41Indexer(config, False, vllm_config, "indexer", 4, main_q_projection=main_q)
     assert layer.fused_prologue_qw is (kernel if case == "mxfp8" else None)
 

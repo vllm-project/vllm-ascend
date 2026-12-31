@@ -110,7 +110,7 @@ class DeepseekV41Indexer(nn.Module):
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
             and getattr(vllm_config, "lora_config", None) is None
         ):
-            from ops.indexer_prologue_qw_vllm import indexer_prologue_qw  # type: ignore[import-not-found]
+            from cann_ops_transformer.ops.ds41 import indexer_prologue_qw  # type: ignore[import-not-found]
 
             self.fused_prologue_qw = indexer_prologue_qw
         if owns_k:
