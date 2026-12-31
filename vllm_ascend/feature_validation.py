@@ -303,6 +303,16 @@ def _validate_finegrained_tp_config(vllm_config: VllmConfig, ascend_config: Asce
         )
 
 
+def _validate_layerwise_flashmla_config(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
+    from vllm_ascend.core.layerwise_flashmla_policy import (
+        layerwise_flashmla_requested,
+        validate_layerwise_flashmla_config,
+    )
+
+    if layerwise_flashmla_requested(vllm_config, ascend_config):
+        validate_layerwise_flashmla_config(vllm_config, ascend_config)
+
+
 def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> None:
     """Validation hook: run feature checks, read-only by default.
 
@@ -324,6 +334,7 @@ def validate_features(vllm_config: VllmConfig, ascend_config: AscendConfig) -> N
     _validate_mooncake_connector_v1_role(vllm_config)
     _validate_hisparse_config(vllm_config, ascend_config)
     _validate_finegrained_tp_config(vllm_config, ascend_config)
+    _validate_layerwise_flashmla_config(vllm_config, ascend_config)
 
     from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 

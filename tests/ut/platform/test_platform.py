@@ -1355,6 +1355,7 @@ class TestNPUPlatform(TestBase):
         mock_ascend_config.mc2_comm_alg = ""
         mock_ascend_config.enable_fused_mc2 = False
         mock_ascend_config.enable_shared_expert_dp = False
+        mock_ascend_config.enable_layerwise_flashmla_kv = False
         mock_ascend_config.scheduler_config.short_request_first_config.enabled = False
         mock_ascend_config.scheduler_config.dyntra_lb_config.enabled = False
         mock_ascend_config.scheduler_config.decoder_append_prefill_enable = False

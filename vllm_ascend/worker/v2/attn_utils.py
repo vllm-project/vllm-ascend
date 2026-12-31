@@ -84,6 +84,10 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
 )
 from vllm_ascend.core.kv_cache_placement import get_kvpp_allocation_plan
+from vllm_ascend.core.layerwise_flashmla_policy import (
+    layerwise_flashmla_requested,
+    uses_layerwise_flashmla,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
@@ -779,8 +783,15 @@ def _uses_single_raw_mla_cache(
         return False
     if not kv_cache_spec.supports_single_raw_backing:
         return False
-    if not use_component_major_mla_pd_layout(vllm_config):
-        return False
+    legacy_allowed = use_component_major_mla_pd_layout(vllm_config)
+    if not legacy_allowed:
+        if not (layerwise_flashmla_requested(vllm_config) and kv_cache_spec.mla_cache_layout == "token_interleaved"):
+            return False
+        if kv_cache_spec.block_size != 128 or kv_cache_spec.dtype != torch.bfloat16:
+            raise ValueError(
+                "enable_layerwise_flashmla_kv requires resolved 128-token BF16 draft KV cache specs, "
+                f"got block_size={kv_cache_spec.block_size}, dtype={kv_cache_spec.dtype}."
+            )
 
     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase, [layer_name])
     attn_module = attn_layers.get(layer_name)
@@ -791,6 +802,8 @@ def _uses_single_raw_mla_cache(
     if getattr(attn_module, "indexer", None) is not None:
         return False
     impl = getattr(attn_module, "impl", None)
+    if not legacy_allowed and not uses_layerwise_flashmla(impl):
+        return False
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.

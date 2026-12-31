@@ -40,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeConnectorMetadata,
     MooncakeTransferMetadataGroups,
     PushSendReqMeta,
+    validate_mla_cache_layouts,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -489,6 +490,16 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             raise ValueError("Push requires matching D engine metadata")
         if metadata.use_kv_pp:
             raise ValueError("Push requires KVPP to be disabled on the decode node")
+        kvpp_enabled = bool(getattr(self, "kvpp_layer_owners", None)) or (
+            getattr(getattr(getattr(self, "ascend_config", None), "kvpp_config", None), "size", 1) > 1
+        )
+        full_local_coverage = getattr(self, "pp_size", 1) == 1 and not kvpp_enabled
+        validate_mla_cache_layouts(
+            self.transfer_metadata,
+            metadata,
+            require_remote_layers_covered=full_local_coverage,
+            reject_partial_coverage_with_mla_layouts=not full_local_coverage,
+        )
         return metadata
 
     def _send_done(self, params: dict[str, Any], error: str | None) -> bool:

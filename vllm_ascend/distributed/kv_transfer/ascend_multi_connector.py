@@ -14,6 +14,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
+from vllm_ascend.core.layerwise_flashmla_policy import (
+    layerwise_flashmla_requested,
+    validate_layerwise_flashmla_config,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import uses_sfa_dspark_kv_transfer
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
     HiSparseStoreMode,
@@ -162,6 +166,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        if layerwise_flashmla_requested(vllm_config):
+            validate_layerwise_flashmla_config(vllm_config)
         children = transfer.kv_connector_extra_config.get("connectors", ())
         child_names = [child.get("kv_connector", "") for child in children]
         names = set(child_names)

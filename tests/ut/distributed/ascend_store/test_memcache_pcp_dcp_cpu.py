@@ -66,6 +66,7 @@ def _load_production():
         "vllm_version_is": lambda version: version == "0.36.0",
         "hashlib": hashlib,
         "json": json,
+        "Mapping": Mapping,
         "copy": copy,
         "dataclass": dataclass,
         "field": field,
@@ -101,7 +102,12 @@ def _load_production():
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
     load(
         "backend/layerwise_keys.py",
-        {"LayerwiseKeyBuilder", "layerwise_cp_layout_digest", "with_mtp_layer_order_namespace"},
+        {
+            "LayerwiseKeyBuilder",
+            "layerwise_cp_layout_digest",
+            "with_mla_cache_layout_namespace",
+            "with_mtp_layer_order_namespace",
+        },
     )
     load("backend/memcache_backend.py", {"_cp_layout_namespace", "_validate_stacked_pcp_dcp_topology"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")

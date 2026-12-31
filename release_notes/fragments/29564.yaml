@@ -1,0 +1,10 @@
+pr: 29564
+entries:
+  - category: feature
+    text: >-
+      Users can now enable BF16 FlashMLA for Mistral Large 4 DSpARK draft layers
+      with layerwise Mooncake Push PD and MemCache KV pooling by setting
+      `additional_config.enable_layerwise_flashmla_kv: true` on both Prefill and
+      Decode nodes after upgrading both sides.
+    model: Mistral-Large-4
+    hardware: [A5]
