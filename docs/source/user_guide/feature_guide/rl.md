@@ -107,7 +107,7 @@ Use comma-separated `key:value` pairs without spaces.
 
 This feature relies on [Ascend/pytorch !51189](https://gitcode.com/Ascend/pytorch/pull/51189).
 Use the torch-npu version pinned by vLLM Ascend.
-Expandable segments apply only to the default NPU pool.
+The default NPU pool can use expandable segments.
 CaMem private pools remain non-expandable.
 
 Without sleep mode, RL initialization still removes
