@@ -3010,6 +3010,63 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_sfa_fp4_is_derived_and_stripped_from_additional_config(self, mock_fix):
+        import torch
+
+        vc = VllmConfig()
+        # An invalid bool would fail schema validation if the derived key leaked through.
+        vc.additional_config = {"enable_sparse_sfa_fp4": "not-a-bool"}
+        config = init_ascend_config(vc)
+        self.assertFalse(config.enable_sparse_sfa_fp4)
+
+        for text in (SimpleNamespace(index_topk=2048), SimpleNamespace(index_topk=2048, index_kpool=4)):
+            with (
+                self.subTest(text=text),
+                patch(
+                    "vllm_ascend.ascend_config.get_current_hardware_profile",
+                    return_value=get_hardware_profile(AscendDeviceType.A5),
+                ),
+            ):
+                clear_ascend_config()
+                vc = VllmConfig()
+                vc.cache_config.cache_dtype = "fp4"
+                vc.model_config = SimpleNamespace(dtype=torch.bfloat16, enforce_eager=False, hf_text_config=text)
+                config = init_ascend_config(vc)
+                self.assertTrue(config.enable_sparse_sfa_fp4)
+                self.assertTrue(config.uses_packed_sfa_main_cache)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_sparse_sfa_fp4_rejects_unsupported_configs(self, mock_fix):
+        import torch
+
+        vc = VllmConfig()
+        vc.cache_config.cache_dtype = "fp4"
+        vc.model_config = SimpleNamespace(
+            dtype=torch.bfloat16, enforce_eager=False, hf_text_config=SimpleNamespace(index_topk=2048)
+        )
+        kimi = SimpleNamespace(model_type="kimi_linear", index_topk=2048, linear_attn_config={"kda_layers": [1]})
+        with patch("vllm_ascend.ascend_config.get_current_hardware_profile") as profile:
+            profile.return_value = get_hardware_profile(AscendDeviceType.A3)
+            with self.assertRaisesRegex(ValueError, "Ascend 950"):
+                init_ascend_config(vc)
+            profile.return_value = get_hardware_profile(AscendDeviceType.A5)
+            for owner, field, value, error in (
+                (vc.model_config, "hf_text_config", SimpleNamespace(), "requires sparse MLA"),
+                (vc.model_config, "hf_text_config", kimi, "KDA"),
+                (vc.model_config, "dtype", torch.float16, "bfloat16"),
+                (vc.attention_config, "hisparse_config", {}, "without HiSparse"),
+                (vc.cache_config, "kv_cache_dtype_skip_layers", ["0"], "all sparse MLA layers"),
+            ):
+                with (
+                    self.subTest(error=error),
+                    patch.object(owner, field, value),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_rejection_sampler_config_survives_factory(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {

@@ -16,7 +16,9 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 
 import torch
+from vllm.config import get_layers_from_vllm_config
 from vllm.logger import logger
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -56,6 +58,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout impo
     is_plain_attention_spec,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_mtp import draft_block_digest, transfers_mtp_cache
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
 from vllm_ascend.utils import speculator_uses_target_hidden_states
 
 
@@ -497,6 +500,15 @@ class SharedPoolTransfer:
                 identity, specs, tensors, config.num_blocks, extra["cache_prefix"], worker.tp_rank
             )
         else:
+            fp4_identities: dict[str, tuple[str, str]] = {}
+            fp4_layers = None
+            for name, spec in specs.items():
+                if getattr(spec, "cache_sparse_sfa_fp4", False):
+                    if fp4_layers is None:
+                        fp4_layers = get_layers_from_vllm_config(worker.vllm_config, MLAAttention)
+                    fp4_identities[name] = fp4_sfa_cache_identity(
+                        spec.head_size, fp4_layers[name].impl.fp4_latent_scale
+                    )
             layout = SharedPoolLayout(
                 identity,
                 _head_ownership(specs, worker.vllm_config, draft=draft),
@@ -506,6 +518,7 @@ class SharedPoolTransfer:
                 chunk_size=chunk_size,
                 hash_block_size=worker.hash_block_size,
                 cache_prefix=extra["cache_prefix"],
+                fp4_identities=fp4_identities or None,
             )
             layout.register(tensors, config.num_blocks)
             layouts[gid] = layout

@@ -215,7 +215,7 @@ class MooncakeMetadataThread(threading.Thread):
             # have been checked against the corresponding structural signature.
             layer_source_by_name: dict[str, tuple[MooncakeTransferMetadata, int]] = {}
             # layer_name -> (group index, block size, strides, lengths, shapes,
-            #                block-size scales, indexer replication size).
+            #                block-size scales, indexer replication size, FP4 identity).
             layer_signature_by_name: dict[str, tuple[object, ...]] = {}
             reference_layer_names: set[str] | None = None
             for pcp_rank, workers_by_tp_rank in sorted(workers_by_pcp_rank.items()):
@@ -252,6 +252,7 @@ class MooncakeMetadataThread(threading.Thread):
                             worker_metadata.indexer_replication_sizes[local_layer_index],
                             layer_name in worker_metadata.nhd_layers,
                             worker_metadata.kv_transforms.get(layer_name),
+                            worker_metadata.fp4_cache_identities.get(layer_name),
                         )
                         previous_signature = layer_signature_by_name.get(layer_name)
                         if previous_signature is not None and previous_signature != layer_signature:
@@ -267,6 +268,7 @@ class MooncakeMetadataThread(threading.Thread):
                                 "indexer_replication_sizes",
                                 "nhd_layers",
                                 "kv_transforms",
+                                "fp4_cache_identities",
                             )
                             mismatched_layer_fields = [
                                 field_name
@@ -293,6 +295,7 @@ class MooncakeMetadataThread(threading.Thread):
             block_size_scales: list[list[int]] = []
             indexer_replication_sizes: list[int] = []
             kv_transforms: dict[str, str] = {}
+            fp4_cache_identities: dict[str, tuple[str, str]] = {}
             for layer_name in layer_names:
                 worker_metadata, local_layer_index = layer_source_by_name[layer_name]
                 if layer_name in worker_metadata.kv_transforms:
@@ -306,6 +309,9 @@ class MooncakeMetadataThread(threading.Thread):
                 block_shapes.append(worker_metadata.block_shapes[local_layer_index])
                 block_size_scales.append(worker_metadata.block_size_scales[local_layer_index])
                 indexer_replication_sizes.append(worker_metadata.indexer_replication_sizes[local_layer_index])
+                identity = worker_metadata.fp4_cache_identities.get(layer_name)
+                if identity is not None:
+                    fp4_cache_identities[layer_name] = identity
 
             layer_index_by_name = {layer_name: layer_index for layer_index, layer_name in enumerate(layer_names)}
             metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata] = {}
@@ -348,6 +354,7 @@ class MooncakeMetadataThread(threading.Thread):
                 block_size_scales=block_size_scales,
                 metadata_by_pcp_rank=metadata_by_pcp_rank,
                 indexer_replication_sizes=indexer_replication_sizes,
+                fp4_cache_identities=fp4_cache_identities,
             )
         return merged
 

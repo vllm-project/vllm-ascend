@@ -1,0 +1,6 @@
+pr: 23767
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, you can now reduce sparse MLA KV cache memory for GLM-5.3
+      and GLM-5.3-Flash with `--kv-cache-dtype fp4`. FP4 KV caching is off by default.

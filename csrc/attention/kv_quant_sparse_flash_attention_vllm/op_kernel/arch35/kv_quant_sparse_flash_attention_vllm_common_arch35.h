@@ -79,12 +79,11 @@ enum class QSFATemplateMode {
 namespace BaseApi {
 constexpr uint32_t QSFA_NOPE_DIM = 512;
 constexpr uint32_t QSFA_ROPE_DIM = 64;
-constexpr uint32_t QSFA_SCALE_BYTES = 4 * sizeof(float);
 
 __aicore__ inline uint32_t QueryInputDim(const regbaseutil::ConstInfo &info)
 {
-    // Packed KV has one byte per NoPE element and two bytes per RoPE element.
-    return QSFA_NOPE_DIM + (info.dSizeVInput - QSFA_NOPE_DIM - QSFA_SCALE_BYTES) / sizeof(uint16_t);
+    // Query geometry is independent of the number of bytes in a packed KV row.
+    return info.dSize;
 }
 
 __aicore__ constexpr uint64_t Align2Func(uint64_t data) {

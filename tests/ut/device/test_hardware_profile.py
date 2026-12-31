@@ -146,6 +146,7 @@ _EXPECTED_CAPABILITIES = {
             HardwareCapability.HISPARSE_C8_OVERLAP,
             HardwareCapability.HISPARSE_FAST_RESIDENCY,
             HardwareCapability.HISPARSE_URMA_PREFETCH,
+            HardwareCapability.FP4_SPARSE_KV_CACHE,
             HardwareCapability.INDEXER_QUANT_CACHE,
             HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
             HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP,

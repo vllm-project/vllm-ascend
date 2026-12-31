@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
@@ -18,7 +19,11 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
-from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMiniMaxM3Int8CacheSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -26,10 +31,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3IndexerBackend, AscendMiniMaxM3SparseBackend
 from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
+from vllm_ascend.quantization.methods.kv_cache.sfa_fp4 import fp4_sfa_cache_identity
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
+from .helpers import make_full_spec, make_group, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
 
 def test_transfer_max_workers() -> None:
@@ -177,6 +183,32 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
     assert metadata.group_indices == ([0, 0] if shared_group else [0, 1])
     assert metadata.block_lens == [[128 * 8 * 2] * 2, [128 * 128 * 2]]
     assert metadata.kv_caches_base_addr == [[cache.data_ptr() for cache in views] for views in caches.values()]
+
+
+@pytest.mark.parametrize(("width", "scale"), [(352, 8.0), (288, 4.0)])
+def test_register_fp4_publishes_layer_scale_in_handshake(monkeypatch, width, scale):
+    patch_worker_runtime(monkeypatch, tp_rank=0)
+    config = make_worker_config(is_producer=True, is_consumer=False)
+    config.cache_config.block_size = config.parallel_config.cp_kv_cache_interleave_size = 128
+    layer = MagicMock(spec=MLAAttention, impl=SimpleNamespace(fp4_latent_scale=scale))
+    config.compilation_config = SimpleNamespace(static_forward_context={"layer.0": layer})
+    spec = AscendMLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=width, dtype=torch.uint8, cache_sparse_sfa_fp4=True
+    )
+    cache = torch.empty((2, 128, 1, width), dtype=torch.uint8)
+    kv_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_groups=[make_group(spec)],
+        kv_cache_tensors=[
+            make_kv_cache_tensor(
+                size=cache.nbytes, layers=["layer.0"], layer_stride=cache.nbytes, block_stride=spec.page_size_bytes
+            )
+        ],
+    )
+    worker = MooncakeBaseConnectorWorker(config, "producer", kv_config)
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.register_kv_caches({"layer.0": cache})
+    assert worker.xfer_handshake_metadata.fp4_cache_identities == {"layer.0": fp4_sfa_cache_identity(width, scale)}
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
