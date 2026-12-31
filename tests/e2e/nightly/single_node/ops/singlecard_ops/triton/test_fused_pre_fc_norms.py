@@ -81,6 +81,62 @@ def test_fused_pre_fc_norms_split_matches_reference(dtype, num_tokens, h_emb, hc
         torch.testing.assert_close(device_input.cpu(), original, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("num_cores", [32, 40])
+@pytest.mark.parametrize(
+    ("delta", "emb_pad", "hid_pad", "expected"),
+    [
+        (-1, 0, 0, "split"),
+        (0, 0, 0, "persistent"),
+        (1, 0, 0, "persistent"),
+        (0, 16, 0, "split"),
+        (0, 0, 16, "split"),
+    ],
+)
+def test_pre_fc_norm_dispatch(monkeypatch, num_cores, delta, emb_pad, hid_pad, expected):
+    # Both schedules produce the same values, so check the actual launch and grid.
+    n = 4 * num_cores + delta
+    launches = []
+
+    def launcher(name, grid_size):
+        return {(grid_size,): lambda *args, **kwargs: launches.append(name)}
+
+    monkeypatch.setattr(norms, "init_device_properties_triton", lambda: None)
+    monkeypatch.setattr(norms, "get_vectorcore_num", lambda: num_cores)
+    monkeypatch.setattr(norms, "_fused_pre_fc_norms_split_kernel", launcher("split", 2 * n))
+    monkeypatch.setattr(norms, "_fused_pre_fc_norms_persistent_kernel", launcher("persistent", num_cores))
+
+    def matrix(width, padding):
+        return torch.empty(n, width + padding, dtype=torch.bfloat16, device="meta")[:, :width]
+
+    embeds, hidden = matrix(2560, emb_pad), matrix(10240, hid_pad)
+    fused_pre_fc_norms_split(embeds, hidden, embeds.new_empty(2560), hidden.new_empty(10240), 1e-6)
+    assert launches == [expected]
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="A5 rounds the native scale in BF16")
+@pytest.mark.parametrize("delta", [-1, 0], ids=["split", "persistent"])
+@torch.inference_mode()
+def test_pre_fc_norm_a5_bf16_scale_rounding(delta):
+    # Import after ops initialization to avoid a circular import.
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    norms.init_device_properties_triton()
+    n = 4 * norms.get_vectorcore_num() + delta
+    eps = 1e-6
+    # 1 + 1/256 is exactly halfway between adjacent BF16 values at 1.
+    pair = torch.tensor([1, 2], dtype=torch.bfloat16, device="cpu")
+    xs = [pair.repeat(n, width // 2) for width in (2560, 10240)]
+    weights = [x.new_full((x.size(1),), 1 / 256) for x in xs]
+    device_xs = [x.npu() for x in xs]
+    device_weights = [w.npu() for w in weights]
+    outputs = fused_pre_fc_norms_split(*device_xs, *device_weights, eps)
+
+    for out, x, w, device_x, device_w in zip(outputs, xs, weights, device_xs, device_weights):
+        native = DeviceOperator.npu_gemma_rms_norm(device_x, device_w, eps)
+        _assert_close(out, native)
+        _assert_close(out, _gemma_rms_norm_ref(x, w, eps))
+
+
 @pytest.mark.parametrize("num_tokens", [8, 159, 160, 161, 320, 321, 322, 323])
 @torch.inference_mode()
 def test_fused_pre_fc_norms_split_graph_replay(num_tokens):

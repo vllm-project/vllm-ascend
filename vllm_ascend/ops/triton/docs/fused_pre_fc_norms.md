@@ -72,6 +72,12 @@ Both Ascend schedules use exact feature widths. This avoids padding 2560
 and 10240 to 4096 and 16384.
 The CUDA PDL hooks and warp-count heuristic do not apply to Ascend.
 
+On A5, the native Gemma RMSNorm adapter computes `1 + weight` in the weight
+dtype before calling `npu_rms_norm`. Both fused schedules convert the weight
+to FP32 first. For a BF16 weight of `1/256`, the native scale rounds to
+`1.0` while the fused scale remains `1.00390625`. This can change the final
+BF16 output even when the two reductions agree.
+
 ## Test Cases
 
 ```bash
@@ -89,3 +95,9 @@ It changes both inputs on each replay and compares with two native Ascend Gemma
 RMSNorm calls. Each comparison checks every element against the combined
 relative and absolute tolerances and enforces the maximum error from the
 [operator quality bar](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md).
+
+The dispatch test uses mock launchers with 32 and 40 vector cores to check
+the switch at `4 * num_vector_cores` and the fallback when either input has
+row padding. On A5, a BF16 case uses alternating `[1, 2]` rows and weights of
+`1/256` just below and at the switch. It checks both outputs against the
+native adapter and the CPU FP32 reference with the same BF16 tolerances.
