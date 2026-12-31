@@ -246,8 +246,10 @@ class Qwen4ExpPreparedInputAdapter:
         prepared_this_step: dict[tuple[object, ...], Any] = {}
         for layer in self._layers:
             main = metadata.get(layer.layer_name)
-            raw = metadata.get(layer.indexer.raw_key_cache.prefix)
             compressed = metadata.get(layer.indexer.compressed_key_cache.prefix)
+            raw = (getattr(compressed, "ring", None) if compressed is not None else None) or metadata.get(
+                layer.indexer.raw_key_cache.prefix
+            )
             if main is None or raw is None or compressed is None:
                 continue
             if getattr(main, "qsa_dcp_batches", None) is not None:

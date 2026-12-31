@@ -615,10 +615,14 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
             metadata = metadata[0]
         if not isinstance(metadata, dict):
             return None
-        raw = cast(QSAIndexerMetadataProtocol, metadata[self.raw_key_cache.prefix])
         compressed = cast(
             QSAIndexerMetadataProtocol,
             metadata[self.compressed_key_cache.prefix],
+        )
+        # Rings riding in a Mamba state group come with the compressed cache's.
+        raw = cast(
+            QSAIndexerMetadataProtocol,
+            getattr(compressed, "ring", None) or metadata[self.raw_key_cache.prefix],
         )
         if raw.num_actual_tokens != compressed.num_actual_tokens:
             raise RuntimeError("QSA side-cache metadata token counts disagree")
@@ -2382,6 +2386,8 @@ class AscendPCPQSARawKeyCache(AscendQSARawKeyCache):
 
     def get_kv_cache_config(self, vllm_config):
         config = super().get_kv_cache_config(vllm_config)
+        if config is None:
+            return None
         if vllm_config.parallel_config.decode_context_parallel_size > 1:
             return replace(config, spec=replace(config.spec, dcp_sharded=False))
         return config
@@ -3124,7 +3130,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             # Restore main KV and indexer groups before either cache is updated.
             wait_for_kv_layer_from_connector(self.layer_name)
         num_tokens = main_metadata.num_actual_tokens
-        side_metadata = metadata[self.indexer.raw_key_cache.prefix]
+        compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
+        side_metadata = getattr(compressed_metadata, "ring", None) or metadata[self.indexer.raw_key_cache.prefix]
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
 

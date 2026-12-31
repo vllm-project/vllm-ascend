@@ -211,7 +211,9 @@ def test_main_planner_uses_one_shared_backing_geometry() -> None:
         assert tensors[main].offset == tensors[gdn].offset
         assert tensors[main].block_stride == tensors[gdn].block_stride == groups[0].kv_cache_spec.page_size_bytes
     assert len({tensors[name].offset for name in groups[3].layer_names}) == len(groups[3].layer_names)
-    assert tensors["model.ple"].block_stride == 128 * 5 * 2
+    # PLE overlays onto a QSA main slot just like GDN, adding zero pool bytes.
+    assert tensors["model.ple"].offset == tensors[groups[0].layer_names[0]].offset
+    assert tensors["model.ple"].block_stride == groups[0].kv_cache_spec.page_size_bytes
     assert tensors["model.ple"].offset != tensors["model.cache_only_layers.0"].offset
 
 
@@ -319,6 +321,11 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
         attention_config=SimpleNamespace(hisparse_config=None),
     )
 
+    def is_mamba_group(group) -> bool:
+        spec = group.kv_cache_spec
+        members = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else [spec]
+        return all(isinstance(member, MambaSpec) for member in members)
+
     def is_gdn_group(group) -> bool:
         spec = group.kv_cache_spec
         members = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else [spec]
@@ -341,24 +348,25 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
 
     merged = _merge_mamba_state_groups(groups, 13)
 
-    gdn_merged = [g for g in merged if is_gdn_group(g)]
-    assert [group.layer_names for group in gdn_merged] == [
+    # PLE folds into one of the three GDN groups (13 / 12 / 12), leaving GDN first in every group.
+    mamba_merged = [g for g in merged if is_mamba_group(g)]
+    assert len(mamba_merged) == 3
+    assert [[n for n in group.layer_names if n.endswith(".linear_attn")] for group in mamba_merged] == [
         [f"model.layers.{index}.linear_attn" for index in range(offset, 48, 4)] for offset in range(3)
     ]
-    # PLE (single-shape MambaSpec) keeps its own group.
-    ple_groups = [g for g in merged if isinstance(g.kv_cache_spec, MambaSpec) and len(g.kv_cache_spec.shapes) == 1]
-    assert len(ple_groups) == 1
-    assert len(merged) == len(groups) - 33
+    assert all(group.layer_names[0].endswith(".linear_attn") for group in mamba_merged)
+    assert sum("model.ple" in group.layer_names for group in mamba_merged) == 1
+    assert len(merged) == len(groups) - 34
 
     blocks_after = required_blocks(merged)
-    assert blocks_before - blocks_after == 33 * gdn_blocks_each
+    assert blocks_before - blocks_after == 34 * gdn_blocks_each
 
     pool_block_bytes = get_qwen4_exp_pool_bytes_per_block(merged)
     assert pool_block_bytes is not None
 
     bytes_after = planning._max_memory_usage_bytes_from_groups(AscendKVCacheConfigBuilder(), vllm_config, merged)
     assert bytes_after == blocks_after * pool_block_bytes
-    assert bytes_before - bytes_after == 33 * gdn_blocks_each * pool_block_bytes
+    assert bytes_before - bytes_after == 34 * gdn_blocks_each * pool_block_bytes
 
     # Every group reuses the same 13-slot backing, but its block table owns
     # distinct live IDs. Verify both the alias and the non-overlapping writes.
@@ -377,7 +385,7 @@ def test_mamba_state_groups_merge_shares_one_block_table() -> None:
     assert len(main_offsets) == 13
     backing = torch.zeros(config.kv_cache_tensors[0].size, dtype=torch.int8)
     views = []
-    for group in gdn_merged:
+    for group in mamba_merged:
         offsets = {descriptors[name].offset for name in group.layer_names}
         assert offsets <= main_offsets
         assert len(offsets) == len(group.layer_names)
@@ -658,8 +666,10 @@ def test_mx_hybrid_block_alignment_and_grouping(
 
 def test_large_ple_uses_one_private_bank_without_expanding_shared_slots() -> None:
     groups = _groups()
+    # Oversized PLE (> 65536B QSA main slot) falls back to a private bank
+    # without expanding the shared QSA main slots.
     groups[4] = KVCacheGroupSpec(
-        ["model.ple"], replace(groups[4].kv_cache_spec, shapes=((20001,),), page_size_padded=65536)
+        ["model.ple"], replace(groups[4].kv_cache_spec, shapes=((40000,),), page_size_padded=81920)
     )
     config = get_qwen4_exp_kv_cache_config(
         SimpleNamespace(
@@ -675,6 +685,66 @@ def test_large_ple_uses_one_private_bank_without_expanding_shared_slots() -> Non
     assert ple.offset >= main.offset + 3 * main.block_stride
     assert ple.block_stride == groups[4].kv_cache_spec.page_size_bytes
     assert main.block_stride == groups[0].kv_cache_spec.page_size_bytes
+
+
+def test_qsa_rings_and_ple_fold_into_gdn_groups_without_raw_circular_group() -> None:
+    """With QSARawKeyRings replacing paged raw circular buffers, both PLE and
+    the single QSA rings state fold into the GDN groups and overlay QSA main
+    slots with zero extra groups and zero extra pool bytes."""
+    specs = {
+        name: spec for name, spec in _ungrouped_qwen_specs().items() if not name.endswith(".indexer.raw_key_cache")
+    }
+    rings = LegacyMambaSpec(
+        block_size=128,
+        shapes=((13, 8, 32),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+        num_speculative_blocks=3,
+        tp_replicated=True,
+    )
+    specs["model.layers.3.self_attn.indexer.raw_key_cache.rings"] = rings
+    original_groups = [KVCacheGroupSpec([name], spec) for name, spec in specs.items()]
+    groups = get_qwen4_exp_kv_cache_groups(object(), specs, lambda _cfg, _s: original_groups)
+    assert groups is not None
+    # 1 main/compressed group + 3 Mamba groups (13 / 13 / 12) = 4 total groups.
+    assert len(groups) == 4
+    mamba_groups = [
+        g
+        for g in groups
+        if all(
+            isinstance(s, MambaSpec)
+            for s in (
+                g.kv_cache_spec.kv_cache_specs.values()
+                if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+                else (g.kv_cache_spec,)
+            )
+        )
+    ]
+    assert len(mamba_groups) == 3
+    assert sorted(len(g.layer_names) for g in mamba_groups) == [12, 13, 13]
+    assert all(g.layer_names[0].endswith(".linear_attn") for g in mamba_groups)
+    assert sum("model.ple" in g.layer_names for g in mamba_groups) == 1
+    assert sum("model.layers.3.self_attn.indexer.raw_key_cache.rings" in g.layer_names for g in mamba_groups) == 1
+
+    pool_bytes = get_qwen4_exp_pool_bytes_per_block(groups)
+    expected_bytes = sum(
+        spec.page_size_bytes
+        for name, spec in specs.items()
+        if name.endswith((".attn", ".indexer.compressed_key_cache"))
+    )
+    assert pool_bytes == expected_bytes
+    config = get_qwen4_exp_kv_cache_config(
+        SimpleNamespace(
+            cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None)
+        ),
+        groups,
+        num_blocks=3,
+    )
+    assert config is not None
+    descriptors = {tensor.layers[0]: tensor for tensor in config.kv_cache_tensors}
+    main_offsets = {descriptors[name].offset for name in specs if name.endswith(".attn")}
+    assert descriptors["model.ple"].offset in main_offsets
+    assert descriptors["model.layers.3.self_attn.indexer.raw_key_cache.rings"].offset in main_offsets
 
 
 def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
@@ -705,9 +775,13 @@ def test_public_qwen4_grouping_and_pool_charge_match_physical_backing() -> None:
         )
     ]
     assert groups is not None
-    assert len(groups) == 6
+    assert len(groups) == 5
     assert sorted(name for group in groups for name in group.layer_names) == sorted(specs)
-    expected_page_bytes = sum(spec.page_size_bytes for name, spec in specs.items() if not name.endswith(".linear_attn"))
+    expected_page_bytes = sum(
+        spec.page_size_bytes
+        for name, spec in specs.items()
+        if not name.endswith(".linear_attn") and name != "model.ple"
+    )
     assert get_qwen4_exp_pool_bytes_per_block(groups) == expected_page_bytes
 
 
@@ -929,9 +1003,9 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     assert compressed.shape == (kernel_pages, 32, 1, 32) and compressed.is_contiguous()
     assert compressed.dtype == indexer_dtype
     assert conv.shape == (num_blocks, 64, 4) and ssm.shape == (num_blocks, 128, 128)
-    assert ple.shape == (num_blocks, 3, 5) and ple.is_contiguous()
+    assert ple.shape == (num_blocks, 3, 5)
     ple_tensor = next(tensor for tensor in config.kv_cache_tensors if tensor.layers == ["model.ple"])
-    assert ple_tensor.block_stride == 3 * 5 * 2
+    assert ple_tensor.block_stride == manager_block_size // 128 * 2 * keys[0].nbytes
     assert hidden.shape == (num_blocks, 1, 128, 64)
     components = (keys, values, raw, compressed, conv, ssm, ple, hidden)
     assert len({component.untyped_storage().data_ptr() for component in components}) == 1
@@ -949,7 +1023,7 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     keys[0].fill_(7)
     raw[1, ..., 32:].view(torch.int64).fill_(42)
     assert torch.all(keys[0] == 7) and torch.count_nonzero(keys[1:]) == 0
-    for component in (values, compressed, conv[1:], ssm[1:], ple, hidden):
+    for component in (values, compressed, conv[1:], ssm[1:], ple[1:], hidden):
         assert torch.count_nonzero(component.view(torch.int8)) == 0
 
 

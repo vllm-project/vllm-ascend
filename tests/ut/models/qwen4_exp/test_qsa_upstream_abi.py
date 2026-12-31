@@ -1282,3 +1282,49 @@ def test_indexer_preprojected_rows_match_live_selection_capacity(live, padded, p
     torch.testing.assert_close(stored_positions, positions if pcp_active else positions[:, :live])
     assert selected_query.data_ptr() == query.data_ptr()
     assert stored_key.data_ptr() == key.data_ptr()
+
+
+def test_indexer_metadata_uses_compressed_ring_when_raw_prefix_absent(monkeypatch):
+    indexer = qsa.AscendQSAIndexer.__new__(qsa.AscendQSAIndexer)
+    torch.nn.Module.__init__(indexer)
+    indexer.raw_key_cache = SimpleNamespace(prefix="model.layers.3.self_attn.indexer.raw_key_cache")
+    indexer.compressed_key_cache = SimpleNamespace(prefix="model.layers.3.self_attn.indexer.compressed_key_cache")
+    ring_meta = SimpleNamespace(num_actual_tokens=4)
+    compressed_meta = SimpleNamespace(num_actual_tokens=4, ring=ring_meta)
+    monkeypatch.setattr(
+        qsa,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={indexer.compressed_key_cache.prefix: compressed_meta}),
+    )
+
+    assert indexer._metadata() == (ring_meta, compressed_meta)
+
+
+def test_prepared_input_adapter_uses_compressed_ring_metadata():
+    ring_meta = SimpleNamespace(num_actual_tokens=2)
+    compressed_meta = SimpleNamespace(num_actual_tokens=2, ring=ring_meta)
+    main_meta = SimpleNamespace(num_actual_tokens=2)
+    layer = SimpleNamespace(
+        layer_name="model.layers.3.self_attn.attn",
+        indexer=SimpleNamespace(
+            raw_key_cache=SimpleNamespace(prefix="model.layers.3.self_attn.indexer.raw_key_cache"),
+            compressed_key_cache=SimpleNamespace(prefix="model.layers.3.self_attn.indexer.compressed_key_cache"),
+        ),
+        hisparse_cache=None,
+    )
+    adapter = input_adapter.Qwen4ExpPreparedInputAdapter.__new__(input_adapter.Qwen4ExpPreparedInputAdapter)
+    adapter._layers = [layer]
+    adapter._prepare_lightning = Mock()
+    adapter._prepare_gbsa = Mock()
+
+    adapter.prepare_attention_metadata(
+        {
+            layer.layer_name: main_meta,
+            layer.indexer.compressed_key_cache.prefix: compressed_meta,
+        },
+        full_graph=True,
+    )
+
+    adapter._prepare_lightning.assert_called_once()
+    adapter._prepare_gbsa.assert_called_once()
+    assert adapter._prepare_gbsa.call_args.args[:3] == (layer, main_meta, ring_meta)

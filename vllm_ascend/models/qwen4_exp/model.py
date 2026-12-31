@@ -606,6 +606,19 @@ class AscendQwen4ExpForCausalLM(ExternalPLEWeightsMixin, upstream_model.Qwen4Exp
         return super().get_gdn_mamba_state_dtype_from_config(vllm_config)
 
     @classmethod
+    def get_mamba_state_copy_funcs(cls, mamba_types):
+        from vllm.model_executor.layers.mamba.mamba_utils import get_positional_copy_spec
+        from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+        qsa_rings_type = getattr(MambaAttentionBackendEnum, "QWEN4_EXP_QSA_RINGS", None)
+        if qsa_rings_type is None or qsa_rings_type not in mamba_types:
+            return super().get_mamba_state_copy_funcs(mamba_types)
+        remaining = mamba_types - {qsa_rings_type}
+        copy_funcs = dict(super().get_mamba_state_copy_funcs(remaining)) if remaining else {}
+        copy_funcs[qsa_rings_type] = (get_positional_copy_spec,)
+        return copy_funcs
+
+    @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):
         # vLLM uses these specs to align attention pages. PLE has a private
         # dense bank; only GDN's complete conv+SSM state shares QSA pages.
@@ -658,6 +671,10 @@ class AscendQwen4ExpForConditionalGeneration(
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
         return AscendQwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_copy_funcs(cls, mamba_types):
+        return AscendQwen4ExpForCausalLM.get_mamba_state_copy_funcs(mamba_types)
 
     @classmethod
     def get_mamba_specs_from_config(cls, vllm_config: VllmConfig):

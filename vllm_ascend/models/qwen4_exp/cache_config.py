@@ -35,6 +35,7 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import GBSA_PAGE_SIZE
 QWEN4_EXP_MODEL_TYPES: Final = ("qwen4_exp", "qwen4_exp_text", "qwen4_exp_mtp")
 QSA_MAIN: Final = "qsa_main"
 QSA_RAW: Final = "qsa_raw"
+QSA_RINGS: Final = "qsa_rings"
 QSA_COMPRESSED: Final = "qsa_compressed"
 GDN: Final = "gdn"
 PLE: Final = "ple"
@@ -46,6 +47,7 @@ _QSA_ROLE_SUFFIXES: Final = {
     QSA_RAW: ".indexer.raw_key_cache",
     QSA_COMPRESSED: ".indexer.compressed_key_cache",
 }
+_QSA_RINGS_SUFFIX: Final = ".indexer.raw_key_cache.rings"
 _LAYER_INDEX_RE: Final = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
@@ -78,6 +80,11 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
         if len(spec.shapes) in (2, 3):
             return GDN
         if len(spec.shapes) == 1:
+            if (
+                layer_name.endswith(_QSA_RINGS_SUFFIX)
+                or getattr(getattr(spec, "mamba_type", None), "name", None) == "QWEN4_EXP_QSA_RINGS"
+            ):
+                return QSA_RINGS
             return PLE
     return None
 
@@ -85,7 +92,7 @@ def _classify_spec(layer_name: str, spec: KVCacheSpec, is_draft: bool = False) -
 def is_qwen4_exp_kv_cache_groups(kv_cache_groups: list[KVCacheGroupSpec]) -> bool:
     """Return True when the groups belong to a Qwen4 QSA hybrid cache layout."""
     return any(
-        _classify_spec(layer_name, spec) == QSA_RAW
+        _classify_spec(layer_name, spec) in (QSA_RAW, QSA_COMPRESSED)
         for group in kv_cache_groups
         for layer_name, spec in get_group_layer_layouts(group).items()
     )
@@ -123,6 +130,7 @@ def _collect_qwen4_role_members(
     role_members: dict[str, list[tuple[str, KVCacheSpec]]] = {
         QSA_MAIN: [],
         QSA_RAW: [],
+        QSA_RINGS: [],
         QSA_COMPRESSED: [],
         GDN: [],
         PLE: [],
@@ -132,10 +140,15 @@ def _collect_qwen4_role_members(
     owner_group_ids: dict[str, int] = {}
     unknown: list[tuple[str, KVCacheSpec]] = []
     raw_suffix = _QSA_ROLE_SUFFIXES[QSA_RAW]
-    raw_qsa_sources = {
-        name[: -len(raw_suffix)] for group in kv_cache_groups for name in group.layer_names if name.endswith(raw_suffix)
+    compressed_suffix = _QSA_ROLE_SUFFIXES[QSA_COMPRESSED]
+    qsa_sources_seen = {
+        name[: -len(suffix)]
+        for group in kv_cache_groups
+        for name in group.layer_names
+        for suffix in (raw_suffix, compressed_suffix)
+        if name.endswith(suffix)
     }
-    qsa_owner_names = {f"{source}{suffix}" for source in raw_qsa_sources for suffix in _QSA_ROLE_SUFFIXES.values()}
+    qsa_owner_names = {f"{source}{suffix}" for source in qsa_sources_seen for suffix in _QSA_ROLE_SUFFIXES.values()}
     missing_member_specs: list[str] = []
     for group_id, group in enumerate(kv_cache_groups):
         is_draft = getattr(group, "is_eagle_group", False) or getattr(group, "draft_prefix_only", False)
@@ -170,20 +183,22 @@ def _collect_qwen4_role_members(
             else:
                 role_members[role].append((layer_name, spec))
 
-    if not role_members[QSA_RAW]:
+    if not role_members[QSA_RAW] and not role_members[QSA_COMPRESSED]:
         return None
     if missing_member_specs:
         raise ValueError(f"Qwen4 QSA hybrid cache layout has group members without cache specs: {missing_member_specs}")
-    # GDN and PLE are stage-local and allocated only where present. The
-    # QSA owners, on the other hand, must form complete per-layer triples.
-    required = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED)
-    missing_roles = [role for role in required if not role_members[role]]
+    # GDN, PLE and folded QSA rings are stage-local and allocated only where
+    # present. The QSA main/compressed owners (and paged raw owners when used)
+    # must form complete per-layer mappings.
+    has_paged_raw = bool(role_members[QSA_RAW])
+    qsa_roles = (QSA_MAIN, QSA_RAW, QSA_COMPRESSED) if has_paged_raw else (QSA_MAIN, QSA_COMPRESSED)
+    missing_roles = [role for role in qsa_roles if not role_members[role]]
     if missing_roles or unknown:
         details = [(name, type(spec).__name__) for name, spec in unknown]
         raise ValueError(f"Qwen4 QSA hybrid cache layout is incomplete: missing={missing_roles}, unsupported={details}")
 
     qsa_by_role: dict[str, dict[str, tuple[str, KVCacheSpec]]] = {}
-    for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):
+    for role in qsa_roles:
         qsa_owners: dict[str, tuple[str, KVCacheSpec]] = {}
         for layer_name, spec in role_members[role]:
             source = _qsa_source_name(layer_name, role)
@@ -195,18 +210,16 @@ def _collect_qwen4_role_members(
     if len({frozenset(sources) for sources in source_sets.values()}) != 1:
         raise ValueError(f"QSA main/raw/compressed owners do not form a one-to-one source-layer mapping: {source_sets}")
     qsa_sources = sorted(source_sets[QSA_MAIN], key=_layer_sort_key)
-    for role in (QSA_MAIN, QSA_RAW, QSA_COMPRESSED):
+    for role in qsa_roles:
         role_members[role] = [qsa_by_role[role][source] for source in qsa_sources]
-    for role in (GDN, PLE, HIDDEN, DRAFT):
+    for role in (GDN, PLE, QSA_RINGS, HIDDEN, DRAFT):
         role_members[role].sort(key=lambda item: _owner_sort_key(item[0]))
 
     for source in qsa_sources:
         main_name, main_spec = qsa_by_role[QSA_MAIN][source]
         compressed_name, compressed_spec = qsa_by_role[QSA_COMPRESSED][source]
-        raw_name, raw_spec = qsa_by_role[QSA_RAW][source]
         assert isinstance(main_spec, FullAttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
-        assert isinstance(raw_spec, CircularBufferSpec)
         if main_spec.block_size % GBSA_PAGE_SIZE:
             raise ValueError(f"{main_name} block_size={main_spec.block_size} must be a multiple of {GBSA_PAGE_SIZE}")
         compress_ratio = get_kv_cache_compression_ratio(compressed_spec)
@@ -221,10 +234,13 @@ def _collect_qwen4_role_members(
             raise ValueError(
                 f"{compressed_name} block_size={compressed_spec.block_size} is not divisible by ratio={compress_ratio}"
             )
-        if raw_spec.block_size % compress_ratio:
-            raise ValueError(
-                f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
-            )
+        if has_paged_raw:
+            raw_name, raw_spec = qsa_by_role[QSA_RAW][source]
+            assert isinstance(raw_spec, CircularBufferSpec)
+            if raw_spec.block_size % compress_ratio:
+                raise ValueError(
+                    f"{raw_name} circular capacity={raw_spec.block_size} is not aligned to ratio={compress_ratio}"
+                )
 
     return _Qwen4RoleMembers(role_members=role_members, owner_group_ids=owner_group_ids)
 
@@ -245,28 +261,29 @@ def _prepare_qsa_composite_groups(
         for name, spec in kv_cache_spec.items()
         if _classify_spec(name, spec) == QSA_RAW
     }
-    if not raw:
+    all_compressed = {
+        _qsa_source_name(name, QSA_COMPRESSED): (name, spec)
+        for name, spec in kv_cache_spec.items()
+        if _classify_spec(name, spec) == QSA_COMPRESSED
+    }
+    if not raw and not all_compressed:
         return None
     all_main = {
         _qsa_source_name(name, QSA_MAIN): (name, spec)
         for name, spec in kv_cache_spec.items()
         if _classify_spec(name, spec) == QSA_MAIN
     }
-    all_compressed = {
-        _qsa_source_name(name, QSA_COMPRESSED): (name, spec)
-        for name, spec in kv_cache_spec.items()
-        if _classify_spec(name, spec) == QSA_COMPRESSED
-    }
-    missing_main = set(raw) - set(all_main)
-    missing_compressed = set(raw) - set(all_compressed)
+    sources = set(raw) if raw else set(all_compressed)
+    missing_main = sources - set(all_main)
+    missing_compressed = sources - set(all_compressed)
     if missing_main or missing_compressed:
         raise ValueError(
-            "QSA raw cache owners must have matching main/compressed owners: "
+            "QSA cache owners must have matching main/compressed owners: "
             f"missing_main={sorted(missing_main)}, "
             f"missing_compressed={sorted(missing_compressed)}"
         )
-    main = {source: all_main[source] for source in raw}
-    compressed = {source: all_compressed[source] for source in raw}
+    main = {source: all_main[source] for source in sources}
+    compressed = {source: all_compressed[source] for source in sources}
 
     main_names: set[str] = set()
     compressed_names: set[str] = set()
@@ -274,10 +291,8 @@ def _prepare_qsa_composite_groups(
     for source in sorted(main):
         main_name, main_spec = main[source]
         compressed_name, compressed_spec = compressed[source]
-        raw_name, raw_spec = raw[source]
         assert isinstance(main_spec, FullAttentionSpec)
         assert isinstance(compressed_spec, MLAAttentionSpec)
-        assert isinstance(raw_spec, CircularBufferSpec)
         ratio = get_kv_cache_compression_ratio(compressed_spec)
         if main_spec.block_size != compressed_spec.block_size:
             raise ValueError(
@@ -288,13 +303,16 @@ def _prepare_qsa_composite_groups(
             raise ValueError(
                 f"QSA block_size={main_spec.block_size} violates kernel/compression alignment (ratio={ratio})"
             )
-        if raw_spec.block_size % ratio:
-            raise ValueError(
-                f"{raw_name} capacity={raw_spec.block_size} is not compression-ratio aligned (ratio={ratio})"
-            )
+        if source in raw:
+            raw_name, raw_spec = raw[source]
+            assert isinstance(raw_spec, CircularBufferSpec)
+            if raw_spec.block_size % ratio:
+                raise ValueError(
+                    f"{raw_name} capacity={raw_spec.block_size} is not compression-ratio aligned (ratio={ratio})"
+                )
+            raw_names.add(raw_name)
         main_names.add(main_name)
         compressed_names.add(compressed_name)
-        raw_names.add(raw_name)
     return main_names, compressed_names, raw_names
 
 
@@ -353,7 +371,26 @@ def _merge_qsa_composite_groups(
         [name for name in kv_cache_spec if name in main_names]
         + [name for name in kv_cache_spec if name in compressed_names],
     )
+    if not raw_names:
+        return result
     return merge_owners(result, raw_names, "raw circular")
+
+
+def _mamba_group_lifetime_key(member: MambaSpec, group: KVCacheGroupSpec) -> tuple:
+    """Group Mamba states by scheduler lifetime, folding TP-replicated PLE and QSA rings with GDN."""
+    return (
+        member.block_size,
+        member.dcp_sharded,
+        getattr(member, "mamba_cache_mode", None),
+        getattr(member, "num_speculative_blocks", 0),
+        getattr(member, "num_prefill_checkpoint_blocks", 0),
+        getattr(member, "prefill_checkpoint_alignment", None),
+        getattr(member, "prefill_chunk_alignment", 1),
+        group.is_eagle_group,
+        group.host_resident,
+        group.enable_kv_transfer,
+        group.role,
+    )
 
 
 def _merge_mamba_state_groups(
@@ -363,7 +400,10 @@ def _merge_mamba_state_groups(
     """Pack compatible state layers into groups bounded by the QSA slot count.
 
     Each group gets a separate scheduler block table and reuses slot ordinals.
-    Geometry and draft/target boundaries remain separate allocation domains.
+    TP-replicated single-state layers (PLE short-conv and folded QSA raw-key
+    rings) share groups with GDN states of the same scheduler lifetime so they
+    do not consume extra blocks per request. Draft and lifetime boundaries
+    remain separate allocation domains.
     """
     buckets: dict[tuple, list[tuple[int, str, MambaSpec]]] = {}
     for index, group in enumerate(groups):
@@ -376,18 +416,31 @@ def _merge_mamba_state_groups(
         if not all(isinstance(member, MambaSpec) for member in layer_specs.values()):
             continue
         for name, member in layer_specs.items():
-            key = (member, group.is_eagle_group)
+            key = _mamba_group_lifetime_key(member, group)
             buckets.setdefault(key, []).append((index, name, member))
     replacements: dict[int, list[KVCacheGroupSpec]] = {}
     drop: set[int] = set()
     for members in buckets.values():
         first = members[0][0]
         drop.update(index for index, _, _ in members)
-        # Interleave layers in model order while keeping each group within the slot limit.
-        members.sort(key=lambda member: _owner_sort_key(member[1]))
+        # Interleave GDN layers first so every mixed group starts with a GDN
+        # mixer (preserving ReplaySSM tracker-spec lookup) and then fold
+        # single-state layers (PLE, QSA raw-key rings) into spare slots.
+        gdn_members = [m for m in members if len(m[2].shapes) in (2, 3)]
+        other_members = [m for m in members if len(m[2].shapes) not in (2, 3)]
+        gdn_members.sort(key=lambda member: _owner_sort_key(member[1]))
+        other_members.sort(key=lambda member: _owner_sort_key(member[1]))
         num_groups = cdiv(len(members), slot_count)
-        for i in range(num_groups):
-            chunk = members[i::num_groups]
+        chunks: list[list[tuple[int, str, MambaSpec]]] = [gdn_members[i::num_groups] for i in range(num_groups)]
+        for member in other_members:
+            target_chunk = min(
+                (c for c in chunks if len(c) < slot_count),
+                key=len,
+            )
+            target_chunk.append(member)
+        for chunk in chunks:
+            if not chunk:
+                continue
             specs = {name: spec for _, name, spec in chunk}
             uniform = UniformTypeKVCacheSpecs.from_specs(specs)
             assert uniform is not None
@@ -396,6 +449,9 @@ def _merge_mamba_state_groups(
                     list(specs),
                     chunk[0][2] if len(chunk) == 1 else uniform,
                     is_eagle_group=groups[first].is_eagle_group,
+                    host_resident=groups[first].host_resident,
+                    enable_kv_transfer=groups[first].enable_kv_transfer,
+                    role=groups[first].role,
                 )
             )
     result: list[KVCacheGroupSpec] = []
@@ -427,7 +483,7 @@ def _get_qwen4_exp_cache_slots(
     shared_slots.sort(key=lambda slot: slot[0])
     max_qsa_main_stride = max((stride for stride, _, _ in shared_slots), default=0)
     private_gdn_pages: list[int] = []
-    for layer_name, spec in role_members[GDN]:
+    for layer_name, spec in (*role_members[GDN], *role_members[PLE], *role_members[QSA_RINGS]):
         assert isinstance(spec, MambaSpec)
         page_size = spec.page_size_bytes
         group_id = owner_group_ids[layer_name]
@@ -441,9 +497,9 @@ def _get_qwen4_exp_cache_slots(
                 break
         else:
             # Heterogeneous or quantized layouts, small block sizes and PP
-            # stages with more state layers than QSA slots allocate a GDN slot
+            # stages with more state layers than QSA slots allocate a state slot
             # in the same backing and register it in shared_slots so disjoint
-            # GDN scheduler groups can still overlay with each other.
+            # Mamba scheduler groups can still overlay with each other.
             names = [layer_name]
             slots.append((page_size, names))
             shared_slots.append((page_size, names, {group_id}))
@@ -451,15 +507,15 @@ def _get_qwen4_exp_cache_slots(
             private_gdn_pages.append(page_size)
     if private_gdn_pages:
         logger.warning_once(
-            "Qwen4 cache planner could not overlay %d GDN state layer(s) onto QSA main slots "
-            "(largest GDN page %d bytes, largest QSA main page %d bytes). They use private "
+            "Qwen4 cache planner could not overlay %d Mamba state layer(s) onto QSA main slots "
+            "(largest state page %d bytes, largest QSA main page %d bytes). They use private "
             "slots in the shared backing, which increases the bytes per cache block. Check "
             "the block size and KV cache dtype if this is unexpected.",
             len(private_gdn_pages),
             max(private_gdn_pages),
             max_qsa_main_stride,
         )
-    for role in (QSA_RAW, QSA_COMPRESSED, PLE, HIDDEN, DRAFT):
+    for role in (QSA_RAW, QSA_COMPRESSED, HIDDEN, DRAFT):
         for layer_name, spec in role_members[role]:
             slots.append((spec.page_size_bytes, [layer_name]))
     return slots
@@ -523,6 +579,7 @@ def get_qwen4_exp_kv_cache_groups(
             if name not in qsa_names and _classify_spec(name, spec, getattr(spec, "is_draft", False)) not in (
                 PLE,
                 GDN,
+                QSA_RINGS,
                 DRAFT,
             ):
                 continue

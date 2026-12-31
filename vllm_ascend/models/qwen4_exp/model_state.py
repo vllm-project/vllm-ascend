@@ -55,16 +55,29 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
     ngram_context: torch.Tensor
     ple_query_start_loc: torch.Tensor
     recoverssm: Any
+    qsa_rings: Any
 
     def __init__(
         self, vllm_config: VllmConfig, model: nn.Module, encoder_cache: EncoderCache | None, device: torch.device
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
+        from vllm.config import get_layers_from_vllm_config
+
+        if getattr(self, "qsa_rings", None) is None:
+            self.qsa_rings = None
+            if vllm_config.parallel_config.prefill_context_parallel_size == 1:
+                from vllm.models.qwen4_exp.common import qsa_indexer as upstream_qsa_indexer
+
+                rings_cls = getattr(upstream_qsa_indexer, "QSARawKeyRings", None)
+                raw_cache_cls = getattr(upstream_qsa_indexer, "QSARawKeyCache", None)
+                if rings_cls is not None and raw_cache_cls is not None:
+                    raw_caches = get_layers_from_vllm_config(vllm_config, raw_cache_cls)
+                    if raw_caches:
+                        self.qsa_rings = rings_cls(list(raw_caches.values()), vllm_config)
         if self.uses_ngram_embedding:
             # MRV2 constructs model state inside the discardable weights pool.
             # Expose immutable PLE offsets to the worker's level-2 buffer backup.
             model.register_buffer("_qwen4_exp_ngram_context_offsets", self.ngram_context_offsets, persistent=False)
-        from vllm.config import get_layers_from_vllm_config
 
         from .qsa import AscendQwen4ExpQSAAttention
 
@@ -139,6 +152,23 @@ class AscendQwen4ExpModelState(Qwen4ExpModelState, AscendMambaHybridModelState):
             layer_names = (name for group in kv_cache_config.kv_cache_groups for name in group.layer_names)
             bind_qsa_hisparse_kv_caches(self.vllm_config.compilation_config.static_forward_context, layer_names)
         super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.qsa_rings is not None:
+            group_id = next(
+                (
+                    i
+                    for i, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if self.qsa_rings.prefix in group.layer_names
+                ),
+                None,
+            )
+            if group_id is not None:
+                if self.mamba_prefix_caching:
+                    ctx = self._mamba_ctx
+                    assert ctx is not None and ctx.aligned_state_indices is not None
+                    block_table = ctx.aligned_state_indices[ctx.mamba_group_ids.index(group_id)]
+                else:
+                    block_table = block_tables.input_block_tables[group_id]
+                self.qsa_rings.block_table = block_table
         if self.recoverssm is not None:
             from vllm_ascend.attention.recoverssm_gdn import prepare_gdn_recoverssm
 
