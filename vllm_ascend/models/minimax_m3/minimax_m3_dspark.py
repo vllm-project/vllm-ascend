@@ -136,77 +136,21 @@ def iter_draft_weights(weights, config):
     yield from MiniMaxM3DSparkForCausalLM._rename_checkpoint_weights(tensors.items())
 
 
-def _dspark_fusions(vllm_config):
+def _use_dspark_fusion(vllm_config):
+    from vllm.config.compilation import CUDAGraphMode
     from vllm.triton_utils import HAS_TRITON
 
-    from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
-    stages = get_ascend_config().ascend_fusion_config.dspark_fusions
-    if (
-        not stages
-        or not HAS_TRITON
-        or vllm_config.parallel_config.tensor_parallel_size != 1
-        or vllm_config.parallel_config.prefill_context_parallel_size != 1
-        or vllm_config.kv_transfer_config is not None
-        or get_ascend_device_type() != AscendDeviceType.A5
-    ):
-        return ()
-    return stages
-
-
-def _can_fuse_markov(spec, base, out):
+    parallel = vllm_config.parallel_config
     return (
-        spec.use_confidence_head
-        and spec.draft_logits is None
-        and spec._draft_topk is None
-        and spec.acceptance_estimator is None
-        and not spec.use_acceptance_estimator
-        and not spec._fuse_markov_bias
-        and getattr(spec, "draft_watermarker", None) is None
-        and getattr(spec, "_sharded_sequential_comm", None) is None
-        and not hasattr(spec.model, "apply_output_logit_transform")
-        and not hasattr(spec.model, "sample_sequential")
-        and not getattr(spec.model, "has_recurrent_markov_head", False)
-        and getattr(spec.model, "draft_id_to_target_id", None) is None
-        and spec.num_speculative_steps == 7
-        and base.device.type == "npu"
-        and base.device == out.device
-        and base.ndim == 3
-        and base.shape[1:] == (7, 200064)
-        and base.shape[0] > 0
-        and base.dtype == torch.bfloat16
-        and base.stride(2) == 1
-        and out.shape == base.shape[:2]
-        and out.dtype == torch.int64
-        and out.is_contiguous()
+        HAS_TRITON
+        and vllm_config.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+        and not vllm_config.speculative_config.enforce_eager
+        and parallel.tensor_parallel_size == parallel.prefill_context_parallel_size == 1
+        and vllm_config.kv_transfer_config is None
+        and get_ascend_device_type() == AscendDeviceType.A5
     )
-
-
-def _sample_markov_chain(spec, base_logits, prev, idx_map, sample_pos, out_tokens, *, prev_indices=None):
-    """Return the embeddings expected by the upstream DSpark confidence head."""
-    if not _can_fuse_markov(spec, base_logits, out_tokens):
-        return None
-
-    from vllm_ascend.ops.triton.spec_decode.dspark_add_argmax import DSparkGreedyWorkspace
-
-    workspace = DSparkGreedyWorkspace(base_logits)
-    if prev_indices is not None:
-        prev = prev[prev_indices]
-    embeds = []
-    for i in range(spec.num_speculative_steps):
-        embed = spec.model.markov_embed(prev)
-        embeds.append(embed)
-        bias = spec.model.markov_bias(embed)
-        column = out_tokens[:, i]
-        if workspace.try_run(base_logits[:, i], bias, column):
-            prev = workspace.prev
-        else:
-            # A bias with a different dtype requires the original promoted sum.
-            # Complete this step in place, without restarting a partially written chain.
-            prev = spec._sample_logits(base_logits[:, i] + bias, idx_map[:, i], sample_pos[:, i], i)
-            column.copy_(prev)
-    return torch.stack(embeds, dim=1)
 
 
 class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
@@ -219,14 +163,8 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
         # so backend selection does not depend on the loader's model tag.
         attn_config = copy(vllm_config)
         attn_config.model_config = vllm_config.speculative_config.draft_model_config
-        stages = _dspark_fusions(vllm_config)
-        self.context_writer = None
-        if "context_kv" in stages and quant_config is not None:
-            from .dspark_attention import try_context
-
-            self.context_writer = try_context
         attention_cls = DFlashQwen3Attention
-        if "query_kv" in stages:
+        if _use_dspark_fusion(vllm_config):
             from .dspark_attention import DSparkDraftAttention
 
             attention_cls = DSparkDraftAttention
@@ -247,6 +185,7 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
             )
+        self.context_writer = getattr(self.self_attn, "store_context_kv", None)
         self.self_attn.q_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.self_attn.k_norm = GemmaRMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.mlp = MiniMaxM3MLP(
@@ -312,11 +251,10 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             nkv, hd = attn.num_kv_heads, attn.head_dim
+            slots = context_slot_mapping[i] if isinstance(context_slot_mapping, (list, tuple)) else context_slot_mapping
             if self.quant_config is not None:
                 qkv, _ = attn.qkv_proj(normalized)
-                if layer.context_writer is not None and layer.context_writer(
-                    attn, qkv, context_positions, context_slot_mapping, i
-                ):
+                if layer.context_writer is not None and layer.context_writer(qkv, context_positions, slots):
                     continue
                 _, keys, values = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
                 keys, values = keys.reshape(length, nkv, hd), values.reshape(length, nkv, hd)
@@ -324,9 +262,6 @@ class MiniMaxFlashDSparkModel(Qwen3DSparkModel):
                 keys, values = kv[0, i], kv[1, i]
             keys = attn.k_norm(keys).reshape(length, nkv * hd)
             keys, _ = attn.rotary_emb(context_positions, keys, None)
-            if context_slot_mapping is None:
-                continue
-            slots = context_slot_mapping[i] if isinstance(context_slot_mapping, (list, tuple)) else context_slot_mapping
             if slots is None:
                 continue
             inner = attn.attn
@@ -345,9 +280,47 @@ class MiniMaxFlashDSparkForCausalLM(AscendQwen3DSparkForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if config.vocab_size != self.target_vocab_size:
             raise ValueError("The unembedded Flash draft must match target vocabulary")
-        if "greedy_markov" in _dspark_fusions(vllm_config):
-            # vLLM looks up this optional hook on the draft model instance.
-            self.sample_markov_chain = _sample_markov_chain
+        self._markov_argmax = None
+        if _use_dspark_fusion(vllm_config) and config.vocab_size == 200064 and self.draft_id_to_target_id is None:
+            from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import DSparkArgmax
+
+            self._markov_argmax = DSparkArgmax(
+                vllm_config.scheduler_config.max_num_seqs,
+                config.vocab_size,
+                self.model.markov_head.markov_w2.weight.device,
+            )
+
+    def sample_markov_chain(self, spec, base_logits, prev, idx_map, sample_pos, out_tokens, *, prev_indices=None):
+        # Upstream handles top-k before this hook. Only greedy full-vocabulary
+        # sampling can skip the logits consumers and use packed IDs directly.
+        if (
+            self._markov_argmax is None
+            or spec.draft_logits is not None
+            or not spec.use_confidence_head
+            or spec.acceptance_estimator is not None
+            or base_logits.shape[1:] != (7, 200064)
+            or base_logits.dtype != torch.bfloat16
+            or base_logits.stride(-1) != 1
+            or base_logits.device != self._markov_argmax.prev.device
+            or not 0 < base_logits.size(0) <= self._markov_argmax.prev.numel()
+        ):
+            return None
+
+        if prev_indices is not None:
+            prev = prev[prev_indices]
+        embeds = []
+        for i in range(spec.num_speculative_steps):
+            embed = self.markov_embed(prev)
+            embeds.append(embed)
+            bias = self.markov_bias(embed)
+            logits, column = base_logits[:, i], out_tokens[:, i]
+            if bias.dtype == logits.dtype and bias.shape == logits.shape and bias.stride(-1) == 1:
+                prev = self._markov_argmax(logits, bias, column)
+            else:
+                # Preserve type promotion without restarting a partially written chain.
+                prev = spec._sample_logits(logits + bias, idx_map[:, i], sample_pos[:, i], i)
+                column.copy_(prev)
+        return torch.stack(embeds, dim=1)
 
     def process_weights_after_loading(self) -> None:
         super().process_weights_after_loading()

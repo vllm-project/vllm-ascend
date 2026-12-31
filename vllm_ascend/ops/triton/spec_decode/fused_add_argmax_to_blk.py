@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Full-vocabulary token selection for the XPress draft head."""
+"""Full-vocabulary token selection for XPress and MiniMax DSpark."""
 
 import torch
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
@@ -23,6 +23,15 @@ def _scores(base, bias, offset, vocab, WIDTH: tl.constexpr):
         a = tl.load(base + cols, cols < vocab, -float("inf"))
         b = tl.load(bias + cols, cols < vocab, 0.0)
     return (a.to(tl.float32) + b.to(tl.float32)).to(base.dtype.element_ty)
+
+
+@triton.jit
+def _tile_argmax(base, bias, offset, vocab, WIDTH: tl.constexpr):
+    scores = _scores(base, bias, offset, vocab, WIDTH)
+    scores = tl.where(scores == scores, scores, tl.full((), -float("inf"), base.dtype.element_ty))
+    zero = tl.full((), 0.0, base.dtype.element_ty)
+    _, pos = tl.max(tl.where(scores == zero, zero, scores), 0, return_indices=True, return_indices_tie_break_left=True)
+    return scores, pos
 
 
 @triton.jit
@@ -62,10 +71,7 @@ def _argmax_partial_kernel(
         winner = tl.where(take, offset, winner)
 
     # Only the winning tile needs an index. Normalize signed zeros for leftmost ties.
-    scores = _scores(base, bias, winner, vocab, WIDTH)
-    scores = tl.where(scores == scores, scores, tl.full((), -float("inf"), base.dtype.element_ty))
-    zero = tl.full((), 0.0, base_ptr.dtype.element_ty)
-    _, pos = tl.max(tl.where(scores == zero, zero, scores), 0, return_indices=True, return_indices_tie_break_left=True)
+    scores, pos = _tile_argmax(base, bias, winner, vocab, WIDTH)
     token = winner + pos
     if group_size >= vocab:
         tl.store(blk_ptr + row + row // steps + 1, token)
@@ -76,14 +82,19 @@ def _argmax_partial_kernel(
 
 
 @triton.jit
-def _argmax_to_block_kernel(val_ptr, idx_ptr, blk_ptr, chunks, steps, val_stride, idx_stride, TILE: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
+def _merge_argmax(val_ptr, idx_ptr, row, chunks, val_stride, idx_stride, TILE: tl.constexpr):
     lane = tl.arange(0, TILE)
     values = tl.load(val_ptr + row * val_stride + lane, mask=lane < chunks, other=-float("inf"))
     values = tl.where(values == values, values, -float("inf"))
     values = tl.where(values == 0.0, 0.0, values)
     chunk = tl.argmax(values, axis=0, tie_break_left=True)
-    token = tl.load(idx_ptr + row * idx_stride + chunk, mask=chunk < chunks, other=0)
+    return tl.load(idx_ptr + row * idx_stride + chunk, mask=chunk < chunks, other=0)
+
+
+@triton.jit
+def _argmax_to_block_kernel(val_ptr, idx_ptr, blk_ptr, chunks, steps, val_stride, idx_stride, TILE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    token = _merge_argmax(val_ptr, idx_ptr, row, chunks, val_stride, idx_stride, TILE)
     tl.store(blk_ptr + row + row // steps + 1, token)
 
 
@@ -160,3 +171,45 @@ def fused_add_argmax_to_blk(
     )
     if groups > 1:
         _MERGE((out_val, out_idx, blk, groups, steps, *strides, triton.next_power_of_2(groups)), (rows,))
+
+
+# DSpark consumes one step at a time. Each group covers exactly one tile,
+# so there is no multi-tile scan or anchor column as in XPress.
+@triton.jit
+def _dspark_partial(base, bias, values, indices, base_stride, bias_stride, VOCAB: tl.constexpr, WIDTH: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1)
+    start = tile * WIDTH
+    scores, pos = _tile_argmax(base + row * base_stride, bias + row * bias_stride, start, VOCAB, WIDTH)
+    offset = row * tl.cdiv(VOCAB, WIDTH) + tile
+    tl.store((values + offset)[None], tl.gather(scores.to(tl.float32), pos[None], axis=0))
+    tl.store(indices + offset, start + pos)
+
+
+@triton.jit(do_not_specialize_on_alignment=["out"])
+def _dspark_finish(values, indices, out, prev, stride, PARTS: tl.constexpr, TILE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    token = _merge_argmax(values, indices, row, PARTS, PARTS, PARTS, TILE)
+    tl.store(out + row * stride, token)
+    tl.store(prev + row, token)
+
+
+class DSparkArgmax:
+    """One workspace per draft model, reused in order like its draft token buffer."""
+
+    def __init__(self, max_reqs, vocab, device):
+        self.width = _scan_width(DEFAULT_VOCAB_TILE_SIZE, torch.bfloat16)
+        self.parts = triton.cdiv(vocab, self.width)
+        self.values = torch.empty((max_reqs, self.parts), device=device, dtype=torch.float32)
+        self.indices = torch.empty_like(self.values, dtype=torch.int32)
+        self.prev = torch.empty(max_reqs, device=device, dtype=torch.int64)
+
+    def __call__(self, base, bias, out):
+        rows, vocab = base.shape
+        _dspark_partial[(rows, self.parts)](
+            base, bias, self.values, self.indices, base.stride(0), bias.stride(0), vocab, self.width
+        )
+        _dspark_finish[(rows,)](
+            self.values, self.indices, out, self.prev, out.stride(0), self.parts, triton.next_power_of_2(self.parts)
+        )
+        return self.prev[:rows]

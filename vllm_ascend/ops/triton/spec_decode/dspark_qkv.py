@@ -89,58 +89,38 @@ def _draft_qkv(
             tl.store(out + r * 8192 + j, y)
 
 
-def supports_dspark_qkv(x, kw, table, pos, slots, kc, vc, qw=None):
-    if x.ndim != 2 or x.shape[1] != 9216 or x.stride(1) != 1 or x.stride(0) < 9216:
-        return False
+def supports_dspark_qkv(x, table, pos, slots, kc, vc):
+    """Only use the dense BF16 layout. Page and token strides can be padded."""
     n = x.size(0)
-    if x.device.type != "npu" or not n or slots is None or kc is None or vc is None:
-        return False
-    if any(
-        not isinstance(t, torch.Tensor) or t.dtype != torch.bfloat16 or t.device != x.device for t in (x, kw, kc, vc)
-    ):
-        return False
-    if kc.shape != vc.shape or kc.ndim != 4 or kc.shape[2:] != (4, 128):
-        return False
-    if not kc.size(1) or not kc.size(0) or kc.data_ptr() == vc.data_ptr():
-        return False
-    for t in (kc, vc):
-        if t.stride()[2:] != (128, 1) or t.stride(1) < 512 or t.stride(0) < t.size(1) * t.stride(1):
-            return False
-    if (
-        not isinstance(table, torch.Tensor)
-        or table.device != x.device
-        or table.ndim != 2
-        or table.size(1) != 64
-        or not table.is_contiguous()
-    ):
-        return False
-    if not table.size(0) or table.dtype not in (torch.bfloat16, torch.float32):
-        return False
-    if any(
-        not isinstance(t, torch.Tensor)
-        or t.device != x.device
-        or t.dtype not in (torch.int32, torch.int64)
-        or t.ndim != 1
-        or t.size(0) < n
-        or t.stride(0) <= 0
-        for t in (pos, slots)
-    ):
-        return False
-    return all(
-        w is None or (w.device == x.device and w.dtype == x.dtype and w.shape == (128,) and w.is_contiguous())
-        for w in (kw, qw)
+    return (
+        n > 0
+        and x.shape == (n, 9216)
+        and x.stride(1) == 1
+        and x.dtype == kc.dtype == vc.dtype == torch.bfloat16
+        and kc.shape == vc.shape
+        and kc.ndim == 4
+        and kc.shape[2:] == (4, 128)
+        and kc.numel() > 0
+        and kc.data_ptr() != vc.data_ptr()
+        and all(
+            t.stride()[2:] == (128, 1) and t.stride(1) >= 512 and t.stride(0) >= t.size(1) * t.stride(1)
+            for t in (kc, vc)
+        )
+        and table.ndim == 2
+        and table.size(1) == 64
+        and table.size(0) > 0
+        and table.is_contiguous()
+        and table.dtype in (torch.bfloat16, torch.float32)
+        and all(t.ndim == 1 and t.size(0) >= n and t.dtype in (torch.int32, torch.int64) for t in (pos, slots))
+        and all(t.device == x.device for t in (table, pos, slots, kc, vc))
     )
 
 
-def dspark_qkv(x, kg, table, pos, slots, kc, vc, qg=None, *, eps=1e-6, tile=32):
-    """Pass gamma already computed as 1+weight. Caller checks supports_dspark_qkv() and valid slots."""
+def dspark_qkv(x, kg, table, pos, slots, kc, vc, qg=None):
+    """Pass effective Gemma scales (1 + weight). Omitting qg skips Q entirely."""
     n = x.size(0)
-    q = None
-    if qg is not None:
-        if tile not in (4, 8, 16, 32):
-            raise ValueError("invalid Q tile")
-        q = torch.empty((n, 8192), device=x.device, dtype=x.dtype)
-    _draft_qkv[(n * (1 + 64 // tile) if q is not None else n,)](
+    q = x.new_empty((n, 8192)) if qg is not None else None
+    _draft_qkv[(3 * n if q is not None else n,)](
         x,
         qg if q is not None else kg,
         kg,
@@ -161,8 +141,8 @@ def dspark_qkv(x, kg, table, pos, slots, kc, vc, qg=None, *, eps=1e-6, tile=32):
         vc.stride(0),
         vc.stride(1),
         kc.size(1),
-        eps,
+        1e-6,
         q is not None,
-        tile,
+        32,
     )
     return q

@@ -35,7 +35,6 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
-| `ascend_fusion_config.dspark_fusions` | list of strings | `[]` | Experimental MiniMax M3.1 Flash DSpark draft fusions on A5. See [DSpark draft fusions](#dspark-draft-fusions). |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
@@ -508,20 +507,6 @@ llm = LLM(
 | `--attention-backend FLASH_ATTN` for FA3 consistency mode | `"rl_config": {"enabled": true, "enable_training_consistency": true}` |
 | top-level `"weight_nz_mode": 0` for RL | `"rl_config": {"enabled": true}` |
 | top-level `"enable_sleep_mode_extra_cleanup": true` | `"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}` |
-
-### DSpark draft fusions
-
-MiniMax M3.1 Flash can opt into individual draft stages on Ascend A5 with TP1, Triton, no context parallelism and no KV transfer connector. All stages are disabled by default.
-
-```bash
---additional-config '{"ascend_fusion_config":{"dspark_fusions":["context_kv","query_kv","greedy_markov"]}}'
-```
-
-- `context_kv` processes K and V from the quantized draft projection. The separate unquantized KV projection is unchanged.
-- `query_kv` prepares Q and writes K and V for an active FlashAttention plan. Both KV stages require BF16 paged caches, 64 query heads and 4 KV heads with head size 128 and 64 rotary dimensions.
-- `greedy_markov` uses the vLLM DSpark model hook for seven greedy draft steps with a confidence head and a shared 200064-token vocabulary. Other sampling modes keep the original sampler.
-
-Unsupported layouts use the existing implementation. Restart the worker after changing stages so the graphs capture the selected paths.
 
 ### Example
 

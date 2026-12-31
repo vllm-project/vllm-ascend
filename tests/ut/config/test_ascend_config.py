@@ -1955,13 +1955,6 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         self.assertFalse(AscendFusionConfig(fusion_ops_gmmswigluquant="false").fusion_ops_gmmswigluquant)
         self.assertTrue(AscendFusionConfig(fusion_ops_gmmswigluquant="true").fusion_ops_gmmswigluquant)
 
-    def test_dspark_fusions_are_explicit_and_validated(self):
-        self.assertEqual(AscendFusionConfig().dspark_fusions, [])
-        stages = ["query_kv", "greedy_markov"]
-        self.assertEqual(AscendFusionConfig(dspark_fusions=stages).dspark_fusions, stages)
-        with self.assertRaises(ValueError):
-            AscendFusionConfig(dspark_fusions=["unknown"])
-
     def test_ascend_fusion_config_forbids_unknown_key(self):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)

@@ -6,7 +6,7 @@
 import weakref
 
 import torch
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Attention
 from vllm.utils.torch_utils import (
     LayerNameType,
@@ -20,123 +20,77 @@ from vllm_ascend.attention.utils import notify_kv_cache_written
 from vllm_ascend.ops.triton.spec_decode.dspark_qkv import dspark_qkv, supports_dspark_qkv
 
 
-def _eligible(attn):
-    return (
-        type(attn.attn.impl) is AscendFlashAttentionImpl
-        and not attn.attn.impl.is_kv_producer
-        and not attn.attn.impl.use_bnsd_kv_cache
-        and getattr(attn.attn.impl, "kv_sharing_target_layer_name", None) is None
-        and attn.q_size == 8192
-        and attn.kv_size == 512
-        and attn.head_dim == 128
-        and attn.num_kv_heads == 4
-        and attn.rotary_emb.is_neox_style
-        and attn.rotary_emb.rotary_dim == 64
-        and attn.q_norm.variance_epsilon == attn.k_norm.variance_epsilon == 1e-6
-        and attn.v_scale is None
-    )
+class DSparkDraftAttention(DFlashQwen3Attention):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        impl = self.attn.impl
+        self.fuse_kv = (
+            type(impl) is AscendFlashAttentionImpl
+            and not impl.use_bnsd_kv_cache
+            and impl.kv_sharing_target_layer_name is None
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (64, 4, 128)
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == 64
+            and kwargs["rms_norm_eps"] == 1e-6
+            and self.v_scale is None
+        )
+        # Resolve the current model from the forward context without a module cycle.
+        self.attn._dspark_owner = weakref.ref(self)
+
+    def _can_write(self, x, positions, slots):
+        cache = self.attn.kv_cache
+        return (
+            slots is not None
+            and len(cache) == 2
+            and self.q_norm.weight.dtype == self.k_norm.weight.dtype == torch.bfloat16
+            and supports_dspark_qkv(x, self.rotary_emb.cos_sin_cache, positions, slots, cache[0], cache[1])
+        )
+
+    def _write_kv(self, x, positions, slots, with_q=False):
+        cache = self.attn.kv_cache
+        qg = 1.0 + self.q_norm.weight if with_q else None
+        return dspark_qkv(
+            x, 1.0 + self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions, slots, cache[0], cache[1], qg
+        )
+
+    def store_context_kv(self, x, positions, slots):
+        if not self.fuse_kv or torch.compiler.is_compiling() or not self._can_write(x, positions, slots):
+            return False
+        self._write_kv(x, positions, slots)
+        return True
+
+    def forward(self, positions, hidden_states):
+        if not self.fuse_kv:
+            return super().forward(positions, hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states)
+        output = torch.ops.vllm.m31_dspark_query(qkv, positions, _encode_layer_name(self.attn.layer_name))
+        return self.o_proj(output)[0]
 
 
-def _buffers(inner):
-    cache = inner.kv_cache
-    if isinstance(cache, torch.Tensor):
-        if cache.ndim == 5 and cache.size(0) == 2:
-            return cache[0], cache[1]
-    elif isinstance(cache, (tuple, list)) and len(cache) == 2:
-        return cache[0], cache[1]
-    return None, None
-
-
-def try_context(attn, x, positions, mapping, layer):
-    if torch.compiler.is_compiling():
-        return False
-    slots = mapping[layer] if isinstance(mapping, (list, tuple)) else mapping
-    if slots is None or not _eligible(attn):
-        return False
-    k, v = _buffers(attn.attn)
-    table = attn.rotary_emb.cos_sin_cache
-    kw = attn.k_norm.weight
-    if not supports_dspark_qkv(x, kw, table, positions, slots, k, v):
-        return False
-    dspark_qkv(x, 1.0 + kw, table, positions, slots, k, v)
-    return True
-
-
-def try_query(attn, x, positions):
-    if not _eligible(attn) or not is_forward_context_available():
-        return None
-    metadata = get_forward_context().attn_metadata
-    if isinstance(metadata, dict):
-        metadata = metadata.get(attn.attn.layer_name)
+def _query(x: torch.Tensor, positions: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    # Read slots at execution time. Tracing sees no draft slots yet.
+    metadata, inner, _, _ = get_attention_context(_resolve_layer_name(name))
+    layer = inner._dspark_owner()
     if (
-        metadata is None
-        or getattr(metadata, "flash_attn_plan", None) is None
-        or getattr(metadata, "pcp_partitioned", False)
-        or getattr(metadata, "num_actual_tokens", None) != x.shape[0]
+        metadata is not None
+        and metadata.flash_attn_plan is not None
+        and metadata.num_actual_tokens == x.shape[0]
+        and layer._can_write(x, positions, metadata.slot_mapping)
     ):
-        return None
-    # The original Ascend reshape_and_cache uses this slot vector, not the
-    # context writer's. Keep the original connector notification exactly once.
-    slots = metadata.slot_mapping
-    k, v = _buffers(attn.attn)
-    table = attn.rotary_emb.cos_sin_cache
-    qw, kw = attn.q_norm.weight, attn.k_norm.weight
-    if not supports_dspark_qkv(x, kw, table, positions, slots, k, v, qw):
-        return None
-    qg = 1.0 + qw
-    kg = 1.0 + kw
-    q = dspark_qkv(x, kg, table, positions, slots, k, v, qg)
-    notify_kv_cache_written()
-    return q
+        q = layer._write_kv(x, positions, metadata.slot_mapping, with_q=True)
+        notify_kv_cache_written()
+        return inner(q, None, None)
 
-
-def _attention(layer, x, positions):
-    q = try_query(layer, x, positions)
-    if q is not None:
-        return layer.attn(q, None, None)
-
-    # Preserve the installed Qwen3 DFlash path for ineligible layouts, dummy
-    # execution without KV, and optional V scaling. Do not project twice.
+    # Dummy and padded batches still need the original attention and cache semantics.
     q, k, v = x.split([layer.q_size, layer.kv_size, layer.kv_size], dim=-1)
     q = layer.q_norm(q.unflatten(-1, (-1, layer.head_dim))).view(q.shape)
     k = layer.k_norm(k.unflatten(-1, (-1, layer.head_dim))).view(k.shape)
     q, k = layer.rotary_emb(positions, q, k)
-    if layer.v_scale is not None:
-        v = v * layer.v_scale
-    return layer.attn(q, k, v)
+    return inner(q, k, v)
 
 
-def _query(x: torch.Tensor, positions: torch.Tensor, name: LayerNameType, q_size: int) -> torch.Tensor:
-    # Get the actual model belonging to this forward. Never cache the
-    # request, slot vector, KV addresses or attention plan globally.
-    inner = get_forward_context().no_compile_layers[_resolve_layer_name(name)]
-    owner = inner._m31_draft_owner()
-    if owner is None or owner.attn is not inner or owner.q_size != q_size:
-        raise RuntimeError("M31 draft attention owner mismatch")
-    return _attention(owner, x, positions)
+def _fake(x, positions, name):
+    return x.new_empty((x.shape[0], 8192))
 
 
-def _fake(x, positions, name, q_size):
-    return x.new_empty((x.shape[0], q_size))
-
-
-# As for unified_attention_with_output, the persistent KV state is obtained
-# from the layer context. Its write and subsequent attention stay together.
 direct_register_custom_op("m31_dspark_query", _query, fake_impl=_fake)
-
-
-def _query_output(layer, x, positions):
-    if torch.compiler.is_compiling():
-        return torch.ops.vllm.m31_dspark_query(x, positions, _encode_layer_name(layer.attn.layer_name), layer.q_size)
-    return _attention(layer, x, positions)
-
-
-class DSparkDraftAttention(DFlashQwen3Attention):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        # Keep the owner reachable from no_compile_layers without creating a module cycle.
-        self.attn._m31_draft_owner = weakref.ref(self)
-
-    def forward(self, positions, hidden_states):
-        qkv, _ = self.qkv_proj(hidden_states)
-        return self.o_proj(_query_output(self, qkv, positions))[0]
