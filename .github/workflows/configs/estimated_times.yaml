@@ -234,6 +234,7 @@ estimated_times:
   tests/e2e/pull_request/one_card/test_glm5next_pooled_cache_write.py: 90
   tests/e2e/pull_request/one_card/test_gdn_metadata_reuse_v2.py: 70
   tests/e2e/pull_request/two_card/ops/test_chunk_gated_delta_rule_fwd_h_vllm.py: 30
+  tests/e2e/pull_request/two_card/ops/test_inplace_partial_rotary_mul.py: 40
   tests/e2e/pull_request/two_card/ops/test_moe_gating_top_k_hash.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_bad_words.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_bincount.py: 60
@@ -250,6 +251,7 @@ estimated_times:
   tests/e2e/pull_request/two_card/ops/triton/test_kda_state_copy_triton.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_lora_linear.py: 60
   tests/e2e/pull_request/two_card/ops/triton/test_mamba_state_index.py: 40
+  tests/e2e/pull_request/two_card/ops/triton/test_mrope_vit_setup.py: 40
   tests/e2e/pull_request/two_card/ops/triton/test_mxfp_k_scale_scatter.py: 30
   tests/e2e/pull_request/two_card/ops/triton/test_penality.py: 80
   tests/e2e/pull_request/two_card/ops/triton/test_qsa_rmsnorm_mrope.py: 40

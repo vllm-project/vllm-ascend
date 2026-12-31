@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.spec_decode.resample import resample
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.worker.v2.spec_decode.rejection_sampler_utils import rejection_sample
 
 DEVICE = "npu"
 STAT_TRIALS = 4096
@@ -187,3 +188,59 @@ def test_empty_residual_samples_from_target_distribution():
     tokens = sampled[:, 0]
     assert not bool((tokens == 0).all())
     _assert_distribution(tokens, probs)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end through the patched rejection_sample entry point
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize("rejection_step", [0, 1])
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@torch.inference_mode()
+def test_rejection_sample_residual_is_independent_of_acceptance_draw(
+    has_draft_logits, rejection_step, use_block_verification
+):
+    """Reusing the acceptance draw would select only token 2 after rejection."""
+    num_spec_steps = rejection_step + 1
+    num_logits_per_req = num_spec_steps + 1
+    lengths = [num_logits_per_req] * STAT_TRIALS
+    target_probs = torch.tensor([0.5, 0.25, 0.25], dtype=torch.float32, device=DEVICE)
+    draft_probs = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32, device=DEVICE)
+    target_rows = draft_probs.log().repeat(num_logits_per_req, 1)
+    target_rows[rejection_step] = target_probs.log()
+    target_logits = target_rows.repeat(STAT_TRIALS, 1)
+    draft_logits = draft_probs.log().repeat(STAT_TRIALS, num_spec_steps, 1) if has_draft_logits else None
+    total_logits = sum(lengths)
+
+    sampled, num_sampled = rejection_sample(
+        target_logits,
+        draft_logits,
+        torch.zeros(total_logits, dtype=torch.int32, device=DEVICE),
+        _cu_num_logits(lengths),
+        _position_tensor(total_logits),
+        torch.arange(STAT_TRIALS, dtype=torch.int32, device=DEVICE),
+        _expanded_mapping(lengths),
+        torch.arange(num_logits_per_req, dtype=torch.int32, device=DEVICE).repeat(STAT_TRIALS),
+        torch.ones(STAT_TRIALS, dtype=torch.float32, device=DEVICE),
+        torch.arange(STAT_TRIALS, dtype=torch.int64, device=DEVICE) + 4001,
+        num_spec_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    torch.npu.synchronize()
+
+    rejected = num_sampled == rejection_step + 1
+    assert bool(((num_sampled == num_logits_per_req) | rejected).all())
+    torch.testing.assert_close(rejected.float().mean(), torch.tensor(0.5, device=DEVICE), rtol=0.0, atol=STAT_ATOL)
+    if rejection_step:
+        assert bool((sampled[:, :rejection_step] == 0).all())
+    _assert_distribution(sampled[:, rejection_step], target_probs.cpu())
+    # The recovered token has equal residual mass on tokens 1 and 2,
+    # even though rejection conditions the acceptance draw to be above 0.5.
+    _assert_distribution(sampled[rejected, rejection_step] - 1, torch.tensor([0.5, 0.5]))

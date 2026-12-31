@@ -7,7 +7,10 @@ import torch
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
-from vllm_ascend.worker.v2.sample.penalties import apply_penalties
+from vllm_ascend.worker.v2.sample.penalties import (
+    VOCAB_BLOCK_SIZE,
+    apply_penalties,
+)
 
 NUM_TOKENS = [1, 4]
 VOCAB_SIZE = [1000]
@@ -19,6 +22,12 @@ DEVICES = [f"npu:{0}"]
 
 DEFAULT_ATOL = 1e-3
 DEFAULT_RTOL = 1e-3
+
+# More than one vocab block, with a partial tail block.
+MULTI_BLOCK_VOCAB = [12800, 151936]
+
+# No tail: the last block's `block < vocab_size` mask is all true.
+EXACT_BLOCK_VOCAB = [16384]
 
 # (repetition, frequency, presence). The kernel branches on each independently.
 PENALTY_CONFIGS = {
@@ -247,6 +256,12 @@ def _init_triton_device_properties():
     init_device_properties_triton()
 
 
+def cleanup() -> None:
+    gc.collect()
+    torch.npu.empty_cache()
+    torch.npu.reset_peak_memory_stats()
+
+
 class TestApplyPenalties:
     # make sure the kernel produces the same result as the pytorch implementation
     @pytest.mark.skipif(
@@ -316,6 +331,43 @@ class TestApplyPenalties:
         gc.collect()
         torch.npu.empty_cache()
         torch.npu.reset_peak_memory_stats()
+
+    # The test above runs at vocab_size=1000, a single block, so it never
+    # exercises the per-block address arithmetic or the masked tail.
+    @pytest.mark.parametrize("vocab_size", MULTI_BLOCK_VOCAB + EXACT_BLOCK_VOCAB)
+    @pytest.mark.parametrize("num_tokens", [1, 64])
+    @pytest.mark.parametrize("num_speculative_tokens", [0, 3])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("device", DEVICES)
+    @torch.inference_mode()
+    def test_apply_penalties_multi_vocab_block(self, vocab_size, num_tokens, num_speculative_tokens, dtype, device):
+        num_vocab_blocks = (vocab_size + VOCAB_BLOCK_SIZE - 1) // VOCAB_BLOCK_SIZE
+        assert num_vocab_blocks > 1, "this test is meant to cover more than one vocab block"
+        assert (vocab_size % VOCAB_BLOCK_SIZE != 0) == (vocab_size in MULTI_BLOCK_VOCAB)
+        num_status = max(1, num_tokens // (num_speculative_tokens + 1))
+        data = create_test_data(
+            num_tokens=num_tokens,
+            vocab_size=vocab_size,
+            num_status=num_status,
+            num_speculative_tokens=num_speculative_tokens,
+            device=device,
+            dtype=dtype,
+            seed=SEEDS[0],
+            spec_decode_groups=True,
+        )
+        logits_triton = data[0]
+        logits_pytorch = logits_triton.clone()
+
+        apply_penalties(*data)
+        expected = pytorch_apply_penalties(logits_pytorch, *data[1:])
+
+        if dtype == torch.float32:
+            # fp32 end to end, so the comparison can be tight.
+            atol = rtol = 1e-5
+        else:
+            atol = rtol = 1e-2
+        torch.testing.assert_close(logits_triton, expected, atol=atol, rtol=rtol)
+        cleanup()
 
     # make sure the kernel can handle large shapes without crashing
     @pytest.mark.skipif(

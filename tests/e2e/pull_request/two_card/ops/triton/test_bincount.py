@@ -10,6 +10,8 @@ pytestmark = pytest.mark.skipif(
     reason="Preserves A2/A3 test scope; A5 nightly validation is outside this PR's verified scope",
 )
 
+MAX_NUM_REQS = 64
+
 
 def torch_bincount(mapping, tokens, prompt_len, prefill_len, prompt_bin_mask, output_bin_counts):
     # Keep the independent oracle on CPU to avoid one NPU synchronization per token.
@@ -26,6 +28,92 @@ def torch_bincount(mapping, tokens, prompt_len, prefill_len, prompt_bin_mask, ou
         ) * request_ids.count(req)
     prompt_bin_mask.copy_(masks)
     output_bin_counts.copy_(counts)
+
+
+def _make_inputs(idx_mapping, prompt_tokens, output_tokens, vocab_size, seed=42):
+    """Build kernel inputs; token ids are drawn over the whole vocabulary."""
+    torch.manual_seed(seed)
+    max_model_len = prompt_tokens + output_tokens + 1
+    expanded_idx_mapping = torch.tensor(idx_mapping, dtype=torch.int32).npu()
+    all_token_ids = torch.randint(
+        low=0,
+        high=vocab_size,
+        size=(MAX_NUM_REQS, max_model_len),
+        dtype=torch.int32,
+    ).npu()
+    prompt_len = torch.full((MAX_NUM_REQS,), prompt_tokens, dtype=torch.int32).npu()
+    prefill_len = torch.full((MAX_NUM_REQS,), prompt_tokens + output_tokens, dtype=torch.int32).npu()
+    num_words = (vocab_size + 31) // 32
+    return expanded_idx_mapping, all_token_ids, prompt_len, prefill_len, num_words
+
+
+@pytest.mark.parametrize(
+    "idx_mapping, prompt_tokens, output_tokens",
+    [
+        # Single request placed at the end of the batch: token_idx 0 must not be
+        # confused with req_state_idx 63 anywhere in the kernels.
+        ([63], 8, 4),
+        # Several requests in a scrambled, non-contiguous order.
+        ([63, 7, 31, 2], 2048, 32),
+        # Prompt spanning several BLOCK_SIZE=1024 blocks.
+        ([17], 4096, 16),
+        # No generated tokens yet, so output_bin_counts must stay all zero.
+        ([40, 9], 1024, 0),
+    ],
+)
+@pytest.mark.parametrize(
+    "vocab_size",
+    [
+        151936,  # divisible by 32
+        151000,  # not divisible by 32: exercises the tail-word masking
+        5121,  # small and not divisible by 32
+    ],
+)
+def test_bincount(idx_mapping, prompt_tokens, output_tokens, vocab_size):
+    """The packed prompt bitmask and the output token counts must match torch."""
+    expanded_idx_mapping, all_token_ids, prompt_len, prefill_len, num_words = _make_inputs(
+        idx_mapping, prompt_tokens, output_tokens, vocab_size
+    )
+
+    # Poison the outputs so a row or word that is never written is caught
+    # instead of silently matching a zero-initialised reference.
+    prompt_bin_mask = torch.full((MAX_NUM_REQS, num_words), -1, dtype=torch.int32).npu()
+    output_bin_counts = torch.full((MAX_NUM_REQS, vocab_size), -1, dtype=torch.int32).npu()
+    ref_prompt_bin_mask = torch.full((MAX_NUM_REQS, num_words), -1, dtype=torch.int32).npu()
+    ref_output_bin_counts = torch.full((MAX_NUM_REQS, vocab_size), -1, dtype=torch.int32).npu()
+
+    bincount(
+        expanded_idx_mapping,
+        all_token_ids,
+        prompt_len,
+        prefill_len,
+        prompt_bin_mask,
+        output_bin_counts,
+        prompt_tokens + output_tokens,
+    )
+
+    torch_bincount(
+        expanded_idx_mapping,
+        all_token_ids,
+        prompt_len,
+        prefill_len,
+        ref_prompt_bin_mask,
+        ref_output_bin_counts,
+    )
+
+    touched = expanded_idx_mapping.long()
+    assert torch.equal(prompt_bin_mask[touched], ref_prompt_bin_mask[touched]), (
+        f"prompt_bin_mask differs from torch reference for rows {idx_mapping} at vocab_size={vocab_size}"
+    )
+    assert torch.equal(output_bin_counts[touched], ref_output_bin_counts[touched]), (
+        f"output_bin_counts differs from torch reference for rows {idx_mapping}"
+    )
+    # Rows outside expanded_idx_mapping must be left untouched.
+    untouched = torch.ones(MAX_NUM_REQS, dtype=torch.bool)
+    untouched[torch.tensor(idx_mapping)] = False
+    untouched = untouched.npu()
+    assert torch.all(prompt_bin_mask[untouched] == -1), "bincount wrote outside expanded_idx_mapping"
+    assert torch.all(output_bin_counts[untouched] == -1), "bincount wrote outside expanded_idx_mapping"
 
 
 def _assert_bincount_case(request_ids, prompts, prefills, vocab_size, dtype=torch.int32, tokens=None):
@@ -65,6 +153,12 @@ def _assert_bincount_case(request_ids, prompts, prefills, vocab_size, dtype=torc
         (device_prefill, prefill),
     ]:
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("vocab_size", [1, 33, 4097, 151000])
+def test_bincount_ragged_strides(dtype, vocab_size):
+    _assert_bincount_case([3, 0, 2], [1025, 0, 31, 2049], [1058, 0, 1024, 2050], vocab_size, dtype)
 
 
 def test_bincount_all_flag_byte_patterns():

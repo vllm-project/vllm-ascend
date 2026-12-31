@@ -1,3 +1,5 @@
+import random
+
 import pytest
 import torch
 
@@ -48,6 +50,66 @@ def test_prompt_scoring_token_id_row_stride(layout):
     actual = compute_token_logprobs(logits, token_ids)
     expected = torch_compute_token_logprobs(logits, token_ids)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-5)
+
+
+# Common vocab sizes from mainstream models
+VOCAB_SIZES = [
+    32000,  # LLaMA / LLaMA2 / Mistral
+    50257,  # GPT-2
+    65024,  # ChatGLM
+    128256,  # LLaMA3
+    151936,  # Qwen2
+]
+
+# Different topk values to test
+TOPK_VALUES = [1, 2, 5, 10, 32, 64]
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize(
+    "batch_size, vocab_size, topk",
+    [(random.randint(1, 64), vocab_size, topk) for vocab_size in VOCAB_SIZES for topk in TOPK_VALUES],
+)
+def test_topk_log_softmax_kernel(batch_size, vocab_size, topk):
+    """
+    Test the Triton _topk_log_softmax_kernel against a pure PyTorch reference.
+
+    The kernel computes log_softmax and gathers values at specified token positions.
+
+    Args:
+        batch_size: Number of requests (rows) in the logits tensor.
+        vocab_size: Vocabulary size (columns) in the logits tensor.
+        topk: Number of token positions to compute log probabilities for.
+    """
+    torch.manual_seed(42)
+
+    device = "npu"
+
+    # Build input tensors
+    logits = torch.randn((batch_size, vocab_size), dtype=torch.float32, device=device)
+
+    # Generate random token indices within vocab_size
+    token_ids = torch.randint(0, vocab_size, (batch_size, topk), dtype=torch.int64, device=device)
+
+    # ========== Run Triton kernel ==========
+    logprobs_triton = compute_token_logprobs(logits, token_ids)
+
+    # ========== Run PyTorch reference ==========
+    logprobs_ref = torch_compute_token_logprobs(logits, token_ids)
+
+    # ========== Verify results ==========
+    max_diff = torch.max(torch.abs(logprobs_triton - logprobs_ref)).item()
+    mean_diff = torch.mean(torch.abs(logprobs_triton - logprobs_ref)).item()
+
+    assert torch.allclose(logprobs_triton, logprobs_ref, atol=1e-4, rtol=1e-5), (
+        f"Triton topk_log_softmax kernel output differs from torch reference.\n"
+        f"batch_size={batch_size}, vocab_size={vocab_size}, topk={topk}\n"
+        f"Max diff: {max_diff}\n"
+        f"Mean diff: {mean_diff}"
+    )
 
 
 if __name__ == "__main__":

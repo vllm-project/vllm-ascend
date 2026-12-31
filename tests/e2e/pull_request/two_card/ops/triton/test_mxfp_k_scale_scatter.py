@@ -21,6 +21,58 @@ from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 
 
+def _write_reference(raw, slots, values, blocks, heads, pitch, offset):
+    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, 256, 256, 512, page_stride_bytes=pitch)[1]
+    cache[slots // 512, :, slots % 512 // 16, :, slots % 16, :] = values
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("padding", [0, 256])
+@pytest.mark.parametrize("offset", [0, 4096])
+@pytest.mark.parametrize("noncontiguous_source", [False, True])
+@pytest.mark.parametrize("tokens", [1, 64, 65])
+def test_scatter_matches_reference_and_graph_replay(heads, padding, offset, noncontiguous_source, tokens):
+    blocks, dim = 32, 256
+    pitch = mxfp_packet_size_bytes(heads, 512, dim, dim) + padding
+    raw = torch.full((offset + blocks * pitch,), 13, dtype=torch.int8, device="npu")
+    cache = mxfp_paged_cache_views(raw[offset:], blocks, heads, dim, dim, 512, page_stride_bytes=pitch)[1]
+    expected = raw.cpu()
+    slots = torch.arange(tokens, dtype=torch.int64) * 73 + 512
+    indices = mxfp_k_scale_slot_index(slots.npu(), 512)
+    values = torch.arange(tokens * heads * 8, dtype=torch.int32).remainder(251).to(torch.uint8)
+    values = values.reshape(tokens, heads, dim // 64, 2)
+    if noncontiguous_source:
+        backing = torch.empty((*values.shape[:-1], 4), dtype=torch.uint8, device="npu")
+        source_bytes = backing[..., ::2]
+        source_bytes.copy_(values.npu())
+    else:
+        source_bytes = values.npu()
+    source = source_bytes.view(torch.float8_e8m0fnu) if offset else source_bytes
+    _write_reference(expected, slots, values, blocks, heads, pitch, offset)
+    scatter_mxfp_k_scale_cache(source, cache, indices)
+    torch.npu.synchronize()
+    # Compare the complete allocation, including other cache components and padding.
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        scatter_mxfp_k_scale_cache(source, cache, indices)
+    new_slots = slots + 19
+    indices[0].copy_((new_slots // 512).npu())
+    indices[1].copy_((new_slots % 512 // 16).npu())
+    indices[2].copy_((new_slots % 16).npu())
+    new_values = values + 1
+    source_bytes.copy_(new_values.npu())
+    _write_reference(expected, new_slots, new_values, blocks, heads, pitch, offset)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(raw.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

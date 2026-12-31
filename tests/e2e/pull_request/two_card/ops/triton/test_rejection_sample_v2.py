@@ -5,8 +5,10 @@
 import gc
 from itertools import product
 
+import numpy as np
 import pytest
 import torch
+from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import unconditional_to_conditional_rates
 
 from vllm_ascend.device.device_config import get_ascend_device_type
@@ -159,6 +161,80 @@ def test_synthetic_rejection_sample(
             f"Step {i}: observed rate {observed_rate:.4f} deviates from "
             f"expected rate {expected_rate:.4f} by more than {deviation_tol}."
         )
+
+    gc.collect()
+    torch.npu.empty_cache()
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("has_draft_logits", [True, False])
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@torch.inference_mode()
+def test_draft_vocab_narrower_than_target_vocab(has_draft_logits: bool, use_block_verification: bool):
+    """A draft vocab narrower than the target's must not read out of bounds.
+
+    Some draft/target pairs (e.g. MiMo v2.5 Pro + DFlash) pad the target's
+    vocab beyond the draft's. The kernels derive vocab_size from
+    target_logits, so without clamping to the draft's width every draft
+    read runs past the draft logits' last dimension. Padding the target
+    with -inf keeps the padding columns unsampleable, which makes the
+    padded run bitwise-comparable to a baseline over the truncated target.
+    """
+    torch.manual_seed(11)
+    device = "npu"
+    num_speculative_steps = 3
+    num_trials = 512
+    draft_vocab_size = 1024
+    target_vocab_size = draft_vocab_size + 4
+
+    target_logits_1d = torch.randn(draft_vocab_size, device=device, dtype=torch.float32)
+    draft_logits_1d = torch.randn(draft_vocab_size, device=device, dtype=torch.float32)
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        num_speculative_steps,
+        temperature=1.0,
+        num_trials=num_trials,
+    )
+    # The padded run keeps every seed/pos/noise input identical to the
+    # baseline, and the kernels only read their inputs, so the outputs must
+    # match bitwise on the slots the kernels write.
+    padded_inputs = dict(inputs)
+    padded_target = torch.full(
+        (inputs["target_logits"].shape[0], target_vocab_size),
+        float("-inf"),
+        device=device,
+        dtype=torch.float32,
+    )
+    padded_target[:, :draft_vocab_size] = inputs["target_logits"]
+    padded_inputs["target_logits"] = padded_target
+    if not has_draft_logits:
+        inputs["draft_logits_cache"] = None
+        padded_inputs["draft_logits_cache"] = None
+
+    sampled, num_sampled = rejection_sample(
+        **padded_inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+    baseline_sampled, baseline_num_sampled = rejection_sample(
+        **inputs,
+        num_speculative_steps=num_speculative_steps,
+        use_block_verification=use_block_verification,
+        use_entropy_verify=False,
+    )
+
+    assert torch.equal(num_sampled, baseline_num_sampled)
+    # Slots after the first rejection are never written; compare the rest.
+    steps = torch.arange(num_speculative_steps + 1, device=device)
+    valid = steps.unsqueeze(0) < num_sampled.unsqueeze(1)
+    assert torch.equal(sampled[valid], baseline_sampled[valid]), "Padded target vocab changed the sampling result."
+    assert (sampled[valid] < draft_vocab_size).all(), "Sampled a target padding column."
 
     gc.collect()
     torch.npu.empty_cache()
@@ -324,6 +400,42 @@ def test_independent_draft_temperature(use_block_verification):
     assert torch.equal(sampled[valid], expected[valid])
 
 
+def _accepted_prefix(target_probs, draft_probs, draft_tokens, uniforms, *, thresholds=None):
+    """Return accepted draft count, excluding the recovery/bonus token.
+
+    Inputs contain only draft rows. A missing draft distribution is one-hot.
+    Placeholder and zero-probability proposals stop the scan.
+    """
+    target_probs = np.asarray(target_probs, dtype=np.float32)
+    draft_probs = None if draft_probs is None else np.asarray(draft_probs, dtype=np.float32)
+    uniforms = np.asarray(uniforms, dtype=np.float32)
+    thresholds = np.ones(len(draft_tokens), dtype=np.float32) if thresholds is None else thresholds
+    for step, token in enumerate(draft_tokens):
+        if token < 0:
+            return step
+        q = np.float32(1) if draft_probs is None else draft_probs[step, token]
+        if q <= 0 or target_probs[step, token] / q < np.float32(thresholds[step] * uniforms[step]):
+            return step
+    return len(draft_tokens)
+
+
+def _entropy_thresholds(probs, posterior_threshold=0.95, posterior_alpha=0.4):
+    probs = np.asarray(probs, dtype=np.float32)
+    entropy = -np.sum(probs * np.log(probs + np.float32(1e-10)), axis=-1, dtype=np.float32)
+    return np.minimum(np.exp(-entropy * np.float32(posterior_alpha)), np.float32(posterior_threshold))
+
+
+@triton.jit
+def _export_verification_uniforms(out, seeds, pos, mapping, NUM_ROWS: tl.constexpr):
+    # Export exactly the MRV2 random stream to an independent acceptance oracle.
+    row = tl.program_id(0)
+    req = tl.load(mapping + row).to(tl.int64)
+    seed = tl.load(seeds + req)
+    position = tl.load(pos + row).to(tl.int32)
+    value = tl.max(tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32), 0)
+    tl.store(out + row, tl.maximum(value, 4.6566127342e-10))
+
+
 @pytest.mark.parametrize("has_draft_logits", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.7])
 @torch.inference_mode()
@@ -352,6 +464,59 @@ def test_entropy_verify_ragged_requests(has_draft_logits, temperature):
     assert counts.cpu().tolist() == [2, 1, 1 if has_draft_logits and temperature > 0 else 2]
     valid = torch.arange(4, device="npu")[None, :] < counts[:, None]
     assert (sampled[valid] == 1).all()
+
+
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_entropy_parameters_and_per_position_thresholds(has_draft_logits, dtype):
+    num_trials, steps = 256, 3
+    temperature = 0.7
+    # Alternating entropy makes reusing the first threshold distinguishable.
+    p = torch.tensor([[0.9, 0.1], [0.5, 0.5], [0.2, 0.8]], device="npu")
+    q = torch.tensor([[0.8, 0.2]] * steps, device="npu")
+    inputs = _build_rejection_sample_inputs(p[0].log(), q[0].log() * temperature, steps, temperature, num_trials)
+    inputs["target_logits"] = torch.cat([p, p[-1:]]).log().to(dtype).repeat(num_trials, 1)
+    inputs["draft_logits_cache"] = (
+        (q.log() * temperature).to(dtype)[None].repeat(num_trials, 1, 1) if has_draft_logits else None
+    )
+    inputs["draft_sampled"].zero_()
+    uniforms = torch.empty_like(inputs["pos"], dtype=torch.float32)
+    _export_verification_uniforms[(uniforms.numel(),)](
+        uniforms, inputs["seed"], inputs["pos"], inputs["expanded_idx_mapping"], NUM_ROWS=uniforms.numel()
+    )
+    u = uniforms.cpu().numpy().reshape(num_trials, steps + 1)[:, :steps]
+    target_probs = inputs["target_logits"][:steps].float().softmax(-1).cpu().numpy()
+    draft_probs = (
+        (inputs["draft_logits_cache"][0].float() / temperature).softmax(-1).cpu().numpy() if has_draft_logits else None
+    )
+
+    def reference(thresholds):
+        return np.array(
+            [_accepted_prefix(target_probs, draft_probs, [0] * steps, draws, thresholds=thresholds) + 1 for draws in u]
+        )
+
+    expected_counts = []
+    for threshold, alpha in ((1.0, 0.0), (0.6, 0.0), (0.95, 0.4), (0.95, 1.2)):
+        thresholds = _entropy_thresholds(target_probs, threshold, alpha)
+        expected = reference(thresholds)
+        sampled, counts = rejection_sample(
+            **inputs,
+            num_speculative_steps=steps,
+            use_entropy_verify=True,
+            posterior_threshold=threshold,
+            posterior_alpha=alpha,
+        )
+        np.testing.assert_array_equal(counts.cpu().numpy(), expected)
+        accepted = torch.arange(steps + 1, device="npu")[None, :] < counts[:, None] - 1
+        assert (sampled[accepted] == 0).all()
+        expected_counts.append(expected)
+        if alpha == 0.4:
+            # Check that this corpus detects reusing the first threshold.
+            assert np.any(expected != reference(np.full_like(thresholds, thresholds[0])))
+    # Ignoring either parameter must fail, rather than silently pass a no-op test.
+    assert np.any(expected_counts[0] != expected_counts[1])
+    assert np.any(expected_counts[2] != expected_counts[3])
 
 
 @pytest.mark.skipif(
