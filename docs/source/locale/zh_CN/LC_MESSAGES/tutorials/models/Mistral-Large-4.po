@@ -414,18 +414,6 @@ msgid "### 7.2 Accuracy Results"
 msgstr "### 7.2 精度结果"
 
 msgid ""
-"The [original Ascend validation](https://github.com/vllm-project/vllm-"
-"ascend/pull/21014) reported the following results for the ModelSlim W8A8C8 "
-"checkpoint."
-msgstr ""
-"[原始昇腾验证](https://github.com/vllm-project/vllm-ascend/pull/21014) 针对 "
-"ModelSlim W8A8C8 权重报告了以下结果。"
-
-msgid ""
-"| Benchmark | Hardware | ModelSlim W8A8C8 (MXFP8) | generation_kwargs |"
-msgstr "| 基准测试 | 硬件 | ModelSlim W8A8C8 (MXFP8) | generation_kwargs |"
-
-msgid ""
 "| GPQA | 950DT products | 88.89% | `temperature=1, top_p=0.95, "
 "reasoning_effort=medium, max_tokens=96000` |"
 msgstr ""
@@ -499,9 +487,6 @@ msgstr "| 前缀缓存 | 开启 | 开启 | 开启 |"
 msgid "| Graph mode | FULL_DECODE_ONLY | NONE | FULL_DECODE_ONLY |"
 msgstr "| 图模式 | FULL_DECODE_ONLY | NONE | FULL_DECODE_ONLY |"
 
-msgid "| DSpark `enforce_eager` | `true` | `true` | `true` |"
-msgstr "| DSpark `enforce_eager` | `true` | `true` | `true` |"
-
 msgid "| FlashComm1 | Disabled | Enabled | Disabled |"
 msgstr "| FlashComm1 | 关闭 | 开启 | 关闭 |"
 
@@ -531,3 +516,18 @@ msgid ""
 "For common environment, installation, and general parameter issues, please "
 "refer to the [Public FAQs](../../faqs.md)."
 msgstr "对于常见的环境、安装和通用参数问题，请参阅[公共 FAQ](../../faqs.md)。"
+
+msgid ""
+"The [original Ascend validation](https://github.com/vllm-project/vllm-"
+"ascend/pull/21014) reported the following results for the msModelSlim W8A8C8"
+" checkpoint."
+msgstr ""
+"原始的[昇腾验证](https://github.com/vllm-project/vllm-ascend/pull/21014)报告了 "
+"msModelSlim W8A8C8 检查点的以下结果。"
+
+msgid ""
+"| Benchmark | Hardware | msModelSlim W8A8C8 (MXFP8) | generation_kwargs |"
+msgstr "| 基准测试 | 硬件 | msModelSlim W8A8C8 (MXFP8) | generation_kwargs |"
+
+msgid "| DSpark enforce_eager | `true` | `true` | `true` |"
+msgstr "| DSpark enforce_eager | `true` | `true` | `true` |"

@@ -29,3 +29,6 @@ msgstr "- [通过 HIXL 共享主机 Engram](shared_engram_rdma.md)"
 
 msgid "- [Share a Qwen PLE table across services](qwen_shared_ple.md)"
 msgstr "- [在多个服务间共享 Qwen PLE 表](qwen_shared_ple.md)"
+
+msgid "- [Preload model weights on Ascend](preload.md)"
+msgstr "- [在昇腾上预加载模型权重](preload.md)"
