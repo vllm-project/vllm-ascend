@@ -1020,7 +1020,7 @@ def test_release_event_publication_snapshot_and_guards():
     # A blocked waiter observes the publication recorded after it entered wait().
     state2 = _release_state(epoch=3)
     adapter2 = state_module._ReleaseRearrangeEvent(_FakeReleaseEvent(), state2)
-    result = {}
+    result: dict[str, bool] = {}
     thread = threading.Thread(target=lambda: result.__setitem__("ready", adapter2.wait(stream=None, timeout=2)))
     thread.start()
     new_group = object()
@@ -1092,17 +1092,15 @@ def test_transfer_cycle_cancellation_stop_and_hixl_guards(monkeypatch):
     )
     plan_once = MagicMock(return_value=empty)
     vote_mock = MagicMock(side_effect=[True, False])
+
+    def fail_noop(*_args):
+        noop_state.ft_reset_epoch = 1
+        noop_models["first"].rebalanced = False
+        return False
+
     with (
         patch.object(async_transfer, "_plan", plan_once),
-        patch.object(
-            async_transfer,
-            "_publish_noop",
-            lambda *_a: (
-                setattr(noop_state, "ft_reset_epoch", 1),
-                setattr(noop_models["first"], "rebalanced", False),
-                False,
-            )[2],
-        ),
+        patch.object(async_transfer, "_publish_noop", fail_noop),
         patch.object(async_transfer, "_vote", vote_mock),
     ):
         async_transfer.transfer_cycle(noop_state, MagicMock(), 0, cpu_group)

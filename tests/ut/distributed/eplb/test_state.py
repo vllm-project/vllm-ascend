@@ -917,7 +917,7 @@ def _run_ft_readiness_rank(rank: int, path: str) -> None:
                 state, model = fresh()
                 if rank == 0:
                     model.pending_result = None
-                    err = RuntimeError("transfer failed")
+                    err: RuntimeError | None = RuntimeError("transfer failed")
                     if mode == "fatal_exit":
                         state.async_worker = SimpleNamespace(is_alive=lambda: False)
                         state.async_worker_fatal_error = err
