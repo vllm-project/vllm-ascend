@@ -6,16 +6,18 @@ from dataclasses import replace
 import pytest
 import torch
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_ascend.attention.attention_c8_mxfp import (
+    AscendC8MXFPAttentionBackend,
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
     mxfp_packet_section_sizes,
     mxfp_packet_size_bytes,
     mxfp_paged_cache_views,
 )
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
+from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
 
 def _spec(ratio=1, heads=1, v_dim=256, padding=0):
@@ -40,10 +42,14 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     offset, num_pages, guard = 137, 2, 97
     backing = torch.full((offset + num_pages * spec.page_size_bytes + guard,), 93, dtype=torch.int8)
     raw = backing[offset:-guard]
-    k, v, ks, vs = mxfp_cache_views_for_spec(raw, spec, 512)
+    k, ks, v, vs = mxfp_cache_views_for_spec(raw, spec, 512)
+    shapes, dtypes = AscendC8MXFPAttentionBackend.get_runtime_shapes_and_dtypes(spec, num_pages, kernel_block_size=512)
+    assert shapes == (k.shape, ks.shape, v.shape, vs.shape)
+    assert dtypes == (torch.float8_e4m3fn, torch.uint8, torch.float8_e4m3fn, torch.uint8)
     pitch = spec.page_size_bytes // ratio
     k_bytes, ks_bytes, v_bytes, vs_bytes = mxfp_packet_section_sizes(heads, 512, 256, v_dim)
     assert k.shape == (num_pages * ratio, heads, 8, 512, 32)
+    assert v.shape == (num_pages * ratio, heads, v_dim // 32, 512, 32)
     assert ks.shape == (num_pages * ratio, heads, 32, 4, 16, 2)
     assert vs.shape == (num_pages * ratio, heads, v_dim // 16, 8, 16, 2)
     assert [t.storage_offset() for t in (k, ks, v, vs)] == [
@@ -65,6 +71,13 @@ def test_page_views_partition_payload_and_preserve_padding(ratio, heads, v_dim, 
     assert (backing[:offset] == 93).all()
     assert (backing[-guard:] == 93).all()
 
+    # Both paths must address the same bytes even for split pages with padding.
+    unified = create_cache_component_views(raw, shapes, dtypes, pitch)
+    for actual, expected in zip(unified, (k, ks, v, vs), strict=True):
+        assert actual.data_ptr() == expected.data_ptr()
+        assert actual.stride() == expected.stride()
+        assert actual.dtype == expected.dtype
+
 
 def test_spec_keeps_real_head_dimensions_and_metadata():
     original = FullAttentionSpec(
@@ -82,6 +95,15 @@ def test_spec_keeps_real_head_dimensions_and_metadata():
 def test_d256_page_budget_includes_both_scales_once():
     assert mxfp_packet_size_bytes(1, 512, 256, 256) == 270336
     assert _spec().page_size_bytes == 270336
+
+
+def test_custom_spec_budgets_one_token_before_hybrid_alignment():
+    backend = AscendC8MXFPAttentionBackend
+    spec = backend.customize_spec(replace(_spec(), block_size=1, page_size_padded=None))
+    assert spec.page_size_bytes == 528
+
+    with pytest.raises(ValueError, match="block_size divisible"):
+        backend.get_runtime_shapes_and_dtypes(spec, 1)
 
 
 @pytest.mark.parametrize("ratio", [1, 2, 8])

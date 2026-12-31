@@ -1,0 +1,4 @@
+pr: 23193
+entries:
+  - category: bugfix
+    text: Fixed DeepSeek DSpark fill-in drafting on Ascend so every draft query can attend to the last visible token when the sliding window and draft block reach an alignment boundary.

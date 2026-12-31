@@ -33,14 +33,30 @@ spec:
             imagePullPolicy: Always
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
+{% set needs_install = is_pr_test | default("false") == "true" or vllm_ref | default("") %}
+{% set use_squid = needs_install and squid_enabled | default("true") | trim | lower == "true" %}
+{% if use_squid %}
+              - &squid-enabled
+                name: SQUID_ENABLED
+                value: "true"
+              - &squid-no-proxy
+                name: SQUID_NO_PROXY
+                value: {{ runner_no_proxy | default("") | tojson }}
+{% endif %}
               - name: CONFIG_YAML_PATH
-                value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
+                value: {{ config_file_path | default("GLM5_3-W8A8-A3-dual-nodes.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
+{% if tests | default('') %}
+              - name: MULTI_NODE_TEST_PATH
+                value: {{ tests | tojson }}
+{% endif %}
               - name: LOG_PREFIX
                 value: {{ log_prefix | default("/root/.cache/ascend-logs") }}
               - name: DOWNLOAD_SPEC
                 value: {{ download_spec | default("") | tojson }}
+              - name: DEFAULT_DOWNLOAD_PATHS
+                value: {{ default_download_paths | default("[]") | tojson }}
               - name: ASCEND_PROFILE_ROOT
                 value: {{ (log_prefix ~ "/profile_artifact") | tojson }}
 {% for name, value in profile_env.items() %}
@@ -97,7 +113,7 @@ spec:
               - sh
               - -c
               - |
-                bash /root/.cache/tests/run.sh \
+                bash "{{ script_dir | default('/root/.cache/tests') }}/run.sh" \
                   "{{ soc_version | default("") }}" \
                   "{{ max_good_age_days | default("3") }}"
 {% set soc = soc_version | default("a3") | lower %}
@@ -125,13 +141,45 @@ spec:
             ports:
               - containerPort: 8080
             volumeMounts:
+{% if use_squid %}
+              - &squid-ca-mount
+                name: squid-ca
+                mountPath: /etc/squid-ca
+                readOnly: true
+              - &ca-bundle-mount
+                name: ca-bundle
+                mountPath: /etc/ca-bundle
+{% endif %}
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - &recipe-scripts-mount
+                mountPath: "{{ script_dir | default('/root/.cache/tests') }}"
+                name: pd-recipe
+                readOnly: true
+              - &recipe-config-mount
+                mountPath: "{{ config_base_path }}"
+                name: pd-recipe
+                readOnly: true
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
                 name: dshm
         volumes:
+{% if use_squid %}
+        - &squid-ca-volume
+          name: squid-ca
+          secret:
+            secretName: squid-ca-cert
+            optional: true
+            items:
+              - key: squid-ca.pem
+                path: squid-ca.pem
+        - &ca-bundle-volume
+          name: ca-bundle
+          emptyDir: {}
+{% endif %}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -149,6 +197,27 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - &recipe-volume
+          name: pd-recipe
+          configMap:
+            name: "{{ recipe_configmap }}"
+            items:
+              - key: case.yaml
+                path: {{ config_file_path.split("/")[-1] | tojson }}
+              - key: external_dp_config.py
+                path: external_dp/external_dp_config.py
+              - key: runtime.py
+                path: external_dp/runtime.py
+              - key: run.sh
+                path: run.sh
+              - key: download_archive.sh
+                path: download_archive.sh
+              - key: bisect_args.sh
+                path: bisect_args.sh
+              - key: collect_download.py
+                path: collect_download.py
+{% endif %}
     workerTemplate:
       metadata:
         labels:
@@ -173,16 +242,26 @@ spec:
             imagePullPolicy: Always
             image: {{ image | default("swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend:nightly-a3") }}
             env:
+{% if use_squid %}
+              - *squid-enabled
+              - *squid-no-proxy
+{% endif %}
               - name: CONFIG_YAML_PATH
-                value: {{ config_file_path | default("DeepSeek-V3.yaml") }}
+                value: {{ config_file_path | default("GLM5_3-W8A8-A3-dual-nodes.yaml") }}
               - name: CONFIG_BASE_PATH
                 value: "{{ config_base_path | default("") }}"
+{% if tests | default('') %}
+              - name: MULTI_NODE_TEST_PATH
+                value: {{ tests | tojson }}
+{% endif %}
               - name: TEST_FREQUENCY
                 value: "{{ test_frequency | default("nightly") }}"
               - name: LOG_PREFIX
                 value: {{ log_prefix | default("/root/.cache/ascend-logs") }}
               - name: DOWNLOAD_SPEC
                 value: {{ download_spec | default("") | tojson }}
+              - name: DEFAULT_DOWNLOAD_PATHS
+                value: {{ default_download_paths | default("[]") | tojson }}
               - name: ASCEND_PROFILE_ROOT
                 value: {{ (log_prefix ~ "/profile_artifact") | tojson }}
 {% for name, value in profile_env.items() %}
@@ -231,7 +310,7 @@ spec:
               - sh
               - -c
               - |
-                bash /root/.cache/tests/run.sh \
+                bash "{{ script_dir | default('/root/.cache/tests') }}/run.sh" \
                   "{{ soc_version | default("") }}" \
                   "{{ max_good_age_days | default("3") }}"
 {% set soc = soc_version | default("a3") | lower %}
@@ -257,13 +336,25 @@ spec:
                 cpu: 125
 {% endif %}
             volumeMounts:
+{% if use_squid %}
+              - *squid-ca-mount
+              - *ca-bundle-mount
+{% endif %}
               - mountPath: /root/.cache
                 name: shared-volume
+{% if recipe_configmap | default("") %}
+              - *recipe-scripts-mount
+              - *recipe-config-mount
+{% endif %}
               - mountPath: /usr/local/Ascend/driver
                 name: ascend-driver
               - mountPath: /dev/shm
                 name: dshm
         volumes:
+{% if use_squid %}
+        - *squid-ca-volume
+        - *ca-bundle-volume
+{% endif %}
         - name: dshm
           emptyDir:
             medium: Memory
@@ -281,6 +372,9 @@ spec:
         - name: ascend-driver
           hostPath:
             path: /usr/local/Ascend/driver
+{% if recipe_configmap | default("") %}
+        - *recipe-volume
+{% endif %}
 ---
 apiVersion: v1
 kind: Service

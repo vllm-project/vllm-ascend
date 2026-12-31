@@ -3,13 +3,17 @@
 import unittest
 from contextlib import contextmanager
 from dataclasses import fields
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+from vllm.config import AttentionConfig, CacheConfig, ParallelConfig, SchedulerConfig, set_current_vllm_config
+from vllm.v1.attention.backends.mla.prefill.cpu_sdpa import CPUSDPAMLAPrefillBackend
 
+from tests.ut.attention.utils import BatchSpec, create_common_attn_metadata
+from tests.ut.kvpp_utils import layer_name, make_attention_cache_case
 from vllm_ascend.attention import mla_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel import mla_cp
@@ -29,6 +33,12 @@ from vllm_ascend.attention.mla_v1 import (
     DecodeMLAPreprocessResult,
 )
 from vllm_ascend.ops.linear import AscendDCPGroupColumnParallelLinear
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.36.0"):
+    from vllm.v1.worker import cp_utils  # type: ignore[import-not-found]
+else:
+    from vllm.v1.worker.gpu import cp_utils
 
 
 def test_mla_dcp_extends_v1_backend() -> None:
@@ -63,82 +73,104 @@ def test_mla_dcp_passes_runner_v2_cp_compatibility(dcp_size) -> None:
         ),
         speculative_config=None,
     )
-    with patch(
-        "vllm.v1.worker.cp_utils.get_layers_from_vllm_config",
+    with patch.object(
+        cp_utils,
+        "get_layers_from_vllm_config",
         return_value={"attention": SimpleNamespace(impl=impl)},
     ):
-        check_attention_cp_compatibility(config)
+        cp_utils.check_attention_cp_compatibility(config)
 
 
-@pytest.mark.parametrize("num_decodes", [1, 2], ids=["v1-padding", "v2-empty-row"])
-def test_mla_dcp_consumes_local_lengths_and_only_partitions_history(num_decodes) -> None:
-    lengths = torch.tensor([20, 0][:num_decodes], dtype=torch.int32)
-    decode = AscendMLADCPDecodeMetadata(
-        input_positions=torch.arange(4 * num_decodes),
-        block_table=torch.ones((num_decodes, 2), dtype=torch.int32),
-        seq_lens=lengths,
-        max_seq_lens=20,
-        seq_lens_list=lengths.tolist(),
-        actual_seq_lengths_q=[4, 8],
+def _decode_builder(size, rank, interleave):
+    config, specs, layers = make_attention_cache_case(packed=False)
+    name = layer_name(9)
+    layer = layers[name]
+    config.compilation_config.static_forward_context = {name: layer}
+    config.parallel_config = ParallelConfig(
+        tensor_parallel_size=size, decode_context_parallel_size=size, cp_kv_cache_interleave_size=interleave
     )
-    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
-    builder.num_decodes = num_decodes
-    builder.dcp_size = 2
-    builder.dcp_rank = 0
-    builder.cp_local_block_size = 4
-    builder.seq_lens = lengths
-    builder.query_lens = torch.tensor([4, 4], dtype=torch.int32)
-    # A sentinel distinct from recomputing total lengths proves producer ownership.
-    common = SimpleNamespace(dcp_local_seq_lens_cpu=torch.tensor([11, 0], dtype=torch.int32))
+    config.scheduler_config = SchedulerConfig.default_factory(
+        max_model_len=128, enable_chunked_prefill=True, max_num_seqs=32, max_num_batched_tokens=256
+    )
+    config.cache_config = CacheConfig(block_size=specs[name].block_size)
+    config.attention_config = AttentionConfig()
+    config.model_config.max_model_len = 128
+    config.model_config.dtype = torch.bfloat16
+    config.model_config.hf_text_config = SimpleNamespace(qk_rope_head_dim=4)
+    layer.kv_cache_dtype = config.cache_config.cache_dtype
+    layer.q_lora_rank = None
+    layer.qk_nope_head_dim = layer.v_head_dim = 8
+    layer.impl = SimpleNamespace(num_heads=1, use_mla_rope=False, use_flashmla=False, use_quant_flashmla=False)
+    layer.prefill_backend = CPUSDPAMLAPrefillBackend(1, 1.0, 8, 8, 4, 8, config)
+    group = SimpleNamespace(world_size=size, rank_in_group=rank)
     with (
-        patch.object(AscendMLAMetadataBuilder, "build_decode_metadata", return_value=decode),
-        patch.object(mla_cp, "get_dcp_local_seq_lens", wraps=mla_cp.get_dcp_local_seq_lens) as partition,
+        set_current_vllm_config(config),
+        patch("vllm_ascend.attention.context_parallel.common_cp.get_dcp_group", return_value=group),
     ):
-        result = builder.build_decode_metadata(0, common)
-    partition.assert_called_once()
-    assert partition.call_args.args[0].tolist() == [16, 0][:num_decodes]
-    assert result is decode
-    assert result.cp_seq_len == [11, 0][:num_decodes]
-    assert result.cp_history_seq_len == [8, 0]
-    assert result.actual_seq_lengths_q == [4, 8]
-    assert result.dcp_mtp_attn_mask is None
+        return AscendMlaDCPMetadataBuilder(specs[name], [name], config, torch.device("cpu"))
 
 
-@pytest.mark.parametrize("num_prefills,dcp_size", [(1, 2), (31, 8)])
-def test_mla_dcp_v2_mixed_batch_survives_base_decode_length_slice(num_prefills, dcp_size) -> None:
-    builder = AscendMlaDCPMetadataBuilder.__new__(AscendMlaDCPMetadataBuilder)
-    builder.num_decodes = 1
-    builder.num_decode_tokens = 1
-    builder.num_actual_tokens = 1 + 5 * num_prefills
-    builder.dcp_size = dcp_size
-    builder.dcp_rank = 0
-    builder.cp_local_block_size = 1
-    builder.seq_lens = torch.tensor([11] + [18] * num_prefills, dtype=torch.int32)
-    builder.query_lens = torch.tensor([1] + [5] * num_prefills, dtype=torch.int32)
-    builder.block_table = torch.ones((1 + num_prefills, 2), dtype=torch.int32)
-    builder.graph_pad_size = -1
-    builder.use_mla_rope = False
-    builder.attn_mask_builder = Mock()
-    builder.nope_zero_rope_cache = None
-    common = SimpleNamespace(
-        num_reqs=1 + num_prefills,
-        dcp_local_seq_lens_cpu=torch.tensor(
-            [(length + dcp_size - 1) // dcp_size for length in [11] + [18] * num_prefills],
-            dtype=torch.int32,
-        ),
-        query_start_loc_cpu=torch.cat([torch.zeros(1, dtype=torch.int32), builder.query_lens.cumsum(0)]),
-        positions=torch.arange(builder.num_actual_tokens),
-    )
+class TestMLADecodeLengths(unittest.TestCase):
+    def test_padded_query_rows_have_no_history(self):
+        # V1 adds a graph row to query ends. V2 may already have an empty KV row.
+        for lengths in ([20], [20, 0]):
+            with self.subTest(lengths=lengths):
+                seq = torch.tensor(lengths, dtype=torch.int32)
+                decode = AscendMLADCPDecodeMetadata(
+                    input_positions=torch.arange(4 * len(lengths)),
+                    block_table=torch.ones((len(lengths), 2), dtype=torch.int32),
+                    seq_lens=seq,
+                    max_seq_lens=20,
+                    seq_lens_list=lengths,
+                    actual_seq_lengths_q=[4, 8],
+                )
+                local = torch.tensor([11, 0][: len(lengths)], dtype=torch.int32)
+                decode.update_dcp_seq_lens_cpu(
+                    seq, local, torch.full_like(seq, 4), dcp_size=2, dcp_rank=0, cp_kv_cache_interleave_size=4
+                )
+                self.assertEqual(decode.cp_seq_len, [11, 0][: len(lengths)])
+                self.assertEqual(decode.cp_history_seq_len, [8, 0])
+                self.assertEqual(decode.actual_seq_lengths_q, [4, 8])
+                self.assertIsNone(decode.dcp_mtp_attn_mask)
 
-    # Exercise the real base builder, which slices seq_lens to decodes but
-    # deliberately retains the complete mixed-batch query_lens tensor.
-    result = builder.build_decode_metadata(0, common)
-
-    assert result.cp_seq_len == [(11 + dcp_size - 1) // dcp_size]
-    assert result.cp_history_seq_len == [(10 + dcp_size - 1) // dcp_size]
-    assert result.actual_seq_lengths_q == [1]
-    assert builder.seq_lens.tolist() == [11]
-    assert builder.query_lens.tolist() == [1] + [5] * num_prefills
+    def test_decode_uses_producer_lengths_or_partitions_global_history(self):
+        # A producer can supply a length different from the naive partition.
+        for size, rank, interleave, seq, queries, supplied, expected, history in (
+            (2, 0, 4, [20, 28], [4, 8], [12, 16], [12], [8]),
+            (2, 1, 4, [20, 28], [4, 8], [8, 12], [8], [8]),
+            (2, 0, 4, [20, 28], [4, 8], [11, 16], [11], [8]),
+            (2, 0, 4, [20, 0], [4, 4], None, [12, 0], [8, 0]),
+            (2, 1, 4, [20, 0], [4, 4], None, [8, 0], [8, 0]),
+            (2, 0, 1, [11, 18], [1, 5], [6, 9], [6], [5]),
+            (8, 0, 1, [11] + [18] * 31, [1] + [5] * 31, [2] + [3] * 31, [2], [2]),
+        ):
+            with self.subTest(size=size, rank=rank, supplied=supplied):
+                builder = _decode_builder(size, rank, interleave)
+                common = create_common_attn_metadata(BatchSpec(seq, queries), 2, torch.device("cpu"))
+                if supplied is not None:
+                    common.dcp_local_seq_lens_cpu = torch.tensor(supplied, dtype=torch.int32)
+                builder.num_decodes = len(expected)
+                builder.num_decode_tokens = sum(queries[: len(expected)])
+                builder.num_actual_tokens = sum(queries)
+                builder.seq_lens = common.seq_lens
+                builder.query_lens = common.query_start_loc_cpu.diff()
+                builder.block_table = common.block_table_tensor
+                builder.graph_pad_size = -1
+                # A reused MTP mask must be detached without overwriting its storage.
+                mask = torch.zeros((size, 8, 32), dtype=torch.bool)
+                builder.decode_metadata_cls = partial(AscendMLADCPDecodeMetadata, dcp_mtp_attn_mask=mask)
+                result = builder.build_decode_metadata(0, common)
+                self.assertFalse(mask.any())
+                self.assertEqual(result.cp_seq_len, expected)
+                self.assertEqual(result.cp_history_seq_len, history)
+                self.assertEqual(
+                    result.actual_seq_lengths_q, common.query_start_loc_cpu[1 : len(expected) + 1].tolist()
+                )
+                self.assertIsNone(result.dcp_mtp_attn_mask)
+                self.assertEqual(result.seq_lens.tolist(), seq[: len(expected)])
+                self.assertEqual(builder.query_lens.tolist(), queries)
+                if supplied is not None:
+                    self.assertEqual(common.dcp_local_seq_lens_cpu.tolist(), supplied)
 
 
 def test_mla_dcp_reorg_decode_query_gathers_fused_query() -> None:
@@ -436,22 +468,19 @@ def fia_v2_boundary(monkeypatch):
 
 @pytest.fixture
 def mla_fia_graph(monkeypatch):
-    num_tokens = 2
-    graph = SimpleNamespace(
-        events={num_tokens: []},
-        handles={num_tokens: []},
-        attn_params={num_tokens: []},
-        workspaces={num_tokens: None},
-    )
-    monkeypatch.setattr(mla_cp, "get_graph_params", lambda: graph)
-    monkeypatch.setattr(
-        mla_cp, "update_graph_params_workspaces", lambda count, workspace: graph.workspaces.update({count: workspace})
-    )
-    monkeypatch.setattr(mla_cp, "weak_ref_tensors", lambda tensor: tensor)
-    monkeypatch.setattr(mla_cp.torch_npu.npu, "current_stream", Mock())
-    monkeypatch.setattr(torch.npu, "ExternalEvent", Mock())
-    monkeypatch.setattr(torch.npu, "graph_task_group_begin", Mock())
-    monkeypatch.setattr(torch.npu, "graph_task_group_end", Mock(return_value="fia-v2-handle"))
+    graph = SimpleNamespace(resources={}, tasks=[])
+
+    def get_resource(key, factory):
+        if key not in graph.resources:
+            graph.resources[key] = factory()
+        return graph.resources[key]
+
+    def register(operation, kwargs, provider):
+        graph.tasks.append((kwargs, provider))
+        operation(**kwargs)
+
+    monkeypatch.setattr(mla_cp, "get_capture_resource", get_resource)
+    monkeypatch.setattr(mla_cp, "register_task", register)
     return graph
 
 
@@ -476,6 +505,7 @@ def _assert_cache_view_preserved(actual, original):
 @pytest.mark.parametrize("layout", ["BNSD", "BSND"])
 def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boundary, mla_fia_graph, capturing, layout):
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.layer_name = "model.layers.0.self_attn.attn"
     impl.num_heads = 2
     impl.num_kv_heads = 1
     impl.kv_lora_rank = 4
@@ -539,13 +569,13 @@ def test_mla_dcp_fia_v2_preserves_strided_cache_and_lse(monkeypatch, fia_v2_boun
         assert call.block_size == 2
     call = fia_v2_boundary.calls[0]
     if capturing:
-        assert call.workspace is mla_fia_graph.workspaces[2]
+        assert call.workspace is next(iter(mla_fia_graph.resources.values()))
         assert call.out is not None
-        assert len(mla_fia_graph.attn_params[2]) == 1
-        assert mla_fia_graph.handles[2] == ["fia-v2-handle"]
+        assert len(mla_fia_graph.tasks) == 1
+        assert mla_fia_graph.tasks[0][1].layer_name == (impl.layer_name, CPKVScope.FULL)
     else:
         assert call.out is None
-        assert not mla_fia_graph.attn_params[2]
+        assert not mla_fia_graph.tasks
 
 
 @pytest.mark.parametrize("capturing", [False, True], ids=["eager", "capture"])
@@ -560,7 +590,6 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
         "_EXTRA_CTX",
         SimpleNamespace(capturing=capturing, is_draft_model=False, is_draft_model_prefill=False),
     )
-    mla_fia_graph.workspaces[2] = torch.empty(128, dtype=torch.uint8)
     q_nope, q_pe = torch.randn(2, 2, 4), torch.randn(2, 2, 2)
     if scope is CPKVScope.HISTORY:
         nope, rope = _make_page_strided_mla_cache()
@@ -603,16 +632,14 @@ def test_mla_dcp_split_fia_v2_returns_lse(monkeypatch, fia_v2_boundary, mla_fia_
         _assert_cache_view_preserved(call.key, nope)
         _assert_cache_view_preserved(call.key_rope, rope)
     if capturing:
-        assert call.workspace is mla_fia_graph.workspaces[2]
-        params = mla_fia_graph.attn_params[2][0]
-        assert params.attention_kind is scope
-        assert params.layer_name == impl.layer_name
-        assert params.attention_params[1] is key
-        assert params.attention_params[3] is key_rope
-        assert mla_fia_graph.handles[2] == ["fia-v2-handle"]
+        assert call.workspace is next(iter(mla_fia_graph.resources.values()))
+        params, provider = mla_fia_graph.tasks[0]
+        assert provider.layer_name == (impl.layer_name, scope)
+        assert params["key"] is key
+        assert params["key_rope"] is key_rope
     else:
         assert call.out is None
-        assert not mla_fia_graph.attn_params[2]
+        assert not mla_fia_graph.tasks
 
 
 @pytest.mark.parametrize(
@@ -639,26 +666,17 @@ def test_mla_split_selection_matches_shared_policy(use_spec_decode, is_draft, is
         assert impl._decode_requires_current_kv(metadata) is expected
 
 
+# PCP ranks are a subset of the physical DCP group.
 @pytest.mark.parametrize(
-    "dcp_size,dcp_rank,workspace_sizes,cached_size",
-    [
-        (1, 0, None, None),
-        (2, 0, None, None),
-        (2, 1, None, None),
-        (16, 15, None, None),
-        (2, 1, (64, 128), None),
-        (2, 1, (128, 64), None),
-        (2, 1, (64, 128), 256),
-    ],
+    "dcp_size,dcp_rank,pcp_size",
+    [(1, 0, 1), (2, 0, 1), (2, 1, 1), (16, 15, 1), (2, 0, 2), (2, 1, 2), (16, 15, 2)],
 )
-@pytest.mark.parametrize("pcp_size", [1, 2])
 @pytest.mark.parametrize("history_dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_split_decode_packs_on_main_overlapping_current_attention(
-    dcp_size, dcp_rank, workspace_sizes, cached_size, history_dtype, pcp_size
-):
+def test_split_decode_packs_on_main_overlapping_current_attention(dcp_size, dcp_rank, history_dtype, pcp_size):
     import vllm_ascend.attention.context_parallel.mla_cp as mla_cp
 
     impl = AscendMlaDCPImpl.__new__(AscendMlaDCPImpl)
+    impl.use_quant_flashmla = False
     impl.scale = 0.5
     impl.speculative_config = None
     impl.num_heads = 2
@@ -669,8 +687,6 @@ def test_split_decode_packs_on_main_overlapping_current_attention(
     impl.dcp_rank = dcp_rank
     impl.dcp_device_group = object()
     impl.dcp_group = SimpleNamespace(unique_name="dcp-test")
-    if pcp_size > dcp_size:
-        pytest.skip("PCP ranks belong to the physical DCP group")
     tp_size = dcp_size // pcp_size
     tp_rank = dcp_rank % tp_size
     impl.pcp_group = SimpleNamespace(world_size=pcp_size, unique_name="pcp-test")
@@ -727,15 +743,7 @@ def test_split_decode_packs_on_main_overlapping_current_attention(
         yield
         active[0] = "main"
 
-    graph_params = SimpleNamespace(workspaces={2: torch.empty(cached_size, dtype=torch.uint8) if cached_size else None})
-    workspace_query = Mock(
-        side_effect=[torch.empty(n, dtype=torch.uint8) for n in workspace_sizes] if workspace_sizes else []
-    )
-
     def attention(q, q_rope, k, k_rope, **kwargs):
-        if workspace_sizes is not None:
-            assert set(graph_params.workspaces) == {2}
-            assert graph_params.workspaces[2].numel() == (cached_size or max(workspace_sizes))
         expected_stream = "main" if kwargs["attention_kind"] == CPKVScope.HISTORY else "attn"
         assert active[0] == expected_stream
         events.append(kwargs["attention_kind"])
@@ -796,11 +804,7 @@ def test_split_decode_packs_on_main_overlapping_current_attention(
         patch.object(
             mla_cp,
             "_EXTRA_CTX",
-            SimpleNamespace(capturing=workspace_sizes is not None, is_draft_model=False, is_draft_model_prefill=False),
-        ),
-        patch.object(mla_cp, "get_graph_params", return_value=graph_params),
-        patch.object(
-            mla_cp.torch_npu, "_npu_fused_infer_attention_score_v2_get_max_workspace", workspace_query, create=True
+            SimpleNamespace(capturing=False, is_draft_model=False, is_draft_model_prefill=False),
         ),
         patch.object(mla_cp, "cp_decode_comm_stream", return_value=attn),
         patch.object(torch.npu, "current_stream", return_value=main),
@@ -826,15 +830,6 @@ def test_split_decode_packs_on_main_overlapping_current_attention(
             metadata,
         )
     torch.testing.assert_close(actual, expected)
-    assert workspace_query.call_count == (2 if workspace_sizes is not None and cached_size is None else 0)
-    for index, call in enumerate(workspace_query.call_args_list):
-        kwargs = call.kwargs
-        assert kwargs["return_softmax_lse"] is True
-        assert kwargs["num_query_heads"] == (query_head_count if index == 0 else impl.num_heads)
-        assert kwargs["softmax_scale"] == impl.scale
-        assert kwargs["actual_seq_qlen"] == [2]
-        assert kwargs["actual_seq_kvlen"] == [2]
-        assert {"softmax_lse_flag", "num_heads", "scale", "antiquant_mode", "antiquant_scale"}.isdisjoint(kwargs)
     history_update.assert_called_once()
     update.assert_called_once()
     assert record_stream.call_count == 7
@@ -870,7 +865,7 @@ class TestMLADCPQReplication(unittest.TestCase):
         impl.v_head_dim = 3
         impl.num_kv_heads = 1
         impl.enable_mlapo = impl.fa_quant_layer = False
-        impl.use_mla_rope = impl.enable_kv_nz = False
+        impl.use_mla_rope = False
         return impl
 
     def test_direct_and_low_rank_preprocess_projects_prefill_and_decode_separately(self):

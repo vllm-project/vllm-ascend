@@ -1,0 +1,4 @@
+pr: 24894
+entries:
+  - category: bugfix
+    text: Decode can reuse a hybrid model's local attention prefix when Mooncake supplies the missing recurrent state and AscendStore lookup is disabled.

@@ -298,11 +298,13 @@ def test_unregister_memory_region_releases_registered_tensor_owners():
     backend.registered_weight_blocks = [(tensor.data_ptr(), tensor.numel() * tensor.element_size())]
     backend.registered_memory_addresses = [tensor.data_ptr()]
     backend._registered_transferable_tensors = [("weight", tensor)]
+    backend.excluded_weight_blocks = [(tensor.data_ptr(), 8)]
 
     assert backend.unregister_memory_region()
     assert backend._registered_transferable_tensors is None
     assert backend.weight_manifest is None
     assert backend.registered_weight_blocks == []
+    assert backend.excluded_weight_blocks == []
 
 
 def test_unregister_memory_region_failure_preserves_state_for_retry():
@@ -1082,10 +1084,9 @@ def test_unregister_requires_error_code_to_interpret_not_found():
 
 
 def test_can_reuse_shared_weights_requires_every_weight_to_be_shared(tensor_runtime, monkeypatch):
-    layout = tensor_runtime.tensor_layout
     transfer = tensor_runtime.transfer_backend
-    monkeypatch.setattr(layout, "is_tensor_on_transfer_device", lambda tensor: True)
-    monkeypatch.setattr(layout, "is_transferable_tensor", lambda tensor: True)
+    monkeypatch.setattr(tensor_runtime.weight_state, "is_tensor_on_transfer_device", lambda tensor: True)
+    monkeypatch.setattr(tensor_runtime.weight_state, "is_transferable_tensor", lambda tensor: True)
     monkeypatch.setattr(transfer, "find_non_npu_state_tensors", lambda model: [])
 
     storage = torch.arange(8, dtype=torch.float32)

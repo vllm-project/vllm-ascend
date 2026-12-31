@@ -7,7 +7,16 @@ from vllm.distributed import get_dcp_group, get_pcp_group, get_tp_group
 from vllm.logger import logger
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
-from vllm_ascend.utils import enable_sfa, model_uses_kpool_indexer
+from vllm_ascend.utils import enable_sfa, vllm_version_is
+
+if not vllm_version_is("0.36.0"):
+    from vllm.config import ParallelGroup
+
+
+def get_cp_max_num_reqs(vllm_config: Any) -> int:
+    """Include PCP's two prefill segments and one graph-padding request."""
+    segments = 2 if vllm_config.parallel_config.prefill_context_parallel_size > 1 else 1
+    return vllm_config.scheduler_config.max_num_seqs * segments + 1
 
 
 def use_dcp_q_replicate(vllm_config) -> bool:
@@ -18,32 +27,27 @@ def use_dcp_q_replicate(vllm_config) -> bool:
         if envs.is_set("VLLM_DCP_Q_REPLICATE")
         else bool(getattr(parallel, "dcp_q_replicate", False))
     )
-    if not requested or parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
+    if parallel.decode_context_parallel_size <= 1 or parallel.prefill_context_parallel_size > 1:
         return False
+
+    unsupported = None
     if enable_sfa(vllm_config):
-        logger.warning_once("Ascend dcp_q_replicate is not supported for SFA; disabling Q replication.")
-        return False
-    # LoRA wrappers do not implement the replicated-Q projection layout.
-    if vllm_config.lora_config is not None:
-        logger.warning_once("Ascend dcp_q_replicate is not supported for LoRA adapters; disabling Q replication.")
-        return False
-    return True
+        unsupported = "SFA"
+    elif vllm_config.lora_config is not None:
+        unsupported = "LoRA adapters"
 
+    if not vllm_version_is("0.36.0"):
+        q_tp = parallel.tensor_parallel_group_sizes.get(ParallelGroup.Q_PROJ)
+        if q_tp is not None:
+            requested = q_tp < parallel.tensor_parallel_size
+            if requested:
+                # Resolving the configured group records its consumer for model-load validation.
+                get_tp_group(ParallelGroup.Q_PROJ)
 
-def is_pcp_decode_sharding_enabled(vllm_config) -> bool:
-    """Shard PCP decode requests, including speculative target verification.
-
-    The decision uses declared vLLM fields so cloning a draft
-    ``ParallelConfig`` with ``replace()`` remains supported. KPool models
-    keep replicated decodes so every PCP rank advances its head-sharded
-    Mamba state in the same request order.
-    """
-    if model_uses_kpool_indexer(getattr(vllm_config, "model_config", None)):
-        # TODO: Adapt PCP decode request sharding for GLM-5.3-Flash, including
-        # recurrent-state ownership and request ordering across PCP ranks.
+    if requested and unsupported is not None:
+        logger.warning_once("Ascend dcp_q_replicate is not supported for %s; disabling Q replication.", unsupported)
         return False
-    parallel_config = vllm_config.parallel_config
-    return parallel_config.prefill_context_parallel_size > 1 and parallel_config.decode_context_parallel_size == 1
+    return requested
 
 
 def get_pcp_num_replicated_tokens(num_decode_tokens: int, is_decode_sharded: bool) -> int:
@@ -70,7 +74,7 @@ def use_history_current_split_decode(
     is_draft_model_prefill: bool = False,
     use_spec_decode: bool = False,
 ) -> bool:
-    """Choose one split policy for MLA and GQA decode attention."""
+    """Choose the history/current split policy for MLA decode attention."""
     if not attn_metadata.causal or attn_metadata.decode is None:
         return False
     # Preserve the task layout of speculative target and draft-prefill graphs.
@@ -176,7 +180,7 @@ class DCPImplMixin:
         head_end = head_start + num_heads
         return tuple(query[:, head_start:head_end].contiguous() for query in queries)
 
-    def _merge_dcp_attention_output(self, attn_output, softmax_lse, *, defer_combine=False):
+    def _merge_dcp_attention_output(self, attn_output, softmax_lse, *, defer_combine=False, output_mask=None):
         pcp_group = getattr(self, "pcp_group", None)
         if pcp_group is not None and pcp_group.world_size > 1:
             # Match SFA: TP exchanges distinct head shards, then PCP gathers
@@ -190,6 +194,7 @@ class DCPImplMixin:
                 self.tp_group.unique_name,
                 pcp_group.unique_name,
                 defer_combine=defer_combine,
+                **({"output_mask": output_mask} if output_mask is not None else {}),
             )
         return torch.ops.vllm.dcp_a2a_fused(
             attn_output,
@@ -198,4 +203,5 @@ class DCPImplMixin:
             1,
             self.dcp_group.unique_name if self.dcp_size > 1 else "",
             defer_combine=defer_combine,
+            **({"output_mask": output_mask} if output_mask is not None else {}),
         )

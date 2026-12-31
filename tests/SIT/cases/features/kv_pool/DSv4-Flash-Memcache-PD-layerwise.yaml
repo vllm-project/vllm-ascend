@@ -33,6 +33,7 @@ config:
 
 kv_pool:
   type: memcache
+  standalone_dram_size: "16GB"  # 16 workers x 1GB per node
   meta_service_port: 5000
   config_store_port: 6000
   config:
@@ -203,7 +204,7 @@ benchmarks:
     temperature: 1.0
     top_p: 1.0
     thinking: "true"
-    max_out_len: 65536
+    max_out_len: 81920
     batch_size: 32
     baseline: 90
     threshold: 10

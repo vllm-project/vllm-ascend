@@ -3,6 +3,8 @@
 
 """Test packaged operator dispatcher contracts without the DSL compiler."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -108,3 +110,65 @@ def test_attention_meta_outputs(return_lse):
     assert lse.shape == ((1, 7, 64) if return_lse else (0,))
     assert lse.dtype == torch.float32
     assert output.device.type == lse.device.type == "meta"
+
+
+@pytest.mark.parametrize(("quant_mode", "expected_quant_mode"), [(1, 4), (2, 2)])
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_attention_dispatches_to_cann(monkeypatch, return_lse, quant_mode, expected_quant_mode):
+    calls = Mock()
+    output = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
+    lse = torch.empty((1, 7, 64) if return_lse else (0,), dtype=torch.float32, device="meta")
+    calls.return_value = (output, lse)
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_op", lambda: calls)
+
+    q = torch.empty((7, 64, 512), dtype=torch.bfloat16, device="meta")
+    kv = torch.empty((3, 128, 1, 544), dtype=torch.uint8, device="meta")
+
+    out, out_lse = ops._mixed_quant_sparse_flash_mla_impl(
+        q,
+        ori_kv=kv,
+        quant_mode=quant_mode,
+        return_softmax_lse=return_lse,
+    )
+
+    args, kwargs = calls.call_args
+    assert args[0] is q
+    assert args[1] == expected_quant_mode
+    assert kwargs["ori_kv"] is kv
+    assert kwargs["rope_head_dim"] == 64
+    assert kwargs["layout_q"] == "TND"
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert kwargs["return_softmax_lse"] is return_lse
+    assert out is output
+    assert out_lse is lse
+
+
+def test_metadata_dispatches_to_cann(monkeypatch):
+    calls = Mock()
+    calls.return_value = torch.empty((1024,), dtype=torch.int32, device="meta")
+    monkeypatch.setattr(ops, "_get_cann_mqsmla_metadata_op", lambda: calls)
+
+    ori = torch.empty((7, 1), dtype=torch.int32, device="meta")
+    cmp = torch.empty((7, 1), dtype=torch.int32, device="meta")
+    out = ops._mixed_quant_sparse_flash_mla_metadata_impl(
+        ori,
+        cmp,
+        num_heads_q=64,
+        num_heads_kv=1,
+        head_dim=512,
+        quant_mode=1,
+        batch_size=4,
+        ori_topk=512,
+        cmp_topk=2048,
+    )
+
+    args, kwargs = calls.call_args
+    assert args == (64, 1, 512, 1)
+    assert kwargs["ori_topk_length"] is ori
+    assert kwargs["cmp_topk_length"] is cmp
+    assert kwargs["batch_size"] == 4
+    assert kwargs["ori_topk"] == 512
+    assert kwargs["cmp_topk"] == 2048
+    assert kwargs["layout_q"] == "TND"
+    assert kwargs["layout_kv"] == "PA_BBND"
+    assert out.shape == (1024,)

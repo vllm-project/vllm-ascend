@@ -25,7 +25,7 @@ The scheduler is implemented by extending the **waiting queue** with **dynamic p
 The scheduler identifies which job a request belongs to via a `#job_name[${JOB_NAME}]#` tag embedded in the request ID. For example:
 
 ```python
-request_id = "req_001#job_name[my_batch_job]#"
+request_id = "#job_name[my_batch_job]#req_001"
 ```
 
 Requests without a job name tag are grouped under the `__default__` job.
@@ -63,10 +63,9 @@ python -m vllm.entrypoints.openai.run_batch \
 
 ### Request ID Format
 
-To take advantage of job-aware scheduling, embed the `#job_name[...]#` tag into the request ID inside your batch input file:
+To take advantage of job-aware scheduling, embed the `#job_name[...]#` tag into the request ID inside your batch input file. The example of input.jsonl is as follows:
 
 ```jsonl
-# In your batch input file (e.g., input.jsonl):
 {"custom_id": "#job_name[job_A]#req_001", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_A]#req_001", "messages": [{"role": "user", "content": "Hello"}], "n": 1}}
 {"custom_id": "#job_name[job_A]#req_002", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_A]#req_002", "messages": [{"role": "user", "content": "What is AI?"}], "n": 1}}
 {"custom_id": "#job_name[job_B]#req_003", "method": "POST", "url": "/v1/chat/completions", "body": {"request_id": "#job_name[job_B]#req_003", "messages": [{"role": "user", "content": "Explain quantum computing"}], "n": 1}}
@@ -76,7 +75,7 @@ Requests without a job name tag will be grouped under the default job and still 
 
 ## Configuration Parameters
 
-All parameters are nested under `batch_job_sched_config` in the `additional_config: {"scheduler_config":: {}}`.
+All parameters are nested under `batch_job_sched_config` in the `additional_config: {"scheduler_config": {}}`.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -129,6 +128,7 @@ python -m vllm.entrypoints.openai.run_batch \
 ```python
 from vllm import LLM
 
+#Initialize the LLM for the offline batch scenario and enable batch-job-aware scheduling. Once initialization succeeds, batch requests can be submitted.
 llm = LLM(
     model="/path/to/model",
     max_model_len=4096,

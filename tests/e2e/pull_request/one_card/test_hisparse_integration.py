@@ -6,6 +6,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
+from vllm_ascend.hisparse.backend import AscendHiSparseBackend
 from vllm_ascend.hisparse.cache_ops import (
     HiSparseNPUOps,
     ResolverWorkspace,
@@ -13,9 +14,7 @@ from vllm_ascend.hisparse.cache_ops import (
     scatter_packed_kv,
 )
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
-
-pytest.importorskip("vllm.v1.hisparse.backend")
-from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -26,6 +25,65 @@ def _require_mapped_host_device():
     # Focused -k selections must load their native dependency independently;
     # they cannot rely on the private-Host-pool test running first.
     AscendHiSparseBackend().check_available()
+
+
+def test_urma_triton_descriptors_replay_across_batch_boundary():
+    from vllm_ascend.hisparse.urma_copy import UrmaDescriptorFrame, allocate_descriptor_bank
+    from vllm_ascend.ops.triton.hisparse import build_urma_descriptors
+
+    # Synthetic addresses only. No transfer or MemFabric connection is required.
+    rows, topk, width, page = 33, 2048, 656, 128
+    zero = 0x70000000000
+    bindings = [(None, (i + 1) << 36, (i + 4) << 36, zero) for i in range(3)]
+    layouts = [(8, 256, width, page, page * width + 64 * i) for i in range(3)]
+    bank = allocate_descriptor_bank("npu", 64 * topk)
+    src = torch.zeros((rows, topk), dtype=torch.int32, device="npu")
+    dst = torch.zeros_like(src)
+    counts = torch.zeros(rows, dtype=torch.int32, device="npu")
+    graph = torch.npu.NPUGraph()
+    torch.npu.synchronize()
+    try:
+        with torch.npu.graph(graph):
+            build_urma_descriptors(src, dst, counts, bank, bindings, layouts)
+
+        # Replay across exact 65535 / 65536 / 65537 / 1 / 0 totals on the same captured graph.
+        src[0, 0], src[0, 1] = 8, -1
+        dst[-1, 0] = 129
+        replay_cases = [
+            # (row0..row31 counts, row32 count, expected batches, check_slot, last_src)
+            (topk, 0, [65535, 0], 65534, 2),  # row31 adjusted to topk - 1 below
+            (topk, 0, [65536, 0], 65535, 4),
+            (topk + 1, 1, [65536, 1], 65536, 3),
+            (-1, 1, [1, 0], 0, 5),
+            (0, 0, [0, 0], None, 6),
+        ]
+        for idx_case, (prefix_count, last_count, used, check_slot, last_src) in enumerate(replay_cases):
+            counts.fill_(prefix_count)
+            if idx_case == 0:
+                counts[31] = topk - 1
+                src[31, topk - 2] = last_src
+                dst[31, topk - 2] = 129
+            elif idx_case == 1:
+                src[31, topk - 1] = last_src
+                dst[31, topk - 1] = 129
+            counts[-1] = last_count
+            src[-1, 0] = last_src
+            graph.replay()
+            torch.npu.synchronize()
+            for packet, (_, host, hot, _), layout in zip(bank.cpu(), bindings, layouts, strict=True):
+                frame = UrmaDescriptorFrame(packet, rows * topk)
+                sources, targets, sizes, batches = frame.columns(frame.npu)
+                assert batches.tolist() == used
+                if check_slot is not None:
+                    assert sizes[check_slot].item() == width
+                    assert sources[check_slot].item() == host + last_src * width
+                    assert targets[check_slot].item() == hot + layout[-1] + width
+                if sum(used) >= 2:
+                    assert sources[0].item() == zero
+                    assert sizes[:2].tolist() == [width, 0]
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
 
 
 def test_native_resolver_validates_ub_before_allocating_workspace():
@@ -231,21 +289,18 @@ def test_resolver_strides_padding_graph(device_row_count, compact_attention):
             states_n,
             16,
             16,
-            None,
             stats,
             attn,
             8,
             requests_n,
             source_n,
             4,
-            None,
             counts,
             sh,
             sd,
             sc,
             resident_n,
             4,
-            0,
             valid_rows,
         )
         ops.hisparse_gather_compact(host, hot, sh, sd, sc)
@@ -320,6 +375,7 @@ def test_resolver_strides_padding_graph(device_row_count, compact_attention):
             src, dst = int(expected[2][row, col]), int(expected[3][row, col])
             torch.testing.assert_close(hot[dst // 4, dst % 4].cpu(), host[src])
     if device_row_count:
+        assert valid_rows is not None
         for active_rows in [0, 1, 2, 3]:
             valid_rows.fill_(active_rows)
             dgi_n.copy_(dgi.npu())
@@ -382,21 +438,18 @@ def test_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream):
             states,
             hot_size,
             union,
-            None,
             stats,
             None,
             block,
             requests,
             table,
             block,
-            None,
             counts,
             sh,
             sd,
             sc,
             resident,
             block,
-            0,
             None,
         )
         ops.hisparse_gather_compact(host, hot, sh, sd, sc)
@@ -405,6 +458,7 @@ def test_topk_2048_speculative_union_graph(query_rows, hot_size, cross_stream):
         if stream is None:
             resolve_and_gather()
             return
+        assert ready is not None
         current = torch.accelerator.current_stream()
         stream.wait_stream(current)
         with stream:
@@ -495,22 +549,20 @@ def test_random_request_unions(capture):
             states,
             hot_size,
             hot_size,
-            miss,
             stats,
             None,
             block,
             requests,
             source_n,
             block,
-            None,
             counts,
             sh,
             sd,
             sc,
             resident,
             block,
-            0,
             None,
+            miss_mask=miss,
         )
         ops.hisparse_gather_compact(host, hot, sh, sd, sc)
 
@@ -611,18 +663,22 @@ def test_random_request_unions(capture):
 
 
 @pytest.mark.parametrize("graph_producer,shared_group", [(False, True), (True, False)])
-def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared_group, record_property):
+@pytest.mark.parametrize("padding", [0, 5])
+def test_direct_target_mirror_survives_legal_draft_writes(
+    graph_producer, shared_group, padding, record_property, monkeypatch
+):
     from types import SimpleNamespace
 
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
-    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+    from vllm.distributed import parallel_state
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.hisparse import runtime
     from vllm.v1.hisparse.runtime import HiSparseCacheHandle, PagedCacheView
-    from vllm.v1.hisparse.types import SparseKVRowMirror
+    from vllm.v1.hisparse.types import HiSparseRowMirror
     from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
-    from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, _DirectMirrorSources
+    from vllm_ascend.hisparse.connector import HiSparseConnector
+    from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
 
     width, block, gpu_blocks, host_blocks = 656, 128, 5, 3
     page = block * width
@@ -638,7 +694,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
     assert (set(target_ids).isdisjoint(draft_ids)) is not shared_group
     spans = ((126, 2), (2, 1))
     mirrors = tuple(
-        SparseKVRowMirror(
+        HiSparseRowMirror(
             (target_ids[i] * block + offset,)
             if shared_group
             else (target_ids[i] * block + offset, draft_ids[i] * block + offset),
@@ -649,7 +705,20 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
     )
     backend = AscendHiSparseBackend()
     host_rows = host_blocks * block
-    payload, registered = runtime.allocate_pinned_host_pool(len(names) * host_rows * width)
+    max_num_reqs = sum(count for _, count in spans)
+    worker_config = SimpleNamespace(
+        # Exercise pinned Host mirror DMA independently of optional follower prefetch.
+        attention_config=SimpleNamespace(hisparse_config=None),
+        kv_transfer_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        num_lookahead_tokens=1,
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
+    )
+    cache_config = SimpleNamespace(hisparse_shared_host_pool=False)
+    host_pool = runtime.HiSparseHostPool(worker_config, cache_config)
+    payload = host_pool.allocate(len(names) * host_rows * width)
+    registered = host_pool.registered
+    assert registered is not None
     graph = None
     worker = None
     try:
@@ -661,7 +730,7 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
         cpu_source = (byte + (byte // stride) * 19 + ((byte % stride) // page) * 31).to(torch.uint8)
         source = cpu_source.to("npu")
         staging = source.clone()
-        states = torch.zeros(1, dtype=torch.int32, device=source.device)
+        states = torch.arange(max_num_reqs, dtype=torch.int32, device=source.device)
         written = torch.tensor(
             [m.destination_start + j for m in mirrors for j in range(m.num_rows)],
             dtype=torch.int32,
@@ -680,11 +749,17 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
                 num_blocks=gpu_blocks,
                 block_size=block,
             )
+            host_cache = payload[span].view(host_rows, width)
             owner = SimpleNamespace(
-                resident_source_index=group,
+                host_pool=host_pool,
+                device=source.device,
+                max_num_reqs=max_num_reqs,
+                rows_per_unit=1,
+                device_group_index=group,
                 request_state_indices=states,
+                hot_backing=source,
                 hot=view,
-                host_cache=payload[span].view(host_rows, width),
+                host_cache=host_cache,
                 eager_host_mirror=True,
                 is_group_leader=index != 1,
                 cache_ops=HiSparseNPUOps(mapping),
@@ -707,22 +782,33 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
             )
             for owner in [leader, *followers]:
                 owner.index_group = index_group
-        worker = HiSparseConnectorWorker.__new__(HiSparseConnectorWorker)
-        worker.backend, worker._initialized = backend, False
-        worker.vllm_config = SimpleNamespace(
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-            num_lookahead_tokens=1,
-            kernel_config=SimpleNamespace(enable_jit_warmup=False),
+        worker_config.compilation_config = SimpleNamespace(
+            static_forward_context={
+                name: SimpleNamespace(hisparse_cache=handle) for name, handle in zip(names, handles)
+            }
         )
-        worker.initialize(handles, list(names), source, 1, host_blocks, source.device, [registered])
-        sources = _DirectMirrorSources.bind(worker, SimpleNamespace(draft_attn_layer_names={"draft"}))
-        assert sources is not None
+        worker = AscendHiSparseConnectorWorker(worker_config, cache_config)
+        worker.initialize(handles, list(names), max_num_reqs, host_blocks, source.device, host_pool.pinned)
         connector = HiSparseConnector.__new__(HiSparseConnector)
         connector.connector_worker = worker
         inner = ActiveKVConnector.__new__(ActiveKVConnector)
         inner.kv_connector, inner._disabled = connector, False
+        monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+        # This transport-only test supplies the row mirrors without a scheduler.
+        monkeypatch.setattr(inner, "pre_forward", lambda *args, **kwargs: None)
         output_stream = torch.Stream(device=source.device)
-        proxy = HostMirrorConnector(inner, worker, output_stream, sources)
+        proxy = overlap_target_host_mirror(
+            SimpleNamespace(
+                kv_connector=inner,
+                speculator=SimpleNamespace(draft_attn_layer_names={"draft"}),
+                output_copy_stream=output_stream,
+            )
+        )
+        assert isinstance(proxy, HostMirrorConnector)
+        scheduler_output = SimpleNamespace(has_sync_kv_loads=True)
+        input_batch = SimpleNamespace(
+            has_prefill=False, num_tokens=written.numel(), num_tokens_after_padding=written.numel() + padding
+        )
         values = torch.full((written.numel(), width), 237, dtype=torch.uint8, device=source.device)
         valid = torch.tensor([written.numel()], dtype=torch.int32, device=source.device)
         if graph_producer:
@@ -734,12 +820,22 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
         pending_observed = 0
         for change in (1, 3, 7):
             proxy.begin_execution(True)
-            proxy._eligible_forward = True  # Fixed decode metadata for this transport-only test.
+            proxy.pre_forward(scheduler_output, input_batch, attn_metadata={})
             worker._set_row_mirrors(mirrors)
             for handle in handles:
-                handle.num_actual_tokens = handle.num_decode_tokens = written.numel()
-                handle.decode_batch = handle.host_mirror_required = True
-                handle.mirror_slot_mapping, handle.req_id_per_token = written, requests
+                handle.mirror_slot_mapping = written
+                if vllm_version_is("0.36.0"):
+                    handle.num_actual_tokens = handle.num_decode_tokens = written.numel()
+                    handle.decode_batch = handle.host_mirror_required = True
+                    handle.req_id_per_token = requests
+                else:
+                    handle._forwards[None] = runtime.HiSparseForwardState(
+                        num_actual_tokens=written.numel(),
+                        num_decode_tokens=written.numel(),
+                        decode_batch=True,
+                        host_mirror_required=True,
+                        req_id_per_token=requests,
+                    )
             payload.fill_(-1)
             cpu_source.bitwise_xor_(change)
             staging.copy_(cpu_source, non_blocking=True)
@@ -754,7 +850,11 @@ def test_direct_target_mirror_survives_legal_draft_writes(graph_producer, shared
             proxy.finish_forward()  # Real Target-only descriptor DMA from Resident pages.
             assert proxy._overlap_draft and proxy._pending_event is worker.host_write_event
             draft = handles[2]
-            draft.num_actual_tokens = written.numel()
+            # Target mirror completion clears the forward state before draft writes.
+            if vllm_version_is("0.36.0"):
+                draft.num_actual_tokens = written.numel()
+            else:
+                draft._forwards[None] = runtime.HiSparseForwardState(num_actual_tokens=written.numel())
             destination, slots, count = draft.write_target(written.numel(), written.numel())
             assert count == written.numel()
             # Submit only the actual draft layer's writable rows; do not join

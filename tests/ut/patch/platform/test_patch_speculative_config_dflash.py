@@ -196,7 +196,13 @@ def test_kimi_dflash_get_rope_cache_matches_legacy_yarn(monkeypatch):
         )
 
     assert corrected.mscale == pytest.approx(1.4158883083359672)
-    torch.testing.assert_close(corrected.cos_sin_cache, reference.cos_sin_cache, rtol=0, atol=0)
+    # The two caches come from independent fp32 passes (legacy default mscale
+    # vs. the explicit attention_factor path), so bit-exact equality is not
+    # portable: CI fp32 kernels have been observed to differ by a couple of
+    # ulps on the ramp-blended YaRN dim (~2e-4 on one run). A semantic
+    # divergence, e.g. a wrong mscale, moves values by ~30% and still fails
+    # this comfortably.
+    torch.testing.assert_close(corrected.cos_sin_cache, reference.cos_sin_cache, rtol=2e-3, atol=2e-3)
 
 
 def test_kimi_dflash_preserves_composed_user_override():
@@ -212,3 +218,22 @@ def test_kimi_dflash_preserves_composed_user_override():
 
     assert normalized is config
     assert _rope_parameters(normalized)["attention_factor"] == 1.0
+
+
+@pytest.mark.parametrize("override", ["hc_mix", "hc_mean"])
+def test_draft_hf_overrides_forward_aux_hidden_state(override):
+    # v0.36.0 forwards only RoPE keys upstream; the Ascend patch also forwards
+    # the DFlash aux-tap selection on that lane. Main already forwards it.
+    selected = SpeculativeConfig._select_draft_hf_overrides(
+        {"aux_hidden_state": override, "rope_theta": 50000.0, "vocab_size": 1}
+    )
+    assert selected == {"aux_hidden_state": override, "rope_theta": 50000.0}
+
+    nested = SpeculativeConfig._select_draft_hf_overrides(
+        {"text_config": {"aux_hidden_state": override, "vocab_size": 1}}
+    )
+    assert nested == {"text_config": {"aux_hidden_state": override}}
+
+    # A draft without the field keeps the upstream default source, and the
+    # selection never invents a value for it.
+    assert SpeculativeConfig._select_draft_hf_overrides({"vocab_size": 1}) == {}

@@ -54,6 +54,8 @@
 | cp_kv_cache_interleave_size      |  可选属性     | 每 S 个 token 轮换 rank，默认值1；逐 token 分片为1，整 block 分片时传物理 block_size。 | INT32          | -         |
 | sparse_indices     | 输出      | 公式中的输出Out，参与稀疏attention计算的token索引值。 | INT32          | ND         |
 | sparse_values           | 输出      | 公式中的Indices输出对应的value值。`return_value`为1时shape与`sparse_indices`一致，`return_value`为0时shape为(0,) | BFLOAT16         | ND          |
+| candidate_topk_index_out | 可选输出 | `candidate_mode=1`（candidate source）时的块级候选块索引，shape 为 `sparse_indices` 的前缀维 + `candidate_topk_blocks`；其余模式为空 Tensor | INT32 | ND |
+| candidate_block_length_out | 可选输出 | `candidate_mode=1` 时每行的**有效候选块数**（DSL `candidate_length` 语义：`min(ceil(可见 key 长度 / candidate_block_size), candidate_topk_blocks)`），shape `[行数, N2]`，空行/无效行为 0；其余模式为空 Tensor | INT32 | ND |
 
 ## 约束说明
 
@@ -110,7 +112,7 @@ DCP 的详细设计文档仅保留在本地，不入库；仓库内的接口、�
 | PyTorch API | - | 通过[torch.ops.cann_ops_transformer.quant_lightning_indexer](../../torch_extension/cann_ops_transformer/docs/zh/quant_lightning_indexer.md)接口调用QuantLightningIndexerV2算子。 |
 | aclnn API | [test_aclnn_quant_lightning_indexer_v2](examples/test_aclnn_quant_lightning_indexer_v2.cpp) | 通过[aclnnQuantLightningIndexerV2](docs/aclnnQuantLightningIndexerV2.md)两段式接口调用QuantLightningIndexerV2算子。 |
 
-单算子精度回归位于 `tests/e2e/nightly/single_node/ops/singlecard_ops/test_quant_lightning_indexer_v2.py::test_quant_lightning_indexer_v2_accuracy`，覆盖 A3 INT8、A3 DCP 和 A5 FP8。
+单算子精度回归位于 `tests/e2e/pull_request/ops/singlecard_ops/test_quant_lightning_indexer_v2.py::test_quant_lightning_indexer_v2_accuracy`，覆盖 A3 INT8、A3 DCP 和 A5 FP8。
 
 ## DCP 本地候选入口（Ascend 950 C8）
 
@@ -133,8 +135,13 @@ QLI V2 和 metadata 算子包，以及重新编译的 vllm-ascend C++ 扩展。
 非 A5、非 sharded DCP 及非 C8 路由不由本次接入切换。
 原有私有本地候选接口继续保留，其契约如下。
 
-回归入口：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_a5_qli_native_dcp.py`。
-覆盖因果边界、共享页 stride、长 KV、旧路径/CPU 数值对照、图重放和候选合并。
+DCP 回归测试分为两组。
+
+- `tests/e2e/pull_request/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`
+  验证因果边界、共享页 stride、长 KV 和图重放，并与旧路径及 CPU 参考结果进行数值对照。
+- `tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_candidates.py`
+  覆盖候选打包和全局 TopK 合并。
+
 单卡模拟 owner 合并不等于真实 DCP 通信或整网性能验证。
 
 `torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates` 使用现有 QLI
@@ -163,7 +170,7 @@ Key 和 scale 的 leading-axis stride 分别显式传入 native tiling，支持 
 每个 rank 保留完整本地 K 个候选，框架只交换候选并按比较值和全局 token ID 合并。
 不能将本地 K 除以 R。相同分数采用较小 token ID 优先的边界选择。
 
-单算子精度回归：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`。
+单算子精度回归：`tests/e2e/pull_request/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`。
 
 ## DCP 本地候选入口（A3 INT8 C8）
 
@@ -172,8 +179,8 @@ Key 和 scale 的 leading-axis stride 分别显式传入 native tiling，支持 
 `candidate_mode=3`，每个 rank 输出完整本地 K 个候选，K 不超过 2048。
 可见长度的含义、因果前缀裁剪、无效行以及仅交换候选的契约与上述 A5 入口一致。
 
-A3 直接输出其原有 Sort/MrgSort 使用的 FP32 比较值，分别覆盖普通输出和 LD
-分核归并输出；不将这些比较值转成 BF16。保留原有 Cube 的 INT32 QK、
+A3 在 `return_value=2` 本地候选模式直接输出其原有 Sort/MrgSort 使用的 FP32
+比较值，分别覆盖普通输出和 LD 分核归并输出；不将这些比较值转成 BF16。保留原有 Cube 的 INT32 QK、
 `1/1024` 归一化、FP16 ReLU/weight 中间值及 FP32 归约过程。
 A5 的 FP8 和 BF16 派生比较键路径保持原有行为。
 
@@ -181,7 +188,7 @@ A5 的 FP8 和 BF16 派生比较键路径保持原有行为。
 共用一个 16640 字节页。私有模式将 `output_idx_offset` 槽作为可见长度读取，
 不会把该值加到普通输出或 LD 输出的本地索引上。
 
-A3 硬件精度回归：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`
+A3 硬件精度回归：`tests/e2e/pull_request/ops/singlecard_ops/test_quant_lightning_indexer_v2.py`
 中的 A3 INT8 和 A3 INT8 DCP 参数组，检查分页索引和分数。
 当前 A3 metadata 不启用 LD；私有 LD score 输出仅经过源码审查，尚未硬件验证，
 不计入上述测试的运行路径证明。保留 PR 原有 metadata 行为，不强制启用 LD。
@@ -191,9 +198,8 @@ A3 硬件精度回归：`tests/e2e/nightly/single_node/ops/singlecard_ops/test_q
 ## A3/A5 兼容边界与框架适配说明
 
 - Host 注册沿用 `kv_quant_sparse_flash_attention_vllm` 的结构：默认签名用于
-  Arch22，`aicore_config_95` 完整覆盖 Arch35 的输入输出类型。A3 的 score 输出
-  在 return_value!=0 时统一为 FP32（DCP score 与本地候选共用），return_value=0 的
-  空占位输出仍为 BF16。A5 的
+  Arch22，`aicore_config_95` 完整覆盖 Arch35 的输入输出类型。A3 的 BF16
+  score 输出用于普通和 DCP 路径，FP32 score 输出用于本地候选。A5 的
   dtype 列表和 `return_value` 约束保持原样，不依据 INT8 输入推断设备型号。
   `sparse_values` 的类型由调用方张量和产品注册确定，tiling 按架构和模式校验；
   不在共享 InferDataType 中覆盖它。A3 新增的本地长度和完整 score 形状校验

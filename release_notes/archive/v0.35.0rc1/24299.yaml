@@ -1,0 +1,8 @@
+pr: 24299
+entries:
+  - category: documentation
+    text: >-
+      Added a two-host check for direct Mooncake Store transfers of HiSparse
+      Host Source and NPU Indexer pages through MemFabric. Run
+      `benchmarks/qualify_hisparse_memfabric.py` against a dedicated remote
+      DDR pool to verify both objects byte for byte.

@@ -16,7 +16,6 @@ test_cases:
       HCCL_ASYNC_ERROR_HANDLING: "0"
       ASCEND_LAUNCH_BLOCKING: "0"
       VLLM_ASCEND_ENABLE_PREFETCH_MLP: "1"
-      VLLM_USE_V2_MODEL_RUNNER: "1"
       VLLM_USE_MODELSCOPE: "true"
       SERVER_PORT: "DEFAULT_PORT"
     server_cmd:
@@ -75,6 +74,7 @@ test_cases:
     test_content:
       - spec_decode_acceptance
     acceptance_rate:
+      benchmark: acc_gsm8k
       # Per-position acceptance baselines for five speculative tokens.
-      baseline: [0.9058, 0.8123, 0.7317, 0.6623, 0.6040]
+      baseline: [0.9098, 0.8126, 0.7275, 0.6526, 0.5894]
       tolerance: 0.08

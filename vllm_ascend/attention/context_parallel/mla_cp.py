@@ -1,12 +1,10 @@
 from dataclasses import dataclass
 from math import lcm
-from typing import NamedTuple
 
 import numpy as np
 import torch
 import torch_npu
 from vllm.config import VllmConfig
-from vllm.distributed import get_dcp_group
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 
@@ -32,26 +30,45 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     DCPMetadataBuilderMixin,
     use_history_current_split_decode,
 )
-from vllm_ascend.attention.utils import MLAPO_MAX_SUPPORTED_TOKENS, AscendCommonAttentionMetadata
-from vllm_ascend.compilation.acl_graph import (
-    get_draft_graph_params,
-    get_draft_graph_prefill_params,
-    get_graph_params,
-    update_draft_graph_params_workspaces,
-    update_draft_graph_prefill_params_workspaces,
-    update_graph_params_workspaces,
+from vllm_ascend.attention.utils import (
+    MLAPO_MAX_SUPPORTED_TOKENS,
+    AscendCommonAttentionMetadata,
+    apply_prefill_as_decode_mask,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
+from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
 from vllm_ascend.ops.triton.dcp.dcp_a2a import fused_dcp_lse_combine
-from vllm_ascend.utils import cp_decode_comm_stream, weak_ref_tensors
+from vllm_ascend.utils import cp_decode_comm_stream
 
 
-class MLASplitAttentionGraphParams(NamedTuple):
-    """One split attention task and its layer metadata identity."""
-
-    attention_params: tuple
+@dataclass(frozen=True, slots=True)
+class MLADCPParamProvider:
+    metadata_layer_name: str
     attention_kind: CPKVScope
-    layer_name: str
+    num_tokens: int
+
+    @property
+    def layer_name(self) -> tuple[str, CPKVScope]:
+        return self.metadata_layer_name, self.attention_kind
+
+    def resolve(self, attn_metadata) -> dict[str, object]:
+        decode = attn_metadata[self.metadata_layer_name].decode
+        assert decode is not None
+        if self.attention_kind == CPKVScope.FULL:
+            lengths = decode.cp_seq_len
+            assert lengths is not None
+            if isinstance(lengths, torch.Tensor):
+                lengths = lengths.tolist()
+            return {"actual_seq_kvlen": lengths + [0] * max(0, self.num_tokens - len(lengths))}
+        query_lens = decode.actual_seq_lengths_q
+        assert query_lens is not None
+        if self.attention_kind == CPKVScope.HISTORY:
+            kv_lens, block_table = decode.cp_history_seq_len, decode.block_table
+        else:
+            kv_lens, block_table = query_lens, None
+        assert kv_lens is not None
+        if isinstance(kv_lens, torch.Tensor):
+            kv_lens = kv_lens.tolist()
+        return {"actual_seq_qlen": query_lens, "actual_seq_kvlen": kv_lens, "block_table": block_table}
 
 
 @dataclass
@@ -59,16 +76,9 @@ class DCPChunkedContextMetadata(ChunkedContextMetadata):
     """MLA chunk metadata for DCP-local context shards."""
 
     padded_chunk_seq_lens_npu: torch.Tensor = None
-    padded_local_chunk_seq_lens: list[list[int]] | None = None
-    local_context_lens_allranks: list[list[int]] | None = None
-    padded_local_cu_seq_lens: torch.Tensor = None
-    cu_seq_lens_lst: list[list[int]] | None = None
-    local_chunk_starts: list[list[int]] | None = None
-    padded_local_cu_seq_lens_lst: list[list[int]] | None = None
-    pcp_global_req_indices: list[int] | None = None
+    # One device index per chunk, shared across all MLA layers in this step.
+    reorg_indices: tuple[torch.Tensor, ...] = ()
     pcp_global_block_table: torch.Tensor | None = None
-    # Per-chunk offsets in the gathered buffer, indexed by logical DCP rank.
-    kv_rank_offsets: list[list[int]] | None = None
 
 
 @dataclass
@@ -143,11 +153,6 @@ class AscendMlaDCPMetadataBuilder(
         supports_dcp_with_varlen: bool = True,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls, supports_dcp_with_varlen)
-        # ProcessGroup payloads follow sorted global ranks. Keep logical DCP
-        # rank order for attention and translate it into source offsets below.
-        dcp_ranks = get_dcp_group().ranks
-        collective_ranks = sorted(dcp_ranks)
-        self.dcp_collective_rank_order = [collective_ranks.index(rank) for rank in dcp_ranks]
         self.cp_local_block_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         self.cp_virtual_block_size = self.cp_local_block_size * self.dcp_size
         self.block_size = (self.block_size * self.cp_virtual_block_size) // np.gcd(
@@ -157,6 +162,7 @@ class AscendMlaDCPMetadataBuilder(
 
     def _get_pcp_prefill_kv_inputs(
         self,
+        common_attn_metadata: AscendCommonAttentionMetadata,
     ) -> tuple[torch.Tensor | None, list[int] | None, torch.Tensor | None]:
         """Build the shared KV send inputs for PCP+DCP chunked prefill.
 
@@ -179,24 +185,58 @@ class AscendMlaDCPMetadataBuilder(
             - gather_block_table: shape (2, num_block_cols), in [A, B] order.
 
             The bounds include the current query; local attention still uses
-            each fragment's actual history length. Short replicated prefills
-            may have only one local fragment, so row counts need not be 2:1.
+            each fragment's actual history length. A short prefill may have
+            zero, one or two local fragments on a given rank.
         """
-        context = getattr(self, "_pcp_context", None)
-        if not self.use_pcp or context is None or not context.global_batch.is_prefilling_np.any():
+        context = common_attn_metadata.pcp_context
+        assert context is not None
+        group_idx = common_attn_metadata.pcp_cache_group_idx
+        batch = context.global_batch
+        prefilling = apply_prefill_as_decode_mask(
+            batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+        )[: batch.num_reqs]
+        if not prefilling.any():
             return None, None, None
-        if self._pcp_cache_group_idx is None or context.local_to_global_req_indices is None:
+        if group_idx is None or context.local_to_global_req_indices is None:
             raise ValueError("PCP+DCP chunks require global tables and the upstream request mapping.")
 
-        batch = context.global_batch
         # The global sequence end bounds every fragment's history. Local
         # attention still consumes only its own seq_lens - query_lens.
-        gather_lens = torch.from_numpy(
-            np.where(batch.is_prefilling_np[: batch.num_reqs], batch.seq_lens_np[: batch.num_reqs], 0)
-        ).to(torch.int32)
+        gather_lens = torch.from_numpy(np.where(prefilling, batch.seq_lens_np[: batch.num_reqs], 0)).to(torch.int32)
         local_rows = list(context.local_to_global_req_indices[self.num_decodes : self.num_decodes + self.num_prefills])
-        gather_block_table = context.global_block_tables[self._pcp_cache_group_idx][: batch.num_reqs]
+        gather_block_table = context.global_block_tables[group_idx][: batch.num_reqs]
         return gather_lens, local_rows, gather_block_table
+
+    def _build_reorg_indices(
+        self,
+        padded_lens: torch.Tensor,
+        local_rows: list[int] | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Map rank-major DCP gathers to local fragment, rank, token order."""
+        # Only expand nonempty fragments. A global row may feed multiple
+        # PCP fragments with different history lengths, or none on this rank.
+        chunk, row = self.chunk_seq_lens.nonzero(as_tuple=True)
+        source = row if local_rows is None else torch.as_tensor(local_rows, dtype=torch.long, device="cpu")[row]
+        ends = padded_lens.cumsum(dim=1)
+        offsets = ends[chunk, source] - padded_lens[chunk, source]
+        ranks = torch.arange(self.dcp_size, device="cpu")
+        starts = offsets[:, None] + ends[chunk, -1, None] * ranks
+
+        # Chunk boundaries are aligned to the full DCP interleave cycle.
+        # Each rank contributes a contiguous prefix of its padded send row.
+        rank_lens = get_dcp_local_seq_lens(
+            self.chunk_seq_lens[chunk, row],
+            dcp_size=self.dcp_size,
+            cp_kv_cache_interleave_size=self.cp_local_block_size,
+        )
+        lengths = rank_lens.flatten().numpy()
+        # For a contiguous run, source index minus output index is constant.
+        # Expand all runs on CPU and transfer the indices once for all chunks.
+        output_starts = np.cumsum(lengths) - lengths
+        indices: np.ndarray = np.repeat(starts.flatten().numpy() - output_starts, lengths)
+        indices += np.arange(indices.size)
+        sizes = self.cu_seq_lens_cpu[:, -1].tolist()
+        return torch.from_numpy(indices).pin_memory().to(self.device, non_blocking=True).split(sizes)
 
     def build_chunked_metadata(
         self,
@@ -215,8 +255,8 @@ class AscendMlaDCPMetadataBuilder(
             chunk_workspace_size = self.chunked_prefill_workspace_size
         local_rows = chunk_request_indices
         block_table = None
-        if self.use_pcp and self.use_dcp:
-            pcp_gather_lens, pcp_local_rows, block_table = self._get_pcp_prefill_kv_inputs()
+        if self.use_dcp and common_attn_metadata.pcp_partitioned:
+            pcp_gather_lens, pcp_local_rows, block_table = self._get_pcp_prefill_kv_inputs(common_attn_metadata)
             if chunk_request_indices is None:
                 local_rows = pcp_local_rows
             if pcp_gather_lens is not None:
@@ -239,27 +279,9 @@ class AscendMlaDCPMetadataBuilder(
             return None
 
         # PCP sends use global request rows; attention retains local histories.
-        num_context_rows = gather_lens.numel()
-        local_context_lens_allranks = get_dcp_local_seq_lens(
-            self.context_lens_cpu,
-            dcp_size=self.dcp_size,
-            cp_kv_cache_interleave_size=self.cp_local_block_size,
-        )
         local_chunk_starts = self.context_plan_starts // self.cp_virtual_block_size * self.cp_local_block_size
         padded_local_chunk_seq_lens = (
             cdiv(self.context_plan_lens, self.cp_virtual_block_size) * self.cp_local_block_size
-        )
-        padded_local_cu_chunk_seq_lens_cpu = torch.zeros(
-            self.num_chunks,
-            num_context_rows + 1,
-            dtype=torch.int32,
-            pin_memory=True,
-        )
-        torch.cumsum(
-            padded_local_chunk_seq_lens,
-            dim=1,
-            out=padded_local_cu_chunk_seq_lens_cpu[:, 1:],
-            dtype=torch.int32,
         )
         seq_tot = padded_local_chunk_seq_lens.sum(dim=1).tolist()
         return DCPChunkedContextMetadata(
@@ -272,18 +294,8 @@ class AscendMlaDCPMetadataBuilder(
             chunk_actual_seq_lengths_kv_list=chunked_context_metadata.chunk_actual_seq_lengths_kv_list,
             workspace=chunked_context_metadata.workspace,
             padded_chunk_seq_lens_npu=padded_local_chunk_seq_lens.to(self.device, non_blocking=True),
-            padded_local_chunk_seq_lens=padded_local_chunk_seq_lens.tolist(),
-            local_context_lens_allranks=local_context_lens_allranks.tolist(),
-            padded_local_cu_seq_lens=padded_local_cu_chunk_seq_lens_cpu.pin_memory().to(
-                self.device,
-                non_blocking=True,
-            ),
-            cu_seq_lens_lst=self.cu_seq_lens_cpu.tolist(),
-            local_chunk_starts=local_chunk_starts.tolist(),
-            padded_local_cu_seq_lens_lst=padded_local_cu_chunk_seq_lens_cpu.tolist(),
-            pcp_global_req_indices=local_rows,
+            reorg_indices=self._build_reorg_indices(padded_local_chunk_seq_lens, local_rows),
             pcp_global_block_table=block_table,
-            kv_rank_offsets=[[rank * toks for rank in self.dcp_collective_rank_order] for toks in seq_tot],
         )
 
     def build_decode_metadata(
@@ -293,9 +305,20 @@ class AscendMlaDCPMetadataBuilder(
     ) -> AscendMLADecodeMetadata:
         decode_metadata = super().build_decode_metadata(common_prefix_len, common_attn_metadata)
         assert isinstance(decode_metadata, AscendMLADCPDecodeMetadata)
-        dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
-        assert dcp_local_seq_lens_cpu is not None
         seq_lens_cpu = self.seq_lens[: self.num_decodes]
+        dcp_local_seq_lens_cpu = common_attn_metadata.dcp_local_seq_lens_cpu
+        if dcp_local_seq_lens_cpu is None:
+            # Draft-speculator builds have no device dcp_local_seq_lens when
+            # the draft runs replicated (draft DCP=1) while reusing the
+            # target's DCP builders. Derive the local lengths host-side with
+            # this builder's own DCP geometry, same as the common-metadata
+            # path computes from the identical seq_lens_cpu.
+            dcp_local_seq_lens_cpu = get_dcp_local_seq_lens(
+                seq_lens_cpu,
+                dcp_size=self.dcp_size,
+                dcp_rank=self.dcp_rank,
+                cp_kv_cache_interleave_size=self.cp_local_block_size,
+            )
         decode_metadata.update_dcp_seq_lens_cpu(
             seq_lens_cpu,
             dcp_local_seq_lens_cpu[: self.num_decodes],
@@ -314,6 +337,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
     understand this class
     """
 
+    supports_split_query_dcp = True
     can_return_lse_for_decode: bool = True
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
@@ -328,7 +352,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         # MLAPO decode buffer still has a consumer with PCP enabled.
         if self.use_dcp and (
             (self.supports_prolog_v3_writer() and not self.use_pcp and not self.is_pcp_decode_sharded)
-            or (self.enable_mlapo and not self.fa_quant_layer and not self.use_mla_rope and not self.enable_kv_nz)
+            or (self.enable_mlapo and not self.fa_quant_layer and not self.use_mla_rope)
         ):
             self._prepare_dcp_current_kv_buffers()
         if self.use_dcp:
@@ -409,129 +433,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             and attn_metadata.num_actual_tokens > attn_metadata.num_decode_tokens
         )
 
-    @staticmethod
-    def update_graph_params(
-        update_stream,
-        forward_context,
-        num_tokens,
-        vllm_config=None,
-        speculative_config=None,
-        draft_attn_metadatas=None,
-    ):
-        if _EXTRA_CTX.is_draft_model:
-            if _EXTRA_CTX.is_draft_model_prefill:
-                graph_params = get_draft_graph_prefill_params()
-            else:
-                graph_params = get_draft_graph_params()
-            attn_metadata = draft_attn_metadatas
-            attn_keys = [
-                key
-                for key, metadata in attn_metadata[0].items()
-                if getattr(metadata, "decode", None) is not None
-                and getattr(metadata, "external_flashmla", None) is None
-            ]
-        else:
-            graph_params = get_graph_params()
-            attn_metadata = forward_context.attn_metadata
-            attn_keys = [
-                key
-                for key, metadata in attn_metadata.items()
-                if getattr(metadata, "decode", None) is not None
-                and getattr(metadata, "external_flashmla", None) is None
-            ]
-        # FIXME: Behold! We are using a temporary hack here to update the args
-        # for each layer's attention op in the graph.
-        num_layers = len(attn_keys)
-        if num_layers == 0:
-            return
-        attn_count = 0
-        with torch.npu.stream(update_stream):
-            for param, handle, event in zip(
-                graph_params.attn_params[num_tokens],
-                graph_params.handles[num_tokens],
-                graph_params.events[num_tokens],
-            ):
-                if isinstance(param, MLASplitAttentionGraphParams):
-                    split_kind = param.attention_kind
-                    key = param.layer_name
-                    attention_params = param.attention_params
-                else:
-                    split_kind = None
-                    key = attn_keys[attn_count % num_layers]
-                    attention_params = param
-                (
-                    q_nope,
-                    k_nope,
-                    q_pe,
-                    k_pe,
-                    num_heads,
-                    num_kv_heads,
-                    input_layout,
-                    spec_attn_mask,
-                    sparse_mode,
-                    scale,
-                    block_table,
-                    block_size,
-                    actual_seq_lengths,
-                    actual_seq_lengths_kv,
-                    attn_output,
-                    softmax_lse,
-                ) = attention_params
-
-                if _EXTRA_CTX.is_draft_model:
-                    draft_step = attn_count // num_layers
-                    decode_meta = attn_metadata[draft_step][key].decode
-                else:
-                    decode_meta = attn_metadata[key].decode
-
-                # History/current share one layer invocation. Advance after
-                # selecting its metadata, once current or an unsplit task is reached.
-                if split_kind is not CPKVScope.HISTORY:
-                    attn_count += 1
-
-                if split_kind is not None:
-                    actual_seq_lengths = decode_meta.actual_seq_lengths_q
-                    seq_len = decode_meta.cp_history_seq_len if split_kind is CPKVScope.HISTORY else actual_seq_lengths
-                    block_table = decode_meta.block_table if split_kind is CPKVScope.HISTORY else None
-                else:
-                    seq_len = decode_meta.cp_seq_len
-                if isinstance(seq_len, torch.Tensor):
-                    seq_len = seq_len.tolist()
-                actual_seq_lengths_kv = seq_len
-
-                pad_length = num_tokens - len(actual_seq_lengths_kv)
-                if split_kind is None and pad_length > 0:
-                    actual_seq_lengths_kv = actual_seq_lengths_kv + [0] * (num_tokens - len(actual_seq_lengths_kv))
-
-                torch.npu.graph_task_update_begin(update_stream, handle)
-
-                torch_npu.npu_fused_infer_attention_score_v2.out(
-                    q_nope,
-                    k_nope,
-                    k_nope,
-                    query_rope=q_pe,
-                    key_rope=k_pe,
-                    num_query_heads=num_heads,
-                    num_key_value_heads=num_kv_heads,
-                    input_layout=input_layout,
-                    atten_mask=spec_attn_mask,
-                    sparse_mode=sparse_mode,
-                    softmax_scale=scale,
-                    return_softmax_lse=True,
-                    block_table=block_table,
-                    block_size=block_size,
-                    actual_seq_kvlen=actual_seq_lengths_kv,
-                    actual_seq_qlen=actual_seq_lengths,
-                    workspace=graph_params.workspaces.get(num_tokens),
-                    out=[attn_output, softmax_lse],
-                )
-                torch.npu.graph_task_update_end(update_stream)
-
-                event.record(update_stream)
-
     def get_context_block_table(self, attn_metadata: AscendMLAMetadata) -> torch.Tensor:
         """Use the global PCP request table for DCP prefill KV loading."""
-        if not self.use_pcp:
+        if not attn_metadata.pcp_partitioned:
             return super().get_context_block_table(attn_metadata)
         prefill_metadata = attn_metadata.prefill
         assert prefill_metadata is not None
@@ -574,9 +478,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
 
     def _forward_external_flashmla(self, preprocessed, fused_cache, metadata):
         assert metadata.external_flashmla is not None
-        if not isinstance(fused_cache, torch.Tensor):
+        if not isinstance(fused_cache, torch.Tensor) and not getattr(self, "use_a3_mla_sink", False):
             raise RuntimeError("DCP FlashMLA requires the original fused BBND cache")
-        record_attention_compute_start()
         # The framework owns stream ordering, exchange, reduction and V-up.
         return self._forward_decode_split_attention(
             preprocessed.ql_nope,
@@ -585,8 +488,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             None,
             preprocessed.current_k_nope,
             preprocessed.current_k_pe,
-            fused_cache.shape[1],
+            fused_cache[0].shape[1] if isinstance(fused_cache, tuple) else fused_cache.shape[1],
             metadata,
+            q_descale=preprocessed.dequant_scale_q_nope,
         )
 
     def _prepare_dcp_flashmla_current(self, flash, q_nope, q_pe, k_nope, k_pe):
@@ -594,18 +498,26 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         current = flash.current
         assert current is not None
         assert k_nope is not None and k_pe is not None
+        if self.use_quant_flashmla and (k_nope.dtype != current.cache.dtype or k_pe.dtype != current.cache.dtype):
+            raise RuntimeError("QuantFlashMLA DCP current KV must use the writer's quantized FP8 rows")
+        if isinstance(current.cache, tuple):
+            content_cache, rope_cache = current.cache
+        else:
+            content_cache = current.cache[..., : self.kv_lora_rank]
+            rope_cache = current.cache[..., self.kv_lora_rank :]
         torch_npu.npu_scatter_pa_kv_cache(
             key=k_nope.reshape(-1, 1, self.kv_lora_rank).contiguous(),
             value=k_pe.reshape(-1, 1, self.qk_rope_head_dim).contiguous(),
-            key_cache=current.cache[..., : self.kv_lora_rank],
-            value_cache=current.cache[..., self.kv_lora_rank :],
+            key_cache=content_cache,
+            value_cache=rope_cache,
             slot_mapping=current.slots,
             cache_mode="Norm",
         )
-        current.query[..., : self.kv_lora_rank].copy_(q_nope)
-        current.query[..., self.kv_lora_rank :].copy_(q_pe)
+        if current.query is not None:
+            current.query[..., : self.kv_lora_rank].copy_(q_nope)
+            current.query[..., self.kv_lora_rank :].copy_(q_pe)
 
-    def _run_dcp_flashmla_attention(self, flash, q_nope, q_pe, k_nope, k_pe, *, attention_kind):
+    def _run_dcp_flashmla_attention(self, flash, q_nope, q_pe, k_nope, k_pe, *, attention_kind, q_descale=None):
         """Adapt FlashMLA to TND/TN1; current KV/Q must already be staged."""
         if attention_kind is CPKVScope.CURRENT:
             current = flash.current
@@ -613,12 +525,25 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             query, cache = current.query, current.cache
             adapter, schedule = current.adapter, current.schedule
             block_table, cache_lens, attn_mask = current.block_table, flash.used_q, current.attn_mask
+            output_mask = getattr(current, "output_mask", None)
         else:
             query, cache = flash.query, k_nope
             adapter, schedule = flash.adapter, flash.schedule
             block_table, cache_lens, attn_mask = flash.block_table, flash.cache_lens, None
-            query[..., : self.kv_lora_rank].copy_(q_nope)
-            query[..., self.kv_lora_rank :].copy_(q_pe)
+            output_mask = getattr(flash, "output_mask", None)
+            if query is not None:
+                query[..., : self.kv_lora_rank].copy_(q_nope)
+                query[..., self.kv_lora_rank :].copy_(q_pe)
+        if query is None:
+            query = (q_nope, q_pe)
+        scale_kwargs = {}
+        if self.use_quant_flashmla:
+            if q_descale is None:
+                raise RuntimeError("QuantFlashMLA DCP requires the query descale for the selected heads")
+            scale_kwargs = {
+                "q_descale": q_descale.reshape(query.shape[0], query.shape[1]).contiguous(),
+                "k_descale": self.fak_descale_float.view(1),
+            }
         output, lse = adapter.attention(
             query,
             cache,
@@ -628,6 +553,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             seqused_q=flash.used_q,
             metadata=schedule,
             attn_mask=attn_mask,
+            **({"output_mask": output_mask, "normalize_output": False} if output_mask is not None else {}),
+            **scale_kwargs,
         )
         return output.transpose(0, 1), lse.transpose(0, 1).unsqueeze(-1)
 
@@ -672,62 +599,27 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 **common_kwargs,
             )
 
-        if _EXTRA_CTX.is_draft_model:
-            if _EXTRA_CTX.is_draft_model_prefill:
-                graph_params = get_draft_graph_prefill_params()
-            else:
-                graph_params = get_draft_graph_params()
-        else:
-            graph_params = get_graph_params()
-        assert graph_params is not None
         assert self.layer_name is not None
-
-        stream = torch_npu.npu.current_stream()
-        event = torch.npu.ExternalEvent()
-        event.wait(stream)
-        event.reset(stream)
-        graph_params.events[num_tokens].append(event)
-
-        workspace = graph_params.workspaces.get(num_tokens)
-        assert workspace is not None
-
+        workspace = get_capture_resource(
+            (MLADCPParamProvider, attention_kind, q_nope.shape, k_nope.shape, q_pe.shape, k_pe.shape),
+            lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
+                q_nope, k_nope, k_nope, **common_kwargs
+            ),
+        )
         attn_output = torch.empty_like(q_nope)
         softmax_lse = torch.empty((num_tokens, num_heads, 1), dtype=torch.float, device=q_nope.device)
-        graph_params.attn_params[num_tokens].append(
-            MLASplitAttentionGraphParams(
-                attention_params=(
-                    weak_ref_tensors(q_nope),
-                    weak_ref_tensors(k_nope),
-                    weak_ref_tensors(q_pe),
-                    weak_ref_tensors(k_pe),
-                    num_heads,
-                    self.num_kv_heads,
-                    "TND",
-                    weak_ref_tensors(attn_mask) if attn_mask is not None else None,
-                    sparse_mode,
-                    self.scale,
-                    weak_ref_tensors(block_table) if block_table is not None else None,
-                    block_size,
-                    actual_seq_lengths,
-                    actual_seq_lengths_kv,
-                    weak_ref_tensors(attn_output),
-                    weak_ref_tensors(softmax_lse),
-                ),
-                attention_kind=attention_kind,
-                layer_name=self.layer_name,
-            )
+        register_task(
+            torch_npu.npu_fused_infer_attention_score_v2.out,
+            {
+                "query": q_nope,
+                "key": k_nope,
+                "value": k_nope,
+                **common_kwargs,
+                "workspace": workspace,
+                "out": [attn_output, softmax_lse],
+            },
+            MLADCPParamProvider(self.layer_name, attention_kind, num_tokens),
         )
-        torch.npu.graph_task_group_begin(stream)
-        torch_npu.npu_fused_infer_attention_score_v2.out(
-            q_nope,
-            k_nope,
-            k_nope,
-            **common_kwargs,
-            workspace=workspace,
-            out=[attn_output, softmax_lse],
-        )
-        handle = torch.npu.graph_task_group_end(stream)
-        graph_params.handles[num_tokens].append(handle)
         return attn_output, softmax_lse
 
     def _forward_decode_split_attention(
@@ -740,6 +632,8 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         current_k_pe: torch.Tensor | None,
         block_size: int,
         attn_metadata: AscendMLAMetadata,
+        *,
+        q_descale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         flash = getattr(attn_metadata, "external_flashmla", None)
         decode_meta = attn_metadata.decode
@@ -752,6 +646,9 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         num_heads = q_nope.size(1)
         q_nope = q_nope.view(num_tokens, num_heads, -1).contiguous()
         q_pe = q_pe.view(num_tokens, num_heads, -1)
+        if self.use_quant_flashmla:
+            if q_descale is None or q_descale.shape != q_nope.shape[:2]:
+                raise ValueError("QuantFlashMLA DCP query descale must match the gathered token/head axes")
         if flash is None:
             assert cache_k_pe is not None
             history_k_nope = cache_k_nope.view(-1, self.num_kv_heads, block_size, self.kv_lora_rank)
@@ -764,63 +661,11 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         if has_current:
             assert current_k_nope is not None and current_k_pe is not None
             current_q_nope, current_q_pe = self._local_decode_query(q_nope, q_pe, num_heads=self.num_heads)
+            current_q_descale = (
+                self._local_decode_query(q_descale, num_heads=self.num_heads)[0] if self.use_quant_flashmla else None
+            )
             current_k_nope = current_k_nope.view(num_tokens, self.num_kv_heads, self.kv_lora_rank).contiguous()
             current_k_pe = current_k_pe.view(num_tokens, self.num_kv_heads, self.qk_rope_head_dim).contiguous()
-
-        if _EXTRA_CTX.capturing and flash is None:
-            assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
-            assert decode_meta.actual_seq_lengths_q is not None
-            assert decode_meta.cp_history_seq_len is not None
-            if _EXTRA_CTX.is_draft_model:
-                graph_params = (
-                    get_draft_graph_prefill_params() if _EXTRA_CTX.is_draft_model_prefill else get_draft_graph_params()
-                )
-            else:
-                graph_params = get_graph_params()
-            assert graph_params is not None
-            if graph_params.workspaces.get(num_tokens) is None:
-                # The current FIA waits for the history FIA across streams. Size
-                # their shared workspace before capture so its address stays
-                # fixed; history packing only reads the FIA outputs.
-                workspace_kwargs = {
-                    "num_key_value_heads": self.num_kv_heads,
-                    "input_layout": "TND",
-                    "softmax_scale": self.scale,
-                    "actual_seq_qlen": decode_meta.actual_seq_lengths_q,
-                    "return_softmax_lse": True,
-                }
-                workspaces = [
-                    torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
-                        q_nope,
-                        history_k_nope,
-                        history_k_nope,
-                        query_rope=q_pe,
-                        key_rope=history_k_pe,
-                        num_query_heads=num_heads,
-                        atten_mask=None,
-                        sparse_mode=0,
-                        block_table=decode_meta.block_table,
-                        block_size=block_size,
-                        actual_seq_kvlen=decode_meta.cp_history_seq_len,
-                        **workspace_kwargs,
-                    ),
-                    torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
-                        current_q_nope,
-                        current_k_nope,
-                        current_k_nope,
-                        query_rope=current_q_pe,
-                        key_rope=current_k_pe,
-                        num_query_heads=self.num_heads,
-                        atten_mask=decode_meta.attn_mask,
-                        sparse_mode=3,
-                        actual_seq_kvlen=decode_meta.actual_seq_lengths_q,
-                        **workspace_kwargs,
-                    ),
-                ]
-                graph_params.workspaces[num_tokens] = max(
-                    workspaces, key=lambda workspace: workspace.numel() * workspace.element_size()
-                )
-                del workspaces
 
         if flash is None:
             assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
@@ -842,13 +687,18 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             )
         else:
             history_output, history_lse = self._run_dcp_flashmla_attention(
-                flash, q_nope, q_pe, history_k_nope, history_k_pe, attention_kind=CPKVScope.HISTORY
+                flash,
+                q_nope,
+                q_pe,
+                history_k_nope,
+                history_k_pe,
+                attention_kind=CPKVScope.HISTORY,
+                q_descale=q_descale,
             )
 
         # Stage FlashMLA's current KV and Q on the main stream so its AIV
         # scatter/copies cannot contend with history output packing. Only
         # current attention overlaps packing and exchange on the side stream.
-        # The ready event also protects the history FIA's shared workspace.
         main_stream = torch.npu.current_stream()
         current_output = current_lse = None
         if has_current:
@@ -861,6 +711,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                 current_q_pe,
                 current_k_nope,
                 current_k_pe,
+                current_q_descale,
             )
             if flash is None:
                 assert isinstance(decode_meta, AscendMLADCPDecodeMetadata)
@@ -868,13 +719,15 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             else:
                 current = flash.current
                 assert current is not None
+                current_caches = current.cache if isinstance(current.cache, tuple) else (current.cache,)
+                current_tensors += current_caches
                 current_tensors += (
                     current.query,
-                    current.cache,
                     current.schedule,
                     current.block_table,
                     current.slots,
                     current.attn_mask,
+                    getattr(current, "output_mask", None),
                     flash.cu,
                     flash.used_q,
                     flash.token_live,
@@ -909,6 +762,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
                         current_k_nope,
                         current_k_pe,
                         attention_kind=CPKVScope.CURRENT,
+                        q_descale=current_q_descale,
                     )
                 current_attn_done = attn_stream.record_event()
             current_output.record_stream(main_stream)
@@ -918,6 +772,7 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             history_output,
             history_lse,
             defer_combine=True,
+            output_mask=getattr(flash, "output_mask", None),
         )
         if has_current:
             main_stream.wait_event(current_attn_done)
@@ -929,6 +784,11 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             scatter_dim=1,
             local_output=current_output,
             local_lse=current_lse,
+            **(
+                {"local_output_mask": flash.current.output_mask}
+                if has_current and flash is not None and getattr(flash.current, "output_mask", None) is not None
+                else {}
+            ),
         )
         return self._v_up_proj_batch_major(attn_output)
 
@@ -1017,35 +877,22 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             "return_softmax_lse": True,
         }
 
-        if _EXTRA_CTX.is_draft_model:
-            if _EXTRA_CTX.is_draft_model_prefill:
-                graph_params = get_draft_graph_prefill_params()
-            else:
-                graph_params = get_draft_graph_params()
-        else:
-            graph_params = get_graph_params()
         if _EXTRA_CTX.capturing:
-            stream = torch_npu.npu.current_stream()
-            event = torch.npu.ExternalEvent()
-            event.wait(stream)
-            event.reset(stream)
-            graph_params.events[num_tokens].append(event)
-            workspace = graph_params.workspaces.get(num_tokens)
-            if workspace is None:
-                workspace = torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
-                    q_nope,
-                    k_nope,
-                    k_nope,
-                    **common_kwargs,
-                )
-                # Keep target, draft decode, and draft prefill workspaces in their own registries.
-                if _EXTRA_CTX.is_draft_model:
-                    if _EXTRA_CTX.is_draft_model_prefill:
-                        update_draft_graph_prefill_params_workspaces(num_tokens, workspace)
-                    else:
-                        update_draft_graph_params_workspaces(num_tokens, workspace)
-                else:
-                    update_graph_params_workspaces(num_tokens, workspace)
+            assert self.layer_name is not None
+            workspace = get_capture_resource(
+                (
+                    MLADCPParamProvider,
+                    CPKVScope.FULL,
+                    input_layout,
+                    q_nope.shape,
+                    k_nope.shape,
+                    q_pe.shape,
+                    k_pe.shape,
+                ),
+                lambda: torch_npu._npu_fused_infer_attention_score_v2_get_max_workspace(
+                    q_nope, k_nope, k_nope, **common_kwargs
+                ),
+            )
             attn_output = torch.empty_like(q_nope)
             if input_layout == "BSND":
                 num_decodes = attn_metadata.num_decodes
@@ -1057,32 +904,18 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
             else:
                 softmax_lse = torch.empty((num_tokens, num_heads, 1), dtype=torch.float, device=q_nope.device)
 
-            graph_params.attn_params[num_tokens].append(
-                (
-                    weak_ref_tensors(q_nope),
-                    weak_ref_tensors(k_nope),
-                    weak_ref_tensors(q_pe),
-                    weak_ref_tensors(k_pe),
-                    num_heads,
-                    self.num_kv_heads,
-                    input_layout,
-                    weak_ref_tensors(spec_attn_mask) if spec_attn_mask is not None else None,
-                    sparse_mode,
-                    self.scale,
-                    weak_ref_tensors(decode_meta.block_table),
-                    block_size,
-                    actual_seq_lengths,
-                    decode_meta.cp_seq_len,
-                    weak_ref_tensors(attn_output),
-                    weak_ref_tensors(softmax_lse),
-                )
+            register_task(
+                torch_npu.npu_fused_infer_attention_score_v2.out,
+                {
+                    "query": q_nope,
+                    "key": k_nope,
+                    "value": k_nope,
+                    **common_kwargs,
+                    "workspace": workspace,
+                    "out": [attn_output, softmax_lse],
+                },
+                MLADCPParamProvider(self.layer_name, CPKVScope.FULL, num_tokens),
             )
-            torch.npu.graph_task_group_begin(stream)
-            torch_npu.npu_fused_infer_attention_score_v2.out(
-                q_nope, k_nope, k_nope, **common_kwargs, workspace=workspace, out=[attn_output, softmax_lse]
-            )
-            handle = torch.npu.graph_task_group_end(stream)
-            graph_params.handles[num_tokens].append(handle)
         else:
             attn_output, softmax_lse = torch_npu.npu_fused_infer_attention_score_v2(
                 q_nope,
@@ -1113,92 +946,13 @@ class AscendMlaDCPImpl(DCPImplMixin, AscendMLAImpl):
         chunk_idx: int,
         toks: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        reorg and unpad kvcache after cp local gather to tp layout for attn kernel.
-        e.g.
-        kv_c_normed in rank0 = [T0_0, T0_1, T0_2, T0_3, T1_0, T1_1, ...]
-        kv_c_normed in rank1 = [T0_4, T0_5, pad, pad, T1_2, pad, ...]
-        allgatered_kv_c_normed = [T0_0, T0_1, T0_2, T0_3, T1_0, T1_1, ...,
-                                T0_4, T0_5, pad, pad, T1_2, pad, ...]
-        -> reorganized_kv_c_normed = [T0_0, T0_1, T0_2, T0_3, T0_4, T0_5,
-                                    T1_0, T1_1, T1_2, ...]
-        Args:
-            padded_local_chunk_seq_lens_lst: local chunk context lengths
-                under current CP rank.
-            local_context_lens_allranks: local context lengths on each CP rank.
-            sum_seq_len: the sum of cp_chunk_seq_lens_lst.
-            max_seq_len: the max value of cp_chunk_seq_lens_lst.
-            local_chunk_starts: per-request offsets in each rank's local cache.
-            chunk_idx: chunk idx of chunked_prefill.
-            toks: the number of tokens for local gather cache.
-        """
+        """Gather the padded shards, then restore both KV components together."""
         assert isinstance(chunked_context, DCPChunkedContextMetadata)
-        assert chunked_context.padded_local_chunk_seq_lens is not None
-        assert chunked_context.local_context_lens_allranks is not None
-        assert chunked_context.cu_seq_lens_lst is not None
-        assert chunked_context.max_seq_lens is not None
-        assert chunked_context.local_chunk_starts is not None
-        assert chunked_context.kv_rank_offsets is not None
-
-        padded_local_chunk_seq_lens_lst = chunked_context.padded_local_chunk_seq_lens[chunk_idx]
-        local_context_lens_allranks = chunked_context.local_context_lens_allranks
-        sum_seq_len = chunked_context.cu_seq_lens_lst[chunk_idx][-1]
-        max_seq_len = chunked_context.max_seq_lens[chunk_idx]
-        local_chunk_starts = chunked_context.local_chunk_starts[chunk_idx]
-        kv_rank_offsets = chunked_context.kv_rank_offsets[chunk_idx]
-        cache_kv_c_k_pe = torch.cat([kv_c_normed, k_pe], dim=-1)
-        cache_kv_c_k_pe = self._dcp_all_gather(cache_kv_c_k_pe, 0)
-
-        allgatered_kv_c_normed, allgatered_k_pe = cache_kv_c_k_pe.split(
-            [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-        )
-
-        kv_c_segments = []
-        k_pe_segments = []
-        src_token_idx = 0
-        max_seq_len_check = 0
-        for row, local_context_lens in enumerate(local_context_lens_allranks):
-            source_row = (
-                chunked_context.pcp_global_req_indices[row]
-                if chunked_context.pcp_global_req_indices is not None
-                else row
-            )
-            padded_local_chunk_seq_len = padded_local_chunk_seq_lens_lst[source_row]
-            if chunked_context.pcp_global_req_indices is not None:
-                assert chunked_context.padded_local_cu_seq_lens_lst is not None
-                src_token_idx = chunked_context.padded_local_cu_seq_lens_lst[chunk_idx][source_row]
-            cur_seq_len = 0
-            for rank, local_context_len in enumerate(local_context_lens):
-                local_chunk_len = min(
-                    max(0, local_context_len - local_chunk_starts[source_row]),
-                    padded_local_chunk_seq_len,
-                )
-                if local_chunk_len != 0:
-                    src_start = kv_rank_offsets[rank] + src_token_idx
-                    kv_c_segment = allgatered_kv_c_normed[src_start : src_start + local_chunk_len]
-                    k_pe_segment = allgatered_k_pe[src_start : src_start + local_chunk_len]
-                    kv_c_segments.append(kv_c_segment)
-                    k_pe_segments.append(k_pe_segment)
-                    cur_seq_len += local_chunk_len
-            max_seq_len_check = max(max_seq_len_check, cur_seq_len)
-            src_token_idx += padded_local_chunk_seq_len
-        if not kv_c_segments:
+        gathered = self._dcp_all_gather(torch.cat((kv_c_normed, k_pe), dim=-1), 0)
+        # Even ranks without a local history must join the collective above.
+        indices = chunked_context.reorg_indices[chunk_idx]
+        if indices.numel() == 0:
             return kv_c_normed[:0], k_pe[:0]
-        reorganized_kv_c_normed = torch.cat(kv_c_segments, dim=0)
-        reorganized_k_pe = torch.cat(k_pe_segments, dim=0)
-        assert reorganized_kv_c_normed.shape[0] == sum_seq_len, (
-            "DCP MLA KV reorg length mismatch: "
-            f"actual={reorganized_kv_c_normed.shape[0]}, "
-            f"expected={sum_seq_len}, chunk_idx={chunk_idx}, "
-            f"toks={toks}, local_chunk_starts={local_chunk_starts}, "
-            f"padded_local_chunk_seq_lens="
-            f"{padded_local_chunk_seq_lens_lst}, "
-            f"local_context_lens_allranks="
-            f"{local_context_lens_allranks}, "
-            f"cu_seq_lens={chunked_context.cu_seq_lens_lst[chunk_idx]}, "
-            f"max_seq_len={max_seq_len}, "
-            f"max_seq_len_check={max_seq_len_check}"
-        )
-        assert reorganized_k_pe.shape[0] == sum_seq_len
-        assert max_seq_len_check == max_seq_len
-        return reorganized_kv_c_normed, reorganized_k_pe
+        packed = gathered.index_select(0, indices)
+        latent, rope = packed.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        return latent.contiguous(), rope.contiguous()

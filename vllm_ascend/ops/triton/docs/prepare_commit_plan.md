@@ -61,14 +61,14 @@ plan and update their respective caches.
 
 ## Test Cases
 
-[`test_prepare_commit_plan_npu.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py) directly calls
+[`test_prepare_commit_plan_npu.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py) directly calls
 the wrapper and compares all six outputs against explicit integer expectations
 with zero tolerance. The two NPU cases cover identity and strided sampler
 mappings, oversized and negative acceptances, query and window clamping,
 empty and null rows, crossing and exact boundaries, and untouched capacity.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py
 ```
 
 ## Example

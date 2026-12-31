@@ -1,0 +1,9 @@
+pr: 23742
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a decode EngineCore crash (`AssertionError: Missing Core save block
+      table`) in KV Pool deployments that serve a pooled prefix hit through
+      asynchronous loading, for example an `AscendStoreConnector` with
+      `load_async=true` inside a `MultiConnector`. The engine no longer exits
+      when the first pooled prefix is loaded asynchronously.

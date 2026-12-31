@@ -22,7 +22,11 @@
         docker pull "$IMAGE"
         ```
 
-    #### Start the container {: #quick-start-atlas-950dt-container }
+    #### Start the Container {: #quick-start-atlas-950dt-container }
+
+    ???+ note "950DT container startup requirements"
+
+        Add `--pid=host` so that the container can see the host PID namespace. CPU binding is enabled by default on ARM-based 950DT Products servers and pins the host `uvb_poll_window_thread` threads; without this option, vLLM Ascend logs `uvb_poll_window_thread not found` at startup. See [CPU Binding](../user_guide/feature_guide/cpu_binding.md#requirements).
 
     === "Ubuntu"
 
@@ -34,18 +38,10 @@
         docker run --rm \
             --name vllm-ascend \
             --net=host \
+            --pid=host \
             --shm-size=1g \
-            --device /dev/davinci0 \
-            --device /dev/davinci_manager \
-            --device /dev/ummu \
-            --device /dev/uburma \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
+            -e ASCEND_VISIBLE_DEVICES=0 \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v "$MODEL_CACHE:/root/.cache" \
             -it "$IMAGE" bash
         ```
@@ -60,18 +56,10 @@
         docker run --rm \
             --name vllm-ascend \
             --net=host \
+            --pid=host \
             --shm-size=1g \
-            --device /dev/davinci0 \
-            --device /dev/davinci_manager \
-            --device /dev/ummu \
-            --device /dev/uburma \
-            --device /dev/hisi_hdc \
-            -v /usr/local/dcmi:/usr/local/dcmi \
+            -e ASCEND_VISIBLE_DEVICES=0 \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
-            -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-            -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-            -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-            -v /etc/ascend_install.info:/etc/ascend_install.info \
             -v "$MODEL_CACHE:/root/.cache" \
             -it "$IMAGE" bash
         ```

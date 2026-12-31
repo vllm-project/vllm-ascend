@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.forward_context import override_forward_context
 
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -22,12 +24,35 @@ from vllm_ascend.ops.fused_moe.eplb import map_to_physical, record_expert_tokens
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
 from vllm_ascend.ops.fused_moe.prepare_finalize import PrepareAndFinalizeWithAllGather
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
-from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
+from vllm_ascend.ops.fused_moe.router.eplb_router import AscendEplbRouter
+
+pytestmark = pytest.mark.usefixtures("mock_npu_histc")
 
 
-@pytest.fixture(autouse=True)
-def v2_forward_context(monkeypatch):
-    monkeypatch.setattr(afc, "_USE_V2_EXTRA_KWARGS", True)
+def test_allgather_prefill_counts():
+    num_tokens, top_k = 20480, 10
+    num_experts, local_experts = 512, 64
+    rng = torch.Generator().manual_seed(1024)
+    routes = torch.randint(num_experts, (num_tokens, top_k), generator=rng, dtype=torch.int32)
+    mask = torch.rand(num_tokens, generator=rng) > 0.3
+    # Exercise both sides of every rank boundary, including the two outer bounds.
+    edges = torch.arange(0, num_experts + 1, local_experts, dtype=routes.dtype)
+    routes[:2, : edges.numel()] = torch.stack((edges - 1, edges))
+    mask[:2] = True
+
+    valid = routes[mask]
+    expected = torch.bincount(valid[(valid >= 0) & (valid < num_experts)], minlength=num_experts)
+    counts = [
+        count_allgather_tokens(routes, mask, start, local_experts) for start in range(0, num_experts, local_experts)
+    ]
+    torch.testing.assert_close(torch.cat(counts), expected)
+
+
+@pytest.mark.parametrize("rows", [0, 4], ids=["empty", "fully_masked"])
+def test_allgather_no_eligible_tokens(rows):
+    routes = torch.zeros((rows, 1), dtype=torch.int32)
+    mask = torch.zeros(rows, dtype=torch.bool)
+    torch.testing.assert_close(count_allgather_tokens(routes, mask, 0, 1), torch.tensor([0]))
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
@@ -67,7 +92,7 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
             allgather_expert_replica_routing_table=table,
         )
         router = SimpleNamespace(eplb_state=layer_state, _validate_eplb_state=lambda: None)
-        physical = _ascend_apply_eplb_mapping(router, logical_ids)
+        physical = AscendEplbRouter._apply_eplb_mapping(router, logical_ids)
         local = (physical >= rank * 3) & (physical < (rank + 1) * 3)
         owners.add_(local)
         # TP ranks have the same inputs; ownership, rather than dividing load
@@ -155,7 +180,7 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
             expert_replica_routing_table=ranked, allgather_expert_replica_routing_table=torch.zeros_like(ranked)
         ),
     )
-    assert _ascend_apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
+    assert AscendEplbRouter._apply_eplb_mapping(router, torch.tensor([[0, 1]])).tolist() == [[3, 3]]
 
 
 @pytest.mark.parametrize("padding_source", ["draft", "context", "unpadded_count"])
@@ -236,6 +261,20 @@ def _record(state, gather):
         num_source_tokens=2,
         all_gather_mask=gather,
     )
+
+
+@pytest.mark.parametrize("pass_index, expected_load", [(0, 0), (1, 2), (2, 2), (None, 2)])
+def test_record_load_skips_only_first_loop_pass(monkeypatch, pass_index, expected_load):
+    monkeypatch.setattr(state_module, "dbo_current_ubatch_id", lambda: 0)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_record_expert_tokens", record_expert_tokens)
+    state = _mask_layer_state()
+    gather = MagicMock(side_effect=lambda mask: mask)
+    replay = afc.loop_pass(pass_index) if pass_index is not None else nullcontext()
+    with override_forward_context(_forward_context()), replay:
+        _record(state, gather)
+
+    assert gather.call_count == (0 if pass_index == 0 else 1)
+    assert state.expert_load_view.item() == expected_load
 
 
 def test_source_mask_is_gathered_once_for_all_layers_of_a_model(monkeypatch):
@@ -386,12 +425,10 @@ def test_eplb_recording_preserves_order_and_source_eligibility(
     )
     layer = AscendRoutedExperts.__new__(AscendRoutedExperts)
     layer.router = SimpleNamespace(eplb_state=state)
-    layer._use_v2_model_runner = True
     layer.enable_npugraph_ex_static_kernel = False
     layer.moe_config = config
     layer._select_experts = select_experts
     object.__setattr__(layer, "quant_method", SimpleNamespace(apply=apply_experts))
-    layer.dynamic_eplb = False
     layer.return_with_event = False
     context = SimpleNamespace(
         is_padding=torch.zeros(4, dtype=torch.bool),

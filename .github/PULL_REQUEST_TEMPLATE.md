@@ -1,6 +1,6 @@
 <!--  Thanks for sending a pull request!
 
-BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/en/latest/contributing/overview.html
+BEFORE SUBMITTING, PLEASE READ https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/
 
 -->
 ### What this PR does / why we need it?
@@ -10,6 +10,9 @@ If possible, please consider writing useful notes for better and faster reviews 
 
 - Please clarify why the changes are needed. For instance, the use case and bug description.
 
+- Present the three-step reasoning from AGENTS.md (purpose, implementation,
+  architecture). If a step does not apply, say so in one line.
+
 - Fixes #
 -->
 
@@ -18,16 +21,31 @@ If possible, please consider writing useful notes for better and faster reviews 
 Note that it means *any* user-facing change including all aspects such as API, interface or other behavior changes.
 Documentation-only updates are not considered user-facing changes.
 
-If yes, add a release note fragment `release_notes/fragments/<PR number>.yaml` in this PR.
-If no, no fragment is needed. When unsure, add one; the release manager can drop extras later.
-See release_notes/README.md for the principles and format.
+Answer with one of these two lines, replacing this comment:
+  `No — <one sentence: what the change is and why users cannot observe it>`
+  `Yes — release_notes/fragments/<PR number>.yaml`
+
+A fragment is needed only if you can write a user sentence: "Users can now ...",
+"Users no longer ...", or "Users should be aware that ...". If you cannot, there is
+no fragment. Do not add one just to be safe. See release_notes/README.md.
 -->
 
 ### How was this patch tested?
 <!--
-CI passed with new added/existing test.
-If it was tested in a way different from regular unit tests, please clarify how you tested step by step, ideally copy and paste-able, so that other reviewers can test and check, and descendants can verify in the future.
-If tests were not added, please describe why they were not added and/or why it was difficult to add.
+Give the commands and observed results for this revision. If you did not add tests, explain why.
+For inference accuracy or performance changes, identify the baseline and PR revisions and include
+the applicable evidence below. Link longer logs and note any relevant checks still pending.
+
+- For accuracy, name the model, dataset (split and sample count), and metric. Report baseline and PR scores
+  and their difference under the same evaluation settings.
+- For performance, name the model, NPU type, and card count. State whether
+  prefill and decode are colocated or disaggregated. For disaggregation, give instances per side and cards
+  per instance. Report input and output lengths in tokens (or their distributions) and request concurrency.
+  Compare the same workload and report both values, units, and the change for the claimed metric
+  (e.g. output tokens/s or P95 time per output token in ms).
+- For an optimization, say whether it uses a shared path across NPUs (e.g. A3 and A5) or a chip-specific path.
+  Give results separately for each NPU and deployment mode tested, and identify any untested configurations
+  within the claimed scope.
 -->
 
 ---

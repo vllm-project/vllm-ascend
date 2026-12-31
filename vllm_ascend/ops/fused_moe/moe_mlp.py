@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 
 
+from contextlib import suppress
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -56,27 +58,46 @@ def apply_moe_mlp(
     """
 
     # When LoRA adapter is used in quantized weight, use individual lora impl.
-    if mlp_compute_input.quant.is_quant and mlp_compute_input.lora_context is not None:
-        from vllm_ascend.lora.fused_moe import has_lora
+    use_unfused_for_lora = False
+    lora_context = mlp_compute_input.lora_context
+    if mlp_compute_input.quant.is_quant and lora_context is not None:
+        from vllm_ascend.lora.fused_moe import (
+            has_lora,
+            reset_lora_indices,
+            should_use_unfused_quant_moe_for_lora,
+        )
 
-        if has_lora(mlp_compute_input.lora_context):
+        if has_lora(lora_context):
             from vllm_ascend.lora.quant_moe import quant_apply_mlp_with_moe_lora
 
             return quant_apply_mlp_with_moe_lora(
                 mlp_compute_input=mlp_compute_input,
                 quant_method=quant_method,
             )
+        use_unfused_for_lora = should_use_unfused_quant_moe_for_lora(
+            lora_context,
+            mlp_compute_input.quant.quant_type,
+        )
 
-    if quant_method.supports_fused_activation(mlp_compute_input.activation):
-        hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
-    else:
-        hidden_states = quant_method.apply_gmm1(mlp_compute_input)
-        hidden_states = _unified_apply_activation(mlp_compute_input, hidden_states, quant_method)
-        hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
+    try:
+        if use_unfused_for_lora and mlp_compute_input.hidden_states.shape[0] == 0:
+            from vllm_ascend.lora.quant_moe import empty_quant_moe_lora_output
 
-    before_gmm2_evt = maybe_record_event()
-    hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
-    return hidden_states, before_gmm2_evt
+            return empty_quant_moe_lora_output(mlp_compute_input, quant_method), maybe_record_event()
+
+        if not use_unfused_for_lora and quant_method.supports_fused_activation(mlp_compute_input.activation):
+            hidden_states, act_out_scale = quant_method.apply_gmm1_act_quant(mlp_compute_input)
+        else:
+            hidden_states = quant_method.apply_gmm1(mlp_compute_input)
+            hidden_states = _unified_apply_activation(mlp_compute_input, hidden_states, quant_method)
+            hidden_states, act_out_scale = quant_method.apply_act_quant(mlp_compute_input, hidden_states)
+
+        before_gmm2_evt = maybe_record_event()
+        hidden_states = quant_method.apply_gmm2(mlp_compute_input, hidden_states, act_out_scale)
+        return hidden_states, before_gmm2_evt
+    finally:
+        if mlp_compute_input.quant.is_quant and lora_context is not None:
+            reset_lora_indices(lora_context)
 
 
 def _unified_apply_activation(
@@ -91,12 +112,17 @@ def _unified_apply_activation(
             linear_beta=mlp_compute_input.activation_situ_linear_beta,
         )
     elif activation == MoEActivation.SWIGLUOAI:
-        weights = quant_method.get_mlp_weights(mlp_compute_input.layer)
-        w1 = weights.w1
-        if isinstance(w1, list):
-            w1 = w1[0]
-        hidden_size = w1.shape[-1]
-        hidden_states = AscendSwigluOAIAndMul.swiglu_oai_forward(hidden_states.view(-1, hidden_size))
+        if quant_method is not None and mlp_compute_input.layer is not None:
+            with suppress(NotImplementedError):
+                weights = quant_method.get_mlp_weights(mlp_compute_input.layer)
+                if isinstance(weights, tuple):
+                    w1, _ = weights
+                else:
+                    w1 = weights.w1
+                if isinstance(w1, list):
+                    w1 = w1[0]
+                hidden_states = hidden_states.view(-1, w1.shape[-1])
+        hidden_states = AscendSwigluOAIAndMul.swiglu_oai_forward(hidden_states)
     elif activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
         hidden_states = DeviceOperator.clipped_swiglu(
             hidden_states,
@@ -105,13 +131,17 @@ def _unified_apply_activation(
             swiglu_beta=mlp_compute_input.swiglu_beta,
         )
     elif activation == MoEActivation.SWIGLUSTEP:
-        hidden_states = AscendSwigluStepAndMul.swiglustep_forward(hidden_states, limit=7.0)
+        hidden_states = AscendSwigluStepAndMul.swiglustep_forward(
+            hidden_states, limit=mlp_compute_input.swiglustep_limit
+        )
     elif activation == MoEActivation.GELU:
         gate, up = hidden_states.chunk(2, dim=-1)
         hidden_states = torch.nn.functional.gelu(gate) * up
     elif activation == MoEActivation.GELU_TANH:
         gate, up = hidden_states.chunk(2, dim=-1)
         hidden_states = torch.nn.functional.gelu(gate, approximate="tanh") * up
+    elif activation == MoEActivation.RELU2_NO_MUL:
+        hidden_states = hidden_states.relu().square_()
     else:
         if mlp_compute_input.swiglu_limit > 0:
             gate, up = hidden_states.chunk(2, dim=-1)
