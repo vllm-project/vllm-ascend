@@ -1,0 +1,6 @@
+pr: 27067
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where padded query rows could pass NaNs from attention
+      into later layers when using sequence parallelism or FlashComm1.
