@@ -14,8 +14,11 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config, is_optimized_deepep_mega_moe_requested
 from vllm_ascend.device.device_config import get_npu_cube_core_num
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
+from vllm_ascend.ops.fused_moe.mega_moe_backend import MegaMoEBackend
+from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.third_party.deepgemm import load_deepgemm_for_flashmla
 
 _SUPPORTED_DEEPEP_CUBE_COUNTS = (28, 32, 36)
@@ -92,8 +95,26 @@ def _resolve_ranks_per_node(group) -> int:
     return ranks_per_node if ranks_per_node > 0 and group.world_size % ranks_per_node == 0 else 0
 
 
-class DeepEpMegaMoEExperts:
+class DeepEpMegaMoEExperts(MegaMoEBackend):
     """Standalone DeepEP MegaMoE experts backend over EP symmetric memory."""
+
+    @classmethod
+    def is_supported(
+        cls,
+        moe_config: Any,
+        quant_type: QuantType,
+        packed_weights: Any,
+        *,
+        backend_name: str,
+    ) -> bool:
+        return bool(
+            moe_config.ep_size > 1
+            and quant_type == QuantType.W4A8MXFP
+            and packed_weights is not None
+            and packed_weights.mma_type == "fp8xfp4"
+            and get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MOE)
+            and deepep_device_supported(moe_config.ep_group)
+        )
 
     def __init__(self, layer):
         config = get_current_vllm_config()

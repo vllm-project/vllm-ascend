@@ -608,10 +608,10 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         moe_config = getattr(layer, "moe_config", None)
         if getattr(moe_config, "deepgemm_mega_moe", False) is True:
-            from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmExperts
+            from vllm_ascend.ops.fused_moe.mega_moe_backend import build_mega_moe_experts
 
             # The native packer consumes the original checkpoint weights and scales.
-            layer._deepgemm_mega_moe = DeepGemmExperts(layer)
+            layer._deepgemm_mega_moe = build_mega_moe_experts(layer)
             layer._already_called_process_weights_after_loading = True
             return
 

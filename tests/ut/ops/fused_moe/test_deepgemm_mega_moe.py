@@ -1159,7 +1159,7 @@ def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch
     import weakref
 
     import vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 as w8_quant
-    from vllm_ascend.ops.fused_moe import moe_comm_method
+    from vllm_ascend.ops.fused_moe import deepgemm_mega_moe, mega_moe_backend, moe_comm_method
     from vllm_ascend.quantization.quant_type import QuantType
 
     backend, config, group, dependency = context
@@ -1181,10 +1181,9 @@ def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch
     _mock_comm_implementations(monkeypatch, moe_comm_method)
     moe_cfg = SimpleNamespace(ep_size=8, ep_group=group, num_experts=256, num_local_experts=32)
     with (
-        patch.object(moe_comm_method, "is_deepgemm_mega_moe_requested", return_value=True),
-        patch.object(moe_comm_method, "is_optimized_deepgemm_mega_moe_requested", return_value=False),
+        patch.object(mega_moe_backend, "_get_requested_moe_backend", return_value="deep_gemm_mega_moe"),
         patch.object(
-            moe_comm_method,
+            deepgemm_mega_moe,
             "get_current_hardware_profile",
             return_value=SimpleNamespace(supports=lambda _: True),
         ),
@@ -1200,6 +1199,7 @@ def test_w8a8_mxfp8_quantization_declares_and_packs_weights(context, monkeypatch
             moe_cfg, QuantType.W8A8MXFP, packed_weights=scheme.deepgemm_packed_weights
         )
     assert moe_cfg.deepgemm_mega_moe is True
+    assert moe_cfg.mega_moe_backend_cls is deepgemm_mega_moe.DeepGemmExperts
 
     # Build a W8A8 layer with float8_e4m3fn routed weights and shared experts.
     w8_layer = torch.nn.Module()
@@ -1302,13 +1302,16 @@ def test_w8a8_rejects_unpatched_deepgemm_wheel(context):
 )
 def test_draft_route_follows_layer_setup(monkeypatch, draft_backend, draft_quant, packed, expected):
     import vllm_ascend.ascend_forward_context as afc
+    from vllm_ascend.ops.fused_moe import deepgemm_mega_moe, mega_moe_backend
     from vllm_ascend.ops.fused_moe import moe_comm_method as comm
+    from vllm_ascend.platform import NPUPlatform
     from vllm_ascend.quantization.quant_type import QuantType
 
     _mock_comm_implementations(monkeypatch, comm)
     ep_group = SimpleNamespace(world_size=8, _deepgemm_supported=True)
     profile = SimpleNamespace(supports=lambda _: True, moe_comm_policy=afc.MoECommPolicy.CAPACITY_AND_WORLD_SIZE)
-    monkeypatch.setattr(comm, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr("vllm.platforms.current_platform", NPUPlatform)
+    monkeypatch.setattr(deepgemm_mega_moe, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(afc, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(afc, "get_ep_group", lambda: ep_group)
     monkeypatch.setattr(afc, "get_mc2_tokens_capacity", lambda: 128)
@@ -1334,10 +1337,7 @@ def test_draft_route_follows_layer_setup(monkeypatch, draft_backend, draft_quant
         moe = SimpleNamespace(ep_size=8, ep_group=ep_group, num_experts=256, num_local_experts=32)
         mma = "fp8xfp4" if quant is QuantType.W4A8MXFP else "fp8xfp8"
         weights = DeepGemmPackedWeights(0, mma_type=mma) if packed else None
-        monkeypatch.setattr(comm, "is_deepgemm_mega_moe_requested", lambda: backend != "auto")
-        monkeypatch.setattr(
-            comm, "is_optimized_deepgemm_mega_moe_requested", lambda: backend == "deep_gemm_mega_moe_opt"
-        )
+        monkeypatch.setattr(mega_moe_backend, "_get_requested_moe_backend", lambda _cfg=None, b=backend: b)
         comm.setup_moe_comm_method(moe, quant, packed_weights=weights)
         afc.record_deepgemm_moe_layer(name, moe.deepgemm_mega_moe)
 

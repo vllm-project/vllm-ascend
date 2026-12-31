@@ -1212,11 +1212,7 @@ def _uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> boo
     from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
     from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 
-    if (
-        not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs()
-        or getattr(moe_config, "deepgemm_mega_moe", False) is True
-        or getattr(moe_config, "deepep_mega_moe", False) is True
-    ):
+    if not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs() or moe_config.deepgemm_mega_moe:
         return False
     # A5 MegaMoE writes every row. Draft quantization can still fall back to
     # plain MC2 after weight loading, so only exempt the target here.

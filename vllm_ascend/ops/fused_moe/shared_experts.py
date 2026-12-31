@@ -259,17 +259,14 @@ class AscendSharedExperts:
         dispatches to MegaMoe. Any unsupported configuration keeps the
         standalone shared-expert execution unchanged.
         """
-        use_deepgemm = getattr(self.moe_config, "deepgemm_mega_moe", False) is True
-        use_deepep = getattr(self.moe_config, "deepep_mega_moe", False) is True
-        backend_name = "DeepEP" if use_deepep else "DeepGEMM"
         # MegaMoe's fused shared ABI does not own the DP-axis AG/RS.
         if getattr(self, "finegrained_tp_group", None) is not None:
-            if use_deepgemm or use_deepep:
-                raise ValueError(f"{backend_name} requires replicated shared weights for fused shared experts")
+            if getattr(self.moe_config, "deepgemm_mega_moe", False) is True:
+                raise ValueError("DeepGEMM requires replicated shared weights for fused shared experts")
             return
-        if use_deepgemm or use_deepep:
+        if getattr(self.moe_config, "deepgemm_mega_moe", False) is True:
             if reason := self._megamoe_shared_incompatibility():
-                raise ValueError(f"{backend_name} cannot fuse this shared expert: {reason}")
+                raise ValueError(f"DeepGEMM cannot fuse this shared expert: {reason}")
             # The routed layer's post-load hook packs both FP8 linears directly
             # from their checkpoint tensors. Keep the normal mode-3 forward.
             self._wrap_linear_for_megamoe_fusion(self.layer.gate_up_proj, "w1", preserve_checkpoint=True)
