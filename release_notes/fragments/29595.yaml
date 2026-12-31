@@ -1,0 +1,19 @@
+pr: 29595
+entries:
+  - category: feature
+    text: >-
+      Added experimental eager Qwen4 tree verification and DFlash auxiliary-state
+      transport for prefill/decode deployments behind tree_spec_config.
+    model: Qwen4
+  - category: performance
+    text: >-
+      Qwen4 DFlash tree users can enable tree_spec_config.qsa_deferred_state
+      with qsa_chain_segments="enabled" to reduce cache-state snapshot copies
+      for a main chain with one side leaf. The new option defaults to false.
+    model: Qwen4
+  - category: bugfix
+    text: >-
+      BF16 Qwen4 PLE residual addition rounds the first sum before the outer
+      residual to match the two-add model definition. Generated token sequences
+      can differ from earlier versions, including ordinary MTP.
+    model: Qwen4
