@@ -15,14 +15,20 @@
 # limitations under the License.
 #
 
-"""Allow Ascend-supported non-gated MoE activations in FusedMoEConfig."""
+"""Support non-gated MoE activations and FastEEP expert allocation."""
 
+import sys
 from functools import wraps
+from inspect import signature
 
+import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
+import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.platforms import current_platform
 
+from vllm_ascend.distributed.fasteep.policy import is_fasteep
 from vllm_ascend.utils import vllm_version_is
 
 _PATCH_MARKER = "_vllm_ascend_fused_moe_config_patch"
@@ -61,3 +67,30 @@ def _patch_fused_moe_config() -> None:
 
 if vllm_version_is("0.36.0"):
     _patch_fused_moe_config()
+
+_original_factory = _fused_moe_layer.FusedMoEFactory
+
+
+@wraps(_original_factory)
+def _fasteep_factory(*args, **kwargs):
+    if not is_fasteep(get_current_vllm_config_or_none()):
+        return _original_factory(*args, **kwargs)
+
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    # The native factory requires EPLB to allocate redundant slots. FastEEP
+    # supplies its own placement when the Ascend runner takes over routing.
+    bound = signature(_original_factory).bind(*args, **kwargs)
+    redundancy = get_ascend_config().fasteep.num_redundant_experts
+    if bound.arguments.get("num_redundant_experts", 0) not in (0, redundancy):
+        raise ValueError("Conflicting FastEEP and model redundant expert counts.")
+    bound.arguments.update(enable_eplb=True, num_redundant_experts=redundancy)
+    return _original_factory(*bound.args, **bound.kwargs)
+
+
+_fused_moe_layer.FusedMoEFactory = _fasteep_factory
+_fused_moe_pkg.FusedMoEFactory = _fasteep_factory
+for module_name, module in list(sys.modules.items()):
+    if module_name.startswith("vllm.model_executor.models.") and module is not None:
+        if module.__dict__.get("FusedMoEFactory") is _original_factory:
+            module.FusedMoEFactory = _fasteep_factory

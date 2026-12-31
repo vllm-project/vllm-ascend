@@ -175,6 +175,9 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             routed_scale_mode = (
                 RoutedScaleMode.OUTPUT_FP16_GUARD if divide_shared_output_in_fp16 else RoutedScaleMode.ROUTER
             )
+        if getattr(routed_experts, "fasteep_placement", None) is not None:
+            # The FastEEP placement already maps logical IDs to physical slots.
+            router.eplb_state = None
         super().__init__(
             layer_name,
             moe_config,
