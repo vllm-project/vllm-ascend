@@ -6,11 +6,13 @@ from unittest.mock import Mock, patch
 import torch
 from vllm import envs
 from vllm.config import set_current_vllm_config
+from vllm.config.load import LoadConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload import initialize_layerwise_reload, record_metadata_for_reloading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
@@ -73,7 +75,6 @@ class TestOnlineMxfp8(TestBase):
             hidden_dim_unpadded=128,
             intermediate_size_per_partition_unpadded=64,
         )
-        layer.num_experts = 2
         layer.local_num_experts = 2
         layer.expert_map_manager = Mock(num_fused_shared_experts=0)
         layer.quant_config = self.config
@@ -116,10 +117,16 @@ class TestOnlineMxfp8(TestBase):
                 layer, 96, [64], 96, 64, layer.params_dtype, weight_loader=default_weight_loader
             )
         record_metadata_for_reloading(layer)
-        pointers = None
+        config = create_mock_vllm_config()
+        config.load_config = LoadConfig(load_format="dummy")
+        with (
+            set_current_vllm_config(config),
+            patch.object(mxfp8.torch_npu, "npu_dynamic_mx_quant", side_effect=quantize),
+        ):
+            DummyModelLoader(config.load_config).load_weights(layer, config.model_config)
+        pointers = layer.weight.data_ptr(), layer.weight_scale.data_ptr()
         for value in (1, 2):
-            if pointers is not None:
-                initialize_layerwise_reload(layer)
+            initialize_layerwise_reload(layer)
             self.assertTrue(layer.weight.is_meta)
             self.assertEqual(layer.weight.dtype, torch.bfloat16)
             source = (torch.arange(64 * 96).reshape(64, 96) % 7 + value).to(torch.bfloat16)
@@ -131,10 +138,7 @@ class TestOnlineMxfp8(TestBase):
             # Three groups of 32 elements, with a zero in the final scale pair.
             scales = torch.nn.functional.pad(source[:, ::32].to(torch.uint8), (0, 1))
             self.assertTrue(torch.equal(layer.weight_scale, scales.reshape(64, 2, 2).transpose(0, 1)))
-            if pointers is None:
-                pointers = layer.weight.data_ptr(), layer.weight_scale.data_ptr()
-            else:
-                self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
+            self.assertEqual((layer.weight.data_ptr(), layer.weight_scale.data_ptr()), pointers)
 
     def test_direct_linear_loads_weight_and_unpadded_scales(self):
         method = self._get_method("direct", self.layer, "proj")

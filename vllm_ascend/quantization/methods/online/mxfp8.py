@@ -7,7 +7,7 @@ from functools import partial
 
 import torch
 import torch_npu
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase, register_weight_loader_v2_supported_method
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
@@ -42,6 +42,16 @@ def _convert_weight(layer: torch.nn.Module, name: str, scale_alg: int) -> None:
     replace_parameter(layer, f"{name}_scale", scale)
 
 
+def _is_dummy_init(layer: torch.nn.Module) -> bool:
+    # DummyModelLoader fills tensors directly. Subsequent updates use the real
+    # shard loaders even when the server was started with --load-format dummy.
+    info = get_layerwise_info(layer)
+    if info.kernel_tensors is not None or info.loaded_weights:
+        return False
+    config = get_current_vllm_config_or_none()
+    return config is not None and config.load_config.load_format == "dummy"
+
+
 @register_weight_loader_v2_supported_method
 class AscendMxfp8OnlineLinearMethod(AscendOnlineLinearMethod):
     activation_quant_key = kMxfp8Dynamic
@@ -49,8 +59,7 @@ class AscendMxfp8OnlineLinearMethod(AscendOnlineLinearMethod):
     quant_method: AscendW8A8MXFP8DynamicLinearMethod
 
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
-        # DummyModelLoader initializes tensors directly, bypassing the shard loaders.
-        if get_layerwise_info(layer).loaded_weights:
+        if not _is_dummy_init(layer):
             error = self.get_linear_load_error(layer)
             if error:
                 raise ValueError(error)
@@ -63,7 +72,7 @@ class AscendMxfp8OnlineMoEMethod(AscendOnlineFusedMoEMethod):
     quant_method: AscendW8A8MXFP8DynamicFusedMoEMethod
 
     def _quantize_weights(self, layer: torch.nn.Module) -> None:
-        if get_layerwise_info(layer).loaded_weights:
+        if not _is_dummy_init(layer):
             error = self.get_expert_load_error(layer)
             if error:
                 raise ValueError(error)
