@@ -707,6 +707,8 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
 === "A2 Series"
 
+    <a id="52-a2-series"></a>
+
     This example deploys one Prefill (P) and one Decode (D) service on a single A2 host. P runs on one NPU with TP=1 and DP=1; D runs on two NPUs with TP=1 and DP=2. P processes the prompt and produces the KV cache; D retrieves it through `MooncakeConnectorV2` and generates the output. Clients send requests through the standard Pull proxy.
 
     | Service | Physical NPU | TP | DP | HTTP port | Mooncake port |
@@ -961,7 +963,7 @@ For other deployments, use their configured API port. The Atlas 300I Duo example
 
     A ready service returns HTTP `200`. This checks process readiness only; verify generation and KV transfer through the proxy in the A2 Proxy and Functional Verification section. If D does not become ready, check the visible NPU, the NIC and `local_ip` mapping, HTTP port `30070`, Mooncake port `56470`, and A2 communication setup.
 
-    #### A2 Proxy and Functional Verification
+    #### A2 Proxy and Functional Verification {: #52-a2-proxy-and-functional-verification }
 
     After P and D are ready, run the standard Pull proxy for `MooncakeConnectorV2` in a third terminal in the container. The script is at [`examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py`](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py), relative to the repository root. With the bind mount above, enter its directory before starting the proxy. P, D, and the proxy share the service IP and use different HTTP ports:
 
@@ -1255,7 +1257,7 @@ Add a shared Memcache DRAM KV cache pool to the ordinary PD deployment for your 
 
 #### 5.3.1 Prepare Memcache {: #531-prepare-memcache }
 
-Both examples run on one host. A3 runs P, D, the standalone LocalService, and MetaService in one container. 950DT uses two host-networked serving containers and runs MetaService in the Prefill container. Prepare the container using the [A3](#52-a3-series) or [950DT](#52-950dt-products) tab in Section 5.2, then check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible Memcache and MemFabric packages, each at least version 1.3.0.
+Both examples run on one host. A3 runs P, D, the standalone LocalService, and MetaService in one container. A2 runs P, D, and MetaService in one container and relies on the embedded LocalService of each vLLM worker instead of a standalone process. 950DT uses two host-networked serving containers and runs MetaService in the Prefill container. Prepare the container using the [A3](#52-a3-series), [A2](#52-a2-series), or [950DT](#52-950dt-products) tab in Section 5.2, then check the hardware requirements in the corresponding tab below. Use the same checkpoint revision and tokenizer for P and D. Check that the selected vLLM Ascend image has compatible Memcache and MemFabric packages, each at least version 1.3.0.
 
 If either package is missing, follow the software installation step in the [Memcache deployment guide](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend) using the Python environment that runs `vllm`. Ensure that `/etc/hccn.conf` and the host Ascend driver directory are available in the container. Check that `/usr/local/Ascend/driver/version.info` is readable and that MemFabric supports the driver.
 
@@ -1861,7 +1863,7 @@ export PYTHONHASHSEED=0
 
 === "A2 Series"
 
-    This tab extends the single-host A2 deployment in [Section 5.2](#52-a2-series) with a shared Memcache DRAM KV cache pool. On A2 the pool provider is the Prefill worker itself: the first Prefill instance that registers takes pool rank 0 and contributes host DRAM, so no standalone LocalService process is needed.
+    This tab extends the single-host A2 deployment in [Section 5.2](#52-a2-series) with a shared Memcache DRAM KV cache pool. On A2 no standalone LocalService process is needed: every vLLM worker starts an embedded LocalService and contributes its configured `dram.size` of host DRAM to the pool, so size `dram.size` per worker.
 
     The example uses four Prefill instances and one Decode instance (`4P1D`) over six NPUs, which matches the production A2 PD shape used for long-context serving. Two independent Prefill instances are also valid; keep the port and rank tables consistent with the number of instances you start.
 
@@ -1913,7 +1915,9 @@ export PYTHONHASHSEED=0
 
     **`mmc-local.conf` — P and D vLLM workers**
 
-    All three A2 workers use this file. The Prefill worker that registers first takes pool rank 0 and contributes `64GB` of host DRAM; the remaining workers contribute nothing. Adjust `dram.size` to the host memory available after reserving memory for vLLM and the operating system.
+    All A2 workers use this file. Every vLLM worker starts an embedded LocalService and contributes its configured `dram.size` of host DRAM, so with `64GB` each of the four Prefill instances and the Decode worker reserves `64GB`. Set `dram.size` to the host memory that each worker can spare after reserving memory for vLLM and the operating system, or set `dram.size = 0GB` in a separate `mmc-local.conf` for Decode so that only Prefill contributes.
+
+    With `64GB` per worker on a five-process 4P1D deployment, the pool reserves `320GB` of host DRAM. Lower the value if the host has less memory to spare.
 
     ```ini
     ock.mmc.meta_service_url = tcp://<META_SERVICE_IP>:5110
@@ -1954,7 +1958,7 @@ export PYTHONHASHSEED=0
 
     ##### Update the P and D launchers
 
-    Apply the pooling fragment below to both `run_p.sh` and `run_d.sh` from Section 5.2. Insert it after the existing environment exports and before `vllm serve`. This wraps the existing Mooncake configuration in `MultiConnector`, keeps the engine ID on the outer config, and adds `AscendStoreConnector` as the second connector.
+    The Section 5.2 A2 launchers pass the Mooncake JSON inline to `--kv-transfer-config` and never define `kv_config`, unlike the A3 launchers. To apply the pooling fragment to `run_p.sh` and `run_d.sh` from Section 5.2, first store that inline JSON in `kv_config`, for example `kv_config='{"kv_connector": "MooncakeConnectorV2", ...}'` with the same body, and change the flag to `--kv-transfer-config "$kv_config"`. Then insert the fragment after the environment exports and before `vllm serve`, and replace `<LOOKUP_RPC_PORT>` with the per-worker port. Alternatively, skip the fragment and use the complete `run_p_pool.sh` and `run_d_pool.sh` launchers below, which already contain the pooled configuration. This wraps the existing Mooncake configuration in `MultiConnector`, keeps the engine ID on the outer config, and adds `AscendStoreConnector` as the second connector.
 
     Two A2-specific settings are required:
 
@@ -1998,7 +2002,7 @@ export PYTHONHASHSEED=0
     )
     ```
 
-    With four Prefill instances and one Decode group, use `47` through `50` for Prefill 0 through Prefill 3 and `51` for the Decode worker — `lookup_rpc_port=$((47 + die))` in the Prefill launcher derives the same values. Each Prefill takes its own `engine_id` (`p0` to `p3`) so the Memcache pool can tell the four Prefill workers apart; keep the `engine_id` only on the outer `MultiConnector` and drop it from the inner `MooncakeConnectorV2` entry, because a second copy raises `TypeError: got multiple values for keyword argument 'engine_id'`.
+    With four Prefill instances and one Decode group, use `47` through `50` for Prefill 0 through Prefill 3 and `51` for the Decode worker — `lookup_rpc_port=$((47 + die))` in the Prefill launcher derives the same values. Each Prefill takes its own `engine_id` (`p0` to `p3`) so that `MooncakeConnectorV2` can identify the source Prefill engine; the Memcache pool distinguishes the LocalServices by registration and rank instead. Keep the `engine_id` only on the outer `MultiConnector` and drop it from the inner `MooncakeConnectorV2` entry, because a second copy raises `TypeError: got multiple values for keyword argument 'engine_id'`.
 
     ##### Complete Prefill launcher {: #53-a2-pooled-prefill-launcher }
 
@@ -2015,7 +2019,8 @@ export PYTHONHASHSEED=0
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
-    model=<YOUR_MODEL_PATH>
+    # Set this to the local W8A8 checkpoint directory downloaded in Section 3.1.
+    model="<YOUR_MODEL_PATH>"
 
     # Instance layout: NPUs 0-3 run Prefill, NPUs 4-5 run Decode.
     case "${1:-}" in
@@ -2162,7 +2167,8 @@ export PYTHONHASHSEED=0
     nic_name="<SERVICE_NIC>"
     local_ip="<LOCAL_SERVICE_IP>"
     memcache_config_dir="<MEMCACHE_CONFIG_DIR>"
-    model=<YOUR_MODEL_PATH>
+    # Set this to the local W8A8 checkpoint directory downloaded in Section 3.1.
+    model="<YOUR_MODEL_PATH>"
 
     # Decode owns NPUs 4 and 5 as one DP2 group, so its lookup port follows the
     # four Prefill instances.
@@ -2295,12 +2301,12 @@ export PYTHONHASHSEED=0
 1. Complete the startup and readiness checks in the tab for your hardware. On A3, start the workers only after the standalone LocalService has registered its DRAM.
 
     - **A3:** Run `bash run_p_pool.sh 0`, `bash run_p_pool.sh 1`, `bash run_d_pool.sh 0`, and `bash run_d_pool.sh 1` in four separate terminals. If you applied the pooling fragment directly to `run_p.sh` and `run_d.sh`, use those filenames with the same arguments.
-    - **A2:** Start MetaService first, then run `bash run_p_pool.sh 0` through `bash run_p_pool.sh 3` in four separate terminals, and finally `bash run_d_pool.sh` in a fifth. All five share one container and one network namespace. Starting the Prefill instances first keeps the pool provider registration deterministic and lets the Decode worker find a populated pool.
+    - **A2:** Start MetaService first, then run `bash run_p_pool.sh 0` through `bash run_p_pool.sh 3` in four separate terminals, and finally `bash run_d_pool.sh` in a fifth. All five share one container and one network namespace. Starting the Prefill instances first keeps the pool provider registration deterministic.
     - **950DT:** Run `bash run_p.sh` in the Prefill container and `bash run_d.sh` in the Decode container.
 
     Verify LocalService registration and DRAM capacity in the Memcache logs or at the configured MetaService metrics endpoint.
 
-2. Follow the proxy and functional verification steps in the [A3 tab](#52-a3-proxy-and-functional-verification) or the [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. For A2, start the same script with the four Prefill endpoints and the Decode endpoint of this example:
+2. Follow the proxy and functional verification steps in the [A2 tab](#52-a2-proxy-and-functional-verification), [A3 tab](#52-a3-proxy-and-functional-verification), or [950DT tab](#52-950dt-proxy-and-functional-verification) of Section 5.2. Wait for the serving endpoints to respond before starting the proxy: the four A2 Prefill endpoints (`30080`, `30180`, `30280`, `30380`) and the A2 Decode endpoint (`30570`), all four A3 HTTP endpoints, or both 950DT HTTP endpoints. For A2, start the same script with the four Prefill endpoints and the Decode endpoint of this example:
 
     ```bash
     python3 load_balance_proxy_server_example.py \
@@ -2313,12 +2319,12 @@ export PYTHONHASHSEED=0
     ```
 
     The proxy command in the A2 tab of Section 5.2 sends Decode to port `30070` and registers only one Prefill, so it does not match this 4P1D layout. Check all five HTTP endpoints (`30080`, `30180`, `30280`, `30380`, and `30570`) before starting the proxy, and confirm that a short request returns generated text and that the P and D logs show a successful Mooncake KV transfer.
-3. Send a long prompt through the proxy to model `qwen3.6-35b` on A3 or `qwen3.6` on 950DT. After Prefill saves the prefix to MemCache, send another request with the same token prefix and a different suffix.
+3. Send a long prompt through the proxy to model `qwen3.6-35b` on A3 or `qwen3.6` on A2 and 950DT. After Prefill saves the prefix to MemCache, send another request with the same token prefix and a different suffix.
 4. Use Prefill logs or metrics to correlate the repeat request with external cache lookup and load activity. Confirm that the proxy returns a valid response. A faster repeat request can also result from a local prefix-cache hit, so use external cache logs or metrics to confirm Memcache reuse.
 
 ## 6 Functional Verification
 
-After the server is started, send a request to verify basic model functionality. Replace `<SERVED_MODEL_NAME>` with the value of `--served-model-name` from your launcher (`qwen3.6-35b` for the A3 PD example, `qwen3.6` for the 950DT PD example).
+After the server is started, send a request to verify basic model functionality. Replace `<SERVED_MODEL_NAME>` with the value of `--served-model-name` from your launcher (`qwen3.6-35b` for the A3 PD example, `qwen3.6` for the A2 and 950DT PD examples).
 
 ```shell
 curl http://<server_ip>:<port>/v1/completions \
