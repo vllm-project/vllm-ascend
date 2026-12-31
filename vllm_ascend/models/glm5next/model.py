@@ -768,8 +768,10 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
             # Continue the previous rank's deferred mHC state so this rank's
             # first layer runs hc_post_pre, identical to the single-stage math.
-            post = intermediate_tensors["post"].squeeze(-1) if self.config.mhc else None
+            post = intermediate_tensors["post"] if self.config.mhc else None
             comb = intermediate_tensors["comb"] if self.config.mhc else None
+            if post is not None:
+                post = post.squeeze(-1)
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:

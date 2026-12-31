@@ -190,7 +190,8 @@ def test_non_last_rank_ships_state_the_next_rank_loads(monkeypatch, mhc):
         assert out["comb"].dtype == torch.float32
 
 
-def test_non_first_rank_continues_deferred_mhc_state(monkeypatch):
+@pytest.mark.parametrize("has_state", [True, False])
+def test_non_first_rank_continues_deferred_mhc_state(monkeypatch, has_state):
     model = _stub_model(mhc=True)
     layer = _DeferredStateLayer()
     model._active_layers = [layer]
@@ -198,17 +199,19 @@ def test_non_first_rank_continues_deferred_mhc_state(monkeypatch):
     monkeypatch.setattr(glm5next_model, "get_pp_group", _pp_group(is_first_rank=False, is_last_rank=True))
     hidden_states = torch.zeros(3, HIDDEN_SIZE, dtype=torch.bfloat16)
     residual = torch.zeros(3, N_STREAMS, HIDDEN_SIZE, dtype=torch.bfloat16)
-    post = torch.ones(3, N_STREAMS, 1)
-    comb = torch.ones(3, N_STREAMS, N_STREAMS)
+    post = torch.ones(3, N_STREAMS, 1) if has_state else None
+    comb = torch.ones(3, N_STREAMS, N_STREAMS) if has_state else None
     payload = IntermediateTensors({"hidden_states": hidden_states, "residual": residual, "post": post, "comb": comb})
 
     out = model(input_ids=None, positions=torch.arange(3), intermediate_tensors=payload)
 
-    # The receiving first layer must run hc_post_pre on the previous rank's
-    # state instead of falling back to a standalone pre.
+    # Only a deferred state should take the receiving layer's hc_post_pre path.
     assert layer.incoming is not None
-    torch.testing.assert_close(layer.incoming[0], post.squeeze(-1))
-    assert layer.incoming[0].data_ptr() == post.data_ptr()
+    if post is None:
+        assert layer.incoming[0] is None
+    else:
+        torch.testing.assert_close(layer.incoming[0], post.squeeze(-1))
+        assert layer.incoming[0].data_ptr() == post.data_ptr()
     assert layer.incoming[1] is comb
     torch.testing.assert_close(out, hidden_states + 1)
 
