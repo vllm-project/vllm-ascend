@@ -119,6 +119,57 @@ def _split_mhc(x, residual, mixes, projection, scale, base, norm, hc_post, hc_pr
     return (residual, norm(hidden), post, comb, pre), None, None
 
 
+def _prepare_fla_gdn_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: torch.Tensor,
+    prebuilt_meta,
+):
+    """Prepare contiguous layout and compacted initial states for FLA GDN prefill."""
+    # The two-stage FLA checkpoint path packs once into BSND. Skip transpose
+    # probes when Q/K/V are already contiguous sequence-major tensors.
+    if q.shape[1] > 1 and q.shape[2] > 1 and q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
+        layout = "BSND"
+    else:
+        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
+        if all(x.is_contiguous() for x in head_first_qkv):
+            q, k, v = head_first_qkv
+            layout = "BNSD"
+        else:
+            q, k, v = (x.contiguous() for x in (q, k, v))
+            layout = "BSND"
+    if g.dtype != torch.float32:
+        g = g.float()
+    if beta.dtype != v.dtype:
+        beta = beta.to(v.dtype)
+    g = g.contiguous()
+    beta = beta.contiguous()
+    initial_state = initial_state.contiguous()
+
+    cu_seqlens = prebuilt_meta.cu_seqlens_host
+    keep_meta = prebuilt_meta.keep_meta
+    initial_state_kern = initial_state
+    if keep_meta is not None:
+        cu_seqlens = prebuilt_meta.cu_seqlens_kern
+        initial_state_kern = initial_state[keep_meta]
+    return q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern
+
+
+def _restore_fla_final_state(
+    initial_state: torch.Tensor,
+    final_state: torch.Tensor,
+    keep_meta,
+) -> torch.Tensor:
+    if keep_meta is None:
+        return final_state
+    full_final_state = initial_state.clone()
+    full_final_state[keep_meta] = final_state
+    return full_final_state
+
+
 class BaseDeviceAdaptor:
     native_dcp_indexer = False
     _hc_post_pre_norm = None
@@ -1183,27 +1234,11 @@ class BaseDeviceAdaptor:
         """Run the A2/A3 Phase6 FLA NPU GDN prefill kernel."""
         # l2norm is done inside the kernel (use_qk_l2norm_in_kernel=True),
         # so the external l2norm_fwd calls are removed.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
         # fused_gdn_gating already emits sigmoid(beta), so beta is forwarded
         # as-is and the kernel must not apply the sigmoid a second time.
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        chunk_indices = prebuilt_meta.chunk_indices_chunk64_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         output, final_state, *_ = fused_fwd(
             q,
             k,
@@ -1214,7 +1249,7 @@ class BaseDeviceAdaptor:
             output_final_state=True,
             chunk_size=64,
             cu_seqlens=cu_seqlens,
-            chunk_indices=chunk_indices,
+            chunk_indices=prebuilt_meta.chunk_indices_chunk64_host,
             scale=scale,
             layout=layout,
             use_exp2=False,
@@ -1224,11 +1259,7 @@ class BaseDeviceAdaptor:
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(
@@ -2418,28 +2449,9 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the A5 arch35 FLA NPU GDN prefill kernel."""
         use_chunk32 = get_current_hardware_profile().supports(HardwareCapability.FLA_GDN_PREFILL_CHUNK32)
-        # Conv1d head-first output is exposed as BSND views by GDN. Recover
-        # its contiguous BNSD storage instead of copying all three tensors.
-        # A token slice in a mixed batch may break contiguity; retain BSND
-        # packing for that case. Gates and output remain sequence-major.
-        head_first_qkv = tuple(x.transpose(1, 2) for x in (q, k, v))
-        if all(x.is_contiguous() for x in head_first_qkv):
-            q, k, v = head_first_qkv
-            layout = "BNSD"
-        else:
-            q, k, v = (x.contiguous() for x in (q, k, v))
-            layout = "BSND"
-        g = g.to(torch.float32).contiguous()
-        beta = beta.to(v.dtype).contiguous()
-        initial_state = initial_state.contiguous()
-
-        cu_seqlens = prebuilt_meta.cu_seqlens_host
-        keep_meta = prebuilt_meta.keep_meta
-        initial_state_kern = initial_state
-        if keep_meta is not None:
-            cu_seqlens = prebuilt_meta.cu_seqlens_kern
-            initial_state_kern = initial_state[keep_meta]
-
+        q, k, v, g, beta, layout, cu_seqlens, keep_meta, initial_state, initial_state_kern = _prepare_fla_gdn_inputs(
+            q, k, v, g, beta, initial_state, prebuilt_meta
+        )
         chunk_size = 32 if use_chunk32 else 64
         # Both descriptors use compacted sequence IDs and are shared by layers.
         chunk_indices = (
@@ -2470,11 +2482,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             disable_recompute=disable_recompute,
             state_v_first=True,
         )
-        if keep_meta is not None:
-            full_final_state = initial_state.clone()
-            full_final_state[keep_meta] = final_state
-            final_state = full_final_state
-        return output, final_state
+        return output, _restore_fla_final_state(initial_state, final_state, keep_meta)
 
     @staticmethod
     def fused_gdn_gating(

@@ -611,9 +611,11 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 ## GDN internal prefill checkpoints
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
-It is disabled by default. On supported A2/A3 paths, checkpoint prefill uses the
-fused FLA kernel when available and falls back to Triton otherwise. Other
-adaptor families keep the existing prefill fallback.
+This option is disabled by default. On Ascend A2, A3, and A5, checkpoint
+prefill uses the fused FLA kernel when both the kernel and the host-side
+checkpoint page map are available. Otherwise, local prefill and A2/A3
+producers fall back to Triton. A5 producers require fused FLA for internal
+checkpoints and retain scheduler-side prefill splitting when it is unavailable.
 
 The option requires prefix caching in align mode, BF16 GDN layers with K=V=128,
 PCP=1 and no ubatching. For an eager non-pooled `MooncakeConnectorV2`
