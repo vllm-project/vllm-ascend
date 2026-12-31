@@ -67,6 +67,8 @@ class NPUOffloadingSpec(_NPUWorkerMixin, _CPUOffloadingSpec):
 class NPUTieringOffloadingSpec(_NPUWorkerMixin, _TieringOffloadingSpec):
     """CPU primary tier plus vLLM secondary tiers on Ascend NPU."""
 
+    # NPU DMA copies whole local pages and does not consume canonical mappings.
+    supports_canonical_layout = False
     extra_config_keys = _TieringOffloadingSpec.extra_config_keys | {"pin_shared_mmap"}
 
     _manager: OffloadingManager | None

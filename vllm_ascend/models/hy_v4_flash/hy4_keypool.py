@@ -1,5 +1,6 @@
 """HY4 Prefill and Decode adapters for FlashInfer-Ascend KeyPoolNorm and PoolKeyIndexer on A5."""
 
+import os
 from functools import lru_cache
 
 import torch
@@ -46,6 +47,33 @@ def pki_enabled():
     return _flashinfer_ops_available("pool_key_indexer", "pool_key_indexer_metadata")
 
 
+@lru_cache(maxsize=1)
+def _has_dynamic_pki_schedule():
+    # An external AOT package can differ from the installed Python definitions.
+    if os.environ.get("FLASHINFER_AOT_PATHS"):
+        return False
+    from flashinfer.operators.models.hy_v4.pool_key_indexer import operator as pki
+    from flashinfer.operators.models.hy_v4.pool_key_indexer_metadata import operator as plan
+
+    # The legacy native status buffer has 32 rows. The dynamic-core ABI
+    # sizes it from MAX_CORE_GROUPS in both the host tiler and Python runner.
+    groups = getattr(pki, "MAX_CORE_GROUPS", 0)
+    if groups <= 32 or getattr(pki, "STATUS_SHAPE", None) != (groups, 16):
+        return False
+    # Query the wheel's own Q8 planner without launching either NPU operator.
+    lengths = torch.empty(1, dtype=torch.int32, device="cpu")
+    _, attrs, _ = plan.OPERATOR.metadata(
+        16, 2048, 4, lengths, seqused_k=lengths, max_seqlen_q=8, max_seqlen_k=2048, layout_k="PA_BBND"
+    )
+    return not (attrs["length_mask"] & plan.GENERAL)
+
+
+def _supports_pki_schedule(device, rows, pools):
+    return (pools < 2048 or 16 < rows <= 256 or rows % 256 == 0) and (
+        _has_dynamic_pki_schedule() or torch.npu.get_device_properties(device).cube_core_num >= 32
+    )
+
+
 def pool_complete_groups(raw, wk, gate, ape, *, gamma=None, eps=1e-6, rope=None):
     """Decode optionally rotates the RMS-normalized keys before the final BF16 cast."""
     from flashinfer import hy_v4
@@ -87,15 +115,6 @@ def _pki_metadata(device, stream_handle, rows, groups, tail, heads, ratio, topk)
     )
 
 
-def _supports_pki_schedule(device, rows, pools):
-    # Split reductions in the general and partial-wave plans synchronize 32
-    # core groups. On smaller devices, keep short histories, unsplit batches
-    # and complete Prefill waves (32 groups of eight rows).
-    if pools < 2048 or 16 < rows <= 256 or rows % 256 == 0:
-        return True
-    return torch.npu.get_device_properties(device).cube_core_num >= 32
-
-
 def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, budget):
     return (
         pki_enabled()
@@ -105,7 +124,7 @@ def supports_prefill_pki(query, rows, visible, pool_rows, *, tp_shard, ratio, bu
         and query.shape[-2:] == (16, 128)
         and 1 <= rows <= min(PKI_MAX_QUERY_ROWS, visible)
         and visible // ratio <= min(PKI_MAX_POOLS, pool_rows)
-        and _supports_pki_schedule(query.device, rows, visible // ratio)
+        and (_has_dynamic_pki_schedule() or _supports_pki_schedule(query.device, rows, visible // ratio))
     )
 
 

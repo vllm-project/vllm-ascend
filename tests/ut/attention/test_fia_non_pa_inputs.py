@@ -135,15 +135,17 @@ def test_forward_non_pa_branches_receive_contiguous_kv(branch, contiguous, cross
         patch.object(attn_module, "_EXTRA_CTX", SimpleNamespace(capturing=False)),
         patch.object(attn_module.envs_vllm, "VLLM_BATCH_INVARIANT", False),
         patch.object(attn_module, "get_current_hardware_profile", return_value=Mock(supports=lambda _: False)),
-        patch.object(attn_module.torch_npu, "npu_fused_infer_attention_score", create=True) as direct_fia,
-        patch.object(attn_module.DeviceOperator, "npu_fused_infer_attention_score") as device_fia,
+        patch.object(
+            attn_module.torch_npu,
+            "npu_fused_infer_attention_score",
+            create=True,
+            return_value=(torch.ones_like(query), None),
+        ) as fia,
     ):
-        selected_fia = device_fia if branch == "causal" else direct_fia
-        selected_fia.return_value = (torch.ones_like(query), None)
         result = impl.forward_fused_infer_attention(query, key, value, metadata, output)
 
-    selected_fia.assert_called_once()
-    kwargs = selected_fia.call_args.kwargs
+    fia.assert_called_once()
+    kwargs = fia.call_args.kwargs
     if branch == "non_causal":
         assert kwargs["sparse_mode"] == 0
         assert "atten_mask" not in kwargs

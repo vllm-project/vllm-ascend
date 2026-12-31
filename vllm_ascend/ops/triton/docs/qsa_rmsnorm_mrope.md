@@ -93,7 +93,7 @@ counts remain runtime inputs or launch-grid dimensions.
 
 ## Test Cases
 
-[test_qsa_rmsnorm_mrope.py](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py)
+[test_qsa_rmsnorm_mrope.py](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py)
 compares direct-position lookup with legacy gathered-cache inputs using
 `rtol=0, atol=0`. Cases cover 0/1/32/129 tokens, 1/3 position axes,
 non-contiguous query rows, strided positions and Norm weights, position clamping
@@ -105,5 +105,5 @@ replay. The reference test also covers padded head tiles (three heads) and
 multiple head tiles (eight heads).
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_qsa_rmsnorm_mrope.py
 ```
