@@ -18,6 +18,7 @@ LoRA applies to both dense models and mixture-of-experts (MoE) models. The base 
 | --- | --- | --- |
 | Non-quantized | Supported with DP size 1 | Supported with DP size 1 or the [fixed-adapter configuration](#cross-dp-expert-lora-with-a-fixed-adapter) |
 | W8A8 dynamic quantization | Supported with DP size 1 | Supported with DP size 1 |
+| W4A8 dynamic quantization (per-channel) | Supported with DP size 1 (Atlas A3) | Supported with DP size 1 (Atlas A3) |
 
 Without EP, MoE gathers hidden states across DP ranks but uses a local LoRA mapping. This can apply the wrong adapter to remote tokens. For routed expert LoRA, use `--data-parallel-size 1` or enable EP for the supported BF16 configuration below.
 
@@ -117,6 +118,25 @@ vllm serve /path/to/Qwen3.5-27B \
 ```
 
 To use the fully sharded path, add `--fully-sharded-loras` on the same command.
+
+### DeepSeek-V4.1
+
+DeepSeek-V4.1 LoRA is supported on Atlas A3 across language-model attention (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`), shared-expert, and per-channel W4A8 routed-expert projections under `data_parallel_size=1` (the FlashMLA attention backend on Atlas A5 and `engram.wkv` are not yet supported). HF `.attn.`, `.ffn.`, and `.w1`/`.w2`/`.w3` keys map onto `language_model.` automatically; vision and aligner modules stay frozen.
+
+```bash
+export WEIGHTS_DIR=/path/to/DeepSeek-V4.1-Flash-W4A8
+export ADAPTER_ROOT=/path/to/deepseek-v4.1-lora
+
+VLLM_USE_BREAKABLE_CUDAGRAPH=1 vllm serve "${WEIGHTS_DIR}" \
+    --served-model-name deepseek-lora \
+    --tensor-parallel-size 8 --enable-expert-parallel \
+    --quantization ascend --enable-lora --max-loras 1 --max-lora-rank 8 \
+    --lora-modules "adapter=${ADAPTER_ROOT}" \
+    --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+    --additional-config '{"enable_fused_mc2":0}'
+```
+
+For eager validation, replace `--compilation-config ...` with `--enforce-eager`.
 
 ### Request
 

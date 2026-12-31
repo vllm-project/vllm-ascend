@@ -53,7 +53,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
 
     runner = MagicMock(is_encoder_decoder=False, max_model_len=64, speculator=speculator, device=torch.device("cpu"))
     runner.parallel_config = SimpleNamespace(
-        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1
+        cp_kv_cache_interleave_size=1, use_ubatching=False, decode_context_parallel_size=1, max_dcp_size=1
     )
     runner.vllm_config.parallel_config = runner.parallel_config
     runner.vllm_config.speculative_config = spec
@@ -148,7 +148,11 @@ def test_initialize_hisparse_slab_padding_survives_both_runner_copies():
     runner.vllm_config.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.BLHNC
     runner.vllm_config.aux_output_config.enabled = False
     runner.vllm_config.attention_config.hisparse_config = None
-    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name == "AscendStoreConnector"
+    runner.vllm_config.kv_transfer_config.kv_role = "kv_both"
+    runner.vllm_config.kv_transfer_config.has_connector = lambda name: name in (
+        "HiSparseConnector",
+        "AscendStoreConnector",
+    )
     runner.ascend_config.sparse_kv_offload_config.enabled = False
     host = torch.empty(3 * page, dtype=torch.int8)
     backing = torch.empty(size + alignment - 1, dtype=torch.int8)

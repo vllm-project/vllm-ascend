@@ -1,5 +1,39 @@
 # Release Notes
 
+## v0.35.0rc2 - 2026.12.30
+
+v0.35.0rc2 is a **bug-fix release** based on rc1, aligned with upstream **vLLM v0.35.0**. **Model support remains unchanged from rc1; no new models are introduced.** This release addresses inference stability, memory usage, expert load balancing, and operator compatibility, and updates software dependencies and deployment guidance. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc/) to get started.
+
+### Dependencies
+
+| Component | rc2 Version |
+| --- | --- |
+| vLLM Ascend / vLLM | **v0.35.0rc2 / v0.35.0** |
+| Python | **3.12** in official images; **3.11 / 3.12** for A2/A3/A5 wheel builds |
+| CANN base image | **9.3.0_20261222201300** (updated from 9.3.0_20261203200000 in rc1) |
+| CANN ops-transformer | **9.3.0, build 20261217**, using the package matching A2, A3, or A5 hardware |
+| PyTorch / torch_npu | **2.13.0+cpu / 2.13.0.post1+dev20261216** |
+| Triton Ascend | **3.6.0+dev20261215** |
+| NNAL | **9.3.0** |
+| FLA NPU | **26.11.0.dev20261210** |
+| Mooncake Transfer Engine NPU | **0.3.14.post1** |
+| memfabric-hybrid / memcache-hybrid | **1.3.1 / 1.3.1** |
+| Ascend Docker Runtime | **26.3.0** |
+| A5 aarch64 deep-build operator wheels and JIT cache | **p3**, built for CANN **20261222201300** |
+
+The CANN base image and ops-transformer have separate build versions: rc2 uses the **December 22 CANN base image** with **ops-transformer pinned to the December 17 build**. The ops-transformer version change addresses a memory leak; see [ops-transformer PR #19892](https://gitcode.com/cann/ops-transformer/pull/19892) for the underlying fix. Deploy these versions together and avoid mixing operator packages from other builds. See [#28514](https://github.com/vllm-project/vllm-ascend/pull/28514) and [#29102](https://github.com/vllm-project/vllm-ascend/pull/29102) for dependency updates, and [#27824](https://github.com/vllm-project/vllm-ascend/pull/27824) for the A5 p3 update.
+
+### Stability and Bug Fixes
+
+- **Qwen4 memory growth and OOM:** Reused MRoPE buffers to prevent variable-length prefill batches from retaining separate buffers for each step length and exhausting NPU memory during long-running workloads. [#28269](https://github.com/vllm-project/vllm-ascend/pull/28269)
+- **A2/A3 MegaMoE empty outputs and performance regression:** Restored required data-parallel synchronization to address empty-text outputs and degraded decode performance in affected configurations. [#28061](https://github.com/vllm-project/vllm-ascend/pull/28061)
+- **EPLB connection timeouts and migration stalls:** Fixed HIXL cross-device connection timeouts on affected Ascend 950 systems, and replaced full-stream waits with event synchronization to prevent expert migration from stalling during continuous inference. [#27618](https://github.com/vllm-project/vllm-ascend/pull/27618), [#28490](https://github.com/vllm-project/vllm-ascend/pull/28490)
+- **HiSparse startup failure:** Added tuple-aware Triton launches to fix the warmup error `launch expects 16 arguments, got 47`. [#27762](https://github.com/vllm-project/vllm-ascend/pull/27762)
+- **FlashComm1 with pipeline parallelism:** Fixed intermediate tensor size mismatches at pipeline-stage handoff for GLM-5.3 and other models using the DeepSeek V2 decoder. [#27773](https://github.com/vllm-project/vllm-ascend/pull/27773)
+- **SparseFlashMLA warmup failure:** Fixed CANN DSL tensor-type errors when attention sinks are supplied as a `Parameter`. [#27757](https://github.com/vllm-project/vllm-ascend/pull/27757)
+- **DeepSeek-V4.1-Flash first-request failure:** Preserved grouped `wo_a` weight storage during NZ conversion with `weight_nz_mode=2`, fixing HTTP 500 errors on the first request. [#28575](https://github.com/vllm-project/vllm-ascend/pull/28575)
+- **FlashMLA on 36-core Ascend 950DT:** Updated A5 prebuilt operators to remove a hardcoded 32-core assumption that caused prefill failures, and expanded the precompiled JIT cache. [#27824](https://github.com/vllm-project/vllm-ascend/pull/27824)
+
 ## v0.35.0rc1 - 2026.12.22
 
 This is the first release candidate of vLLM Ascend v0.35.0, aligned with upstream vLLM v0.35.0. The verified stack moves to PyTorch 2.13.0 / torch_npu 2.13.0.post1+dev20261216 with CANN 9.3.0_20261203200000. The release is model-driven on 950DT products: **DeepSeek-V4.1-Flash** gains the largest set of inference optimizations, **Hy4-Flash** and **Qwen4-35B-A3B** are added as supported models, and **Qwen3.8-Flash-Next** and **MiniMax-M3.1-Flash** get new KV cache and sparse-attention capabilities. Please follow the [official documentation](https://docs.vllm.ai/projects/ascend/en/v0.35.0rc/) to get started.
