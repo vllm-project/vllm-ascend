@@ -942,6 +942,13 @@ class NPUModelRunner(GPUModelRunner):
                 if finish_execution is not None:
                     finish_execution(failed=forward_failed)
         if not dummy_run and not is_profile:
+            if not scheduler_output.total_num_scheduled_tokens and self.use_pp and not self.req_states.req_id_to_index:
+                # Warmup cleanup and the final idle step may have no successor to
+                # post the remaining receives before the last rank synchronizes.
+                # TODO: Remove once upstream PPHandler drains deferred receives.
+                handler = self.pp_handler
+                if hasattr(handler, "_post_recvs") and len(handler.queue) > 2:
+                    handler._post_recvs(len(handler.queue))
             self._maybe_send_draft_kv(scheduler_output)
         self.model_state.kvpp_is_dummy_run = False
         if dummy_run and lmhead_tp_enable() and not is_profile and self.is_last_pp_rank:

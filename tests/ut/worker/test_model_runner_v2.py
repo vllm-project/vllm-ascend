@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -822,6 +823,50 @@ def test_execute_model_skips_dump_when_no_tokens_scheduled(stub_dp_skip_gate):
 
     debugger.start.assert_not_called()
     debugger.step.assert_not_called()
+
+
+@pytest.mark.parametrize("depth", [2, 3, 4, 8])
+def test_pp_cleanup_posts_deferred_tail_in_order(depth, stub_dp_skip_gate):
+    from vllm.v1.worker.gpu import pp_utils
+
+    if not hasattr(pp_utils.PPHandler, "_post_recvs"):
+        pytest.skip("Upstream does not defer receives")
+    runner = _make_runner()
+    runner.use_pp = True
+    handler = runner.pp_handler = pp_utils.PPHandler.__new__(pp_utils.PPHandler)
+    deferred = [Mock(spec=pp_utils.DeferredRecv) for _ in range(depth - 1)]
+    handler.queue = deque([None, *deferred])
+    posted = [Mock(spec=pp_utils.PendingRecv) for _ in deferred]
+    handler._post_recv = Mock(side_effect=posted)
+    runner.req_states = SimpleNamespace(req_id_to_index={"last": 0})
+    cleanup = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+
+    def finish(*args, **kwargs):
+        handler.get_prev_sampled_outputs(has_forward=False)
+        runner.req_states.req_id_to_index.clear()
+
+    with patch.object(GPUModelRunner, "execute_model", side_effect=finish):
+        runner.execute_model(cleanup)
+
+    assert handler._post_recv.call_args_list == [call(slot) for slot in deferred]
+    assert list(handler.queue) == [*posted, None]
+
+
+@pytest.mark.parametrize(
+    "tokens,active,dummy,profile",
+    [(4, False, False, False), (0, True, False, False), (0, False, True, False), (0, False, False, True)],
+)
+def test_pp_keeps_deferred_receives_outside_drain(tokens, active, dummy, profile, stub_dp_skip_gate):
+    runner = _make_runner()
+    runner.use_pp = True
+    runner.pp_handler = Mock(queue=[None] * 4)
+    runner.req_states = SimpleNamespace(req_id_to_index={"running": 0} if active else {})
+    step = SimpleNamespace(total_num_scheduled_tokens=tokens, num_scheduled_tokens={"r": tokens} if tokens else {})
+
+    with patch.object(GPUModelRunner, "execute_model", return_value=None):
+        runner.execute_model(step, dummy_run=dummy, is_profile=profile)
+
+    runner.pp_handler._post_recvs.assert_not_called()
 
 
 def test_execute_model_skips_eager_dump_for_dummy_run(stub_dp_skip_gate):
