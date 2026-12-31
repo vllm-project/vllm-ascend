@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING
 import torch
 import torch_npu
 from vllm.logger import logger
-from vllm.utils.func_utils import supports_kw
 from vllm.v1.attention.backend import AttentionType  # type: ignore[import-not-found]
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
 
@@ -169,16 +168,9 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             )
 
     def _capture_safe_constants(self, device):
-        """Prepare the scale and optional disabled-LSE output once per device."""
+        """Prepare the scale and disabled-LSE output once per device."""
         if self._p_scale is None or self._p_scale.device != device:
-            import flashinfer
-
-            # A generic **kwargs wrapper does not guarantee support for caller-owned outputs.
-            try:
-                supports_out = supports_kw(flashinfer.quant_flash_attn, "out", allow_var_kwargs=False)
-            except (TypeError, ValueError):
-                supports_out = False
-            self._empty_lse = torch.empty(0, dtype=torch.float32, device=device) if supports_out else None
+            self._empty_lse = torch.empty(0, dtype=torch.float32, device=device)
             self._p_scale = torch.tensor([QFA_INT8_SCALE_LEVEL], dtype=torch.float32, device=device)
         return self._p_scale, self._empty_lse
 
@@ -454,16 +446,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             options = self._step_qfa_options(attn_metadata, cu_seqlens_q, seqused_kv, max_seqlen_q, mask_mode)
             paged_metadata = self._step_paged_metadata(attn_metadata, options)
             target = output[:num_tokens]
-            if (
-                empty_lse is not None
-                and target.dtype == torch.bfloat16
-                and target.device == q_int8.device
-                and target.shape == q_int8.shape
-                and target.is_contiguous()
-            ):
-                # The step options are shared across layers. Keep this layer's
-                # output local and leave the padded tail untouched.
-                options = {**options, "out": (target, empty_lse)}
             attn_out, _ = flashinfer.quant_flash_attn(
                 q_int8,
                 k_nz,
@@ -477,6 +459,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
                 softmax_scale=self.scale,
                 win_left=-1,
                 win_right=-1,
+                out=(target, empty_lse),
                 **options,
             )
             if attn_out is not target:
