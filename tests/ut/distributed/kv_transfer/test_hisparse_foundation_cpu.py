@@ -1620,6 +1620,7 @@ def test_fast_residency_kv_sharing_follows_owner(monkeypatch, profile_order, gat
 
     native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
+    monkeypatch.setattr("vllm_ascend.hisparse.backend.get_aux_stream", Mock())
     device = torch.device("cpu")
     max_num_reqs, max_rows, hot_size, union_rows = 4, 8, 64, 32
     shared_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
