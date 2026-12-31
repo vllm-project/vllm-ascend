@@ -23,6 +23,11 @@ _MAX_HOST_SLOT = tl.constexpr(torch.iinfo(torch.int32).max)
 _INVALID_SORTED_SLOT_KEY = tl.constexpr(torch.iinfo(torch.int64).max)
 _PREFILL_REPRESENTATIVE_TILE = 256
 _MAX_PREFILL_REPRESENTATIVE_ROWS = torch.iinfo(torch.int32).max - _PREFILL_REPRESENTATIVE_TILE
+# Tile sizes for fallback cached_tokens sync: cover 256 requests per duplicate
+# check pass, vectorize 128 Hot slots per program, and scan 32 source pages per tile.
+_SYNC_REQ_TILE = 256
+_SYNC_SLOT_TILE = 128
+_SYNC_PAGE_TILE = 32
 
 
 @triton.jit(
@@ -633,7 +638,7 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
     Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
     Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
     """
-    from vllm_ascend.hisparse.urma_layout import (
+    from vllm_ascend.hisparse.urma.layout import (
         COUNT_ITEMSIZE,
         MAX_BATCH,
         NUM_FOLLOWERS,
@@ -695,4 +700,128 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
         lanes,
         packet.bins,
         max(8, triton.next_power_of_2(packet.bins)),
+    )
+
+
+@triton.jit(
+    do_not_specialize=["source_stride", "num_requests", "num_states", "src_cols", "hot_size", "block_size"],
+    do_not_specialize_on_alignment=["dgi_ptr", "cached_ptr", "states_ptr", "source_ptr"],
+)
+def _sync_cached_tokens_kernel(
+    dgi_ptr,
+    cached_ptr,
+    states_ptr,
+    source_ptr,
+    source_stride,
+    num_requests,
+    num_states,
+    src_cols,
+    hot_size,
+    block_size,
+    REQ_TILE: tl.constexpr,
+    SLOT_TILE: tl.constexpr,
+    PAGE_TILE: tl.constexpr,
+):
+    pid_req = tl.program_id(0)
+    pid_tile = tl.program_id(1)
+    st = tl.load(states_ptr + pid_req)
+    valid = (st >= 0) & (st < num_states)
+    is_latest = valid
+    if valid:
+        for r_base in range(0, num_requests, REQ_TILE):
+            r_offs = r_base + tl.arange(0, REQ_TILE)
+            in_r = r_offs < num_requests
+            other_st = tl.load(states_ptr + r_offs, mask=in_r, other=-1)
+            later_dup = (r_offs > pid_req) & in_r & (other_st == st)
+            is_latest = is_latest & (tl.sum(later_dup.to(tl.int32), axis=0) == 0)
+
+    if is_latest:
+        slots = pid_tile * SLOT_TILE + tl.arange(0, SLOT_TILE)
+        in_slot = slots < hot_size
+        row_off = st.to(tl.int64) * hot_size + slots
+        tags = tl.load(dgi_ptr + row_off, mask=in_slot, other=-1)
+        cur_tok = tl.load(cached_ptr + row_off, mask=in_slot, other=-1)
+
+        has_tag = in_slot & (tags >= block_size)
+        want_blk = tags // block_size
+        offset = tags % block_size
+        req_src_base = source_ptr + pid_req.to(tl.int64) * source_stride
+
+        cur_page = cur_tok // block_size
+        can_keep = has_tag & (cur_tok >= 0) & (cur_page < src_cols) & ((cur_tok % block_size) == offset)
+        cur_blk = tl.load(req_src_base + cur_page, mask=can_keep, other=-1)
+        keep_hit = can_keep & (cur_blk == want_blk)
+        already_ok = (~has_tag & (cur_tok == -1)) | keep_hit
+
+        if tl.sum((in_slot & ~already_ok).to(tl.int32), axis=0) > 0:
+            reconstructed = tl.where(keep_hit, cur_tok, -1)
+            need_search = has_tag & ~keep_hit
+            if tl.sum(need_search.to(tl.int32), axis=0) > 0:
+                p_base = 0
+                while (p_base < src_cols) & (tl.sum(need_search.to(tl.int32), axis=0) > 0):
+                    p_offs = p_base + tl.arange(0, PAGE_TILE)
+                    p_valid = p_offs < src_cols
+                    blks = tl.load(req_src_base + p_offs, mask=p_valid, other=-1)
+                    eq = need_search[:, None] & p_valid[None, :] & (want_blk[:, None] == blks[None, :])
+                    first_p = tl.min(tl.where(eq, p_offs[None, :], src_cols), axis=1)
+                    any_eq = first_p < src_cols
+                    cand = first_p.to(tl.int64) * block_size + offset.to(tl.int64)
+                    in_i32 = any_eq & (cand <= _MAX_HOST_SLOT)
+                    reconstructed = tl.where(in_i32, cand.to(tl.int32), reconstructed)
+                    need_search = need_search & ~any_eq
+                    p_base += PAGE_TILE
+            tl.store(cached_ptr + row_off, reconstructed, mask=in_slot)
+
+
+def sync_cached_tokens(
+    dgi: torch.Tensor,
+    cached_tokens: torch.Tensor,
+    request_state_indices: torch.Tensor,
+    source_block_table: torch.Tensor,
+    block_size: int,
+) -> None:
+    """Reconstruct logical ``cached_tokens`` in place from updated ``dgi`` tags."""
+    if block_size <= 0 or block_size > torch.iinfo(torch.int32).max:
+        raise ValueError("block_size must be a positive int32 integer")
+    device = cached_tokens.device
+    if dgi.device != device or request_state_indices.device != device or source_block_table.device != device:
+        raise ValueError("sync_cached_tokens inputs must reside on the same device")
+    if (
+        dgi.dtype != torch.int32
+        or cached_tokens.dtype != torch.int32
+        or request_state_indices.dtype != torch.int32
+        or source_block_table.dtype != torch.int32
+    ):
+        raise ValueError("sync_cached_tokens requires int32 tensors")
+    if (
+        dgi.ndim != 2
+        or cached_tokens.shape != dgi.shape
+        or not dgi.is_contiguous()
+        or not cached_tokens.is_contiguous()
+    ):
+        raise ValueError("dgi and cached_tokens must be matching contiguous 2-D tensors")
+    if request_state_indices.ndim != 1 or not request_state_indices.is_contiguous():
+        raise ValueError("request_state_indices must be a contiguous 1-D tensor")
+    if source_block_table.ndim != 2 or source_block_table.stride(1) != 1:
+        raise ValueError("source_block_table must be a 2-D tensor with contiguous columns")
+
+    requests = min(request_state_indices.numel(), source_block_table.size(0))
+    num_states, hot_size = cached_tokens.shape
+    if requests <= 0 or source_block_table.size(1) <= 0 or num_states <= 0 or hot_size <= 0:
+        return
+    grid = (requests, triton.cdiv(hot_size, _SYNC_SLOT_TILE))
+    _sync_cached_tokens_kernel[grid](
+        dgi,
+        cached_tokens,
+        request_state_indices,
+        source_block_table,
+        source_block_table.stride(0),
+        requests,
+        num_states,
+        source_block_table.size(1),
+        hot_size,
+        block_size,
+        REQ_TILE=_SYNC_REQ_TILE,
+        SLOT_TILE=_SYNC_SLOT_TILE,
+        PAGE_TILE=_SYNC_PAGE_TILE,
     )

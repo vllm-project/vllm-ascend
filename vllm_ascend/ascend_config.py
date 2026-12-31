@@ -32,6 +32,7 @@ from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 
+from vllm_ascend.attention.tree_attention.common_tree import TreeSpecConfig, get_tree_spec_config
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -768,6 +769,8 @@ class AscendConfig:
         {
             "refresh": false,
             "enable_cpu_binding": true,
+            "pcp_decode_balance_policy": "round_robin",
+            "pcp_decode_balance_flatten_guard_tau": 0.10,
             "multistream_dsv4_dsa_overlap": true,
             "multistream_engram_overlap": true,
             "enable_prefill_mc2": false,
@@ -839,7 +842,6 @@ class AscendConfig:
                 "mlp_tensor_parallel_size": 1
             },
             "scheduler_config": {
-                "enable_balance_scheduling": false,
                 "recompute_scheduler_enable": false,
                 "short_request_first_config": {
                     "enabled": false,
@@ -886,8 +888,8 @@ class AscendConfig:
     - ``refresh`` forces reconstruction of the cached singleton config.
     - Pure-derived fields computed automatically and not user-settable:
       ``pd_tp_ratio``, ``pd_head_ratio``, ``num_head_replica``.
-    - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
-      ``recompute_scheduler_enable``, ``short_request_first_config``,
+    - Deprecated top-level scheduler keys (``recompute_scheduler_enable``,
+      ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
       but emit deprecation warnings; prefer nesting under
       ``scheduler_config`` as shown above.
@@ -899,6 +901,13 @@ class AscendConfig:
 
     # ---- user-input switches: bool/int/list/str, auto type validation ----
     enable_cpu_binding: bool = True
+    # MRV2 sharded decode policy; token/request capacities remain constraints.
+    pcp_decode_balance_policy: Literal["round_robin", "load_balance"] = "round_robin"
+    # load_balance keeps a layout only when its worst per-rank proxy work is
+    # within this fraction of the fleet mean (true flattening); rebalanced
+    # layouts that still leave a straggler far above average fall back to
+    # round-robin instead of taxing every rank for an unshaved peak.
+    pcp_decode_balance_flatten_guard_tau: float = Field(default=0.10, ge=0.0, allow_inf_nan=False, strict=True)
     shared_engram: SharedEngramConfig | EngramOffloadConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
     # Prepare Engram hashes, lookups and DP/TP exchanges on an auxiliary stream;
@@ -978,6 +987,7 @@ class AscendConfig:
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+    tree_spec_config: TreeSpecConfig | None = None
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.
@@ -2109,7 +2119,6 @@ class SchedulerConfig:
     typed fields that pydantic coerces from nested dicts.
     """
 
-    enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     decoder_append_prefill_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
@@ -2147,9 +2156,6 @@ class SchedulerConfig:
             return default
 
         resolved = {
-            # Balance scheduling is configured only through additional_config;
-            # the legacy environment fallback has been removed.
-            "enable_balance_scheduling": _resolve("enable_balance_scheduling", False),
             "recompute_scheduler_enable": _resolve("recompute_scheduler_enable", False),
             # Let pydantic coerce the resolved dicts into typed sub-configs.
             "short_request_first_config": _resolve("short_request_first_config", {}),
@@ -2160,20 +2166,6 @@ class SchedulerConfig:
         # typos instead of the resolver silently dropping them.
         resolved.update({key: value for key, value in scheduler_config.items() if key not in resolved})
         return cls(**resolved)  # type: ignore[arg-type]
-
-    @model_validator(mode="after")
-    def _warn_balance_scheduling_deprecated(self) -> SchedulerConfig:
-        if self.enable_balance_scheduling:
-            logger.warning_once(
-                "Balance scheduling (scheduler_config.enable_balance_scheduling) is deprecated as of "
-                "vLLM Ascend v0.33.0 and will be removed in a future release. "
-                "It remains active while enabled. Set "
-                "additional_config.scheduler_config.enable_balance_scheduling=false (the default) "
-                "to use the normal scheduler path. See "
-                "https://github.com/vllm-project/vllm-ascend/issues/23229 for the sunset plan "
-                "and to share workloads that still require the global admission gate."
-            )
-        return self
 
 
 @config
@@ -2424,6 +2416,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "scheduler_config",
         "sparse_kv_offload_config",
         "eplb_config",
+        "tree_spec_config",
         # Factory-injected: derived from additional_config.enable_kvpp + TP.
         "enable_kvpp",
         "kvpp_config",
@@ -2452,7 +2445,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "_sparse_li_layer_filter_enabled",
         # SchedulerConfig-internal top-level legacy keys (resolved internally,
         # then replaced by the typed scheduler_config passed above).
-        "enable_balance_scheduling",
         "recompute_scheduler_enable",
         "short_request_first_config",
         "batch_job_sched_config",
@@ -2477,6 +2469,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
         eplb_config=eplb_config,
+        tree_spec_config=get_tree_spec_config(vllm_config),
         kvpp_config=kvpp_config,
         dump_config_path=dump_config_path,
         runtime_config_path=runtime_boot.path,
@@ -2496,6 +2489,9 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     new_config.xlite_graph_config._validate_preconditions(vllm_config)
     if is_draft:
         return new_config
+    # TODO(vllm-project/vllm#71940): [PATCH] Keep only MegaTree-specific checks once VllmConfig validates tree drafts.
+    if new_config.tree_spec_config is not None:
+        new_config.tree_spec_config.validate_runtime(vllm_config)
     if _is_ascend_config_initialized(new_config):
         _ASCEND_CONFIG = new_config
         _INIT_VLLM_CONFIG = vllm_config

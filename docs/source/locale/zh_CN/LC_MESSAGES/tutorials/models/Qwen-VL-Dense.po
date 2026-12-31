@@ -450,6 +450,22 @@ msgid ""
 msgstr "|场景|配置|NPU 数量|TP|DP|最大模型长度|MTP（多 Token 预测）投机数量|权重版本|"
 
 msgid ""
+"|High Throughput / Low Latency (16k)|Server / Single Machine|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|高吞吐量 / 低延迟 (16k)|服务端 / 单机|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Long Context (128k, no cache)|Server / Single Machine|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|长上下文（128k，无缓存）|服务端 / 单机|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Long Context (128k, with cache)|Server / Single Machine|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|长上下文（128k，含缓存）|服务端 / 单机|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Multimodal (1080p)|Server / Single Machine|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|多模态 (1080p)|服务端 / 单机|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
 "**Notice:**\n"
 "`max-model-len` and `max-num-seqs` need to be set according to the actual usage scenario. For other settings, please refer to the **[Chapter 5](#5-online-service-deployment)** chapter."
 msgstr ""

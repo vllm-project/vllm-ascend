@@ -1,16 +1,26 @@
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from enum import Enum
 from typing import Any
 
 import torch
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none, set_current_vllm_config
 from vllm.distributed import get_dp_group, get_ep_group, get_tensor_model_parallel_world_size
-from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    get_forward_context,
+    is_forward_context_available,
+    set_forward_context,
+)
 from vllm.logger import logger
 
-from vllm_ascend.ascend_config import get_ascend_config, is_deepgemm_mega_moe_requested, is_mega_moe_supported
+from vllm_ascend.ascend_config import (
+    get_ascend_config,
+    is_deepgemm_mega_moe_requested,
+    is_mega_moe_supported,
+)
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import (
     HardwareCapability,
@@ -100,6 +110,20 @@ def mrv2_draft_routing_context(draft_vllm_config: VllmConfig):
 
 def get_mrv2_draft_routing_config() -> VllmConfig | None:
     return _MRV2_DRAFT_ROUTING_CONFIG.get()
+
+
+def record_deepgemm_moe_layer(layer_name: str, enabled: bool) -> None:
+    """Keep the layer setup decision on the model that owns its forward route."""
+    # Loading an MTP draft can leave the target ModelConfig active. The
+    # routing context identifies the draft even with a backend override.
+    config = get_mrv2_draft_routing_config() or get_current_vllm_config_or_none()
+    model_config = getattr(config, "model_config", None)
+    if model_config is None:
+        return
+    if not enabled and not is_deepgemm_mega_moe_requested(config):
+        return
+    layers = model_config.__dict__.setdefault("deepgemm_moe_layers", {})
+    layers[layer_name] = enabled
 
 
 def draft_megamoe_requires_mxfp() -> bool:
@@ -438,9 +462,6 @@ def _select_capacity_and_world_size_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
 ) -> MoECommType:
-    if is_deepgemm_mega_moe_requested(vllm_config) and getattr(get_ep_group(), "_deepgemm_supported", False) is True:
-        if not is_draft_model or draft_moe_quant_type == QuantType.W4A8MXFP:
-            return MoECommType.FUSED_MC2
     if get_ascend_config().enable_fused_mc2 == 1:
         if is_mega_moe_supported():
             if is_draft_model and draft_moe_quant_type not in A5_SUPPORT_MEGA_MOE_QUANT_TYPES:
@@ -451,11 +472,7 @@ def _select_capacity_and_world_size_moe_comm_method(
                 pass
             else:
                 return MoECommType.FUSED_MC2
-    draft_config = None
-    if is_draft_model:
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        draft_config = getattr(speculative_config, "draft_model_config", None)
-    model_config = draft_config if draft_config is not None else vllm_config.model_config
+    model_config = _moe_routing_model_config(vllm_config, is_draft_model) or vllm_config.model_config
     text_config = model_config.hf_text_config
     num_experts_per_tok = getattr(
         text_config,
@@ -488,6 +505,8 @@ def select_moe_comm_method(
     is_draft_model: bool = False,
     draft_moe_quant_type: QuantType = QuantType.NONE,
     cudagraph_runtime_mode: CUDAGraphMode | None = None,
+    *,
+    deepgemm_mega_moe: bool | None = None,
 ) -> MoECommType | None:
     """Select the MoE communication method from the active hardware policy,
     parallel settings, and token count.
@@ -498,6 +517,7 @@ def select_moe_comm_method(
         is_draft_model (bool): Whether the model runs in MTP mode.
         draft_moe_quant_type (QuantType): Quantization type of the draft MoE experts.
         cudagraph_runtime_mode: Graph mode for this forward, or None for an out-of-forward policy query.
+        deepgemm_mega_moe: Layer setup decision, or None for the model's default route.
     Returns:
         MoECommType | None: The selected MoE communication method.
     """
@@ -511,6 +531,9 @@ def select_moe_comm_method(
 
     mc2_tokens_capacity = get_standard_mc2_capacity(vllm_config.parallel_config.tensor_parallel_size)
     moe_comm_policy = get_current_hardware_profile().moe_comm_policy
+    if deepgemm_mega_moe is None and moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE:
+        layers = _deepgemm_moe_layers(_moe_routing_model_config(vllm_config, is_draft_model))
+        deepgemm_mega_moe = bool(layers) and all(layers.values())
     lora_config = getattr(vllm_config, "lora_config", None)
     if not vllm_config.parallel_config.enable_expert_parallel or get_ep_group().world_size == 1:
         moe_comm_type = MoECommType.ALLGATHER
@@ -529,6 +552,8 @@ def select_moe_comm_method(
     elif moe_comm_policy is MoECommPolicy.ALLGATHER or requires_per_route_post_gemm2(vllm_config, is_draft_model):
         # Per-route finalization uses the all-gather routing metadata.
         moe_comm_type = MoECommType.ALLGATHER
+    elif moe_comm_policy is MoECommPolicy.CAPACITY_AND_WORLD_SIZE and deepgemm_mega_moe:
+        moe_comm_type = MoECommType.FUSED_MC2
     else:
         moe_comm_type = _MOE_COMM_SELECTORS[moe_comm_policy](
             num_tokens,
@@ -550,42 +575,63 @@ def select_moe_comm_method(
     return moe_comm_type
 
 
+def _moe_routing_model_config(vllm_config: VllmConfig, is_draft_model: bool):
+    spec = getattr(vllm_config, "speculative_config", None) if is_draft_model else None
+    if spec is not None:
+        return getattr(spec, "draft_model_config", None)
+    return getattr(vllm_config, "model_config", None)
+
+
+def _deepgemm_moe_layers(model_config) -> dict[str, bool]:
+    return getattr(model_config, "__dict__", {}).get("deepgemm_moe_layers", {})
+
+
+def select_target_moe_comm_routes(
+    num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
+) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
+    """Use the regular batch route for unpacked layers of a mixed target."""
+    layers = _deepgemm_moe_layers(_moe_routing_model_config(vllm_config, is_draft_model=False))
+    all_packed = bool(layers) and all(layers.values())
+    route = select_moe_comm_method(
+        num_tokens, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode, deepgemm_mega_moe=all_packed
+    )
+    if all_packed or not any(layers.values()):
+        return route, {}
+    packed_route = select_moe_comm_method(
+        num_tokens, vllm_config, cudagraph_runtime_mode=cudagraph_runtime_mode, deepgemm_mega_moe=True
+    )
+    return route, {name: packed_route for name, enabled in layers.items() if enabled}
+
+
 def select_draft_moe_comm_routes(
     num_tokens: int, vllm_config: VllmConfig, cudagraph_runtime_mode: CUDAGraphMode | None = None
 ) -> tuple[MoECommType | None, dict[str, MoECommType | None]]:
-    """Select the batch and layer routes from the loaded draft's quantization types."""
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    model_config = (
-        getattr(vllm_config, "model_config", None)
-        if speculative_config is None
-        else getattr(speculative_config, "draft_model_config", None)
-    )
+    """Group layers by both final quantization and the backend chosen at setup."""
+    model_config = _moe_routing_model_config(vllm_config, is_draft_model=True)
     layers = getattr(model_config, "draft_moe_quant_types", {})
-    quant_types = set(layers.values())
-    default_quant_type = getattr(model_config, "draft_moe_quant_type", QuantType.NONE)
-    if quant_types:
-        default_quant_type = next(iter(quant_types)) if len(quant_types) == 1 else QuantType.NONE
-    default_route = select_moe_comm_method(
-        num_tokens,
-        vllm_config,
-        is_draft_model=True,
-        draft_moe_quant_type=default_quant_type,
-        cudagraph_runtime_mode=cudagraph_runtime_mode,
-    )
-    if len(quant_types) <= 1 or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-        return default_route, {}
+    deepgemm = _deepgemm_moe_layers(model_config)
 
-    routes = {
-        quant_type: select_moe_comm_method(
+    def select(quant_type: QuantType, enabled: bool | None) -> MoECommType | None:
+        return select_moe_comm_method(
             num_tokens,
             vllm_config,
             is_draft_model=True,
             draft_moe_quant_type=quant_type,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
+            deepgemm_mega_moe=enabled,
         )
-        for quant_type in quant_types
-    }
-    return default_route, {layer_name: routes[quant_type] for layer_name, quant_type in layers.items()}
+
+    if not layers:
+        return select(getattr(model_config, "draft_moe_quant_type", QuantType.NONE), None), {}
+    layouts = {name: (quant, deepgemm.get(name, False)) for name, quant in layers.items()}
+    unique = set(layouts.values())
+    if len(unique) == 1:
+        return select(*next(iter(unique))), {}
+    default_route = select(QuantType.NONE, False)
+    if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+        return default_route, {}
+    routes = {layout: select(*layout) for layout in unique}
+    return default_route, {name: routes[layout] for name, layout in layouts.items()}
 
 
 _MOE_LAYER_NAME: ContextVar[str | None] = ContextVar("_MOE_LAYER_NAME", default=None)
@@ -635,6 +681,7 @@ class _ExtraForwardContextProxy:
         "num_accept_tokens",
         "in_profile_run",
         "padded_num_tokens",
+        "loop_pass",
     )
 
     def check_extra_attr(self, name: str):
@@ -667,3 +714,24 @@ class _ExtraForwardContextProxy:
 
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 _EXTRA_CTX = _ExtraForwardContextProxy()
+
+
+@contextmanager
+def loop_pass(index: int) -> Iterator[None]:
+    """Expose the current replay to EPLB within this forward only."""
+    if not is_forward_context_available():
+        yield
+        return
+    previous = _EXTRA_CTX.loop_pass
+    _EXTRA_CTX.loop_pass = index
+    try:
+        yield
+    finally:
+        _EXTRA_CTX.loop_pass = previous
+
+
+def current_loop_pass() -> int | None:
+    """Return the loop replay in progress, or ``None`` outside a loop block."""
+    if not is_forward_context_available():
+        return None
+    return _EXTRA_CTX.loop_pass

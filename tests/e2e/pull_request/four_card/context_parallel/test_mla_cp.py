@@ -37,16 +37,20 @@ from tests.e2e.common.mooncake_pd import check_mooncake_pd_transfer, start_moonc
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 
 MTP_MODEL = "wemaster/deepseek_mtp_main_random_bf16"
+# Repeat the 9-token prompt to create four requests within max_num_seqs=4 while
+# retaining a golden that is already covered by the reference run.
 MTP_PROMPTS = [
     "The capital of France is",
     "Hello, my name is Tom, I am",
     "The president of United States is",
+    "Hello, my name is Tom, I am",
 ]
 # The random MTP model provides an output-consistency baseline, not semantic accuracy.
 MTP_GOLDENS = [
     "The capital of France is Salmonella团团 elsewhereッγκ",
     "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
     "The president of United States is Salmonella团团 elsewhereッγκ",
+    "Hello, my name is Tom, I amEiSlowukt Analysis sprouts",
 ]
 
 MLA_MODEL = "deepseek-ai/DeepSeek-V2-Lite"
@@ -113,7 +117,8 @@ class MLACPProbe(CPTopologyProbe):
 )
 @patch.dict(os.environ, {"VLLM_WORKER_MULTIPROC_METHOD": "spawn", "HCCL_BUFFSIZE": "1024"})
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_mtp_mla_spec_decode_with_pcp() -> None:
+@pytest.mark.parametrize("balance_policy", ["round_robin", "load_balance"])
+def test_mtp_mla_spec_decode_with_pcp(balance_policy: str) -> None:
     """Verify MRV2 MTP MLA PCP output consistency against its reference golden."""
     with VllmRunner(
         MTP_MODEL,
@@ -126,6 +131,7 @@ def test_mtp_mla_spec_decode_with_pcp() -> None:
         distributed_executor_backend="mp",
         enable_chunked_prefill=True,
         seed=0,
+        additional_config={"pcp_decode_balance_policy": balance_policy},
         compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 2, 4, 8]},
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
     ) as runner:

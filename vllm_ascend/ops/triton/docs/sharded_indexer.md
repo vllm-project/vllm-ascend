@@ -76,7 +76,7 @@ Actual K2048 deployment shapes include T48/DCP16 and T128/DCP8. Shared tests als
 
 ```bash
 pytest -q tests/ut/attention/test_sharded_indexer.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_candidates.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_candidate_radix.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_dcp_pre_post.py -k local_lengths
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_candidates.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_candidate_radix.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dcp_pre_post.py -k local_lengths
 ```
