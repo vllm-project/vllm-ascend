@@ -126,7 +126,7 @@ Start the Docker image on each node.
     --name vllm-ascend-env \
     --shm-size=10g \
     -v /root/.cache:/root/.cache \
-    -p 8080:8080 \
+    -p 127.0.0.1:8080:8080 \
     -it $IMAGE bash
     ```
 
@@ -179,7 +179,12 @@ Expected result: The version information is displayed, confirming a successful i
 Single-node deployment completes both Prefill and Decode within the same node, suitable for development, testing, and small-to-medium scale inference scenarios.
 
 **Start the server:**
-> The following command is an example configuration. Adjust the parameters based on your actual scenario. All examples below listen on `127.0.0.1:8080`; use `0.0.0.0` instead of `127.0.0.1` when clients connect from another host, and if port 8080 is already in use, change it consistently in the serve command, the client commands, and the AISBench config.
+> The following commands are example configurations. Adjust the parameters based on your actual scenario. With the default configurations below, the service is reachable at `127.0.0.1:8080` from both the host and the `vllm-ascend-env` container:
+>
+> - On bare metal and in Atlas A2/A3 containers started with `--net=host`, the host and container share the network namespace, and the service listens on `127.0.0.1:8080`.
+> - In Atlas 300I Duo containers started with bridge networking, the service listens on `0.0.0.0:8080`, and Docker publishes it at `127.0.0.1:8080` on the host.
+>
+> If port 8080 is already in use, change it consistently in the server command, Docker port mapping, client commands, and AISBench configuration. To allow access from other machines, see [Access from Other Machines](#52-access-from-other-machines).
 
 === "Atlas A2 inference products / Atlas A3 inference products"
 
@@ -248,7 +253,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     vllm serve Eco-Tech/Qwen3-8B-w8a8sc-310-vllm/TP1/Qwen3-8B-w8a8sc-310-vllm-tp1 \
         --enable-auto-tool-choice \
         --tool-call-parser hermes \
-        --host 127.0.0.1 \
+        --host 0.0.0.0 \
         --port 8080 \
         --tensor-parallel-size 1 \
         --gpu-memory-utilization 0.90 \
@@ -272,7 +277,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     vllm serve Eco-Tech/Qwen3-14B-w8a8sc-310-vllm/TP1/Qwen3-14B-w8a8sc-310-vllm-tp1 \
         --enable-auto-tool-choice \
         --tool-call-parser hermes \
-        --host 127.0.0.1 \
+        --host 0.0.0.0 \
         --port 8080 \
         --tensor-parallel-size 1 \
         --gpu-memory-utilization 0.90 \
@@ -296,7 +301,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     vllm serve Eco-Tech/Qwen3-32B-w8a8sc-310-vllm/TP4/Qwen3-32B-w8a8sc-310-vllm-tp4 \
         --enable-auto-tool-choice \
         --tool-call-parser hermes \
-        --host 127.0.0.1 \
+        --host 0.0.0.0 \
         --port 8080 \
         --tensor-parallel-size 4 \
         --gpu-memory-utilization 0.90 \
@@ -338,7 +343,7 @@ If the service starts successfully, the following startup log will be displayed:
 (APIServer pid=<pid>) INFO:     Application startup complete.
 ```
 
-You can also verify the service from another terminal:
+You can verify the service from the host or, when using the Docker image, from inside the `vllm-ascend-env` container:
 
 ```bash
 curl http://127.0.0.1:8080/health
@@ -348,9 +353,23 @@ Expected result: HTTP 200 with an empty body. A request to `/v1/models` should r
 
 For troubleshooting, refer to [Section 10 FAQ](#10-faq) and the [Public FAQs](../../faqs.md).
 
+### 5.2 Access from Other Machines {: #52-access-from-other-machines }
+
+The default configurations restrict access to the local host. To accept requests from other machines:
+
+- For bare-metal deployments and Atlas A2/A3 containers using `--net=host`, change the server's `--host` from `127.0.0.1` to `0.0.0.0`. Keep `--net=host` for containers and do not add a Docker port mapping. The service remains reachable at `127.0.0.1:8080` from the host and container.
+- For Atlas 300I Duo containers using bridge networking, keep the server's `--host 0.0.0.0` and start or recreate the container with `-p 0.0.0.0:8080:8080` instead of `-p 127.0.0.1:8080:8080`. The service remains reachable at `127.0.0.1:8080` from the host and container.
+- Allow TCP port 8080 in the host firewall or security group. Clients on other machines must use an address through which they can reach the host:
+
+    ```bash
+    curl http://<host_ip>:8080/v1/models
+    ```
+
+For client tools that accept a host or endpoint, use `<host_ip>` instead of `127.0.0.1`. Keep port `8080` unless it was changed consistently in the server and port-mapping configurations.
+
 ## 6 Functional Verification
 
-After the service is started, the model can be invoked by sending a prompt.
+After the service is started, the model can be invoked from the host or, when using the Docker image, from inside the `vllm-ascend-env` container.
 
 **Chat Completions API:**
 
