@@ -173,43 +173,20 @@ For the algorithm, input constraints, and tests, see the
 
 <span id="expert_pool_config"></span>**expert_pool_config**
 
-Use expert pooling with Model Runner V2 and a MoE target when expert weights
-stay on the NPUs. It can speed up speculative decoding by reducing the number
-of distinct experts used across verification rows. **Pooling can change generated
-text and accuracy.** Omit `expert_pool_config` or set it to `null` to keep native routing.
-
-During verification, a later draft can affect the expert choices of an earlier
-unprotected token even if the later draft is rejected. If prefix caching reuses
-the accepted token's KV states, outputs may differ from a fresh prefill of the
-same prefix. Enabling both features triggers a startup warning and leaves your
-cache setting unchanged. Use `--no-enable-prefix-caching` to avoid this reuse.
-
-Set both fields to enable pooling. For example, P1E1 protects the anchor and
-lets each later position contribute one candidate.
-
-```bash
---additional-config '{"expert_pool_config":{"protected_positions":1,"suffix_experts":1}}'
-```
+With Model Runner V2, expert pooling can speed up speculative decoding for MoE
+models by using fewer distinct experts during verification. It requires expert
+weights to stay on the NPUs and is incompatible with expert offload. Set both
+fields to `1` for [P1E1](https://github.com/vllm-project/vllm-ascend/blob/d54504cd8c76939dd8ad3c1b04f6413d0415bd08/vllm_ascend/ops/triton/docs/center_expert_pool.md#configuration-and-batch-layout).
+Unsupported layers and batches keep native routing. **Pooling can change outputs
+and accuracy.** A rejected draft can affect an earlier token's routing, so reusing
+that token's cached KV states may yield different results from a fresh prefill.
+The server warns at startup if prefix caching is enabled. Use
+`--no-enable-prefix-caching` to avoid this reuse.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `protected_positions` | int | Required | Number of leading positions that keep their native Top-K and contribute all K experts, including the anchor. Must be at least 1. |
 | `suffix_experts` | int | Required | Candidates each later position contributes before selecting its full Top-K from the pool. Zero is valid. |
-
-The pool uses actual verification rows, including admitted drafts under adaptive
-verification. Requests with no positions beyond the protected prefix and layers
-with Top-K smaller than `suffix_experts` keep native routing. Prefill, padding
-and draft-model execution do not contribute.
-
-Each DP replica builds its own pool. TP ranks combine votes when they split the
-rows. With EP off, DP=1 and no sequence or context parallelism, each TP rank
-builds the full pool locally. Unsupported layouts, including AllGather across DP
-replicas, and unsupported routers or backends such as DeepGEMM MegaMoE keep
-native routing. Without Triton, sigmoid uses the PyTorch reference path and
-sqrtsoftplus keeps native routing.
-
-For offloaded weights, use the routing fields in `expert_offload_config`.
-Enabling expert offload together with `expert_pool_config` raises an error.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 
