@@ -529,22 +529,23 @@ def test_rotary_embedding_triton_kernel_siso_inplace_tail_preservation(
     assert out.data_ptr() == inp.data_ptr()
     # The unrotated tail must be preserved exactly.
     if rotary_dim < head_size:
-        torch.testing.assert_equal(out[..., rotary_dim:], src[..., rotary_dim:])
+        assert torch.equal(out[..., rotary_dim:], src[..., rotary_dim:])
 
-    # Second call on the already-rotated buffer is deterministic and stays aliased.
+    # Second call on the already-rotated buffer rotates again and stays aliased.
+    expected2 = _rope_siso_pytorch_native(expected.clone(), cos, sin, rotary_dim, is_neox_style)
     out2 = rope_forward_triton_siso(inp, cos=cos, sin=sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
-    torch.testing.assert_close(out2, expected, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
+    torch.testing.assert_close(out2, expected2, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
     assert out2.data_ptr() == inp.data_ptr()
 
     # --- non-contiguous input is copied; the caller's view stays unchanged ---
-    wide = torch.randn(num_tokens, num_q_heads, head_size + 16, dtype=dtype, device=device)
-    noncontig = wide[..., :head_size]  # non-contiguous view
+    wide = torch.randn(num_tokens, num_q_heads, head_size * 2, dtype=dtype, device=device)
+    noncontig = wide[..., ::2]  # non-contiguous view (strides=2 even for 1x1xd)
     noncontig_snapshot = noncontig.clone()
     out3 = rope_forward_triton_siso(noncontig, cos=cos, sin=sin, rope_dim=rotary_dim, is_neox_style=is_neox_style)
     expected3 = _rope_siso_pytorch_native(noncontig_snapshot, cos, sin, rotary_dim, is_neox_style)
     torch.testing.assert_close(out3, expected3, atol=DEFAULT_ATOL, rtol=DEFAULT_RTOL)
     # The wrapper must not mutate the caller's non-contiguous view.
-    torch.testing.assert_equal(noncontig, noncontig_snapshot)
+    assert torch.equal(noncontig, noncontig_snapshot)
     # The returned (contiguous copy) keeps the unrotated tail exactly.
     if rotary_dim < head_size:
-        torch.testing.assert_equal(out3[..., rotary_dim:], noncontig_snapshot[..., rotary_dim:])
+        assert torch.equal(out3[..., rotary_dim:], noncontig_snapshot[..., rotary_dim:])
