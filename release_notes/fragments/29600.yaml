@@ -1,0 +1,7 @@
+pr: 29600
+entries:
+  - category: bugfix
+    text: >-
+      Fixed an issue where the first Sparse Flash MLA call after a change to
+      the deterministic level could use the previous schedule when the inputs
+      were already on the NPU.
