@@ -561,7 +561,8 @@ class Glm5NextDecoderLayer(nn.Module):
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
         if norm_weight is not None:
             layer_input = maybe_fused_rms_norm_quant(layer_input, norm_weight, norm_eps, norm_linear)
-        return post_mix.unsqueeze(-1), res_mix, layer_input
+        # Keep HcPre's [tokens, hc_mult] layout between layers. Only PP messages need the trailing dimension.
+        return post_mix, res_mix, layer_input
 
     def hc_post(
         self,
@@ -571,7 +572,7 @@ class Glm5NextDecoderLayer(nn.Module):
         comb: torch.Tensor,
     ):
         return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
+            x.unsqueeze(0), residual.unsqueeze(0), post.unsqueeze(0), comb.unsqueeze(0)
         ).squeeze(0)
 
     def hc_post_pre(
@@ -707,7 +708,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         completed = torch.ops._C_ascend.npu_hc_post(
             hidden_states.unsqueeze(0),
             residual.unsqueeze(0),
-            post.squeeze(-1).unsqueeze(0),
+            post.unsqueeze(0),
             comb.unsqueeze(0),
         ).squeeze(0)
         return hc_contract(completed, self.config.hc_mult)
@@ -767,7 +768,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
             # Continue the previous rank's deferred mHC state so this rank's
             # first layer runs hc_post_pre, identical to the single-stage math.
-            post = intermediate_tensors["post"] if self.config.mhc else None
+            post = intermediate_tensors["post"].squeeze(-1) if self.config.mhc else None
             comb = intermediate_tensors["comb"] if self.config.mhc else None
 
         full_num_tokens = positions.shape[0]
@@ -796,7 +797,7 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             # the next stage can continue exactly where this one stopped.
             tensors = {"hidden_states": hidden_states, "residual": residual}
             if self.config.mhc:
-                tensors["post"] = post
+                tensors["post"] = post.unsqueeze(-1) if post is not None else None
                 tensors["comb"] = comb
             tensors.update(self.pack_local_aux_hidden_states(aux_hidden_states))
             return IntermediateTensors(tensors)
