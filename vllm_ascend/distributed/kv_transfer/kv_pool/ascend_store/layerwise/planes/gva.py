@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -23,9 +23,11 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
     LAYERWISE_READ_LEASE_TTL_MS,
+    LAYERWISE_SOFT_PIN_TTL_MS,
     MEMCACHE_SSD_HIT_GVA,
     LayerTransferTask,
     SharedBlockData,
+    SoftPinBatch,
     get_partial_block_index,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.base import (
@@ -63,6 +65,14 @@ class _LoadGroup:
 
 
 _LoadPlan = tuple[ReqMeta, list[_LoadGroup], dict[str, None]]
+
+
+@dataclass
+class _RequestPins:
+    # Public history stays useful until the request finishes or is preempted.
+    request_keys: set[str] = field(default_factory=set)
+    # Private snapshots and window pages expire as the next load moves past them.
+    chunk_keys: set[str] = field(default_factory=set)
 
 
 def _select_block_indices(start: int, end: int, mask: Sequence[bool] | None) -> range | list[int]:
@@ -221,6 +231,92 @@ class GvaDataPlane(LayerwiseDataPlane):
     def __init__(self, worker: LayerwiseKVPoolWorker):
         self._worker = worker
         self._temporary_save_keys: list[str] = []
+        self._request_pins: dict[str, _RequestPins] = {}
+        self._pin_candidates: dict[tuple[str, str], bool] | None = None
+        self._pins_after_write: SoftPinBatch | None = None
+
+    def _record_pins(self, batch: SoftPinBatch) -> None:
+        if batch.results is None:
+            return
+        released = []
+        for req_id, key, chunk, status in zip(
+            batch.req_ids, batch.keys, batch.chunk_pin_mask, batch.results, strict=True
+        ):
+            if status != 0:
+                continue
+            pins = self._request_pins.get(req_id)
+            if pins is None:
+                # The request finished while its last asynchronous save was in flight.
+                released.append(key)
+            else:
+                (pins.chunk_keys if chunk else pins.request_keys).add(key)
+        if released:
+            self._worker.m_store.soft_pin_dec(released)
+
+    def finish_pins(self, finished: set[str] | None = None) -> None:
+        """After the save fence, release preempted requests or all requests on shutdown."""
+        if self._pins_after_write is not None:
+            self._record_pins(self._pins_after_write)
+            self._pins_after_write = None
+        self.release_pins(finished if finished is not None else set(self._request_pins))
+
+    def release_pins(self, req_ids: set[str]) -> None:
+        keys: list[str] = []
+        for req_id in req_ids:
+            pins = self._request_pins.pop(req_id, None)
+            if pins is not None:
+                keys.extend(pins.request_keys)
+                keys.extend(pins.chunk_keys)
+        if keys:
+            self._worker.m_store.soft_pin_dec(keys)
+
+    def bind_pins(self, last_task: LayerTransferTask | None) -> None:
+        """Pin hits now. Only the task that publishes this step can pin new writes."""
+        if not self._pin_candidates or self._worker._save_disabled.is_set():
+            return
+        publishing = set(last_task.write_finish_keys) if last_task is not None else set()
+        ready, after_write = SoftPinBatch(), SoftPinBatch()
+        for (req_id, key), chunk in self._pin_candidates.items():
+            batch = after_write if key in publishing else ready
+            batch.keys.append(key)
+            batch.req_ids.append(req_id)
+            batch.chunk_pin_mask.append(chunk)
+        self._pin_candidates.clear()
+        if ready.keys:
+            ready.results = self._worker.m_store.soft_pin_add(ready.keys, LAYERWISE_SOFT_PIN_TTL_MS)
+            self._record_pins(ready)
+        if last_task is not None and after_write.keys:
+            last_task.pins_after_write = self._pins_after_write = after_write
+
+    def _collect_load_pins(self, request: ReqMeta, groups: list[_LoadGroup], private_keys: dict[str, None]) -> None:
+        assert self._pin_candidates is not None and request.load_spec is not None
+        worker = self._worker
+        pins = self._request_pins.setdefault(request.req_id, _RequestPins())
+        expired = pins.chunk_keys.difference(private_keys)
+        windows = {g for g, *_ in worker._get_continuation_window_pages(request, request.target_token_len)}
+        for gid, group in enumerate(groups):
+            if gid not in worker._reused_layers_by_group or not worker._is_layerwise_save_owner(gid):
+                continue
+            window = gid in windows or worker.group_uses_align_state[gid]
+            if window:
+                expired.difference_update(group.keys)
+            # A continuation reloads the whole prefix. Only a snapshot switching
+            # to a public key can add history that was not in the preceding save.
+            keys = group.keys
+            if request.load_spec.layerwise_previous_step and not window:
+                keys = [keys[i] for i in group.snapshot_fallbacks]
+            keys = [k for k in keys if k not in pins.request_keys and k not in pins.chunk_keys]
+            if not keys:
+                continue
+            # PCP replicas read the same keys. Use the existing writer assignment
+            # only for new candidates, without hashing the entire history again.
+            mask = worker._layerwise_save_mask(keys, gid)
+            for i, key in enumerate(keys):
+                if mask is None or mask[i]:
+                    self._pin_candidates[request.req_id, key] = window or key in private_keys
+        if expired:
+            pins.chunk_keys.difference_update(expired)
+            worker.m_store.soft_pin_dec(list(expired))
 
     def group_object_layout(self, group_id: int) -> tuple[int, int]:
         worker = self._worker
@@ -248,6 +344,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         step's snapshot, so it must complete before save allocation
         repoints the partial key at a fresh one.
         """
+        self._pin_candidates = {} if self._worker.layerwise_offload else None
         self._prepare_load_gvas(requests)
         self._alloc_gvas_for_save(requests)
         return {}
@@ -384,6 +481,14 @@ class GvaDataPlane(LayerwiseDataPlane):
                 continue
             block_hashes = request.block_hashes
 
+            collect_pins = self._pin_candidates is not None and not request.is_last_chunk
+            if collect_pins:
+                windows = {
+                    g: span
+                    for g, _, _, span in worker._get_continuation_window_pages(request, request.target_token_len)
+                }
+                pins = self._request_pins.setdefault(request.req_id, _RequestPins())
+
             all_group_gvas: list[np.ndarray] = []
             all_group_block_ids: list[np.ndarray] = []
             all_group_save_keys: list[str] = []
@@ -477,6 +582,20 @@ class GvaDataPlane(LayerwiseDataPlane):
                         partial_key = None
                     candidate_blocks = [block for index, block in enumerate(candidate_blocks) if save_mask[index]]
                     candidate_keys = [key for index, key in enumerate(candidate_keys) if save_mask[index]]
+                # The save mask already selected the replica responsible for each key.
+                # Include dedup hits, but skip checkpoint pages outside the live window.
+                if collect_pins and group_id in worker._reused_layers_by_group:
+                    assert self._pin_candidates is not None
+                    window = windows.get(group_id)
+                    for block, key in zip(candidate_blocks, candidate_keys):
+                        if window is not None and not window.start <= block < window.stop:
+                            continue
+                        if key not in pins.request_keys and key not in pins.chunk_keys:
+                            self._pin_candidates[request.req_id, key] = (
+                                window is not None or worker.group_uses_align_state[group_id] or block >= num_hashes
+                            )
+                    if partial_key is not None and partial_key not in pins.chunk_keys:
+                        self._pin_candidates[request.req_id, partial_key] = True
                 # Skip blocks already committed in the pool. The exists check
                 # is medium-agnostic on purpose: a committed block (DRAM or
                 # SSD) does not need re-saving, and the load path rewarms
@@ -749,7 +868,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             if worker_gvas is not None:
                 public_gvas.update((key, gva) for key, gva in zip(worker_lookup_keys, worker_gvas, strict=True) if gva)
 
-        for _, groups, request_public_keys in plans:
+        for request, groups, request_public_keys in plans:
             private_keys: dict[str, None] = {}
             unavailable = False
             for group in groups:
@@ -778,6 +897,8 @@ class GvaDataPlane(LayerwiseDataPlane):
             if len(private_gvas) != len(private_keys):
                 yield None
                 continue
+            if self._pin_candidates is not None and not request.is_last_chunk:
+                self._collect_load_pins(request, groups, private_keys)
             if (
                 not self._worker._uses_scheduler_lease
                 and scheduler_lease is not None

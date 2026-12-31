@@ -1,0 +1,9 @@
+pr: 29541
+entries:
+  - category: feature
+    text: >-
+      Layerwise KV offload now asks MemCache to keep active KV pages in memory
+      between prefill chunks, reducing the risk of eviction during long requests.
+      Pool PD handoffs now use native MemCache soft pins and fail if the producer
+      cannot pin all required pages. Both paths require an SDK with soft_pin_add
+      and soft_pin_dec.

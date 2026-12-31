@@ -24,6 +24,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tr
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import KVTransferThread
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import (
+    LAYERWISE_SOFT_PIN_TTL_MS,
     LayerBatchReqMeta,
     LayerBlockRange,
     LayerLoadTask,
@@ -864,6 +865,10 @@ class KVCacheStoreLayerSendingThread(KVCacheStoreLayerSendingThreadBase):
                 ):
                     logger.error("Memcache write publication failed: keys=%s results=%s", finish_keys, finish_results)
                     return False
+                for task in transfer_tasks:
+                    pins = task.pins_after_write
+                    if pins is not None:
+                        pins.results = self.m_store.soft_pin_add(pins.keys, LAYERWISE_SOFT_PIN_TTL_MS)
         return True
 
 

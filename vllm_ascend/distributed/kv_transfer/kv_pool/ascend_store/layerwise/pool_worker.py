@@ -526,6 +526,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._step_load_keys.clear()
             plane = getattr(self, "_data_plane", None)
             if isinstance(plane, GvaDataPlane):
+                plane.finish_pins()
                 plane.finish_sessions()
         finally:
             self.m_store.close()
@@ -707,6 +708,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                     logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
         if self.use_block_key_layerwise:
             self._release_layerwise_requests_terminal(finished_req_ids)
+        elif finished_req_ids and isinstance(plane, GvaDataPlane):
+            plane.release_pins(finished_req_ids)
         scheduler_lease = meta.scheduler_gva_read_lease
         if scheduler_lease is not None:
             self._completed_scheduler_read_leases[scheduler_lease.event_id] = 1
@@ -747,6 +750,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
         self.wait_for_previous_save()
+        if self.layerwise_offload and isinstance(self._data_plane, GvaDataPlane):
+            self._data_plane.finish_pins(metadata.preempted_req_ids)
         # Record a deadline before the step allocates its write leases.
         if getattr(self, "_restore_sources_by_group", None):
             self._write_lease_deadline = time.monotonic() + LAYERWISE_READ_LEASE_TTL_MS / 1000
@@ -1338,6 +1343,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                         last_task = task
             if last_task is not None:
                 last_task.write_finish_keys.extend(dict.fromkeys(all_save_keys))
+            if self.layerwise_offload and isinstance(self._data_plane, GvaDataPlane):
+                self._data_plane.bind_pins(last_task)
         return saves_by_group
 
     def _get_continuation_window_pages(

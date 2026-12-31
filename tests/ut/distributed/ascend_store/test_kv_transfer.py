@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
     LayerRangeReqMeta,
     LayerTransferTask,
     SharedBlockData,
+    SoftPinBatch,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     AscendConnectorMetadata,
@@ -502,6 +503,24 @@ class TestGVALayerTransferFailures(unittest.TestCase):
                     store.batch_write_finish.assert_not_called()
                 else:
                     store.batch_write_finish.assert_called_once_with(["k0"], [0])
+
+    def test_pin_only_after_successful_publication(self):
+        for status in (0, -1):
+            with self.subTest(status=status):
+                thread, store, _, task = self._make_sending_thread()
+                pins = task.pins_after_write = SoftPinBatch(["k0"], ["r1"], [False])
+                store.batch_write_finish.return_value = [status]
+                store.soft_pin_add.return_value = [-1]
+                thread._handle_request([task])
+                if status:
+                    store.soft_pin_add.assert_not_called()
+                    self.assertIsNone(pins.results)
+                else:
+                    calls = [call[0] for call in store.method_calls]
+                    self.assertLess(calls.index("batch_write_finish"), calls.index("soft_pin_add"))
+                    store.soft_pin_add.assert_called_once_with(["k0"], 1_800_000)
+                    self.assertEqual(pins.results, [-1])
+                    self.assertFalse(thread.save_disabled.is_set())
 
     def test_write_finish_uses_last_actual_save_task(self):
         thread, store, _, task = self._make_sending_thread()
