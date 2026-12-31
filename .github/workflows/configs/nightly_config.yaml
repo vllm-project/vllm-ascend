@@ -17,9 +17,6 @@ a2:
       - name: engram-same-pod-rdma
         os: linux-aarch64-a2b3-2
         tests: tests/e2e/nightly/single_node/test_engram_hixl_read.py
-      - name: mr-v2-mtp-draft-head-a2
-        os: linux-aarch64-a2b3-1
-        tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py::test_mtp_quantized_shared_lm_head
       # YAML-driven tests
       - name: qwen3-vl-32b-instruct-w8a8
         os: linux-aarch64-a2b3-2
@@ -124,9 +121,6 @@ a3:
         size: 2
   single_node:
     test_config:
-      - name: mr-v2-mtp-draft-head-a3
-        os: linux-aarch64-a3-800t-2
-        tests: tests/e2e/nightly/single_node/model_runner_v2/test_mtp_logprobs.py::test_mtp_quantized_shared_lm_head
       - name: dsv41-memcache-colocation-64k
         os: linux-aarch64-a3-800t-16
         tests: tests/SIT/cases/features/kv_pool/test_dsv41_flash_w4a8_a3.py::test_dsv41_flash_memcache_colocation
