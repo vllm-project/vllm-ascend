@@ -5,6 +5,7 @@ from functools import lru_cache
 
 import torch
 import torch_npu
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import logger
 
 from vllm_ascend.models.glm53 import is_glm53
@@ -124,6 +125,30 @@ def prepare(layer, src, uq):
     return Adapter(op, role, packed, logical, not mc.enforce_eager)
 
 
+def _int32_slots(layer, slots: torch.Tensor) -> torch.Tensor:
+    """Reuse the int32 source of SFA's per-step cast for this exact cache index."""
+    if slots.dtype == torch.int64 and is_forward_context_available():
+        metadata = get_forward_context().attn_metadata
+        step = metadata.get(getattr(layer, "layer_name", None)) if isinstance(metadata, dict) else None
+        pair = getattr(step, "kv_slots_i64", None)
+        if pair is not None:
+            original, converted = pair
+            # Prolog V3 passes a flattened view of the converted tensor.
+            if (
+                original.dtype == torch.int32
+                and converted.dtype == slots.dtype
+                and original.device == converted.device == slots.device
+                and original.shape == converted.shape
+                and slots.shape == (converted.numel(),)
+                and original.is_contiguous()
+                and converted.is_contiguous()
+                and slots.is_contiguous()
+                and converted.data_ptr() == slots.data_ptr() != 0
+            ):
+                return original.view(-1)
+    return slots.reshape(-1).to(torch.int32).contiguous()
+
+
 class Adapter:
     def __init__(self, op, role, packed, logical, graph):
         self.op, self.role, self.scales = op, role, packed
@@ -207,7 +232,7 @@ class Adapter:
             cos.to(torch.bfloat16),
             kv,
             kr,
-            slots.reshape(-1).to(torch.int32).contiguous(),
+            _int32_slots(layer, slots),
             sx,
             *self.scales,
         )

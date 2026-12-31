@@ -9,7 +9,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-_MAX_ROWS = 4096
+MAX_ROWS = 4096
 
 
 def _fallback(reason):
@@ -121,7 +121,7 @@ def _prepare(layer, op):
         ln.bias.detach().float().contiguous(),
         float(ln.eps),
         _rope_hadamard(layer.q_hadamard),
-        torch.arange(_MAX_ROWS, device=dev, dtype=torch.int32),
+        torch.arange(MAX_ROWS, device=dev, dtype=torch.int32),
     )
 
 
@@ -144,7 +144,7 @@ class Adapter:
             hidden is not k_hidden
             or not isinstance(q_c, tuple)
             or len(q_c) != 2
-            or not 1 <= metadata.num_actual_tokens <= t <= _MAX_ROWS
+            or not 1 <= metadata.num_actual_tokens <= t <= MAX_ROWS
             or metadata.kv_gather_block_ids is not None
             or hidden.shape != (t, 6144)
             or hidden.dtype != torch.bfloat16

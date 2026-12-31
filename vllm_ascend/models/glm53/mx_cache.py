@@ -2,6 +2,7 @@
 """GLM-5.3 shared P/D indexer cache. Keep physical pages in MXFP8 end to end."""
 
 from dataclasses import dataclass
+from inspect import Parameter, signature
 
 import torch
 from vllm.logger import logger
@@ -10,6 +11,39 @@ from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 
 FP8 = torch.float8_e4m3fn
 MX = torch.float8_e8m0fnu
+
+
+def supports_max_kv_len() -> bool:
+    """Older FlashInfer builds only support dispatch by physical table width."""
+    from flashinfer import quant_lightning_indexer
+
+    try:
+        param = signature(quant_lightning_indexer).parameters.get("max_kv_len")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+
+
+def _short_kv_bound(upper: torch.Tensor | None, offsets: torch.Tensor, columns: int) -> int | None:
+    # PCP's local segment ends include cached prefixes and the mirrored tail.
+    # Query lengths alone would underestimate the visible history.
+    batch = offsets.numel() - 1
+    if (
+        not isinstance(upper, torch.Tensor)
+        or upper.device.type != "cpu"
+        or upper.dtype not in (torch.int32, torch.int64)
+        or upper.ndim != 1
+        or upper.numel() < batch
+    ):
+        return None
+    lengths = upper[:batch].numpy()
+    cu = offsets.numpy()
+    bound = int(lengths.max())
+    # Use the tested short-KV range only. Leave longer contexts and
+    # inconsistent CPU metadata on the original capacity-based dispatch.
+    if not 0 < bound <= min(65536, columns * 128) or (lengths < cu[1:] - cu[:-1]).any():
+        return None
+    return bound
 
 
 def store_mx(cache, k, scale, slots):
@@ -60,6 +94,8 @@ class MXPlan:
     live: int
     # Only needed for eager PCP batches exceeding the FI request/token limit.
     boundaries: tuple[int, ...] | None = None
+    max_kv_len: int | None = None
+    pcp_prefill: bool = False
 
     def __call__(self, query, weights, indexer, metadata, scale):
         """Use the native indexer's topk_selector contract for either projection path."""
@@ -77,7 +113,7 @@ class MXPlans:
             getattr(getattr(vc, "kv_transfer_config", None), "is_kv_consumer", False)
         )
 
-    def build(self, key, common, metadata):
+    def build(self, key, common, metadata, *, pcp_prefill=False, short_kv=False):
         cu, used, table = metadata.query_start_loc, metadata.actual_seq_lengths_key, metadata.block_table
         b = used.numel()
         if (
@@ -125,7 +161,18 @@ class MXPlans:
         ):
             raise RuntimeError("Invalid PCP query boundaries for MX QLI")
         cuts = tuple(host[: b + 1].tolist()) if b > 256 or live > 4096 else None
-        return MXPlan(cu.int().contiguous(), used.int().contiguous(), table.int().contiguous(), live, cuts)
+        bound = None
+        if pcp_prefill and short_kv:
+            bound = _short_kv_bound(getattr(common, "seq_lens_cpu_upper_bound", None), host[: b + 1], table.shape[1])
+        return MXPlan(
+            cu.int().contiguous(),
+            used.int().contiguous(),
+            table.int().contiguous(),
+            live,
+            cuts,
+            max_kv_len=bound,
+            pcp_prefill=pcp_prefill,
+        )
 
 
 def select_mx(plan, query, sq, weights, cache):
@@ -161,12 +208,15 @@ def select_mx(plan, query, sq, weights, cache):
             used,
             table,
             topk=2048,
+            **({"max_kv_len": plan.max_kv_len} if plan.max_kv_len is not None else {}),
         )
         return indices
 
     if plan.boundaries is None:
         indices = run(0, plan.live, plan.cu, plan.used, plan.table)
-        logger.info_once("GLM53 FI QLI hit: direct physical MXFP8 pages", scope="process")
+        logger.info_once(
+            "GLM53 FI QLI hit: direct physical MXFP8 pages, bounded KV=%s", plan.max_kv_len is not None, scope="process"
+        )
         if plan.live == rows:
             return indices
         out = indices.new_full((rows, 1, 2048), -1)

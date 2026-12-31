@@ -11,6 +11,7 @@ import torch
 
 from vllm_ascend.device.device_op import A5DeviceAdaptor, BaseDeviceAdaptor
 from vllm_ascend.models import glm53
+from vllm_ascend.models.glm53 import indexer, sfa
 from vllm_ascend.models.glm53 import mla_prolog as mla
 from vllm_ascend.models.glm53 import mx_cache as mx
 from vllm_ascend.models.glm53.indexer import Glm53MXIndexerBackend
@@ -98,6 +99,40 @@ def test_mx_rejects_unavailable_jit_before_backend_construction(config, monkeypa
         A5DeviceAdaptor.get_sparse_mla_backends(config)
 
 
+def test_mla_reuses_only_current_layer_slot_storage(monkeypatch):
+    layer = SimpleNamespace(layer_name="layer")
+    original = torch.tensor([[19], [-1], [4]], dtype=torch.int32)
+    converted = original.long()
+    step = SimpleNamespace(kv_slots_i64=(original, converted))
+    context = SimpleNamespace(attn_metadata={layer.layer_name: step})
+    monkeypatch.setattr(mla, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(mla, "get_forward_context", lambda: context)
+
+    slots = converted.view(-1)
+    reused = mla._int32_slots(layer, slots)
+    assert reused.data_ptr() == original.data_ptr()
+    torch.testing.assert_close(reused, original.view(-1))
+
+    for other in (slots.clone(), slots[:2], slots[::2]):
+        result = mla._int32_slots(layer, other)
+        assert result.data_ptr() != original.data_ptr()
+        torch.testing.assert_close(result, other.int())
+
+    context.attn_metadata = {"other": step}
+    assert mla._int32_slots(layer, slots).data_ptr() != original.data_ptr()
+
+    # Sharing a pointer and length is insufficient for a strided view.
+    converted = torch.arange(6, dtype=torch.int64)
+    context.attn_metadata = {layer.layer_name: SimpleNamespace(kv_slots_i64=(original.view(-1), converted[:3]))}
+    torch.testing.assert_close(mla._int32_slots(layer, converted[::2]), converted[::2].int())
+
+
+def test_mla_casts_native_int64_slots_without_forward_context(monkeypatch):
+    monkeypatch.setattr(mla, "is_forward_context_available", lambda: False)
+    slots = torch.tensor([19, -1, 4], dtype=torch.int64)
+    torch.testing.assert_close(mla._int32_slots(None, slots), slots.int())
+
+
 def test_mla_rejects_replaced_scale_storage_before_launch():
     scales = tuple(torch.zeros(1) for _ in mla.SCALE_NAMES)
     layer = SimpleNamespace(**dict(zip(mla.SCALE_NAMES, scales)))
@@ -105,21 +140,92 @@ def test_mla_rejects_replaced_scale_storage_before_launch():
     adapter = mla.Adapter(op, "P", (), scales, False)
     layer.weight_dq_scale = layer.weight_dq_scale.clone()
     rope = torch.empty(1, 64)
-    assert (
-        adapter.run(
-            layer,
-            torch.empty(1, 6144),
-            torch.empty(1, 192),
-            torch.empty(1, 128, 1, 656, dtype=mx.FP8),
-            torch.empty(0, dtype=torch.bfloat16),
-            torch.zeros(1, dtype=torch.int64),
-            rope,
-            rope,
-            {},
-        )
-        is None
+    native = Mock()
+    kwargs = dict(
+        token_x=torch.empty(1, 6144),
+        dequant_scale_x=torch.empty(1, 192),
+        kv_cache=torch.empty(1, 128, 1, 656, dtype=mx.FP8),
+        kr_cache=torch.empty(0, dtype=torch.bfloat16),
+        cache_index=torch.zeros(1, dtype=torch.int64),
+        rope_sin=rope,
+        rope_cos=rope,
     )
+    assert adapter(layer, native, **kwargs) is native.return_value
+    native.assert_called_once_with(**kwargs)
+    assert native.call_args.kwargs["cache_index"] is kwargs["cache_index"]
     op.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("fused", "main project wait_main index scatter wait_index store select"),
+        ("split", "main project wait_main scatter fallback"),
+        ("project_error", "main project wait_main"),
+        ("scatter_error", "main project wait_main index scatter wait_index"),
+    ],
+)
+def test_pcp_overlap_respects_cache_order_and_drains_on_failure(monkeypatch, mode, expected):
+    events = []
+
+    def record(event, result=None):
+        def run(*args, **kwargs):
+            events.append(event)
+            if mode == event + "_error":
+                raise RuntimeError(mode)
+            return result
+
+        return run
+
+    backend = Glm53MXIndexerBackend.__new__(Glm53MXIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.pcp_size, backend.n_head, backend.head_dim = 8, 32, 128
+    backend.k_cache = SimpleNamespace(kv_cache=(Mock(), Mock()))
+    projection = (torch.empty(1, 32, 128), Mock(), Mock(), Mock(), Mock())
+    backend.prolog = SimpleNamespace(run=record("project", None if mode == "split" else projection))
+    backend._gather_cache_inputs = record("index", record("wait_index", (Mock(), Mock(), Mock())))
+    backend.write_cache = record("store")
+    monkeypatch.setattr(mx, "select_mx", record("select"))
+    monkeypatch.setattr(indexer.AscendSFAIndexerBackend, "forward", record("fallback"))
+
+    layer = sfa.Glm53SFAImpl.__new__(sfa.Glm53SFAImpl)
+    layer.has_indexer = layer.enable_sparse_sfa_c8 = True
+    layer.preprocess_type = sfa.PreprocessType.PROLOG_V3
+    layer._is_mtp_layer = layer._skip_topk = False
+    layer.indexer = SimpleNamespace(impl=backend)
+    slots = torch.arange(8)
+    plan = mx.MXPlan(torch.tensor([0, 1]), torch.tensor([1]), torch.tensor([[0]]), 1, pcp_prefill=True)
+    meta = SimpleNamespace(
+        pcp_partitioned=True,
+        num_actual_tokens=1,
+        num_input_tokens=1,
+        num_decode_tokens=0,
+        pcp_prolog_local_slots=slots[:1],
+        pcp_prolog_global_slots=slots,
+        topk_selector=plan,
+        slot_mapping=slots,
+        kv_gather_block_ids=None,
+        cache_scatter_indices=None,
+    )
+    layer._get_indexer_attn_metadata = lambda: meta
+    monkeypatch.setattr(sfa, "get_pcp_group", Mock())
+    monkeypatch.setattr(sfa, "copy_pcp_kv_cache", Mock())
+    monkeypatch.setattr(sfa, "all_gather_async", record("main", (Mock(), SimpleNamespace(wait=record("wait_main")))))
+    monkeypatch.setattr(sfa, "_write_paged_cache", record("scatter"))
+
+    def forward(self, name, hidden, cache, metadata, output):
+        self._sync_pcp_kv_cache(cache, metadata)
+        return backend.forward(hidden, None, hidden, meta)
+
+    monkeypatch.setattr(sfa.AscendSFAImpl, "_forward_impl", forward)
+    args = ("layer", None, (torch.empty(1, dtype=mx.FP8),), meta)
+    if mode.endswith("_error"):
+        with pytest.raises(RuntimeError, match=mode):
+            layer._forward_impl(*args)
+    else:
+        layer._forward_impl(*args)
+    assert events == expected.split()
+    assert indexer.pcp_overlap.get() is None
 
 
 def test_glm_target_does_not_opt_an_unrelated_draft_into_mx_cache():

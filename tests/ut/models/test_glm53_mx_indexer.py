@@ -42,32 +42,56 @@ def test_store_preserves_four_scale_bytes_and_shared_page_stride():
     assert strides["scale_block_stride"] == slab.stride(0) // 4
 
 
-def test_prefill_chunk_preserves_causal_context_and_padding(monkeypatch):
+@pytest.mark.parametrize("supports_bound", [True, False])
+def test_prefill_chunk_preserves_causal_context_and_padding(monkeypatch, supports_bound):
     cu = torch.tensor([0, 4097], dtype=torch.int32)
     pages = torch.arange(39, -1, -1, dtype=torch.int32).unsqueeze(0)
     meta = SimpleNamespace(
         query_start_loc=cu, actual_seq_lengths_key=torch.tensor([5000]), block_table=pages, num_actual_tokens=4097
     )
     common = SimpleNamespace(query_start_loc_cpu=cu, num_input_tokens=4098)
-    plan = _plans(decode=False).build("prefill", common, meta)
     query = torch.empty((4098, 32, 128), dtype=mx.FP8)
     sq = torch.empty((4098, 32, 2, 2), dtype=mx.MX)
     cache = torch.empty((40, 128, 1, 128), dtype=mx.FP8), torch.empty((40, 128, 1, 4), dtype=mx.MX)
     calls = []
 
-    def select(q, key, weights, q_scale, k_scale, offsets, used, table, *, topk):
+    def select(q, key, weights, q_scale, k_scale, offsets, used, table, *, topk, max_kv_len=None):
         assert key is cache[0] and torch.equal(table, pages)
+        assert max_kv_len == (5008 if supports_bound else None)
         assert k_scale.shape == (40, 128, 1, 2, 2) and k_scale.data_ptr() == cache[1].data_ptr()
         assert len(q) == len(weights) == len(q_scale) == offsets[-1].item()
         calls.append((offsets.tolist(), used.item()))
         return torch.tensor(len(calls), dtype=torch.int32).expand(len(q), 1, topk), None
 
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(quant_lightning_indexer=select))
+    def legacy(*args, topk):
+        return select(*args, topk=topk)
+
+    kernel = select if supports_bound else legacy
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(quant_lightning_indexer=kernel))
+    # The CPU bound includes the cached prefix and can exceed the exact device length.
+    common.seq_lens_cpu_upper_bound = torch.tensor([5008])
+    plan = _plans(decode=False).build("prefill", common, meta, pcp_prefill=True, short_kv=mx.supports_max_kv_len())
+    assert plan.pcp_prefill
     out = mx.select_mx(plan, query, sq, torch.empty((4098, 32)), cache)
     # The first chunk must not see the final query's key.
     assert calls == [([0, 4096], 4999), ([0, 1], 5000)]
     assert out.shape == (4098, 1, 2048)
     assert out[:4096, 0, 0].eq(1).all() and out[4096].eq(2).all() and out[4097].eq(-1).all()
+
+
+def test_short_kv_uses_only_valid_host_bounds_for_live_pcp_segments():
+    offsets = torch.tensor([0, 3, 5], dtype=torch.int32)
+    assert mx._short_kv_bound(torch.tensor([4096, 65536, 99999]), offsets, 512) == 65536
+    for upper in (
+        None,
+        torch.empty(2, dtype=torch.int32, device="meta"),
+        torch.tensor([4.0, 6.0]),
+        torch.tensor([4]),
+        torch.tensor([2, 6]),  # shorter than the first local query
+        torch.tensor([4, 65537]),
+    ):
+        assert mx._short_kv_bound(upper, offsets, 1024) is None
+    assert mx._short_kv_bound(torch.tensor([4, 129]), offsets, 1) is None
 
 
 def test_decode_reuses_buffers_per_slot_and_clears_stale_rows():
