@@ -383,11 +383,56 @@ def test_worker_loads_on_assigned_device_in_both_modes(packed):
     def receive(**kwargs):
         assert list(kwargs["iterator"]) == [("w", ([1], torch.float32))]
         assert "device" not in kwargs  # Keep the existing packed helper interface.
+        assert kwargs["views"] is False
         kwargs["post_unpack_func"]([("w", torch.ones(1))])
 
     with patch("vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer", side_effect=receive):
         engine.receive_weights(info)
     assert engine.model.load_weights.call_args.args[0][0][0] == "w"
+
+
+@pytest.mark.parametrize(
+    "direct_active,has_online_loader,expected_views",
+    [
+        (True, False, True),
+        (False, False, False),
+        (True, True, False),
+    ],
+    ids=["direct-unbuffered", "layerwise-reload", "direct-with-online-loader"],
+)
+def test_worker_packed_views_enabled_only_for_unbuffered_direct_reload(
+    direct_active, has_online_loader, expected_views
+):
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
+    def online_process_loader(*args, **kwargs):
+        return None
+
+    engine = _make_engine()
+    engine.model = torch.nn.Sequential(torch.nn.Linear(2, 2))
+    engine.model._direct_reload_begun = direct_active
+    engine.model.load_weights = MagicMock()
+    if has_online_loader:
+        engine.model[0].weight.weight_loader = online_process_loader
+    engine._init_info = HCCLWeightTransferInitInfo(master_address="host", master_port=1234, rank_offset=1, world_size=2)
+    engine.model_update_group = MagicMock()
+    info = HCCLWeightTransferUpdateInfo(names=["w"], dtype_names=["float32"], shapes=[[1]], packed=True)
+    captured = {}
+
+    def receive(**kwargs):
+        captured.update(kwargs)
+
+    # Cold-start metadata in LAYERWISE_INFO must not disable views under direct reload.
+    LAYERWISE_INFO[engine.model[0]] = MagicMock()
+    try:
+        with patch(
+            "vllm_ascend.distributed.weight_transfer.hccl_engine.packed_broadcast_consumer", side_effect=receive
+        ):
+            engine.receive_weights(info)
+    finally:
+        LAYERWISE_INFO.pop(engine.model[0], None)
+
+    assert captured["views"] is expected_views
 
 
 @pytest.mark.parametrize("packed", [False, True])
