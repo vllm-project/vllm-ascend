@@ -61,6 +61,13 @@ class _PackedPagePool(SharedEventQueueBlockPool):
         # are free. Preserve their hashes until the device pool can reset.
         return self.device.get_usage() == 0 and super().reset_prefix_cache()
 
+    def can_reset_prefix_cache(self, deferred_blocks: Sequence[KVCacheBlock] = ()) -> bool:
+        # vLLM main probes reset eligibility through this hook before clearing.
+        # A write-back can keep device blocks busy after all logical pages are
+        # free, so keep the same device check on this hook. Deferred blocks
+        # belong to the device pool, not this logical page pool.
+        return self.device.get_usage() == 0 and self.get_num_free_blocks() == self.num_gpu_blocks - 1
+
     def _idle_slabs(self, blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         slab_ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)
         return [self.device.blocks[i] for i in slab_ids if not self.device.blocks[i].ref_cnt]
