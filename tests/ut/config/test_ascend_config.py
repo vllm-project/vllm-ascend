@@ -2916,9 +2916,11 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.4.self_attn.indexer.k_cache"))
 
     @staticmethod
-    def _init_sparse_li_config(quant_description, *, indexer_kv_dtype="int8", native_int8_sparse=True, use_sparse=True):
+    def _init_sparse_li_config(
+        quant_description, *, indexer_kv_dtype="int8", device=AscendDeviceType.A3, use_sparse=True
+    ):
         """Derive a real AscendConfig from a delivered quant description."""
-        profile = get_hardware_profile(AscendDeviceType.A3 if native_int8_sparse else AscendDeviceType.A5)
+        profile = get_hardware_profile(device)
         vc = VllmConfig()
         vc.quant_config = SimpleNamespace(quant_description=quant_description)
         vc.attention_config.indexer_kv_dtype = indexer_kv_dtype
@@ -2935,15 +2937,17 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         # Without the native-int8-sparse capability (e.g. A5) a bare W8A8
         # projection must not select the C8 cache; an explicit indexer
         # quant_type still does.
-        config = self._init_sparse_li_config(description, native_int8_sparse=False)
+        config = self._init_sparse_li_config(description, device=AscendDeviceType.A5)
         self.assertFalse(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
         config = self._init_sparse_li_config(
-            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, native_int8_sparse=False
+            {"model.layers.3.self_attn.indexer.quant_type": "INT8_DYNAMIC"}, device=AscendDeviceType.A5
         )
         self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
-        # With the capability the bare projection selects the layer.
-        config = self._init_sparse_li_config(description)
-        self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
+        # A2 and A3 both select C8 for a bare W8A8 projection.
+        for device in (AscendDeviceType.A2, AscendDeviceType.A3):
+            with self.subTest(device=device):
+                config = self._init_sparse_li_config(description, device=device)
+                self.assertTrue(config.is_sparse_li_c8_layer("model.layers.3.self_attn.indexer.k_cache"))
 
     @_clean_up
     def test_delivered_int8_checkpoint_selects_all_dynamic_indexers(self):

@@ -151,6 +151,9 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
         def __init__(self):
             self.tensor = torch.ones(self.shape, dtype=self.dtype)
 
+        def detach(self):
+            return self
+
         def contiguous(self):
             return self
 

@@ -1665,7 +1665,10 @@ void hisparse_resolve_residency_meta(
     const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) {}
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
+    int64_t, int64_t) {}
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_fused_sparse_attention_overlap_c8_meta(
     const at::Tensor &query, const at::Tensor &, const at::Tensor &, const at::Tensor &,

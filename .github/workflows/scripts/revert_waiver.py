@@ -28,6 +28,7 @@ PAGE_SIZE = 100
 FILE_LIST_LIMIT = 3000
 WAIVABLE_GITHUB_PATHS = frozenset(
     {
+        ".github/codeowners",
         ".github/workflows/_selected_tests.yaml",
         ".github/workflows/_selected_tests_upstream.yaml",
         ".github/workflows/schedule_e2e_upstream_test.yaml",

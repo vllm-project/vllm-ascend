@@ -128,6 +128,7 @@ PATH_FILTERS: dict[str, tuple[str, ...]] = {
         ".github/workflows/scripts/ci_gate_status.py",
         ".github/workflows/scripts/ci_gate.py",
         ".github/workflows/scripts/codeql_gate.py",
+        ".github/workflows/scripts/main2main_automerge.py",
         ".github/workflows/scripts/selection_mode.py",
         ".github/workflows/scripts/resolve_vllm_refs.py",
         ".github/workflows/configs/test_config.yaml",

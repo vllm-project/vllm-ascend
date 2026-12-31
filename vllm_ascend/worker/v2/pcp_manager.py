@@ -26,6 +26,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu import pcp_manager
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -41,21 +42,11 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.v2.attn_utils import build_attn_state
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 
-if TYPE_CHECKING or not vllm_version_is("0.36.0"):
-
-    @dataclass(frozen=True, slots=True)
-    class RankSegment:
-        """Global and rank-local row ranges consumed by DSA and Qwen4 PLE."""
-
-        global_batch_req_idx: int
-        global_batch_slice: slice
-        rank_local_batch_slice: slice
-
-        @property
-        def num_tokens(self) -> int:
-            return self.global_batch_slice.stop - self.global_batch_slice.start
+# Both v0.36.0 and the main pin before vLLM #71466 use RankSegment.
+if TYPE_CHECKING or hasattr(pcp_manager, "QuerySegment"):
+    from vllm.v1.attention.ops.pcp import QuerySegment as PCPSegment
 else:
-    from vllm.v1.worker.gpu.pcp_manager import RankSegment
+    from vllm.v1.worker.gpu.pcp_manager import RankSegment as PCPSegment
 
 
 if TYPE_CHECKING:
@@ -83,8 +74,10 @@ class AscendPCPAttentionContext:
     local_num_tokens: int | None = None
     # Local request order, including dual-chunk duplicates and graph padding.
     local_request_state_indices: torch.Tensor | None = None
-    # CPU slices before padding, in the exact order used to partition this step.
-    segments_by_rank: list[list[RankSegment]] | None = None
+    # Upstream PCP partition segments before padding, in the exact order used to partition this step.
+    segments_by_rank: list[list[PCPSegment]] | None = None
+    # True when each scheduled token belongs to exactly one PCP rank.
+    has_unique_rows: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -188,7 +181,8 @@ class AscendPCPManager(PCPManager):
             moe_gathers_tokens=moe_gathers_tokens,
         )
         self._kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = {}
-        self._segments_by_rank: list[list[RankSegment]] | None = None
+        self._segments_by_rank: list[list[PCPSegment]] | None = None
+        self._num_assigned_tokens = 0
 
         if max_num_reqs is not None and max_num_tokens is not None:
             # Global draft input rows overwritten while the rank-local draft
@@ -372,31 +366,16 @@ class AscendPCPManager(PCPManager):
         query_start_loc_np: np.ndarray,
         padded_num_tokens: int | None = None,
     ):
-        if not vllm_version_is("0.36.0"):
+        if hasattr(pcp_manager, "QuerySegment"):
             # Main sizes hidden_restore_idx from the last offset. Ascend graph
             # padding extends the offsets beyond the requests being partitioned.
             query_start_loc_np = query_start_loc_np[: len(num_scheduled_tokens) + 1]
         segments, counts = super()._build_batch_layout(
             num_scheduled_tokens, num_computed_tokens, is_prefilling, query_start_loc_np, padded_num_tokens
         )
-        if vllm_version_is("0.36.0"):
-            self._segments_by_rank = segments
-        else:
-            # Main returns request-relative QuerySegments. Keep their exact order
-            # for upstream partition_batch, and expose absolute slices only to Ascend.
-            self._segments_by_rank = []
-            for rank_segments in segments:
-                local_start = 0
-                rows = []
-                for segment in rank_segments:
-                    req = segment.request_index
-                    start = int(query_start_loc_np[req]) + segment.offset
-                    length = segment.length
-                    rows.append(
-                        RankSegment(req, slice(start, start + length), slice(local_start, local_start + length))
-                    )
-                    local_start += length
-                self._segments_by_rank.append(rows)
+        self._segments_by_rank = segments
+        # Upstream counts include replicated rows but exclude rank padding.
+        self._num_assigned_tokens = sum(counts)
         return segments, counts
 
     def partition_batch(
@@ -777,6 +756,8 @@ class AscendPCPManager(PCPManager):
         torch.arange(num_tokens, device=self.device, out=hidden_restore_idx)
         return AscendPCPAttentionContext(
             global_batch=global_batch,
+            # Match the shared local indices when graph capacity caps the batch at one rank's width.
+            has_unique_rows=global_batch.num_tokens > input_batch.num_tokens_after_padding,
             local_request_state_indices=input_batch.idx_mapping,
             local_num_tokens=input_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
@@ -840,6 +821,7 @@ class AscendPCPManager(PCPManager):
             global_batch=global_batch,
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
+            has_unique_rows=self._num_assigned_tokens == global_batch.num_tokens,
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,

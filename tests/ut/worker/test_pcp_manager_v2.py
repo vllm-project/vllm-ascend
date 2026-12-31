@@ -190,11 +190,13 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
     config.parallel_config.decode_context_parallel_size = dcp_size
     managers = [_make_factory_pcp_manager(config, rank, block_tables=_cpu_block_tables()) for rank in range(2)]
     # Reuse the same buffers as the batch shrinks, empties and fills again.
-    for counts, prefilling in (
-        ([6, 1, 3], [False] * 3),
-        ([0, 1], [False, False]),
-        ([0, 0], [False, False]),
-        ([1, 0, 32, 1, 3], [False, False, True, False, True]),
+    for counts, prefilling, unique in (
+        ([6, 1, 3], [False] * 3, dcp_size == 1),
+        ([0, 1], [False, False], dcp_size == 1),
+        ([0, 0], [False, False], True),
+        ([7], [True], True),
+        ([1, 0, 32, 1, 3], [False, False, True, False, True], dcp_size == 1),
+        ([8], [True], True),
     ):
         batch = _make_policy_batch(counts, prefilling)
         batch.num_draft_tokens_per_req = np.where(
@@ -204,8 +206,11 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
         with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
             partitions = [_partition_batch(manager, batch) for manager in managers]
         gathered = torch.cat([local.input_ids for local in partitions])
+        if counts == [7]:
+            assert any(local.num_tokens < local.num_tokens_after_padding for local in partitions)
         for manager, local in zip(managers, partitions, strict=True):
             context = manager.build_attention_context()
+            assert context.has_unique_rows == unique
             torch.testing.assert_close(gathered[context.hidden_restore_idx], batch.input_ids)
             torch.testing.assert_close(gathered[context.gathered_kv_write_mask].sort().values, batch.input_ids)
             if not local.num_tokens:
@@ -1197,6 +1202,7 @@ def test_dummy_attention_context_uses_current_batch(pcp_rank, has_stale_batch):
     context = manager.build_attention_context(dummy, block_tables, slot_mappings)
 
     assert context.global_batch is dummy
+    assert not context.has_unique_rows
     assert context.global_block_tables is block_tables
     start = pcp_rank * 6
     torch.testing.assert_close(context.global_slot_mappings, slot_mappings[:, start : start + 6])
@@ -1208,11 +1214,12 @@ def test_dummy_attention_context_uses_current_batch(pcp_rank, has_stale_batch):
 
 
 @pytest.mark.parametrize("query_len", [1, 4])
-def test_hisparse_sharded_dummy_preserves_local_request_states(query_len):
+@pytest.mark.parametrize("global_capacity,global_reqs,unique", [(2, 2, False), (8, 4, True)])
+def test_hisparse_sharded_dummy_preserves_local_request_states(query_len, global_capacity, global_reqs, unique):
     config = _make_pcp_config(CUDAGraphMode.FULL_DECODE_ONLY)
     config.attention_config = SimpleNamespace(hisparse_config={})
     manager = _make_factory_pcp_manager(config, 0)
-    manager.global_input_buffers = AscendInputBuffers(8, 64, torch.device("cpu"))
+    manager.global_input_buffers = AscendInputBuffers(global_capacity, 64, torch.device("cpu"))
     manager._block_tables = SimpleNamespace(get_dummy_block_tables=MagicMock(return_value=()))
     manager._global_batch_slot_mappings = torch.empty(1, 64, dtype=torch.int64)
     local_buffers = AscendInputBuffers(8, 64, torch.device("cpu"))
@@ -1223,7 +1230,8 @@ def test_hisparse_sharded_dummy_preserves_local_request_states(query_len):
         dummy = AscendInputBatch.make_dummy(2, 2 * query_len, local_buffers, max_query_len=query_len)
         context = manager.build_attention_context(dummy, (), manager._global_batch_slot_mappings)
     assert context.local_request_state_indices is dummy.idx_mapping
-    assert context.global_batch.num_reqs == 4
+    assert context.has_unique_rows == unique
+    assert context.global_batch.num_reqs == global_reqs
     assert context.local_num_tokens == 2 * query_len
 
 
