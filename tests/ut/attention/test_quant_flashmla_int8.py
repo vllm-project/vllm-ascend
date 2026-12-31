@@ -115,6 +115,35 @@ def test_int8_attention_requires_the_causal_mask():
         adapter.attention(**_int8_inputs())
 
 
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("q", lambda: torch.zeros((2, 8, 512), dtype=torch.bfloat16), "FlashMLA q requires"),
+        ("q_rope", lambda: torch.zeros((2, 8, 64), dtype=torch.float32), "FlashMLA q_rope requires"),
+        ("k_cache", lambda: torch.zeros((2, 1, 16, 128, 32), dtype=torch.bfloat16), "requires an int8 k_cache"),
+        (
+            "k_cache",
+            lambda: torch.zeros((2, 2, 1, 16, 128, 32), dtype=torch.int8)[:, 0],
+            "contiguous PA_NZ planes",
+        ),
+        ("k_rope", lambda: torch.zeros((1, 1, 4, 128, 16), dtype=torch.bfloat16), "cover the same pages"),
+        ("block_table", lambda: torch.zeros((2, 1), dtype=torch.int64), "block_table must be int32"),
+        ("block_table", lambda: torch.zeros((2, 1, 1), dtype=torch.int32), "block_table must have shape"),
+        ("metadata", lambda: torch.zeros((2, 64), dtype=torch.float32), "metadata must be a nonempty int32"),
+        ("metadata", lambda: torch.zeros((1, 64), dtype=torch.int32), "shape \\(2, schedule_size\\)"),
+        ("q_descale", lambda: torch.ones((2, 8), dtype=torch.bfloat16), "FlashMLA q_descale requires"),
+        ("k_descale", lambda: torch.ones((2,), dtype=torch.float32), "FlashMLA k_descale requires"),
+    ],
+)
+def test_int8_attention_rejects_malformed_inputs(field, value, message):
+    """Every arch22 ABI check fails loudly before the kernel sees the tensor."""
+    inputs = _int8_inputs()
+    inputs[field] = value()
+
+    with pytest.raises(ValueError, match=message):
+        _adapter().attention(**inputs)
+
+
 def _int8_forward_rope(descale):
     """Run the INT8 forward with a fake adapter and return its attention mock."""
     attention_op = MagicMock(return_value=(torch.zeros((2, 8, 512), dtype=torch.bfloat16), None))
@@ -291,9 +320,27 @@ def test_int8_writer_still_requires_a_single_latent_scale():
 def test_int8_rope_writer_sizes_pages_by_decode_capacity():
     """Dense pages cover one decode step, not the prefill token budget."""
     impl = _int8_writer_impl(capacity=100, num_speculative_tokens=3)
-    nope, _, indices = impl._quant_flashmla_int8_writer_buffers
+    nope, rope, indices = impl._quant_flashmla_int8_writer_buffers
     assert indices.numel() == 400
     assert nope.shape[:2] == (4, 128)
+    # Four dense pages of [512 + 64] BF16 lanes, sized by the decode capacity only.
+    assert nope.numel() == 4 * 128 * 512
+    assert rope.numel() == 4 * 128 * 64
+
+
+def test_int8_rope_writer_rejects_tokens_beyond_its_capacity():
+    """A step larger than the profiled decode capacity fails before any scatter."""
+    impl = _int8_writer_impl(capacity=4)
+    cache = (
+        torch.zeros(1, 1, 16, 128, 32, dtype=torch.int8),
+        torch.zeros(1, 1, 4, 128, 16, dtype=torch.bfloat16),
+    )
+    kv = torch.zeros(5, 1, 1, 576, dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError, match="exceeds the profiled writer capacity"):
+        AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(
+            impl, kv, None, None, cache, torch.zeros(5, dtype=torch.int64)
+        )
 
 
 def test_int8_writer_scatters_nope_kv_without_rope_tables(monkeypatch):
@@ -373,8 +420,15 @@ def _int8_reference_case(
     pages_per_seq: int = 2,
     seed: int = 0,
     heads: int = 8,
+    query_tokens: tuple[int, ...] | None = None,
+    vary_descale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run arch22 over synthetic PA_NZ planes and build the float reference."""
+    """Run arch22 over synthetic PA_NZ planes and build the float reference.
+
+    ``query_tokens`` is the ragged decode query count per request; the causal
+    reference models one query token per request. ``vary_descale`` draws a
+    per-token-head query descale like the real dynamic quantization does.
+    """
     torch.manual_seed(seed)
     block_size = 128
     # arch22 only accepts power-of-two head counts, so the forward zero-pads.
@@ -384,6 +438,8 @@ def _int8_reference_case(
     k_descale, q_descale, scale = 0.37, 0.05, 0.125
     device = "npu"
     batch = len(seq_lens)
+    tokens_per_request = [1] * batch if query_tokens is None else list(query_tokens)
+    tokens = sum(tokens_per_request)
     pages = batch * pages_per_seq
     # Each request owns a page-aligned run of the flat token axis, so a page
     # never mixes tokens from two requests.
@@ -396,9 +452,12 @@ def _int8_reference_case(
     k_cache = _pack_pa_nz(latent_int8, 32, block_size, pages)
     k_rope = _pack_pa_nz(rope_grid, 16, block_size, pages)
 
-    query = torch.randn(batch, heads, nope_dim, device=device)
-    query_rope = torch.randn(batch, heads, rope_dim, device=device)
-    descale = torch.full((batch, heads), q_descale, device=device)
+    query = torch.randn(tokens, heads, nope_dim, device=device)
+    query_rope = torch.randn(tokens, heads, rope_dim, device=device)
+    if vary_descale:
+        descale = torch.empty(tokens, heads, device=device).uniform_(0.02, 0.08)
+    else:
+        descale = torch.full((tokens, heads), q_descale, device=device)
     q = torch.clamp(torch.round(query / descale.unsqueeze(-1)), -128, 127).to(torch.int8)
     q_rope = (query_rope / descale.unsqueeze(-1)).to(torch.bfloat16)
     # Reference over the same quantized values the kernel reads: the query and
@@ -419,7 +478,9 @@ def _int8_reference_case(
     )
     impl = QuantFlashMLAImpl.load(config)
     cache_seqlens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
-    cu_seqlens_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.zeros(batch + 1, dtype=torch.int32, device=device)
+    cu_seqlens_q[1:] = torch.tensor(tokens_per_request, dtype=torch.int32, device=device).cumsum(0, dtype=torch.int32)
+    seqused_q = torch.tensor(tokens_per_request, dtype=torch.int32, device=device)
     block_table = torch.arange(pages, dtype=torch.int32, device=device).view(batch, pages_per_seq)
     metadata = impl.build_metadata(cache_seqlens, cu_seqlens_q)
     attn_mask = None
@@ -436,6 +497,7 @@ def _int8_reference_case(
         block_table=block_table,
         cache_seqlens=cache_seqlens,
         cu_seqlens_q=cu_seqlens_q,
+        seqused_q=seqused_q,
         metadata=metadata,
         attn_mask=attn_mask,
         q_rope=q_rope,
@@ -444,13 +506,18 @@ def _int8_reference_case(
     torch.npu.synchronize()
 
     expected = []
+    row = 0
     for request, start in enumerate(starts):
         length = seq_lens[request]
         latent_eff = latent_int8[start : start + length].float() * k_descale
         rope_eff = rope_grid[start : start + length].float() * k_descale
-        logits = (q_eff[request] @ latent_eff.T + q_rope_eff[request] @ rope_eff.T) * scale
+        count = tokens_per_request[request]
+        if mask_mode == QuantFlashMLAConfig.CAUSAL_MASK_MODE and count > 1:
+            raise ValueError("the float reference models causal decode with one query token per request")
+        logits = (q_eff[row : row + count] @ latent_eff.T + q_rope_eff[row : row + count] @ rope_eff.T) * scale
         expected.append(torch.softmax(logits, dim=-1) @ latent_eff)
-    return output, torch.stack(expected)
+        row += count
+    return output, torch.cat(expected, dim=0)
 
 
 @pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
@@ -503,6 +570,121 @@ def test_int8_padded_query_heads_match_the_float_reference(mask_mode):
     torch.testing.assert_close(output[:, :96].float(), expected, atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_multi_token_decode_matches_the_float_reference():
+    """Speculative decode sends several query tokens per request through one ragged batch."""
+    output, expected = _int8_reference_case(
+        QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE,
+        seq_lens=(200, 150),
+        pages_per_seq=2,
+        seed=9,
+        query_tokens=(3, 2),
+    )
+    assert output.shape == (5, 8, 512)
+    torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+@pytest.mark.parametrize(
+    "mask_mode", [QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE, QuantFlashMLAConfig.CAUSAL_MASK_MODE]
+)
+def test_int8_kernel_matches_the_float_reference_with_per_head_descale(mask_mode):
+    """Dynamic quantization scales every token-head row independently."""
+    output, expected = _int8_reference_case(
+        mask_mode, seq_lens=(200, 150), pages_per_seq=2, seed=13, vary_descale=True
+    )
+    torch.testing.assert_close(output.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+def _int8_decode_layer(heads: int, k_descale: float, device: str):
+    """A decode-only INT8 layer with a real RMSNorm and real V up-projection weights."""
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    norm = torch.nn.RMSNorm(nope_dim, eps=1e-5, device=device, dtype=torch.bfloat16)
+    norm.weight.data.uniform_(0.8, 1.2)
+    impl = SimpleNamespace(
+        num_heads=heads,
+        head_padding=(1 << (heads - 1).bit_length()) - heads,
+        kv_lora_rank=nope_dim,
+        v_head_dim=128,
+        qk_rope_head_dim=QuantFlashMLAConfig.ROPE_DIM,
+        num_kv_heads=1,
+        use_quant_flashmla_int8=True,
+        use_mla_rope=False,
+        fak_descale_float=torch.tensor([k_descale], device=device),
+        fak_descale_reciprocal=torch.tensor([1.0 / k_descale], device=device),
+        W_UV=(torch.randn(heads, nope_dim, 128, device=device) / nope_dim**0.5).to(torch.bfloat16),
+        kv_a_layernorm=norm,
+        _validate_mla_cache_layout=lambda cache: None,
+        _should_use_strided_kv_writer=lambda *args, **kwargs: False,
+    )
+    impl._int8_nope_kv_slices = lambda rows: AscendMLAImpl._int8_nope_kv_slices(impl, rows)
+    impl._exec_quant_flashmla_int8_kv_writer = lambda *args: AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(
+        impl, *args
+    )
+    impl._supports_fused_v_up_proj_size = lambda: AscendMLAImpl._supports_fused_v_up_proj_size(impl)
+    impl._v_up_proj_batch_major = lambda x: AscendMLAImpl._v_up_proj_batch_major(impl, x)
+    return impl
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_forward_projects_padded_heads_from_the_real_kernel():
+    """Real forward path: dynamic-quantized query, arch22, head slice, V projection."""
+    torch.manual_seed(4)
+    heads, block_size, pages, seq_len = 96, 128, 2, 200
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale, scale = 0.37, 0.125
+    device = "npu"
+    impl = _int8_decode_layer(heads, k_descale, device)
+    latent = torch.randn(pages * block_size, nope_dim, device=device)
+    rope = torch.randn(pages * block_size, rope_dim, device=device)
+    latent_int8 = torch.clamp(torch.round(latent / k_descale), -128, 127).to(torch.int8)
+    rope_grid = (rope / k_descale).to(torch.bfloat16)
+    planes = (
+        _pack_pa_nz(latent_int8, 32, block_size, pages),
+        _pack_pa_nz(rope_grid, 16, block_size, pages),
+    )
+    # The prolog hands the forward one dynamically quantized row per token-head.
+    query = torch.randn(1, heads, nope_dim, device=device, dtype=torch.bfloat16)
+    ql_nope, q_descale = mla_v1.torch_npu.npu_dynamic_quant(query, dst_type=torch.int8)
+    query_rope = torch.randn(1, heads, rope_dim, device=device, dtype=torch.bfloat16)
+    config = QuantFlashMLAConfig(
+        1 << (heads - 1).bit_length(),
+        scale,
+        mask_mode=QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE,
+        layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
+    )
+    adapter = QuantFlashMLAImpl.load(config)
+    cache_seqlens = torch.tensor([seq_len], dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    preprocessed = SimpleNamespace(dequant_scale_q_nope=q_descale, ql_nope=ql_nope, q_pe=query_rope)
+    flash = SimpleNamespace(
+        draft_window=None,
+        block_table=torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0),
+        cache_lens=cache_seqlens,
+        cu=cu_seqlens_q,
+        used_q=torch.ones(1, dtype=torch.int32, device=device),
+        schedule=adapter.build_metadata(cache_seqlens, cu_seqlens_q),
+        attn_mask=None,
+        adapter=adapter,
+    )
+
+    output = AscendMLAImpl._forward_quant_flashmla_int8(impl, preprocessed, planes, flash)
+    torch.npu.synchronize()
+
+    assert output.shape == (1, heads * impl.v_head_dim)
+    # The reference reads the same quantized query and cache rows the kernel does.
+    q_eff = ql_nope.float() * q_descale.view(1, heads, 1)
+    q_rope_eff = query_rope.float() * q_descale.view(1, heads, 1)
+    latent_eff = latent_int8[:seq_len].float() * k_descale
+    rope_eff = rope_grid[:seq_len].float() * k_descale
+    weights = torch.softmax((q_eff[0] @ latent_eff.T + q_rope_eff[0] @ rope_eff.T) * scale, dim=-1)
+    attended = weights @ latent_eff
+    expected = (attended.unsqueeze(1) @ impl.W_UV.float()).squeeze(1).reshape(-1)
+    torch.testing.assert_close(output[0].float(), expected, atol=5e-2, rtol=5e-2)
+
+
 def _read_pa_nz_token(plane: torch.Tensor, token: int, block_size: int) -> torch.Tensor:
     """Read one token's row back out of a PA_NZ plane."""
     page, pos = divmod(int(token), block_size)
@@ -511,9 +693,9 @@ def _read_pa_nz_token(plane: torch.Tensor, token: int, block_size: int) -> torch
 
 @pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
 def test_int8_writer_scatters_a_latent_into_the_planes():
-    """The decode writer must quantize and scatter each token into its PA_NZ slot."""
+    """The decode writer must normalize, quantize and scatter each token into its PA_NZ slot."""
     torch.manual_seed(1)
-    tokens, block_size, pages = 2, 128, 3
+    tokens, block_size, pages = 4, 128, 3
     nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
     rope_dim = QuantFlashMLAConfig.ROPE_DIM
     k_descale = 0.37
@@ -524,7 +706,10 @@ def test_int8_writer_scatters_a_latent_into_the_planes():
     kv = torch.cat((latent, rope), dim=-1).view(tokens, 1, 1, nope_dim + rope_dim)
     nope_plane = torch.zeros(pages, 1, nope_dim // 32, block_size, 32, dtype=torch.int8, device=device)
     rope_plane = torch.zeros(pages, 1, rope_dim // 16, block_size, 16, dtype=torch.bfloat16, device=device)
-    slots = torch.tensor([5, 300], dtype=torch.int64, device=device)
+    # The last slot of a block, the first slot of the next one, and a padding row.
+    slots = torch.tensor([127, 128, 255, -1], dtype=torch.int64, device=device)
+    norm = torch.nn.RMSNorm(nope_dim, eps=1e-5, device=device, dtype=torch.bfloat16)
+    norm.weight.data.uniform_(0.8, 1.2)
 
     impl = SimpleNamespace(
         use_quant_flashmla_int8=True,
@@ -533,7 +718,7 @@ def test_int8_writer_scatters_a_latent_into_the_planes():
         kv_lora_rank=nope_dim,
         qk_rope_head_dim=rope_dim,
         num_kv_heads=1,
-        kv_a_layernorm=lambda rows: rows,
+        kv_a_layernorm=norm,
         _validate_mla_cache_layout=lambda cache: None,
     )
     impl._int8_nope_kv_slices = lambda rows: AscendMLAImpl._int8_nope_kv_slices(impl, rows)
@@ -541,21 +726,25 @@ def test_int8_writer_scatters_a_latent_into_the_planes():
     AscendMLAImpl._exec_quant_flashmla_int8_kv_writer(impl, kv, None, None, (nope_plane, rope_plane), slots)
     torch.npu.synchronize()
 
+    expected_nope = norm(latent.view(tokens, 1, nope_dim))
     for token in range(tokens):
-        written = _read_pa_nz_token(nope_plane, slots[token], block_size)
+        # Padding rows (-1) are clamped to the null block at slot 0.
+        slot = max(int(slots[token]), 0)
+        written = _read_pa_nz_token(nope_plane, slot, block_size)
         assert written.dtype == torch.int8
-        # The plane stores latent / k_descale, so scaling it back must recover the latent.
+        # The plane stores the normalized latent / k_descale, so scaling it back
+        # must recover the RMSNorm output.
         torch.testing.assert_close(
-            written.float() * k_descale, latent[token].float(), atol=1.5 * k_descale, rtol=0
+            written.float() * k_descale, expected_nope[token, 0].float(), atol=1.5 * k_descale, rtol=0
         )
-        written_rope = _read_pa_nz_token(rope_plane, slots[token], block_size)
+        written_rope = _read_pa_nz_token(rope_plane, slot, block_size)
         assert written_rope.dtype == torch.bfloat16
         torch.testing.assert_close(
             written_rope.float() * k_descale, rope[token].float(), atol=5e-2, rtol=5e-2
         )
-    # Slot 300 lands on page 2, so page 1 must stay untouched.
-    assert int(nope_plane[1].abs().sum()) == 0
-    assert int(rope_plane[1].view(torch.int8).abs().sum()) == 0
+    # Every slot lands on page 0 or 1, so page 2 must stay untouched.
+    assert int(nope_plane[2].abs().sum()) == 0
+    assert int(rope_plane[2].view(torch.int8).abs().sum()) == 0
 
 
 @pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
@@ -707,5 +896,98 @@ def test_int8_attention_replays_with_refreshed_buffers():
     refreshed = run()
     torch.npu.synchronize()
     # A stale read would reproduce the captured 200-token result instead.
+    assert not torch.allclose(first.float(), refreshed.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(replayed.float(), refreshed.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not getattr(torch, "npu", None) or not torch.npu.is_available(), reason="needs an NPU")
+def test_int8_decode_step_replays_writer_and_attention():
+    """Writer, both scatters, arch22 and the V projection replay from refreshed buffers."""
+    torch.manual_seed(6)
+    heads, block_size, pages = 8, 128, 2
+    nope_dim = QuantFlashMLAConfig.INT8_HEAD_DIM_QK
+    rope_dim = QuantFlashMLAConfig.ROPE_DIM
+    k_descale, q_descale_value = 0.37, 0.05
+    device = "npu"
+    impl = _int8_decode_layer(heads, k_descale, device)
+    config = QuantFlashMLAConfig(
+        heads,
+        0.125,
+        mask_mode=QuantFlashMLAConfig.NON_CAUSAL_MASK_MODE,
+        layout_kv=QuantFlashMLAConfig.INT8_KV_LAYOUT,
+        quant_mode=QuantFlashMLAConfig.INT8_QUANT_MODE,
+    )
+    adapter = QuantFlashMLAImpl.load(config)
+    planes = (
+        torch.zeros((pages, 1, nope_dim // 32, block_size, 32), dtype=torch.int8, device=device),
+        torch.zeros((pages, 1, rope_dim // 16, block_size, 16), dtype=torch.bfloat16, device=device),
+    )
+    # Every step input is persistent so the host can refresh it before replay.
+    kv = torch.zeros((1, 1, 1, nope_dim + rope_dim), dtype=torch.bfloat16, device=device)
+    slots = torch.zeros((1,), dtype=torch.int64, device=device)
+    ql_nope = torch.zeros((1, heads, nope_dim), dtype=torch.int8, device=device)
+    q_descale = torch.full((1, heads, 1), q_descale_value, dtype=torch.float32, device=device)
+    q_pe = torch.zeros((1, heads, rope_dim), dtype=torch.bfloat16, device=device)
+    cache_seqlens = torch.zeros((1,), dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    schedule = torch.empty_like(adapter.build_metadata(cache_seqlens, cu_seqlens_q))
+    preprocessed = SimpleNamespace(dequant_scale_q_nope=q_descale, ql_nope=ql_nope, q_pe=q_pe)
+    flash = SimpleNamespace(
+        draft_window=None,
+        block_table=block_table,
+        cache_lens=cache_seqlens,
+        cu=cu_seqlens_q,
+        used_q=torch.ones((1,), dtype=torch.int32, device=device),
+        schedule=schedule,
+        attn_mask=None,
+        adapter=adapter,
+    )
+
+    def step() -> torch.Tensor:
+        AscendMLAImpl.exec_kv_decode(impl, kv, None, None, planes, slots)
+        return AscendMLAImpl._forward_quant_flashmla_int8(impl, preprocessed, planes, flash)
+
+    def fill(seq_len: int, slot: int, seed: int) -> None:
+        torch.manual_seed(seed)
+        latent = torch.randn(pages * block_size, nope_dim, device=device)
+        rope = torch.randn(pages * block_size, rope_dim, device=device)
+        latent_int8 = torch.clamp(torch.round(latent / k_descale), -128, 127).to(torch.int8)
+        planes[0].copy_(_pack_pa_nz(latent_int8, 32, block_size, pages))
+        planes[1].copy_(_pack_pa_nz((rope / k_descale).to(torch.bfloat16), 16, block_size, pages))
+        # The current token's KV row is what the decode writer scatters.
+        kv.copy_(
+            torch.cat((latent[:1], rope[:1]), dim=-1)
+            .to(torch.bfloat16)
+            .view(1, 1, 1, nope_dim + rope_dim)
+        )
+        slots.fill_(slot)
+        query = torch.randn(1, heads, nope_dim, device=device)
+        ql_nope.copy_(torch.clamp(torch.round(query / q_descale_value), -128, 127).to(torch.int8))
+        q_pe.copy_(torch.randn(1, heads, rope_dim, device=device).to(torch.bfloat16))
+        cache_seqlens.fill_(seq_len)
+        schedule.copy_(adapter.build_metadata(cache_seqlens, cu_seqlens_q))
+
+    fill(200, 7, 0)
+    first = step().clone()
+
+    side_stream = torch.npu.Stream()
+    side_stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(side_stream):
+        for _ in range(3):
+            step()
+    torch.npu.current_stream().wait_stream(side_stream)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        replayed = step()
+
+    fill(150, 100, 1)
+    graph.replay()
+    torch.npu.synchronize()
+    replayed = replayed.clone()
+
+    refreshed = step()
+    torch.npu.synchronize()
     assert not torch.allclose(first.float(), refreshed.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(replayed.float(), refreshed.float(), atol=1e-2, rtol=1e-2)

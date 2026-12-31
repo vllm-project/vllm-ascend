@@ -130,3 +130,23 @@ def test_mlapo_post_load_does_not_reprocess_released_weights(is_kv_consumer):
     torch.testing.assert_close(impl.weight_dq, torch.ones(8, 4))
     torch.testing.assert_close(impl.weight_dkv_kr, torch.ones(8, 6))
     torch.testing.assert_close(impl.weight_uq_qr, torch.ones(4, 8))
+
+
+def test_int8_post_load_skips_the_fused_mlapo_weights():
+    """arch22 reads the standard projections, so MLAPO's fused weights are never built."""
+    impl = AscendMLAImpl.__new__(AscendMLAImpl)
+    impl.fa_quant_layer = True
+    impl.use_quant_flashmla_int8 = True
+    impl._load_fa_quant_scales = MagicMock()
+    impl.W_UK_T = torch.ones(2, 2, 4)
+    # The assertions below the INT8 early return would fail on these.
+    impl.q_proj = None
+    impl.fused_qkv_a_proj = None
+
+    with patch("vllm_ascend.attention.mla_v1.maybe_trans_nz", side_effect=lambda weight: weight * 2) as trans:
+        impl._process_weights_for_fused(torch.bfloat16)
+
+    # The FA scales still load; only the MLAPO transform is skipped.
+    impl._load_fa_quant_scales.assert_called_once_with()
+    assert trans.call_count == 1
+    torch.testing.assert_close(impl.W_UK_T, torch.full((2, 2, 4), 2.0))
