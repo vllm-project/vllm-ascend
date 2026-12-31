@@ -36,8 +36,18 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import yaml
+
 _DEFAULT_OUTPUT = Path("merged_new_tests.yaml")
 _WATCHED_TEST_DIRS = ("tests/e2e/pull_request/",)
+# Manual-only files (upstream #28292 staged operator tree) are registered in
+# the manifest but not collected for PR CI; routed ops tests still collect.
+_MANIFEST = Path(__file__).resolve().parent.parent / "configs" / "e2e_runners.yaml"
+_UNSCHEDULED = (
+    {str(p).replace("\\", "/") for p in ((yaml.safe_load(_MANIFEST.read_text()) or {}).get("unscheduled", []) or [])}
+    if _MANIFEST.is_file()
+    else set()
+)
 
 NameStatus = list[tuple[str, str, str]]
 
@@ -48,7 +58,7 @@ def _as_posix(path: str) -> str:
 
 def _in_watched_dirs(path: str) -> bool:
     posix = _as_posix(path)
-    if posix.startswith("tests/e2e/pull_request/ops/"):
+    if posix in _UNSCHEDULED:
         return False
     return posix.startswith(_WATCHED_TEST_DIRS)
 

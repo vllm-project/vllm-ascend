@@ -77,5 +77,5 @@ multi-token end markers, natural-end handling, incremental long-history scans,
 plain requests, and oversized budgets:
 
 ```bash
-pytest -sv tests/e2e/pull_request/one_card/test_thinking_budget.py
+pytest -sv tests/e2e/pull_request/worker/v2/sample/test_thinking_budget.py
 ```

@@ -14,7 +14,7 @@ they are not wired into any CI lane.
 | `main2main_automerge.py` | Requests GitHub squash auto-merge for the tested head after `ci-e2e-main2main` succeeds. |
 | `selection_mode.py` | Decides the select-tests mode: all / smoke / recommended / none. |
 | `select_tests.py` | Collects, skips, routes and partitions tests into runner groups (`test_groups`). |
-| `coverage.py` | Validates the coverage config (`estimated_times` entries, CPU-UT exclusions). |
+| `coverage.py` | Validates the coverage config (`estimated_times` entries, CPU-UT exclusions) and the `e2e_runners.yaml` manifest (completeness, stale/duplicate entries, CPU routing). |
 | `merge_extra_recommended_tests.py` | Merges the OBS extra-recommendation list into the recommendation. |
 | `run_selected_tests.sh` | Runs one selected test group on a runner. |
 | `resolve_vllm_refs.py` | Resolves which vLLM refs a PR tests against (main vs `releases/v*`, `main2main` widening). |
@@ -114,7 +114,8 @@ GitHub's `Bot` type or a `[bot]` suffix.
 ## Layout notes
 
 - Config data lives in [`../configs/`](../configs/): `test_config.yaml`
-  (routing + curated suites), `estimated_times.yaml` (per-file run times),
+  (routing + curated suites), `e2e_runners.yaml` (per-file e2e runner manifest),
+  `estimated_times.yaml` (per-file run times),
   `runner_label.json` (runner labels), `csrc_cache_targets.json`,
   `main2main_tests.json`, `upstream_config.yaml` (upstream suite pins).
 - `wheel/` holds the per-platform wheel publishing tools (PEP 8006 variants);

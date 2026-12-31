@@ -313,7 +313,7 @@ The PR integration test replays a graph across the 65,536-entry boundary.
 
 ```bash
 pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k urma
-pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
+pytest -sv tests/e2e/pull_request/hisparse/test_hisparse_integration.py -k urma_triton_descriptors
 ```
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
@@ -321,7 +321,7 @@ Graph inputs, batched, direct and sorted written-slot invalidation, packed KV wr
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
 successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
-`tests/e2e/pull_request/one_card/test_hisparse_integration.py`; they are not Triton-only
+`tests/e2e/pull_request/hisparse/test_hisparse_integration.py`; they are not Triton-only
 operator tests.
 
 ```bash

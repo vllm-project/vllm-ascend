@@ -30,8 +30,8 @@ mutually exclusive input modes:
   comment. Each path is routed directly to the appropriate runner.
 
 - ``--all-tests``: Full-suite mode. Scans ``tests/ut`` (routed to the CPU
-  runner) and ``tests/e2e/pull_request`` (routed by directory convention).
-  Used for full-suite runs and scheduled full scans.
+  runner) and ``tests/e2e/pull_request`` (routed by the runner
+  manifest). Used for full-suite runs and scheduled full scans.
 
 - ``--curated``: Curated-suite mode. Reads the named test list from
   ``curated_tests:`` in the routing config and routes each path.
@@ -39,15 +39,17 @@ mutually exclusive input modes:
 Pipeline (all modes):
   1. Collect    -- gather test paths (always resolved to individual files).
   2. Skip       -- remove configured ``skip_tests`` entries.
-  3. Route      -- map tests to logical partitions via runner_mapping.
-  4. Pin        -- move configured files to dedicated logical partitions.
-  5. Partition  -- select exact runner labels and split groups by estimated time.
-  6. Output     -- write test_groups / has_tests / matched_modules.
+  3. Route      -- map tests to logical partitions via e2e_runners.yaml.
+  4. Partition  -- select exact runner labels and split groups by estimated time.
+  5. Output     -- write test_groups / has_tests / matched_modules.
 
-Routing is driven by ``configs/test_config.yaml`` ``runner_mapping:`` (regex patterns).
-Each entry in ``partition:`` selects an exact label from runner_label.json and
-defines the number of load-balanced groups. Per-file estimated times come from
-``estimated_times.yaml``.
+Routing is driven by ``e2e_runners.yaml``: a manifest grouping every test
+under ``tests/e2e/pull_request/`` into partition blocks (partition key ->
+list of test files). Each entry in ``configs/test_config.yaml`` ``partition:``
+selects an exact label from runner_label.json and defines the number of
+load-balanced groups. Per-file estimated times come from
+``configs/estimated_times.yaml``. A partition's optional ``also`` entry
+copies its selected files onto extra partitions after dedup.
 See ``configs/test_config.yaml`` for details.
 """
 
@@ -62,7 +64,6 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-import regex as re
 import yaml
 
 _SCRIPT_DIR = Path(__file__).parent
@@ -92,6 +93,9 @@ class RunnerInfo:
 class PartitionInfo:
     runner_label: str
     count: int
+    # Extra partitions that receive a copy of this partition's selected
+    # tests after dedup (``also`` in test_config.yaml).
+    also: tuple[PartitionKey, ...] = ()
 
 
 PartitionKey = str
@@ -128,82 +132,97 @@ _A3_560T_LABEL_MAP = {
 # Operator tests stay on the generic A3 2-card pool. They do not need the
 # 560T machines used by accuracy runs, and a full-suite run must not move them.
 _A3_OPS_PARTITION = "a3-2-ops"
-_OPS_TEST_PREFIX = "tests/e2e/pull_request/two_card/ops/"
 # Used only if the operator partition is given more than one group. The
 # configured count is 1, so scheduling does not split these files. The run
 # script places one pytest process on each card of that runner.
 _OPS_ESTIMATED_SECONDS = 45.0
 
-# Populated by _load_runner_mapping(). Ordered list of
-# (regex, {variant: logical partition key}, extra partitions copied after dedup).
-_RUNNER_MAPPING: list[tuple[re.Pattern, dict[str, PartitionKey], tuple[PartitionKey, ...]]] = []
+# Populated by _load_e2e_runners(). Maps every e2e test file (posix
+# repo-relative path) to its logical partition key.
+_E2E_RUNNERS: dict[str, PartitionKey] = {}
+# Files registered as manual-only (e.g. the operator tree staged by upstream
+# #28292): they must be listed so the completeness invariant holds, but they
+# get no runner and are not scheduled by PR CI until promoted to a partition.
+_E2E_UNSCHEDULED: set[str] = set()
 
 
-def _parse_also_partitions(pattern_str: str, raw_also: object) -> tuple[PartitionKey, ...]:
-    """Normalize the optional ``also`` field of one runner_mapping entry."""
-    if raw_also is None:
-        return ()
-    if isinstance(raw_also, str) and raw_also:
-        return (raw_also,)
-    if isinstance(raw_also, list) and raw_also and all(isinstance(item, str) and item for item in raw_also):
-        return tuple(raw_also)
-    raise ValueError(f"runner_mapping pattern {pattern_str!r} has an invalid 'also' value")
+def _load_e2e_runners(path: Path) -> None:
+    """Expand the partition-grouped runner manifest into ``_E2E_RUNNERS``.
 
-
-def _load_runner_mapping(meta: dict) -> None:
-    """Load runner mapping from the config meta dict into ``_RUNNER_MAPPING``.
-
-    Config format::
-
-        runner_mapping:
-          <regex_pattern>:
-            default: <partition_key>
-            "310p": <partition_key>   # optional override for 310P files
-            also: <partition_key>     # optional extra partition; string or list
-
-    Patterns are sorted longest first so more specific patterns match first.
-    ``also`` is applied after skip filtering and dedup so the extra group
-    keeps the same targets without being collapsed by the global dedup pass.
+    The e2e test tree mirrors the ``vllm_ascend/`` source layout, so the
+    runner (chip type + card count) cannot be derived from the path; it is
+    declared in ``e2e_runners.yaml`` (top-level key ``e2e_runners:``), which
+    maps each partition key to the list of test files routed to it. A file
+    listed in two blocks is rejected instead of silently overriding.
+    A missing file is treated as an empty mapping so callers that pass a
+    temporary ``--config`` without a sibling manifest still work.
     """
-    global _RUNNER_MAPPING
-    _RUNNER_MAPPING = []
-    raw = list((meta.get("runner_mapping", {}) or {}).items())
-    raw.sort(key=lambda x: -len(x[0]))
-    for pattern_str, runner_config in raw:
-        if not isinstance(runner_config, dict):
-            raise ValueError(f"runner_mapping pattern {pattern_str!r} must be a mapping")
-        runners: dict[str, PartitionKey] = {}
-        for key, val in runner_config.items():
-            if key == "also":
-                continue
-            runners[key] = str(val)
-        pattern = re.compile(pattern_str)
-        also = _parse_also_partitions(pattern_str, runner_config.get("also"))
-        _RUNNER_MAPPING.append((pattern, runners, also))
+    global _E2E_RUNNERS, _E2E_UNSCHEDULED
+    _E2E_RUNNERS = {}
+    _E2E_UNSCHEDULED = set()
+    if not path.is_file():
+        return
+    meta = yaml.safe_load(path.read_text()) or {}
+    raw = meta.get("e2e_runners", {}) or {}
+    if not isinstance(raw, dict):
+        raise ValueError("e2e_runners must be a mapping of partition keys to test file lists")
+    for partition_key, file_paths in raw.items():
+        if not isinstance(partition_key, str) or not isinstance(file_paths, list):
+            raise ValueError("e2e_runners entries must map partition key strings to lists of file paths")
+        for file_path in file_paths:
+            if not isinstance(file_path, str):
+                raise ValueError("e2e_runners file lists must contain file path strings")
+            file_path = _as_posix_path(file_path)
+            if file_path in _E2E_RUNNERS:
+                raise ValueError(f"e2e_runners lists {file_path!r} in more than one partition block")
+            _E2E_RUNNERS[file_path] = partition_key
+    unscheduled = meta.get("unscheduled", []) or []
+    if not isinstance(unscheduled, list):
+        raise ValueError("unscheduled must be a list of test file paths")
+    for file_path in unscheduled:
+        if not isinstance(file_path, str):
+            raise ValueError("unscheduled entries must be test file path strings")
+        posix = _as_posix_path(file_path)
+        if posix in _E2E_RUNNERS:
+            raise ValueError(f"file listed both as routed and unscheduled: {posix}")
+        _E2E_UNSCHEDULED.add(posix)
+
+
+def _check_manifest_completeness(e2e_runners_path: Path) -> None:
+    """Fail fast when a test file in the manifest's own tree has no entry.
+
+    An unregistered test would silently never run (coverage.py checks the
+    reverse: stale entries for deleted files). The tree is resolved from the
+    manifest location, not the process CWD: a caller may pass a manifest whose
+    own tree is sparse in (or entirely without) tests while the CWD is a
+    different tree checked out as data, so a manifest tree without tests skips
+    the check instead of failing on the CWD's unregistered files.
+    """
+    resolved = e2e_runners_path.resolve()
+    # The manifest sits three directories below the repo root
+    # (<root>/.github/workflows/<dir>/e2e_runners.yaml).
+    if len(resolved.parents) < 4:
+        return
+    repo_root = resolved.parents[3]
+    e2e_root = repo_root / "tests" / "e2e" / "pull_request"
+    if not e2e_root.is_dir():
+        return
+    unregistered = []
+    for test_file in e2e_root.rglob("test_*.py"):
+        rel = _as_posix_path(str(test_file.relative_to(repo_root)))
+        if rel not in _E2E_RUNNERS and rel not in _E2E_UNSCHEDULED:
+            unregistered.append(rel)
+    if unregistered:
+        print("ERROR: e2e test files missing from e2e_runners.yaml:", file=sys.stderr)
+        for rel in sorted(unregistered):
+            print(f"  {rel}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _resolve_partition(file_path: str) -> PartitionKey | None:
-    """Match *file_path* against ``_RUNNER_MAPPING``.
-
-    Returns the ``default`` logical partition for the first matching pattern.
-    If the filename contains ``_310p`` and the matched pattern has
-    a ``"310p"`` entry, that entry is returned instead.
-    """
+    """Look up the logical partition for an e2e test file in the manifest."""
     route_path = _as_posix_path(_pytest_node_file_path(file_path))
-    for pattern, runners, _also in _RUNNER_MAPPING:
-        if pattern.search(route_path):
-            if "_310p" in Path(route_path).name and "310p" in runners:
-                return runners["310p"]
-            return runners.get("default")
-    return None
-
-
-def _route_e2e_dir(dir_path: str) -> PartitionKey | None:
-    return _resolve_partition(dir_path)
-
-
-def _route_e2e_file(file_path: str) -> PartitionKey | None:
-    return _resolve_partition(file_path)
+    return _E2E_RUNNERS.get(route_path)
 
 
 def _as_posix_path(path: str) -> str:
@@ -293,10 +312,11 @@ def _scan_e2e_test_dir(
     dir_path: str,
     groups: dict[PartitionKey, list[str]],
 ) -> None:
-    """Scan an E2E directory or single file and route by directory convention.
+    """Scan an E2E directory or single file and route via the runner manifest.
 
     *dir_path* may be either a directory (all ``test_*.py`` under it are
-    collected) or a single test file.
+    collected) or a single test file. Each file is routed by its entry in
+    ``e2e_runners.yaml``; files without an entry are skipped with a warning.
     """
     path = Path(_pytest_node_file_path(dir_path))
     if not path.exists():
@@ -307,38 +327,28 @@ def _scan_e2e_test_dir(
         return
 
     if path.is_file():
-        key = _route_e2e_file(dir_path)
+        test_files = [dir_path]
+    else:
+        test_files = sorted(str(f) for f in path.rglob("test_*.py"))
+    for f in test_files:
+        posix = _as_posix_path(_pytest_node_file_path(f))
+        if posix in _E2E_UNSCHEDULED:
+            # Registered as manual-only: silent in directory scans, accurate
+            # notice when explicitly requested.
+            if path.is_file():
+                print(
+                    f"Warning: E2E test file {f} is listed under unscheduled (manual-only), skipping.",
+                    file=sys.stderr,
+                )
+            continue
+        key = _resolve_partition(f)
         if key is not None:
-            groups[key].append(dir_path)
+            groups[key].append(f)
         else:
             print(
-                f"Warning: E2E test file {dir_path} does not match any runner pattern, skipping.",
+                f"Warning: E2E test file {f} has no e2e_runners.yaml entry, skipping.",
                 file=sys.stderr,
             )
-        return
-
-    key = _route_e2e_dir(dir_path + "/")
-    if key is not None:
-        test_files = sorted(str(f) for f in path.rglob("test_*.py"))
-        if test_files:
-            for f in test_files:
-                f_key = _route_e2e_file(f)
-                if f_key is not None:
-                    groups[f_key].append(f)
-        return
-
-    for entry in sorted(path.iterdir()):
-        if entry.is_dir():
-            sub_key = _route_e2e_dir(str(entry) + "/")
-            if sub_key is not None:
-                test_files = sorted(str(f) for f in entry.rglob("test_*.py"))
-                if test_files:
-                    for f in test_files:
-                        f_key = _route_e2e_file(f)
-                        if f_key is not None:
-                            groups[f_key].append(f)
-            else:
-                _scan_e2e_test_dir(str(entry), groups)
 
 
 def _load_test_list_file(path: Path) -> list[str]:
@@ -402,35 +412,32 @@ def _route_explicit_test_target(
     )
 
 
-def _also_partitions_for(target: str) -> tuple[PartitionKey, ...]:
-    """Return the extra partitions declared by the first matching mapping rule."""
-    route_path = _as_posix_path(_pytest_node_file_path(target))
-    for pattern, _runners, also in _RUNNER_MAPPING:
-        if pattern.search(route_path):
-            return also
-    return ()
+def _apply_also_partitions(
+    groups: dict[PartitionKey, list[str]],
+    partition_config: dict[PartitionKey, PartitionInfo],
+) -> None:
+    """Copy selected tests onto every ``also`` partition of their partition.
 
-
-def _apply_also_partitions(groups: dict[PartitionKey, list[str]]) -> None:
-    """Copy selected tests onto every ``also`` partition from runner_mapping.
-
-    The primary route still sends each file to its ``default`` partition.
+    The primary route still sends each file to its manifest partition.
     This copy runs after skip filtering and dedup so the extra groups keep
     the same targets without being collapsed by the global dedup pass.
     """
     extras: dict[PartitionKey, list[str]] = defaultdict(list)
     seen: dict[PartitionKey, set[str]] = defaultdict(set)
-    for tests in groups.values():
+    for partition, tests in groups.items():
+        info = partition_config.get(partition)
+        if info is None:
+            continue
         for target in tests:
             normalized = _as_posix_path(target)
-            for partition in _also_partitions_for(target):
-                if normalized in seen[partition]:
+            for extra in info.also:
+                if normalized in seen[extra]:
                     continue
-                extras[partition].append(target)
-                seen[partition].add(normalized)
+                extras[extra].append(target)
+                seen[extra].add(normalized)
     for partition, targets in extras.items():
         existing = {_as_posix_path(target) for target in groups.get(partition, [])}
-        groups[partition].extend(target for target in targets if _as_posix_path(target) not in existing)
+        groups.setdefault(partition, []).extend(target for target in targets if _as_posix_path(target) not in existing)
 
 
 def _dedup_groups(groups: dict[PartitionKey, list[str]]) -> None:
@@ -469,11 +476,24 @@ def _load_estimated_times(path: Path) -> dict[str, float]:
     return {k: float(v) for k, v in (meta.get("estimated_times") or {}).items()}
 
 
+def _parse_also_partitions(partition_key: str, raw_also: object) -> tuple[PartitionKey, ...]:
+    """Normalize the optional ``also`` field of one partition entry."""
+    if raw_also is None:
+        return ()
+    if isinstance(raw_also, str) and raw_also:
+        return (raw_also,)
+    if isinstance(raw_also, list) and raw_also and all(isinstance(item, str) and item for item in raw_also):
+        return tuple(raw_also)
+    raise ValueError(f"Partition {partition_key!r} has an invalid 'also' value")
+
+
 def _load_partition_config(meta: dict) -> dict[PartitionKey, PartitionInfo]:
     """Load partition configuration from the config meta dict.
 
     Each logical partition key selects an exact label from runner_label.json
-    and declares how many load-balanced groups to create.
+    and declares how many load-balanced groups to create. An optional
+    ``also`` field names extra partitions that receive a copy of the
+    partition's selected tests after the global dedup pass.
     """
     result: dict[PartitionKey, PartitionInfo] = {}
     for key, value in (meta.get("partition", {}) or {}).items():
@@ -488,6 +508,7 @@ def _load_partition_config(meta: dict) -> dict[PartitionKey, PartitionInfo]:
         result[str(key)] = PartitionInfo(
             runner_label=runner_label,
             count=count,
+            also=_parse_also_partitions(str(key), value.get("also")),
         )
     return result
 
@@ -550,15 +571,23 @@ def _validate_runner_config(
     if unknown_labels:
         raise ValueError("Partition configuration references unknown runner label(s): " + ", ".join(unknown_labels))
 
-    referenced_partitions = {
-        partition_key for _, variants, _also in _RUNNER_MAPPING for partition_key in variants.values()
-    }
-    referenced_partitions.update(partition_key for _, _variants, also in _RUNNER_MAPPING for partition_key in also)
+    referenced_partitions = set(_E2E_RUNNERS.values())
+    referenced_partitions.update(partition for info in partition_config.values() for partition in info.also)
     unknown_partitions = sorted(referenced_partitions - partition_config.keys())
     if unknown_partitions:
         raise ValueError(
             "Routing configuration references undefined logical partition(s): " + ", ".join(unknown_partitions)
         )
+
+    # E2E tests need NPUs; a manifest must not route them onto the CPU pool
+    # (cpu-0 is reserved for tests/ut). Reject even though the label is valid.
+    cpu_partitions = sorted(
+        key
+        for key in referenced_partitions
+        if key in partition_config and runners[partition_config[key].runner_label].npu_type == NpuType.CPU
+    )
+    if cpu_partitions:
+        raise ValueError("E2E tests must not route to CPU partition(s): " + ", ".join(cpu_partitions))
 
 
 def _has_accuracy_tests(
@@ -589,7 +618,7 @@ def _prefer_560t_partitions(
             continue
         target_label = _A3_560T_LABEL_MAP.get(info.runner_label)
         if target_label is not None:
-            updated[key] = PartitionInfo(runner_label=target_label, count=info.count)
+            updated[key] = PartitionInfo(runner_label=target_label, count=info.count, also=info.also)
     return updated
 
 
@@ -636,14 +665,16 @@ def _lookup_estimated_time(
     """Look up the estimated time for *test_name*, falling back to defaults.
 
     Strip any ``::nodeid`` suffix and look up the file-level estimate first.
-    If no estimate exists, use the shorter operator fallback for files under
-    ``two_card/ops`` and *default* for all other files.
+    If no estimate exists, use the shorter operator fallback for files in the
+    ``a3-2-ops`` partition and *default* for all other files. Membership comes
+    from the runner manifest, not the path: the ops/ tree also holds
+    multi-card tests routed to other partitions.
     """
     base = _pytest_node_file_path(test_name)
     val = estimated_times.get(base)
     if val is not None:
         return val
-    if _as_posix_path(base).startswith(_OPS_TEST_PREFIX):
+    if _E2E_RUNNERS.get(_as_posix_path(base)) == _A3_OPS_PARTITION:
         return _OPS_ESTIMATED_SECONDS
     return default
 
@@ -877,7 +908,7 @@ def main():
         "--all-tests",
         action="store_true",
         help="Run the full test suite: scan tests/ut (CPU) and "
-        "tests/e2e/pull_request, routing e2e tests by directory convention",
+        "tests/e2e/pull_request, routing e2e tests via e2e_runners.yaml",
     )
     input_group.add_argument(
         "--curated",
@@ -896,6 +927,12 @@ def main():
         type=Path,
         default=None,
         help="Path to estimated_times.yaml (defaults to a sibling of --config)",
+    )
+    parser.add_argument(
+        "--e2e-runners",
+        type=Path,
+        default=None,
+        help="Path to e2e_runners.yaml (defaults to a sibling of --config)",
     )
     parser.add_argument(
         "--runner-label-override",
@@ -927,7 +964,9 @@ def main():
     partition_config = _load_partition_config(meta)
     estimated_times_path = args.estimated_times or args.config.parent / "estimated_times.yaml"
     estimated_times = _load_estimated_times(estimated_times_path)
-    _load_runner_mapping(meta)
+    e2e_runners_path = args.e2e_runners or args.config.parent / "e2e_runners.yaml"
+    _load_e2e_runners(e2e_runners_path)
+    _check_manifest_completeness(e2e_runners_path)
     accuracy_tests = _load_accuracy_tests(meta)
     curated_tests = _load_curated_tests(meta)
     skip_tests = _load_skip_tests(meta)
@@ -1035,7 +1074,7 @@ def main():
     else:
         # An override already places every non-CPU test on one runner.
         # Copying onto ``also`` partitions again would run those files twice.
-        _apply_also_partitions(all_groups)
+        _apply_also_partitions(all_groups, partition_config)
 
     test_groups = _resolve_to_runners(all_groups, runners, partition_config, estimated_times)
 

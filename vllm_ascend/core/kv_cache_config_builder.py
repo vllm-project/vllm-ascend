@@ -245,7 +245,7 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
     "gemma3_text",
     "muse_glimmer",
     "muse_glimmer_text",
-    # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
+    # Still exercised by PR E2E tests/e2e/pull_request/models/test_vlm.py.
     "whisper",
 )
 

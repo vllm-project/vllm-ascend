@@ -5,7 +5,7 @@ from vllm.transformers_utils.utils import maybe_model_redirect
 
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.model_utils import check_outputs_equal
-from tests.e2e.pull_request.two_card.test_kvpp import token_prompt
+from tests.e2e.pull_request.worker.v2.test_kvpp import token_prompt
 
 MODEL = "Eco-Tech/GLM-5.2-w4a8"
 DRAFT_MODEL = "RedHatAI/GLM-5.2-speculator.dspark"
