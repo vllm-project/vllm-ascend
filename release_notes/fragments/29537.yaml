@@ -2,6 +2,6 @@ pr: 29537
 entries:
   - category: dependency
     text: >-
-      A2 and A3 images now include FlashInfer Ascend 0.1.0.post2 instead of
-      0.1.0.post1. If you install FlashInfer Ascend separately, update the
-      package for your hardware to 0.1.0.post2 to match the images.
+      A2 and A3 images roll back FlashInfer Ascend from 0.1.0.post1 to
+      0.1.0b4. If you install FlashInfer Ascend separately, pin the package
+      for your hardware to 0.1.0b4 to match the images.
