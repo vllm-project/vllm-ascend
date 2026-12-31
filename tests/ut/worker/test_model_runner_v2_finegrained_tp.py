@@ -45,6 +45,7 @@ def _make_runner(max_num_reqs=8, decode_query_len=2, vocab=6):
     runner.dcp_size = 1
     # Dump contract from the production initializer; helpers no-op on None.
     runner._msprobe = None
+    runner.spec_tree = None
     # Extra fields for the execute_model-path tests below.
     runner.device = torch.device("cpu")
     runner.is_last_pp_rank = True

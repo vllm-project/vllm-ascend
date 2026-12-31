@@ -74,8 +74,8 @@ and FP32 NaN/signed-zero/infinity bit patterns in eager and Graph modes.
 These pure publication tests use exact comparison (`rtol=0`, `atol=0`).
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_dcp.py -k native_quantized
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k page_strided_indexer
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_sfa_dcp.py -k native_quantized
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k page_strided_indexer
 ```
 
 ## Example

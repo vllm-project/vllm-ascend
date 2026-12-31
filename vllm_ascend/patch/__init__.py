@@ -244,54 +244,23 @@
 #       available in the supported vLLM version. Retain only the NPU backend,
 #       operator, communicator, load normalization, and weight views.
 #
-# Main2main November 12: vLLM #66859 replaces routed-scale booleans with
-# RoutedScaleMode. Translate Ascend model callers before router construction
-# and forward native modes to both runners. Remove the boolean bridge when
-# the matched release also uses the enum.
 # ** 8. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
+#   1. `vllm.model_executor.layers.fused_moe.config.FusedMoEConfig.__post_init__`
 #    Why:
-#       vllm's MoE factory function (formerly FusedMoE, now FusedMoEFactory on main).
-#       deepseek_v2 and other models do
-#       `from vllm.model_executor.layers.fused_moe import FusedMoEFactory`
-#       and call it directly, so on Ascend we must redirect it to AscendMoERunner
-#       before any model is imported.
-#    How：
-#       Patch the FusedMoEFactory binding in both the package `__init__` and the layer
-#       module so model imports pick up the Ascend runner. `worker/patch_fused_moe.py`
-#       reuses this platform patch to avoid double-wrapping the factory during
-#       worker initialization.
-#       The existing Ascend EPLB mapping hook reads the router's fixed fusion
-#       choice to avoid remapping physical IDs, preserving upstream
-#       BaseRouter._select_experts. Remove this check when upstream exposes
-#       a routing-result contract for IDs already mapped by the backend.
-#       Select an Ascend MoE config for non-gated ReLU-squared experts until
-#       upstream permits this activation through its platform validation.
-#    Related PR (if no, explain why):
-#       No, vllm-ascend-specific MoE runner integration.
-#    Future Plan:
-#       Remove this patch once upstream exposes a backend dispatch / plugin hook
-#       for selecting the MoE runner implementation. Register warmup from the
-#       selected Ascend router initialization when that hook is available.
-#       Until then the factory registers EPLB map variants during model construction.
-#
-#   2. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       DeepSeek-V4 vision routing supplies `bias_vl` and
-#       `image_sentinel_lo` through the upstream MoE factory. The Ascend
-#       replacement factory must preserve those arguments so image tokens use
-#       the checkpoint's vision-specific expert-routing bias.
+#       v0.36.0 rejects non-gated activations (`is_act_and_mul=False`) on OOT
+#       platforms before Ascend can select its supported ReLU-squared
+#       (`relu2_no_mul`) experts. MoE routers, experts, and runners themselves
+#       use PluggableLayer OOT registration without patching FusedMoEFactory.
 #    How:
-#       Accept the two DeepSeek-V4 vision arguments in `_ascend_FusedMoE` and
-#       pass them to the Ascend router while leaving every other model's
-#       defaults unchanged.
+#       Gate the patch on `vllm_version_is("0.36.0")`: vLLM main uses
+#       `NPUPlatform.supports_non_gated_moe()` (vllm-project/vllm#78471) without
+#       patching, while v0.36.0 wraps `FusedMoEConfig.__post_init__` to allow
+#       `MoEActivation.RELU2_NO_MUL` on NPU and preserve all other errors.
 #    Related PR (if no, explain why):
-#       https://github.com/vllm-project/vllm/pull/54566
+#       https://github.com/vllm-project/vllm/pull/78471
 #    Future Plan:
-#       Remove this DeepSeek-V4-specific argument bridge once upstream exposes
-#       a backend-neutral router configuration object or MoE factory extension
-#       hook that carries vision routing metadata into the Ascend runner.
+#       Remove this patch once v0.36.0 support ends.
 #
 # ** 9. File: platform/patch_kv_cache_coordinator.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -359,10 +328,11 @@
 #       preservation in vllm#64111). The remaining Ascend deltas are legacy
 #       checkpoint normalizations upstream does not cover (Kimi K2.5 DFlash
 #       YaRN amplitude, un-converted Qwen3 DSpark drafts, and the VL
-#       glm5_next_text wrapper).
+#       glm5_next_text wrapper). GLM Loop also needs a text-only draft
+#       with checkpoint layer numbers instead of expanded loop slots.
 #    How：
-#       Call upstream `hf_config_override` first, then apply the remaining
-#       legacy checkpoint normalizations.
+#       Build the GLM Loop draft from the text config before architecture
+#       resolution. Other checkpoints keep the upstream rewrite and legacy fixes.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/64111 handles native MiniMax
 #       DSpark recognition and default checkpoint selection. The remaining
@@ -370,6 +340,9 @@
 #    Future Plan:
 #       Remove these normalizations once the checkpoints ship converted
 #       configs and upstream handles glm5_next_text MTP remapping.
+#       Remove the GLM Loop branch and get_glm54_mtp_config once all supported
+#       vLLM versions convert both glm_loop and glm_loop_text to text-only MTP
+#       drafts with physical layer offsets and matching quantization exclusions.
 #
 #   2. `vllm.config.speculative.SpeculativeConfig.__post_init__`
 #    Why:
@@ -522,23 +495,6 @@
 #    Future Plan:
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
-#
-# ** 6. File: worker/patch_fused_moe.py**
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
-#    Why:
-#       The worker process re-imports the MoE factory after the platform
-#       patch has already redirected it to AscendMoERunner. Re-applying the
-#       monkey-patch directly would wrap an already-patched factory.
-#    How：
-#       Reuse the platform patch (`platform/patch_fused_moe.py`) so the monkey
-#       patch lives in a single module and is applied idempotently during worker
-#       initialization.
-#    Related PR (if no, explain why):
-#       No, see platform/patch_fused_moe.py.
-#    Future Plan:
-#       Remove this module together with platform/patch_fused_moe.py once upstream
-#       exposes a backend dispatch / plugin hook for selecting the MoE runner.
 #
 # ** 7. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -736,16 +692,13 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   MRv2-only (310P): CPU spec-decode helpers + draft MTP routing. Every target
 #   lives under `vllm.v1.worker.gpu.spec_decode.*` / `vllm_ascend.worker.v2.*`.
-#   1. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_prefill_inputs`
-#   2. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.prepare_decode_inputs`
-#   3. `vllm.v1.worker.gpu.spec_decode.autoregressive.speculator.update_draft_inputs`
-#      (on vLLM >= the #60335 rename these resolve to
-#      `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.*`)
+#   1. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.prepare_prefill_inputs`
+#   2. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.update_draft_inputs`
 #    Why:
 #       The upstream AR speculator builds draft inputs with GPU/tensor ops that
 #       310P cannot run; 310P moves that work to CPU helpers.
 #    How：
-#       Rebind the three module-level functions onto
+#       Rebind the two module-level functions onto
 #       `vllm_ascend._310p.worker.v2.spec_utils.*_cpu`.
 #    Related PR (if no, explain why):
 #       No, 310P-only hardware constraint.
@@ -753,17 +706,7 @@
 #       Remove when the upstream AR speculator builds these inputs on CPU or
 #       behind a device-agnostic path.
 #
-#   4. `vllm_ascend.worker.v2.aclgraph_utils.ModelWithContext.embed_input_ids`
-#    Why:
-#       The draft `ModelWithContext` wrapper does not forward `embed_input_ids`,
-#       which Qwen MTP needs.
-#    How：
-#       Add an `embed_input_ids` method that delegates to
-#       `self.original_model.embed_input_ids` when not already present.
-#    Future Plan:
-#       Remove when upstream forwards `embed_input_ids` from ModelWithContext.
-#
-#   5. The plain MTP entry in the MRv2 speculator map
+#   3. The plain MTP entry in the MRv2 speculator map
 #    Why:
 #       Plain MTP on 310P needs host slot mappings and the 310P draft loop.
 #    How:
@@ -1000,28 +943,33 @@
 #    Future Plan:
 #       remove this when vllm-ascend's attention metadata is align with vllm.
 #
-#   2. `vllm.v1.worker.gpu.model_states.interface.ModelState.gather_mm_embeddings`
-#    Why:
-#       An idle PCP rank can retain a zero-token request inside an image span.
-#    How:
-#       Return empty media embeddings and a mask for an idle PCP rank so it
-#       can continue to the shared padded token embedding exchange.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/64435
-#    Future Plan:
-#       Remove the wrapper once the paired vLLM includes the upstream guard.
-#
 # ** 29. File: worker/patch_uva.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.v1.worker.gpu.buffer_utils.NonUvaBuffer`
+#   1. `vllm.v1.worker.gpu.buffer_utils.UvaBuffer`
 #    Why:
-#       NPU zero/copy kernels reject `uint64`, while upstream `NonUvaBuffer`
-#       uses it for the prompt-embeds pointer tables.
+#       ASCEND NPUs do not support UVA in general. The default UVA buffer must be
+#       replaced with a wrapper that keeps CPU and NPU views of the same buffer.
 #    How：
-#       Bind `NonUvaBuffer` to `AscendNonUvaBuffer`, which allocates and
-#       copies uint64 storage through an int64 view.
+#       Bind `UvaBuffer` to `UvaBufferWrapper`, which allocates a pinned CPU
+#       tensor and either maps it for real NPU UVA (when
+#       `pinned_mem_register:True` and a compatible triton-ascend is installed)
+#       or falls back to an independent NPU tensor with explicit dirty-row
+#       copying. It exposes `.cpu` / `.np` / `.uva()` to mimic the upstream
+#       `UvaBuffer` interface.
 #    Future Plan:
-#       Remove this patch when torch_npu supports uint64 zero/copy.
+#       Remove this patch when NPU supports UVA natively.
+#
+#   2. `vllm.v1.worker.gpu.model_states.prompt_embeds.PromptEmbedsState._device_readable`
+#    Why:
+#       The prompt kernel dereferences raw embedding and mask pointers. A pinned
+#       host address can differ from its NPU address.
+#    How:
+#       Return a mapped NPU view when available, falling back to async H2D
+#       for each tensor that cannot be mapped.
+#    Related PR: https://github.com/vllm-project/vllm/pull/72685
+#    Future Plan:
+#       Remove this override when upstream uses platform-specific device views
+#       and supports an explicit copy if mapping fails.
 #
 # ** 30. File: worker/patch_dspark.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1103,23 +1051,6 @@
 #    Future Plan:
 #       Remove once upstream dispatches sharded PCP decode with local counts.
 #
-# ** 34. File: worker/patch_worker_profiler.py **
-# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-#   1. `vllm.profiler.wrapper.validate_worker_profiler_config`
-#      `vllm.v1.worker.gpu_worker.validate_worker_profiler_config`
-#    Why:
-#       The upstream profiler support table has no NPU entry, so enabled
-#       profiling prevents NPUWorker from using the parent constructor.
-#    How:
-#       Rebind the validator and its GPUWorker import before parent construction.
-#       Accept disabled/torch profiling on NPU and preserve upstream validation
-#       for other platforms. Elastic EP initialization remains upstream-owned.
-#    Related PR:
-#       https://github.com/vllm-project/vllm/pull/65565
-#    Future Plan:
-#       Once #65565 is included in all supported vLLM versions, remove this
-#       patch and implement the NPUWorker profiler-validation hook instead.
-#
 # ** 35. File: platform/patch_parallel_config.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.ParallelConfig._validate_parallel_config`
@@ -1153,6 +1084,16 @@
 #    Future Plan:
 #       Remove this patch when upstream provides a backend capability hook for
 #       enabling MoE sequence parallelism with DP=1.
+#
+#   3. Target: `ParallelConfig.apply_deprecated_dcp_q_replicate`
+#    Why: Legacy Q replication and explicit -tp.q_proj can produce the same
+#       group size. Only the former should fall back on SFA and LoRA.
+#    How: Record only a smaller group added by the upstream conversion. Consume
+#       this marker during platform configuration, before process groups exist.
+#    Related PR: https://github.com/vllm-project/vllm/pull/71466
+#    Future plan: Remove the wrapper and cleanup when upstream retires the
+#       legacy options or checks platform support before converting them.
+#       Sunset issue: https://github.com/vllm-project/vllm-ascend/issues/29479
 #
 
 # worker/patch_qwen3_5.py: GDN internal prefill checkpoints.
@@ -1240,11 +1181,16 @@
 #       The pinned vLLM revision does not register GLM Loop checkpoint configs.
 #    How:
 #       Register config types, MLA architecture metadata and model validation.
+#       For glm_loop_mtp, report the predictor count as the draft depth while
+#       keeping the physical layer count for checkpoint loading.
 #    Related PR:
 #       https://github.com/vllm-project/vllm/pull/77220
 #    Future Plan:
 #       Reuse native GLM Loop config registration once supported vLLM versions
 #       provide it and the Ascend attention, cache and quantization hooks are preserved.
+#       Remove the glm_loop_mtp registration and Glm54MTPArchitecture when
+#       vLLM recognizes the draft's MLA layout and reports num_nextn_predict_layers
+#       as its depth on all supported versions.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

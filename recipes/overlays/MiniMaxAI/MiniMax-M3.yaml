@@ -15,6 +15,7 @@ variants:
       ascend_910c: 8
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     extra_env: &ascend_aiv
       HCCL_OP_EXPANSION_MODE: AIV
     extra_args:
@@ -53,6 +54,7 @@ variants:
       ascend_910c: 4
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     extra_args:
       - '--enable-expert-parallel'
       - '--data-parallel-size'

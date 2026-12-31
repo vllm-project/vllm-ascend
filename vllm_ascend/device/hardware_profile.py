@@ -123,6 +123,14 @@ class HardwareCapability(Enum):
     FLA_GDN_PREFILL = auto()
     # FLA recurrentGDN V2 can fuse Q/K L2 norm, gate and beta sigmoid.
     FLA_GDN_RECURRENT_FUSION = auto()
+    # Short-window GDN MIX verification, unrolled commit and in-place conv skip.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_SHORT_WINDOW = auto()
+    # Larger Verify and Commit tiles, grouped heads and 2-D history gathers.
+    # TODO(Nothing-98): Replace with the MegaGDN operator and remove this
+    # capability along with the corresponding RecoverSSM kernels.
+    GDN_RECOVERSSM_WIDE_TILES = auto()
     # Hardware eligibility for A5 chunk32.
     FLA_GDN_PREFILL_CHUNK32 = auto()
     # Enable the FP8/C8 attention KV-cache ABI and matching attention preprocess paths.
@@ -292,6 +300,8 @@ class FlashAttentionNpu3Model(Enum):
     STEP5 = auto()
     QWEN = auto()
     QWEN3 = auto()
+    DFLASH = auto()
+    GEMMA4 = auto()
 
 
 class CPUBindingMode(Enum):
@@ -459,6 +469,7 @@ _STANDARD_CAPABILITIES = frozenset(
 )
 _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.GMM1_SITU_QUANT_MSD,
+    HardwareCapability.GDN_RECOVERSSM_SHORT_WINDOW,
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
@@ -481,7 +492,9 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             _device_type=AscendDeviceType.A2,
             hixl_reader_requires_device_roce=True,
             qwen4_tp2_decode_only_default=True,
-            flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),
+            flash_attn_npu_3_models=frozenset(
+                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.GEMMA4}
+            ),
             w4a8_gmm2_tuning_min_rows=6145,
             moe_allgather_microbatch_min_tokens=2048,
             attention_backend_family=AttentionBackendFamily.STANDARD,
@@ -498,6 +511,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
             | {
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
+                HardwareCapability.NATIVE_INT8_SPARSE,
                 HardwareCapability.ENGRAM_ROTATED_GATE,
                 HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,
                 HardwareCapability.FUSED_CATEGORICAL_SAMPLING,
@@ -519,7 +533,13 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
             flash_attn_npu_3_models=frozenset(
-                {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
+                {
+                    FlashAttentionNpu3Model.MINIMAX,
+                    FlashAttentionNpu3Model.QWEN,
+                    FlashAttentionNpu3Model.QWEN3,
+                    FlashAttentionNpu3Model.DFLASH,
+                    FlashAttentionNpu3Model.GEMMA4,
+                }
             ),
             attention_backend_family=AttentionBackendFamily.STANDARD,
             cpu_binding_mode=CPUBindingMode.GLOBAL_SLICE,
@@ -615,6 +635,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                     HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE,
                     HardwareCapability.FLA_GDN_PREFILL,
                     HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+                    HardwareCapability.GDN_RECOVERSSM_WIDE_TILES,
                     HardwareCapability.FLA_GDN_PREFILL_CHUNK32,
                     HardwareCapability.FP8_ATTENTION,
                     HardwareCapability.HISPARSE_C8_OVERLAP,

@@ -4,7 +4,7 @@ Multi-node CI tests distributed scenarios of very large models on a cluster of m
 
 ## Architecture
 
-The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how the GitHub action interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
+The following picture shows the basic deployment view of the multi-node CI mechanism. It shows how GitHub Actions interacts with [LWS](https://lws.sigs.k8s.io/docs/overview/) (a kind of Kubernetes CRD resource).
 
 ![Deployment view: GitHub Actions creates an LWS multi-node cluster](../../assets/deployment.png)
 
@@ -107,7 +107,7 @@ benchmarks:
 
     If you need customized weights, for example, you quantized a w8a8 weight for DeepSeek-V3 and you want your weight to run on CI, uploading weights to ModelScope's [vllm-ascend](https://www.modelscope.cn/organization/vllm-ascend) organization is welcome. If you do not have permission to upload, please contact @Potabk.
 
-2. Add config yaml
+2. Add config YAML
 
     Add the config YAML under `tests/SIT/cases/models/configs/<model-family>/`
     and pass that directory through `config_base_path` in the matrix entry (or
@@ -134,8 +134,8 @@ benchmarks:
       double_node:
         test_config:
           # A pytest-driven case skips the YAML config entirely:
-          - name: glm53-flash-pd-mooncake-128k
-            tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k
+          - name: glm53-flash-pd-mooncake-128k-ssd
+            tests: tests/SIT/cases/features/kv_pool/test_glm53_flash_w8a8_a3.py::test_glm53_flash_pd_mooncake_128k_ssd
             size: 2
     ```
 
@@ -157,7 +157,7 @@ This section assumes that you already have a [Kubernetes](https://kubernetes.io/
 
     See the [LWS installation guide](https://lws.sigs.k8s.io/docs/installation/), which can be used as a reference.
 
-- Step 2. Deploy the following yaml file `lws.yaml` as needed
+- Step 2. Deploy the following YAML file `lws.yaml` as needed
 
     This manifest mirrors `tests/e2e/common/multi_node/lws.yaml.jinja2`. The
     `workerTemplate` differs from the `leaderTemplate` only in the container
@@ -335,7 +335,7 @@ The same `tests/e2e/common/multi_node/run.sh` entrypoint can be used
 on prepared bare-metal or container hosts. Without LWS, set the values that
 Kubernetes normally injects yourself:
 
-- `cluster_hosts` in the config yaml, using IPs reachable from every node.
+- `cluster_hosts` in the config YAML, using IPs reachable from every node.
 - `LWS_WORKER_INDEX` on each node, starting from `0`.
 - `CONFIG_YAML_PATH` as the config file name and `CONFIG_BASE_PATH` as the
   config directory.

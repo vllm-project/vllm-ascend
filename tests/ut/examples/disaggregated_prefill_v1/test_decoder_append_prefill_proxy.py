@@ -8,6 +8,7 @@ import base64
 import contextlib
 import copy
 import json
+import logging
 import os
 import shutil
 import signal
@@ -1162,3 +1163,28 @@ def test_foreign_role_preserves_prefill_affinity():
     first = scheduler._pick_server(role, 100.0, kv_cache=True, affinity_key="conversation")
     second = scheduler._pick_server(role, 1.0, kv_cache=True, affinity_key="conversation")
     assert second["key"] == first["key"]
+
+
+def test_releasing_more_decoder_load_than_tracked_clamps_active_tokens():
+    """A decoder load released twice must not leave a negative balance behind."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    scheduler.release_decoder(decoder["key"], 100.0)
+    scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert scheduler.decoders[decoder["key"]].active_tokens == 0.0
+
+
+def test_releasing_more_decoder_load_than_tracked_is_logged(caplog):
+    """The clamp hides an over-release from the balance, so the log has to report it."""
+    scheduler = make_scheduler()
+    decoder = scheduler.pick_decoder(100.0)
+
+    with caplog.at_level(logging.WARNING, logger=proxy.logger.name):
+        scheduler.release_decoder(decoder["key"], 100.0)
+        assert not caplog.records
+        scheduler.release_decoder(decoder["key"], 100.0)
+
+    assert len(caplog.records) == 1
+    assert "more load than it holds" in caplog.records[0].getMessage()
