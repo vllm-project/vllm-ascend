@@ -113,6 +113,31 @@ class EngramModelState(AscendModelState):
                     "engram_query_start_loc": torch.zeros(self.max_num_reqs + 1, dtype=torch.int32, device=device),
                     "engram_valid_token_count": torch.zeros(1, dtype=torch.int32, device=device),
                 }
+                from vllm_ascend.attention.tree_attention.common_tree import get_sparse_tree_config
+
+                tree = get_sparse_tree_config(vllm_config)
+                if tree is not None:
+                    self._engram_graph_inputs.update(
+                        engram_tree_parents=torch.zeros(
+                            (self.max_num_reqs, tree.budget), dtype=torch.int32, device=device
+                        ),
+                        engram_tree_num_nodes=torch.zeros(self.max_num_reqs, dtype=torch.int32, device=device),
+                    )
+
+    def initialize_kv_cache(self, kv_cache_config, block_tables):
+        verify = getattr(self, "tree_verify_state", None)
+        if verify is not None:
+            verify.reset()
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+
+    def commit_tree_step(self, input_batch, num_sampled):
+        self.tree_verify_state.commit_step(input_batch)
+
+    def take_draft_counts(self, input_batch):
+        plan = getattr(input_batch, "tree_plan", None)
+        if plan is not None:
+            return plan["drafted"], plan["counts"]
+        return super().take_draft_counts(input_batch)
 
     def add_request(self, req_index: int, new_req_data) -> None:
         super().add_request(req_index, new_req_data)
@@ -233,6 +258,10 @@ class EngramModelState(AscendModelState):
         if model_specific_attn_metadata is None and has_replay:
             assert replay_start is not None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
+        verify = getattr(self, "tree_verify_state", None)
+        full = cudagraph_mode == CUDAGraphMode.FULL
+        if verify is not None:
+            verify.prepare_step(input_batch, block_tables, capture=for_capture, full=full)
         attn_metadata = super().prepare_attn(
             input_batch,
             cudagraph_mode,
@@ -244,6 +273,10 @@ class EngramModelState(AscendModelState):
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
+        if verify is not None and input_batch.tree_plan is not None and not full:
+            from vllm_ascend.worker.v2.spec_decode.tree.kv_binding import attach_tree_plan
+
+            attach_tree_plan(input_batch.tree_plan, attn_metadata)
         if self.decoder_replay_state is not None:
             encoder_replay_start = replay_start if replay_start is not None else self._replay_start.gpu
             self.decoder_replay_state.prepare(
@@ -302,11 +335,24 @@ class EngramModelState(AscendModelState):
             if not dummy:
                 query[: batch.num_reqs + 1].copy_(batch.query_start_loc[: batch.num_reqs + 1])
             graph_inputs["engram_valid_token_count"].fill_(valid_tokens)
+            if "engram_tree_parents" in graph_inputs:
+                parents = graph_inputs["engram_tree_parents"]
+                counts = graph_inputs["engram_tree_num_nodes"]
+                plan = None if dummy else getattr(batch, "tree_plan", None)
+                n = 0 if plan is None else batch.num_reqs
+                if plan is not None:
+                    parents[:n].copy_(plan["parents"])
+                    counts[:n].copy_(plan["counts"])
+                parents[n:].zero_()
+                counts[n:].zero_()
             model_inputs.update(graph_inputs)
             # Replay reads these buffers directly, bypassing the model pre-hook.
             return model_inputs
         # DP lookup needs the forward context, which is not established yet.
+        from ..engram_lifecycle import tree_hash_inputs
+
         self._engram_inputs = {
+            **({} if dummy else tree_hash_inputs(batch)),
             "input_ids": batch.input_ids[: batch.num_tokens],
             "positions": batch.positions[: batch.num_tokens],
             "padded_tokens": input_batch.num_tokens_after_padding,

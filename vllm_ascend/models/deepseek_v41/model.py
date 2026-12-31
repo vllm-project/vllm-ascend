@@ -2192,7 +2192,16 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         )
 
     @contextmanager
-    def captured_engram_inputs(self, input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count):
+    def captured_engram_inputs(
+        self,
+        input_ids,
+        positions,
+        lookback_token_ids,
+        query_start_loc,
+        valid_token_count,
+        tree_parents=None,
+        tree_num_nodes=None,
+    ):
         """Capture producer (and optional overlap stream) inside the same graph.
 
         When ``_engram_overlap_enabled`` is False (single-stream, DeepInfer
@@ -2212,6 +2221,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     query_start_loc,
                     output_tokens=num_tokens,
                     valid_token_count=valid_token_count,
+                    tree_parents=tree_parents,
+                    tree_num_nodes=tree_num_nodes,
                     direct_packed=True,
                 )
                 yield {
@@ -2229,6 +2240,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 output_tokens=num_tokens,
                 mask_output_buffer=mask_buffer,
                 valid_token_count=valid_token_count,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             )
             yield {
                 "engram_lookups": buffers,
@@ -2245,7 +2258,15 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         assert self._engram_capture_events is not None
         mask_ready, events = self._engram_capture_events
         try:
-            self._start_captured_engram(input_ids, positions, lookback_token_ids, query_start_loc, valid_token_count)
+            self._start_captured_engram(
+                input_ids,
+                positions,
+                lookback_token_ids,
+                query_start_loc,
+                valid_token_count,
+                tree_parents,
+                tree_num_nodes,
+            )
             yield {
                 "engram_lookups": buffers,
                 "engram_mask": mask_buffer,
@@ -2263,6 +2284,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         lookback_token_ids: torch.Tensor,
         query_start_loc: torch.Tensor,
         valid_token_count: torch.Tensor,
+        tree_parents=None,
+        tree_num_nodes=None,
     ) -> None:
         # Runner-owned input storage and model-owned output storage outlive replay.
         # Lookup intermediates are allocated and consumed on the auxiliary stream.
@@ -2283,6 +2306,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 mask_output_buffer=mask_buffer,
                 mask_ready_event=mask_ready,
                 valid_token_count=valid_token_count,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
             )
 
     @staticmethod
@@ -2369,6 +2394,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2414,6 +2441,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices=token_indices,
+                tree_parents=tree_parents,
+                tree_num_nodes=tree_num_nodes,
                 force_dummy=force_dummy,
                 output_tokens=output_tokens,
                 direct_packed=True,
@@ -2439,6 +2468,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             output_buffers=graph_inputs["engram_lookups"],
             ready_events=graph_inputs.get("engram_pending"),
@@ -2466,6 +2497,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                 slot_mapping,
                 block_table,
                 token_indices,
+                tree_parents,
+                tree_num_nodes,
             ):
                 if isinstance(tensor, torch.Tensor) and tensor.device.type == "npu":
                     tensor.record_stream(stream)
@@ -2791,6 +2824,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         block_table=None,
         *,
         token_indices=None,
+        tree_parents=None,
+        tree_num_nodes=None,
         force_dummy=False,
         cg_mode=None,
     ):
@@ -2803,6 +2838,8 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
             slot_mapping,
             block_table,
             token_indices=token_indices,
+            tree_parents=tree_parents,
+            tree_num_nodes=tree_num_nodes,
             force_dummy=force_dummy,
             cg_mode=cg_mode,
         )
@@ -2840,12 +2877,20 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
         engram_mask_ready_event=None,
         engram_query_start_loc=None,
         engram_valid_token_count=None,
+        engram_tree_parents=None,
+        engram_tree_num_nodes=None,
     ):
         if self.use_flashmla:
             self.model.shared_attention_state.begin_flashmla_forward()
         if engram_query_start_loc is not None:
             with self.model.captured_engram_inputs(
-                input_ids, positions, lookback_token_ids, engram_query_start_loc, engram_valid_token_count
+                input_ids,
+                positions,
+                lookback_token_ids,
+                engram_query_start_loc,
+                engram_valid_token_count,
+                engram_tree_parents,
+                engram_tree_num_nodes,
             ) as graph_inputs:
                 return self.model(
                     input_ids,

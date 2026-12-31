@@ -103,6 +103,8 @@ class AscendInputBatch(InputBatch):
     # TODO(vllm-project/vllm#71940): [PATCH] Inherit both tree fields from InputBatch once available.
     spec_tree_parents: torch.Tensor | None = None
     spec_tree_path: torch.Tensor | None = None
+    tree_plan: dict | None = None
+    tree_committed: bool = False
 
     @classmethod
     def make_dummy(
