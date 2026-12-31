@@ -461,6 +461,17 @@
 #    Future Plan:
 #       Remove this patch once upstream exposes process-group reuse and teardown
 #       hooks.
+#   2. `vllm.distributed.parallel_state.GroupCoordinator._reap_completed_isends`
+#    Why:
+#       An empty PCP shard still sends Gloo metadata. Dropping the send handle
+#       early can leave the next pipeline stage blocked in recv_object().
+#    How:
+#       For PP groups, wait for metadata before removing a send from the FIFO,
+#       including sends with no tensor payload. Keep the tensor completion check.
+#    Related PR:
+#       https://github.com/vllm-project/vllm/pull/75201
+#    Future Plan:
+#       Remove the override when all supported vLLM versions include the fix.
 #
 # ** 4. File: worker/patch_idex_310.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

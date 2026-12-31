@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.distributed.pp_transport import NcclTransport
 from vllm.sequence import IntermediateTensors
 
-from vllm_ascend.worker.v2 import pp_transport
-from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
+from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.distributed.pp_transport import pp_util as pp_transport
+from vllm_ascend.distributed.pp_transport.pp_util import resolve_spec_pp_support
 
 
 @pytest.mark.parametrize(
@@ -122,3 +126,66 @@ def test_kimi_k3_dspark_pp_supports_all_target_aliases(architecture):
 )
 def test_kimi_k3_dspark_pp_support_stays_scoped(config):
     assert resolve_spec_pp_support(config) is None
+
+
+class TestPPTransport(unittest.TestCase):
+    def test_factory(self):
+        for size in (1, 2):
+            with self.subTest(pp_size=size):
+                config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=size))
+                with (
+                    patch(
+                        "vllm.distributed.parallel_state.get_pp_group",
+                        return_value=Mock(world_size=size, rank_in_group=0, is_last_rank=False),
+                    ),
+                    patch("torch.distributed.all_gather_object"),
+                    patch("vllm.envs.VLLM_PP_TRANSPORT", "auto"),
+                ):
+                    transport = create_pp_transport(config, None)
+                if size == 1:
+                    self.assertIsNone(transport)
+                else:
+                    assert transport is not None
+                    self.assertIsInstance(transport, NcclTransport)
+                    self.assertEqual(transport.send_work, [])
+
+    def test_explicit_copy_engine_unavailable(self):
+        from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
+
+        with (
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=Mock(world_size=2)),
+            patch("vllm.envs.VLLM_PP_TRANSPORT", "copy_engine"),
+            self.assertRaises(CopyEngineUnavailable),
+        ):
+            create_pp_transport(Mock(), None)
+
+    def test_per_tensor_sp(self):
+        config = SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=3))
+        payload = {"hidden_states": torch.zeros(2, 4), "topk": torch.zeros(4, 2, dtype=torch.int32)}
+        pp_handler = SimpleNamespace(sequence_parallel=frozenset({"hidden_states"}))
+        group = Mock(world_size=3, rank_in_group=1, is_last_rank=False)
+        metadata, device = Mock(), Mock()
+        group.isend_tensor_dict.return_value = [metadata, device]
+        group.irecv_tensor_dict.return_value = (payload, [], [])
+
+        def exchange(specs, local, group):
+            specs[1] = local
+            specs[2] = local
+
+        with (
+            patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
+            patch("vllm.envs.VLLM_PP_TRANSPORT", "auto"),
+            patch("torch.distributed.all_gather_object", side_effect=exchange),
+            patch("vllm.distributed.parallel_state.get_tp_group") as get_tp,
+        ):
+            transport = create_pp_transport(config, IntermediateTensors(payload), pp_handler)
+            assert transport is not None
+            transport.send(payload, group)
+            transport.recv(group)
+            transport.wait_sends()
+        policy = {"all_gather_group": get_tp.return_value, "all_gather_tensors": {"hidden_states": False}}
+        group.isend_tensor_dict.assert_called_once_with(payload, **policy)
+        group.irecv_tensor_dict.assert_called_once_with(**policy)
+        # GroupCoordinator tracks the metadata send. The transport waits only on device sends.
+        metadata.wait.assert_not_called()
+        device.wait.assert_called_once_with()
