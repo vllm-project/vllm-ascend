@@ -849,8 +849,17 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         for call, original in zip(nz_weights.call_args_list, originals[:2]):
             torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
-        self.assertIs(weight_views[0], weights.w1)
-        self.assertIs(weight_views[2], weights.w1_scale)
+        self._check_eplb_weight_views(weight_views, weights)
+
+    def _check_eplb_weight_views(self, views, weights):
+        for view, experts in zip(views[:2], (weights.w1, weights.w2), strict=True):
+            for tensor, expert in zip(view, experts, strict=True):
+                self.assertIs(tensor, expert)
+            # Gloo allocates receive buffers from the registered byte views.
+            buffer = torch.empty_like(view.view(torch.uint8))
+            self.assertEqual(buffer.nz_cast_spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+        self.assertIs(views[2], weights.w1_scale)
+        self.assertIs(views[3], weights.w2_scale)
 
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
         npu_clone = Mock()
@@ -948,10 +957,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         weight_views = self.scheme.get_eplb_weight_views(layer)
         fused_weights = self.scheme.get_fused_mc2_weights(layer)
         self.assertTrue(self.scheme.supports_eplb)
-        self.assertIs(weight_views[0], layer.w13_weight_list)
-        self.assertIs(weight_views[1], layer.w2_weight_list)
-        self.assertIs(weight_views[2], layer.w13_weight_scale_list)
-        self.assertIs(weight_views[3], layer.w2_weight_scale_list)
+        self._check_eplb_weight_views(weight_views, fused_weights)
         self.assertIs(fused_weights.w1, layer.w13_weight_list)
         self.assertIs(fused_weights.w2, layer.w2_weight_list)
         self.assertIs(fused_weights.w1_scale, layer.w13_weight_scale_list)

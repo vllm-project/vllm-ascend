@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from transformers import GlmMoeDsaConfig, PreTrainedConfig
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
@@ -254,6 +254,52 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def _validate_hisparse_role(transfer: KVTransferConfig) -> None:
+    roles = {transfer.kv_connector: transfer.kv_role}
+    if transfer.kv_connector == "MultiConnector":
+        roles = {c.get("kv_connector"): c.get("kv_role") for c in transfer.kv_connector_extra_config["connectors"]}
+    pd_decode = any(roles.get(name) == "kv_consumer" for name in ("MooncakeConnectorV2", "MooncakePullConnector"))
+    role = roles["HiSparseConnector"]
+    if role != "kv_both" and not (pd_decode and role == "kv_consumer"):
+        raise ValueError("GLM-5.4 local HiSparse requires kv_both")
+
+
+def uses_catlass_producer(vllm_config) -> bool:
+    """Select resident CATLASS only for a pure Mooncake V2 prefill producer."""
+    transfer = vllm_config.kv_transfer_config
+    return (
+        transfer is not None
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
+        and transfer.has_connector("MooncakeConnectorV2")
+        # Core derives both roles from the children of a MultiConnector.
+        and transfer.is_kv_producer
+        and not transfer.is_kv_consumer
+    )
+
+
+def _validate_catlass_producer(vllm_config, text):
+    transfer = vllm_config.kv_transfer_config
+    if transfer.kv_connector == "MultiConnector":
+        names = transfer.connector_names()
+        if names.count("MooncakeConnectorV2") != 1 or any(
+            name not in ("MooncakeConnectorV2", "AscendStoreConnector") for name in names
+        ):
+            raise ValueError("GLM-5.4 requires one MooncakeConnectorV2 producer and optional AscendStoreConnector")
+    if (
+        not vllm_config.model_config.enforce_eager
+        or vllm_config.parallel_config.decode_context_parallel_size != 1
+        or vllm_config.cache_config.block_size != 128
+        or text.loop_swa_window != 128
+        or (text.kv_lora_rank, text.qk_rope_head_dim) != (512, 64)
+        or text.num_attention_heads // vllm_config.parallel_config.tensor_parallel_size not in (8, 64)
+    ):
+        raise ValueError(
+            "GLM-5.4 CATLASS producer requires eager FP8 KV, MXFP8 indexer, DCP=1, 128-token pages and window, "
+            "latent512/RoPE64 and 8 or 64 local heads"
+        )
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -272,6 +318,11 @@ def validate_glm54_config(vllm_config):
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")
+    if getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None) == "mxfp8":
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
+            raise ValueError("GLM-5.4 MXFP8 indexer KV requires Ascend 950")
+        if (config.index_n_heads, config.index_head_dim) != (32, 128):
+            raise ValueError("GLM-5.4 MXFP8 indexer KV requires 32 heads of width 128")
     if cache_dtype == "int8":
         if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
             raise ValueError("GLM-5.4 INT8 KV requires the standard device adaptor")
@@ -284,12 +335,14 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 only supports speculative decoding with method='mtp'")
     transfer = vllm_config.kv_transfer_config
     # Core infers HiSparseConfig from a local connector after the model hook.
-    local_hisparse = (
-        transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both"
-    )
+    local_hisparse = transfer is not None and transfer.has_connector("HiSparseConnector")
     if local_hisparse or is_hisparse_enabled(vllm_config):
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 local HiSparse requires PCP=1 and DCP=1")
         if transfer is not None and not transfer.has_connector("HiSparseConnector"):
-            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+            raise ValueError("GLM-5.4 local HiSparse or PD decode requires HiSparseConnector")
+        if transfer is not None:
+            _validate_hisparse_role(transfer)
         # With prefix caching, Core adds Indexer offload after this hook
         # without restoring the corresponding loop window.
         if (
@@ -303,12 +356,17 @@ def validate_glm54_config(vllm_config):
             )
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-    elif transfer is not None:
+    elif uses_catlass_producer(vllm_config):
+        _validate_catlass_producer(vllm_config, config)
+    elif transfer is not None and transfer.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector"):
+        if transfer.is_kv_producer == transfer.is_kv_consumer:
+            raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
+    elif transfer is not None and transfer.kv_connector not in (
+        "MultiConnector",
+        "AscendStoreConnector",
+        "MooncakeConnectorStoreV1",
+    ):
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-        raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
-    if getattr(parallel, "enable_eplb", False):
-        raise ValueError("GLM-5.4 text generation does not support dynamic EPLB")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:
