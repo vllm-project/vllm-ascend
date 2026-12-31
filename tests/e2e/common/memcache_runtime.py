@@ -1,4 +1,4 @@
-"""Create the Docker marker required by Memcache in non-Docker containers."""
+"""Prepare container detection for Memcache and Mooncake KV pools."""
 
 import contextlib
 from pathlib import Path
@@ -23,6 +23,8 @@ def _running_in_container() -> bool:
 
 
 def ensure_dockerenv_file() -> None:
+    # TODO(https://github.com/vllm-project/vllm-ascend/issues/27342): Remove the marker workaround
+    # once DCMI can detect containers without forking a helper that can deadlock in HIXL initialization.
     if DOCKERENV_FILE.exists() or not _running_in_container():
         return
     try:
@@ -31,4 +33,6 @@ def ensure_dockerenv_file() -> None:
         # Another pytest worker created the marker concurrently.
         return
     except OSError as exc:
-        raise RuntimeError(f"Cannot create {DOCKERENV_FILE} for Memcache initialization") from exc
+        raise RuntimeError(f"Cannot create {DOCKERENV_FILE} for KV pool initialization") from exc
+    else:
+        print(f"[kv_pool] Created {DOCKERENV_FILE} for container detection", flush=True)
