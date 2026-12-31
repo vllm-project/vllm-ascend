@@ -494,3 +494,26 @@ msgid ""
 "The performance evaluation must be conducted in an online mode. Take the "
 "`serve` as an example. Run the code as follows:"
 msgstr "性能评估必须在线模式下进行。以 `serve` 为例，按如下方式运行代码："
+
+msgid ""
+"|High Throughput / Low Latency (16k)|Server / Single "
+"Machine|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|高吞吐 / 低时延（16k）|服务 / 单机|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Long Context (128k, no cache)|Server / Single "
+"Machine|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|长上下文（128k，无缓存）|服务 / 单机|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Long Context (128k, with cache)|Server / Single "
+"Machine|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|长上下文（128k，带缓存）|服务 / 单机|1|1|1|128k|3|Qwen3-VL-8B-Instruct|"
+
+msgid ""
+"|Multimodal (1080p)|Server / Single "
+"Machine|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+msgstr "|多模态（1080p）|服务 / 单机|1|1|1|~16k|3|Qwen3-VL-8B-Instruct|"
+
+msgid "**Notice:**"
+msgstr "**注意：**"
