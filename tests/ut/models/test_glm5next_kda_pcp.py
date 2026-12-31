@@ -446,7 +446,13 @@ def test_pcp_agmm_eligibility(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "chip,can_fuse", [(AscendDeviceType.A3, True), (AscendDeviceType.A3, False), (AscendDeviceType.A2, True)]
+    "chip,can_fuse",
+    [
+        (AscendDeviceType.A3, True),
+        (AscendDeviceType.A3, False),
+        (AscendDeviceType.A2, True),
+        (AscendDeviceType.A2, False),
+    ],
 )
 def test_pcp_input_projection_restores_request_order(monkeypatch, parallel_groups, chip, can_fuse):
     monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(chip))
@@ -467,19 +473,20 @@ def test_pcp_input_projection_restores_request_order(monkeypatch, parallel_group
 
     output = model_kda.Glm5NextLinearAttention._pcp_input_projection(layer, local, restore)
     torch.testing.assert_close(output, expected)
-    if chip == AscendDeviceType.A3:
+    if chip in (AscendDeviceType.A3, AscendDeviceType.A2):
         fused.assert_called_once_with(projection, local, parallel_groups)
     else:
         fused.assert_not_called()
-    if chip == AscendDeviceType.A3 and can_fuse:
+    if chip in (AscendDeviceType.A3, AscendDeviceType.A2) and can_fuse:
         parallel_groups.all_gather.assert_not_called()
     else:
         parallel_groups.all_gather.assert_called_once_with(local, dim=0)
 
 
+@pytest.mark.parametrize("device_type", [AscendDeviceType.A2, AscendDeviceType.A3])
 @pytest.mark.parametrize("indexed_norm", [False, True])
-def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, indexed_norm):
-    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
+def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, device_type, indexed_norm):
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     tp = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
     monkeypatch.setattr(head_parallel, "get_tp_group", lambda: tp)
     projection = head_parallel.HeadParallelRowLinear(16, 3, bias=False, params_dtype=torch.float32)
