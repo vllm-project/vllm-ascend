@@ -21,9 +21,20 @@ from vllm_ascend.ops.fused_moe.eplb import map_to_physical_for_ascend
 from vllm_ascend.ops.fused_moe.force_eplb import get_force_eplb_topk
 
 DEEPGEMM_MEGA_MOE_OPT_BACKEND = "deep_gemm_mega_moe_opt"
-# Supported Ascend 950DT Cube counts: 28 uses native 28-core kernels; 32/36 share the 32-block grid.
-_SUPPORTED_DEEPGEMM_CUBE_COUNTS = (28, 32, 36)
+# Launch-grid compatibility groups: 28-core uses native 28-core kernels, while
+# 32-core and 36-core share the 32-block grid and may coexist in one EP group.
+_DEEPGEMM_CUBE_GRID_FAMILY: dict[int, int] = {
+    28: 28,
+    32: 32,
+    36: 32,
+}
+_SUPPORTED_DEEPGEMM_CUBE_COUNTS = tuple(_DEEPGEMM_CUBE_GRID_FAMILY)
 _LOW_LATENCY_TOKEN_LIMIT = 4096
+# deep_gemm_pod dispatches distinct A4W4 kernel variants by local token count:
+# <= 32 (covered by the 0-row dry run), (32, 128), and >= 128.
+_POD_A4W4_MID_BUCKET_MIN_TOKENS = 33
+_POD_A4W4_MID_BUCKET_WARMUP_ROWS = 64
+_POD_A4W4_LARGE_BUCKET_TOKENS = 128
 
 
 def _is_same_view(candidate: torch.Tensor, target: torch.Tensor) -> bool:
@@ -57,24 +68,31 @@ def deepgemm_device_supported(group):
     if supported is not None:
         return supported
 
-    try:
-        cores = getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
-    except (AttributeError, RuntimeError):
-        cores = None
+    from vllm_ascend.third_party.deepgemm import get_npu_cube_core_num
+
+    cores = get_npu_cube_core_num()
     # All peers must select the same collective, including peers whose driver
     # does not expose the Cube count. Query only the device bound to this worker.
     counts = [None] * group.world_size
     torch.distributed.all_gather_object(counts, cores, group=group.cpu_group)
     known = [n for n in counts if n and n > 0]
-    # 32-core and 36-core share the 32-block launch grid, but 28-core cannot mix with them in one EP group.
-    supported = all(n in _SUPPORTED_DEEPGEMM_CUBE_COUNTS for n in known) and len({min(n, 32) for n in known}) <= 1
+    unsupported = [n for n in known if n not in _DEEPGEMM_CUBE_GRID_FAMILY]
+    grid_families = {_DEEPGEMM_CUBE_GRID_FAMILY[n] for n in known if n in _DEEPGEMM_CUBE_GRID_FAMILY}
+    supported = not unsupported and len(grid_families) <= 1
     if not supported:
-        logger.warning_once(
-            "Disabling deepgemm_mega_moe: supported Cube counts are %s, EP ranks report %s. "
-            "Using the standard enable_fused_mc2=3 selection.",
-            _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
-            tuple(counts),
-        )
+        if unsupported:
+            logger.warning_once(
+                "Disabling deepgemm_mega_moe: supported Cube counts are %s, EP ranks report %s. "
+                "Using the standard enable_fused_mc2=3 selection.",
+                _SUPPORTED_DEEPGEMM_CUBE_COUNTS,
+                tuple(counts),
+            )
+        else:
+            logger.warning_once(
+                "Disabling deepgemm_mega_moe: 28-core ranks cannot be mixed with 32/36-core ranks "
+                "in the same EP group, EP ranks report %s. Using the standard enable_fused_mc2=3 selection.",
+                tuple(counts),
+            )
     elif group.rank_in_group == 0 and any(n is None or n <= 0 for n in counts):
         logger.warning_once(
             "Could not verify the Cube core count on every EP rank. "
@@ -261,6 +279,16 @@ class DeepGemmExperts:
         )
         return w13, w2, shared, shared_l1, shared_l2
 
+    def _compile_row_counts(self) -> list[int]:
+        rows = [0]
+        if not self.use_activation_4bit:
+            return rows
+        if self.max_tokens >= _POD_A4W4_MID_BUCKET_MIN_TOKENS:
+            rows.append(min(_POD_A4W4_MID_BUCKET_WARMUP_ROWS, self.max_tokens))
+        if self.max_tokens >= _POD_A4W4_LARGE_BUCKET_TOKENS:
+            rows.append(_POD_A4W4_LARGE_BUCKET_TOKENS)
+        return rows
+
     def _compile_kernel(self, w13, w2, deep_gemm, group, buffer, shared_l1, shared_l2):
         # Cold JIT completion can differ across ranks by more than the device
         # barrier watchdog. Compile each layout before publishing it, then join
@@ -268,13 +296,7 @@ class DeepGemmExperts:
         dry_run = deep_gemm._C.get_dry_run()
         try:
             deep_gemm._C.set_dry_run(True)
-            compile_rows: list[int] = [0]
-            if self.use_activation_4bit:
-                if self.max_tokens >= 33:
-                    compile_rows.append(min(64, self.max_tokens))
-                if self.max_tokens >= 128:
-                    compile_rows.append(128)
-            for rows in compile_rows:
+            for rows in self._compile_row_counts():
                 out = torch.empty((rows, self.hidden), dtype=torch.bfloat16, device=w2[0].device)
                 self.kernel(
                     out,

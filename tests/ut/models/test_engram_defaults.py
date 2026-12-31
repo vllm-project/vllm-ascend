@@ -143,6 +143,7 @@ def test_deep_ep_engram_host_offload_auto_selection(
 @pytest.mark.parametrize(
     ("supports_l0_mesh", "domain", "expected"),
     [
+        (None, (1, 2), False),
         (False, (1, 2), False),
         (True, (1, 2), True),
         (True, (2, 1), False),
@@ -164,8 +165,11 @@ def test_deep_ep_host_offload_l0_mesh_support(monkeypatch, supports_l0_mesh, dom
         return False
 
     monkeypatch.setattr(edp_buffer, "_engram_group_has_clos", fake_has_clos)
+    engram_buffer = SimpleNamespace(SUPPORTS_CPU_RDMA_STORAGE=True)
+    if supports_l0_mesh is not None:
+        engram_buffer.SUPPORTS_L0_MESH = supports_l0_mesh
     deep_ep = SimpleNamespace(
-        EngramBuffer=SimpleNamespace(SUPPORTS_CPU_RDMA_STORAGE=True, SUPPORTS_L0_MESH=supports_l0_mesh),
+        EngramBuffer=engram_buffer,
         get_physical_domain_size=lambda _dg: domain,
     )
     monkeypatch.setitem(sys.modules, "deep_ep", deep_ep)
@@ -183,7 +187,7 @@ def test_deep_ep_host_offload_l0_mesh_support(monkeypatch, supports_l0_mesh, dom
         )
         is expected
     )
-    assert bool(clos_checked) is (not supports_l0_mesh)
+    assert bool(clos_checked) is (not bool(supports_l0_mesh))
 
 
 @pytest.mark.parametrize(

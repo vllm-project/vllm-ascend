@@ -65,32 +65,3 @@ def test_fused_wo_submits_all_rows_in_one_call(monkeypatch):
     assert x is values and sf is scale and out is output
     assert wa == (projector.wo_a.weight, projector.wo_a.weight_scale)
     assert wb == (projector.wo_b.weight, projector.wo_b.weight_scale)
-
-
-@pytest.mark.parametrize(
-    ("cube_core_num", "supported_cores", "expected"),
-    [
-        (32, None, True),
-        (36, None, True),
-        (28, (28, 32, 36), True),
-        (28, (32, 36), False),
-        (28, None, False),
-        (24, (28, 32, 36), False),
-    ],
-)
-def test_supports_flashmla_fused_wo_28core_gating(monkeypatch, cube_core_num, supported_cores, expected):
-    monkeypatch.setattr(
-        torch,
-        "npu",
-        SimpleNamespace(
-            current_device=lambda: 0,
-            get_device_properties=lambda _: SimpleNamespace(cube_core_num=cube_core_num),
-        ),
-        raising=False,
-    )
-    exp = SimpleNamespace()
-    if supported_cores is not None:
-        exp._wv_o_supported_ai_cores = supported_cores
-    dg = SimpleNamespace(_C=SimpleNamespace(experimental=exp))
-    monkeypatch.setattr(wo, "load_deepgemm", lambda: dg)
-    assert wo._supports_flashmla_fused_wo() is expected

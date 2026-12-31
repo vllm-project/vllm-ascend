@@ -121,23 +121,6 @@ def project_wo_from_fp8(projector, values: torch.Tensor, scale: torch.Tensor) ->
     return projector.wo_b(projected.flatten(1))
 
 
-def _supports_flashmla_fused_wo() -> bool:
-    try:
-        cores = getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
-    except (AttributeError, RuntimeError):
-        return True
-    if cores is None or cores <= 0 or cores in (32, 36):
-        return True
-    if cores != 28:
-        return False
-    try:
-        dg = load_deepgemm()
-    except (ImportError, OSError, RuntimeError):
-        return False
-    supported = getattr(getattr(getattr(dg, "_C", None), "experimental", None), "_wv_o_supported_ai_cores", (32, 36))
-    return cores in supported
-
-
 def project_wo(projector, values: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
     project = load_deepgemm().experimental.v41f_wv_o_proj
     wa = (projector.wo_a.weight, projector.wo_a.weight_scale)
@@ -341,7 +324,7 @@ class AscendDSAV41FlashMLAImpl(AscendDSAV41Impl):
             or projector.n_local_groups != 8
         ):
             raise ValueError("DeepSeek V4.1 FlashMLA requires the eight-group MXFP8 WoA projection")
-        if is_pd_decode_recompute_scheduler_enabled(vllm_config) and _supports_flashmla_fused_wo():
+        if is_pd_decode_recompute_scheduler_enabled(vllm_config):
             for layer in (projector.wo_a, projector.wo_b):
                 method = layer.quant_method
                 if not isinstance(method, AscendLinearMethod) or not isinstance(

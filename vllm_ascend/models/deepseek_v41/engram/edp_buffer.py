@@ -52,7 +52,8 @@ def _local_engram_has_clos() -> bool:
 def _engram_group_has_clos(group) -> bool:
     # Some wheels abort inside get_physical_domain_size when layer 1 is absent.
     # Agree on the CPU group first so no rank enters a native collective alone.
-    # TODO: Remove this pre-check once supported DeepEP wheels can probe mesh without aborting.
+    # TODO: Remove this pre-check once all supported DeepEP wheels expose
+    # EngramBuffer.SUPPORTS_L0_MESH and can probe mesh safely without aborting.
     try:
         status = "clos" if _local_engram_has_clos() else "missing"
     except (OSError, ImportError, AttributeError, ValueError, TypeError, KeyError, RuntimeError) as exc:

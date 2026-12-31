@@ -18,6 +18,15 @@ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_
 
 _OPERATOR_PACKAGE = "vllm_ascend_kernels"
 _PACKAGED_DEEPGEMM = f"{_OPERATOR_PACKAGE}.deep_gemm"
+SUPPORTED_DEEPGEMM_CUBE_COUNTS = (28, 32, 36)
+
+
+def get_npu_cube_core_num() -> int | None:
+    """Return the current NPU's reported Cube core count, or ``None`` if unavailable."""
+    try:
+        return getattr(torch.npu.get_device_properties(torch.npu.current_device()), "cube_core_num", None)
+    except (AttributeError, RuntimeError):
+        return None
 
 
 @cache
@@ -61,15 +70,9 @@ def _get_deepgemm() -> ModuleType | None:
 def supports_deepgemm_mega_mhc() -> bool:
     if not get_current_hardware_profile().supports(HardwareCapability.DEEPGEMM_MEGA_MHC):
         return False
-    properties = torch.npu.get_device_properties(torch.npu.current_device())
-    cores = getattr(properties, "cube_core_num", None)
-    if cores not in (28, 32, 36):
+    if get_npu_cube_core_num() not in SUPPORTED_DEEPGEMM_CUBE_COUNTS:
         return False
-    module = _get_deepgemm()
-    if module is None:
-        return False
-    supported = getattr(getattr(module, "_C", None), "_mega_mhc_supported_ai_cores", (32, 36))
-    return cores in supported
+    return _get_deepgemm() is not None
 
 
 def load_deepgemm() -> ModuleType:
