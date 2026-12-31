@@ -65,7 +65,7 @@ def _align_c8_sparse_mla_spec(spec: MLAAttentionSpec, packed_row_bytes: int) -> 
 
         # The fused LIM and Copy-SFA kernels address the hot slab through a dense
         # whole-page alias and take the block stride as a multiple of the 128-row
-        # page (AscendHiSparseFusedOps._page_stride). MultipleOf(128) imposes no
+        # page (AscendHiSparseLIMCopySFA._page_stride). MultipleOf(128) imposes no
         # constraint on a 128-token block, so the requirement is declared in bytes.
         target_bytes = math.lcm(spec.get_block_stride_alignment(), LIM_CACHE_BLOCK_SIZE * packed_row_bytes)
         return replace(spec, block_stride_alignment=target_bytes) if target_bytes != existing else spec

@@ -15,7 +15,7 @@ from vllm_ascend.hisparse.cache_ops import (
     pack_attention_rows,
     scatter_packed_kv,
 )
-from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps, FusedPlan
+from vllm_ascend.hisparse.fused_ops import AscendHiSparseLIMCopySFA, FusedPlan
 from vllm_ascend.hisparse.host_pool import MappedHostTensor, allocate_mapped_host
 from vllm_ascend.hisparse.qlih_fe import bind_qlih_fe
 from vllm_ascend.utils import vllm_version_is
@@ -69,7 +69,7 @@ def test_qlih_fe_graph_refills_the_slots_consumed_by_copy_sfa(batch, pitch):
         resident_table=torch.zeros_like(table),
         hot_table=hot,
     )
-    ops = AscendHiSparseFusedOps(device=device, max_num_reqs=batch + 1, max_rows=tokens)
+    ops = AscendHiSparseLIMCopySFA(device=device, max_num_reqs=batch + 1, max_rows=tokens)
     # GLM-5.2 can pack 128-token FP8 pages at a 576-row physical pitch.
     # Put this layer at a nonzero offset so a dense write would corrupt the gap.
     slab = torch.zeros((batch * hot_pages + 1, pitch, 656), dtype=torch.int8, device=device)

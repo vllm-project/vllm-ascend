@@ -12,7 +12,7 @@ from vllm.logger import logger
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 
 if TYPE_CHECKING:
-    from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps
+    from vllm_ascend.hisparse.fused_ops import AscendHiSparseLIMCopySFA
 
 _DEFAULT_ROUTES = 4
 _MAX_ROUTES = 14
@@ -217,7 +217,7 @@ def bind_qlih_fe(layers: dict[str, Any], reserve: int = 1536, *, max_query_rows:
         # payload formats expose the same INT8 byte view to Copy-SFA.
         if runtime.kv_dtype != index_dtype:
             raise ValueError(f"HiSparse QLIH requires {index_dtype} KV cache at {name}")
-        ops: AscendHiSparseFusedOps | None = getattr(runtime.cache_ops, "fused", None)
+        ops: AscendHiSparseLIMCopySFA | None = getattr(runtime.cache_ops, "fused", None)
         if ops is None or runtime.hot_block_table is None:
             raise RuntimeError(f"HiSparse QLIH requires bound fused caches at {name}")
         if not runtime.is_group_leader:

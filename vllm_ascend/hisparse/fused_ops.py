@@ -315,8 +315,8 @@ def compatible_group_inputs(
     )
 
 
-class AscendHiSparseFusedOps:
-    """Owns every fused-operator buffer and call for one HiSparse index group."""
+class AscendHiSparseLIMCopySFA:
+    """Owns the LIM and Copy-SFA buffers and calls of one HiSparse index group."""
 
     def __init__(
         self,
@@ -933,7 +933,7 @@ def create_fused_ops(
     *,
     runtime: Any,
     leader_ops: Any | None,
-) -> AscendHiSparseFusedOps:
+) -> AscendHiSparseLIMCopySFA:
     """Leader allocates; followers reuse the leader's group-level state."""
     if leader_ops is not None:
         fused = leader_ops.fused
@@ -943,7 +943,7 @@ def create_fused_ops(
     # The hot tables and request state bind after the source cache during core
     # init (bind_source_cache is the only create_cache_ops site). plan_for_batch
     # validates the binding on the first decode forward.
-    fused = AscendHiSparseFusedOps(
+    fused = AscendHiSparseLIMCopySFA(
         device=runtime.device,
         max_num_reqs=runtime.max_num_reqs,
         max_rows=runtime.max_swap_rows,

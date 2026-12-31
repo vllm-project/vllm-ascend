@@ -29,7 +29,7 @@ from vllm_ascend.ops.triton.hisparse import (
 )
 
 if TYPE_CHECKING:
-    from vllm_ascend.hisparse.fused_ops import AscendHiSparseFusedOps
+    from vllm_ascend.hisparse.fused_ops import AscendHiSparseLIMCopySFA
 
 _SORT_MIN_DIRECT_TILES = 64 * 1024
 _SORT_BUFFER_LIMIT_BYTES = 768 * 1024
@@ -165,7 +165,7 @@ class HiSparseNPUOps:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.fast_residency_inputs: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
-        self.fused: AscendHiSparseFusedOps | None = None
+        self.fused: AscendHiSparseLIMCopySFA | None = None
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths

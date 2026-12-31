@@ -13,7 +13,7 @@ from vllm_ascend.hisparse.fused_ops import (
     LIM_CACHE_BLOCK_SIZE,
     LIM_TOPK,
     LIM_UNION_ROWS,
-    AscendHiSparseFusedOps,
+    AscendHiSparseLIMCopySFA,
     FusedPlan,
 )
 
@@ -81,7 +81,7 @@ class _Recorder:
 
 
 def _make_ops():
-    ops = AscendHiSparseFusedOps.__new__(AscendHiSparseFusedOps)
+    ops = AscendHiSparseLIMCopySFA.__new__(AscendHiSparseLIMCopySFA)
     copy_sfa = _Recorder()
     host_views = []
 
@@ -165,7 +165,7 @@ def test_copy_sfa_keyword_contract(monkeypatch):
 def test_draft_refill_only_invalidates_the_bound_prefill_owner(prefill_owner):
     # A mixed step has one Decode request and a Prefill suffix that may be
     # graph padding. State 0 belongs to an unscheduled request in both cases.
-    ops = AscendHiSparseFusedOps(device=torch.device("cpu"), max_num_reqs=3, max_rows=8)
+    ops = AscendHiSparseLIMCopySFA(device=torch.device("cpu"), max_num_reqs=3, max_rows=8)
     ops.bind_mtp(torch.tensor([1, 7, 0]))
     ops.topk_dst[1, 0, 0] = 42
     ops.miss_src[0, 0, 0] = 123
