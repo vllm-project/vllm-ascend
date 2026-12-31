@@ -17,7 +17,7 @@
   2. **Generalized row-tile mode (`FLAT = False`)**: Used when `rows < 128` (decode / MTP), inputs are strided or non-view-flattenable 3D slices (`NDIM_3 = True`), `width > 8192` (`MULTI_COL = True`), or `HAS_VISIBLE = True`. Launches `cdiv(rows, BLOCK_ROWS)` programs (`num_warps = 8`), supporting dense 2D inner dims (`UNIT_INNER = True`), general 2D inner strides, in-place 3D `[rows, heads, head_dim]` slice strides `(s_r, s_h, s_d)`, and multi-tile wide rows (`width > 8192`) directly in Triton without any PyTorch fallback.
 - **Supported modes**: FP16, BF16, and FP32 NPU tensors, eager execution and NPU graph capture/replay.
 - **Production callers**:
-    - Non-C8 QSA hotpath (`BF16`, `MXFP4`): `AscendQwen4ExpQSAAttention.forward` in `vllm_ascend/models/qwen4_exp/qsa.py` calls `torch.ops.vllm.qwen4_exp_ascend_qsa_sigmoid_mul_` in place with physical `rows`.
+    - Non-C8 QSA hotpath (`BF16`, `MXFP4`): `AscendQwen4ExpQSAAttention.forward` in `vllm_ascend/models/qwen4_exp/qsa.py` calls `qsa_sigmoid_mul_` directly in place with physical `rows`.
     - C8 fused-gate hotpath (`INT8_C8`, `MXFP8_C8` via `_can_fuse_c8_output_gate`): `AscendQwen4ExpQSAAttention.forward` skips the standalone post-attention gate launch and passes `gate_out` into `AscendQSAImpl._dispatch_qsa`, which invokes `qsa_sigmoid_mul_out` directly on separate Union GBSA prefill result buffers and `qsa_masked_sigmoid_mul_out` inside `qsa_gbsa_attention` on C8 decode/GBSA outputs.
 
 ## Parameters
@@ -33,7 +33,7 @@
 ## Constraints
 
 - `output` and `gate` reside on the same NPU device and have matching dtype, row count, and row width (`output.shape == gate.shape` for 2D wrappers). `src` in `qsa_sigmoid_mul_out` and `qsa_masked_sigmoid_mul_out` must satisfy `src.shape[0] >= live_rows` with matching row width, and `visible_mask` in `qsa_masked_sigmoid_mul_out` must satisfy `visible_mask.numel() >= live_rows`; violating any of these raises `ValueError`.
-- The public custom-op boundary `qsa_sigmoid_mul_` strictly enforces 2D contiguous last dimension (`stride(1) == 1`) and `width <= 8192` with `ValueError`, while `qsa_sigmoid_mul_out` and `qsa_masked_sigmoid_mul_out` natively handle strided inner dims, `width > 8192` column tiling, and non-view-flattenable 3D slices (such as `base[:, :, :3]` from `[rows, heads, 4]`) inside `_qsa_sigmoid_mul_kernel`.
+- The `qsa_sigmoid_mul_` wrapper strictly enforces 2D contiguous last dimension (`stride(1) == 1`) and `width <= 8192` with `ValueError`, while `qsa_sigmoid_mul_out` and `qsa_masked_sigmoid_mul_out` natively handle strided inner dims, `width > 8192` column tiling, and non-view-flattenable 3D slices (such as `base[:, :, :3]` from `[rows, heads, 4]`) inside `_qsa_sigmoid_mul_kernel`.
 - Runtime row counts and strides are marked `do_not_specialize` on `_qsa_sigmoid_mul_kernel` to avoid Triton JIT recompilation across dynamic batch sizes and strided views.
 - This operator does not replace an upstream Triton kernel. Override-table registration and upstream signature/count tests are **N/A**.
 

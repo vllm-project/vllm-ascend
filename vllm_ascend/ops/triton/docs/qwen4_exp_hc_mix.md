@@ -78,10 +78,9 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
   weights/gamma. Only the ND residual can have a nonzero storage offset,
   aligned to a complete row. Internally blocked NZ activations are cast to
   ND before pointer access.
-- When Dynamo traces an eligible model, `try_hc_combine_mix` emits
-  `vllm::qwen4_exp_ascend_hc_combine_mix`, which checks concrete runtime row
-  counts and layouts and falls back to `combine_final` plus `TextGatedResidual`
-  for smaller or partially padded batches.
+- `try_hc_combine_mix` dispatches directly to the prefill path when the runtime
+  row counts and layouts qualify. Smaller or partially padded batches return
+  `None`, and the caller falls back to `combine_final` plus `TextGatedResidual`.
 
 ## On-Chip Reuse and Memory Traffic
 

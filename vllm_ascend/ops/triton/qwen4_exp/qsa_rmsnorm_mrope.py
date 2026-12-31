@@ -1,6 +1,5 @@
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ops.triton.triton_utils import extract_slice, insert_slice
 
@@ -186,24 +185,3 @@ def triton_qsa_rmsnorm_mrope(
         num_stages=1,
     )
     return output
-
-
-def triton_qsa_rmsnorm_mrope_fake(
-    tensor: torch.Tensor,
-    weight: torch.Tensor,
-    cos_sin: torch.Tensor,
-    eps: float,
-    mrope_section: list[int],
-    rope_dim: int,
-    positions: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty_like(tensor)
-
-
-direct_register_custom_op(
-    op_name="triton_qsa_rmsnorm_mrope",
-    op_func=triton_qsa_rmsnorm_mrope,
-    fake_impl=triton_qsa_rmsnorm_mrope_fake,
-    mutates_args=[],
-    dispatch_key="PrivateUse1",
-)

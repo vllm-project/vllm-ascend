@@ -50,7 +50,7 @@
 - `rope_dim` must be positive, even, and no greater than `head_dim`.
 - An empty token dimension returns an empty output without launching the kernel.
 - Forward inference only; no autograd backward implementation is provided.
-- The custom op provides a fake implementation for compilation and shape propagation. The single-operator tests below validate eager device execution.
+- The function is called directly without custom-op registration; the Python wrapper allocates and returns the output tensor. The single-operator tests below validate device execution and graph replay.
 
 ### Direct-position mode
 
