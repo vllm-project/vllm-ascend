@@ -512,12 +512,11 @@ class SharedUvaBuffer:
 
 
 class NodeUvaBuffer:
-    """Register an owner memfd, then protect this worker's CPU mapping."""
+    """Map an owner memfd read-only, registering chunks first for device lookups."""
 
     def __init__(self, fd, shape, dtype, device):
         import fcntl
 
-        self.lib = _host_library()
         self.tensor = None
         self.ptrs = None
         self._registered_chunks = []
@@ -534,47 +533,9 @@ class NodeUvaBuffer:
             libc = ctypes.CDLL(None, use_errno=True)
             libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
             libc.mprotect.restype = ctypes.c_int
-            addresses = []
-            chunks = cdiv(rows, CHUNK_ROWS)
-            registration_start = monotonic()
-            logger.info("Registering node Engram: %d bytes, %d bytes/row", size, row_bytes)
-            for start in range(0, rows, CHUNK_ROWS):
-                chunk_size = min(CHUNK_ROWS, rows - start) * row_bytes
-                # Keep each CANN registration and its VMA bounded. Registering
-                # a complete ~98 GB code range hides progress on this runtime.
-                mapping = mmap.mmap(
-                    fd,
-                    chunk_size,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                    offset=start * row_bytes,
-                )
-                self._chunk_mappings.append(mapping)
-                _madvise_hugepage(mapping, chunk_size)
-                pointer = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mapping)))
-                rc = self.lib.aclrtHostRegisterV2(pointer, chunk_size, DeviceOperator.host_register_flags())
-                if rc:
-                    raise RuntimeError(f"aclrtHostRegisterV2 failed for node Engram: rc={rc} size={chunk_size}")
-                self._registered_chunks.append(pointer)
-                address = ctypes.c_void_p()
-                rc = self.lib.aclrtHostGetDevicePointer(pointer, ctypes.byref(address), 0)
-                if rc:
-                    raise RuntimeError(f"aclrtHostGetDevicePointer failed for node Engram: rc={rc}")
-                if address.value is None:
-                    raise RuntimeError("aclrtHostGetDevicePointer returned a NULL Engram device address")
-                if libc.mprotect(pointer, chunk_size, mmap.PROT_READ):
-                    raise OSError(ctypes.get_errno(), "Engram chunk mprotect(PROT_READ) failed")
-                addresses.append(address.value)
-                if len(addresses) in (1, chunks) or len(addresses) % NODE_REGISTER_LOG_INTERVAL == 0:
-                    logger.info(
-                        "Node Engram registered %d/%d chunks (%d bytes/row) in %.1fs",
-                        len(addresses),
-                        chunks,
-                        row_bytes,
-                        monotonic() - registration_start,
-                    )
-            self.ptrs = torch.tensor(addresses, dtype=torch.int64, device=device)
-            # Kernels use the registered chunks above. Let frombuffer retain the
+            if device is not None:
+                self._register_chunks(fd, rows, row_bytes, device, libc)
+            # Kernels use separate registered chunks. Let frombuffer retain the
             # separate CPU mapping until the last parameter or state_dict view
             # dies. Explicitly closing it would invalidate surviving aliases.
             self.tensor = torch.frombuffer(
@@ -590,6 +551,49 @@ class NodeUvaBuffer:
             except Exception as cleanup_error:
                 raise HostUvaBufferCleanupError(self, exc, cleanup_error) from cleanup_error
             raise
+
+    def _register_chunks(self, fd, rows, row_bytes, device, libc):
+        self.lib = _host_library()
+        addresses = []
+        chunks = cdiv(rows, CHUNK_ROWS)
+        registration_start = monotonic()
+        logger.info("Registering node Engram: %d bytes, %d bytes/row", rows * row_bytes, row_bytes)
+        for start in range(0, rows, CHUNK_ROWS):
+            chunk_size = min(CHUNK_ROWS, rows - start) * row_bytes
+            # Keep each CANN registration and its VMA bounded. Registering
+            # a complete ~98 GB code range hides progress on this runtime.
+            mapping = mmap.mmap(
+                fd,
+                chunk_size,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                offset=start * row_bytes,
+            )
+            self._chunk_mappings.append(mapping)
+            _madvise_hugepage(mapping, chunk_size)
+            pointer = ctypes.c_void_p(ctypes.addressof(ctypes.c_char.from_buffer(mapping)))
+            rc = self.lib.aclrtHostRegisterV2(pointer, chunk_size, DeviceOperator.host_register_flags())
+            if rc:
+                raise RuntimeError(f"aclrtHostRegisterV2 failed for node Engram: rc={rc} size={chunk_size}")
+            self._registered_chunks.append(pointer)
+            address = ctypes.c_void_p()
+            rc = self.lib.aclrtHostGetDevicePointer(pointer, ctypes.byref(address), 0)
+            if rc:
+                raise RuntimeError(f"aclrtHostGetDevicePointer failed for node Engram: rc={rc}")
+            if address.value is None:
+                raise RuntimeError("aclrtHostGetDevicePointer returned a NULL Engram device address")
+            if libc.mprotect(pointer, chunk_size, mmap.PROT_READ):
+                raise OSError(ctypes.get_errno(), "Engram chunk mprotect(PROT_READ) failed")
+            addresses.append(address.value)
+            if len(addresses) in (1, chunks) or len(addresses) % NODE_REGISTER_LOG_INTERVAL == 0:
+                logger.info(
+                    "Node Engram registered %d/%d chunks (%d bytes/row) in %.1fs",
+                    len(addresses),
+                    chunks,
+                    row_bytes,
+                    monotonic() - registration_start,
+                )
+        self.ptrs = torch.tensor(addresses, dtype=torch.int64, device=device)
 
     def close(self):
         if self._registered_chunks:

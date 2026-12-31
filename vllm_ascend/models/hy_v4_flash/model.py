@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from itertools import chain
 
 import torch
 from torch import nn
@@ -22,7 +23,7 @@ from vllm.models.hy_v4_flash.common.vl_model import HYV4FlashVLProcessingInfo
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM, HYV4FlashModel
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_local_uva_engram
 from vllm_ascend.quantization.methods.w4a4.w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import AscendW4A8MXFPDynamicFusedMoEMethod
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockFusedMoEMethod
@@ -33,7 +34,7 @@ from .attention import AscendHYV4FlashAttention
 from .attention_backend import FlashAttentionBackend
 from .config import group_hy4_packed_cache
 from .dfly_config import DFLY_CHECKPOINT_PREFIX, extra_target_ignored_prefixes
-from .engram import FlashEngram, FlashModelState, FlashNgramHashState
+from .engram import FlashEngram, FlashModelState, FlashNgramHashState, attach_flash_tables
 
 
 def validate_runtime(config):
@@ -218,6 +219,7 @@ class _FlashModelHooks:
 class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
     model_cls = AscendFlashModel
     supports_pp = False
+    filter_unused_checkpoint_weights = False
     hf_to_vllm_mapper = replace(
         HYV4FlashForCausalLM.hf_to_vllm_mapper,
         orig_to_new_stacked={
@@ -231,6 +233,27 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
         validate_runtime(vllm_config)
         HYV4ForCausalLM.__init__(self, vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)
+
+    def init_weight_loading(self, vllm_config):
+        super().init_weight_loading(vllm_config)
+        shared = get_ascend_config().shared_engram
+        if is_local_uva_engram(shared):
+            self._attached_engram = attach_flash_tables(self.model, vllm_config.model_config.model, shared)
+            self._skipped_engram: set[str] = set()
+            self.filter_unused_checkpoint_weights = True
+
+    @property
+    def is_unused_checkpoint_weight(self):
+        # Even a predicate that always returns False triggers a shard scan.
+        return self._skip_attached_engram if self.filter_unused_checkpoint_weights else None
+
+    def _skip_attached_engram(self, name):
+        if name not in self._attached_engram:
+            return False
+        if name in self._skipped_engram:
+            raise ValueError(f"Duplicate Flash checkpoint weight: {name}")
+        self._skipped_engram.add(name)
+        return True
 
     def forward(
         self,
@@ -251,6 +274,10 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
         )
 
     def _target_weights(self, weights):
+        # Feed the actual attached parameters through the upstream shard audit
+        # once per session, even when vision weights split the text stream.
+        if self.filter_unused_checkpoint_weights and not self._seen_weights:
+            weights = chain(((name, self.get_parameter(name)) for name in self._attached_engram.values()), weights)
         ignored = extra_target_ignored_prefixes(self.config)
         undeclared: tuple[str, ...] = ()
         if not ignored and not vllm_version_is("0.36.0"):
@@ -276,6 +303,8 @@ class AscendHYV4FlashForCausalLM(_FlashModelHooks, HYV4FlashForCausalLM):
 
     @contextmanager
     def weight_loading_session(self):
+        if self.filter_unused_checkpoint_weights and not self._weight_loading_depth:
+            self._skipped_engram.clear()
         with super().weight_loading_session():
             yield
         if not self._weight_loading_depth:
@@ -292,6 +321,15 @@ class AscendHYV4FlashVLForConditionalGeneration(_FlashModelHooks, UpstreamFlashV
     """Accept the published VL checkpoint architecture for text-only serving."""
 
     supports_pp = False
+
+    @property
+    def filter_unused_checkpoint_weights(self):
+        return self.language_model.filter_unused_checkpoint_weights
+
+    @property
+    def is_unused_checkpoint_weight(self):
+        return self.language_model.is_unused_checkpoint_weight
+
     hf_to_vllm_mapper = UpstreamFlashVL.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_substr={".compressed_indexer.": ".indexer."}
     )

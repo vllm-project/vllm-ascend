@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Persistent node-local immutable MXFP8 tables.
+"""Persistent node-local immutable Engram tables.
 
 The owner CLI does not import the model or initialize the NPU.
 Consumers receive size-sealed memfds, register and then protect their mappings.
@@ -25,6 +25,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from functools import cache
+from math import prod
 from pathlib import Path
 from typing import NamedTuple
 
@@ -144,17 +145,12 @@ def _source_stat(stat):
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
-def checkpoint_layout(model_path):
+def checkpoint_layout(model_path, tensor_parallel_size=1):
     """Read only checkpoint headers and fingerprint the selected table sources."""
     root = Path(model_path).resolve()
     config_bytes = (root / "config.json").read_bytes()
     config = json.loads(config_bytes)
     text = config.get("text_config", config)
-    layers = text["engram_layer_ids"]
-    rows = text["engram_num_embeddings"]
-    width = text["engram_head_dim"]
-    if len(layers) != len(rows) or width % 32:
-        raise ValueError("Invalid Engram model layout")
 
     # Share headers between codes and scales, never across the owner's pre/post-load checks.
     @cache
@@ -167,6 +163,46 @@ def checkpoint_layout(model_path):
                 raise ValueError("Safetensors header is too large")
             return json.loads(source.read(size)), 8 + size, os.fstat(source.fileno())
 
+    def read_part(index, name):
+        shard = (root / index[name]).resolve()
+        header, data_start, stat = shard_header(shard)
+        entry = header[name]
+        start, end = entry["data_offsets"]
+        dtype, shape = entry["dtype"], entry["shape"]
+        itemsize = {"BF16": 2, "F32": 4, "F8_E4M3": 1, "F8_E4M3FN": 1, "F8_E8M0": 1, "I8": 1}.get(dtype)
+        if itemsize is None or start < 0 or end - start != prod(shape) * itemsize or data_start + end > stat.st_size:
+            raise ValueError(f"Invalid Engram tensor header: {name}")
+        return {
+            "name": name,
+            "shape": shape,
+            "dtype": dtype,
+            "shard": str(shard),
+            "offset": data_start + start,
+            "size": end - start,
+            "source_stat": _source_stat(stat),
+        }
+
+    if "engram_layer_head_vocab_sizes" in text:
+        from vllm_ascend.models.hy_v4_flash.node_tables import flash_tables
+
+        tables = flash_tables(root, text, tensor_parallel_size, read_part)
+    else:
+        tables = _mxfp8_tables(root, text, tensor_parallel_size, read_part)
+    identity = {"config_sha256": hashlib.sha256(config_bytes).hexdigest(), "tables": tables}
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return {
+        "fingerprint": fingerprint,
+        "tables": tables,
+        "allocation_bytes": sum(p["size"] for t in tables.values() for p in t.values()),
+    }
+
+
+def _mxfp8_tables(root, text, tensor_parallel_size, read_part):
+    layers = text["engram_layer_ids"]
+    rows = text["engram_num_embeddings"]
+    width = text["engram_head_dim"]
+    if tensor_parallel_size != 1 or len(layers) != len(rows) or width % 32:
+        raise ValueError("Invalid MXFP8 Engram model layout (requires TP1)")
     indices: dict[str, dict[str, str]] = {}
     tables = {}
     for layer, row_count in zip(layers, rows):
@@ -177,37 +213,12 @@ def checkpoint_layout(model_path):
             ("codes", key, [row_count, width], ("F8_E4M3", "F8_E4M3FN")),
             ("scales", key.removesuffix(".weight") + ".scale", [row_count, width // 32], ("F8_E8M0",)),
         ):
-            shard = (root / index[name]).resolve()
-            header, data_start, stat = shard_header(shard)
-            entry = header[name]
-            start, end = entry["data_offsets"]
-            size = row_count * shape[1]
-            offset = data_start + start
-            if (
-                entry["shape"] != shape
-                or entry["dtype"] not in dtypes
-                or end - start != size
-                or start < 0
-                or offset + size > stat.st_size
-            ):
+            part = read_part(index, name)
+            if part["shape"] != shape or part["dtype"] not in dtypes:
                 raise ValueError(f"Unsupported MXFP8/E8M0 table header: {name}")
-            parts[kind] = {
-                "name": name,
-                "shape": shape,
-                "dtype": entry["dtype"],
-                "shard": str(shard),
-                "offset": offset,
-                "size": size,
-                "source_stat": _source_stat(stat),
-            }
+            parts[kind] = part
         tables[key] = parts
-    identity = {"config_sha256": hashlib.sha256(config_bytes).hexdigest(), "tables": tables}
-    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    return {
-        "fingerprint": fingerprint,
-        "tables": tables,
-        "allocation_bytes": sum(p["size"] for t in tables.values() for p in t.values()),
-    }
+    return tables
 
 
 def _remaining(deadline: float) -> float:
@@ -283,7 +294,9 @@ class _Lease(NamedTuple):
 class NodeTableLease:
     """A control lease kept until device synchronization and unregister finish."""
 
-    def __init__(self, endpoint, generation, fingerprint, key, timeout=ATTACH_TIMEOUT, *, rpc_timeout=RPC_TIMEOUT):
+    def __init__(
+        self, endpoint, generation, fingerprint, key, timeout=ATTACH_TIMEOUT, *, rpc_timeout=RPC_TIMEOUT, expected_fds=2
+    ):
         deadline = time.monotonic() + timeout
         message = dict(op="attach", version=PROTOCOL_VERSION, generation=generation, fingerprint=fingerprint, key=key)
         self._rpc_timeout = rpc_timeout
@@ -327,7 +340,7 @@ class NodeTableLease:
                         self.fds.extend(handles)
                 # Record all received FDs before a late reply can trigger rollback.
                 _remaining(attempt_deadline)
-                if received != b"F" or flags & socket.MSG_CTRUNC or len(self.fds) != 2:
+                if received != b"F" or flags & socket.MSG_CTRUNC or len(self.fds) != expected_fds:
                     raise RuntimeError("Invalid Engram FD response")
                 return
             except BaseException as exc:
@@ -468,11 +481,12 @@ def _listen(endpoint: Path):
 class NodeTableOwner:
     """Own immutable backing across independent engine lifetimes."""
 
-    def __init__(self, endpoint, generation, model_path):
+    def __init__(self, endpoint, generation, model_path, tensor_parallel_size=1):
         self.endpoint = endpoint
         self.generation = generation
         self.model_path = model_path
-        self.layout = checkpoint_layout(model_path)
+        self.tensor_parallel_size = tensor_parallel_size
+        self.layout = checkpoint_layout(model_path, tensor_parallel_size)
         self.state = "loading"
         self.error: str | None = None
         self.handles: dict[str, list[int]] = {}
@@ -493,10 +507,10 @@ class NodeTableOwner:
             for key, parts in self.layout["tables"].items():
                 handles: list[int] = []
                 loaded[key] = handles
-                for kind in ("codes", "scales"):
-                    handles.append(_load_sealed_memfd(parts[kind]))
+                for part in parts.values():
+                    handles.append(_load_sealed_memfd(part))
                 print(f"Loaded {key}: {sum(p['size'] for p in parts.values())} bytes", flush=True)
-            if checkpoint_layout(self.model_path) != self.layout:
+            if checkpoint_layout(self.model_path, self.tensor_parallel_size) != self.layout:
                 raise ValueError("Checkpoint changed while loading")
             with self.lock:
                 if self.state == "loading":
@@ -620,7 +634,7 @@ class NodeTableOwner:
             connection.close()
 
     @classmethod
-    def serve(cls, endpoint: str, model_path: str) -> None:
+    def serve(cls, endpoint: str, model_path: str, tensor_parallel_size: int = 1) -> None:
         import fcntl
 
         directory = Path(endpoint).parent
@@ -638,7 +652,7 @@ class NodeTableOwner:
             try:
                 if os.path.lexists(endpoint + ".ready"):
                     raise FileExistsError("Engram deployment already published. Use a fresh socket path")
-                owner = cls(endpoint, uuid.uuid4().hex, model_path)
+                owner = cls(endpoint, uuid.uuid4().hex, model_path, tensor_parallel_size)
                 owner._serve()
             except Exception as exc:
                 owner_lock.write(str(exc).encode())
@@ -684,6 +698,7 @@ def run_cli(argv=None):
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--generation")
     parser.add_argument("--model")
+    parser.add_argument("--tensor-parallel-size", type=int, default=1, help="Fixed worker TP size for this checkpoint")
     parser.add_argument(
         "--wait-timeout",
         type=int,
@@ -692,6 +707,8 @@ def run_cli(argv=None):
     )
     args = parser.parse_args(argv)
     validate_endpoint(args.endpoint)
+    if args.tensor_parallel_size < 1 or (args.tensor_parallel_size != 1 and not args.model):
+        parser.error("--tensor-parallel-size must be positive and requires --model")
     if args.wait_timeout is not None and (args.operation != "wait" or args.wait_timeout <= 0):
         parser.error("--wait-timeout requires the wait operation and a positive number of seconds")
     if args.generation == "" or args.model == "":
@@ -701,12 +718,12 @@ def run_cli(argv=None):
             parser.error("serve requires --model")
         if args.generation is not None:
             parser.error("the local owner generates its own generation")
-        NodeTableOwner.serve(args.endpoint, args.model)
+        NodeTableOwner.serve(args.endpoint, args.model, args.tensor_parallel_size)
         return
     wait = args.operation == "wait"
     wait_timeout = args.wait_timeout or OWNER_READY_TIMEOUT
     deadline = time.monotonic() + wait_timeout
-    fingerprint = checkpoint_layout(args.model)["fingerprint"] if args.model else None
+    fingerprint = checkpoint_layout(args.model, args.tensor_parallel_size)["fingerprint"] if args.model else None
     message = {"op": "status"}
     if args.operation == "drain":
         record = _read_ready(args.endpoint)

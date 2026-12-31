@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -193,9 +194,15 @@ def test_waiters_see_startup_failure_after_owner_exits(checkpoint, monkeypatch):
 
 @pytest.fixture
 def ready_owner(checkpoint, capsys):
+    with running_owner(checkpoint, capsys) as running:
+        yield running
+
+
+@contextmanager
+def running_owner(checkpoint, capsys, *options):
     endpoint = str(checkpoint / "owner.sock")
     with subprocess.Popen(
-        [*CLI, "--model", str(checkpoint), "--endpoint", endpoint],
+        [*CLI, "--model", str(checkpoint), "--endpoint", endpoint, *options],
         stdout=subprocess.DEVNULL,
     ) as owner:
         try:
@@ -204,6 +211,67 @@ def ready_owner(checkpoint, capsys):
         finally:
             if owner.poll() is None:
                 owner.kill()
+
+
+@linux_only
+def test_hy4_workers_reattach_after_every_process_exits(tmp_path, capsys):
+    import torch
+    from safetensors.torch import save_file
+
+    name = "model.layers.0.engram_layer.multi_head_embedding.embedding"
+    config = dict(
+        engram_layer_ids=[1],
+        engram_n_embed_per_ngram=4,
+        engram_n_head_per_ngram=2,
+        engram_layer_head_vocab_sizes={"1": [[3, 5], [7, 11]]},
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    shard = "model.safetensors"
+    weights = torch.arange(52, dtype=torch.bfloat16).view(26, 2)
+    save_file({name + ".weight": weights}, tmp_path / shard)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {name + ".weight": shard}}))
+    endpoint = str(tmp_path / "owner.sock")
+    worker = """
+import os, sys
+from vllm_ascend.engram_node_shared import NodeTableLease
+lease = NodeTableLease(*sys.argv[1:5], expected_fds=1, timeout=5)
+try:
+    fd, = lease.fds
+    assert os.fstat(fd).st_ino == int(sys.argv[5])
+    assert os.pread(fd, os.fstat(fd).st_size, 0) == bytes.fromhex(sys.argv[6])
+finally:
+    lease.release()
+"""
+    with running_owner(tmp_path, capsys, "--tensor-parallel-size", "2") as (owner, ready):
+
+        def launch(rank):
+            key = f"{name}:tp{rank}"
+            (inode,) = ready["backing_inodes"][key]
+            rows = weights[:15] if rank == 0 else weights[15:]
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    worker,
+                    endpoint,
+                    ready["generation"],
+                    ready["fingerprint"],
+                    key,
+                    str(inode),
+                    rows.view(torch.uint8).numpy().tobytes().hex(),
+                ],
+                check=True,
+                timeout=PROCESS_TIMEOUT,
+            )
+
+        for _ in range(2):
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(launch, range(2)))
+            status = shared.request(endpoint, {"op": "status"})
+            assert status == ready
+            assert status["active_leases"] == status["stale_leases"] == 0
+        run_cli("drain", "--endpoint", endpoint, "--model", str(tmp_path), "--tensor-parallel-size", "2")
+        assert owner.wait(timeout=PROCESS_TIMEOUT) == 0
 
 
 def test_attach_deadline_covers_fragments_and_retries(tmp_path, clock):

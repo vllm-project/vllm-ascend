@@ -7,7 +7,8 @@ the existing NPU gather/dequantization kernel; only selected BF16 results are
 materialized in HBM. This does not remove model collectives or KV transfer.
 
 On A5, use a Unix socket for [node-local MXFP8 sharing](#node-local-mxfp8-sharing-on-a5)
-or a `host:port` endpoint for [HIXL](shared_engram_rdma.md), even on the same host.
+or [HY4 Flash restart reuse](#hy4-flash-restart-reuse-on-a5).
+A `host:port` endpoint selects [HIXL](shared_engram_rdma.md), even on the same host.
 
 The default remains unchanged. Without an explicit shared pool, existing
 HBM and host-offload paths retain their normal behavior.
@@ -294,3 +295,45 @@ Use `status` in place of `drain` to inspect leases. After a worker crash,
 the owner needs a Linux pidfd to confirm exit and reclaim the lease.
 On kernels without `SO_PEERPIDFD`, the owner must see the worker PIDs.
 A stale lease without a pidfd blocks graceful drain.
+
+## HY4 Flash restart reuse on A5
+
+The same CPU-only owner can retain HY4 Flash tables after every worker
+exits. It splits each table at complete hash heads and stores each TP
+shard separately. The supported layouts are BF16, FP8 with BF16 row scales
+and INT8 with FP32 group scales. Each worker loads the original token map
+to build its own hash state and registers only the mappings used for UVA.
+
+Use one host, DP=PP=PCP=1, CPU offload and single-threaded lazy loading
+from an indexed safetensors checkpoint. Disable DP shared memory, speculative
+decoding and sleep mode. Use the same UID, paths and host memory budget as
+for [the node-local owner](#node-local-mxfp8-sharing-on-a5).
+
+Set `--tensor-parallel-size` to the engine TP size on the owner (default
+`1`, at most the number of hash heads). This example starts one TP4 owner.
+
+```bash
+mkdir -m 700 /run/engram/hy4
+python -m vllm_ascend.shared_engram --backend a5 --tensor-parallel-size 4 \
+    --model /path/to/hy4 --endpoint /run/engram/hy4/owner.sock
+```
+
+From another shell, wait for the owner before launching the engine.
+Merge the options below into the existing HY4 Flash launch command.
+
+```bash
+python -m vllm_ascend.shared_engram --backend a5 wait --tensor-parallel-size 4 \
+    --model /path/to/hy4 --endpoint /run/engram/hy4/owner.sock
+
+vllm serve /path/to/hy4 --tensor-parallel-size 4 --shutdown-timeout 120 \
+    --additional-config '{"engram_config":{"cpu_offload":true,"dp_shared_memory":false,"standalone_pool":{"endpoints":["/run/engram/hy4/owner.sock"]}}}'
+```
+
+All ranks must attach to the same generation. A mismatched checkpoint or
+TP layout fails startup. Use `status` in place of `wait` after a clean
+shutdown. Check that the owner
+is `ready`, both `active_leases` and `stale_leases` are zero, and `generation`
+and `backing_inodes` are unchanged. Restart the engine with the same socket.
+Use `drain` after the last shutdown. Changing checkpoints or TP size requires
+a new owner in a fresh directory. Omit `standalone_pool` to use the original
+HY4 loading path.

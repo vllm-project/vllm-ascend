@@ -1094,13 +1094,16 @@ class AscendConfig:
         engram_config = getattr(vc, "engram_config", None)
         if is_local_uva_engram(shared_config):
             if not is_950():
-                raise ValueError("Node-shared MXFP8 Engram requires Ascend A5")
-            if not has_deepseek_v41_engram(vc):
-                raise ValueError("Local Engram requires a DeepSeek V4.1 model with Engram layers")
-            if engram_config is None or not engram_config.cpu_offload or not engram_config.dp_shared_memory:
-                raise ValueError("Node-shared Engram requires cpu_offload=true and dp_shared_memory=true")
-            if vc.parallel_config.tensor_parallel_size != 1 or vc.parallel_config.pipeline_parallel_size != 1:
-                raise ValueError("Node-shared Engram currently supports TP1/PP1 full tables")
+                raise ValueError("Node-shared Engram requires Ascend A5")
+            if has_deepseek_v41_engram(vc):
+                if engram_config is None or not engram_config.cpu_offload or not engram_config.dp_shared_memory:
+                    raise ValueError("Node-shared Engram requires cpu_offload=true and dp_shared_memory=true")
+                if vc.parallel_config.tensor_parallel_size != 1 or vc.parallel_config.pipeline_parallel_size != 1:
+                    raise ValueError("Node-shared MXFP8 Engram requires TP1/PP1 full tables")
+            else:
+                from vllm_ascend.models.hy_v4_flash.node_tables import validate_flash_owner
+
+                validate_flash_owner(vc)
             if vc.model_config.enable_sleep_mode:
                 raise ValueError("Node-shared Engram does not support sleep mode")
             loader_options = vc.load_config.model_loader_extra_config

@@ -430,9 +430,15 @@ def test_unified_engram_rejects_multiple_pools(pools):
 
 
 @pytest.mark.parametrize(
-    "loader_options, error", [(None, "model_loader_extra_config"), ({"enable_multithread_load": True}, "lazy")]
+    "architecture, dp, loader_options, error",
+    [
+        ("DeepseekV41ForCausalLM", 1, None, "model_loader_extra_config"),
+        ("DeepseekV41ForCausalLM", 1, {"enable_multithread_load": True}, "lazy"),
+        ("HYV4FlashForCausalLM", 1, {"enable_multithread_load": True}, "lazy"),
+        ("HYV4FlashVLForConditionalGeneration", 2, {}, "DP=PP=PCP=1"),
+    ],
 )
-def test_local_owner_rejects_unsafe_loader(monkeypatch, loader_options, error):
+def test_local_owner_rejects_unsupported_config(monkeypatch, architecture, dp, loader_options, error):
     monkeypatch.setattr(
         "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
@@ -446,12 +452,14 @@ def test_local_owner_rejects_unsafe_loader(monkeypatch, loader_options, error):
         shutdown_timeout=120,
         speculative_config=None,
         model_config=SimpleNamespace(
-            architecture="DeepseekV41ForCausalLM",
+            architecture=architecture,
             hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
             enable_sleep_mode=False,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
-        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=True),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=dp, prefill_context_parallel_size=1
+        ),
+        engram_config=SimpleNamespace(cpu_offload=True, dp_shared_memory=architecture == "DeepseekV41ForCausalLM"),
         load_config=SimpleNamespace(
             load_format="auto", safetensors_load_strategy=None, model_loader_extra_config=loader_options
         ),

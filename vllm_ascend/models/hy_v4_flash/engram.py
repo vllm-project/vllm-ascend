@@ -18,6 +18,7 @@ from vllm.distributed import (
     get_dp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.parallel_state import in_the_same_node_as
@@ -30,7 +31,16 @@ from vllm.models.hy_v4_flash.common.engram import head_range
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer, SharedUvaBuffer
+from vllm_ascend.engram_node_shared import NodeTableLease, checkpoint_layout, resolve_node_table
+from vllm_ascend.models.deepseek_v41.engram.npu import (
+    CHUNK_ROWS,
+    HostUvaBuffer,
+    HostUvaBufferCleanupError,
+    NodeUvaBuffer,
+    SharedUvaBuffer,
+)
+from vllm_ascend.models.deepseek_v41.engram.shared_pool import rollback_shared_tables
+from vllm_ascend.models.host_offload import register_host_offload_owner
 from vllm_ascend.ops.triton.hy_v4_flash import engram_lookup as engram_lookup_ops
 from vllm_ascend.ops.triton.hy_v4_flash.attention_geometry import INDEX_DIM
 from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
@@ -41,6 +51,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
+from .node_tables import embedding_name
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -125,6 +136,12 @@ class ReadOnlyHostUvaBuffer(_ReadOnlyRegistration, HostUvaBuffer):
 
 class ReadOnlySharedUvaBuffer(_ReadOnlyRegistration, SharedUvaBuffer):
     """HY4 read-only registration with the inherited shared-buffer lifetime."""
+
+    lib: Any
+
+
+class ReadOnlyNodeUvaBuffer(_ReadOnlyRegistration, NodeUvaBuffer):
+    """Use the same HY4 registration flags for owner-backed chunks."""
 
     lib: Any
 
@@ -520,7 +537,46 @@ class PageableEngramBuffer:
             self.shm = None
 
 
+def attach_flash_tables(model, model_path, shared):
+    """Acquire every local shard before the lazy loader skips any weight."""
+    group = get_tp_group()
+    if group.world_size > 1 and not all(in_the_same_node_as(group.cpu_group)):
+        raise ValueError("HY4 local Engram requires all TP ranks on one host")
+    attached = {}
+    identity = None
+    try:
+        try:
+            layout = checkpoint_layout(model_path, group.world_size)
+            tables = layout["tables"]
+            if len(tables) != len(model.local_engram_layer_ids) * group.world_size:
+                raise ValueError("HY4 Engram checkpoint layers do not match the model")
+            owner = resolve_node_table(shared.endpoints[0], layout["fingerprint"], rpc_timeout=shared.timeout_seconds)
+            for layer_id in model.local_engram_layer_ids:
+                prefix = embedding_name(layer_id)
+                key = f"{prefix}:tp{group.rank_in_group}"
+                parts = tables[key]
+                embedding = model.layers[layer_id - 1].engram_layer.multi_head_embedding
+                embedding.attach_node_table(owner, key, parts)
+                for leaf, part in parts.items():
+                    attached[part["name"]] = f"{prefix}.{leaf}"
+            identity = (owner["generation"], owner["fingerprint"])
+        finally:
+            # A failed rank must still participate. A missing process is bounded
+            # by the TP CPU group's distributed timeout.
+            if group.world_size > 1:
+                peers = [None] * group.world_size
+                dist.all_gather_object(peers, identity, group=group.cpu_group)
+                if identity is not None and any(peer != identity for peer in peers):
+                    raise RuntimeError("HY4 Engram TP ranks failed to attach to the same generation")
+    except BaseException:
+        rollback_shared_tables(model)
+        raise
+    return attached
+
+
 class FlashEmbedding(nn.Module):
+    _node_lease: NodeTableLease | None = None
+
     def __init__(
         self, sizes, dim, dtype, cpu_offload, dp_shared_memory=False, *, map_host_weight=False, map_decode_bf16=False
     ):
@@ -573,13 +629,17 @@ class FlashEmbedding(nn.Module):
             if parameter is not None:
                 set_weight_attrs(parameter, {"weight_loader": self._load_shard})
 
-    def _allocate_storage(self, shape, dtype, leaf):
-        buffer: Any
+    def _mapping_options(self, dtype, leaf):
         map_int8 = (self.map_host_weight or self.map_decode_bf16) and (
             (leaf == "weight" and dtype == torch.int8) or leaf == "scale"
         )
         read_only = map_int8 or (self.map_decode_bf16 and leaf == "weight" and dtype == torch.bfloat16)
         map_prefill_weight = self.map_host_weight and dtype != torch.int8 and leaf != "scale"
+        return read_only, map_prefill_weight
+
+    def _allocate_storage(self, shape, dtype, leaf):
+        buffer: Any
+        read_only, map_prefill_weight = self._mapping_options(dtype, leaf)
         map_weight = map_prefill_weight or read_only
         if self._shared_group is not None and shape[0]:
             if not map_weight:
@@ -634,6 +694,38 @@ class FlashEmbedding(nn.Module):
             }
         return torch.empty(shape, dtype=dtype, **storage)
 
+    def attach_node_table(self, owner, key, parts):
+        weight = parts["weight"]
+        if weight["row_start"] != self.vocab_start or weight["shape"] != [self.vocab_end - self.vocab_start, self.dim]:
+            raise ValueError(f"HY4 Engram TP slice mismatch: {key}")
+        self._tracked_host_owner = register_host_offload_owner(self)
+        self._node_lease = lease = NodeTableLease(key=key, expected_fds=len(parts), **owner)
+        if lease.metadata["parts"] != parts:
+            raise ValueError(f"HY4 Engram owner layout mismatch: {key}")
+        self.fp8 = "weight_scale_inv" in parts
+        self.int8 = "scale" in parts
+        if self.int8:
+            self.scale_group = self.dim // parts["scale"]["shape"][1]
+        for (leaf, part), fd in zip(parts.items(), lease.fds, strict=True):
+            dtype = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8}.get(part["dtype"], torch.uint8)
+            read_only, prefill = self._mapping_options(dtype, leaf)
+            device = torch.device("npu", torch.npu.current_device()) if read_only or prefill else None
+            cls = ReadOnlyNodeUvaBuffer if read_only else NodeUvaBuffer
+            try:
+                buffer = cls(fd, part["shape"], dtype, device)
+            except HostUvaBufferCleanupError as exc:
+                self._host_buffers[leaf] = exc.host_buffer
+                raise
+            self._host_buffers[leaf] = buffer
+            parameter = nn.Parameter(buffer.tensor, requires_grad=False)
+            set_weight_attrs(parameter, {"weight_loader": self._load_shard})
+            setattr(self.embedding, leaf, parameter)
+            if buffer.ptrs is not None:
+                self.register_buffer(f"_host_{leaf}_ptrs", buffer.ptrs, persistent=False)
+        logger.info(
+            "HY4 Engram attached: key=%s generation=%s inodes=%s", key, owner["generation"], lease.metadata["inodes"]
+        )
+
     def _copy_shared_weight(self, parameter, shard):
         group = self._shared_group
         if group is None:
@@ -656,11 +748,15 @@ class FlashEmbedding(nn.Module):
         for leaf, buffer in tuple(self._host_buffers.items()):
             buffer.close()
             parameter = getattr(self.embedding, leaf)
-            parameter.data = torch.empty(0, dtype=parameter.dtype, device="cpu")
+            if parameter is not None:
+                parameter.data = torch.empty(0, dtype=parameter.dtype, device="cpu")
             name = f"_host_{leaf}_ptrs"
             if name in self._buffers:
                 delattr(self, name)
             del self._host_buffers[leaf]
+        if self._node_lease is not None:
+            self._node_lease.release()
+            self._node_lease = None
 
     def load_weight(self, leaf, value):
         if leaf == "weight_scale_inv" and self.embedding.weight_scale_inv is None:
@@ -680,6 +776,10 @@ class FlashEmbedding(nn.Module):
         self._load_shard(getattr(self.embedding, leaf), value)
 
     def _load_shard(self, parameter, value):
+        if self._node_lease is not None:
+            if value is not parameter:
+                raise ValueError("Cannot overwrite an attached HY4 Engram shard")
+            return
         is_weight = parameter is self.embedding.weight
         is_scale = parameter is getattr(self.embedding, "scale", None)
         expected: tuple[int, ...]
@@ -1500,6 +1600,8 @@ class FlashModelState(AscendModelState):
                 len(embeddings) == NUM_LAYERS
                 and all(
                     not getattr(e, "int8", False)
+                    # The fused kernel dereferences only the first address.
+                    and not isinstance(e._host_buffers["weight"], NodeUvaBuffer)
                     and e.tp_size == 1
                     and e.head_start == e.vocab_start == 0
                     and e.head_end == hashes.shape[2]
