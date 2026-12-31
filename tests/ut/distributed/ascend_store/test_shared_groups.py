@@ -3,7 +3,6 @@
 """Worker ownership survives the scheduler's representative-only cache config."""
 
 from copy import deepcopy
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -94,22 +93,31 @@ def test_unavailable_worker_is_not_a_cache_miss(tmp_path, monkeypatch):
 def test_worker_ownership_survives_scheduler_projection(draft_first):
     import torch
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import target_group_specs
+    from vllm_ascend.core.kv_cache_interface import with_draft_layers
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
+        shared_draft_names,
+        target_group_specs,
+    )
 
-    target = FullAttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    draft = replace(target, is_draft=True)
-    specs = {"draft": draft, "target": target} if draft_first else {"target": target, "draft": draft}
-    group = KVCacheGroup(specs, FullAttentionManager.config(), 4)
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    names = ("draft", "target") if draft_first else ("target", "draft")
+    group = with_draft_layers(
+        KVCacheGroup.from_layers(dict.fromkeys(names, FullAttentionManager.layer_config(spec))),
+        ("draft",),
+    )
     worker_config = SimpleNamespace(num_blocks=3, hisparse_host_num_blocks=0, kv_cache_groups=[group])
-    scheduler_config = SimpleNamespace(kv_cache_groups=worker_config.kv_cache_groups, kv_cache_tensors=[])
-    assert list(target_group_specs(group)) == ["target"]
+    projected_group = group.for_layers(names)
+    scheduler_config = SimpleNamespace(kv_cache_groups=[projected_group], kv_cache_tensors=[])
+    worker_drafts = shared_draft_names(worker_config)
+    assert worker_drafts == {"draft"}
+    assert list(target_group_specs(group, worker_drafts)) == ["target"]
 
-    projected = list(target_group_specs(scheduler_config.kv_cache_groups[0]))
-    assert projected == ["target"]
-    assert list(target_group_specs(group)) == ["target"]  # original remains intact
+    scheduler_drafts = shared_draft_names(scheduler_config)
+    assert scheduler_drafts == {"draft"}
+    assert list(target_group_specs(projected_group, scheduler_drafts)) == ["target"]
+    assert list(target_group_specs(group, worker_drafts)) == ["target"]  # original remains intact
 
 
 def test_draft_ownership_survives_loss_of_spec_tags():

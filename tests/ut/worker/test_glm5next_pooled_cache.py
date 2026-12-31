@@ -9,13 +9,12 @@ import pytest
 import torch
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
@@ -260,7 +259,7 @@ def test_native_hisparse_binds_split_bf16_dspark_views_without_kpool():
     from vllm_ascend.core.kv_cache_config_builder import _DSparkKVCacheGroup
     from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
 
-    draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     indexer = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -375,7 +374,7 @@ def test_native_hisparse_preserves_core_expansion_with_dspark():
         dtype=torch.float8_e4m3fn,
         cache_role=SparseCacheRole.SPARSE,
     )
-    draft = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    draft = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     layers = {
         MAIN: FullAttentionManager.layer_config(main),
         INDEXER: FullAttentionManager.layer_config(indexer),
@@ -476,7 +475,7 @@ def test_glm53_hisparse_dspark_chooses_draft_groups(
         for i in range(78)
     }
     layers.update({f"indexer.{i}": FullAttentionManager.layer_config(indexer) for i in sorted(leaders)})
-    spec = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     draft = replace(DFlashSlidingWindowManager.layer_config(spec, sliding_window=2048), is_draft=True)
     draft_names = [f"draft.{i}" for i in range(3)]
     layers.update(dict.fromkeys(draft_names, draft))
@@ -576,7 +575,7 @@ def test_hisparse_dspark_evaluates_total_request_cost(target_head_sizes, baselin
     config.kv_transfer_config = SimpleNamespace(kv_connector="HiSparseConnector")
     config.cache_config.kv_cache_layout = "BLHNC"
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLHNC
-    spec = SlidingWindowSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=64, dtype=torch.bfloat16)
     draft = replace(DFlashSlidingWindowManager.layer_config(spec, sliding_window=2048), is_draft=True)
     draft_layers = {f"draft.{i}": draft for i in range(3)}
     indexer_spec = AscendSFAIndexerCacheSpec(

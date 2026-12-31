@@ -9,7 +9,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm.v1.worker.utils import AttentionGroup
 
 import vllm_ascend.attention.context_parallel.sfa_cp as cp
@@ -24,6 +25,7 @@ from vllm_ascend.worker.v2.attn_utils import create_kv_cache_runtime_views
 
 def _config(block_size, dcp_size):
     return SimpleNamespace(
+        max_in_flight_tokens=2 * block_size + 1,
         cache_config=SimpleNamespace(block_size=block_size),
         model_config=SimpleNamespace(
             max_model_len=2 * block_size + 1,
@@ -32,6 +34,7 @@ def _config(block_size, dcp_size):
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            max_dcp_size=dcp_size,
             prefill_context_parallel_size=1,
             pcp_shard_decode_requests=False,
             cp_kv_cache_interleave_size=block_size,
@@ -86,10 +89,12 @@ def test_kpool_dcp_cache_pages_store_only_rank_local_history(dcp_size, block_siz
     spec = _spec(block_size, pool)
     assert spec.dcp_sharded
     assert spec.page_size_bytes == block_size // pool * 128 * 2
-    assert AscendIndexerKPoolSpec.merge([spec, spec]) == spec
+    layer_config = FullAttentionManager.layer_config(spec)
+    group = KVCacheGroup.from_layers({"indexer": layer_config})
     config = _config(block_size, dcp_size)
     num_pages = math.ceil(config.model_config.max_model_len / (block_size * dcp_size))
-    assert spec.max_memory_usage_bytes(config) == num_pages * spec.page_size_bytes
+    assert group.max_num_blocks_per_req(config, config.model_config.max_model_len) == num_pages
+    assert layer_config.max_memory_usage_bytes(config) == num_pages * spec.page_size_bytes
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.uint8)
     kv_config = KVCacheConfig(
         num_blocks=3,

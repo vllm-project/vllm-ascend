@@ -11,13 +11,12 @@ import pytest
 import torch
 import vllm.v1.kv_cache_interface as kvi
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_int8_gqa import qfa_int8_cache_spec
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMiniMaxM3Int8CacheSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
@@ -29,7 +28,7 @@ from vllm_ascend.models.qwen4_exp.c8_formats import QSAInt8C8Spec, QSAMXFP8Spec
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
+from .helpers import make_full_spec, make_group, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
 
 def test_transfer_max_workers() -> None:
@@ -73,7 +72,7 @@ def test_kvpp_publishes_owned_layers_and_mtp(monkeypatch, pcp_rank, tp_rank, tar
             )
             for name, cache in caches.items()
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec, layer_names=names)],
     )
     worker.engine_id, worker.te_rpc_port = "producer", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
@@ -93,13 +92,15 @@ def test_kvpp_publishes_owned_layers_and_mtp(monkeypatch, pcp_rank, tp_rank, tar
 def test_build_spec_mappings_expands_uniform_group_by_layer_spec() -> None:
     full = make_full_spec()
     sliding = make_sliding_spec()
-    uniform = UniformTypeKVCacheSpecs(
-        block_size=16,
-        kv_cache_specs={"layer.0": full, "layer.1": sliding},
-    )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.kv_cache_config = MagicMock(
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0", "layer.1"], kv_cache_spec=uniform)]
+        kv_cache_groups=[
+            KVCacheGroup(
+                kv_cache_specs={"layer.0": full, "layer.1": sliding},
+                manager_config=FullAttentionManager.config(),
+                block_size=16,
+            )
+        ]
     )
 
     worker._build_kv_cache_spec_mappings()
@@ -130,14 +131,9 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
     specs = {"main": main, "index": index}
     caches = {"main": [main_cache, torch.empty_like(main_cache)], "index": [index_cache]}
     groups = (
-        [
-            KVCacheGroupSpec(
-                layer_names=list(specs),
-                kv_cache_spec=UniformTypeKVCacheSpecs(block_size=logical_span, kv_cache_specs=specs),
-            )
-        ]
+        [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()})]
         if shared_group
-        else [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+        else [make_group(spec, layer_names=[name]) for name, spec in specs.items()]
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=128))
@@ -180,8 +176,16 @@ def test_indexer_transfer_metadata_keeps_scheduler_spec(monkeypatch, tp, enabled
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
-@pytest.mark.parametrize("spec_factory", [make_full_spec, make_sliding_spec])
-def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monkeypatch, layout, spec_factory) -> None:
+@pytest.mark.parametrize(
+    ("spec_factory", "policy"),
+    [
+        (make_full_spec, FullAttentionManager.config()),
+        (make_sliding_spec, SlidingWindowManager.config(sliding_window=64)),
+    ],
+)
+def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(
+    monkeypatch, layout, spec_factory, policy
+) -> None:
     spec = spec_factory()
     shape = (4, 1, 16, 8) if layout == "HND" else (4, 16, 1, 8)
     k_cache = torch.empty(shape, dtype=torch.float16)
@@ -196,7 +200,7 @@ def test_register_kv_caches_uses_config_order_and_publishes_tensor_metadata(monk
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec, policy)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -293,7 +297,7 @@ def test_register_int8_component_layouts(monkeypatch, qsa, layout, heads):
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(["attention"], spec)],
+        kv_cache_groups=[make_group(spec, layer_names=["attention"])],
     )
     monkeypatch.setattr(base_worker, "global_te", MagicMock())
     worker.register_kv_caches({"attention": caches})
@@ -333,7 +337,7 @@ def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
                 size=slab.nbytes, layers=["layer.0"], layer_stride=slab.nbytes, block_stride=slab.nbytes
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec)],
     )
     monkeypatch.setattr(base_worker, "global_te", MagicMock())
 
@@ -346,8 +350,7 @@ def test_register_qsa_mxfp8_two_head_hnd_v_scale(monkeypatch) -> None:
     assert metadata.block_size_scales == [[2, 2, 2, 2]]
 
 
-@pytest.mark.parametrize("group_type", ["compat", "native"])
-def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_type) -> None:
+def test_register_c8_caches_preserves_packed_page_strides(monkeypatch) -> None:
     backend = AscendMiniMaxM3SparseBackend
     spec = AscendMiniMaxM3Int8CacheSpec(block_size=256, num_kv_heads=1, head_size=128, dtype=torch.int8)
     indexer_spec = replace(
@@ -357,10 +360,7 @@ def test_register_c8_caches_preserves_packed_page_strides(monkeypatch, group_typ
         scale_dtype=torch.float32,
     )
     specs = {"layer.0": spec, "layer.1": spec, "layer.0.indexer": indexer_spec}
-    if group_type == "native":
-        group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
-    else:
-        group = KVCacheGroupSpec(list(specs), UniformTypeKVCacheSpecs(spec.block_size, specs))
+    group = kvi.KVCacheGroup(specs, FullAttentionManager.config(), spec.block_size)
     layout = KVCacheLayout.LBNHC
     vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="minimax_m3_vl_text")),
@@ -513,7 +513,7 @@ def test_register_kv_caches_merges_page_spans(
                 block_stride=page_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -622,7 +622,7 @@ def test_register_kv_caches_publishes_raw_slot_for_component_major_mla_views(
                 block_stride=page_stride * raw_cache.element_size(),
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -690,7 +690,7 @@ def test_register_kv_caches_publishes_sfa_indexer_virtual_block_size(
                 block_stride=cache.stride(0) * cache.element_size(),
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0.indexer"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec, layer_names=["layer.0.indexer"])],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
@@ -759,7 +759,7 @@ def sharing_registration(monkeypatch, request):
             )
             for name, binding in caches.items()
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(caches), kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec, layer_names=list(caches))],
     )
     worker.engine_id, worker.te_rpc_port = "engine", 9000
     worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
@@ -885,7 +885,7 @@ def test_register_kv_caches_rejects_missing_and_unconfigured_layers() -> None:
                 block_stride=spec.page_size_bytes,
             )
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["layer.0"], kv_cache_spec=spec)],
+        kv_cache_groups=[make_group(spec)],
     )
     worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
     worker.vllm_config = SimpleNamespace(
@@ -1022,11 +1022,11 @@ def test_indexer_cp_keeps_connector_dcp_rank_and_size_ordinary(monkeypatch, tp):
     spec = AscendSFAIndexerCacheSpec(
         block_size=128 * tp, num_kv_heads=1, head_size=128, dtype=torch.bfloat16, indexer_cp_size=tp
     )
-    cache = SimpleNamespace(num_blocks=3, kv_cache_groups=[KVCacheGroupSpec(layer_names=["index"], kv_cache_spec=spec)])
+    cache = SimpleNamespace(num_blocks=3, kv_cache_groups=[make_group(spec, layer_names=["index"])])
     worker = MooncakeBaseConnectorWorker(config, "d", cache)
     assert worker.tp_rank == tp - 1
     assert worker.dcp_size == 1 and worker.dcp_rank == 0
-    assert worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec is spec
+    assert worker.kv_cache_config.kv_cache_groups[0].kv_cache_specs["index"] is spec
 
 
 def test_base_worker_initializes_parallel_ranks_and_handshake_port(

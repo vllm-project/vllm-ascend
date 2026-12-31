@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import msgspec
 import pytest
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake import test_push_sending
@@ -196,7 +196,7 @@ def test_mamba_dcp_rejects_noninteger_tp_ratio_before_write(worker, monkeypatch,
 def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
     remote = configure(worker, monkeypatch)
     spec_type = {
-        "swa": push_worker.SlidingWindowMLASpec,
+        "swa": push_worker.MLAAttentionSpec,
         "circular": push_worker.MLAAttentionSpec,
         "replicated_indexer": AscendSFAIndexerCacheSpec,
         "sharded_indexer": AscendSFAIndexerCacheSpec,
@@ -209,7 +209,11 @@ def test_effective_dcp_depends_on_cache_layout(worker, monkeypatch, kind):
             indexer_cp_size=1,
         )
     ]
-    if kind == "circular":
+    if kind == "swa":
+        worker.kv_cache_config.kv_cache_groups[0] = make_group(
+            replace(make_attention_spec(4), dcp_sharded=False), SlidingWindowManager.config(sliding_window=16)
+        )
+    elif kind == "circular":
         worker.dcp_size = 2
         worker.kv_cache_config.kv_cache_groups[0] = make_group(
             replace(make_attention_spec(4), dcp_sharded=True), CircularBufferManager.config()

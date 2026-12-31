@@ -20,9 +20,6 @@ from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, can_shar
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block as _upstream_pool_bytes_per_block,
 )
-from vllm.v1.core.kv_cache_planning import (
-    get_kv_cache_config_from_groups as _upstream_get_kv_cache_config_from_groups,
-)
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -31,25 +28,16 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
-    MambaSpec,
     MLAAttentionSpec,
 )
 
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.attention.context_parallel.generic_dcp import adjust_dcp_kv_cache_interleave_size
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    UniformTypeKVCacheSpecs,
-    get_group_layer_layouts,
-)
 from vllm_ascend.core.kv_cache_interface import (
     AscendMiniMaxM3Int8CacheSpec,
     AscendSFAIndexerCacheSpec,
     KVCacheBackingLayout,
     get_shared_backing_layers,
-    may_override_num_blocks,
     supports_unified_kv_cache_layout,
 )
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -390,7 +378,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def _get_pool_bytes_per_block(
         self,
         vllm_config: VllmConfig,
-        kv_cache_groups: list[KVCacheGroupSpec],
+        kv_cache_groups: list[KVCacheGroup],
     ) -> int | None:
         """Return the device memory cost per global block ID."""
         extra_config = get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None))
@@ -449,20 +437,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     has_host_offload = any(
                         getattr(spec, "store_on_host", False)
                         for group in native_groups
-                        for spec in get_group_layer_layouts(group).values()
+                        for spec in group.kv_cache_specs.values()
                     )
                     if has_host_offload or (
                         layout is not None and not supports_unified_kv_cache_layout(model_type, layout)
                     ):
-                        specs = [spec for group in device_groups for spec in get_group_layer_layouts(group).values()]
+                        specs = [spec for group in device_groups for spec in group.kv_cache_specs.values()]
                         if sum(bool(group.layer_names) for group in device_groups) > 1 and all(
                             isinstance(spec, AttentionSpec) and not isinstance(spec, MLAAttentionSpec) for spec in specs
                         ):
                             needs_per_layer_sum = True
             if needs_per_layer_sum:
-                return sum(
-                    spec.page_size_bytes for group in device_groups for spec in get_group_layer_layouts(group).values()
-                )
+                return sum(spec.page_size_bytes for group in device_groups for spec in group.kv_cache_specs.values())
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
@@ -530,85 +516,6 @@ def _get_native_replicated_draft_pools(groups):
     if draft_pools and any(group.layer_names for group in target_groups):
         return [target_groups, *draft_pools]
     return None
-
-
-def _get_replicated_draft_pools(
-    groups: list[KVCacheGroupSpec],
-) -> list[list[KVCacheGroupSpec]] | None:
-    """Keep contiguous dense draft K/V outside the target/state alias pool."""
-    has_mamba = False
-    target_groups = []
-    draft_pools = []
-    for group in groups:
-        spec = group.kv_cache_spec
-        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-        has_mamba |= any(isinstance(layout, (MambaSpec, LegacyMambaSpec)) for layout in specs)
-        if all(
-            isinstance(s, FullAttentionSpec) and not isinstance(s, MLAAttentionSpec) and not s.dcp_sharded
-            for s in specs
-        ):
-            draft_pools.append([group])
-        else:
-            target_groups.append(group)
-    if has_mamba and target_groups and draft_pools:
-        return [target_groups, *draft_pools]
-    return None
-
-
-def get_ascend_kv_cache_config_from_groups(
-    vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroupSpec],
-    num_blocks: int,
-) -> KVCacheConfig:
-    """Describe Core's block count and preserve scheduler transfer metadata.
-
-    Qwen4 retains its budget-based planner. Independent generic draft pools
-    retain their existing override behavior.
-
-    The transfer and speculation metadata is attached by
-    ``_attach_transfer_and_speculation_metadata`` before returning; see it for
-    why the PD role must ride on the config object.
-    """
-    pools = _get_replicated_draft_pools(kv_cache_groups)
-    if not kv_cache_groups:
-        kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks
-        )
-    elif is_qwen4_exp_kv_cache_groups(kv_cache_groups):
-        kv_cache_config = get_qwen4_exp_kv_cache_config(vllm_config, kv_cache_groups, num_blocks=num_blocks)
-        assert kv_cache_config is not None
-    elif pools is not None:
-        # Preserve #21345's independent-pool override and placement behavior;
-        # this path is separate from the model-planner API migration.
-        pool_bytes = [_upstream_pool_bytes_per_block(vllm_config, pool) for pool in pools]
-        num_blocks = may_override_num_blocks(vllm_config, num_blocks)
-        total_size = num_blocks * sum(pool_bytes)
-        kv_cache_tensors: list[KVCacheTensor] = []
-        offset = 0
-        for pool, pool_bytes_per_block in zip(pools, pool_bytes):
-            pool_size = num_blocks * pool_bytes_per_block
-            pool_config = _upstream_get_kv_cache_config_from_groups(vllm_config, pool, pool_size)
-            assert pool_config.num_blocks == num_blocks
-            kv_cache_tensors.extend(
-                replace(tensor, size=total_size, offset=offset + tensor.offset)
-                for tensor in pool_config.kv_cache_tensors
-            )
-            offset += pool_size
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
-            prefix_cache_retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
-        )
-    elif _get_glm5_next_cache_layout(kv_cache_groups) is not None:
-        kv_cache_config = get_glm5_next_kv_cache_config(vllm_config, kv_cache_groups, num_blocks)
-    elif not _is_deepseek_v4_groups(kv_cache_groups):
-        kv_cache_config = DefaultKVCacheConfigBuilder().get_kv_cache_config_from_groups(
-            vllm_config, kv_cache_groups, num_blocks
-        )
-    else:
-        kv_cache_config = place_deepseek_v4_cache(vllm_config, kv_cache_groups, num_blocks)
-    return _attach_transfer_and_speculation_metadata(vllm_config, kv_cache_config)
 
 
 def _attach_transfer_and_speculation_metadata(

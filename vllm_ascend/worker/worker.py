@@ -26,7 +26,6 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import replace
 from datetime import timedelta
 from types import NoneType
 from typing import TYPE_CHECKING, Any
@@ -68,7 +67,6 @@ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
-    KVCacheSpec,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -817,10 +815,10 @@ class NPUWorker(GPUWorker):
         if not sparse_kv_offload_config.enabled:
             return int(available_device_memory_bytes)
 
-        kv_cache_spec = getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec()
+        kv_cache_layer_configs = getattr(self, "kv_cache_layer_configs", None) or self.get_kv_cache_layer_configs()
         dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * GiB_bytes)
         budget = plan_sparse_kv_offload_memory(
-            kv_cache_spec=kv_cache_spec,
+            kv_cache_layer_configs=kv_cache_layer_configs,
             vllm_config=self.vllm_config,
             available_device_memory_bytes=available_device_memory_bytes,
             dram_limit_bytes=dram_limit_bytes,
@@ -1463,8 +1461,6 @@ class NPUWorker(GPUWorker):
         """Return native declarations to Core after Ascend profiles the layouts."""
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 
-        from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
-
         configs = super().get_kv_cache_layer_configs()
         layouts = {name: config.spec for name, config in configs.items()}
         if KVPPConfig.from_vllm_config(self.vllm_config).size > 1:
@@ -1478,18 +1474,12 @@ class NPUWorker(GPUWorker):
                 and any(config.manager_cls is SlidingWindowManager for config in configs.values())
             ):
                 unify_hybrid_kv_cache_specs(configs)
-                configs = {
-                    name: replace(config, spec=bridge_attention_layout(config)) for name, config in configs.items()
-                }
             if any(config.manager_cls is not FullAttentionManager for config in configs.values()):
                 raise ValueError("KVPP requires full-attention cache allocation.")
             self._record_kvpp_allocation(configs)
         if get_ascend_config().sparse_kv_offload_config.enabled:
-            self.kv_cache_spec = {name: config.spec for name, config in configs.items()}
+            self.kv_cache_layer_configs = configs
         return configs
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
     def _record_kvpp_allocation(self, layer_configs: dict[str, KVCacheLayerConfig]) -> None:
         kvpp_rank = (

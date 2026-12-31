@@ -16,13 +16,12 @@ import numpy as np
 import pytest
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager, SlidingWindowManager
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
 from zmq.constants import SocketOption, SocketType
 from zmq.sugar.context import Context
 
 from tests.ut.kvpp_utils import indexer_name, layer_name, make_cache_config, make_kvpp_config, make_kvpp_specs
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_interface import AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker, push_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import MooncakeMetadataThread
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
@@ -2182,7 +2181,7 @@ def test_push_block_mapping_tracks_layer_progress_and_metadata(worker, monkeypat
     assert unsharded is next_step
 
 
-@pytest.mark.parametrize("spec_type", [AttentionSpec, push_worker.SlidingWindowMLASpec, AscendSlidingWindowMLASpec])
+@pytest.mark.parametrize("spec_type", [AttentionSpec, MLAAttentionSpec])
 @pytest.mark.parametrize("extra", [0, 15])
 @pytest.mark.parametrize("scale", [1, 4])
 @pytest.mark.parametrize("p_dcp,d_dcp", [(1, 1), (2, 4)])
@@ -2200,7 +2199,6 @@ def test_swa_suffix_alignment_matches_full_tables(
         head_size=2,
         dtype=torch.float16,
         dcp_sharded=False,
-        **({} if spec_type is AttentionSpec else {"sliding_window": 1}),
     )
     policy = SlidingWindowManager.config(sliding_window=window, extra_retained_tokens=extra)
     worker.kv_cache_config.kv_cache_groups = [
@@ -2273,7 +2271,7 @@ def test_swa_suffix_alignment_matches_full_tables(
     assert shorter is not request
     assert len(shorter.local_block_ids) < len(request.local_block_ids)
 
-    if isinstance(spec, push_worker.SlidingWindowMLASpec):
+    if isinstance(spec, MLAAttentionSpec):
         # MLA transfers the complete latent page, independent of TP head slicing.
         partition = worker._get_transfer_partitions(remote, (0, 0, 0))[layer]
         assert partition == (0, 0, 1)

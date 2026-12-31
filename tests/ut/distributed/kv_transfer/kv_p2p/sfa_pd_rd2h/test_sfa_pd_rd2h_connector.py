@@ -1198,7 +1198,7 @@ def test_d_side_control_plane_port_uses_global_dp_rank(dp_rank, tp_size, expecte
     multi-host DP both get disjoint per-engine port ranges."""
     kv_port = 1000
     kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16))],
+        kv_cache_groups=[SimpleNamespace(block_size=16)],
         num_blocks=8,
     )
     vllm_config = SimpleNamespace(

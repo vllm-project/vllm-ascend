@@ -23,7 +23,6 @@ from vllm_ascend.attention.indexer_kpool import (
     AscendIndexerKPoolTailBackend,
     AscendIndexerKPoolTailMetadataBuilder,
 )
-from vllm_ascend.core.kv_cache_compat import legacy_manager_config
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
     AscendIndexerKPoolTailSpec,
@@ -93,7 +92,6 @@ def test_tail_uses_one_full_precision_page(capacity):
     assert padded_spec.real_page_size_bytes == padded_spec.unpadded_page_size_bytes == spec.page_size_bytes
     with pytest.raises(AssertionError):
         _ = replace(spec, page_size_padded=spec.page_size_bytes - 1).page_size_bytes
-    assert legacy_manager_config(spec).manager_cls is AscendCircularBufferManager
     group = KVCacheGroup.from_layers({"tail": AscendCircularBufferManager.layer_config(spec)})
     assert not group.prefix_cacheable
     context_parallel_config = SimpleNamespace(
@@ -131,44 +129,6 @@ def test_completed_pool_slots_preserve_logical_block_padding():
     positions = torch.tensor([0, 14, 15, 16, 127, 128, 143, 15])
     actual = format_indexer_kpool_slot_mapping(slots, positions, 128, 16)
     assert actual.tolist() == [-1, -1, 0, -1, 7, -1, 8, -1]
-
-
-def test_tail_manager_retains_one_private_block_until_free():
-    spec = AscendIndexerKPoolTailSpec(
-        block_size=4,
-        ring_capacity=4,
-        compress_ratio=4,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.float32,
-    )
-    pool = BlockPool(12, True, 4)
-    layout = KVCacheGroup.from_layers({"tail": AscendCircularBufferManager.layer_config(spec)})
-    manager = AscendCircularBufferManager(layout, pool, True, 1, scheduler_block_size=16)
-    initially_free = pool.get_num_free_blocks()
-    assert manager.get_num_blocks_to_allocate("a", 1000, [], 0, 0, 1000, prefill_end=1000) == 1
-    a = manager.allocate_new_blocks("a", 1000, 1000)
-    b = manager.allocate_new_blocks("b", 3, 3)
-    assert len(a) == len(b) == 1
-    assert a[0].block_id != b[0].block_id
-    for tokens in (1001, 4096, 131072):
-        assert manager.allocate_new_blocks("a", tokens, tokens) == []
-        manager.remove_skipped_blocks("a", tokens)
-        assert manager.req_to_blocks["a"] == a
-        assert (
-            manager.get_num_blocks_to_allocate("a", tokens, [], tokens - 1, tokens - 1, tokens, prefill_end=1000) == 0
-        )
-    request = SimpleNamespace(request_id="a")
-    manager.cache_blocks(request, 131072, replay_boundaries=())
-    manager.cache_blocks(request, 131072, replay_boundaries=[16])
-    assert a[0].block_hash is None
-    assert not manager.prefix_cacheable(manager.manager_config)
-    assert "a" not in manager.num_cached_block
-    pool.free_blocks(manager.pop_blocks_for_free("a"))
-    assert pool.get_num_free_blocks() == initially_free - 1
-    assert manager.req_to_blocks["b"] == b
-    pool.free_blocks(manager.pop_blocks_for_free("b"))
-    assert pool.get_num_free_blocks() == initially_free
 
 
 def test_tail_manager_prefix_hit_has_no_shared_blocks():

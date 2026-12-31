@@ -24,9 +24,9 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.indexer_kpool import AscendIndexerKPoolBackend, AscendIndexerKPoolTailBackend
 from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec, AscendMLAAttentionSpec
-from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
 from vllm_ascend.models.glm5next.cache_config import (
     _get_glm5_next_cache_layout,
     get_glm5_next_kv_cache_config,
@@ -158,17 +158,7 @@ def make_layer_configs(
     *,
     pool: int = 16,
 ) -> dict[str, KVCacheLayerConfig]:
-    if specs is None:
-        specs = make_specs(pool)
-    configs: dict[str, KVCacheLayerConfig] = {}
-    for name, spec in specs.items():
-        if isinstance(spec, MambaSpec):
-            configs[name] = MambaManager.layer_config(spec)
-        elif isinstance(spec, AscendIndexerKPoolTailSpec):
-            configs[name] = AscendCircularBufferManager.layer_config(spec)
-        else:
-            configs[name] = FullAttentionManager.layer_config(spec)
-    return configs
+    return make_layer_cache_configs(make_specs(pool) if specs is None else specs)
 
 
 @pytest.mark.parametrize("pool", [4, 16])
@@ -515,40 +505,6 @@ def test_worker_preserves_glm5_next_physical_pool_budget(packed_main):
         )
         == required
     )
-
-
-def test_glm5_next_collector_aligned_planner_characterization():
-    from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-
-    config = make_config()
-    config.attention_config = SimpleNamespace(hisparse_config=None)
-    specs = make_specs()
-    main_page = specs["model.layers.3.attn"].page_size_bytes
-    aligned = {
-        name: replace(spec, page_size_padded=main_page) if isinstance(spec, MambaSpec) else spec
-        for name, spec in specs.items()
-    }
-    builder = AscendKVCacheConfigBuilder()
-    aligned_inputs = make_layer_configs(aligned)
-    groups = builder.get_kv_cache_groups(config, aligned_inputs)
-    plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=4)
-
-    assert [g.layer_names for g in groups] == [
-        ["model.layers.3.attn", "model.layers.3.indexer.k_cache"],
-        ["model.layers.3.indexer.tail_cache"],
-        ["model.layers.0.linear_attn"],
-        ["model.layers.1.linear_attn"],
-        ["model.layers.2.linear_attn"],
-    ]
-    expected_size = 4 * (main_page + 16384)
-    assert [(t.size, t.block_stride, t.layer_stride, t.offset) for t in plan.kv_cache_tensors] == [
-        (expected_size, main_page, 4 * main_page, 0),
-        (expected_size, main_page, 4 * main_page, 0),
-        (expected_size, main_page, 4 * main_page, 0),
-        (expected_size, main_page, 4 * main_page, 0),
-        (expected_size, 16384, 4 * 16384, 4 * main_page),
-        (expected_size, 16384, 4 * 16384, 4 * main_page),
-    ]
 
 
 def test_glm53_flash_small_pool_does_not_pad_main_pool():

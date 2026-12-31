@@ -1121,8 +1121,9 @@ def test_decode_capacity_selects_children_and_forwards_config(layerwise, backend
 )
 def test_decode_capacity_shutdown_and_rollback(store_position, layerwise, fail_init):
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheGroupRole
 
-    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
     from vllm_ascend.distributed.kv_transfer.kv_p2p import hisparse_pd
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeBaseConnector, MooncakeConnectorV2
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
@@ -1139,8 +1140,14 @@ def test_decode_capacity_shutdown_and_rollback(store_position, layerwise, fail_i
     cache = SimpleNamespace(
         hisparse_host_num_blocks=8,
         kv_cache_groups=[
-            KVCacheGroupSpec(["source"], make_full_spec(), host_resident=True, role="hisparse_source"),
-            KVCacheGroupSpec(["indexer"], make_sfa_indexer_spec(), role="hisparse_indexer"),
+            KVCacheGroup.from_layers(
+                {"source": FullAttentionManager.layer_config(make_full_spec())},
+                host_resident=True,
+            ),
+            KVCacheGroup.from_layers(
+                {"indexer": FullAttentionManager.layer_config(make_sfa_indexer_spec())},
+                role=KVCacheGroupRole.HISPARSE_INDEXER,
+            ),
         ],
     )
     source = MagicMock()

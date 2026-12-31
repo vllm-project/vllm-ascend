@@ -138,7 +138,11 @@ def make_speculator(capacity=3, *, shared_vocab=False, fusion="slot0"):
     )
     spec.set_attn(
         spec.model_state,
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[source.layer_name], kv_cache_spec=object())]),
+        SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=[source.layer_name], kv_cache_specs={source.layer_name: object()})
+            ]
+        ),
         SimpleNamespace(input_block_tables=[torch.zeros(capacity, 16, dtype=torch.int32)]),
         None,
         [],
@@ -161,7 +165,11 @@ def test_auto_fit_uses_finalized_target_table_width():
     final_table = torch.arange(32768 // 128, dtype=torch.int32)[None]
     spec.set_attn(
         spec.model_state,
-        SimpleNamespace(kv_cache_groups=[SimpleNamespace(layer_names=[source.layer_name], kv_cache_spec=object())]),
+        SimpleNamespace(
+            kv_cache_groups=[
+                SimpleNamespace(layer_names=[source.layer_name], kv_cache_specs={source.layer_name: object()})
+            ]
+        ),
         SimpleNamespace(input_block_tables=[final_table]),
         None,
         [],

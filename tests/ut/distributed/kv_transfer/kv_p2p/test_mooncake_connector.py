@@ -1054,7 +1054,7 @@ class TestCoreFunctionality(unittest.TestCase):
         thread.pp_layer_indices = [(0, layers)]
         thread.kv_group2layeridx = {
             group: (
-                {"kv_cache_spec_type": "FullAttentionSpec", "kv_cache_group_id": group},
+                {"kv_cache_spec_type": "AttentionSpec", "kv_cache_group_id": group},
                 [i for i, g in enumerate(group_ids) if g == group],
             )
             for group in sorted(set(group_ids))

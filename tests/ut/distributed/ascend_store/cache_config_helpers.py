@@ -68,6 +68,13 @@ def make_vllm_config(
     return config
 
 
+def make_kv_group(layer_names, spec, manager_cls=FullAttentionManager, *, enable_kv_transfer=True, **params):
+    return KVCacheGroup.from_layers(
+        dict.fromkeys(layer_names, manager_cls.layer_config(spec, **params)),
+        enable_kv_transfer=enable_kv_transfer,
+    )
+
+
 def make_resolved_cache_config(config, cache=None):
     cache = copy(cache)
     if cache is None:

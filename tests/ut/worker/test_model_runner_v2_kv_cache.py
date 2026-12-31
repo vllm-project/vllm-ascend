@@ -21,9 +21,8 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.attention.backend import AttentionBackend, AttentionMetadataBuilder
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import KVCacheGroup
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
     from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 
     class Builder(AttentionMetadataBuilder):
@@ -64,7 +63,7 @@ def test_initialize_kv_cache_preserves_target_mapping(mode):
         )
         for name in names
     }
-    cache_spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    cache_spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16)
     groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(cache_spec)}) for name in names]
     cache = KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
     # Stop after the real builder setup, before device allocation.

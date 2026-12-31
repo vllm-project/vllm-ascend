@@ -166,11 +166,7 @@ def _collect_qwen4_role_members(
         manager_cls = group.manager_cls
         for layer_name, spec in group.kv_cache_specs.items():
             owner_group_ids[layer_name] = group_id
-            # TODO(#26398): Remove getattr(spec, "is_draft", False) once Stage D
-            # deletes kv_cache_compat.bridge_attention_layout().
-            is_draft = (
-                layer_name in group_draft_layers or getattr(spec, "is_draft", False)
-            ) and layer_name not in qsa_owner_names
+            is_draft = layer_name in group_draft_layers and layer_name not in qsa_owner_names
             role = _classify_layer(layer_name, spec, manager_cls, is_draft=is_draft)
             if role is None:
                 unknown.append((layer_name, spec))

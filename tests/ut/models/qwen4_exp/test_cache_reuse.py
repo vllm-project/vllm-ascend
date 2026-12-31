@@ -123,10 +123,6 @@ def test_model_policy_resolves_through_common_registry(model_type):
 
 
 def test_rules_keep_ple_raw_and_hidden_resident():
-    # TODO(#26398): Remove Stage-C bridged FullAttentionSpec check once Stage D
-    # deletes kv_cache_compat.bridge_attention_layout().
-    from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
-
     groups = _groups()
     config = get_qwen4_exp_kv_cache_config(_runtime(), groups, get_qwen4_exp_pool_bytes_per_block(groups))
     specs = get_layerwise_kv_cache_specs(config)
@@ -137,11 +133,9 @@ def test_rules_keep_ple_raw_and_hidden_resident():
     hidden = HiddenStateCacheSpec(block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
     mx = QSAMXFP8Spec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.float8_e4m3fn)
     int8_c8 = QSAInt8C8Spec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.int8)
-    bridged_main = FullAttentionSpec(block_size=256, num_kv_heads=1, head_size=64, head_size_v=64, dtype=torch.bfloat16)
     assert not LayerwiseCachePlanner.can_reuse_spec(hidden, rules)
     assert not LayerwiseCachePlanner.can_reuse_spec(mx, rules)
     assert not LayerwiseCachePlanner.can_reuse_spec(int8_c8, rules)
-    assert LayerwiseCachePlanner.can_reuse_spec(bridged_main, rules)
     with pytest.raises(TypeError):
         rules[AttentionSpec] = False
 

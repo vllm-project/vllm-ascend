@@ -36,7 +36,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import SlidingWindowMLASpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
@@ -550,7 +549,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             spec, remote_layer_index, remote_metadata, is_circular=is_circular
         )
         fixed_total_num_kv_heads = None
-        if is_circular or isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
+        if is_circular or isinstance(spec, MLAAttentionSpec):
             local_num_kv_heads = remote_num_kv_heads = 1
             fixed_total_num_kv_heads = 1
         elif isinstance(spec, AttentionSpec):
@@ -1276,7 +1275,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_circular = self._is_circular_layer(first_local_layer_index)
         transfer_whole_block = is_circular or isinstance(
             spec,
-            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
+            (MLAAttentionSpec, AscendSFAIndexerCacheSpec),
         )
         if transfer_whole_block or nhd:
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():

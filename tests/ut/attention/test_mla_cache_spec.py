@@ -9,22 +9,29 @@ import pytest
 import torch
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, KVQuantMode, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroup,
+    KVCacheLayerConfig,
+    KVCacheTensor,
+    KVQuantMode,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.worker.v2 import attn_utils
 
 
-def _mock_parent_cache_spec(monkeypatch, source):
-    config = make_layer_cache_configs({"layer": source})["layer"]
+def _mock_parent_cache_spec(monkeypatch, source, *, is_draft: bool = False):
+    config = KVCacheLayerConfig(FullAttentionManager.config(), source, is_draft=is_draft)
     monkeypatch.setattr(MLAAttention, "get_kv_cache_config", lambda *_: config)
 
 
@@ -41,7 +48,7 @@ def _mock_parent_cache_spec(monkeypatch, source):
     ],
 )
 def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num_head_slots, query_heads):
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         num_head_slots=num_head_slots,
@@ -51,15 +58,13 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
         page_size_padded=128 * 1152 + 256,
         tokens_per_state=2,
         topk_buffer_width=2048,
-        is_draft=True,
         dcp_sharded=True,
         state_content_bytes=1152,
         block_stride_alignment=256,
-        non_causal_multi_token_decode=True,
         cache_role=SparseCacheRole.SPARSE,
         is_index_group_leader=True,
     )
-    _mock_parent_cache_spec(monkeypatch, source)
+    _mock_parent_cache_spec(monkeypatch, source, is_draft=True)
     layer = AscendMLAAttention.__new__(AscendMLAAttention)
     torch.nn.Module.__init__(layer)
     layer.attn_backend = AscendMLABackend
@@ -75,8 +80,12 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
     )
-    actual = layer.get_kv_cache_spec(config)
+    actual_cfg = layer.get_kv_cache_config(config)
+    actual = actual_cfg.spec
+    assert actual_cfg.is_draft is True
     assert isinstance(actual, AscendMLAAttentionSpec)
+    assert actual.is_draft is True
+    assert actual.non_causal_multi_token_decode is True
     assert actual.num_heads == source.num_heads == (num_head_slots or 1)
     assert actual.num_query_heads == query_heads
     assert actual.kv_lora_rank == 512
@@ -97,11 +106,9 @@ def test_mla_owner_preserves_upstream_spec_metadata(monkeypatch, model_type, num
         "topk_buffer_width",
         "head_size",
         "dtype",
-        "is_draft",
         "dcp_sharded",
         "state_content_bytes",
         "block_stride_alignment",
-        "non_causal_multi_token_decode",
         "cache_role",
         "is_index_group_leader",
     ):
@@ -141,14 +148,13 @@ def test_windowed_mla_owner_preserves_window_and_non_causal_flag(monkeypatch):
 
 
 def _get_owner_spec(monkeypatch, layer, *, model_type="glm_moe_dsa", is_draft=False):
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=layer.kv_lora_rank + layer.qk_rope_head_dim,
         dtype=torch.bfloat16,
-        is_draft=is_draft,
     )
-    _mock_parent_cache_spec(monkeypatch, source)
+    _mock_parent_cache_spec(monkeypatch, source, is_draft=is_draft)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type)),
     )
@@ -213,7 +219,6 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
     layer.kv_sharing_target_layer_name = None
     spec = _get_owner_spec(monkeypatch, layer, model_type="kimi_linear", is_draft=impl.fa_quant_layer)
     spec = replace(spec, block_size=128 * kernel_blocks_per_manager)
-    spec = AscendMLAAttentionSpec.merge([spec, spec])
     assert not spec.contiguous_cache_components
     widths = (576,) if fused else (512, 64)
     # QuantFlashMLA exposes 576 FP8 lanes and retains the existing 640-byte reservation.
@@ -228,7 +233,11 @@ def test_kimi_mla_runtime_views_and_binding(monkeypatch, cache_dtype, fused, ker
         kv_cache_tensors=[
             KVCacheTensor(size=raw.nbytes, layers=[name], layer_stride=raw.nbytes, block_stride=spec.page_size_bytes)
         ],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers(
+                {name: KVCacheLayerConfig(FullAttentionManager.config(), spec, is_draft=spec.is_draft)}
+            )
+        ],
     )
     runtime = SimpleNamespace(
         additional_config={},
@@ -331,11 +340,8 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
     )
 
     class Owner(MLAAttention):
-        def get_kv_cache_spec(self, _config):
-            return source
-
         def get_kv_cache_config(self, _config):
-            return make_layer_cache_configs({"main": source})["main"]
+            return FullAttentionManager.layer_config(source)
 
         @property
         def impl(self):
@@ -356,7 +362,7 @@ def test_worker_customizes_spec_once_without_reading_impl(monkeypatch, backend, 
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(indexer_kv_dtype="auto", hisparse_config=None),
     )
-    actual = attn_utils.get_kv_cache_spec(config)["main"]
+    actual = attn_utils.get_kv_cache_layer_configs(config)["main"].spec
     assert calls == [source]
     assert actual.head_size == source.head_size + 1
     expected_alignment = alignment if alignment is not None else MultipleOf(128)

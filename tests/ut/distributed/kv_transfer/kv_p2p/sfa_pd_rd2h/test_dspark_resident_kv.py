@@ -8,12 +8,15 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from vllm.config import CUDAGraphMode, KVTransferConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    with_draft_layers,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     CacheReusePolicy,
@@ -293,8 +296,9 @@ def test_worker_reports_draft_specs_to_core_for_budget(pd_connector, method):
     specs = {"target.attn": _mla_spec(), "draft.attn": _mla_spec()}
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}),
-        get_kv_cache_spec=Mock(return_value=specs),
-        get_kv_cache_layer_configs=lambda: make_layer_cache_configs(specs),
+        get_kv_cache_layer_configs=lambda: {
+            name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()
+        },
     )
     with (
         patch.object(module.KVPPConfig, "from_vllm_config", return_value=SimpleNamespace(size=1)),
@@ -304,15 +308,16 @@ def test_worker_reports_draft_specs_to_core_for_budget(pd_connector, method):
             return_value=SimpleNamespace(sparse_kv_offload_config=SimpleNamespace(enabled=False)),
         ),
     ):
-        result = worker.get_kv_cache_spec()
-    assert all(result[name] is spec for name, spec in specs.items())
+        result = worker.get_kv_cache_layer_configs()
+    assert all(result[name].spec is spec for name, spec in specs.items())
     assert set(result) == {"target.attn", "draft.attn"}
 
 
-def _mock_runner_cache_specs(specs):
+def _mock_runner_cache_configs(specs):
     from vllm_ascend.worker.v2 import model_runner
 
-    return patch.object(model_runner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
+    configs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
+    return patch.object(model_runner, "get_kv_cache_layer_configs", return_value=configs)
 
 
 def test_prefill_aux_config_delegates_to_backend_before_loading():
@@ -338,12 +343,12 @@ def test_draft_placement_changes_only_dspark_sparse(method, sparse):
     target = _mla_spec()
     draft = _mla_spec(non_causal=True)
     original = {"model.layers.0.attn": target, "draft.layers.0.attn": draft}
-    with _mock_runner_cache_specs(original.copy()):
-        result = runner.get_kv_cache_spec()
-    assert result["model.layers.0.attn"] is target
+    with _mock_runner_cache_configs(original.copy()):
+        result = runner.get_kv_cache_layer_configs()
+    assert result["model.layers.0.attn"].spec is target
     resident = method == "dspark" and sparse
-    assert result["draft.layers.0.attn"].store_on_host is not resident
-    assert result["draft.layers.0.attn"].non_causal_multi_token_decode
+    assert result["draft.layers.0.attn"].spec.store_on_host is not resident
+    assert result["draft.layers.0.attn"].spec.non_causal_multi_token_decode
     assert draft.store_on_host  # No mutation of upstream specs.
 
 
@@ -354,20 +359,20 @@ def test_dspark_ownership_is_exact_even_with_target_like_names(has_shared_layers
     if not has_shared_layers:
         del runner.shared_kv_cache_layers
     specs = {name: _mla_spec() for name in [*sorted(names), "draft.layers.0.attn"]}
-    with _mock_runner_cache_specs(specs.copy()):
-        result = runner.get_kv_cache_spec()
-    assert all(not result[name].store_on_host for name in names)
-    assert result["draft.layers.0.attn"].store_on_host
+    with _mock_runner_cache_configs(specs.copy()):
+        result = runner.get_kv_cache_layer_configs()
+    assert all(not result[name].spec.store_on_host for name in names)
+    assert result["draft.layers.0.attn"].spec.store_on_host
 
 
 def test_dspark_non_last_pp_rank_has_no_resident_draft():
     runner = _runner(last_rank=False, names=set())
     runner.speculator = None
     specs = {"target.attn": _mla_spec()}
-    with _mock_runner_cache_specs(specs):
-        result = runner.get_kv_cache_spec()
+    with _mock_runner_cache_configs(specs):
+        result = runner.get_kv_cache_layer_configs()
         assert result.keys() == specs.keys()
-        assert result["target.attn"] is specs["target.attn"]
+        assert result["target.attn"].spec is specs["target.attn"]
     assert specs["target.attn"].store_on_host
 
 
@@ -376,20 +381,20 @@ def test_dspark_missing_loaded_ownership_fails_closed(names):
     runner = _runner()
     runner.speculator = SimpleNamespace(draft_attn_layer_names=names)
     with (
-        _mock_runner_cache_specs({}),
+        _mock_runner_cache_configs({}),
         pytest.raises(ValueError, match="loaded draft model"),
     ):
-        runner.get_kv_cache_spec()
+        runner.get_kv_cache_layer_configs()
 
 
 def test_dspark_rejects_gqa_checkpoint_cache():
     runner = _runner()
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+    spec = AttentionSpec(block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
     with (
-        _mock_runner_cache_specs({"draft.layers.0.attn": spec}),
+        _mock_runner_cache_configs({"draft.layers.0.attn": spec}),
         pytest.raises(ValueError, match="MLA DSpark"),
     ):
-        runner.get_kv_cache_spec()
+        runner.get_kv_cache_layer_configs()
 
 
 @pytest.mark.parametrize("module_alias", [False, True])
@@ -402,10 +407,10 @@ def test_dspark_cannot_alias_target_kv(module_alias):
     else:
         runner.shared_kv_cache_layers = {"draft.layers.0.attn": "target.attn"}
     with (
-        _mock_runner_cache_specs({}),
+        _mock_runner_cache_configs({}),
         pytest.raises(ValueError, match="share target-model"),
     ):
-        runner.get_kv_cache_spec()
+        runner.get_kv_cache_layer_configs()
 
 
 @pytest.mark.parametrize("producer,consumer", [(False, True), (False, False)])
@@ -419,7 +424,7 @@ def test_d_side_and_local_dspark_do_not_enable_p_prefill_generation(producer, co
 
 
 def _cache_config(specs, num_blocks=3):
-    groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in specs.items()]
+    groups = [KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}) for name, spec in specs.items()]
     return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups)
 
 
@@ -461,8 +466,9 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
         parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
+    layer_configs = {name: FullAttentionManager.layer_config(spec) for name, spec in specs.items()}
     device_page_bytes = draft.page_size_bytes + indexer.page_size_bytes
-    budget = plan_sparse_kv_offload_memory(specs, runtime, device_page_bytes * 2, 1 << 30, False)
+    budget = plan_sparse_kv_offload_memory(layer_configs, runtime, device_page_bytes * 2, 1 << 30, False)
     assert budget.limiting_factor == "npu"
     assert budget.final_num_blocks == 2
     assert budget.planned_device_bytes == 2 * device_page_bytes
@@ -554,8 +560,11 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=target_names, kv_cache_spec=spec),
-            KVCacheGroupSpec(layer_names=draft_names, kv_cache_spec=draft_spec),
+            KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec) for name in target_names}),
+            with_draft_layers(
+                KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(draft_spec) for name in draft_names}),
+                draft_names,
+            ),
         ],
         kv_cache_tensors=[
             KVCacheTensor(

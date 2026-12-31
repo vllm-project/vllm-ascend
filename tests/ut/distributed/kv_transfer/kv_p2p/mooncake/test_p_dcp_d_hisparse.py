@@ -22,7 +22,6 @@ from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_kv_sharing import (
     serve_producer_metadata,
 )
 from tests.ut.distributed.kv_transfer.kv_p2p.mooncake.test_push_dcp import metadata as push_metadata
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
@@ -199,8 +198,8 @@ class TestPrefillDCPToDecodeHiSparse:
 
         # P group order [Indexer, Main] intentionally differs from D [Main, Indexer].
         p_groups = [
-            KVCacheGroupSpec([cls.INDEXER_LAYER], replace(indexer_spec, sfa_dcp_replicated_indexer_size=2)),
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec),
+            make_group(replace(indexer_spec, sfa_dcp_replicated_indexer_size=2), layer_names=[cls.INDEXER_LAYER]),
+            make_group(main_spec, layer_names=[cls.MAIN_LAYER]),
         ]
         producers = []
         for rank, blocks in enumerate((list(cls.REMOTE_MAIN_BLOCKS), [cls.REMOTE_MAIN_BLOCKS[0]])):
@@ -234,8 +233,8 @@ class TestPrefillDCPToDecodeHiSparse:
         serve_producer_metadata(monkeypatch, *producers, dcp_size=2)
 
         d_groups = [
-            KVCacheGroupSpec([cls.MAIN_LAYER], main_spec, host_resident=True),
-            KVCacheGroupSpec([cls.INDEXER_LAYER], indexer_spec, role=KVCacheGroupRole.HISPARSE_INDEXER),
+            make_group(main_spec, layer_names=[cls.MAIN_LAYER], host_resident=True),
+            make_group(indexer_spec, layer_names=[cls.INDEXER_LAYER], role=KVCacheGroupRole.HISPARSE_INDEXER),
         ]
         destinations = {cls.MAIN_LAYER: [hisparse_host_source], cls.INDEXER_LAYER: [indexer]}
         model_config = SimpleNamespace(

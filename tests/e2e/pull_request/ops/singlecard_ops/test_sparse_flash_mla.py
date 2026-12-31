@@ -11,7 +11,6 @@ from vllm.forward_context import override_forward_context
 
 from tests.deepseek_v41_utils import pack_test_caches, small_op_attention
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl, pack_long_kv_int8
-from vllm_ascend.core.kv_cache_compat import register_all_kvcache_specs
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.models.deepseek_v41.cache_config import DSV41_INT8_CACHE_DTYPE
@@ -298,7 +297,6 @@ def int8_kv_reference_runtime():
     if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
         pytest.skip("INT8 KV attention requires Ascend A2 or A3")
     assert enable_custom_op(), "Build and enable the vLLM Ascend custom operators"
-    register_all_kvcache_specs(None)
 
     # The CPU reference issues many small per-query matrix multiplies.
     previous_threads = torch.get_num_threads()

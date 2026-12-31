@@ -12,7 +12,7 @@ import torch_npu
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
-from vllm.v1.kv_cache_interface import SparseCacheRole
+from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.attention import indexer as indexer_module
 from vllm_ascend.attention.indexer import (
@@ -24,7 +24,6 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataConfig,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
@@ -42,7 +41,7 @@ def _make_builder(
     hisparse_stride: int | None = None,
     capture_size: int = 0,
 ) -> AscendSFAIndexerMetadataBuilder:
-    kv_cache_spec = FullAttentionSpec(
+    kv_cache_spec = AttentionSpec(
         block_size=physical_block_size,
         num_kv_heads=1,
         head_size=160,
@@ -936,18 +935,18 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, r
     backend.enable_sparse_li_c4, backend.enable_sparse_li_c8 = c4, c8
     backend.c4_k_cache_dtype, backend.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
     backend.c8_k_cache_dtype, backend.c8_k_scale_cache_dtype = torch.int8, torch.float16
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=132,
         dtype=torch.uint8,
         cache_role=SparseCacheRole.INDEXER,
-        is_draft=True,
+        topk_buffer_width=2048,
     )
     spec = backend._build_cache_spec(source, config)
     assert backend.customize_spec(spec) is spec
     assert isinstance(spec, AscendSFAIndexerCacheSpec)
-    assert spec.cache_role is source.cache_role and spec.is_draft
+    assert spec.cache_role is source.cache_role and spec.topk_buffer_width == 2048
     assert spec.sfa_dcp_replicated_indexer_size == replicas
     assert spec.scale_dim == (4 if c4 else 1 if c8 else 0)
     assert spec.head_size == (64 if c4 else 128)
@@ -992,10 +991,10 @@ def test_indexer_owner_tracks_runtime_cache_requirement(monkeypatch, mtp):
         impl.skip_topk = skip_topk
         enabled = not skip_topk or mtp
         assert owner.cache_enabled is enabled
-        specs = attn_utils.get_kv_cache_spec(config)
-        assert ("cache_owner" in specs) is enabled
+        configs = attn_utils.get_kv_cache_layer_configs(config)
+        assert ("cache_owner" in configs) is enabled
         if enabled:
-            assert specs["cache_owner"] == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))
+            assert configs["cache_owner"].spec == replace(spec, block_stride_alignment=MultipleOf(_KERNEL_BLOCK_SIZE))
             assert owner.cache_spec == spec
 
 

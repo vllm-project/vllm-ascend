@@ -42,7 +42,7 @@ from vllm.utils.torch_utils import async_tensor_h2d as async_copy_to_gpu
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu import model_runner as vllm_model_runner
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -497,9 +497,6 @@ class NPUModelRunner(GPUModelRunner):
             shared_kv_cache_layers=getattr(self, "shared_kv_cache_layers", None),
         )
         return {name: replace(configs[name], spec=spec) for name, spec in specs.items()}
-
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
 
     def _zero_null_block(self) -> None:
         # Dummy GDN state writes can alias the reserved attention block.
@@ -981,7 +978,7 @@ class NPUModelRunner(GPUModelRunner):
         """
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
-            allocate_kv_offload_topk_profile_buffers(self.get_kv_cache_spec(), self.vllm_config, sparse_cfg)
+            allocate_kv_offload_topk_profile_buffers(self.get_kv_cache_layer_configs(), self.vllm_config, sparse_cfg)
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         mc2_tokens_capacity = get_mc2_tokens_capacity()
         global_tokens = self.max_num_tokens

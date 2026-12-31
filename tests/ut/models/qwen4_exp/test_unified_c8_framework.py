@@ -156,8 +156,9 @@ def test_dcp_rejects_mismatched_compression_ratio(monkeypatch):
 def test_bf16_qsa_cache_planning(monkeypatch):
     layer, config = _make_qsa(monkeypatch, cache_dtype="auto")
     config.compilation_config = SimpleNamespace(static_forward_context={"target": layer})
-    spec = attn_utils_v2.get_kv_cache_spec(config)["target"]
-    assert spec.dtype == torch.bfloat16 and not spec.is_draft
+    layer_config = attn_utils_v2.get_kv_cache_layer_configs(config)["target"]
+    spec = layer_config.spec
+    assert spec.dtype == torch.bfloat16 and not layer_config.is_draft
     assert spec.num_head_slots == 2 and spec.state_content_bytes == 256 * 2
     assert layer.get_kv_cache_config(config).spec.dtype == torch.bfloat16
 
@@ -174,7 +175,8 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
     draft, config = _make_qsa(monkeypatch, cache_dtype=cache_dtype, draft=True)
     draft.is_draft_layer = True
     config.compilation_config = SimpleNamespace(static_forward_context={"target": target, "draft": draft})
-    specs = attn_utils_v2.get_kv_cache_spec(config)
+    layer_configs = attn_utils_v2.get_kv_cache_layer_configs(config)
+    specs = {name: lc.spec for name, lc in layer_configs.items()}
 
     assert config.cache_config.cache_dtype == cache_dtype
     assert target.qsa_kv_format is kv_format
@@ -186,7 +188,7 @@ def test_qsa_cache_planning_with_bf16_draft(monkeypatch, cache_dtype, kv_format,
 
     assert draft.qsa_kv_format is QSAKVCacheFormat.BF16
     assert draft.indexer.qsa_indexer_format is QSAIndexerFormat.BF16
-    assert specs["draft"].is_draft and specs["draft"].dtype == torch.bfloat16
+    assert layer_configs["draft"].is_draft and specs["draft"].dtype == torch.bfloat16
     assert not isinstance(specs["draft"], spec)
     cache = draft.indexer.compressed_key_cache
     assert (cache.dtype, cache.head_size) == (torch.bfloat16, 128)

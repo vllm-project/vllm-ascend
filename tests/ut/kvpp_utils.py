@@ -2,23 +2,29 @@
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import torch
 from vllm.config import ParallelConfig
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheTensor,
+    MambaSpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendIndexerKPoolTailSpec,
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+)
 from vllm_ascend.core.kv_cache_placement import (
     apply_kvpp_kv_cache_plan,
     create_kvpp_cache_allocation_plan,
@@ -110,45 +116,50 @@ def make_dspark_kvpp_case(tp=3, draft_names=None):
     return config, specs, drafts
 
 
+def _default_layer_config(spec, *, is_draft: bool = False) -> KVCacheLayerConfig:
+    if isinstance(spec, KVCacheLayerConfig):
+        return replace(spec, is_draft=True) if is_draft and not spec.is_draft else spec
+    draft = is_draft or getattr(spec, "is_draft", False)
+    if isinstance(spec, AscendIndexerKPoolTailSpec):
+        from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
+
+        return KVCacheLayerConfig(AscendCircularBufferManager.config(), spec, is_draft=draft)
+    if isinstance(spec, MambaSpec):
+        return KVCacheLayerConfig(MambaManager.config(), spec, is_draft=draft)
+    if isinstance(spec, AttentionSpec):
+        return KVCacheLayerConfig(FullAttentionManager.config(), spec, is_draft=draft)
+    raise TypeError(f"Unsupported KV cache spec: {type(spec).__name__}")
+
+
 def make_layer_cache_configs(specs, draft_names=(), manager_config=None):
     if manager_config is not None:
         return {
-            name: KVCacheLayerConfig(manager_config, spec, is_draft=name in draft_names) for name, spec in specs.items()
+            name: KVCacheLayerConfig(
+                manager_config,
+                spec.spec if isinstance(spec, KVCacheLayerConfig) else spec,
+                is_draft=name in draft_names or getattr(spec, "is_draft", False),
+            )
+            for name, spec in specs.items()
         }
-
-    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
-
-    return {
-        name: KVCacheLayerConfig(
-            legacy_manager_config(spec), spec, is_draft=name in draft_names or getattr(spec, "is_draft", False)
-        )
-        for name, spec in specs.items()
-    }
+    return {name: _default_layer_config(spec, is_draft=name in draft_names) for name, spec in specs.items()}
 
 
 def make_cache_config(specs, num_blocks=3, manager_config=None):
+    layer_configs = make_layer_cache_configs(specs, manager_config=manager_config)
     kv_cache_tensors = [
         KVCacheTensor(
-            size=num_blocks * spec.page_size_bytes,
+            size=num_blocks * lc.spec.page_size_bytes,
             layers=[name],
             offset=0,
-            layer_stride=spec.page_size_bytes,
-            block_stride=spec.page_size_bytes,
+            layer_stride=lc.spec.page_size_bytes,
+            block_stride=lc.spec.page_size_bytes,
         )
-        for name, spec in specs.items()
+        for name, lc in layer_configs.items()
     ]
-    first = next(iter(specs.values()))
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[
-            KVCacheGroup(
-                kv_cache_specs=dict(specs),
-                manager_config=manager_config or FullAttentionManager.config(),
-                block_size=first.block_size,
-                dcp_sharded=first.dcp_sharded,
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers(layer_configs)],
     )
 
 

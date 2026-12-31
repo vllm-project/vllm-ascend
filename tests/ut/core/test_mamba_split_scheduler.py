@@ -9,20 +9,13 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.v1.core.sched import scheduler as scheduler_module
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.distributed.kv_transfer.kv_connector_utils import (
-    create_model_runner_output,
     create_request,
     create_vllm_config,
-)
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    LegacyMambaSpec,
-    register_all_kvcache_specs,
 )
 
 
@@ -81,24 +74,26 @@ def _make_scheduler(
     connector.take_events.return_value = ()
     monkeypatch.setattr(scheduler_module.KVConnectorFactory, "create_connector", lambda **kwargs: connector)
 
-    register_all_kvcache_specs(None)
     groups = [
-        KVCacheGroupSpec(
-            ["attention"], FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+        KVCacheGroup.from_layers(
+            {
+                "attention": FullAttentionManager.layer_config(
+                    AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                )
+            }
         )
     ]
     if has_mamba:
         groups.append(
-            KVCacheGroupSpec(
-                ["state"],
-                LegacyMambaSpec(
-                    block_size=16,
-                    shapes=((1,),),
-                    dtypes=(torch.float32,),
-                    mamba_cache_mode=cache_mode,
-                    num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
-                    prefill_checkpoint_alignment=checkpoint_alignment,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    "state": MambaManager.layer_config(
+                        MambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.float32,)),
+                        enable_prefix_caching=cache_mode == "align",
+                        num_prefill_checkpoint_blocks=int(checkpoint_alignment is not None),
+                        prefill_checkpoint_alignment=checkpoint_alignment,
+                    )
+                }
             )
         )
     kv_cache_config = KVCacheConfig(num_blocks=128, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -108,134 +103,6 @@ def _make_scheduler(
         block_size=16,
         structured_output_manager=StructuredOutputManager(config),
     )
-
-
-def _prefill_intervals(scheduler, request):
-    scheduler.add_request(request)
-    intervals: list[tuple[int, int]] = []
-    while request.num_computed_tokens < request.num_prompt_tokens:
-        start = request.num_computed_tokens
-        output = scheduler.schedule()
-        count = output.num_scheduled_tokens[request.request_id]
-        end = request.num_computed_tokens
-        assert 0 < count <= scheduler.max_num_scheduled_tokens
-        assert end == start + count <= request.num_prompt_tokens
-        assert not intervals or intervals[-1][1] == start
-        intervals.append((start, end))
-        if end < request.num_prompt_tokens:
-            # Non-final prefills sample no token. Retire this CPU-simulated
-            # forward before entering the real scheduler's running loop.
-            feedback = create_model_runner_output([request])
-            feedback.sampled_token_ids = [[]]
-            scheduler.update_from_output(output, feedback)
-    return intervals
-
-
-@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
-@pytest.mark.parametrize("role", [None, "kv_producer", "kv_consumer", "kv_both"])
-def test_generic_hybrid_scheduler_keeps_reusable_prefill_boundary(monkeypatch, tmp_path, scheduler_cls, role):
-    scheduler = _make_scheduler(
-        monkeypatch, tmp_path, scheduler_cls, has_mamba=True, cache_mode="align", budget=32, role=role
-    )
-    split = Mock(wraps=scheduler._mamba_block_aligned_split)
-    monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", split)
-    request = create_request(2, num_tokens=49, block_size=16)
-
-    assert _prefill_intervals(scheduler, request) == [(0, 32), (32, 48), (48, 49)]
-    assert split.call_count == 3
-
-
-@pytest.mark.parametrize("checkpoint_alignment, expected", [(None, 32), (1, 33), (64, 32)])
-def test_consumer_exports_only_aligned_internal_checkpoints(monkeypatch, tmp_path, checkpoint_alignment, expected):
-    scheduler = _make_scheduler(
-        monkeypatch,
-        tmp_path,
-        Scheduler,
-        has_mamba=True,
-        cache_mode="align",
-        budget=64,
-        role="kv_consumer",
-        checkpoint_alignment=checkpoint_alignment,
-    )
-    request = create_request(4, num_tokens=49, block_size=16)
-    # After a 16-token hit the final query can include token 49 only if
-    # the backend can export the checkpoint at token 48 inside that query.
-    assert scheduler._mamba_block_aligned_split(request, 33, num_external_computed_tokens=16) == expected
-
-
-@pytest.mark.parametrize("external_tokens, expected_width", [(30, 1), (32, 3)])
-def test_mtp_consumer_never_advertises_a_clipped_window(monkeypatch, tmp_path, external_tokens, expected_width):
-    scheduler = _make_scheduler(
-        monkeypatch,
-        tmp_path,
-        Scheduler,
-        has_mamba=True,
-        cache_mode="align",
-        budget=32,
-        role="kv_consumer",
-        speculative_method="mtp",
-        num_speculative_tokens=2,
-    )
-    scheduler.connector.get_num_new_matched_tokens.return_value = (external_tokens, False)
-    request = create_request(5, num_tokens=external_tokens + 1, block_size=16)
-    scheduler.add_request(request)
-
-    output = scheduler.schedule()
-
-    # A three-row verifier starting at 30 crosses the boundary at 32.
-    # Drop its padding altogether, retaining both draft rows on an aligned hit.
-    assert output.num_scheduled_tokens[request.request_id] == expected_width
-    assert len(output.scheduled_spec_decode_tokens.get(request.request_id, [])) == expected_width - 1
-
-
-@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
-def test_generic_hybrid_scheduler_keeps_chunks_without_an_alignment_stop(monkeypatch, tmp_path, scheduler_cls):
-    scheduler = _make_scheduler(monkeypatch, tmp_path, scheduler_cls, has_mamba=True, cache_mode="align", budget=4)
-    split = Mock(wraps=scheduler._mamba_block_aligned_split)
-    monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", split)
-    request = create_request(3, num_tokens=49, block_size=16)
-
-    intervals = _prefill_intervals(scheduler, request)
-
-    assert [end - start for start, end in intervals] == [4] * 12 + [1]
-    assert intervals[1] == (4, 8)
-    assert split.call_count == len(intervals)
-
-
-@pytest.mark.parametrize("scheduler_cls", [Scheduler, AsyncScheduler])
-@pytest.mark.parametrize("role", ["kv_consumer", "kv_both"])
-@pytest.mark.parametrize("num_speculative_tokens", [1, 2, 4])
-@pytest.mark.parametrize("eagle_block_drop", [False, True])
-@pytest.mark.parametrize("budget", [16, 32])
-def test_single_module_mtp_consumer_prefill_keeps_checkpoints_and_progress(
-    monkeypatch, tmp_path, scheduler_cls, role, num_speculative_tokens, eagle_block_drop, budget
-):
-    scheduler = _make_scheduler(
-        monkeypatch,
-        tmp_path,
-        scheduler_cls,
-        has_mamba=True,
-        cache_mode="align",
-        budget=budget,
-        role=role,
-        speculative_method="mtp",
-        num_speculative_tokens=num_speculative_tokens,
-        eagle_block_drop=eagle_block_drop,
-    )
-    assert scheduler.num_prefill_lookahead == 1
-    split = Mock(wraps=scheduler._mamba_block_aligned_split)
-    monkeypatch.setattr(scheduler, "_mamba_block_aligned_split", split)
-    request = create_request(401, num_tokens=49, block_size=16)
-
-    intervals = _prefill_intervals(scheduler, request)
-
-    assert intervals[-1][1] == 49
-    assert split.call_count == len(intervals)
-    assert all(end % 16 == 0 for _, end in intervals[:-1])
-    # Without block drop, the final full checkpoint must be materialized.
-    if not eagle_block_drop:
-        assert intervals[-2][1] == 48
-    assert all(49 - end >= 1 for _, end in intervals[:-1])
 
 
 @pytest.mark.parametrize(

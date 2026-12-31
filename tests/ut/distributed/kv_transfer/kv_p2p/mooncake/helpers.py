@@ -1,15 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared builders for refactored Mooncake connector tests."""
 
+from collections.abc import Sequence
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import torch
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVCacheSpec, KVCacheTensor, MambaSpec, ManagerConfig
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheGroup,
+    KVCacheGroupRole,
+    KVCacheSpec,
+    KVCacheTensor,
+    MambaSpec,
+    ManagerConfig,
+)
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolTailSpec,
     AscendSFAIndexerCacheSpec,
@@ -40,12 +48,24 @@ def make_kv_cache_tensor(
     return KVCacheTensor(size=size, layers=layers, layer_stride=layer_stride, block_stride=block_stride, offset=offset)
 
 
-def make_group(spec: KVCacheSpec, policy: ManagerConfig | None = None) -> KVCacheGroup:
+def make_group(
+    spec: KVCacheSpec,
+    policy: ManagerConfig | None = None,
+    *,
+    layer_names: Sequence[str] | None = None,
+    host_resident: bool = False,
+    enable_kv_transfer: bool = True,
+    role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT,
+) -> KVCacheGroup:
+    names = list(layer_names) if layer_names is not None else ["layer.0"]
     return KVCacheGroup(
-        kv_cache_specs={"layer.0": spec},
+        kv_cache_specs=dict.fromkeys(names, spec),
         manager_config=policy or FullAttentionManager.config(),
         block_size=spec.block_size,
         dcp_sharded=spec.dcp_sharded,
+        host_resident=host_resident,
+        enable_kv_transfer=enable_kv_transfer,
+        role=role,
     )
 
 
@@ -53,8 +73,8 @@ def make_attention_spec(block_size: int = 16) -> AttentionSpec:
     return AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16, dcp_sharded=False)
 
 
-def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttentionSpec:
-    return FullAttentionSpec(
+def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
         head_size=8,
@@ -63,32 +83,32 @@ def make_full_spec(block_size: int = 16, num_kv_heads: int = 1) -> FullAttention
     )
 
 
-def make_sliding_spec(block_size: int = 16) -> SlidingWindowSpec:
-    return SlidingWindowSpec(
+def make_sliding_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=8,
         dtype=torch.float16,
-        sliding_window=64,
         dcp_sharded=False,
     )
 
 
 def make_mamba_spec(block_size: int = 16) -> MambaSpec:
-    return LegacyMambaSpec(
+    return MambaSpec(
         block_size=block_size,
         shapes=((3, 16), (2, 4, 4)),
         dtypes=(torch.float16, torch.float16),
     )
 
 
-def make_circular_spec(block_size: int = 16) -> CircularBufferSpec:
-    return CircularBufferSpec(
+def make_circular_spec(block_size: int = 16) -> AttentionSpec:
+    return AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
         head_size=8,
         head_size_v=0,
         dtype=torch.float32,
+        dcp_sharded=False,
     )
 
 

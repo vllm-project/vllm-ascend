@@ -10,10 +10,11 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager, MambaManager
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
+from tests.ut.distributed.ascend_store.cache_config_helpers import make_kv_group
 
 # isort: split
 from tests.ut.distributed.ascend_store import test_pool_scheduler as scheduler_tests
@@ -138,18 +139,14 @@ def test_six_region_restore_uses_external_bytes_and_preserves_other_owners(backe
     np.testing.assert_array_equal(destination, expected)
 
 
-def _single_layer_group(name, spec, manager_cls=FullAttentionManager) -> KVCacheGroup:
-    return KVCacheGroup.from_layers({name: manager_cls.layer_config(spec)})
-
-
 @pytest.fixture
 def worker_factory():
     case = unittest.TestCase()
 
     def create(backend_name, group_count=2):
         groups = [
-            _single_layer_group(
-                f"model.layers.{index}.attn",
+            make_kv_group(
+                [f"model.layers.{index}.attn"],
                 AttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype="uint8"),
             )
             for index in range(group_count)
@@ -268,11 +265,11 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
     )
     gdn_layer, ple_layer = "model.layers.1.linear_attn", "model.ple"
     groups = [
-        _single_layer_group("model.layers.0.self_attn.attn", main),
-        _single_layer_group("model.layers.0.self_attn.indexer.raw_key_cache", raw, CircularBufferManager),
-        _single_layer_group("model.layers.0.self_attn.indexer.compressed_key_cache", compressed),
-        _single_layer_group(gdn_layer, gdn, MambaManager),
-        _single_layer_group(ple_layer, ple, MambaManager),
+        make_kv_group(["model.layers.0.self_attn.attn"], main),
+        make_kv_group(["model.layers.0.self_attn.indexer.raw_key_cache"], raw, CircularBufferManager),
+        make_kv_group(["model.layers.0.self_attn.indexer.compressed_key_cache"], compressed),
+        make_kv_group([gdn_layer], gdn, MambaManager),
+        make_kv_group([ple_layer], ple, MambaManager),
     ]
     blocks = 5
     config = get_qwen4_exp_kv_cache_config(

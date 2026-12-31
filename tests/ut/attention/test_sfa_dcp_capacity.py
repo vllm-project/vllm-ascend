@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.worker.utils import AttentionGroup
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
@@ -63,11 +64,10 @@ def _create_attention_group(spec, config, indexer):
             return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
         ),
     ):
-        kwargs = {}
-        from vllm.v1.kv_cache_interface import KVCacheGroup
-
-        kwargs["kv_cache_group"] = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
-        group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128, **kwargs)
+        kv_cache_group = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec}))
+        group.create_metadata_builders(
+            config, torch.device("cpu"), kernel_block_size=128, kv_cache_group=kv_cache_group
+        )
     return group
 
 
@@ -80,7 +80,9 @@ def test_dcp_factory_preserves_complete_physical_pages(indexer, physical_size, m
     spec = spec_cls(block_size=physical_size, num_kv_heads=1, head_size=128, dtype=torch.uint8)
     group = _create_attention_group(spec, config, indexer)
     builder = group.get_metadata_builder()
-    physical_cols = spec.max_num_blocks_per_req(config, max_len)
+    physical_cols = KVCacheGroup.from_layers(make_layer_cache_configs({"layer": spec})).max_num_blocks_per_req(
+        config, max_len
+    )
     split = physical_size // 128
     assert builder.blocks_per_phys_block == split
     assert builder.max_local_block_table_cols == physical_cols * split
