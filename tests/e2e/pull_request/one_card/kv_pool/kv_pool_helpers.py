@@ -7,11 +7,7 @@ manager, the three measurement phases and the gated A/B runner live here.
 The per-backend test files import :func:`run` and call it with their backend;
 one scenario per driver file, so CI schedules, times and watchdogs each one on
 its own. ``test_qwen38_mooncake_bulk_tier2_a2.py`` and
-``test_qwen38_mooncake_layerwise_tier3_a2.py`` are the mooncake drivers, and
-the memcache driver (``test_qwen38_memcache_pool_ab_a2.py``) lands once the
-loop-1 runner reserves the hugepages its local service needs. The memcache
-implementation below is therefore exercised only on demand
-(``QWEN38_POOL_ENABLE_MEMCACHE=1``) until that driver returns.
+``test_qwen38_mooncake_layerwise_tier3_a2.py`` are the mooncake drivers.
 
 Environment knobs:
 
@@ -30,25 +26,6 @@ Environment knobs:
   NIC (score >= ``QWEN38_POOL_HCCL_IF_MIN_SCORE``, default ``80``); a job pod
   that exposes only its overlay logs the candidates and leaves the variables
   unset, because such a pod needs host networking to reach that plane;
-- ``KV_POOL_MEMCACHE_UBSIO_DISK``: raw block device used for the memcache
-  tier-3 UBS IO storage. When unset the case probes the known provisioning
-  locations in order - ``/mnt/boostio`` (bind-mount convention) then any
-  device-plugin injected ``/dev/loop[0-7]`` node (lowest index first; the node
-  number the plugin publishes drifts between runs) - and falls back to
-  ``/dev/loop0`` so the skip reason names the expected path. The path must be a
-  *block device* - dedicated, unmounted, no filesystem signature, and not the
-  backing image file: the ubsio SDK rejects non-block paths late and
-  cryptically, so the test checks it up front;
-- ``KV_POOL_MEMCACHE_UBSIO_DEVICES``: UBS IO standalone device count (default
-  ``TP_SIZE``, one per DRAM-enabled local service);
-- ``KV_POOL_MEMCACHE_DRAM_TIER``: memcache pool DRAM tier size written to
-  ``ock.mmc.local_service.dram.size`` (default ``8GB`` for tier-3). The tier-3
-  legs are eviction-free by design, so the tier must hold the whole working
-  set: a TP=1 layerwise save pre-allocates ~4.5GB for one 16128-token prefix;
-- ``KV_POOL_MEMCACHE_TIER3_ALLOW_TP1``: ``1`` runs the memcache tier-3 leg on
-  TP=1 even when the measured DRAM tier is below 8GB;
-- ``QWEN38_POOL_ENABLE_MEMCACHE``: ``1`` un-parks the memcache scenarios (they
-  skip by default until the runner reserves hugepages);
 - ``QWEN38_POOL_DEVICE_ROCE``: ``1`` pins the mooncake legs to the device RoCE
   transport (``ASCEND_GLOBAL_RESOURCE_CONFIG`` with
   ``protocol_desc=["roce:device"]``, ``HCCL_INTRA_PCIE_ENABLE=0``,
@@ -64,9 +41,7 @@ Environment knobs:
   ``QWEN38_POOL_PERF_HIT_FLOOR`` (default ``0.90``) of the theoretical full
   prefix hit for its throughput to count;
 - ``QWEN38_POOL_PERF_ATTEMPTS``: re-measure a scenario up to this many times
-  when the A/B verdict misses (default ``3``);
-- ``KV_POOL_DRIVER_VERSION_INFO``: path probed by the memcache driver check
-  (default ``/usr/local/Ascend/driver/version.info``).
+  when the A/B verdict misses (default ``3``).
 """
 
 import ipaddress
@@ -74,7 +49,6 @@ import json
 import math
 import os
 import shutil
-import stat
 import subprocess
 import tempfile
 import threading
@@ -82,11 +56,9 @@ import time
 from contextlib import ExitStack, contextmanager
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
-from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import pytest
 import regex as re
 from vllm import SamplingParams
 from vllm.transformers_utils.utils import maybe_model_redirect
@@ -94,11 +66,8 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
-from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig, MooncakeKVPoolConfig
-from tests.e2e.common.single_node.kv_pool_runtime import (
-    SingleNodeMemcacheManager,
-    SingleNodeMooncakeManager,
-)
+from tests.e2e.common.kv_pool.config import MooncakeKVPoolConfig
+from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMooncakeManager
 from tests.e2e.conftest import VllmRunner
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
@@ -173,7 +142,6 @@ POOL_MAX_TOKENS = 16
 # UBS IO layer; reads return through its DRAM buffer via rewarm) with the
 # SSD medium read-back left to the platform fix and a Nightly layer.
 DRAM_TIER = "4GB"
-MEMCACHE_SSD_DRAM_TIER = "4GB"
 # The mooncake tier-3 DRAM tier stays env-overridable so the DRAM -> SSD
 # offload and read-back path can be exercised on demand: a 16K prompt holds
 # roughly 600MB of KV per rank, so 128MB overflows the tier and forces the
@@ -272,20 +240,6 @@ TOTAL_TIMEOUT_SECONDS = int(os.environ.get("QWEN38_POOL_TOTAL_TIMEOUT_SECONDS", 
 # 12% while costing nothing on the happy path, because extra attempts only run when
 # an earlier one misses the gate.
 PERF_ATTEMPTS = int(os.environ.get("QWEN38_POOL_PERF_ATTEMPTS", "3"))
-# memcache_hybrid allocates its local-service buffers through the Ascend
-# memory-fabric ("mf") path. The A2 slices available to this file answer "the
-# current version of ascend driver does not support mf": hybm_init fails and the
-# local service never starts, which reaches pytest only as an opaque "Engine core
-# initialization failed". Keep the memcache scenarios opt-in so such a slice
-# reports a skip with the reason instead of a failure.
-ENABLE_MEMCACHE = os.environ.get("QWEN38_POOL_ENABLE_MEMCACHE", "0") == "1"
-# memcache reports its init failures as an opaque "Engine core initialization
-# failed" while the reason (hybm / driver mf capability) only appears on stderr.
-# "error" keeps CI logs small; "debug" adds the configuration and start-up trace.
-# The service rejects anything outside debug|info|warn|error by exiting 0 with
-# "Invalid value for <ock.mmc.log_level>", which surfaces as
-# "service exited before becoming ready with code 0" - so validate it here.
-MEMCACHE_LOG_LEVEL = os.environ.get("QWEN38_POOL_MEMCACHE_LOG_LEVEL", "error")
 # V1: confine the test process (and therefore every subprocess it spawns, including
 # the pool master and the engine workers before vllm-ascend re-binds them) to one
 # CPU set. This is the only knob here that can *reduce* variance: on a shared A2 box
@@ -294,25 +248,6 @@ MEMCACHE_LOG_LEVEL = os.environ.get("QWEN38_POOL_MEMCACHE_LOG_LEVEL", "error")
 # needs no capability; "1" auto-discovers the NUMA-local core list of the card in
 # use, or pass an explicit list such as "144-167".
 CPU_ISOLATE = os.environ.get("QWEN38_POOL_CPU_ISOLATE", "0").strip()
-if MEMCACHE_LOG_LEVEL not in {"debug", "info", "warn", "error"}:
-    raise ValueError(
-        f"QWEN38_POOL_MEMCACHE_LOG_LEVEL={MEMCACHE_LOG_LEVEL!r} is rejected by the memcache "
-        "service; use one of debug, info, warn, error"
-    )
-
-# hybm reads the driver version before it enables "mf"; when the container cannot
-# see the version file the pool fails with "read version is empty" and
-# "the current version of ascend driver does not support mf". Probe the file so a
-# slice without it skips with that reason instead of failing.
-DRIVER_VERSION_INFO = Path(os.environ.get("KV_POOL_DRIVER_VERSION_INFO", "/usr/local/Ascend/driver/version.info"))
-
-
-def _driver_reports_mf_capable_driver() -> bool:
-    try:
-        return "Version=" in DRIVER_VERSION_INFO.read_text(errors="ignore")
-    except OSError:
-        return False
-
 
 # Experiment hook: when KEEP_SAMPLES points at a JSON path, every perf phase
 # appends its p50/p80/p95/throughput there so a driver script can compare cells.
@@ -369,99 +304,7 @@ AB_MODE = os.environ.get("KV_POOL_AB_MODE", "gate")
 # control leg, against 0.68-0.86 for a sequential comparison. 0.30 sits above the
 # best of those ceilings with room for host noise and still fails a pool that
 # stops hitting (~0.1x, since the prompts then re-prefill from scratch).
-THROUGHPUT_LIMITS = {"default": 0.30, "memcache_bulk_tier2": 0.25, "memcache_layerwise_tier3": 0.20}
-# UBS IO raw cache device resolution (kept in the test file on purpose: the
-# /e2e comment flow resolves the reusable workflow from the default branch, so
-# only code that ships with the PR is guaranteed to run here).
-#   1. KV_POOL_MEMCACHE_UBSIO_DISK wins outright (dev boxes pass /dev/loopN);
-#   2. otherwise probe the known provisioning locations in order: the
-#      bind-mount convention /mnt/boostio, then any Kubernetes device-plugin
-#      injected /dev/loop[0-7] node (ContainerPath = HostPath, cgroup opened
-#      rwm; the plugin's node number drifts between runs, so probe them all);
-#   3. with no candidate present, keep /dev/loop0 so the skip reason names the
-#      provisioning path the case expects.
-_UBSIO_DISK_CANDIDATES = ("/mnt/boostio",)
-
-
-def _probe_ubsio_disk() -> str:
-    """Probe for a device-plugin injected loop node, lowest index first."""
-    available = [f"/dev/loop{i}" for i in range(8) if os.path.exists(f"/dev/loop{i}")]
-    if available:
-        print(
-            f"[kv_pool_a2] UBS IO loop-device probe: {available[0]} (candidates found: {', '.join(available)})",
-            flush=True,
-        )
-        return available[0]
-    print(
-        "[kv_pool_a2] UBS IO loop-device probe: no /dev/loop[0-7] device found; "
-        "tier-3 will skip unless KV_POOL_MEMCACHE_UBSIO_DISK points at one",
-        flush=True,
-    )
-    return "/dev/loop0"
-
-
-def _resolve_ubsio_disk() -> str:
-    override = os.environ.get("KV_POOL_MEMCACHE_UBSIO_DISK")
-    if override:
-        return override
-    for candidate in _UBSIO_DISK_CANDIDATES:
-        if os.path.exists(candidate):
-            return candidate
-    return _probe_ubsio_disk()
-
-
-MEMCACHE_UBSIO_DISK = _resolve_ubsio_disk()
-MEMCACHE_UBSIO_DEVICES = int(os.environ.get("KV_POOL_MEMCACHE_UBSIO_DEVICES", TP_SIZE))
-MEMCACHE_UBSIO_MEM_GB = int(os.environ.get("KV_POOL_MEMCACHE_UBSIO_MEM_GB", "8"))
-# Tier-3 default: the layerwise save pre-allocates every layer group of the
-# prefix before writing, and one 16128-token prefix needs ~4.5GB, so the 4GB
-# tier-2 default overflows and the pool reports 0 of 16128 hits. 16GB also
-# covers one prefix plus working set (verified on the 148 box:
-# 8GB and 16GB both pass, 4GB fails; 16GB is the safer choice when several
-MEMCACHE_TIER3_DRAM_TIER = os.environ.get("KV_POOL_MEMCACHE_DRAM_TIER", "8GB")
-
-
-def _dram_tier_gb(spec: str) -> float:
-    """Parse a tier size like ``16GB`` / ``512MB`` / bytes into gigabytes."""
-    raw = spec.strip().upper()
-    try:
-        if raw.endswith("GB"):
-            return float(raw[:-2])
-        if raw.endswith("G"):
-            return float(raw[:-1])
-        if raw.endswith("MB"):
-            return float(raw[:-2]) / 1024.0
-        if raw.endswith("M"):
-            return float(raw[:-1]) / 1024.0
-        return float(raw) / (1024.0**3)
-    except ValueError:
-        return 0.0
-
-
-# Only the keys memcache_hybrid 1.3.0 actually knows are exposed; anything else is
-# dropped by the service silently, which is how an earlier triage lost time on a
-# misspelt watermark. Each is opt-in and written only when set.
-MEMCACHE_UBSIO_EXTRA: dict[str, Any] = {}
-for _env, _key, _cast in (
-    ("KV_POOL_MEMCACHE_UBSIO_FORCE_NEW_DISK", "ubsio.standalone.force_new_disk", bool),
-    ("KV_POOL_MEMCACHE_UBSIO_PARTITION_COUNT", "ubsio.wcache.partition_count", int),
-    ("KV_POOL_MEMCACHE_UBSIO_RCACHE_EVICT", "ubsio.rcache.evict_water_level", int),
-    ("KV_POOL_MEMCACHE_UBSIO_WCACHE_EVICT", "ubsio.wcache.evict_water_level", int),
-):
-    raw = os.environ.get(_env)
-    if raw is None or raw == "":
-        # mypy cannot see that the walrus form narrows `raw`, and the explicit
-        # None check keeps the loop body's argument types unambiguous.
-        continue
-    MEMCACHE_UBSIO_EXTRA[_key] = _cast(raw) if _cast is not bool else raw not in ("0", "false")
-# The tier-3 case skips below TP=2: on a single local_service process the 4GB
-# default DRAM tier is smaller than the ~4.5GB a 16128-token layerwise save
-# pre-allocates, so the save is abandoned and every round reports 0 hits. Set
-# this to probe that configuration anyway; pair it with
-# KV_POOL_MEMCACHE_DRAM_TIER>=8GB (verified passing on 8GB and 16GB tiers).
-MEMCACHE_TIER3_ALLOW_TP1 = os.environ.get("KV_POOL_MEMCACHE_TIER3_ALLOW_TP1", "0") == "1"
-
-
+THROUGHPUT_LIMITS = {"default": 0.30}
 # Natural-language bases for the tier-3 pressure prefixes; see
 # SSD_PRESSURE_PROMPTS. A per-index, per-run nonce is appended at use time so a
 # prefix from an earlier run can never be served instead of a fresh write
@@ -564,43 +407,6 @@ def _mooncake_pool_config(tier_ssd: bool, case_name: str) -> MooncakeKVPoolConfi
         metrics_port=get_open_port(),
         config=config,
         master_extra_args=master_extra_args,
-    )
-
-
-def _memcache_pool_config(tier_ssd: bool) -> MemcacheKVPoolConfig:
-    local: dict[str, Any] = {
-        "ock.mmc.log_level": MEMCACHE_LOG_LEVEL,
-        "ock.mmc.local_service.world_size": 256,
-        # Official A2 recommendation (KV pool guide): device_rdma (RoCE).
-        "ock.mmc.local_service.protocol": "device_rdma",
-        "ock.mmc.local_service.dram.size": DRAM_TIER,
-    }
-    meta: dict[str, Any] = {
-        "ock.mmc.log_level": MEMCACHE_LOG_LEVEL,
-        # The meta service also starts an HTTP metrics endpoint. Pin it to a
-        # free port: the default 8000 collides with host services under
-        # --network=host.
-        "ock.mmc.meta_service.metrics_url": f"http://127.0.0.1:{get_open_port()}",
-    }
-    if tier_ssd:
-        # Tier 3: UBS IO manages a raw (unmounted) block device as the SSD
-        # tier. The 8GB/die UBS IO DRAM buffer holds the whole working set, so
-        # reads return through it via rewarm while the SSD medium stays
-        # armed-but-idle (deliberate; see the tier sizing comment above 鈥?the
-        # eviction/overflow paths to the medium are broken on this stack and
-        # the DRAM tier is sized to never trigger them). No evict watermarks:
-        # the defaults never trigger at this utilization and explicit ones
-        # only activate the broken eviction path.
-        local["ock.mmc.local_service.storage.enabled"] = True
-        local["ock.mmc.local_service.dram.size"] = MEMCACHE_TIER3_DRAM_TIER
-        local["ubsio.disk.path"] = MEMCACHE_UBSIO_DISK
-        local["ubsio.mem.size_in_gb"] = MEMCACHE_UBSIO_MEM_GB
-        local["ubsio.standalone.device_count"] = MEMCACHE_UBSIO_DEVICES
-        local.update(MEMCACHE_UBSIO_EXTRA)
-    return MemcacheKVPoolConfig(
-        meta_service_port=get_open_port(),
-        config_store_port=get_open_port(),
-        config={"meta": meta, "local": local},
     )
 
 
@@ -725,8 +531,6 @@ def _leg(
                     # do not leak disk space.
                     stack.callback(shutil.rmtree, ssd_root, ignore_errors=True)
                 pool = stack.enter_context(SingleNodeMooncakeManager(mooncake_config, case_name))
-            else:
-                pool = stack.enter_context(SingleNodeMemcacheManager(_memcache_pool_config(tier_ssd), case_name))
             stack.enter_context(patch.dict(os.environ, pool.server_envs))
             extra_config: dict[str, Any] = {
                 "backend": backend,
@@ -1239,7 +1043,6 @@ def _log_env_diagnostics(case: str) -> None:
         f"migratepages={migratepages} nice_minus5={nice_ok} cpu_isolate={CPU_ISOLATE}",
         flush=True,
     )
-    _log_ubsio_disk(case)
 
 
 def _ipv4_by_interface() -> dict[str, list[str]]:
@@ -1375,30 +1178,6 @@ def _apply_collective_if_env(case: str) -> None:
     os.environ["TP_SOCKET_IFNAME"] = ip_if
 
 
-def _log_ubsio_disk(case: str) -> None:
-    """Print the tier-3 device state that every skip decision below depends on.
-
-    The workflow's log pipeline mangles pytest skip reasons (observed as
-    ``SKIPPED[INFO] Model cache cleared`` with the real reason dropped), so the
-    disk facts - path, existence, block-device bit, stat mode and symlink
-    target - are printed up front for every memcache tier-3 run.
-    """
-    exists = os.path.exists(MEMCACHE_UBSIO_DISK)
-    if exists:
-        mode = os.stat(MEMCACHE_UBSIO_DISK).st_mode
-        kind = "block" if stat.S_ISBLK(mode) else ("dir" if stat.S_ISDIR(mode) else "file")
-        target = os.path.realpath(MEMCACHE_UBSIO_DISK)
-        detail = f"exists=True type={kind} mode={oct(mode & 0o170000)} real={target}"
-    else:
-        detail = "exists=False (not mounted in this container)"
-    print(
-        f"[kv_pool_a2] {case}: ubsio_disk {MEMCACHE_UBSIO_DISK!r} {detail} "
-        f"tier={MEMCACHE_TIER3_DRAM_TIER} tier_gb={_dram_tier_gb(MEMCACHE_TIER3_DRAM_TIER):g} "
-        f"devices={MEMCACHE_UBSIO_DEVICES}",
-        flush=True,
-    )
-
-
 _LAST_PROGRESS_SECONDS = time.monotonic()
 _WATCHDOG_STARTED = False
 
@@ -1450,6 +1229,8 @@ def _start_stall_watchdog() -> None:
 
 def run(backend: str, use_layerwise: bool) -> None:
     """Run one A/B scenario; each per-backend driver file calls this once."""
+    if backend != "mooncake":
+        raise ValueError(f"unsupported A2 KV-pool backend: {backend!r}")
 
     tier_ssd = use_layerwise
     mode = "layerwise" if use_layerwise else "bulk"
@@ -1459,73 +1240,6 @@ def run(backend: str, use_layerwise: bool) -> None:
     # Kubernetes job pod the auto-picked overlay interface cannot create its
     # RoCE endpoint (E19999 HcommEndpointCreate).
     _apply_collective_if_env(case)
-
-    if backend == "memcache" and not ENABLE_MEMCACHE:
-        # The memcache scenarios are parked until the loop-1 runner finishes
-        # stabilising: the job container still reports no reserved hugepages,
-        # and the hybm host-memory fabric then aborts the local service with
-        # ENOMEM whenever the pooled DRAM tier (4GB tier-2, 8GB tier-3) cannot
-        # be mmap'd (runs 45219536792, 45305264291, 45528263688, 45535186724;
-        # the scenarios passed on the same runner whenever the host happened to
-        # have the memory free, so this is infra, not the pool). Both scenarios
-        # pass on demand: single-scenario runs and 148/145 dev boxes all report
-        # full 16128-token hits and PASS verdicts. Re-enable by removing this
-        # skip once the runner reserves hugepages (nr_hugepages) or the node's
-        # free memory is stable.
-        pytest.skip(
-            "memcache scenarios are parked on this runner: the container reports "
-            "no reserved 2MB hugepages and the hybm local service aborts with "
-            "ENOMEM when the pooled DRAM tier cannot be mmap'd. Passes on demand "
-            "(dev boxes + single-scenario runs); re-enable once the runner "
-            "reserves hugepages."
-        )
-
-    if (
-        backend == "memcache"
-        and tier_ssd
-        and TP_SIZE < 2
-        and _dram_tier_gb(MEMCACHE_TIER3_DRAM_TIER) < 8.0
-        and not MEMCACHE_TIER3_ALLOW_TP1
-    ):
-        # Root cause of the TP=1 0-hit false negative (memcache_hybrid 1.3.0,
-        # traced from the meta debug log on the 80.48.37.148 box): the layerwise
-        # save pre-allocates every layer group before writing any blob, and one
-        # 16128-token prefix needs ~4.53GB (group0 18 x 234881024B plus three
-        # 205258752B groups). The 4GB default DRAM tier overflows on the first
-        # save; CheckAndEvict only finds the request's own in-flight blobs,
-        # which the 300s client write lease protects, and the allocator
-        # force-evicts on fragmentation only (not on plain OOM), so nothing is
-        # evictable. group1-3 fail with error code=-1, pool_worker abandons the
-        # whole save (return False) and R2 reports 0 of 16128. TP=2 passes
-        # because RandomAssign spreads group0 across the two 4GB ranks.
-        #
-        # Fix: size the DRAM tier to at least the TP=2 aggregate. Verified on
-        # the 148 box (loop block device, /dev/loop10): KV_POOL_MEMCACHE_DRAM_TIER
-        # 8GB and 16GB both pass (perf 322560/322560 hits, token_hit_rate=100%,
-        # B-leg prefix reuse 16128); 4GB fails as described. At 8GB a second
-        # disjoint prefix (the R4 must-miss round) only partially allocates,
-        # which is harmless there but worth 16GB when several long prefixes are
-        # saved concurrently.
-        #
-        # Ruled out during the earlier triage (before the tier sizing was
-        # understood): device type (loop with and without direct-io, a real raw
-        # NVMe, and the reference ubsio image), ubsio.standalone.device_count 1
-        # and 2, ubsio.wcache.evict_water_level 0 (L3-primary) and 85 (L2.5),
-        # ubsio.mem.size_in_gb 8 and 10, and control-plane connect retries
-        # (the passing tier-2 leg logs the same MetaNetClient retries). One
-        # requirement found there stands: ubsio.disk.path must be a *block
-        # device*; a plain file is rejected with "Disk path is not available
-        # for raw cache ... the configured path is not a block device" and the
-        # local service never starts.
-        pytest.skip(
-            "memcache tier-3 needs TP>=2 at the 4GB default DRAM tier: one "
-            "16128-token layerwise save pre-allocates ~4.53GB on the single "
-            "local_service process, the save is abandoned and the pool reports "
-            "0 of 16128 expected hits (tier-2 on the same card reports 16128). "
-            "Run it with KV_POOL_MEMCACHE_TIER3_ALLOW_TP1=1 plus "
-            "KV_POOL_MEMCACHE_DRAM_TIER>=8GB (verified passing at 8GB and 16GB). "
-            "The tier-3 default is 8GB, so this fires only when it is reduced."
-        )
 
     _start_stall_watchdog()
     _touch_progress()
@@ -1551,43 +1265,6 @@ def run(backend: str, use_layerwise: bool) -> None:
                 "without them on A2.",
                 flush=True,
             )
-    if backend == "memcache" and not ENABLE_MEMCACHE and not _driver_reports_mf_capable_driver():
-        pytest.skip(
-            "memcache_hybrid allocates its local-service buffers through the Ascend "
-            "memory-fabric (mf) path, and this runner's driver answers 'the current version "
-            "of ascend driver does not support mf' (hybm_init fails, then 'Failed to init "
-            "smem bm'), so the pool cannot start here. This check probes "
-            f"{DRIVER_VERSION_INFO} (override with KV_POOL_DRIVER_VERSION_INFO) and runs the "
-            "memcache scenarios automatically when it is readable; "
-            "QWEN38_POOL_ENABLE_MEMCACHE=1 forces them on regardless."
-        )
-    if backend == "memcache" and tier_ssd:
-        # Skip-decision inputs, printed before the checks below run (the reason
-        # text is unreliable in the CI log pipeline).
-        _log_ubsio_disk(case)
-    if backend == "memcache" and tier_ssd and not os.path.exists(MEMCACHE_UBSIO_DISK):
-        pytest.skip(
-            f"memcache tier-3 needs a raw UBS IO block device; neither the "
-            f"bind-mount convention {_UBSIO_DISK_CANDIDATES} nor a device-plugin "
-            "injected /dev/loop[0-7] node exists in this container "
-            "(no mount point, no filesystem signature; a loop device is fine - "
-            "provision one on the host, e.g. truncate -s 64G file && losetup "
-            "-f --show file, then expose it to the job either as a bind-mounted "
-            "node at /mnt/boostio or through the Kubernetes device plugin at "
-            "a /dev/loop[0-7] node; or set KV_POOL_MEMCACHE_UBSIO_DISK)."
-        )
-
-    if backend == "memcache" and tier_ssd and not stat.S_ISBLK(os.stat(MEMCACHE_UBSIO_DISK).st_mode):
-        # Rejected up front because the ubsio SDK aborts late and cryptically on
-        # a non-block path ("Disk path is not available for raw cache ... the
-        # configured path is not a block device") after the local service is
-        # already half-started, which reads like a pool failure.
-        pytest.skip(
-            f"memcache tier-3 UBS IO path {MEMCACHE_UBSIO_DISK!r} is not a block "
-            "device: bind-mount the loop device node itself (e.g. --device "
-            "/dev/loopN or -v /dev/loopN:/mnt/boostio), not the backing image "
-            "file, or point KV_POOL_MEMCACHE_UBSIO_DISK at the device node."
-        )
 
     scenario = f"{backend}_{'layerwise' if use_layerwise else 'bulk'}_{'tier3' if tier_ssd else 'tier2'}"
     throughput_limit = THROUGHPUT_LIMITS.get(scenario, THROUGHPUT_LIMITS["default"])

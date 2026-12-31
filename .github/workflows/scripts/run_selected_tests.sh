@@ -83,8 +83,14 @@ setup_vllm_cache_root() {
   echo "Using Torch extensions directory: ${TORCH_EXTENSIONS_DIR}"
 }
 
-ensure_a5_hybm_kernel() {
-  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+ensure_hybm_kernel() {
+  local soc_version
+  case "${npu_type}" in
+    a2) soc_version="A2" ;;
+    a5) soc_version="A5" ;;
+    *) return ;;
+  esac
+  if [ "${mode}" != "with-device" ]; then
     return
   fi
   local kernel_rel="opp/vendors/cust/op_impl/aicpu/hybm/config/libcann_hybm_kernel.json"
@@ -92,16 +98,20 @@ ensure_a5_hybm_kernel() {
     echo "MemFabric HYBM AICPU kernel already installed"
     return
   fi
-  echo "Installing MemFabric HYBM AICPU kernel for A5"
-  TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A5 --install-for-all
+  echo "Installing MemFabric HYBM AICPU kernel for ${soc_version}"
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${soc_version}" --install-for-all
   if ! compgen -G "/usr/local/Ascend/cann*/${kernel_rel}" >/dev/null; then
     echo "::error::mfcli kernel install did not provide libcann_hybm_kernel.json"
     exit 1
   fi
 }
 
-ensure_a5_ubsio_runtime() {
-  if [ "${npu_type}" != "a5" ] || [ "${mode}" != "with-device" ]; then
+ensure_ubsio_runtime() {
+  case "${npu_type}" in
+    a2|a5) ;;
+    *) return ;;
+  esac
+  if [ "${mode}" != "with-device" ]; then
     return
   fi
   # UBSIO UnderFS dlopens libcrypto.so, but Ubuntu images only ship libcrypto.so.3.
@@ -384,8 +394,8 @@ print_timing_json() {
 
 print_test_info
 setup_vllm_cache_root
-ensure_a5_hybm_kernel
-ensure_a5_ubsio_runtime
+ensure_hybm_kernel
+ensure_ubsio_runtime
 
 # Operator cases are single-card tests. On a multi-card runner, split the files
 # across the visible NPUs and run one pytest process per card. Coverage runs
