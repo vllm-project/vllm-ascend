@@ -176,3 +176,116 @@ def test_tree_conv_bias_and_silu_match_reference():
     pre = (signal * tap_weights).sum(dim=1)[:, None] + bias[None, :]
     expected = pre * torch.sigmoid(pre)
     torch.testing.assert_close(out.cpu(), expected, rtol=1e-5, atol=1e-6)
+
+
+# Real Qwen3.8-27B GDN geometry: 2 * key_dim + value_dim = 2 * 2048 + 6144 with
+# the width-4 depthwise short convolution, over a serving-shaped batch that
+# includes one full padding row.
+REAL_CONV_DIM = 10240
+REAL_ROW_TOKENS = (33, 33, 17, 0, 33)
+
+
+def _real_shape_inputs():
+    """Random ancestor paths keep each window mixing history and activations."""
+    torch.manual_seed(29328)
+    rows = len(REAL_ROW_TOKENS)
+    qsl = [0]
+    for n in REAL_ROW_TOKENS:
+        qsl.append(qsl[-1] + n)
+    tokens = qsl[-1]
+    x = (torch.randn(tokens, REAL_CONV_DIM) * 0.5).bfloat16()
+    weight = (torch.randn(REAL_CONV_DIM, 4) * 0.25).bfloat16()
+    bias = (torch.randn(REAL_CONV_DIM) * 0.1).bfloat16()
+    columns = 4 - 1 + max(REAL_ROW_TOKENS) + 1
+    state = (torch.randn(rows, columns, REAL_CONV_DIM) * 0.5).bfloat16()
+    cache = torch.arange(rows, dtype=torch.int32).unsqueeze(1)
+    prefix = torch.arange(3, dtype=torch.int32).unsqueeze(0).repeat(rows, 1)
+    # Node t descends from a random earlier node, so windows cover branching
+    # draft paths instead of straight chains.
+    window = torch.zeros(tokens, 4, dtype=torch.int32)
+    for r, n in enumerate(REAL_ROW_TOKENS):
+        paths = [[0]]
+        for t in range(1, n):
+            paths.append(paths[int(torch.randint(0, t, (1,)))] + [t])
+        for t, path in enumerate(paths):
+            for tap in range(4):
+                idx = len(path) - 1 + tap
+                if idx < 3:
+                    window[qsl[r] + t, tap] = idx - 3
+                else:
+                    window[qsl[r] + t, tap] = qsl[r] + path[idx - 3]
+    return x, weight, bias, state, cache, torch.tensor(qsl, dtype=torch.int32), prefix, window, qsl
+
+
+def _reference_real_shape(x, weight, bias, state, prefix, window, qsl):
+    """FP32 eager mirror: committed taps read the pre-call page, node taps x."""
+    tokens, conv_dim = x.shape
+    out = torch.empty(tokens, conv_dim, dtype=torch.float32)
+    saved = torch.empty_like(state, dtype=torch.float32)
+    orig = state.float()
+    for r, n in enumerate(REAL_ROW_TOKENS):
+        if n == 0:
+            continue
+        hist = orig[r, :3]
+        for t in range(n):
+            row = window[qsl[r] + t]
+            acc = torch.zeros(conv_dim, dtype=torch.float32)
+            for tap in range(4):
+                src = int(row[tap])
+                val = hist[src + 3] if src < 0 else x[src].float()
+                acc += val * weight[:, tap].float()
+            acc += bias.float()
+            acc = acc * torch.sigmoid(acc)
+            out[qsl[r] + t] = acc
+            saved[r, 2 + t] = x[qsl[r] + t].float()
+        # The kernel shifts the newest width-2 anchors into columns 0..1.
+        saved[r, 0] = orig[r, 1]
+        saved[r, 1] = orig[r, 2]
+    return out, saved
+
+
+def test_tree_conv_real_serving_shape_matches_reference():
+    """BF16 at the real GDN conv_dim with bias + SiLU and a padding row."""
+    x, weight, bias, state, cache, qsl, prefix, window, qsl_list = _real_shape_inputs()
+    col0 = state.clone()
+    device_x = x.npu()
+    device_weight = weight.npu()
+    device_state = state.npu()
+    device_cache = cache.npu()
+    device_qsl = qsl.npu()
+    device_window = window.npu()
+    device_prefix = prefix.npu()
+    device_bias = bias.npu()
+    out = tree_conv.tree_causal_conv1d_triton(
+        device_x,
+        device_weight,
+        device_state,
+        device_cache,
+        device_qsl,
+        device_window,
+        device_prefix,
+        device_bias,
+        True,
+    )
+    golden, saved = _reference_real_shape(x, weight, bias, col0, prefix, window, qsl_list)
+    # BF16 outputs compare within the BF16 resolution; the in-place state
+    # pages hold bf16-rounded values and match the reference exactly.
+    torch.testing.assert_close(out.cpu().float(), golden, rtol=1e-2, atol=1e-3)
+    mask = torch.zeros_like(saved, dtype=torch.bool)
+    for r, n in enumerate(REAL_ROW_TOKENS):
+        if n:
+            mask[r, : 2 + n] = True
+    torch.testing.assert_close(device_state.cpu().float()[mask], saved[mask], rtol=0, atol=0)
+
+
+def test_tree_conv_rejects_invalid_state_layout():
+    """A conv_state whose channel count disagrees with x is rejected up front."""
+    x = torch.zeros(4, 128, dtype=torch.bfloat16, device="npu")
+    weight = torch.zeros(128, 4, dtype=torch.bfloat16, device="npu")
+    state = torch.zeros(1, 6, 64, dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros((1, 4), dtype=torch.int32, device="npu")
+    qsl = torch.tensor([0, 4], dtype=torch.int32, device="npu")
+    window = torch.zeros(4, 4, dtype=torch.int32, device="npu")
+    prefix = torch.zeros(1, 3, dtype=torch.int32, device="npu")
+    with pytest.raises(ValueError):
+        tree_conv.tree_causal_conv1d_triton(x, weight, state, cache, qsl, window, prefix, None, False)

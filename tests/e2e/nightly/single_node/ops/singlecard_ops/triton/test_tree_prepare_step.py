@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import numpy as np
-import pytest
 import torch
 import torch_npu  # noqa: F401
 

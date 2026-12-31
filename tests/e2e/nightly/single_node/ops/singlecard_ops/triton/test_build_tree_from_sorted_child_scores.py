@@ -62,3 +62,23 @@ def test_best_first_tree_matches_heap_reference(budget, sorted_candidates):
     for row in range(len(ids)):
         expected = reference_tree(ids[row], sliced_scores[row], sliced_slots[row], budget, child_count)
         assert_tree_row(tokens, parents, row, expected)
+
+
+def test_best_first_tree_clamps_nan_and_inf_scores(sorted_candidates):
+    """NaN and -inf edge scores fall to the -FLT_MAX floor, never the output."""
+    ids, _, _, device_ids, device_scores, device_slots = sorted_candidates
+    budget, child_count = 7, 32
+    device_scores = device_scores[..., :child_count].contiguous().clone()
+    device_slots = device_slots[..., :child_count].contiguous()
+    # Poison the root's best edge with NaN and a deeper edge with -inf: the
+    # walk must clamp both to the _add_edge floor exactly like the reference.
+    device_scores[0, 0, 0, 0] = float("nan")
+    device_scores[0, 1, 2, 3] = float("-inf")
+    tokens, parents = empty_layout(len(ids), budget)
+    build_tree_from_sorted_child_scores(device_ids, device_scores, device_slots, tokens, parents)
+
+    poisoned_scores = device_scores.cpu().tolist()
+    poisoned_slots = device_slots.cpu().tolist()
+    for row in range(len(ids)):
+        expected = reference_tree(ids[row], poisoned_scores[row], poisoned_slots[row], budget, child_count)
+        assert_tree_row(tokens, parents, row, expected)

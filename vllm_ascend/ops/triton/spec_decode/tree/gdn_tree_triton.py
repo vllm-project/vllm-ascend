@@ -16,7 +16,7 @@ from vllm_ascend import _build_info  # type: ignore
 from vllm_ascend.ops.triton.ascend_jit_warmup import AscendTritonJitKernel
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["page_stride", "slots"])
 def recurrent_gated_delta_rule_tree_kernel(
     q_ptr,
     k_ptr,
@@ -304,8 +304,12 @@ def tree_recurrent(q, k, v, g, beta, state, offsets, pages, columns):
     heads, dk = q.shape[-2:]
     nv, dv = v.shape[-2:]
     rows = offsets.numel() - 1
-    assert pages.stride(1) == 1 and columns.is_contiguous()
-    assert pages.shape[1] >= columns.shape[1] and pages.shape[0] >= rows
+    if not offsets.is_contiguous() or pages.stride(1) != 1 or not columns.is_contiguous():
+        raise ValueError("offsets, page rows and columns must be contiguous")
+    if nv % heads != 0:
+        raise ValueError(f"value heads ({nv}) must be a multiple of key heads ({heads})")
+    if pages.shape[1] < columns.shape[1] or pages.shape[0] < rows:
+        raise ValueError("page table must cover every request's columns")
     out = torch.empty_like(v)
     _TREE_RECURRENT_KERNEL(
         q,
