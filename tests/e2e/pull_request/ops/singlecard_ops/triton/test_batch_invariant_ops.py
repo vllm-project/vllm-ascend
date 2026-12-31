@@ -13,6 +13,7 @@ from vllm_ascend.ops.triton.batch_invariant.matmul import (
     bmm_batch_invariant,
     linear_batch_invariant,
     linear_persistent,
+    linear_persistent_kernel,
     matmul_batch_invariant,
     matmul_persistent,
     mm_batch_invariant,
@@ -47,6 +48,26 @@ def assert_kernel_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
         rtol=rtol,
         atol=atol,
     )
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+)
+def test_linear_persistent_reuses_kernel_across_row_counts():
+    """The same 128 x 256 x 256 tile covers one, eight and nine row blocks."""
+    torch.manual_seed(SEED)
+    x = (torch.randn(1040, 65) * 0.2).to(dtype=torch.bfloat16, device=DEVICE)
+    weight = (torch.randn(4096, 65) * 0.2).to(dtype=x.dtype, device=DEVICE)
+    expected = (x.cpu().float() @ weight.cpu().float().T).to(x.dtype)
+
+    first = linear_persistent(x[:128], weight)
+    assert_kernel_close(first, expected[:128])
+    cache = linear_persistent_kernel.device_caches[torch.npu.current_device()][0]
+    warmed = set(cache)
+    assert warmed
+    for m in (1024, 1040):
+        assert_kernel_close(linear_persistent(x[:m], weight), expected[:m])
+        assert set(cache) == warmed
 
 
 @pytest.mark.skipif(

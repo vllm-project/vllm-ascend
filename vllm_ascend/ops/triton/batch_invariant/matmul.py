@@ -192,13 +192,13 @@ def linear_persistent_kernel(
     BLOCK_M: tl.constexpr,  # Block size for M dimension
     BLOCK_N: tl.constexpr,  # Block size for N dimension
     BLOCK_K: tl.constexpr,  # Block size for K dimension
-    NUM_BLOCKS_M: tl.constexpr,  # New: Number of blocks in M dimension
-    NUM_BLOCKS_N: tl.constexpr,  # New: Number of blocks in N dimension
-    GRID_SIZE: tl.constexpr,  # New: Fixed 1D grid size
+    NUM_BLOCKS_N: tl.constexpr,  # Number of blocks in N dimension
+    GRID_SIZE: tl.constexpr,  # Fixed 1D grid size
 ):
     # Get current program's 1D index (1D grid)
     pid = tl.program_id(0)
-    total_blocks = NUM_BLOCKS_M * NUM_BLOCKS_N  # Total number of output blocks
+    # Derive the loop bound from runtime M so changing the row count can reuse the same kernel.
+    total_blocks = tl.cdiv(M, BLOCK_M) * NUM_BLOCKS_N
 
     # Loop over multiple blocks assigned to the current program
     for block_index in range(pid, total_blocks, GRID_SIZE):
@@ -318,8 +318,6 @@ def linear_persistent(x, y):
         else:
             BLOCK_M, BLOCK_N = 128, 256
 
-    # Calculate number of blocks per dimension (ceil division)
-    num_blocks_m = triton.cdiv(M, BLOCK_M)
     num_blocks_n = triton.cdiv(N, BLOCK_N)
 
     # Set fixed 1D grid size
@@ -342,7 +340,6 @@ def linear_persistent(x, y):
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
         BLOCK_K=BLOCK_K,
-        NUM_BLOCKS_M=num_blocks_m,  # Number of blocks in M dimension
         NUM_BLOCKS_N=num_blocks_n,  # Number of blocks in N dimension
         GRID_SIZE=grid_size,  # Fixed grid size
     )
