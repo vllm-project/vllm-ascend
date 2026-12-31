@@ -1,0 +1,10 @@
+pr: 28668
+entries:
+  - category: config
+    text: >-
+      On vLLM versions with vocabulary groups, existing `finegrained_tp_config`
+      values above 1 now select vLLM's embedding and LM head TP and override
+      the corresponding vLLM flags. To migrate, replace
+      `embedding_tensor_parallel_size` and `lmhead_tensor_parallel_size` with
+      `-tp.embed_tokens` and `-tp.lm_head`, multiplying each DP width by TP and PCP.
+      Older vLLM versions keep the Ascend implementation.
