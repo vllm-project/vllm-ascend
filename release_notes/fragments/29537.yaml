@@ -1,0 +1,7 @@
+pr: 29537
+entries:
+  - category: dependency
+    text: >-
+      A2 and A3 images roll back FlashInfer Ascend from 0.1.0.post1 to
+      0.1.0b4. If you install FlashInfer Ascend separately, pin the package
+      for your hardware to 0.1.0b4 to match the images.
