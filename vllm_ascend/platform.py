@@ -116,6 +116,28 @@ _ASCEND_BREAKABLE_CUDAGRAPH_ARCHITECTURES: frozenset[str] = frozenset(
     }
 )
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
+_INDUCTOR_BACKEND = "inductor"
+_INDUCTOR_NPU_BACKEND = "triton_experimental"
+# These PassConfig flags select passes whose classes are imported only on CUDA,
+# XPU or ROCm, so they must stay off on NPU.
+_INDUCTOR_UNSUPPORTED_PASS_FLAGS: tuple[str, ...] = (
+    "fuse_norm_quant",
+    "fuse_act_quant",
+    "fuse_attn_quant",
+    "enable_sp",
+    "fuse_gemm_comms",
+    "fuse_allreduce_rms",
+    "enable_qk_norm_rope_fusion",
+    "fuse_rope_kvcache_cat_mla",
+    "fuse_act_padding",
+    "fuse_mla_dual_rms_norm",
+    "fuse_rope_kvcache",
+    "fuse_qk_norm_rope_kvcache",
+)
+_INDUCTOR_AUTOTUNE_ENV_VARS: tuple[str, ...] = (
+    "VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE",
+    "VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING",
+)
 
 
 class NPUPlatform(Platform):
@@ -176,6 +198,8 @@ class NPUPlatform(Platform):
         It is a parameter of inductor_config used to register custom passes.
         Currently, we only use Inductor's 'pattern matcher' functionality, so we define our own pass_key.
         """
+        if _uses_vllm_inductor_backend():
+            return "post_grad_custom_post_pass"
         return COMPILATION_PASS_KEY
 
     @classmethod
@@ -306,6 +330,8 @@ class NPUPlatform(Platform):
         Get the pass manager class for this platform.
         It will be registered as a custom pass under the current_platform.pass_key.
         """
+        if _uses_vllm_inductor_backend():
+            return "vllm_ascend.compilation.ascend_post_grad_pass_manager.AscendPostGradPassManager"
         return "vllm_ascend.compilation.graph_fusion_pass_manager.GraphFusionPassManager"
 
     @classmethod
@@ -508,6 +534,96 @@ class NPUPlatform(Platform):
         if reduced_cg_cap is not None:
             vllm_config.compilation_config.max_cudagraph_capture_size = reduced_cg_cap
             vllm_config.compilation_config.reduced_cg_cap = reduced_cg_cap
+
+        cls._apply_inductor_backend_defaults(vllm_config)
+
+    @classmethod
+    def _apply_inductor_backend_defaults(cls, vllm_config: VllmConfig) -> None:
+        """Apply platform defaults required by vLLM's Inductor backend on NPU."""
+        device_config = getattr(vllm_config, "device_config", None)
+        if device_config is not None and getattr(device_config, "device_type", cls.device_type) != cls.device_type:
+            return
+
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if compilation_config is None or getattr(compilation_config, "backend", None) != _INDUCTOR_BACKEND:
+            return
+
+        # Hardware profiles without AUTO_ENABLE_CUSTOM_OPS do not get the "all"
+        # base mode from apply_config_platform_defaults above; fill it here so
+        # vLLM does not default the Inductor backend to "none".
+        custom_ops = getattr(compilation_config, "custom_ops", None) or []
+        if "all" not in custom_ops and "none" not in custom_ops:
+            compilation_config.custom_ops = ["all", *custom_ops]
+
+        cls._disable_unsupported_inductor_passes(compilation_config)
+
+    @classmethod
+    def _setup_inductor_backend_envs(cls, vllm_config: VllmConfig) -> None:
+        """Set runtime environment variables for vLLM's Inductor backend on NPU.
+
+        Runs in the main process before workers spawn, so the workers that
+        compile the model inherit the environment variables.
+        """
+        compilation_config = getattr(vllm_config, "compilation_config", None)
+        if getattr(compilation_config, "backend", None) != _INDUCTOR_BACKEND:
+            return
+
+        from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
+        from vllm.config import CompilationMode
+
+        breakable_cfg = compilation_config if hasattr(compilation_config, "use_breakable_cudagraph") else None
+        breakable_enabled = is_breakable_cudagraph_enabled(breakable_cfg)
+        if breakable_enabled:
+            logger.warning_once(
+                "Breakable cudagraph forces compilation mode to NONE, so compilation_config.backend='inductor' "
+                "has no effect. Set VLLM_USE_BREAKABLE_CUDAGRAPH=0 to use the Inductor backend.",
+                scope="process",
+            )
+        compile_disabled = os.environ.get("TORCH_COMPILE_DISABLE") == "1"
+        if compile_disabled:
+            logger.warning_once(
+                "TORCH_COMPILE_DISABLE=1 disables torch.compile, so "
+                "compilation_config.backend='inductor' has no effect on this engine.",
+                scope="process",
+            )
+
+        mode = getattr(compilation_config, "mode", None)
+        if breakable_enabled or compile_disabled or mode == CompilationMode.NONE:
+            return
+
+        npu_backend = os.environ.get("TORCHINDUCTOR_NPU_BACKEND")
+        if npu_backend is None:
+            os.environ["TORCHINDUCTOR_NPU_BACKEND"] = _INDUCTOR_NPU_BACKEND
+        elif npu_backend != _INDUCTOR_NPU_BACKEND:
+            logger.warning(
+                "Inductor backend on NPU expects TORCHINDUCTOR_NPU_BACKEND=%r, keeping user value %r.",
+                _INDUCTOR_NPU_BACKEND,
+                npu_backend,
+            )
+
+        # vLLM enables max_autotune and coordinate_descent_tuning for single-size
+        # compile ranges (compile_sizes). On NPU that significantly increases
+        # cold compile time; keep both off by default while honoring an explicit
+        # user value.
+        for name in _INDUCTOR_AUTOTUNE_ENV_VARS:
+            if os.environ.get(name) == "1":
+                logger.info(
+                    "Inductor backend on NPU keeps user %s=1 (default is 0).",
+                    name,
+                )
+            os.environ.setdefault(name, "0")
+
+    @staticmethod
+    def _disable_unsupported_inductor_passes(compilation_config: Any) -> None:
+        pass_config = getattr(compilation_config, "pass_config", None)
+        if pass_config is not None:
+            for flag in _INDUCTOR_UNSUPPORTED_PASS_FLAGS:
+                if hasattr(pass_config, flag):
+                    setattr(pass_config, flag, False)
+
+        inductor_compile_config = getattr(compilation_config, "inductor_compile_config", None)
+        if isinstance(inductor_compile_config, dict):
+            inductor_compile_config.update({"combo_kernels": False, "benchmark_combo_kernel": False})
 
     @classmethod
     def apply_fault_tolerance_comm_settings(cls, parallel_config) -> None:
@@ -739,6 +855,7 @@ class NPUPlatform(Platform):
         _validate_sequence_parallelism(vllm_config)
         _validate_full_graph_ep_lora(vllm_config, ascend_config)
         _validate_hisparse_graph_mode(vllm_config)
+        cls._setup_inductor_backend_envs(vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
 
     @classmethod
@@ -877,6 +994,14 @@ class NPUPlatform(Platform):
         if layer_routes:
             extras["draft_moe_comm_types"] = layer_routes
         return extras
+
+
+def _uses_vllm_inductor_backend() -> bool:
+    from vllm.config.vllm import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    compilation_config = getattr(vllm_config, "compilation_config", None)
+    return getattr(compilation_config, "backend", None) == _INDUCTOR_BACKEND
 
 
 def apply_ascend_breakable_cudagraph_allowlist() -> None:
@@ -1824,7 +1949,10 @@ def _setup_compile_backend(
     compilation_config.use_inductor = False
     graph_mode = compilation_config.cudagraph_mode
     if graph_mode == CUDAGraphMode.NONE:
-        compilation_config.mode = CompilationMode.NONE
+        # The Inductor backend decouples compilation from graph capture: keep
+        # VLLM_COMPILE so compilation still happens when cudagraph_mode is NONE.
+        if compilation_config.backend != _INDUCTOR_BACKEND:
+            compilation_config.mode = CompilationMode.NONE
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
         additional_config["ascend_compilation_config"]["enable_static_kernel"] = False
         additional_config["ascend_compilation_config"]["enable_super_kernel"] = False
