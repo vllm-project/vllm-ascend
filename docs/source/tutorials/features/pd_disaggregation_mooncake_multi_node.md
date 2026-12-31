@@ -1241,19 +1241,30 @@ host, including when P/D services run on the same host. The highest callback por
 must not exceed `65535`. With `--workers 1`, callbacks use `--port` and no additional
 ports are needed. The proxy supplies the callback URL to D automatically.
 
-!!! warning "Proxy API compatibility"
+!!! note "Proxy API compatibility"
 
-    Both example proxies expose generation routes for `POST /v1/completions` and
-    `POST /v1/chat/completions` only. Neither supports the OpenAI Responses API
-    (`POST /v1/responses`) nor the Anthropic Messages API (`POST /v1/messages`).
-    These unsupported routes return HTTP 404; the proxies do not forward them
-    to the backend or translate their request and response formats.
+    Both example proxies forward `POST /v1/completions`, `POST /v1/chat/completions`,
+    the OpenAI Responses API (`POST /v1/responses`) and the Anthropic Messages API
+    (`POST /v1/messages`). `GET /v1/models` returns the model list of the first
+    backend that answers, so SDK model discovery works through the proxy. The
+    proxies do not translate between protocols: Responses and Messages requests
+    work only when the P and D vLLM servers serve those APIs.
 
-    Backend vLLM support for these APIs does not make them available through the
-    proxies. Configure clients to use Completions or Chat Completions; changing
-    only the base URL of a Responses or Messages client is insufficient.
-    The `messages` field in a Chat Completions request is distinct from the
-    unsupported `/v1/messages` endpoint.
+    Send the full input history with each Responses request. The proxies return
+    HTTP 400 for `background=true` and `previous_response_id`, because P and D
+    keep separate response stores. The layerwise proxy assigns the Responses
+    request ID itself. Do not start D with `--tool-server` behind the layerwise
+    proxy: a server-side tool call starts another D turn that P cannot prefill.
+
+    If D recomputes a Responses or Messages request, the layerwise proxy cannot
+    resume it and returns the `recompute_unsupported` error: HTTP 503, or a
+    protocol `error` event when streaming. Resend the complete request. The
+    load-balance proxy continues text-only output on another P/D pair and returns
+    an error for other output.
+
+    Neither proxy can detect a recompute of a streaming Messages request that D
+    interrupts right after a complete tool call. vLLM reports it as a normal
+    `tool_use` stop, so later parallel tool calls may be missing.
 
 === "Layerwise"
 

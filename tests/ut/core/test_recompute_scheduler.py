@@ -281,6 +281,7 @@ def test_recomputed_output_precedes_regular_output():
         "regular-request",
     ]
     assert outputs[0].outputs[0].stop_reason == "recomputed"
+    assert outputs[0].outputs[0].kv_transfer_params == {"recomputed": True}
 
 
 def test_recompute_scheduler_variants_keep_offload_preemption():

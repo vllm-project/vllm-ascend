@@ -411,3 +411,44 @@ def test_qwen38_w8a8_pd_mooncake_pool_ab() -> None:
         perf_assert_equal_hits=True,
         pool_first=True,
     )
+
+
+@pytest.mark.e2e_model(POOL_MODEL)
+@pytest.mark.e2e_coverage(
+    arch="dense",
+    feature="mtp,prefix_caching",
+    parallel="TP",
+    deploy="pd_disaggregation",
+    hardware="A3",
+    quantization="W8A8",
+    graph_mode="full_decode_only",
+)
+@wait_until_npu_memory_free()
+def test_qwen38_w8a8_pd_layerwise_native_apis() -> None:
+    """Messages and Responses complete the D-to-metaserver-to-P round trip on real engines."""
+    text = "Count from one to ten in English."
+    cases = {
+        "messages": ({"max_tokens": 16, "messages": [{"role": "user", "content": text}]}, {"message_stop"}),
+        "responses": ({"max_output_tokens": 16, "input": text}, {"response.completed", "response.incomplete"}),
+    }
+    with _leg(use_pool=False, case_name="qwen38_tp2_pd_layerwise_native_apis") as runner:
+        base_url = runner._url.removesuffix("/completions")
+        models = requests.get(f"{base_url}/models", timeout=60)
+        models.raise_for_status()
+        assert SERVED_MODEL in [model["id"] for model in models.json()["data"]]
+
+        for api, (body, final_types) in cases.items():
+            for stream in (False, True):
+                # A request ID mismatch leaves D waiting for KV, so do not use
+                # the long timeout of the 16K-token pool requests.
+                response = requests.post(
+                    f"{base_url}/{api}",
+                    json={"model": SERVED_MODEL, "temperature": 0.0, "stream": stream, **body},
+                    timeout=300,
+                )
+                assert response.status_code == 200, response.text
+                if stream:
+                    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                    assert events[-1]["type"] in final_types, events[-1]
+                else:
+                    assert response.json()["usage"]["output_tokens"] > 0

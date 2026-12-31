@@ -1205,6 +1205,10 @@ class RecomputeScheduler(Scheduler):
                     new_token_ids=[],
                     finish_reason=FinishReason.STOP,
                     stop_reason="recomputed",
+                    # vLLM's Responses API drops stop_reason and reports this
+                    # output as a normal completion. It does return
+                    # kv_transfer_params, so proxies read the marker there.
+                    kv_transfer_params={"recomputed": True},
                 )
             )
         for client_index, recomputed_outputs in recomputed_by_client.items():

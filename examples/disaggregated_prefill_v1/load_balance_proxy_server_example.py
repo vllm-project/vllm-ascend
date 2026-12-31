@@ -367,6 +367,15 @@ def write_cached_tokens_for_api(api: str, chunk_json: dict, cached_tokens: int |
     return True
 
 
+def has_recompute_marker(result: dict) -> bool:
+    """Return whether RecomputeScheduler marked this native result as recomputed.
+
+    vLLM drops stop_reason from Responses objects, and Messages reports tool_use
+    after a complete tool call, but both return kv_transfer_params.
+    """
+    return bool((result.get("kv_transfer_params") or {}).get("recomputed"))
+
+
 def _replace_sse_data(frame: bytes, payload: dict) -> bytes:
     """Replace the JSON while preserving the other SSE fields and delimiters."""
     lines = frame.splitlines(keepends=True)
@@ -1507,7 +1516,7 @@ async def handle_completions_impl(api: str, request: Request):
                                 if not is_sse or event_type == "message_delta":
                                     content = attempt_text
                                     stop_reason = result.get("stop_reason")
-                                    if (
+                                    if has_recompute_marker(result) or (
                                         stop_reason == "stop_sequence"
                                         and result.get("stop_sequence") == "recomputed"
                                         and "recomputed" not in (req_data.get("stop_sequences") or [])
@@ -1559,7 +1568,9 @@ async def handle_completions_impl(api: str, request: Request):
                                         )
                                         or attempt_text
                                     )
-                                    stop_reason = result.get("stop_reason")
+                                    stop_reason = (
+                                        "recomputed" if has_recompute_marker(result) else result.get("stop_reason")
+                                    )
                                     usage = result.get("usage") or {}
                                     used_tokens = usage.get("output_tokens")
                                     if retry_count and (is_sse or "output" in result):
@@ -1753,6 +1764,7 @@ async def handle_completions_impl(api: str, request: Request):
                         }
                     else:
                         result.pop("stop_reason", None)
+                        result.pop("kv_transfer_params", None)
                         result.update(
                             id=response_id,
                             status="failed",

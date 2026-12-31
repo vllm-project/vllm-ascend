@@ -126,14 +126,21 @@ vllm serve "/xxxxx/DeepSeek-V2-Lite-Chat" \
 
 ### 3. Start proxy_server
 
-**API compatibility:** The example proxy supports generation through
-`POST /v1/completions` and `POST /v1/chat/completions` only. The OpenAI Responses
-API (`POST /v1/responses`) and Anthropic Messages API (`POST /v1/messages`) are
-not supported and return HTTP 404. This also applies to
-`load_balance_proxy_layerwise_server_example.py`. The proxies do not forward
-these unsupported routes or translate their protocols, even if the backend
-supports them. Configure clients to use Completions or Chat Completions;
-changing only a Responses or Messages client's base URL is insufficient.
+**API compatibility:** The example proxy and
+`load_balance_proxy_layerwise_server_example.py` forward `POST /v1/completions`,
+`POST /v1/chat/completions`, the OpenAI Responses API (`POST /v1/responses`) and
+the Anthropic Messages API (`POST /v1/messages`), and serve `GET /v1/models` from
+the first backend that answers. They do not translate between protocols, so
+Responses and Messages requests need P and D servers that serve those APIs.
+Responses requests must carry their full input history: `background=true` and
+`previous_response_id` are rejected with HTTP 400. Do not start D with
+`--tool-server` behind the layerwise proxy, because P cannot prefill the extra
+turns that server-side tool calls start. If D recomputes a Responses or Messages
+request, the layerwise proxy returns the `recompute_unsupported` error instead of
+resuming it; resend the complete request. Neither proxy can detect a recompute of
+a streaming Messages request that D interrupts right after a complete tool call:
+vLLM reports a normal `tool_use` stop, and later parallel tool calls may be
+missing.
 
 ```shell
 cd /vllm-ascend/examples/disaggregate_prefill_v1/

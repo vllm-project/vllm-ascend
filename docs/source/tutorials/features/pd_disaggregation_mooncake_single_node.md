@@ -210,19 +210,23 @@ If you want to run "2P1D" (two Prefiller and one Decoder), please set `ASCEND_RT
 
 Run a proxy server on the same node with the prefiller service instance. You can get the proxy program in the repository's examples: [load\_balance\_proxy\_server\_example.py](https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py)
 
-!!! warning "Proxy API compatibility"
+!!! note "Proxy API compatibility"
 
-    The example proxy exposes generation routes for `POST /v1/completions` and
-    `POST /v1/chat/completions` only. It does **not** support the OpenAI Responses
-    API (`POST /v1/responses`) or the Anthropic Messages API (`POST /v1/messages`).
-    These unsupported routes return HTTP 404; the proxy does not forward them
-    to the backend or translate their request and response formats.
+    The example proxy forwards `POST /v1/completions`, `POST /v1/chat/completions`,
+    the OpenAI Responses API (`POST /v1/responses`) and the Anthropic Messages API
+    (`POST /v1/messages`). `GET /v1/models` returns the model list of the first
+    backend that answers. The proxy does not translate between protocols:
+    Responses and Messages requests work only when the P and D vLLM servers
+    serve those APIs.
 
-    Backend vLLM support for these APIs does not make them available through the
-    proxy. Configure clients to use Completions or Chat Completions; changing
-    only the base URL of a Responses or Messages client is insufficient.
-    The `messages` field in a Chat Completions request is distinct from the
-    unsupported `/v1/messages` endpoint.
+    Send the full input history with each Responses request. The proxy returns
+    HTTP 400 for `background=true` and `previous_response_id`.
+
+    If D recomputes a Responses or Messages request, the proxy continues text-only
+    output on another P/D pair and returns an error for other output. It cannot
+    detect a recompute of a streaming Messages request that D interrupts right
+    after a complete tool call. vLLM reports it as a normal `tool_use` stop, so
+    later parallel tool calls may be missing.
 
 ```shell
 python load_balance_proxy_server_example.py \
