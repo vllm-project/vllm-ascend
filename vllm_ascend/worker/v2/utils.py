@@ -12,7 +12,7 @@ from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
-from vllm_ascend.utils import super_kernel_scope, vllm_version_is, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 
 
 class AscendV2KVBlockZeroer(KVBlockZeroer):
@@ -138,14 +138,13 @@ def torch_cuda_wrapper():
         torch.cuda.stream = torch.npu.stream
         torch.cuda.default_stream = torch.npu.default_stream
         torch.cuda.current_stream = torch.npu.current_stream
-        if not vllm_version_is("0.35.0"):
-            from vllm.v1.worker.gpu import cudagraph_utils, model_runner, pp_utils
+        from vllm.v1.worker.gpu import cudagraph_utils, model_runner, pp_utils
 
-            # vLLM #73039 shares a CUDA thread-local stream cache between
-            # MRv2 and graph capture. NPU stream switches bypass that cache.
-            model_runner.current_stream = torch.npu.current_stream
-            pp_utils.current_stream = torch.npu.current_stream
-            cudagraph_utils.current_stream = torch.npu.current_stream
+        # vLLM #73039 shares a CUDA thread-local stream cache between
+        # MRv2 and graph capture. NPU stream switches bypass that cache.
+        model_runner.current_stream = torch.npu.current_stream
+        pp_utils.current_stream = torch.npu.current_stream
+        cudagraph_utils.current_stream = torch.npu.current_stream
         torch.cuda.graph_pool_handle = torch.npu.graph_pool_handle
         torch.cuda.CUDAGraph = UpdatableGraph
         torch.cuda.graph = torch_npu_graph_wrapper

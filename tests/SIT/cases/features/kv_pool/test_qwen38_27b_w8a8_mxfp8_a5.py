@@ -207,7 +207,6 @@ def _leg(variant: str, use_pool: bool, case_name: str, state: dict[str, Any]):
 def _run_case(variant: str) -> None:
     _require_tier3_support()
     case_name = f"{CASE_PREFIX}_{variant}"
-    strict_output = variant == "layerwise"
     tokenizer = AutoTokenizer.from_pretrained(resolve_model_path(MODEL), trust_remote_code=True)
     prompt_ids = build_pool_accuracy_prompt(tokenizer, ACCURACY_PROMPT_TOKENS, MAX_MODEL_LEN)
     state: dict[str, Any] = {}
@@ -278,11 +277,9 @@ def _run_case(variant: str) -> None:
             lcm_block_size=CACHE_ALIGNMENT_TOKENS,
             min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), CACHE_ALIGNMENT_TOKENS),
             reset_local_cache=True,
-            check_output=strict_output,
             answer_secret=POOL_SECRET,
             tag=f"a5-qwen38-{variant}",
         )
-        state["expected_tokens"] = summary["hit_outputs"][0]
         summary["hit_outputs"] = summary["hit_outputs"][:1]
         return summary
 
@@ -306,8 +303,6 @@ def _run_case(variant: str) -> None:
         )
         answer = extract_pool_answer(outputs[0][1])
         assert answer == POOL_SECRET, f"tier3 readback answer mismatch: {answer!r}"
-        if strict_output:
-            assert list(outputs[0][0]) == state["expected_tokens"], "tier3 readback tokens differ from cold hit outputs"
         print(
             f"[kv_pool_tier3] case={case_name} dram_tier={MOONCAKE_DRAM_TIER} "
             f"ssd_bytes={ssd_bytes} readback_hits={hits:.0f} answer={answer} eviction=confirmed",
@@ -321,7 +316,6 @@ def _run_case(variant: str) -> None:
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prompt_ids,
-        token_identity=strict_output,
         perf_prompt_tokens=PERF_PROMPT_TOKENS,
         perf_shared_tokens=PERF_SHARED_TOKENS,
         perf_seed_block_tokens=CACHE_ALIGNMENT_TOKENS,

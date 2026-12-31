@@ -209,7 +209,7 @@ def test_draft_config_isolated_from_target_for_loading_and_execution(monkeypatch
     assert target.speculative_config.draft_parallel_config.is_moe_model is True
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="slot0 sample_from_anchor is a main DFly option")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="slot0 sample_from_anchor is a main DFly option")
 def test_slot0_sample_from_anchor_sets_query_width_and_step_columns(monkeypatch):
     target = make_speculator()
     draft_model_config = SimpleNamespace(
@@ -527,7 +527,7 @@ def test_dfly_greedy_draft_routes_logits_through_lmhead_tp(monkeypatch):
     assert [call.args[0].shape for call in logits.call_args_list] == [(3, 1), (3, 1)]
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="3D anchor fusion requires paired vLLM main")
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="3D anchor fusion requires paired vLLM main")
 def test_dfly_fusion_writes_only_the_first_anchor_slot(monkeypatch):
     monkeypatch.setattr(
         "vllm_ascend.models.hy_v4_flash.dfly.dual_rms_concat",
@@ -559,8 +559,13 @@ def test_dfly_fusion_writes_only_the_first_anchor_slot(monkeypatch):
     torch.testing.assert_close(anchor[:, 1:], original[:, 1:])
 
 
-@pytest.mark.parametrize("width", [1, 2, 3, 5])
-def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, width):
+@pytest.mark.parametrize("width", range(1, 8))
+@pytest.mark.parametrize("local", [False, True])
+def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, width, local):
+    from vllm_ascend.models.hy_v4_flash import dfly21
+
+    if local:
+        monkeypatch.setattr(dfly21, "_can_use_local_head", lambda *_: True)
     monkeypatch.setattr(
         "vllm_ascend.models.hy_v4_flash.dfly21.dual_rms_concat",
         lambda a, b, norm_a, norm_b: torch.cat((norm_a(a), norm_b(b)), dim=-1),
@@ -601,7 +606,11 @@ def test_fuse012_anchor_and_previous_token_drive_corrected_logits(monkeypatch, w
     logits = []
 
     def sample(step, features):
-        assert features.dtype == torch.float32
+        if local:
+            assert isinstance(features, dfly21.LocalHeadInputs)
+            assert features.hidden.is_contiguous() and features.hidden.dtype == torch.float32
+        else:
+            assert features.dtype == torch.float32
         logits.append(draft.compute_logits(features))
         return logits[step].argmax(-1)
 

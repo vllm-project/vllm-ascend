@@ -58,6 +58,7 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -180,11 +181,10 @@ from vllm_ascend.worker.v2.pp_transport import (
 
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
-# Prefill batches fuse the O-projection MM + ReduceScatter only inside this
-# token-count range; other batches stay on the plain MM + ReduceScatter path.
+# Minimum prefill rows for O-projection MM + ReduceScatter fusion.
 _MMRS_MIN_TOKENS = 256
-_MMRS_MAX_TOKENS = 16384
-_A3_PREFILL_MAX_TOKENS = 32768
+_MMRS_MAX_TOKENS = None
+_A3_AGMM_MAX_TOKENS = 32768
 _BF16_AGMM_MIN_LOCAL_TOKENS = 1024
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
@@ -928,7 +928,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 and batch.num_prefills > 0
                 and batch.num_decodes == 0
                 and x.shape[0] >= _BF16_AGMM_MIN_LOCAL_TOKENS
-                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_PREFILL_MAX_TOKENS
+                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_AGMM_MAX_TOKENS
                 and proj.weight.dtype == torch.bfloat16
                 and torch_npu.get_npu_format(proj.weight) == ACL_FORMAT_FRACTAL_ND
             ):
@@ -1227,7 +1227,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             router_logits_dtype=self.gate.out_dtype,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
         )
@@ -1461,15 +1461,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # no external ReduceScatter is needed here. Without SP the
         # O-projection keeps its plain GEMM forward.
         if self.use_sequence_parallel:
-            max_tokens = _MMRS_MAX_TOKENS
-            if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
-                # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
-                max_tokens = _A3_PREFILL_MAX_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
-                max_tokens=max_tokens,
+                max_tokens=_MMRS_MAX_TOKENS,
             )
 
         if self.is_layer_sparse:

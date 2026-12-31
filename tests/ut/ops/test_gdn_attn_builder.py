@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import Mock, patch, sentinel
 
 import pytest
@@ -29,6 +30,9 @@ from vllm_ascend.attention.gdn_attn_builder import (
     AscendGDNFusedAttentionBackend,
     AscendGDNHostMetadataBackend,
     AscendGDNHostMetadataBuilder,
+    AscendGDNPCPBackend,
+    AscendGDNPCPHostMetadataBuilder,
+    AscendGDNPCPMetadataBuilder,
 )
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import LegacyMambaSpec
@@ -1257,6 +1261,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         device=torch.device("cpu"),
         num_heads=128,
         num_speculative_tokens=0,
+        builder_cls=KimiKDAHostMetadataBuilder,
     )
     builder.vllm_config.model_config.hf_text_config = SimpleNamespace(
         linear_attn_config={"num_heads": 32},
@@ -1269,6 +1274,7 @@ def test_kimi_chunk_metadata_uses_linear_attention_head_count() -> None:
         torch.device("cpu"),
     )
 
+    assert not chunk_meta.head_sharded_pcp
     _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens)
 
 
@@ -1342,6 +1348,45 @@ def test_fused_backend_selects_host_metadata_only_when_supported(monkeypatch):
         lambda: SimpleNamespace(world_size=1),
     )
     assert AscendGDNFusedAttentionBackend.get_builder_cls() is AscendGDNAttentionMetadataBuilder
+
+
+@pytest.mark.parametrize(
+    "tp_size,dtype,fused,host_only",
+    [
+        (1, torch.bfloat16, True, True),
+        (1, torch.float16, True, False),
+        (1, torch.bfloat16, False, False),
+        (2, torch.bfloat16, True, False),
+        (1, None, True, False),
+    ],
+)
+def test_pcp_backend_selects_host_metadata_only_when_supported(monkeypatch, tp_size, dtype, fused, host_only):
+    from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin
+
+    _patch_missing_runtime_cdiv(monkeypatch)
+    config = _make_vllm_config(num_heads=16)
+    config.parallel_config.tensor_parallel_size = tp_size
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.model_config.dtype = dtype
+    current_config = config if dtype is not None else None
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_vllm_config_or_none", lambda: current_config)
+    monkeypatch.setattr(ascend_gdn_attn_builder, "get_tp_group", lambda: SimpleNamespace(world_size=tp_size))
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_supports_host_metadata_prefill", lambda: fused)
+
+    builder_cls = AscendGDNPCPBackend.get_builder_cls()
+    assert builder_cls is (AscendGDNPCPHostMetadataBuilder if host_only else AscendGDNPCPMetadataBuilder)
+    assert issubclass(builder_cls, PCPRecurrentMetadataBuilderMixin)
+    builder = builder_cls.__new__(builder_cls)
+    builder.vllm_config = config
+    cu_seqlens = torch.tensor([0, 4, 269], dtype=torch.int32)
+    chunk_meta = ascend_gdn_attn_builder._build_non_spec_chunked_prefill_metadata(
+        builder, cu_seqlens, torch.device("cpu"), build_device_metadata=builder.build_device_chunk_metadata
+    )
+    assert chunk_meta.head_sharded_pcp
+    if host_only:
+        assert chunk_meta.chunk_indices_chunk64 is None and chunk_meta.block_indices_cumsum is None
+    else:
+        _assert_chunk_meta_matches_runtime(builder, chunk_meta, cu_seqlens)
 
 
 def test_fla_prefill_supports_host_metadata(monkeypatch):
@@ -1497,8 +1542,7 @@ def test_checkpoint_offsets_follow_each_groups_reserved_page(monkeypatch, builde
         assert not builder.supports_update_block_table
         common = create_common_attn_metadata(BatchSpec([160], [160]), 128, torch.device("cpu"))
         common.block_table_tensor = torch.tensor([[page, 77]], dtype=torch.int32)
-        if not vllm_version_is("0.35.0"):
-            common.mamba_prefill_checkpoints = {0: (128, page)}
+        common.mamba_prefill_checkpoints = {0: (128, page)}
         checkpoint = builder.build(0, common).checkpoint
         assert checkpoint.state_indices.tolist() == [page]
         offsets.extend(checkpoint.checkpoint_offsets.tolist())
@@ -1939,7 +1983,7 @@ def test_gdn_verification_width_on_prefill_only_node():
     config = _make_vllm_config(num_speculative_tokens=3, enable_adaptive_verification=True)
     config.num_spec_tokens_for_verification = 0
     width = AscendGDNAttentionMetadataBuilder.get_varlen_cudagraph_max_query_len(config, None)
-    assert width == (4 if vllm_version_is("0.35.0") else 1)
+    assert width == 1
 
 
 def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
@@ -1953,7 +1997,9 @@ def test_adaptive_mixed_batch_rejects_cpu_fused_layout():
     builder.num_spec = 3
     builder.speculative_config = SimpleNamespace(enable_adaptive_verification=True)
     with patch.object(ascend_gdn_attn_builder, "prepare_gdn", side_effect=AssertionError("CPU layout is unsafe")):
-        assert builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, ()) is None
+        assert (
+            builder._build_fused_metadata(SimpleNamespace(num_reqs=3), None, None, 2, 3, (0, 0, 0, 0, 0, None)) is None
+        )
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -2996,15 +3042,27 @@ def test_310p_never_selects_common_strided_recurrent_workaround(monkeypatch, ada
     assert not spec.use_native_2d_state_indices
 
 
-def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
-    """The target branch's fused builder must select the migrated kernels too."""
-    builder = SimpleNamespace(
-        _USE_COMMON_KERNEL_METADATA=True,
-        speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_spec=8,
-        use_full_cuda_graph=True,
-        spec_actual_seq_lengths=torch.empty(3, dtype=torch.int32),
+@pytest.mark.parametrize(
+    "builder_cls,adaptive,expect_conv,expect_upstream,expect_native,expect_lengths",
+    [
+        (AscendGDNAttentionMetadataBuilder, False, False, False, True, True),
+        (AscendGDNAttentionMetadataBuilder, True, True, True, False, False),
+        (GDNAttentionMetadataBuilder310, True, False, False, False, False),
+    ],
+)
+def test_fp16_fused_descriptors_keep_builder_route(
+    builder_cls, adaptive, expect_conv, expect_upstream, expect_native, expect_lengths
+):
+    """FP16 keeps the distinct route and prepared lengths of each builder."""
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=8,
+        enable_adaptive_verification=adaptive,
+        builder_cls=builder_cls,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
     )
+    builder.vllm_config.model_config.dtype = torch.float16
     metadata = SimpleNamespace(
         spec_sequence_masks=torch.tensor([True, False]),
         spec_query_start_loc=torch.tensor([0, 9, 9], dtype=torch.int32),
@@ -3017,20 +3075,29 @@ def test_adaptive_fused_descriptors_keep_prepared_conv_indices():
     prepared_conv_indices = torch.tensor([1, 0], dtype=torch.int32)
     native_lengths = torch.tensor([0, 9, 0], dtype=torch.int32)
 
-    AscendGDNAttentionMetadataBuilder._attach_spec_decode_metadata(
-        builder, metadata, native_lengths, prepared_conv_indices
-    )
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile):
+        builder._attach_spec_decode_metadata(metadata, native_lengths, prepared_conv_indices)
 
     spec = metadata.spec_decode_metadata
-    assert spec.use_upstream_conv and spec.use_upstream_recurrent
-    assert spec.actual_seq_lengths is None
+    assert spec.use_upstream_conv is expect_conv
+    assert spec.use_upstream_recurrent is expect_upstream
+    assert spec.use_native_2d_state_indices is expect_native
+    if expect_lengths:
+        assert spec.actual_seq_lengths.data_ptr() == native_lengths.data_ptr()
+        assert spec.actual_seq_lengths.tolist() == [0, 9, 0]
+    else:
+        assert spec.actual_seq_lengths is None
     assert spec.spec_causal_conv1d.cache_indices.data_ptr() == prepared_conv_indices.data_ptr()
     assert spec.spec_causal_conv1d.query_start_loc is metadata.spec_query_start_loc
     assert spec.spec_causal_conv1d.num_accepted_tokens.tolist() == [9, 1]
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(monkeypatch, creates_checkpoint):
+@pytest.mark.parametrize("use_replayssm", [False, True])
+def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(
+    monkeypatch, creates_checkpoint, use_replayssm
+):
     from vllm_ascend.ops import gdn_checkpoint
 
     builder = _make_builder(device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0)
@@ -3043,6 +3110,10 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     expected_output = torch.ones_like(q)
     expected_state = torch.ones_like(initial)
     exporter = Mock()
+    kv_cache: tuple = (torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16))
+    trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
+    if trackers is not None:
+        kv_cache = kv_cache + (trackers,)
     layer = SimpleNamespace(
         prefix="gdn",
         _ascend_internal_checkpoint_enabled=True,
@@ -3053,8 +3124,9 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
         num_v_heads=1,
         tp_size=1,
         activation=True,
+        use_replayssm=use_replayssm,
         conv1d=SimpleNamespace(bias=None),
-        kv_cache=(torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16)),
+        kv_cache=kv_cache,
         _ascend_checkpoint_workspace=torch.empty_like(initial),
         _checkpoint_exporter=exporter,
         A_log=torch.empty(1),
@@ -3083,7 +3155,7 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", alternative)
     output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
 
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
+    AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
     gating.assert_called_once()
     assert gating.call_args.kwargs["output_raw_beta"] is False
@@ -3093,9 +3165,16 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     assert (backend.call_args.args[8] is None) == (not creates_checkpoint)
     assert exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
-        raw = exporter.export.call_args.kwargs["raw_qkv"]
+        export_kwargs = exporter.export.call_args.kwargs
+        raw = export_kwargs["raw_qkv"]
         assert raw.data_ptr() == qkv.data_ptr()
         torch.testing.assert_close(raw, qkv)
+        if vllm_version_is("0.36.0"):
+            assert "trackers" not in export_kwargs
+        elif use_replayssm:
+            assert export_kwargs["trackers"] is trackers
+        else:
+            assert export_kwargs["trackers"] is None
     scatter.assert_called_once()
     alternative.assert_not_called()
     torch.testing.assert_close(output, expected_output.squeeze(0))
@@ -3175,6 +3254,8 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
     ]
     updates.append(lambda: leader.finalize_followers(list(zip(followers, results))))
     for f in followers:
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
         f.spec_state_indices_tensor.fill_(-99)
         f._conv_output_buffer.fill_(7)
         f._spec_conv_indices.fill_(-1)
@@ -3182,7 +3263,38 @@ def test_glm_hisparse_finalizes_follower_conv_after_state_writes(queue_indices):
         leader.graph_state_updater.apply(updates)
     batch_zero.assert_called_once()
     for f, res, tbl in zip(followers, results, tables):
+        assert f._conv_output_buffer is not None
+        assert f._spec_conv_indices is not None
         conv = res.spec_decode_metadata.spec_causal_conv1d
         assert conv.output_buffer is f._conv_output_buffer and torch.count_nonzero(f._conv_output_buffer) == 0
         assert conv.cache_indices.data_ptr() == f._spec_conv_indices.data_ptr()
         assert conv.cache_indices.tolist() == [tbl[0, 0].item(), tbl[1, 0].item(), NULL_BLOCK_ID, NULL_BLOCK_ID]
+
+
+def test_fixed_window_native_lengths_are_built_for_fp16():
+    builder = _make_builder(
+        device=torch.device("cpu"),
+        num_heads=32,
+        num_speculative_tokens=3,
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+    )
+    builder.vllm_config.model_config.dtype = torch.float16
+    common = create_common_attn_metadata(BatchSpec([64, 64], [4, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(1, 13, dtype=torch.int32).view(2, 6)
+    profile = replace(get_hardware_profile(AscendDeviceType.A3), gdn_fixed_spec_recurrent_fallback_min_query_len=None)
+    with (
+        patch.object(ascend_gdn_attn_builder, "get_current_hardware_profile", return_value=profile),
+        patch.object(
+            ascend_gdn_attn_builder,
+            "_build_actual_seq_lengths",
+            wraps=ascend_gdn_attn_builder._build_actual_seq_lengths,
+        ) as build_lengths,
+    ):
+        meta = builder.build_for_cudagraph_capture(common)
+    spec = meta.spec_decode_metadata
+    assert spec.spec_causal_conv1d.query_start_loc.tolist() == [0, 4, 8]
+    assert not spec.use_upstream_conv
+    torch.testing.assert_close(meta.spec_state_indices_tensor, common.block_table_tensor[:, :4])
+    build_lengths.assert_called_once()
+    assert not spec.use_upstream_recurrent and spec.use_native_2d_state_indices
+    assert spec.actual_seq_lengths.tolist() == [0, 4, 4]

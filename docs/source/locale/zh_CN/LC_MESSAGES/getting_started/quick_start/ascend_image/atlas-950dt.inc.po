@@ -47,3 +47,18 @@ msgstr "=== \"Ascend 950DT系列产品\""
 
 msgid "#### Start the Container {: #quick-start-atlas-950dt-container }"
 msgstr "#### 启动容器 {: #quick-start-atlas-950dt-container }"
+
+msgid "???+ note \"950DT container startup requirements\""
+msgstr "???+ note \"950DT 容器启动要求\""
+
+msgid ""
+"Add `--pid=host` so that the container can see the host PID namespace. CPU "
+"binding is enabled by default on ARM-based 950DT Products servers and pins "
+"the host `uvb_poll_window_thread` threads; without this option, vLLM Ascend "
+"logs `uvb_poll_window_thread not found` at startup. See [CPU "
+"Binding](../user_guide/feature_guide/cpu_binding.md#requirements)."
+msgstr ""
+"添加 `--pid=host`，使容器能够看到宿主机的 PID 命名空间。在基于 ARM 的 Ascend 950DT系列产品服务器上，CPU "
+"绑定默认启用，会将宿主机的 `uvb_poll_window_thread` 线程绑定到指定 CPU；若不添加该选项，vLLM Ascend "
+"在启动时会记录 `uvb_poll_window_thread not found`。参见 [CPU "
+"绑定](../user_guide/feature_guide/cpu_binding.md#requirements)。"

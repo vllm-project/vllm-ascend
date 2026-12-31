@@ -23,6 +23,7 @@ from vllm.model_executor.layers.mla import (
     MultiHeadLatentAttentionWrapper,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.models.deepseek_v2 import (
     DeepSeekV2FusedQkvAProjLinear,
@@ -34,6 +35,8 @@ from vllm_ascend.models.glm5next.kv_cache import (
     Glm5NextTailCache,
     get_kpool_tail_ring_capacity,
 )
+from vllm_ascend.quantization.methods import AscendFp8BlockLinearMethod, AscendW8A8MXFP8DynamicLinearMethod
+from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 
 
 class Indexer(nn.Module):
@@ -168,6 +171,7 @@ class Glm5NextMLAAttention(nn.Module):
         skip_rope: bool | None = False,
     ) -> None:
         super().__init__()
+        self.vllm_config = vllm_config
         self.hidden_size = hidden_size
         self.qk_nope_head_dim = qk_nope_head_dim
         self.qk_rope_head_dim = qk_rope_head_dim
@@ -331,6 +335,30 @@ class Glm5NextMLAAttention(nn.Module):
         mla_cache_layer = self.mla_attn.mla_attn
         mla_cache_layer.model_version = "glm5_next"
         mla_cache_layer.indexes_kv_by_block_stride = True
+
+    def process_weights_after_loading(self) -> None:
+        if self.q_lora_rank is None or self.qk_rope_head_dim:
+            return
+        attention = self.mla_attn.mla_attn
+        configure = getattr(attention.impl, "configure_decode_norm", None)
+        if configure is not None:
+            configure(attention.act_dtype, quantize_q=self._can_quantize_q())
+
+    def _can_quantize_q(self) -> bool:
+        projection = self.q_b_proj
+        scheme = getattr(getattr(projection, "quant_method", None), "quant_method", None)
+        # Block FP8 may fall back to a dense projection when weights are loaded.
+        if isinstance(scheme, AscendFp8BlockLinearMethod) and scheme.use_mxfp8:
+            scheme = scheme.mxfp8_method
+        return (
+            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
+            and scheme.group_size == kMxfp8Dynamic.scale.group_shape.col
+            and scheme.dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT
+            and getattr(projection, "mxfp8_tp_padding", (0, 0)) == (0, 0)
+            and getattr(projection, "custom_op", None) is None
+            and not getattr(projection, "requires_unquantized_input", False)
+            and self.vllm_config.lora_config is None
+        )
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         # The wrapper also runs the sparse indexer before MLA attention.

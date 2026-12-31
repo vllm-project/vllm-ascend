@@ -355,19 +355,23 @@ def test_wire_registration_advertises_compact_buffers_only_for_selected_layers()
         writer, view = fp8_wire.WireWriter.prepare(worker, capacity, caches)
     assert caches["middle"] is native
     assert view["outer"] is caches["outer"] and view["indexer"] is caches["indexer"]
-    assert [t.data_ptr() for t in view["middle"]] == [storage[0].data_ptr(), storage[1].data_ptr()]
+    key, value = view["middle"]
+    assert key.shape == value.shape == (capacity, 128, 1, 80)
+    assert key.data_ptr() == storage.data_ptr()
+    assert value.data_ptr() == key.data_ptr() + key[0].nbytes
+    assert key.stride(0) == value.stride(0) == 2 * key[0].nbytes
 
     metadata = SimpleNamespace(
         layer_names=["outer", "middle"],
         group_indices=[0, 0],
         block_size_scales=[[1, 1], [0, 0]],
         block_lens=[[16384, 16384], [10240, 10240]],
-        block_strides=[[16384, 16384], [10240, 10240]],
+        block_strides=[[16384, 16384], [key.stride(0), value.stride(0)]],
     )
     writer.finalize_layout(metadata)
     assert metadata.group_indices == [0, 1]
     assert metadata.block_size_scales == [[1, 1], [1, 1]]
-    metadata.block_strides[1] = [16384, 16384]
+    metadata.block_strides[1] = [10240, 10240]  # Reject the old planar stride.
     with pytest.raises(ValueError, match="incompatible transfer page"):
         writer.finalize_layout(metadata)
 

@@ -50,6 +50,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         patch("vllm_ascend.worker.worker.get_current_hardware_profile") as profile,
         patch("vllm_ascend.worker.worker.get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
         patch("vllm_ascend.worker.worker.set_random_seed", side_effect=lambda seed: events.append(("seed", seed))),
+        patch("vllm_ascend.worker.worker.gc.unfreeze", side_effect=lambda: events.append(("unfreeze_gc",))),
         patch("vllm_ascend.worker.worker.freeze_gc_heap", side_effect=lambda: events.append(("freeze_gc",))),
     ):
         profile.return_value.supports.return_value = False
@@ -57,7 +58,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
     expected = [("dummy", 4), ("dummy", 2), ("kernels",)]
     if not enforce_eager:
         expected.append(("capture",))
-    expected.extend([("seed", 0), ("freeze_gc",)])
+    expected.extend([("seed", 0), ("unfreeze_gc",), ("freeze_gc",)])
     assert events == expected
 
 
@@ -707,7 +708,10 @@ class TestNPUWorkerV2WeightUpdate(TestBase):
         worker._staging_future = None
         worker._weight_update_active = False
         worker._weight_update_is_draft = False
-        worker._incomplete_weight_updates = set()
+        if vllm_version_is("0.36.0"):
+            worker._incomplete_weight_updates = set()
+        else:
+            worker._weight_update_states = {}
         worker._kv_cache_reclaimable = False
         worker._weight_update_kv_cache_loan = ExitStack()
         worker.use_v2_model_runner = True
