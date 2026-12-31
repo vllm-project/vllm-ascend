@@ -13,7 +13,7 @@ from vllm.model_executor.models import utils as model_utils
 
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import FLASHMLA_QK_DIM, FLASHMLA_V_DIM, AscendMLAImpl
 from vllm_ascend.models.kimi_k3 import kimi_k3_dspark
 from vllm_ascend.quantization import utils as quant_utils
 from vllm_ascend.quantization.configs import modelslim_config
@@ -116,8 +116,8 @@ def test_dspark_maps_its_recipe_before_building_layers(monkeypatch, layer_offset
 @pytest.mark.parametrize("quant_backend", [False, True])
 def test_joint_query_quantization_only_changes_quant_flashmla(monkeypatch, quant_backend):
     tokens, heads = 2, 1
-    latent_dim = mla_v1.FLASHMLA_V_DIM
-    rope_dim = mla_v1.FLASHMLA_QK_DIM - latent_dim
+    latent_dim = FLASHMLA_V_DIM
+    rope_dim = FLASHMLA_QK_DIM - latent_dim
     latent = torch.full((tokens, heads, latent_dim), 2.0, dtype=torch.bfloat16)
     rope = torch.full((tokens, heads, rope_dim), 4.0, dtype=torch.bfloat16)
     kv_descale = torch.tensor([0.5])
@@ -152,7 +152,7 @@ def test_joint_query_quantization_only_changes_quant_flashmla(monkeypatch, quant
     assert len(captured) == 1
     assert result.dequant_scale_q_nope is q_descale
     if quant_backend:
-        assert captured[0].shape[-1] == mla_v1.FLASHMLA_QK_DIM
+        assert captured[0].shape[-1] == FLASHMLA_QK_DIM
         torch.testing.assert_close(captured[0][..., :latent_dim], latent)
         torch.testing.assert_close(captured[0][..., latent_dim:], (rope.float() / kv_descale).bfloat16())
         assert result.ql_nope.dtype == result.q_pe.dtype == torch.float8_e4m3fn

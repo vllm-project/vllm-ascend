@@ -28,7 +28,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
-from vllm_ascend.attention.a3_mla_sink import is_k3_target
 from vllm_ascend.core.kv_cache_compat import (
     SlidingWindowMLASpec,
 )
@@ -133,6 +132,12 @@ def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.
     shape = (*data.shape[:-1], data.shape[-1] + scales.shape[-1] * scales.element_size() // data.element_size())
     inner = tuple(prod(shape[dim + 1 :]) for dim in range(1, len(shape)))
     return torch.as_strided(data, shape, (data.stride(0), *inner), storage_offset=data.storage_offset())
+
+
+def is_k3_target(cfg) -> bool:
+    # Draft layers and the cache allocator may see different model configs.
+    target = getattr(cfg.speculative_config, "target_model_config", None) or cfg.model_config
+    return getattr(target, "architecture", None) == "KimiK3ForConditionalGeneration"
 
 
 def use_component_major_mla_pd_layout(vllm_config: VllmConfig, *, impl: Any = None) -> bool:

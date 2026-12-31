@@ -8,8 +8,13 @@ from vllm.config import CompilationConfig
 
 from tests.e2e.pull_request.one_card.spec_decode.utils import DFLASH
 from tests.e2e.pull_request.utils import SPEC_DECODE_PROMPTS, _run_speculative_decoding
-from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla_window
-from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder
+from vllm_ascend.attention.flash_attention_v3_mla import (
+    A3MLAAdapter,
+    A3MLAConfig,
+    get_a3_mla_ops,
+    supports_a3_mla_window,
+)
+from vllm_ascend.attention.mla_v1 import MLADeviceMetadataBuilder
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 EXPECTED_ACCEPTANCE_LENGTH_STATIC = 2.80
@@ -62,13 +67,13 @@ def test_a3_dflash_mla_window_replay():
     heads, window, limit, width = 12, 1024, 1031, 8
     adapter = A3MLAAdapter.load(A3MLAConfig(heads, 1.0, mask_mode=4, sliding_window=window))
     impl = SimpleNamespace(
-        a3_mla_adapter=adapter,
         dtype=torch.bfloat16,
         use_mla_rope=False,
         use_quant_flashmla=False,
+        use_a3_mla_sink=True,
         vllm_config=SimpleNamespace(speculative_config=object()),
     )
-    builder = FlashMLAMetadataBuilder(impl, device, 3, None)
+    builder = MLADeviceMetadataBuilder(impl, device, 3, None, adapter=adapter)
     pages = (limit + 127) // 128
     cache, rope = adapter.allocate_cache(2 * pages, device=device)
     cache.zero_()

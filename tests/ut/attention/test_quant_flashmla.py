@@ -9,8 +9,8 @@ import torch
 
 import vllm_ascend.ops  # noqa: F401  # Register ops before importing attention/device modules.
 from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention.flashmla import FlashMLAMetadataBuilder, QuantFlashMLAConfig, QuantFlashMLAImpl
-from vllm_ascend.attention.mla_v1 import AscendMLAImpl
+from vllm_ascend.attention.flashmla import AscendFlashMLAImpl, QuantFlashMLAConfig, QuantFlashMLAImpl
+from vllm_ascend.attention.mla_v1 import AscendMLAImpl, MLADeviceMetadataBuilder
 
 
 def _inputs(tokens: int = 2, heads: int = 8):
@@ -151,6 +151,7 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
     )
     impl = SimpleNamespace(
         use_quant_flashmla=True,
+        use_a3_mla_sink=False,
         kv_lora_rank=512,
         num_heads=8,
         fak_descale_float=k_descale,
@@ -160,7 +161,7 @@ def test_quant_flashmla_external_forward_passes_descales(monkeypatch):
     metadata = SimpleNamespace(external_flashmla=flash)
     preprocessed = SimpleNamespace(ql_nope=q_nope, q_pe=q_pe, dequant_scale_q_nope=q_descale)
 
-    assert AscendMLAImpl._forward_external_flashmla(impl, preprocessed, cache, metadata) is latent
+    assert AscendFlashMLAImpl._forward_external_flashmla(impl, preprocessed, cache, metadata) is latent
     passed_q_descale = adapter.attention.call_args.kwargs["q_descale"]
     assert passed_q_descale.shape == q_descale.shape
     assert passed_q_descale.dtype == q_descale.dtype
@@ -187,8 +188,9 @@ def test_quant_flashmla_metadata_buffers_keep_rope_bf16():
         dtype=torch.float8_e4m3fn,
         use_mla_rope=True,
         use_quant_flashmla=True,
+        use_a3_mla_sink=False,
     )
-    builder = FlashMLAMetadataBuilder(
+    builder = MLADeviceMetadataBuilder(
         impl,
         torch.device("cpu"),
         max_num_reqs=2,
@@ -215,6 +217,7 @@ def test_quant_flashmla_no_rope_writer_scales_only_latent_cache(monkeypatch, ret
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         use_quant_flashmla=True,
+        use_a3_mla_sink=False,
         fak_descale_reciprocal=torch.tensor([4.0], dtype=torch.float32),
     )
     positional = torch.full((2, 64), 3.0, dtype=torch.bfloat16)

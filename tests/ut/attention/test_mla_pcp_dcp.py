@@ -44,7 +44,6 @@ def _make_mla_impl(monkeypatch, is_draft, pcp, dcp, *, tp=None, impl_cls=AscendM
     monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
     monkeypatch.setattr(mla_v1, "enable_fa_quant", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(mla_v1, "enabling_mlapo", lambda *_: False)
-    monkeypatch.setattr(AscendMLAImpl, "_can_use_flashmla", Mock(return_value=False))
     return impl_cls(
         num_heads=1,
         head_size=16,

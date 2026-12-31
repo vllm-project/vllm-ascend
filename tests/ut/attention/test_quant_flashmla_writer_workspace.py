@@ -9,7 +9,7 @@ import torch
 
 import vllm_ascend.ops  # noqa: F401
 from vllm_ascend.attention import mla_v1
-from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAImpl
+from vllm_ascend.attention.mla_v1 import FLASHMLA_QK_DIM, FLASHMLA_V_DIM, AscendMLABackend, AscendMLAImpl
 
 # These are input configurations, not production alignment constants.
 MANAGER_BLOCK_SIZES = (16, 32, 128, 6144)
@@ -21,12 +21,12 @@ def _impl(manager_block_size, capacity, quant=True):
         _quant_flashmla_writer_scales=None,
         _flashmla_writer_buffers=None,
         fak_descale_reciprocal=torch.tensor([4.0]),
-        kv_lora_rank=mla_v1.FLASHMLA_V_DIM,
-        qk_rope_head_dim=mla_v1.FLASHMLA_QK_DIM - mla_v1.FLASHMLA_V_DIM,
+        kv_lora_rank=FLASHMLA_V_DIM,
+        qk_rope_head_dim=FLASHMLA_QK_DIM - FLASHMLA_V_DIM,
         num_kv_heads=1,
         dtype=torch.float8_e4m3fn if quant else torch.bfloat16,
         W_UV=torch.empty(1),
-        kv_a_layernorm=SimpleNamespace(weight=torch.ones(mla_v1.FLASHMLA_V_DIM), variance_epsilon=1e-5),
+        kv_a_layernorm=SimpleNamespace(weight=torch.ones(FLASHMLA_V_DIM), variance_epsilon=1e-5),
         _validate_mla_cache_layout=MagicMock(),
         _should_use_strided_kv_writer=MagicMock(return_value=False),
         vllm_config=SimpleNamespace(
@@ -124,7 +124,7 @@ def test_quant_writer_scatter_independent_page_geometry(monkeypatch, edge, outpu
     # Persist into differently sized fused pages with reversed token slots.
     persistent_page = kernel_page * 2
     pages = mla_v1.cdiv(capacity, persistent_page)
-    fused = torch.zeros(pages, persistent_page, 1, mla_v1.FLASHMLA_QK_DIM).to(impl.dtype)
+    fused = torch.zeros(pages, persistent_page, 1, FLASHMLA_QK_DIM).to(impl.dtype)
     cache = (fused[..., : impl.kv_lora_rank], fused[..., impl.kv_lora_rank :])
     slots = torch.arange(tokens - 1, -1, -1, dtype=torch.int64)
     expected_nope = (torch.arange(tokens) % 8).float().view(tokens, 1, 1).expand(tokens, 1, impl.kv_lora_rank)
@@ -159,7 +159,7 @@ def test_quant_writer_scatter_independent_page_geometry(monkeypatch, edge, outpu
     monkeypatch.setattr(mla_v1.torch_npu, "npu_kv_rmsnorm_rope_cache", writer_mock)
     monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter_mock)
     inputs = (
-        torch.zeros(tokens, mla_v1.FLASHMLA_QK_DIM, dtype=torch.bfloat16),
+        torch.zeros(tokens, FLASHMLA_QK_DIM, dtype=torch.bfloat16),
         torch.ones(tokens, impl.qk_rope_head_dim),
         torch.zeros(tokens, impl.qk_rope_head_dim),
         cache,
@@ -205,7 +205,7 @@ def test_quant_writer_rejects_capacity_overflow_before_operator(monkeypatch):
     with pytest.raises(RuntimeError, match="profiled writer capacity"):
         AscendMLAImpl._exec_quant_flashmla_kv_writer(
             impl,
-            torch.empty(capacity + 1, mla_v1.FLASHMLA_QK_DIM),
+            torch.empty(capacity + 1, FLASHMLA_QK_DIM),
             None,
             None,
             None,
