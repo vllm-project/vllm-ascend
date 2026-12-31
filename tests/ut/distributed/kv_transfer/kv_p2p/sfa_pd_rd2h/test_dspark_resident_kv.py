@@ -539,14 +539,16 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
     }
     runtime = SimpleNamespace(
         kv_transfer_config=None,
-        compilation_config=SimpleNamespace(static_forward_context=None),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_moe_dsa")),
     )
     sparse_cfg = SimpleNamespace(keep_device_kv_cache=False)
     from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager
+    from vllm_ascend.patch.worker import patch_attn_utils
 
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: runtime)
     monkeypatch.setattr(sparse_kv_offload_manager, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
         sparse_kv_offload_manager,
@@ -568,10 +570,18 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
 
     monkeypatch.setattr(sparse_kv_offload_manager, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate_host)
     monkeypatch.setattr(sparse_kv_offload_manager, "reshape_kv_cache_tensors_for_sparse_kv_offload", reshape_host)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
+    caches = patch_attn_utils.init_kv_cache_ascend(
+        forward_context=layers,
+        kv_cache_config=config,
+        device=torch.device("cpu"),
+        kernel_block_sizes=[128, 128],
+        vllm_config=runtime,
+    )
     assert caches["target.attn"] is host_reshaped
     assert caches["target.shared"] is host_reshaped
-    draft_nope, draft_rope = caches["draft.layers.0.attn"]
+    assert layers["target.attn"].kv_cache is host_reshaped
+    assert layers["target.shared"].kv_cache is host_reshaped
+    draft_nope, draft_rope = layers["draft.layers.0.attn"].kv_cache
     assert host_calls == [(3 * 128 * 512 * 2, 3 * 128 * 64 * 2, 0, False)]
     assert draft_nope.shape == (3, 128, 1, 512)
     assert draft_rope.shape == (3, 128, 1, 64)

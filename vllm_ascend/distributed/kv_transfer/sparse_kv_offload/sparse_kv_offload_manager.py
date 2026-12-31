@@ -1,6 +1,5 @@
 import contextlib
 import typing
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -27,10 +26,8 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
-    KVCacheTensor,
 )
 from vllm.v1.utils import CpuGpuBuffer
-from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
@@ -38,7 +35,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, get_shared_backing_layers
+from vllm_ascend.core.kv_cache_interface import get_shared_backing_layers
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.request_identity import RequestIdentityRegistry
 from vllm_ascend.utils import (
@@ -46,7 +43,6 @@ from vllm_ascend.utils import (
     calc_split_factor,
     enable_custom_op,
     get_ascend_device_type,
-    get_kv_cache_tensor_layers,
 )
 
 # Main BF16 cache:
@@ -445,100 +441,174 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
     return (k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v)
 
 
-def allocate_host_kv_caches_for_sparse_kv_offload(
-    vllm_config: VllmConfig,
+def _filter_device_kv_cache_group(group: typing.Any, device_specs: dict[str, KVCacheSpec]) -> typing.Any:
+    if hasattr(group, "kv_cache_specs"):
+        return replace(group, kv_cache_specs=device_specs)
+    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
+        return replace(
+            group,
+            layer_names=list(device_specs),
+            kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(device_specs),
+        )
+    return replace(group, layer_names=list(device_specs))
+
+
+def init_sparse_kv_offload_kv_cache(
+    forward_context: dict[str, typing.Any],
     kv_cache_config: KVCacheConfig,
-    attn_groups: Sequence[AttentionGroup],
-    shared_layers: Mapping[str, str],
-    alignment: int,
-    npu_kv_cache_allocate_func: typing.Callable[[int, int], torch.Tensor],
-) -> tuple[dict[str, typing.Any], KVCacheConfig, list[AttentionGroup]]:
-    """Allocate host-offloaded SFA caches and build compact unified descriptors for device-resident siblings."""
-    if kv_cache_config.num_blocks <= 0:
-        raise ValueError("Sparse KV offload requires a positive block count.")
-    aliases = get_shared_backing_layers(kv_cache_config.kv_cache_groups)
+    device: torch.device,
+    kernel_block_sizes: list[int],
+    vllm_config: VllmConfig,
+    *,
+    kv_cache_allocation_context: typing.Any = None,
+    block_tables: typing.Any = None,
+    attn_groups: typing.Iterable[typing.Any] = (),
+    allocate: typing.Any = None,
+    init_device_kv_cache: typing.Callable[..., typing.Any],
+) -> dict[str, typing.Any]:
+    """Allocate and bind host-offloaded main KV caches plus device-resident caches.
+
+    Host-offloaded layers (``spec.store_on_host=True``) allocate pinned CPU
+    storage and NPU top-k scratch buffers; all remaining device-resident layers
+    (e.g. SFA indexers, DSpark drafts) reuse ``init_device_kv_cache`` directly.
+    """
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+    from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+    from vllm_ascend.worker.v2.attn_utils import _allocate_int8_cache_tensor
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    if not (layout.is_layer_compact and layout.is_block_compact):
+        raise ValueError(f"Sparse KV offload requires a layer-compact, block-compact layout, got {layout.name}.")
+
+    shared_layers = {
+        layer_name: target
+        for layer_name, layer in forward_context.items()
+        if (target := getattr(layer, "kv_sharing_target_layer_name", None))
+    }
     layer_specs = {
         name: spec
         for group in kv_cache_config.kv_cache_groups
         for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items()
     }
-    for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-        shared_names = get_kv_cache_tensor_layers(kv_cache_tensor)
-        if shared_names and shared_names[0] not in aliases:
-            if (
-                len(
-                    {
-                        bool(getattr(layer_specs[shared_layers.get(name, name)], "store_on_host", False))
-                        for name in shared_names
-                    }
-                )
-                > 1
-            ):
-                raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
+    host_layers = {name for name, spec in layer_specs.items() if getattr(spec, "store_on_host", False)}
+    device_layers = {name for name in layer_specs if name not in host_layers}
+
+    for tensor in kv_cache_config.kv_cache_tensors:
+        has_host = any(name in host_layers for name in tensor.layers)
+        has_device = any(name in device_layers for name in tensor.layers)
+        if has_host and has_device:
+            raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
+
+    num_blocks_by_layer = {
+        name: kv_cache_config.num_blocks_of(tensor)
+        for tensor in kv_cache_config.kv_cache_tensors
+        for name in tensor.layers
+    }
+    tp_rank = get_tensor_model_parallel_rank()
+    sparse_cfg = get_ascend_config().sparse_kv_offload_config
+    hf_text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
 
     caches: dict[str, typing.Any] = {}
-    device_groups: list[AttentionGroup] = []
-    device_descriptors: list[KVCacheTensor] = []
-    device_offset = 0
-    sparse_cfg = get_ascend_config().sparse_kv_offload_config
-    tp_rank = get_tensor_model_parallel_rank()
-    for group in attn_groups:
-        device_layers: list[str] = []
-        for name in group.layer_names:
-            if name in aliases:
+    allocation_ctx = kv_cache_allocation_context or contextlib.nullcontext()
+    with allocation_ctx:
+        for layer_name in layer_specs:
+            if layer_name not in host_layers:
                 continue
-            layer_spec = (
-                group.kv_cache_spec.kv_cache_specs[name]
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else group.kv_cache_spec
+            layer_spec = layer_specs[layer_name]
+            k_dim = getattr(layer_spec, "kv_lora_rank", None) or getattr(hf_text_config, "kv_lora_rank", None)
+            v_dim = getattr(layer_spec, "qk_rope_head_dim", None) or getattr(hf_text_config, "qk_rope_head_dim", None)
+            if not k_dim or not v_dim:
+                raise ValueError(f"Sparse KV offload layer {layer_name} is missing kv_lora_rank/qk_rope_head_dim")
+            k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+            num_blocks = num_blocks_by_layer.get(layer_name, kv_cache_config.num_blocks)
+            layer_size = num_blocks * layer_spec.page_size_bytes
+            raw_cache = allocate_kv_cache_tensors_for_sparse_kv_offload(
+                int(layer_size // k_factor),
+                int(layer_size // v_factor),
+                KV_CACHE_BUFFER_ALIGNMENT,
+                tp_rank,
+                sparse_cfg.keep_device_kv_cache,
+                lambda size, align: _allocate_int8_cache_tensor(size, align, device),
             )
-            layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
-            if getattr(layer_spec, "store_on_host", False):
-                if (
-                    not isinstance(layer_spec, AscendMLAAttentionSpec)
-                    or layer_spec.kv_lora_rank is None
-                    or layer_spec.qk_rope_head_dim is None
-                ):
-                    raise ValueError(
-                        f"Sparse KV offload for {name} requires kv_lora_rank and qk_rope_head_dim "
-                        "on AscendMLAAttentionSpec."
-                    )
-                k_factor, v_factor = calc_split_factor([layer_spec.kv_lora_rank, layer_spec.qk_rope_head_dim])
-                raw_host = allocate_kv_cache_tensors_for_sparse_kv_offload(
-                    int(layer_size // k_factor),
-                    int(layer_size // v_factor),
-                    alignment,
-                    tp_rank,
-                    sparse_cfg.keep_device_kv_cache,
-                    npu_kv_cache_allocate_func,
-                )
-                caches[name] = reshape_kv_cache_tensors_for_sparse_kv_offload(
-                    raw_host, layer_spec, group.backend, tp_rank, vllm_config, sparse_cfg
-                )
+            backend = forward_context[layer_name].get_attn_backend()
+            views = reshape_kv_cache_tensors_for_sparse_kv_offload(
+                raw_cache,
+                layer_spec,
+                backend,
+                tp_rank,
+                vllm_config,
+                sparse_cfg,
+            )
+            caches[layer_name] = views
+            if layer_name in forward_context:
+                bind_kv_cache_to_layers({layer_name: views}, forward_context)
+
+    if device_layers:
+        device_groups = []
+        device_kbs = []
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+            group_device_specs = {
+                name: spec
+                for name, spec in get_group_layer_layouts(group, excluded_layers=shared_layers).items()
+                if name in device_layers
+            }
+            if not group_device_specs:
                 continue
-            device_layers.append(name)
-            device_descriptors.append(
-                KVCacheTensor(
-                    size=0,
-                    layers=[name],
-                    offset=device_offset,
-                    layer_stride=layer_size,
-                    block_stride=layer_spec.page_size_bytes,
+            device_groups.append(_filter_device_kv_cache_group(group, group_device_specs))
+            device_kbs.append(kernel_block_sizes[group_id] if group_id < len(kernel_block_sizes) else group.block_size)
+
+        by_offset: dict[int, list[typing.Any]] = {}
+        for tensor in kv_cache_config.kv_cache_tensors:
+            if any(name in device_layers for name in tensor.layers):
+                by_offset.setdefault(tensor.offset, []).append(tensor)
+
+        compacted: list[typing.Any] = []
+        cursor = 0
+        for old_offset in sorted(by_offset):
+            slot_tensors = by_offset[old_offset]
+            slot_span = 0
+            for tensor in slot_tensors:
+                num_blocks = kv_cache_config.num_blocks_of(tensor)
+                max_page = max(layer_specs[name].page_size_bytes for name in tensor.layers)
+                span = max(
+                    len(tensor.layers) * tensor.layer_stride,
+                    (len(tensor.layers) - 1) * tensor.layer_stride + (num_blocks - 1) * tensor.block_stride + max_page,
                 )
-            )
-            device_offset = (device_offset + layer_size + 255) & ~255
-        if device_layers:
-            device_groups.append(
-                AttentionGroup(
-                    backend=group.backend,
-                    layer_names=device_layers,
-                    kv_cache_spec=group.kv_cache_spec,
-                    kv_cache_group_id=group.kv_cache_group_id,
-                    kernel_block_size=group.kernel_block_size,
-                )
-            )
-    device_descriptors = [replace(desc, size=device_offset) for desc in device_descriptors]
-    return caches, replace(kv_cache_config, kv_cache_tensors=device_descriptors), device_groups
+                slot_span = max(slot_span, span)
+                compacted.append(replace(tensor, offset=cursor))
+            cursor = ((cursor + slot_span + 15) // 16) * 16
+
+        device_tensors = [replace(tensor, size=cursor) for tensor in compacted]
+        device_config = replace(
+            kv_cache_config,
+            kv_cache_tensors=device_tensors,
+            kv_cache_groups=device_groups,
+        )
+        device_attn_groups = [group for group in attn_groups if any(n in device_layers for n in group.layer_names)]
+        device_caches = init_device_kv_cache(
+            forward_context,
+            device_config,
+            device,
+            device_kbs,
+            vllm_config,
+            kv_cache_allocation_context=kv_cache_allocation_context,
+            block_tables=block_tables,
+            attn_groups=device_attn_groups,
+            allocate=allocate,
+        )
+        caches.update(device_caches)
+
+    for name, owner in get_shared_backing_layers(kv_cache_config.kv_cache_groups).items():
+        if owner in caches:
+            caches[name] = caches[owner]
+            if name in forward_context and owner in forward_context and hasattr(forward_context[owner], "kv_cache"):
+                bind_kv_cache_to_layers({name: forward_context[owner].kv_cache}, forward_context)
+    for name, target in shared_layers.items():
+        if target in caches:
+            caches[name] = caches[target]
+            if name in forward_context and target in forward_context and hasattr(forward_context[target], "kv_cache"):
+                bind_kv_cache_to_layers({name: forward_context[target].kv_cache}, forward_context)
+    return caches
 
 
 def reset_sparse_kv_offload_request_owners(vllm_config: VllmConfig) -> None:

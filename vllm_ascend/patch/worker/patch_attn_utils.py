@@ -9,6 +9,7 @@ from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend, AscendSFAIndexerBackend
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers, bind_kv_caches
 from vllm_ascend.worker.utils import prepare_ascend_kernel_block_sizes
 from vllm_ascend.worker.v2.attn_utils import (
@@ -96,6 +97,65 @@ vllm.v1.worker.gpu.attn_utils.prepare_kernel_block_sizes = prepare_ascend_kernel
 # upstream layers (e.g. Mamba/GDN/KDA, CircularBuffer) run upstream bind_kv_cache.
 vllm.v1.worker.gpu.attn_utils.bind_kv_caches = bind_kv_caches
 vllm.v1.worker.gpu.attn_utils.bind_kv_cache_to_layers = bind_kv_cache_to_layers
+
+
+def _has_sparse_kv_offload_layers(kv_cache_config) -> bool:
+    return any(
+        getattr(spec, "store_on_host", False)
+        for group in kv_cache_config.kv_cache_groups
+        for spec in get_group_layer_layouts(group).values()
+    )
+
+
+_original_init_kv_cache = vllm.v1.worker.gpu.attn_utils.init_kv_cache
+
+
+def init_kv_cache_ascend(
+    forward_context,
+    kv_cache_config,
+    device,
+    kernel_block_sizes,
+    vllm_config,
+    kv_cache_allocation_context=None,
+    *,
+    block_tables=None,
+    attn_groups=(),
+    allocate=None,
+):
+    if _has_sparse_kv_offload_layers(kv_cache_config):
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+            init_sparse_kv_offload_kv_cache,
+        )
+
+        return init_sparse_kv_offload_kv_cache(
+            forward_context,
+            kv_cache_config,
+            device,
+            kernel_block_sizes,
+            vllm_config,
+            kv_cache_allocation_context=kv_cache_allocation_context,
+            block_tables=block_tables,
+            attn_groups=attn_groups,
+            allocate=allocate,
+            init_device_kv_cache=_original_init_kv_cache,
+        )
+    return _original_init_kv_cache(
+        forward_context,
+        kv_cache_config,
+        device,
+        kernel_block_sizes,
+        vllm_config,
+        kv_cache_allocation_context=kv_cache_allocation_context,
+        block_tables=block_tables,
+        attn_groups=attn_groups,
+        allocate=allocate,
+    )
+
+
+# Keep sparse KV offload isolated as an opt-in special case on init_kv_cache
+# without complicating allocate_kv_cache_ascend or bind_kv_caches.
+vllm.v1.worker.gpu.attn_utils.init_kv_cache = init_kv_cache_ascend
+vllm.v1.worker.gpu.model_runner.init_kv_cache = init_kv_cache_ascend
 
 
 vllm.v1.worker.gpu.model_runner.get_kv_cache_layer_configs = get_kv_cache_layer_configs

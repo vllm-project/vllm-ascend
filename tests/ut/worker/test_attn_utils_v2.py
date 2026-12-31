@@ -314,9 +314,11 @@ def test_main_allocator_attention_layout(
 
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
-    # This placement test uses miniature pages rather than a real kernel size.
-    monkeypatch.setattr(SparseAttentionBackend, "get_supported_kernel_block_sizes", staticmethod(lambda spec=None: [2]))
+    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager
+    from vllm_ascend.patch.worker import patch_attn_utils
+
     name = "model.layers.0.self_attn.attn"
+    indexer_name = "model.layers.0.self_attn.indexer.k_cache"
     spec = AscendMLAAttentionSpec(
         block_size=2,
         num_kv_heads=1,
@@ -326,45 +328,86 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
         dtype=torch.bfloat16,
         store_on_host=True,
     )
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=2,
+        num_kv_heads=1,
+        head_size=4,
+        dtype=torch.int8,
+    )
     config = KVCacheConfig(
         num_blocks=3,
-        kv_cache_tensors=[_make_kv_cache_tensor(3 * spec.page_size_bytes, [name], spec.page_size_bytes)],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+        kv_cache_tensors=[
+            _make_kv_cache_tensor(
+                3 * (spec.page_size_bytes + indexer_spec.page_size_bytes),
+                [name],
+                spec.page_size_bytes,
+                layer_stride=3 * spec.page_size_bytes,
+            ),
+            KVCacheTensor(
+                size=3 * (spec.page_size_bytes + indexer_spec.page_size_bytes),
+                layers=[indexer_name],
+                offset=3 * spec.page_size_bytes,
+                layer_stride=3 * indexer_spec.page_size_bytes,
+                block_stride=indexer_spec.page_size_bytes,
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=[name, indexer_name],
+                kv_cache_spec=UniformTypeKVCacheSpecs.from_specs({name: spec, indexer_name: indexer_spec}),
+            )
+        ],
     )
     layer = SimpleNamespace(
-        get_attn_backend=lambda: SparseAttentionBackend,
+        get_attn_backend=lambda: AscendSFABackend,
         kv_sharing_target_layer_name=None,
         num_heads=8,
     )
+    indexer_layer = SimpleNamespace(
+        get_attn_backend=lambda: AscendSFAIndexerBackend,
+        kv_sharing_target_layer_name=None,
+        num_heads=1,
+    )
+    layers = {name: layer, indexer_name: indexer_layer}
     sparse_cfg = SimpleNamespace(keep_device_kv_cache=False)
     vllm_config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-        kv_transfer_config=object(),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            cache_dtype="auto",
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
+        compilation_config=SimpleNamespace(static_forward_context=layers),
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(),
+            hf_text_config=SimpleNamespace(kv_lora_rank=4, qk_rope_head_dim=2),
+        ),
         parallel_config=SimpleNamespace(),
     )
     calls = []
     raw_cache = (None, None, torch.empty(48, dtype=torch.int8), torch.empty(24, dtype=torch.int8), 72)
-    marker = object()
+    marker = (None, None, torch.empty(3, 2, 1, 4), torch.empty(3, 2, 1, 2), torch.empty(2), torch.empty(2))
 
     def allocate(k_size, v_size, alignment, tp_rank, keep_device, allocate_npu):
         calls.append((k_size, v_size, alignment, tp_rank, keep_device))
         return raw_cache
 
-    def reshape(raw, layer_spec, backend, tp_rank, config, offload_config):
+    def reshape(raw, layer_spec, backend, tp_rank, cfg, offload_config):
         assert raw is raw_cache
         assert layer_spec is spec
-        assert backend is SparseAttentionBackend
+        assert backend is AscendSFABackend
         assert tp_rank == 0
-        assert config is vllm_config
+        assert cfg is vllm_config
         assert offload_config is sparse_cfg
         return marker
 
-    from vllm_ascend.distributed.kv_transfer.sparse_kv_offload import sparse_kv_offload_manager
-
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {name: layer})
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: vllm_config)
+    monkeypatch.setattr(
+        AscendSFAIndexerBackend,
+        "get_supported_kernel_block_sizes",
+        staticmethod(lambda _spec=None: [2]),
+    )
     monkeypatch.setattr(
         sparse_kv_offload_manager,
         "get_ascend_config",
@@ -374,8 +417,19 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
     monkeypatch.setattr(sparse_kv_offload_manager, "allocate_kv_cache_tensors_for_sparse_kv_offload", allocate)
     monkeypatch.setattr(sparse_kv_offload_manager, "reshape_kv_cache_tensors_for_sparse_kv_offload", reshape)
 
-    assert attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [2])[name] is marker
+    kv_caches = patch_attn_utils.init_kv_cache_ascend(
+        forward_context=layers,
+        kv_cache_config=config,
+        device=torch.device("cpu"),
+        kernel_block_sizes=[2],
+        vllm_config=vllm_config,
+    )
+    assert kv_caches[name] is marker
+    assert layer.kv_cache is marker
     assert calls == [(48, 24, 2 * 1024 * 1024, 0, False)]
+    (indexer_key,) = indexer_layer.kv_cache
+    assert indexer_key.shape == (3, 2, 1, 4)
+    assert indexer_key.dtype == torch.int8
 
 
 @pytest.mark.parametrize("pa_enabled", [False, True])
@@ -1051,7 +1105,7 @@ def test_kimi_block_outermost_views_isolate_layers_and_components():
     plan = KVCacheConfig(num_blocks=2, kv_cache_tensors=[descriptor], kv_cache_groups=[KVCacheGroupSpec(names, spec)])
     backing = torch.zeros(descriptor.size, dtype=torch.int8)
     groups = [AttentionGroup(AscendMLABackend, names, spec, 0)]
-    views = attn_utils.create_kv_cache_runtime_views(plan, backing, groups, [128], {}, layout=KVCacheLayout.BLHNC)
+    views = _bind_runtime_view_fixture(plan, backing, groups, [128], layout=KVCacheLayout.BLHNC)
     for name in names:
         for component in views[name]:
             assert component.stride(0) * component.element_size() == descriptor.block_stride
@@ -2396,8 +2450,8 @@ def test_main_entry_allocates_and_reshapes_kvpp_views(monkeypatch, packed, mla_c
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBNHC
     config.compilation_config.static_forward_context = layers
     assert upstream_model_runner.get_kv_cache_layer_configs is patch_attn_utils.get_kv_cache_layer_configs
-    assert upstream_model_runner.init_kv_cache is upstream_attn_utils.init_kv_cache
-    assert upstream_model_runner.init_kv_cache.__globals__ is vars(upstream_attn_utils)
+    assert upstream_model_runner.init_kv_cache is patch_attn_utils.init_kv_cache_ascend
+    assert upstream_attn_utils.init_kv_cache is patch_attn_utils.init_kv_cache_ascend
     assert upstream_attn_utils.allocate_kv_cache is patch_attn_utils.allocate_kv_cache_ascend
     assert upstream_attn_utils.bind_kv_caches is patch_attn_utils.bind_kv_caches
     assert upstream_attn_utils.bind_kv_cache_to_layers is patch_attn_utils.bind_kv_cache_to_layers
