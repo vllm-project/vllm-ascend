@@ -15,6 +15,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm.logger import logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -82,6 +83,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.common.ops.fused_norm_quant import maybe_fused_rms_norm_quant
 from vllm_ascend.ops.head_parallel import get_head_parallel_size
+from vllm_ascend.third_party.deepgemm import uses_masked_mc2_graph
 from vllm_ascend.utils import pad_sequence_parallel_tokens
 
 from .attention import Glm5NextMLAAttention
@@ -91,7 +93,7 @@ from .multimodal import (
     Glm5NextProcessingInfo,
     Glm5NextVisionTransformer,
 )
-from .ops.mhc_ops import hc_contract, hc_expand
+from .ops.mhc_ops import can_use_deepgemm_mhc, deepgemm_mhc, hc_contract, hc_expand
 
 # Trained GLM-5.3-Flash values formerly supplied by vLLM's vendored config.
 _MHC_TAU = 0.05
@@ -402,6 +404,7 @@ class Glm5NextDecoderLayer(nn.Module):
             mix_hc = (2 + n) * n
 
             self.n = n
+            self.use_deepgemm_mega_mhc = False
 
             # attn hc
             self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, d_model, dtype=torch.float32))
@@ -465,8 +468,7 @@ class Glm5NextDecoderLayer(nn.Module):
             return hidden_states, residual, None, None
 
         # mHC start. `post`/`comb` carry the previous layer's deferred
-        # hc_post inputs (its ffn-pre outputs); apply the existing HcPost and
-        # HcPre kernels before attention. Layer 0 has no incoming state.
+        # hc_post inputs (its ffn-pre outputs). Layer 0 has no incoming state.
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -587,6 +589,28 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_eps: float = 0.0,
         norm_linear: MergedColumnParallelLinear | None = None,
     ):
+        if (
+            self.use_deepgemm_mega_mhc
+            and norm_weight is not None
+            and x.dtype == residual.dtype == norm_weight.dtype == torch.bfloat16
+            and self.mhc_post_mult_value == 2.0
+        ):
+            # As with an unfused RMSNorm, dense projections quantize the BF16 input themselves.
+            return deepgemm_mhc(
+                x,
+                residual,
+                post,
+                comb,
+                hc_fn,
+                hc_scale,
+                hc_base,
+                norm_weight,
+                self.rms_norm_eps,
+                norm_eps,
+                self.hc_eps,
+                self.mhc_sinkhorn_iterations,
+            )
+
         residual = self.hc_post(x, residual, post, comb)
         post, comb, layer_input = self.hc_pre(
             residual,
@@ -665,6 +689,22 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
+        if self._active_layers and config.mhc:
+            enabled = can_use_deepgemm_mhc(
+                config.hc_mult, config.hidden_size, config.hc_sinkhorn_iters, vllm_config.model_config.dtype
+            )
+            # Deferred mHC carries the previous layer's MoE output into attention.
+            # Check every local producer before enabling fusion across the stage.
+            if enabled and any(
+                isinstance(layer.mlp, Glm5NextMoE)
+                and uses_masked_mc2_graph(vllm_config, layer.mlp.experts.moe_config, is_draft_layer=False)
+                for layer in self._active_layers
+            ):
+                logger.info_once("GLM-5.3-Flash disables DeepGEMM MegaMHC for masked MC2 graph replay.")
+                enabled = False
+            for layer in self._active_layers:
+                layer.use_deepgemm_mega_mhc = enabled
+            logger.info_once("GLM-5.3-Flash DeepGEMM MegaMHC enabled: %s", enabled)
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

@@ -10,6 +10,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from importlib.util import find_spec
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 
 import torch
 from vllm.logger import logger
@@ -73,6 +74,25 @@ def supports_deepgemm_mega_mhc() -> bool:
     if get_npu_cube_core_num() not in SUPPORTED_DEEPGEMM_CUBE_COUNTS:
         return False
     return _get_deepgemm() is not None
+
+
+def uses_masked_mc2_graph(vllm_config, moe_config, is_draft_layer: bool) -> bool:
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.ascend_forward_context import MoECommType, use_cann_megamoe
+    from vllm_ascend.ops.fused_moe.moe_comm_method import get_moe_comm_method
+    from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
+
+    if not vllm_config.compilation_config.cudagraph_mode.has_full_cudagraphs() or moe_config.deepgemm_mega_moe:
+        return False
+    # A5 MegaMoE writes every row. Draft quantization can still fall back to
+    # plain MC2 after weight loading, so only exempt the target here.
+    if not is_draft_layer and get_ascend_config().megamoe_shared_expert_fusion and use_cann_megamoe(vllm_config):
+        return False
+
+    # Uniform MC2 can leave masked rows unwritten. MegaMHC can then propagate
+    # stale NaNs to valid tokens in the same tile during graph replay.
+    mc2 = get_moe_comm_method(MoECommType.MC2, moe_config)
+    return mc2 is not None and cast(TokenDispatcherWithMC2, mc2.token_dispatcher).global_bs == 0
 
 
 def load_deepgemm() -> ModuleType:
