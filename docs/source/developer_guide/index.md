@@ -29,6 +29,7 @@ Explore the design documents covering patch architecture, CPU binding, model run
 
 - **[Triton JIT warmup on Ascend](Design_Documents/triton_jit_warmup.md)** — Kernel registration, startup compilation and validation
 - **[TileLang JIT warmup on Ascend](Design_Documents/tilelang_jit_warmup.md)** — Kernel registration, startup compilation, graph checks and validation
+- **[CATLASS JIT warmup on Ascend](Design_Documents/catlass_jit_warmup.md)** — How vLLM Ascend warms up kernels from external packages and shares compiled binaries across workers
 
 ## Evaluation
 

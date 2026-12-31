@@ -5,36 +5,40 @@
 from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
+from inspect import signature
 from weakref import ReferenceType, ref
 
 import torch
 import torch.nn.functional as F
 from vllm.logger import logger
+from vllm.v1.attention.backends.mla.index_group import get_sparse_mla_index_group_max_rows
 
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
 from vllm_ascend.hisparse.cache_ops import HOST_PLAN_BITMAP_WORDS, gather_plan_width
+from vllm_ascend.models.glm54 import flashinfer
 from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
+from vllm_ascend.ops.catlass.ascend_jit_warmup import AscendCatlassJitKernel
 
 _PAGE_SIZE = 128
 _KERNEL_HEADS = 64
+_LATENT_DIM = 512
+_ROPE_DIM = 64
+_MAX_QUERY_ROWS = 8192
 _MAX_HOST_PAGES = 16385
+_GATHER = "mixed_qsfa_gather"
 
 
 @lru_cache(maxsize=3)
 def load_op(name: str) -> Callable | None:
     """Resolve the optional wheel before selecting the refill path or capturing a graph."""
+    if not flashinfer.catlass_available():
+        return None
     try:
         from flashinfer import glm_v5
 
-        # FlashInfer also exposes the Python entry without its optional DSL.
-        # Resolve both before a launch can advance HiSparse residency.
-        import_module("catlass.tla")
-        if name == "mixed_qsfa_gather":
-            # The generic dispatcher marks this op NOT_CAPTURABLE. Use the same
-            # exported launch as capture_full_miss_graph, without nesting graphs.
-            if import_module("flashinfer.config").jit_disabled():
-                return None
-            kernels = import_module("flashinfer.catlass_dsl.models.glm_v5.mixed_qsfa_gather.kernels")
+        if name == _GATHER:
+            # Use the same launch as capture_full_miss_graph without nesting graphs.
+            kernels = import_module(f"{flashinfer.GLM_DSL_MODULE}.{name}.kernels")
             return kernels.run_full_miss_fused
         return getattr(glm_v5, name)
     except (ImportError, AttributeError, OSError) as error:
@@ -42,16 +46,81 @@ def load_op(name: str) -> Callable | None:
         return None
 
 
+_PagedKey = tuple[str, tuple[bool, ...]]
+
+
+class _PagedAttentionWarmup(AscendCatlassJitKernel[_PagedKey]):
+    def get_warmup_keys(self, name: str, *, prefill_only: bool = False) -> list[_PagedKey]:
+        # QSFA specializes on causality. CSA uses the same program for both phases.
+        if name == flashinfer.QSFA:
+            modes = (True,) if prefill_only else (False, True)
+            return [(name, (causal, False, False, False)) for causal in modes]
+        return [(name, (False,))]
+
+    def compile_kernel(self, compile_key: _PagedKey) -> None:
+        flashinfer.prepare_paged_attention(*compile_key)
+
+
+class _GatherWarmup(AscendCatlassJitKernel[int]):
+    def get_warmup_keys(self, vllm_config) -> list[int]:
+        gather = load_op(_GATHER)
+        if gather is None or "compile_only" not in signature(gather).parameters:
+            return []
+        decode_rows = get_sparse_mla_index_group_max_rows(vllm_config)
+        capture_rows = vllm_config.compilation_config.max_cudagraph_capture_size or 0
+        limit = min(_MAX_QUERY_ROWS, max(decode_rows, capture_rows))
+        cores = torch.npu.get_device_properties(torch.npu.current_device()).cube_core_num
+        # Single row, single wave, two waves and three or more waves.
+        return [rows for rows in (1, 2, cores + 1, 2 * cores + 1) if rows <= limit]
+
+    def compile_kernel(self, compile_key: int) -> None:
+        gather = load_op(_GATHER)
+        assert gather is not None
+        device = torch.npu.current_device()
+        q = torch.empty((compile_key, _KERNEL_HEADS, _LATENT_DIM + _ROPE_DIM), dtype=torch.bfloat16, device=device)
+        page = torch.empty((1, _PAGE_SIZE, 1, C8_ROW_BYTES), dtype=torch.uint8, device=device)
+        indices = torch.empty((compile_key, GLM54_INDEX_TOPK), dtype=torch.int32, device=device)
+        # Only the DSL executor is reusable. The actual Host binding still needs
+        # an eager launch for each captured row count in QSFAGather.
+        gather(
+            q,
+            page.data_ptr(),
+            _PAGE_SIZE,
+            page,
+            indices,
+            indices,
+            miss_counts=indices.new_empty((compile_key,)),
+            sparse_mode=0,
+            decode_batch=True,
+            compile_only=True,
+        )
+
+
+_PAGED_WARMUP = _PagedAttentionWarmup()
+_GATHER_WARMUP = _GatherWarmup()
+
+
+def load_attention_ops(*, enable_gather: bool) -> tuple[Callable | None, Callable | None, Callable | None]:
+    """Resolve operators once per process and register them for each active runner."""
+    qsfa, qsmla = load_op(flashinfer.QSFA), load_op(flashinfer.QSMLA)
+    gather = load_op(_GATHER) if enable_gather else None
+    if qsfa is not None:
+        _PAGED_WARMUP.register_warmup(flashinfer.QSFA)
+    if qsmla is not None:
+        _PAGED_WARMUP.register_warmup(flashinfer.QSMLA)
+    if gather is not None:
+        _GATHER_WARMUP.register_warmup()
+    return qsfa, qsmla, gather
+
+
 def resident_ops():
     """Resolve both passes before a producer can accept any requests."""
-    from vllm_ascend.models.glm54.flashinfer import catlass_available
-
-    if catlass_available():
-        qsfa = load_op("quant_sparse_flash_attention")
-        csa = load_op("mixed_quant_sparse_flash_mla")
-        if qsfa is not None and csa is not None:
-            return qsfa, csa
-    raise RuntimeError("GLM-5.4 FP8 KV producer requires FlashInfer Ascend CATLASS QSFA and QSMLA CSA")
+    qsfa, csa = load_op(flashinfer.QSFA), load_op(flashinfer.QSMLA)
+    if qsfa is None or csa is None:
+        raise RuntimeError("GLM-5.4 FP8 KV producer requires FlashInfer Ascend CATLASS QSFA and QSMLA CSA")
+    _PAGED_WARMUP.register_warmup(flashinfer.QSFA, prefill_only=True)
+    _PAGED_WARMUP.register_warmup(flashinfer.QSMLA)
+    return qsfa, csa
 
 
 def resident_attention(op, q, rope, kv, table, logical, query_ends, lengths, scale, *, window=None):
@@ -100,12 +169,12 @@ def _supported_query(q, rope):
     return (
         q.device.type == "npu"
         and q.ndim == 3
-        and 0 < q.shape[0] <= 8192
+        and 0 < q.shape[0] <= _MAX_QUERY_ROWS
         and q.shape[1] in (8, _KERNEL_HEADS)
-        and q.shape[2] == 512
+        and q.shape[2] == _LATENT_DIM
         and q.dtype == torch.bfloat16
         and rope is not None
-        and rope.shape == (*q.shape[:2], 64)
+        and rope.shape == (*q.shape[:2], _ROPE_DIM)
         and rope.device == q.device
         and rope.dtype == q.dtype
     )

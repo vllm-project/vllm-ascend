@@ -1,0 +1,9 @@
+pr: 29499
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 FP8 HiSparse workers on Ascend 950 now warm up supported CATLASS
+      attention kernels before ACL Graph capture by default. Set
+      `kernel_config.enable_jit_warmup=False` to disable warmup. Workers can
+      share compiled binaries on filesystems that support directory locks,
+      even with warmup disabled.
