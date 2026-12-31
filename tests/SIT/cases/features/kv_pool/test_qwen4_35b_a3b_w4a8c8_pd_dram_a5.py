@@ -16,13 +16,15 @@ from vllm.utils.network_utils import get_open_port
 from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig, MooncakeKVPoolConfig
 from tests.e2e.common.memcache_runtime import ensure_dockerenv_file
 from tests.e2e.common.multi_node.external_dp.pool_ab import _PDWatchClient
+from tests.e2e.common.multi_node.external_dp.runtime import build_motor_cmd, wait_motor_ready
+from tests.e2e.common.multi_node.external_dp.utils import start_logged_process, terminate_process_tree
 from tests.e2e.common.multi_node.utils import ProxyServer
 from tests.e2e.common.prefix_cache_probe import APCProbeClient, cache_geometry
 from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager, SingleNodeMooncakeManager
 from tests.e2e.common.single_node.single_node_config import SingleNodeConfig, SingleNodeConfigLoader
 from tests.e2e.common.single_node.test_single_node import _pd_ports_by_role, _prepare_a5_single_node_pd_comm_resources
 from tests.e2e.common.spec_decode import extract_flag_value
-from tests.e2e.conftest import DisaggPDProxy, RemotePDServer, wait_until_npu_memory_free
+from tests.e2e.conftest import RemotePDServer, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     build_pool_watch_prompts,
@@ -106,7 +108,7 @@ def _with_pool(cmd: list[str], backend: str) -> list[str]:
 
 
 @contextmanager
-def _pd_leg(config: SingleNodeConfig, backend: str, use_pool: bool, case_name: str):
+def _pd_leg(config: SingleNodeConfig, backend: str, use_pool: bool, case_name: str, log_dir: Path):
     (prefill_port,), (decode_port,) = _pd_ports_by_role(config.pd_server_cmds)
     env = config.envs.copy()
     with ExitStack() as stack:
@@ -127,15 +129,25 @@ def _pd_leg(config: SingleNodeConfig, backend: str, use_pool: bool, case_name: s
                 max_wait_seconds=5400,
             )
         )
-        stack.enter_context(
-            DisaggPDProxy(
-                port=config.proxy_port, prefiller_ports=[prefill_port], decoder_ports=[decode_port], env_dict=env
-            )
-        )
         prefill = ProxyServer("127.0.0.1", prefill_port)
+        coordinator = ProxyServer(prefill.host, config.proxy_port)
+        cmd = build_motor_cmd(
+            coordinator.host,
+            coordinator.port,
+            f"{prefill.host}:{prefill_port}",
+            f"{prefill.host}:{decode_port}",
+            "cpcd",
+        )
+        # Use separate logs for each leg so a previous registration cannot satisfy the readiness check.
+        motor_dir = log_dir / case_name
+        motor_dir.mkdir(parents=True)
+        log_file = motor_dir / "coordinator.log"
+        process = start_logged_process(cmd, {"MOTOR_LOG_PATH": str(motor_dir)}, log_file)
+        stack.callback(terminate_process_tree, process.pid, kill_group=True)
+        wait_motor_ready(process, log_file, coordinator.url_for("v1", "models"), timeout=600)
         yield _PDWatchClient(
-            proxy_host=prefill.host,
-            proxy_port=config.proxy_port,
+            proxy_host=coordinator.host,
+            proxy_port=coordinator.port,
             served_model_name=config.model,
             metrics_prefill=[prefill],
             reset_ranks=[prefill],
@@ -165,7 +177,7 @@ class _PrefillTokenizer:
     graph_mode="full_decode_only",
 )
 @wait_until_npu_memory_free(target_free_percentage=0.8)
-def test_qwen4_35b_a3b_pd_dram(backend: str) -> None:
+def test_qwen4_35b_a3b_pd_dram(backend: str, tmp_path: Path) -> None:
     (config,) = SingleNodeConfigLoader.from_yaml_cases(str(PD_CONFIG))
     max_len = extract_flag_value(config.pd_server_cmds[0], "--max-model-len")
     assert max_len is not None
@@ -217,7 +229,7 @@ def test_qwen4_35b_a3b_pd_dram(backend: str) -> None:
     run_pool_ab(
         case_name=case_name,
         pool_first=False,
-        build_leg=lambda use_pool, name: _pd_leg(config, backend, use_pool, name),
+        build_leg=lambda use_pool, name: _pd_leg(config, backend, use_pool, name, tmp_path),
         accuracy=accuracy,
         hit=hit,
         prompt_ids=prompt_ids,
