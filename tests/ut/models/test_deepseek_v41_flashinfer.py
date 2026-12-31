@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -157,7 +158,12 @@ class TestFlashInferSelection(TestCase):
         backend = operator_backend.resolve_packed_cache_ops(self.config)
         assert isinstance(backend, mla.FlashInferPackedCacheOps)
         self.assertIs(backend.kv_format, resolve_packed_kv_format(self.config))
-        self.assertTrue(backend.capabilities.mla)
+        self.assertEqual(
+            {name for name, enabled in vars(backend.capabilities).items() if enabled}, {"mla", "qli", "qsli"}
+        )
+        with self.assertRaises(FrozenInstanceError):
+            backend.capabilities.qli = True
+        self.assertIsNone(backend.prepare_weights(None))
         self.assertIsNone(backend.run_prolog(None, None, None, None, None))
         self.assertIsNone(backend.run_epilogue(None, None, None, None))
         self.assertIsNone(backend.run_indexer(None, None, None, None, None, sparse=False))

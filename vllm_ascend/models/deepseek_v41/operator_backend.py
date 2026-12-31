@@ -12,6 +12,8 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from .cache_config import DSV41PackedKVFormat
 
 if TYPE_CHECKING:
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata
+
     from .mixed_quant_attention import MixedQuantPackedCacheOps
 
 
@@ -65,6 +67,20 @@ class PrologResult:
 
 
 @dataclass(frozen=True)
+class IndexerRequest:
+    """Per-layer selection inputs. Only the candidate source writes the shared blocks."""
+
+    cache: "AscendDSAV41Metadata"
+    topk: int
+    compress_ratio: int
+    is_candidate_source: bool
+    candidate_block_size: int
+    candidate_topk_blocks: int
+    candidates: torch.Tensor | None
+    candidate_lengths: torch.Tensor | None
+
+
+@dataclass(frozen=True)
 class IndexerResult:
     """Outputs produced by an optional V4.1 sparse indexer backend (RFC #28718 WS-3)."""
 
@@ -88,7 +104,9 @@ class DSV41OperatorBackend(DSV41PackedCacheOps, Protocol):
     def run_epilogue(self, attn, attn_out, positions, metadata) -> torch.Tensor | None:
         return None
 
-    def run_indexer(self, source_cache, query, weights, positions, metadata, *, sparse: bool) -> IndexerResult | None:
+    def run_indexer(
+        self, source_cache, query, weights, positions, metadata: IndexerRequest, *, sparse: bool
+    ) -> IndexerResult | None:
         return None
 
     def run_compressor(self, attn, hidden_states, state_metadata) -> torch.Tensor | None:
