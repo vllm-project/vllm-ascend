@@ -75,6 +75,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.linear import AscendRowParallelLinear
 from vllm_ascend.ops.linear_op import OProjRowParallelOp
+from vllm_ascend.ops.mla_prolog_v3 import MlaPrologV3Prefill
 from vllm_ascend.ops.rotary_embedding import apply_mla_rope, get_cos_and_sin_mla
 from vllm_ascend.ops.tilelang import is_ascend_tilelang_available
 from vllm_ascend.ops.tilelang.mla_preprocess.nope_decode_eligibility import supports_decode_norm_layer
@@ -965,6 +966,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     _decode_o_proj_out: bool = False
+    _prefill_prolog: MlaPrologV3Prefill | None = None
 
     # HIF8 C8 is per-layer (ModelSlim QK_HIF8_PER_TENSOR recipe): the flag is
     # flipped on in process_weights_after_loading once the weights are loaded.
@@ -1100,14 +1102,16 @@ class AscendSFAImpl(MLAAttentionImpl):
         # The draft cache dtype can differ from the target config.
         self.kv_cache_dtype = self.vllm_config.cache_config.cache_dtype
         self.enable_sparse_sfa_turboquant = self.kv_cache_dtype == TURBOQUANT_CACHE_DTYPE
-        self.enable_sparse_sfa_c8 = self.kv_cache_dtype in ("int8", "fp8")
+        self.enable_sparse_sfa_c8: bool = self.kv_cache_dtype in ("int8", "fp8")
         self.use_glm_int8_qsfa = (
             getattr(hf_text_config, "model_type", None) == "glm_moe_dsa"
             and get_current_hardware_profile().supports(HardwareCapability.GLM_DSA_PACKED_INT8_QSFA)
             and enable_custom_op()
         )
         if self.enable_sparse_sfa_c8:
-            self.c8_cache_dtype = kv_cache_dtype_str_to_dtype(self.kv_cache_dtype, self.vllm_config.model_config)
+            self.c8_cache_dtype: torch.dtype = kv_cache_dtype_str_to_dtype(
+                self.kv_cache_dtype, self.vllm_config.model_config
+            )
             self.tilelang_qsfa = tilelang_qsfa.initialize_qsfa(
                 self.vllm_config,
                 scale=self.scale,
@@ -1365,6 +1369,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             indexer_wq_b=self.indexer.wq_b if self.has_indexer and not self._nope_native_indexer_query else None,
         )
         self._process_weights_for_fused_prolog_v3()
+        self._prefill_prolog = MlaPrologV3Prefill.for_layer(self)
         return True
 
     def _get_prolog_v3_unsupported_reasons(self) -> list[str]:
@@ -1783,6 +1788,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
         ).view(-1)
 
+        prolog = self._prolog_v3_op
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
                 token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
@@ -1806,6 +1812,8 @@ class AscendSFAImpl(MLAAttentionImpl):
                     dequant_scale_w_dkv_kr=self.dequant_scale_w_dkv_kr,
                     weight_quant_mode=2,
                 )
+                if self._prefill_prolog is not None:
+                    prolog = self._prefill_prolog.select(token_x, attn_metadata, kv_cache_nope, cache_index, cos, sin)
         else:
             token_x = hidden_states
             branch = dict(
@@ -1816,7 +1824,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
+        ql_nope, q_pe, _, q_c, q_c_scale = prolog(
             token_x=token_x,
             rope_sin=sin,
             rope_cos=cos,
