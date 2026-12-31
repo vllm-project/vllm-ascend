@@ -739,6 +739,16 @@ class ExpertOffloadConfig:
 
 
 @config
+class FastEEPConfig:
+    """Communication and optional readback checks for retained-worker resizing."""
+
+    communication: Literal["allgather", "alltoall"] = "allgather"
+    verify_migration: bool = False
+    expert_map_path: str | None = None
+    num_redundant_experts: int = Field(default=0, ge=0)
+
+
+@config
 class AscendConfig:
     """Configuration Object for additional_config from vllm.configs.
 
@@ -980,6 +990,7 @@ class AscendConfig:
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
     tree_spec_config: TreeSpecConfig | None = None
+    fasteep: FastEEPConfig = dataclasses.field(default_factory=FastEEPConfig)
 
     # ---- sub-configs declared later in this module ----
     # Lambdas defer class lookup until construction, after module initialization.

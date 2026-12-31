@@ -76,3 +76,27 @@ def test_fused_moe_config_allows_nongated_relu2_only_on_npu():
         pytest.raises(NotImplementedError, match="is_act_and_mul=False"),
     ):
         FusedMoEConfig(**config_kwargs)
+
+
+def test_fasteep_factory_allocates_redundant_slots_only_for_fasteep():
+    def factory(num_experts, enable_eplb=False, num_redundant_experts=0):
+        return num_experts, enable_eplb, num_redundant_experts
+
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            worker_extension_cls="vllm_ascend.distributed.fasteep.runtime.FastEEPWorkerExtension"
+        )
+    )
+    ascend = SimpleNamespace(fasteep=SimpleNamespace(num_redundant_experts=2))
+    with (
+        patch.object(patch_fused_moe, "_original_factory", factory),
+        patch.object(patch_fused_moe, "get_current_vllm_config_or_none", return_value=config) as current,
+        patch("vllm_ascend.ascend_config.get_ascend_config", return_value=ascend),
+    ):
+        assert patch_fused_moe._fasteep_factory(8) == (8, True, 2)
+        assert patch_fused_moe._fasteep_factory(8, False, 2) == (8, True, 2)
+        with pytest.raises(ValueError, match="Conflicting FastEEP"):
+            patch_fused_moe._fasteep_factory(8, num_redundant_experts=1)
+        current.return_value = None
+        assert patch_fused_moe._fasteep_factory(8) == (8, False, 0)
+        assert patch_fused_moe._fasteep_factory(8, True, 1) == (8, True, 1)

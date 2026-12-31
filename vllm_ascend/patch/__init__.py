@@ -226,6 +226,7 @@
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.config.parallel.current_platform`
 #   2. `vllm.distributed.eplb.eplb_state._move_to_workspace`
+#   3. `RoutedExperts.get_expert_mapping` and `make_expert_params_mapping`
 #    Why:
 #       Upstream EPLB owns the Model Runner V2 control plane, but its platform
 #       capability check excludes NPU. Its async workspace move also has no
@@ -235,6 +236,10 @@
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL.
+#       FastEEP uses its explicit logical-to-slot placement when loading
+#       checkpoints, including V2, instead of upstream contiguous EP placement.
+#       The factory disables upstream EPLB router rewriting for FastEEP; the
+#       Ascend router applies the committed migration map exactly once.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:
@@ -242,7 +247,9 @@
 #    Future Plan:
 #       Remove this patch once the upstream `EplbPlatformBackend` interface is
 #       available in the supported vLLM version. Retain only the NPU backend,
-#       operator, communicator, load normalization, and weight views.
+#       operator, communicator, load normalization, and weight views. Remove
+#       the FastEEP mapping adapter when upstream exposes an explicit-placement
+#       checkpoint loading hook.
 #
 # ** 8. File: platform/patch_fused_moe.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -251,7 +258,10 @@
 #       v0.36.0 rejects non-gated activations (`is_act_and_mul=False`) on OOT
 #       platforms before Ascend can select its supported ReLU-squared
 #       (`relu2_no_mul`) experts. MoE routers, experts, and runners themselves
-#       use PluggableLayer OOT registration without patching FusedMoEFactory.
+#       use PluggableLayer OOT registration.
+#       FastEEP additionally sets the native factory's redundant expert count
+#       before allocation. Remove this adapter when vLLM allows redundant
+#       slots with a custom placement policy independent of EPLB.
 #    How:
 #       Gate the patch on `vllm_version_is("0.36.0")`: vLLM main uses
 #       `NPUPlatform.supports_non_gated_moe()` (vllm-project/vllm#78471) without
@@ -1367,3 +1377,17 @@
 # upstreamed to vLLM and this patch removed.
 # Worker retry returns a structured result, consumed before the completion vote.
 # Recovery-result API demo (maintainer fork): https://github.com/fangyuchu/vllm/pull/323
+#
+# ** File: platform/patch_stateless_coordinator.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `vllm.distributed.stateless_coordinator.StatelessGroupCoordinator`
+#    Why:
+#       Standby group construction hardcodes the CUDA communicator after
+#       resolving the platform communicator class.
+#    How:
+#       Replace the module's CUDA communicator reference with NPUCommunicator
+#       during Ascend platform registration, before standby groups are created.
+#    Related PR:
+#       https://github.com/vllm-project/vllm-ascend/pull/19961
+#    Future Plan:
+#       Remove the patch once upstream constructs device_comm_cls directly.
