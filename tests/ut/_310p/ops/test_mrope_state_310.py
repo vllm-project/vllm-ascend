@@ -15,7 +15,7 @@ def test_mrope_mixed_prefill_decode_preserves_padding_and_dummy_column(num_dims)
     state = object.__new__(Ascend310PRopeState)
     state.num_dims = num_dims
     state.positions_cpu = torch.full((num_dims, 9), -71, dtype=torch.int64)
-    state.positions_np = state.positions_cpu.numpy()
+    state._position_pool = iter([(state.positions_cpu, state.positions_cpu.numpy())])
     state.positions = torch.full_like(state.positions_cpu, -90)
     state.prefill_delta = SimpleNamespace(np=np.array([5, 0, -2]))
     state.prefill_positions = SimpleNamespace(cpu=torch.arange(3 * num_dims * 12).view(3 * num_dims, 12))
