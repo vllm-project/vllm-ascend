@@ -42,7 +42,6 @@ from tests.e2e.pull_request.kv_pool_watch import (
     build_pool_accuracy_prompt,
     build_pool_watch_prompts,
     expected_hit_token_count,
-    expected_pool_hit_tokens,
     extract_pool_answer,
     resolve_model_path,
     run_pool_ab,
@@ -560,15 +559,16 @@ def test_dsv41_flash_pd_memcache_64k() -> None:
     _run_pd_case("nightly_dsv41_flash_pd_memcache_64k")
 
 
-COLOCATION_LCM_BLOCK_SIZE = 128
+COLOCATION_LCM_BLOCK_SIZE = 16384
 COLOCATION_SEED_BLOCK_TOKENS = 128
 
-# Accuracy/hit input: 64K tokens plus a 4-token tail, DP4 x TP4 colocation.
+# Accuracy/hit input: four 16,384-token lcm blocks plus a 4-token tail, DP4 x TP4 colocation.
 COLOCATION_PROMPT_TOKENS = 64 * 1024 + 4
-# Perf input: 64K tokens per request at a 90% prefix hit. 461 of 512 pages are
-# shared (59,008 = 90.04%) and every request recomputes its own 51-page tail.
-COLOCATION_PERF_PROMPT_TOKENS = 64 * 1024
-COLOCATION_PERF_SHARED_TOKENS = 461 * 128  # 59,008
+# Perf input: 72,817 tokens per request at a 90% prefix hit. Four 16,384-token
+# lcm blocks are shared (65,536 = 90%) and every request recomputes its own tail.
+COLOCATION_PERF_SHARED_TOKENS = 4 * COLOCATION_LCM_BLOCK_SIZE  # 65,536
+COLOCATION_PERF_TAIL_TOKENS = COLOCATION_PERF_SHARED_TOKENS // 9  # 7,281
+COLOCATION_PERF_PROMPT_TOKENS = COLOCATION_PERF_SHARED_TOKENS + COLOCATION_PERF_TAIL_TOKENS  # 72,817
 COLOCATION_MAX_NUM_BATCHED_TOKENS = 16384
 COLOCATION_MAX_MODEL_LEN = max(COLOCATION_PROMPT_TOKENS, COLOCATION_PERF_PROMPT_TOKENS) + 128
 COLOCATION_REPLICAS = 4
@@ -631,6 +631,7 @@ def _colocation_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_u
             max_num_batched_tokens=COLOCATION_MAX_NUM_BATCHED_TOKENS,
             gpu_memory_utilization=0.92,
             enable_expert_parallel=True,
+            distributed_executor_backend="mp",
             quantization="ascend",
             tokenizer_mode="deepseek_v41",
             block_size=128,
@@ -653,7 +654,8 @@ def _colocation_leg(use_pool: bool, case_name: str, underfs_root: str, metrics_u
                 "kv_connector_extra_config": {
                     "backend": "memcache",
                     "lookup_rpc_port": "1",
-                    "use_layerwise": False,
+                    "use_layerwise": True,
+                    "use_scheduler_lookup": True,
                 },
             }
         yield stack.enter_context(
@@ -730,7 +732,6 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             prompt_ids=prefix,
             replicas=COLOCATION_REPLICAS,
             lcm_block_size=COLOCATION_LCM_BLOCK_SIZE,
-            min_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
             max_tokens=SECRET_ACC_MAX_TOKENS,
             answer_secret="7391",
             storage_probe=ssd_probe,
@@ -747,7 +748,7 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             underfs_root=underfs_root,
             prompt_tokens=COLOCATION_PROMPT_TOKENS,
             readback_prompt_ids=prefix,
-            expected_hit_tokens=expected_pool_hit_tokens(len(prefix), COLOCATION_LCM_BLOCK_SIZE),
+            expected_hit_tokens=expected_hit_token_count(len(prefix), 128, COLOCATION_LCM_BLOCK_SIZE),
             replicas=COLOCATION_REPLICAS,
             answer_secret="7391",
             max_tokens=SECRET_ACC_MAX_TOKENS,
