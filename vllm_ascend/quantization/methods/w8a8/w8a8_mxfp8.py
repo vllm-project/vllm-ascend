@@ -1055,6 +1055,10 @@ class AscendW8A8MXFP8DSDynamicLinearMethod(AscendW8A8MXFP8DynamicLinearMethod):
                 weight = weight.contiguous()
                 scale = scale.contiguous()
 
+        # TODO(#29040): Direct reload assumes full updates for ModelSlim MXFP8 wo_a and wo_b.
+        # Skipped tensors still contain packed data. Remove this TODO once the shared preflight
+        # rejects preservation of either weight or weight_scale before any writes.
+
         # Direct reload writes into checkpoint views of the captured storage.
         # Layerwise reload owns the final copy from temporary parameters into that storage.
         if original_shapes is not None and get_layerwise_info(layer).kernel_tensors is None:
