@@ -1281,6 +1281,7 @@ def test_replicated_draft_profile_keeps_target_sampling_local(
     runner.vllm_config.parallel_config.prefill_context_parallel_size = pcp
     runner.speculative_config = SimpleNamespace(max_num_new_slots_for_drafting=0)
     runner.num_speculative_steps = 3
+    runner._draft_logits_per_request = 3
     runner.input_buffers = InputBuffers(2, 32, runner.device)
     runner.kv_connector = Mock()
     runner.lora_config = None

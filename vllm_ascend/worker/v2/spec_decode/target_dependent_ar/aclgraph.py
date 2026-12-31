@@ -30,6 +30,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
     AscendGraphManagerMixin,
     model_capture_wrapper,
 )
+from vllm_ascend.worker.v2.spec_decode.lmhead_tp_utils import draft_vocab_capacity
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
@@ -176,15 +177,16 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     max_query_len=desc.max_query_len or desc.uniform_token_count,
                     pcp_manager=pcp_manager,
                 )
+                run = draft_vocab_capacity(num_tokens, num_reqs, graph=True)(forward_fn)
                 if self.is_draft_model_prefill:
-                    return lambda cg_mode: forward_fn(
+                    return lambda cg_mode: run(
                         num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                     )
                 seq_lens_cpu_upper_bound = input_buffers.seq_lens_cpu[:num_reqs]
                 # The parent now passes FULL while recording a full graph.
                 # Record the draft steps directly; FULL on this descriptor
                 # would make _multi_step_decode replay the unfinished graph.
-                return lambda cg_mode: forward_fn(
+                return lambda cg_mode: run(
                     num_reqs,
                     cg_mode == CUDAGraphMode.PIECEWISE,
                     BatchExecutionDescriptor(

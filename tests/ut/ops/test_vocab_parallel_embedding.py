@@ -31,6 +31,8 @@ from vllm_ascend.ops.vocab_parallel_embedding import (
     AscendVocabParallelEmbedding,
     VocabParallelMode,
     _resolve_vocab_parallel_plan,
+    requires_draft_vocab_dp_sync,
+    supports_draft_vocab_dp_graph,
 )
 
 
@@ -990,6 +992,8 @@ def test_upstream_vocab_exchange(monkeypatch):
         head = AscendParallelLMHead(128, 8, prefix="lm_head")
         processor = AscendLogitsProcessor(128)
     assert embedding.use_vocab_group and head.use_vocab_group
+    assert requires_draft_vocab_dp_sync(embedding, head)
+    assert supports_draft_vocab_dp_graph(embedding, head)
     with (
         torch.inference_mode(),
         vocab.embedding_step_capacity_context(3),

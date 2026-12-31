@@ -541,6 +541,8 @@ class AscendParallelLMHead(ParallelLMHead):
 
 def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
     """Report whether the shared vocabulary modules need aligned draft rows."""
+    if getattr(embedding, "embed_dp_size", 1) > 1 or getattr(lm_head, "dp_group", None) is not None:
+        return True
     exchange_group = getattr(embedding, "token_exchange_group", None)
     return (getattr(lm_head, "parallel_mode", None) is VocabParallelMode.FINE_GRAINED and lm_head.tp_size > 1) or (
         exchange_group is not None and exchange_group.world_size > 1
@@ -549,6 +551,10 @@ def requires_draft_vocab_dp_sync(embedding: VocabParallelEmbedding, lm_head: Par
 
 def supports_draft_vocab_dp_graph(embedding: VocabParallelEmbedding, lm_head: ParallelLMHead) -> bool:
     """Check vocab communication for a TP-local draft graph across DP replicas."""
+    if getattr(embedding, "use_vocab_group", False) or getattr(lm_head, "use_vocab_group", False):
+        return embedding.tp_size == getattr(embedding, "embed_dp_size", 1) and lm_head.tp_size == getattr(
+            getattr(lm_head, "dp_group", None), "world_size", 1
+        )
     if lm_head.tp_size > 1 and getattr(lm_head, "parallel_mode", None) is not VocabParallelMode.FINE_GRAINED:
         return False
     if embedding.tp_size > 1 and getattr(embedding, "token_exchange_group", None) is None:

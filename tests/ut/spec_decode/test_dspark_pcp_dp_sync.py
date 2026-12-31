@@ -40,6 +40,18 @@ def test_dspark_force_draft_overrides_local_k(monkeypatch, force, local_k, expec
     assert propose.call_args.kwargs["num_speculative_tokens"] == expected
 
 
+def test_dspark_pcp_keeps_vocab_capacity_and_negotiated_k(monkeypatch):
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=False)
+    spec.pcp_manager = object()
+    sync = SimpleNamespace(vocab_num_reqs=32, skip_drafts=False)
+    propose = Mock()
+    monkeypatch.setattr(DSparkSpeculator, "propose", propose)
+    spec.propose(*([None] * 11), dp_sync_state=sync, num_speculative_tokens=3)
+    assert propose.call_args.args[11] is sync
+    assert propose.call_args.kwargs["num_speculative_tokens"] == 3
+
+
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, pcp_enabled, is_profile):

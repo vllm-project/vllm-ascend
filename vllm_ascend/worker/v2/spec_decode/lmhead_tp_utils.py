@@ -6,11 +6,34 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.config import ParallelConfig
 
 from vllm_ascend.utils import lmhead_tp_enable, lmhead_tp_max_num_logits, lmhead_tp_pad_rows
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+@contextmanager
+def draft_vocab_capacity(tokens: int, rows: int, *, graph: bool):
+    """Match upstream bucket sizes where Ascend owns draft capture."""
+    if not hasattr(ParallelConfig, "has_cross_dp_tp"):
+        yield
+        return
+    from vllm.v1.worker.gpu import vocab_parallel
+
+    context = getattr(vocab_parallel, "vocab_capacity_context", None)
+    if context is not None:
+        with context(tokens, rows, graph=graph):
+            yield
+        return
+
+    # The base vocabulary TP change exposes only the individual contexts.
+    from vllm.model_executor.layers.logits_processor import lmhead_step_capacity_context
+    from vllm.model_executor.layers.vocab_parallel_embedding import embedding_step_capacity_context
+
+    with lmhead_step_capacity_context(rows), embedding_step_capacity_context(tokens):
+        yield
 
 
 class LmheadTPDraftSamplingMixin:

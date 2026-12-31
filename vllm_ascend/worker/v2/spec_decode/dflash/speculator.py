@@ -341,7 +341,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         sync_state = dp_sync_state
-        if self.pcp_manager is not None:
+        if self.pcp_manager is not None and getattr(dp_sync_state, "vocab_num_reqs", None) is None:
             # The target's DP sync describes PCP-local requests. The replicated
             # draft consumes the restored global batch and must negotiate its
             # own capacity, including on idle/profile steps.
