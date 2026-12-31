@@ -43,7 +43,8 @@ from tests.e2e.conftest import (
 MODEL = "Qwen/Qwen3.5-9B"
 MAX_MODEL_LEN = 4096
 MAX_NUM_SEQS = 2
-NORMAL_STAGING_BYTES = 128 * 1024 * 1024
+# Exercise the small producer pool in the existing E2E instead of duplicating services.
+NORMAL_STAGING_BYTES = 32 * 1024 * 1024
 CONSUMER_BUFFER_BYTES = 256 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 600
 STORE_LOG_TIMEOUT_SECONDS = 30
@@ -460,11 +461,11 @@ def baseline_outputs() -> dict[str, str]:
         return _run_requests(baseline_server)
 
 
-def _producer_config(cache_prefix: str, staging_bytes: int) -> dict[str, Any]:
+def _producer_config(cache_prefix: str) -> dict[str, Any]:
     return {
         "ec_connector": "ECMooncakeConnector",
         "ec_role": "ec_producer",
-        "ec_buffer_size": staging_bytes,
+        "ec_buffer_size": NORMAL_STAGING_BYTES,
         "ec_buffer_device": "npu",
         "ec_connector_extra_config": {
             "mooncake_protocol": "ascend",
@@ -486,7 +487,7 @@ def _consumer_config(reservation_port: int) -> dict[str, Any]:
     }
 
 
-def _producer_args(port: int, cache_prefix: str, staging_bytes: int) -> list[str]:
+def _producer_args(port: int, cache_prefix: str) -> list[str]:
     return [
         "--port",
         str(port),
@@ -495,7 +496,7 @@ def _producer_args(port: int, cache_prefix: str, staging_bytes: int) -> list[str
         "0.1",
         "--enable-request-id-headers",
         "--ec-transfer-config",
-        json.dumps(_producer_config(cache_prefix, staging_bytes)),
+        json.dumps(_producer_config(cache_prefix)),
     ]
 
 
@@ -524,12 +525,10 @@ def _consumer_args(port: int, reservation_port: int) -> list[str]:
     graph_mode="eager",
 )
 @wait_until_npu_memory_free()
-@pytest.mark.parametrize("staging_bytes", [NORMAL_STAGING_BYTES, 32 * 1024 * 1024], ids=["normal-pool", "small-pool"])
 def test_cross_encoder_store_put_then_remote_hit(
     baseline_outputs: dict[str, str],
     mooncake_store_config: str,
     monkeypatch: pytest.MonkeyPatch,
-    staging_bytes: int,
 ) -> None:
     """E0 publishes outputs that E1 reuses through the configured transport."""
     use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
@@ -542,8 +541,8 @@ def test_cross_encoder_store_put_then_remote_hit(
     cache_prefix = f"cross-encoder-e2e-{uuid.uuid4().hex}"
 
     server_args = [
-        _producer_args(encoder0_port, cache_prefix, staging_bytes),
-        _producer_args(encoder1_port, cache_prefix, staging_bytes),
+        _producer_args(encoder0_port, cache_prefix),
+        _producer_args(encoder1_port, cache_prefix),
         _consumer_args(pd0_port, pd0_reservation_port),
         _consumer_args(pd1_port, pd1_reservation_port),
     ]

@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +45,23 @@ def _make_pool(capacity=1024):
     return pool
 
 
+@contextmanager
+def _allocation_workers(pool):
+    queued = [Event(), Event()]
+    original_wait = pool._space_available.wait
+
+    def wait():
+        queued[len(pool._allocation_waiters) - 1].set()
+        return original_wait()
+
+    with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(2) as executor:
+        try:
+            yield executor, queued
+        except BaseException:
+            pool.poison()  # Wake blocked workers before executor teardown on test failure.
+            raise
+
+
 def test_headers_and_payload_are_one_atomic_allocation():
     pool = _make_pool(512)
     source = torch.arange(256, dtype=torch.uint8)
@@ -61,21 +79,12 @@ def test_poison_wakes_waiters_without_recycling_live_memory():
     pool = _make_pool(256)
     source = torch.zeros(256, dtype=torch.uint8)
     first = pool.stage_with_headers([source], [None])
-    queued = [Event(), Event()]
-    original_wait = pool._space_available.wait
-
-    def wait():
-        queued[len(pool._allocation_waiters) - 1].set()
-        return original_wait()
-
-    with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(2) as executor:
+    with _allocation_workers(pool) as (executor, queued):
         waiting = [executor.submit(pool.stage_with_headers, [source], [None])]
-        try:
-            assert queued[0].wait(2)
-            waiting.append(executor.submit(pool.reserve_bytes, [256], torch.device("cpu"), wait=True))
-            assert queued[1].wait(2)
-        finally:
-            pool.poison()
+        assert queued[0].wait(2)
+        waiting.append(executor.submit(pool.reserve_bytes, [256], torch.device("cpu"), wait=True))
+        assert queued[1].wait(2)
+        pool.poison()
         for future in waiting:
             with pytest.raises(RuntimeError, match="poisoned"):
                 future.result(timeout=2)
@@ -89,35 +98,24 @@ def test_fifo_blocks_smaller_and_nonblocking_requests_from_bypassing_head(first_
     pool = _make_pool(768)
     device = torch.device("cpu")
     held = pool.reserve_bytes([512], device)
-    queued = [Event(), Event()]
-    original_wait = pool._space_available.wait
-
-    def wait():
-        queued[len(pool._allocation_waiters) - 1].set()
-        return original_wait()
 
     def request(size, stage):
         if stage:
             return pool.stage_with_headers([torch.zeros(size, dtype=torch.uint8)], [None])
         return pool.reserve_bytes([size], device, wait=True)
 
-    with patch.object(pool._space_available, "wait", side_effect=wait), ThreadPoolExecutor(2) as executor:
+    with _allocation_workers(pool) as (executor, queued):
         first = executor.submit(request, 512, first_stages)
-        try:
-            assert queued[0].wait(2)
-            second = executor.submit(request, 256, not first_stages)
-            assert queued[1].wait(2)
-            # A free 256-byte region cannot be stolen from the older large request.
-            assert pool.reserve_bytes([256], device) is None
-            assert pool.stage([torch.zeros(256, dtype=torch.uint8)]) is None
-            assert pool.reserve_bytes([1024], device, wait=True) is None
-            assert pool.reserve_bytes([], device, wait=True).regions == []
-            assert len(pool._allocation_waiters) == 2
-        finally:
-            pool.release(held)
-            # Wake both on assertion failure so executor teardown cannot hang.
-            if not queued[1].is_set():
-                pool.poison()
+        assert queued[0].wait(2)
+        second = executor.submit(request, 256, not first_stages)
+        assert queued[1].wait(2)
+        # A free 256-byte region cannot be stolen from the older large request.
+        assert pool.reserve_bytes([256], device) is None
+        assert pool.stage([torch.zeros(256, dtype=torch.uint8)]) is None
+        assert pool.reserve_bytes([1024], device, wait=True) is None
+        assert pool.reserve_bytes([], device, wait=True).regions == []
+        assert len(pool._allocation_waiters) == 2
+        pool.release(held)
         large, small = first.result(timeout=2), second.result(timeout=2)
     assert large.regions == [(0, 512)] and small.regions == [(512, 256)]
     assert not pool._allocation_waiters
@@ -130,12 +128,7 @@ def test_failed_head_rolls_back_partial_allocation_and_wakes_successor():
     pool = _make_pool(768)
     device = torch.device("cpu")
     held = pool.reserve_bytes([768], device)
-    queued = [Event(), Event()]
-    original_wait, original_allocate = pool._space_available.wait, pool._allocator.allocate
-
-    def wait():
-        queued[len(pool._allocation_waiters) - 1].set()
-        return original_wait()
+    original_allocate = pool._allocator.allocate
 
     def allocate(size):
         if size == 512:
@@ -143,19 +136,14 @@ def test_failed_head_rolls_back_partial_allocation_and_wakes_successor():
         return original_allocate(size)
 
     with (
-        patch.object(pool._space_available, "wait", side_effect=wait),
         patch.object(pool._allocator, "allocate", side_effect=allocate),
-        ThreadPoolExecutor(2) as executor,
+        _allocation_workers(pool) as (executor, queued),
     ):
         first = executor.submit(pool.reserve_bytes, [256, 512], device, wait=True)
-        try:
-            assert queued[0].wait(2)
-            second = executor.submit(pool.reserve_bytes, [256], device, wait=True)
-            assert queued[1].wait(2)
-        finally:
-            pool.release(held)
-            if not queued[1].is_set():
-                pool.poison()
+        assert queued[0].wait(2)
+        second = executor.submit(pool.reserve_bytes, [256], device, wait=True)
+        assert queued[1].wait(2)
+        pool.release(held)
         with pytest.raises(RuntimeError, match="allocation interrupted"):
             first.result(timeout=2)
         lease = second.result(timeout=2)
