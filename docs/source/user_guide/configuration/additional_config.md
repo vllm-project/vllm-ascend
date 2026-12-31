@@ -180,14 +180,16 @@ Choose at most one pool, with `cpu_offload=true`:
 - `embedded_pool`: serving workers contribute table shards directly. Its fields
   are `store_url`, `world_size`, `contribute`, and optional `timeout_seconds`.
   Their semantics are documented below. A2/A3/A5 select their own data paths.
-- `standalone_pool`: connect to independently launched owners. Supply
-  `endpoints: ["OWNER_HOST:29500"]`, or multiple endpoints in shard-index order.
-  The installed device selects the existing owner backend. A2/A5 network endpoints require
-  the existing node-local DP/PCP sharing topology. Advanced owner-client options
-  (`capacity`, `library_path`, `listen_port`, `local_comm_res`) remain
-  available. Optional `timeout_seconds` controls the owner control-socket
-  connection and RPC timeout. The defaults are 120 seconds for A2/A5 network
-  endpoints and 30 seconds for A3 or an A5 Unix socket. Pool readiness has a separate deadline.
+- `standalone_pool`: set `endpoints` to one absolute Unix socket path for
+  same-host MXFP8 sharing or HY4 Flash restart reuse on A5. For network
+  owners, use one or more `host:port` entries in shard-index order.
+  HY4 Flash restart reuse requires DP=PP=PCP=1 and `dp_shared_memory=false`.
+  A2/A5 network consumers require node-local DP/PCP sharing.
+  Only A2/A5 network connections support the options
+  `capacity`, `library_path`, `listen_port`, and `local_comm_res`.
+  `timeout_seconds` sets the connection and RPC timeout. It defaults to
+  120 seconds for A2/A5 network endpoints and 30 seconds for A3 or an A5
+  Unix socket. A5 workers wait separately for the local owner to be ready.
 
 ```bash
 # Local Host UVA, without a shared pool:
