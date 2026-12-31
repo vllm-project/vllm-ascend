@@ -32,6 +32,7 @@ from vllm.config import get_current_vllm_config_or_none
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.lora.fused_moe import (
+    _is_a3_triton_moe_lora_ready,
     _recover_moe_lora_routing_all2all,
     _recover_moe_lora_routing_allgather,
     moe_lora_apply_w2,
@@ -143,6 +144,28 @@ def _validate_dynamic_int8_activations(
         raise NotImplementedError("Dynamic INT8 MoE LoRA requires unquantized activations before expert routing.")
 
 
+def _can_use_active_row_group_list(
+    tensor: torch.Tensor,
+    group_list: object,
+    group_list_type: int,
+) -> bool:
+    """Return True when Atlas A3 active-row metadata tail-clear can read ``group_list`` safely."""
+    return (
+        _is_a3_triton_moe_lora_ready(tensor)
+        and tensor.ndim == 2
+        and tensor.dtype in (torch.bfloat16, torch.float16)
+        and tensor.is_contiguous()
+        and tensor.shape[1] > 0
+        and isinstance(group_list, torch.Tensor)
+        and group_list.ndim == 1
+        and group_list.is_contiguous()
+        and group_list.device == tensor.device
+        and group_list.dtype in (torch.int32, torch.int64)
+        and group_list_type in (0, 1)
+        and 0 < group_list.numel() <= 512
+    )
+
+
 @register_quant_moe_lora_impl(QuantType.W4A8, validate_activation_input=_validate_dynamic_int8_activations)
 @register_quant_moe_lora_impl(QuantType.W8A8, validate_activation_input=_validate_dynamic_int8_activations)
 def _apply_dynamic_int8_moe_lora(
@@ -158,6 +181,8 @@ def _apply_dynamic_int8_moe_lora(
             "MC2 and FusedMC2 are unsupported."
         )
     lora_context = mlp_compute_input.lora_context
+    if lora_context is not None and hasattr(lora_context, "precomputed_moe_lora_indices"):
+        lora_context.precomputed_moe_lora_indices = None
     vllm_config = get_current_vllm_config_or_none()
     if vllm_config is not None and vllm_config.parallel_config.enable_eplb:
         raise NotImplementedError("Ascend quantized MoE LoRA does not support EPLB.")
@@ -184,6 +209,11 @@ def _apply_dynamic_int8_moe_lora(
 
     weights = None
     input_dtype = hidden_states.dtype
+    group_list = mlp_compute_input.group_list
+    group_list_type = mlp_compute_input.group_list_type
+    use_active_triton_ops = comm_type == MoECommType.ALLGATHER and _can_use_active_row_group_list(
+        hidden_states, group_list, group_list_type
+    )
     w2: list[Any] = []
     w2_scale: list[Any] = []
     if is_w4a8:
@@ -224,71 +254,85 @@ def _apply_dynamic_int8_moe_lora(
             per_token_scale=[input_scale],
             split_item=2,
             group_type=0,
-            group_list=mlp_compute_input.group_list,
-            group_list_type=mlp_compute_input.group_list_type,
+            group_list=group_list,
+            group_list_type=group_list_type,
             output_dtype=input_dtype,
         )[0]
 
-    if comm_type == MoECommType.ALLGATHER:
-        lora_routing = _recover_moe_lora_routing_allgather(
+    try:
+        if comm_type == MoECommType.ALLGATHER:
+            if use_active_triton_ops:
+                lora_routing = _recover_moe_lora_routing_allgather(
+                    lora_context,
+                    mlp_compute_input.expanded_row_idx,
+                    mlp_compute_input.topk_ids,
+                    group_list=group_list,
+                    group_list_type=group_list_type,
+                )
+            else:
+                lora_routing = _recover_moe_lora_routing_allgather(
+                    lora_context,
+                    mlp_compute_input.expanded_row_idx,
+                    mlp_compute_input.topk_ids,
+                )
+        else:
+            lora_routing = _recover_moe_lora_routing_all2all(
+                lora_context,
+                group_list=group_list,
+            )
+
+        moe_lora_apply_w13(
             lora_context,
-            mlp_compute_input.expanded_row_idx,
-            mlp_compute_input.topk_ids,
+            gate_up_out=gate_up_out,
+            hidden_states=hidden_states,
+            lora_routing=lora_routing,
         )
-    else:
-        lora_routing = _recover_moe_lora_routing_all2all(
+        activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
+        if mlp_compute_input.topk_scales is not None:
+            activated *= mlp_compute_input.topk_scales
+
+        if is_w4a8:
+            quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
+        else:
+            quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
+                hidden_states=activated,
+                dynamic_scale=None,
+                act_quant_type=torch.int8,
+                use_mxfp_quant=False,
+            )
+
+        before_gmm2_evt = maybe_record_event()
+        if is_w4a8:
+            down_out = quant_method.apply_gmm2(mlp_compute_input, quantized_activated, activated_scale)
+        else:
+            down_out = DeviceOperator.npu_grouped_matmul_gmm2(
+                hidden_states=quantized_activated,
+                weight=w2,
+                weight_scale=w2_scale,
+                per_token_scale=activated_scale,
+                group_list=group_list,
+                group_list_type=group_list_type,
+                input_dtype=input_dtype,
+                act_quant_type=torch.int8,
+                weight_quant_type=None,
+                scale_type=None,
+                per_token_scale_type=None,
+                use_bf16=input_dtype == torch.bfloat16,
+                use_mxfp_quant=False,
+                bias=None,
+                fallback_output_dtype=input_dtype,
+                mxfp_quant_dtype=None,
+            )
+        moe_lora_apply_w2(
             lora_context,
-            group_list=mlp_compute_input.group_list,
+            down_out=down_out,
+            silu_out=activated,
+            lora_routing=lora_routing,
         )
-    moe_lora_apply_w13(
-        lora_context,
-        gate_up_out=gate_up_out,
-        hidden_states=hidden_states,
-        lora_routing=lora_routing,
-    )
-
-    activated = _unified_apply_activation(mlp_compute_input, gate_up_out, quant_method)
-    if mlp_compute_input.topk_scales is not None:
-        activated *= mlp_compute_input.topk_scales
-
-    if is_w4a8:
-        quantized_activated, activated_scale = quant_method.apply_act_quant(mlp_compute_input, activated)
-    else:
-        quantized_activated, activated_scale = DeviceOperator.npu_dynamic_quant(
-            hidden_states=activated,
-            dynamic_scale=None,
-            act_quant_type=torch.int8,
-            use_mxfp_quant=False,
-        )
-
-    before_gmm2_evt = maybe_record_event()
-    if is_w4a8:
-        down_out = quant_method.apply_gmm2(mlp_compute_input, quantized_activated, activated_scale)
-    else:
-        down_out = DeviceOperator.npu_grouped_matmul_gmm2(
-            hidden_states=quantized_activated,
-            weight=w2,
-            weight_scale=w2_scale,
-            per_token_scale=activated_scale,
-            group_list=mlp_compute_input.group_list,
-            group_list_type=mlp_compute_input.group_list_type,
-            input_dtype=input_dtype,
-            act_quant_type=torch.int8,
-            weight_quant_type=None,
-            scale_type=None,
-            per_token_scale_type=None,
-            use_bf16=input_dtype == torch.bfloat16,
-            use_mxfp_quant=False,
-            bias=None,
-            fallback_output_dtype=input_dtype,
-            mxfp_quant_dtype=None,
-        )
-    moe_lora_apply_w2(
-        lora_context,
-        down_out=down_out,
-        silu_out=activated,
-        lora_routing=lora_routing,
-    )
+    except Exception:
+        if lora_context is not None:
+            reset_lora_indices(lora_context)
+        raise
     out_dtype = quant_moe_output_dtype(mlp_compute_input, quant_method, weights=weights)
     if down_out.dtype != out_dtype:
         down_out = down_out.to(out_dtype)
