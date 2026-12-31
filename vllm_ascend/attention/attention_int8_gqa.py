@@ -371,6 +371,10 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             self._ones_v_scale = torch.ones(self.num_kv_heads, dtype=torch.float32, device=device)
         return self._ones_v_scale
 
+    def _prepare_pcp(self, layer, query, key, value, kv_cache, attn_metadata):
+        """Optional PCP writer. Return local INT8 Q and NT descales after publishing KV."""
+        return None
+
     # ------------------------------------------------------------------
     # read path: one QFA call per step for the whole batch
     # ------------------------------------------------------------------
@@ -395,6 +399,19 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             raise NotImplementedError("A3 QFA INT8 does not support sliding-window attention.")
         if self.attn_type in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER_DECODER):
             raise NotImplementedError(f"A3 QFA INT8 does not support attn_type={self.attn_type}.")
+        prepared = None
+        if (
+            len(kv_cache) == 3
+            and getattr(attn_metadata, "pcp_partitioned", False)
+            and key is not None
+            and value is not None
+            and self.kv_sharing_target_layer_name is None
+        ):
+            prepared = self._prepare_pcp(layer, query, key, value, kv_cache, attn_metadata)
+            if prepared is not None:
+                # The PCP writer has already committed both cache replicas.
+                key = value = None
+
         if len(kv_cache) != 3:
             raise RuntimeError(
                 f"A3 QFA INT8 requires a (k, k_descale, v) packet cache tuple, got length {len(kv_cache)}."
@@ -428,8 +445,11 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         # Attention on the quantized cache.
         import flashinfer
 
-        q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
-        q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
+        if prepared is None:
+            q_int8, q_descale = torch_npu.npu_dynamic_quant(query[:num_tokens], dst_type=torch.int8)
+            q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
+        else:
+            q_int8, q_descale_nt = prepared
 
         p_scale = self._capture_safe_constants(query.device)
 

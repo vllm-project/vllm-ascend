@@ -70,6 +70,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. On A2 (INT quant paths) in PD-mixed serving (no KV connector configured) MegaMoe is gated by the token count rather than the batch kind: a batch with at most `max_num_seqs * (1 + num_speculative_tokens)` tokens takes the fused operator (decode steps, mixed batches and short prefills alike), and larger batches run the plain dispatch-FFN-combine operator when the EP size is at most 32 or the non-fused MC2/ALLGATHER path otherwise, with both weight layouts retained at load time. Captured ACL graphs apply the same bound at their captured size. Deployments with a KV connector (PD disaggregation or transfer features) and A3/A5 keep the fused operator for every batch. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. While CANN MegaMoe is active (`2` or `3` with the operator available and selected by the runtime routing, which requires expert parallelism within 2 to 64 ranks), it keeps the device AI CPU (KFC) communication resources for its own reduce-scatter, so the sequence-parallel GEMM+ReduceScatter fused kernel (both the layer operator and the graph fusion pass) is disabled wherever MegaMoe runs on A2, A3 and A5, and those projections use plain matrix multiplication plus ReduceScatter (aligned decode batches keep the sharded direct write). Model-specific fused MM+ReduceScatter paths that bypass the generic implementation (for example the Kimi K3 O-projection path) are not covered by this guard. Plain dispatch-FFN-combine (`1`) does not hold those resources and keeps the fusion. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
+| `enable_qfa_pcp2_fusion` | bool | `False` | Set to `true` to fuse KV quantization and local and peer cache writes for eligible [INT8 GQA prefill with PCP2](#int8-gqa-prefill-with-pcp2) on A3. |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
@@ -529,6 +530,16 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### INT8 GQA prefill with PCP2
+
+Set `"enable_qfa_pcp2_fusion": true` in your existing `--additional-config` object on all workers. The default (`false`) keeps the existing attention backend and its PCP restrictions.
+
+Use a checkpoint with `QK_INT8_DYNAMIC_V_INT8` quantization, BF16 inputs, 32 query heads, two KV heads and a head dimension of 256. Set `--kv-cache-dtype int8`, `--tensor-parallel-size 1` and `--prefill-context-parallel-size 2`. Set `cudagraph_mode` to `"NONE"` in `--compilation-config` and keep sleep mode disabled.
+
+Run each pair of PCP workers on one trusted A3 host. The workers exchange IPC handles that allow writes to each other's KV cache. Each pipeline stage uses its own PCP group.
+
+For eligible prefill-only batches, each rank uses all vector cores to quantize KV and write directly into the destination slots of both caches. Q uses native NPU quantization after cache publication. The ranks still exchange slot mappings once per step and synchronize after each layer's writes. When a batch cannot use fusion or IPC setup fails, the workers use the collective and scatter path. Look for `QFA PCP2 fused prefill` in the worker logs to verify dispatch.
 
 ### KV pipeline parallelism (KVPP)
 
