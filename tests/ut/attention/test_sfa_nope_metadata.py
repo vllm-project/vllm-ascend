@@ -330,7 +330,7 @@ def test_rope_sfa_preserves_cache_composition_and_device_dispatch(sfa_c8, li_c8)
     assert all(actual is expected for actual, expected in zip(composed, (*main, *indexer), strict=True))
     inputs = [object() for _ in range(6)]
     q, rope, indices, metadata, query_lens, seq_lens = inputs
-    with patch.object(sfa.DeviceOperator, "execute_sparse_flash_attention_process") as dispatch:
+    with patch.object(impl, "_call_sfa_kernel") as dispatch:
         result = impl._execute_sparse_flash_attention_process(
             q, rope, composed, indices, metadata, query_lens, seq_lens
         )

@@ -492,6 +492,10 @@ class NPUWorker(WorkerBase):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        if envs_ascend.VLLM_ASCEND_SFA_NOPE512:
+            from vllm_ascend.attention.sfa_nope512_a3 import preload_sfa_nope512_a3
+
+            preload_sfa_nope512_a3(device)
 
         return device
 
