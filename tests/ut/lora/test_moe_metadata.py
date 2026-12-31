@@ -464,15 +464,25 @@ class TestMoELoRAMetadata(TestCase):
         comm = SimpleNamespace(
             prepare_finalize=prep,
             lora_context=None,
-            set_lora_context=lambda c: (setattr(comm, "lora_context", c), prep.set_lora_context(c)),
             prepare=lambda **kw: prep.prepare(kw["hidden_states"], kw["router_logits"]),
         )
+
+        def set_comm_lora_context(c):
+            comm.lora_context = c
+            prep.set_lora_context(c)
+
+        comm.set_lora_context = set_comm_lora_context
+
         quant = SimpleNamespace(
             lora_context=None,
             _lora_routing="stale",
             quant_type=QuantType.NONE,
-            set_lora_context=lambda c: setattr(quant, "lora_context", c),
         )
+
+        def set_quant_lora_context(c):
+            quant.lora_context = c
+
+        quant.set_lora_context = set_quant_lora_context
         ctx = fused_moe.AscendMoELoRAContext(
             **{field.name: Mock() for field in fields(MoELoRAContext) if field.init},
             use_ep=False,
