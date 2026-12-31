@@ -5,11 +5,14 @@
 Adapted from vLLM #60339, merge 190df0b90007eead441d97d3abf6270f84f2c63e.
 """
 
+from typing import TYPE_CHECKING
+
 import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.ops.triton.spec_decode.suffix_corpus import _corpus_draft
 from vllm_ascend.ops.triton.spec_decode.suffix_observe import _len_bucket
+from vllm_ascend.utils import vllm_version_is
 
 # A5 cannot lower the corpus boolean gather with a single internal draft lane.
 _MIN_VOTING_WIDTH = 2
@@ -34,7 +37,7 @@ def _suffix_finalize_kernel(
     num_valid_ptr,  # *int32  [B]  (output)
     stats_ptr,  # *int64  [18, K, 2]  (accepted, observed)
     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
-    last_valid_ptr,  # *int32  [max_num_reqs]  (output)
+    num_drafted_ptr,  # *int32  [max_num_reqs]  (output)
     conf_ptr,  # *fp32  [B, K]  (output)
     HAS_CORPUS: tl.constexpr,
     ADAPTIVE: tl.constexpr,
@@ -106,7 +109,11 @@ def _suffix_finalize_kernel(
     # Fill invalid slots with the last sampled token.
     out = tl.where(draft_ok, draft, last_tok)
     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_mask)
-    tl.store(num_valid_ptr + b, num_valid)
+    # The batch output and request-indexed output are independent.
+    if num_valid_ptr is not None:
+        tl.store(num_valid_ptr + b, num_valid)
+    if num_drafted_ptr is not None:
+        tl.store(num_drafted_ptr + req, num_valid)
 
     if ADAPTIVE:
         # Filler slots receive zero confidence.
@@ -128,10 +135,9 @@ def _suffix_finalize_kernel(
             conf = tl.where(draft_ok, (accepted + ACCEPTED_PRIOR) / (observed + OBSERVED_PRIOR), 0.0)
             tl.store(conf_ptr + b * K + k_iota, conf, mask=k_mask)
         tl.store(last_bucket_ptr + req, tl.where(num_valid > 0, bucket, INVALID_BUCKET).to(tl.int32))
-        tl.store(last_valid_ptr + req, num_valid)
 
 
-def launch_suffix_finalize(
+def _launch_suffix_finalize(
     token_ids_ptr: torch.Tensor,
     token_ids_stride: int,
     idx_mapping_ptr: torch.Tensor,
@@ -146,10 +152,9 @@ def launch_suffix_finalize(
     corpus_len: int,
     table_ptr: torch.Tensor,
     drafts_ptr: torch.Tensor,
-    num_valid_ptr: torch.Tensor,
     stats_ptr: torch.Tensor,
     last_bucket_ptr: torch.Tensor,
-    last_valid_ptr: torch.Tensor,
+    num_drafted_ptr: torch.Tensor | None,
     conf_ptr: torch.Tensor,
     HAS_CORPUS: bool,
     ADAPTIVE: bool,
@@ -161,6 +166,8 @@ def launch_suffix_finalize(
     K: int,
     K_PO2: int,
     NB_PO2: int,
+    *,
+    num_valid_ptr: torch.Tensor | None = None,
     **launch_options,
 ) -> None:
     """Select history/corpus drafts and emit confidence with NPU kernels."""
@@ -198,7 +205,78 @@ def launch_suffix_finalize(
         num_valid_ptr,
         stats_ptr,
         last_bucket_ptr,
-        last_valid_ptr,
+        num_drafted_ptr,
         conf_ptr,
         **launch_options,
     )
+
+
+# TODO: Drop the old suffix ABI when the release includes vLLM #74924.
+if not TYPE_CHECKING and vllm_version_is("0.36.0"):
+
+    def launch_suffix_finalize(
+        token_ids_ptr: torch.Tensor,
+        token_ids_stride: int,
+        idx_mapping_ptr: torch.Tensor,
+        total_len_ptr: torch.Tensor,
+        num_sampled_ptr: torch.Tensor,
+        last_sampled_ptr: torch.Tensor,
+        scratch_ptr: torch.Tensor,
+        scratch_stride: int,
+        num_blocks: int,
+        Lp1: int,  # Upstream dispatcher ABI name for position_radix.
+        corpus_ptr: torch.Tensor,
+        corpus_len: int,
+        table_ptr: torch.Tensor,
+        drafts_ptr: torch.Tensor,
+        num_valid_ptr: torch.Tensor,
+        stats_ptr: torch.Tensor,
+        last_bucket_ptr: torch.Tensor,
+        last_valid_ptr: torch.Tensor,
+        conf_ptr: torch.Tensor,
+        HAS_CORPUS: bool,
+        ADAPTIVE: bool,
+        HASH_MUL: int,
+        NUM_BUCKETS: int,
+        SLOTS: int,
+        MAX_DEPTH: int,
+        DEPTH_PO2: int,
+        K: int,
+        K_PO2: int,
+        NB_PO2: int,
+        **launch_options,
+    ) -> None:
+        _launch_suffix_finalize(
+            token_ids_ptr,
+            token_ids_stride,
+            idx_mapping_ptr,
+            total_len_ptr,
+            num_sampled_ptr,
+            last_sampled_ptr,
+            scratch_ptr,
+            scratch_stride,
+            num_blocks,
+            Lp1,
+            corpus_ptr,
+            corpus_len,
+            table_ptr,
+            drafts_ptr,
+            stats_ptr,
+            last_bucket_ptr,
+            num_drafted_ptr=last_valid_ptr if ADAPTIVE else None,
+            conf_ptr=conf_ptr,
+            HAS_CORPUS=HAS_CORPUS,
+            ADAPTIVE=ADAPTIVE,
+            HASH_MUL=HASH_MUL,
+            NUM_BUCKETS=NUM_BUCKETS,
+            SLOTS=SLOTS,
+            MAX_DEPTH=MAX_DEPTH,
+            DEPTH_PO2=DEPTH_PO2,
+            K=K,
+            K_PO2=K_PO2,
+            NB_PO2=NB_PO2,
+            num_valid_ptr=num_valid_ptr,
+            **launch_options,
+        )
+else:
+    launch_suffix_finalize = _launch_suffix_finalize
