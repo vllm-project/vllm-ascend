@@ -1,0 +1,7 @@
+pr: 27071
+entries:
+  - category: performance
+    text: >-
+      STAIR now favors keeping experts on their current ranks when the rank
+      transfer limit is unlimited. This can reduce cross-node weight transfers
+      during expert rebalancing.
