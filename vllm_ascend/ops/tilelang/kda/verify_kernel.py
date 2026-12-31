@@ -14,7 +14,6 @@ GLM_CONV_WIDTH = 4
 def _make_kda_verify_kernel(
     window_size: int,
     num_heads: int,
-    state_row_stride: int,
     num_cube_cores: int,
     norm_eps: float | None = None,
 ):
@@ -303,12 +302,19 @@ def _make_kda_verify_kernel(
                     T.copy(src[t, 0:HEAD_DIM], dst[request, head, t, 0:HEAD_DIM])
 
     @T.macro
-    def _load_state(checkpoint, first, state_tile, slot):
-        T.copy(checkpoint[first : first + HEAD_DIM, 0:HEAD_DIM], state_tile, l2_cache_ctrl="NOTALLOC_KEEP")
+    def _load_state(checkpoint, page, task, state_tile, slot):
+        T.copy(
+            checkpoint[T.cast(page, "int64"), task % num_heads, 0:HEAD_DIM, 0:HEAD_DIM],
+            state_tile,
+            l2_cache_ctrl="NOTALLOC_KEEP",
+        )
         T.ascend_set_flag("MTE2_MTE1", slot)
 
-    assert window_size in SUPPORTED_VERIFY_WINDOWS and num_heads > 0 and state_row_stride >= num_heads * HEAD_DIM
-    state_total_rows = T.dynamic("state_total_rows")
+    assert window_size in SUPPORTED_VERIFY_WINDOWS and num_heads > 0
+    pages = T.dynamic("pages")
+    state_page_stride = T.dynamic("state_page_stride", "int64")
+    state_shape = (pages, num_heads, HEAD_DIM, HEAD_DIM)
+    state_strides = (state_page_stride, HEAD_DIM * HEAD_DIM, HEAD_DIM, 1)
     batch_size = T.dynamic("batch_size")
     total_tasks = batch_size * num_heads
     pairs_total = (total_tasks + 1) // 2
@@ -449,26 +455,22 @@ def _make_kda_verify_kernel(
                 pt0_0 = 2 * pair_start
                 ps0_0 = state_indices_ptr[pt0_0 // num_heads]
                 if ps0_0 > null_block_id:
-                    r0_0 = ps0_0 * state_row_stride + pt0_0 % num_heads * HEAD_DIM
-                    _load_state(checkpoint_ptr, r0_0, S_l1_0, 0)
+                    _load_state(checkpoint_ptr, ps0_0, pt0_0, S_l1_0, 0)
                 pt1_0 = pt0_0 + 1
                 if even_tasks or pt1_0 < total_tasks:
                     ps1_0 = state_indices_ptr[pt1_0 // num_heads]
                     if ps1_0 > null_block_id:
-                        r1_0 = ps1_0 * state_row_stride + pt1_0 % num_heads * HEAD_DIM
-                        _load_state(checkpoint_ptr, r1_0, S_l1_1, 1)
+                        _load_state(checkpoint_ptr, ps1_0, pt1_0, S_l1_1, 1)
                 if my_pairs > 1:
                     pt0_1 = 2 * (pair_start + 1)
                     ps0_1 = state_indices_ptr[pt0_1 // num_heads]
                     if ps0_1 > null_block_id:
-                        r0_1 = ps0_1 * state_row_stride + pt0_1 % num_heads * HEAD_DIM
-                        _load_state(checkpoint_ptr, r0_1, S_l1_2, 2)
+                        _load_state(checkpoint_ptr, ps0_1, pt0_1, S_l1_2, 2)
                     pt1_1 = pt0_1 + 1
                     if even_tasks or pt1_1 < total_tasks:
                         ps1_1 = state_indices_ptr[pt1_1 // num_heads]
                         if ps1_1 > null_block_id:
-                            r1_1 = ps1_1 * state_row_stride + pt1_1 % num_heads * HEAD_DIM
-                            _load_state(checkpoint_ptr, r1_1, S_l1_3, 3)
+                            _load_state(checkpoint_ptr, ps1_1, pt1_1, S_l1_3, 3)
                 for p in T.serial(my_pairs):
                     buffer_slot = p % 2
                     tid0 = 2 * (pair_start + p)
@@ -504,11 +506,10 @@ def _make_kda_verify_kernel(
                         ntid0 = tid0 + 4
                         ns0 = state_indices_ptr[ntid0 // num_heads]
                         if ns0 > null_block_id:
-                            nr0 = ns0 * state_row_stride + ntid0 % num_heads * HEAD_DIM
                             if buffer_slot == 0:
-                                _load_state(checkpoint_ptr, nr0, S_l1_0, 0)
+                                _load_state(checkpoint_ptr, ns0, ntid0, S_l1_0, 0)
                             else:
-                                _load_state(checkpoint_ptr, nr0, S_l1_2, 2)
+                                _load_state(checkpoint_ptr, ns0, ntid0, S_l1_2, 2)
                     if valid0:
                         T.ascend_wait_flag("M_FIX", 0)
                         if buffer_slot == 0:
@@ -531,11 +532,10 @@ def _make_kda_verify_kernel(
                         if even_tasks or ntid1 < total_tasks:
                             ns1 = state_indices_ptr[ntid1 // num_heads]
                             if ns1 > null_block_id:
-                                nr1 = ns1 * state_row_stride + ntid1 % num_heads * HEAD_DIM
                                 if buffer_slot == 0:
-                                    _load_state(checkpoint_ptr, nr1, S_l1_1, 1)
+                                    _load_state(checkpoint_ptr, ns1, ntid1, S_l1_1, 1)
                                 else:
-                                    _load_state(checkpoint_ptr, nr1, S_l1_3, 3)
+                                    _load_state(checkpoint_ptr, ns1, ntid1, S_l1_3, 3)
                     if valid1:
                         T.ascend_wait_flag("M_FIX", 1)
                         if buffer_slot == 0:
@@ -1028,8 +1028,7 @@ def _make_kda_verify_kernel(
                 T.ascend_wait_flag("S_V", 4)
 
     if fused:
-        pages = T.dynamic("pages")
-        page_stride = T.dynamic("page_stride")
+        page_stride = T.dynamic("page_stride", "int64")
         x_stride = T.dynamic("x_stride")
 
         @T.prim_func
@@ -1047,7 +1046,7 @@ def _make_kda_verify_kernel(
             ),
             a_log_ptr: T.Tensor((num_heads,), "float32"),  # type: ignore[valid-type]
             dt_bias_ptr: T.Tensor((num_heads, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-            checkpoint_ptr: T.Tensor((state_total_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+            checkpoint_ptr: T.StridedTensor(state_shape, state_strides, "float32"),  # type: ignore[valid-type]
             correction_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
             key_gate_ptr: T.Tensor((batch_size, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
             out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
@@ -1102,7 +1101,7 @@ def _make_kda_verify_kernel(
         ),
         a_log_ptr: T.Tensor((num_heads,), "float32"),  # type: ignore[valid-type]
         dt_bias_ptr: T.Tensor((num_heads, HEAD_DIM), "float32"),  # type: ignore[valid-type]
-        checkpoint_ptr: T.Tensor((state_total_rows, HEAD_DIM), "float32"),  # type: ignore[valid-type]
+        checkpoint_ptr: T.StridedTensor(state_shape, state_strides, "float32"),  # type: ignore[valid-type]
         correction_ptr: T.Tensor((batch_size, num_heads, window_size, HEAD_DIM), "float32"),  # type: ignore[valid-type]
         key_gate_ptr: T.Tensor((batch_size, num_heads, window_size, 2 * HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]
         out_ptr: T.Tensor((1, total_tokens, num_heads, HEAD_DIM), "bfloat16"),  # type: ignore[valid-type]

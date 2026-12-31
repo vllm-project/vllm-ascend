@@ -3,7 +3,7 @@
 """CPU dispatch tests for KDA Verify and Commit."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -14,7 +14,6 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import Glm5NextRecoverSSMMe
 from vllm_ascend.ops import kda_recoverssm
 from vllm_ascend.ops.tilelang import kda
 from vllm_ascend.ops.tilelang.kda import verify as glm_verify
-from vllm_ascend.ops.tilelang.kda.commit import BoundCommit
 from vllm_ascend.ops.tilelang.kimi import kda_recoverssm as verify
 from vllm_ascend.ops.triton.kda import recoverssm
 
@@ -109,6 +108,7 @@ def test_glm_verify_capture_miss_skips_writes(case, monkeypatch):
     state, starts, indices = (data[k] for k in ("checkpoint_state", "query_start_loc", "state_indices"))
     args = (*inputs, -5.0, state, records, starts, indices)
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
     fallback = Mock()
     monkeypatch.setattr(recoverssm, "kda_recoverssm_verify", fallback)
     assert verifier.verify(*args, out=out) is fallback.return_value
@@ -116,19 +116,21 @@ def test_glm_verify_capture_miss_skips_writes(case, monkeypatch):
     assert fallback.call_args.args[9] is records.correction and fallback.call_args.kwargs["out"] is out
     assert (out == -1).all() and not records.correction.count_nonzero()
     launch = Mock()
-    monkeypatch.setattr(owner.kernel, "executor", lambda key: launch)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(owner.kernel, "_make_kernel", lambda: Mock(return_value=launch))
     assert verifier.verify(*args, out=out) is out
     launch.assert_called_once()
+    assert launch.call_args.args[7] is state
     fallback.assert_called_once()
 
 
-def test_glm_fusion_checks_page_stride_not_total_history_span(case, monkeypatch):
+def test_glm_fusion_accepts_padded_pages_and_large_offsets(case, monkeypatch):
     pages, heads, window = 1024, 64, 6
     rows, channels = window + 2, 3 * heads * 128
     with torch.device("meta"):
         layer = make_layer(heads=heads, dim=128, capacity=window, verify_dtype=torch.float32)
-        state = torch.empty(pages, heads, 128, 128)
-        history = torch.empty_strided((pages, rows, channels), (4_595_712 // 2, channels, 1), dtype=torch.bfloat16)
+        state = torch.empty_strided((pages, heads, 128, 128), (2**31 + 64, 128**2, 128, 1))
+        history = torch.empty_strided((pages, rows, channels), (2**32 + 128, channels, 1), dtype=torch.bfloat16)
     owner = glm_verify.GlmVerify(4, heads, window, state.device)
     verifier = kda_recoverssm.Verify(owner)
     layer.o_norm = SimpleNamespace(weight=history[0, 0, :128], eps=1e-5, activation="sigmoid", bias=None)
@@ -167,7 +169,7 @@ def test_glm_commit_rebinds_all_pages_independently_of_verify(case, monkeypatch)
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         num_speculative_tokens=3,
         compilation_config=SimpleNamespace(static_forward_context=group),
-        kernel_config=SimpleNamespace(enable_jit_warmup=True),
+        kernel_config=SimpleNamespace(enable_jit_warmup=False),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
     )
     builder._commit_layers = None
@@ -184,6 +186,7 @@ def test_glm_commit_rebinds_all_pages_independently_of_verify(case, monkeypatch)
     assert builder._get_recoverssm_context() is original
     fallback = Mock()
     monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
     monkeypatch.setattr(recoverssm.KDARecoverSSMCommitContext, "commit", fallback)
     ids = torch.ones(1, dtype=torch.int32)
     starts = torch.arange(2, dtype=torch.int32)
@@ -192,11 +195,17 @@ def test_glm_commit_rebinds_all_pages_independently_of_verify(case, monkeypatch)
     layers[0].kv_cache = conv, state
     rebound = builder._get_recoverssm_context()
     assert rebound is not original
-    with patch.object(BoundCommit, "try_commit", autospec=True, return_value=True) as launch:
-        rebound.commit(ids, ids, starts, request_indices=ids)
-    launch.assert_called_once()
-    assert launch.call_args.args[0].addresses[0][0] == state.data_ptr()
-    assert launch.call_args.kwargs["request_indices"] is ids
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False)
+    kernels = builder._commit._kernels
+    plan, compact, launch = Mock(), Mock(), Mock()
+    monkeypatch.setattr(kernels.plan, "kernel", lambda: plan)
+    monkeypatch.setattr(kernels.compact, "kernel", lambda: compact)
+    monkeypatch.setattr(kernels.state, "_make_kernel", lambda: Mock(return_value=launch))
+    pages = ids.long()
+    rebound.commit(ids, pages, starts, request_indices=pages)
+    assert plan.call_args.kwargs["key"].dtypes == ("int32", "int64", "int32", "int64", "int64", "int64")
+    assert compact.call_args.kwargs["key"].index_dtype == "int64"
+    assert launch.call_args.args[0][0] == state.data_ptr() and launch.call_args.args[5] is pages
     fallback.assert_called_once()
     layers[0].recoverssm_records.correction = torch.empty_strided((4, 1, 4, 128), (640, 512, 128, 1))
     assert isinstance(builder._get_recoverssm_context(), recoverssm.KDARecoverSSMCommitContext)

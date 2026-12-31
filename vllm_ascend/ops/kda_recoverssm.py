@@ -42,8 +42,8 @@ def prepare_verify(config, layer) -> tuple["AscendKDARecords", "Verify"]:
     records = AscendKDARecords.allocate(
         capacity, heads, window, dim, dtype, device, verify_dtype=torch.float32, chunked_workspace=workspace
     )
-    impl = _verify.GlmVerify.prepare(records, state_dtype) if config.kernel_config.enable_jit_warmup else None
-    return records, Verify(impl)
+    impl = _verify.GlmVerify.prepare(records, state_dtype)
+    return records, Verify(impl, config.kernel_config.enable_jit_warmup)
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,7 @@ class Verify:
     """One layer's optional fusion and standalone verification share the same records."""
 
     _impl: _verify.GlmVerify | None
+    _warmup: bool = True
 
     def bind(self, layer, cache, conv_weight, *, refit=False):
         impl = self._impl
@@ -61,7 +62,7 @@ class Verify:
             return
         history, state = cache
         inputs = state, history, layer.recoverssm_records, layer.A_log, layer.dt_bias, layer.kda_lower_bound
-        impl.bind(*inputs, conv_weight=conv_weight, norm=layer.o_norm, warmup=not refit)
+        impl.bind(*inputs, conv_weight=conv_weight, norm=layer.o_norm, warmup=self._warmup and not refit)
 
     def try_fused(self, qkv, raw_g, beta, gate, history, state, records, starts, indices, out) -> bool:
         return self._impl is not None and self._impl.try_fused(
@@ -114,8 +115,7 @@ class Commit:
         self.window = 1 + config.num_speculative_tokens
         self.capacity = config.scheduler_config.max_num_seqs
         self._kernels = None
-        kernel_config = getattr(config, "kernel_config", None)
-        if not layer_names or not getattr(kernel_config, "enable_jit_warmup", False) or get_mrv2_in_profile_run():
+        if not layer_names or device.type != "npu" or get_mrv2_in_profile_run():
             return
         layer = config.compilation_config.static_forward_context[layer_names[0]]
         conv_dtype, state_dtype = layer.get_state_dtype()
@@ -128,6 +128,7 @@ class Commit:
             conv_dtype=conv_dtype,
             state_dtype=state_dtype,
             block_size=block_size if config.cache_config.enable_prefix_caching else None,
+            warmup=config.kernel_config.enable_jit_warmup,
         )
 
     def bind(self, layers) -> CommitContext:

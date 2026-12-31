@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM KDA accepted-prefix recovery on Ascend 950."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import kernel_launcher
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -26,6 +27,7 @@ RECORD_SLOTS = 2
 PARTIAL_ROWS = 4
 FULL_ROWS = 1
 LANES = 64
+INDEX_DTYPES = ("int32", "int64")
 
 
 @dataclass(frozen=True)
@@ -36,7 +38,7 @@ class CommitLayout:
     window: int
 
 
-class CommitKernel(AscendTileLangJitKernel[CommitLayout]):
+class CommitKernel(AscendTileLangJitKernel[str]):
     """Recover final and optional boundary checkpoints across all layers."""
 
     def __init__(self, layout: CommitLayout):
@@ -53,13 +55,15 @@ class CommitKernel(AscendTileLangJitKernel[CommitLayout]):
     def _make_kernel(self):
         import tilelang
 
+        layout = self.layout
+
         @tilelang.jit(
             target="ascend",
             execution_backend="tvm_ffi",
             pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False},
         )
-        def commit(heads, cores, capacity, window):
-            return _make_commit(CommitLayout(heads, cores, capacity, window))
+        def commit(index_dtype):
+            return _make_commit(layout, index_dtype)
 
         return commit
 
@@ -68,19 +72,17 @@ class CommitKernel(AscendTileLangJitKernel[CommitLayout]):
             self._jit_impl = self._make_kernel()
         return self._jit_impl
 
-    @staticmethod
-    def _args(key: CommitLayout):
-        return (key.heads, key.cores, key.capacity, key.window)
-
     @kernel_launcher
-    def __call__(self, key: CommitLayout):
-        return (), self._args(key)
+    def __call__(self, key: str):
+        return (), (key,)
 
-    def executor(self):
+    def executor(self, index_dtype: str):
         self._check_device()
-        if self._jit_impl is None or not self.is_jit_cached(self._jit_impl, self._args(self.layout)):
+        if torch.npu.is_current_stream_capturing() and (
+            self._jit_impl is None or not self.is_jit_cached(self._jit_impl, (index_dtype,))
+        ):
             return None
-        return self(self.layout)
+        return self(index_dtype)
 
 
 class CommitKernels:
@@ -98,16 +100,29 @@ class CommitKernels:
         conv_dtype: torch.dtype,
         state_dtype: torch.dtype,
         block_size: int | None,
+        warmup: bool = True,
     ) -> "CommitKernels | None":
         if (
             not 1 <= window <= MAX_COMMIT_WINDOW
             or (block_size is not None and block_size < window)
             or conv_dtype not in (torch.float16, torch.bfloat16, torch.float32)
-            or not supports_kda(device, state_dtype)
         ):
+            logger.debug_once(
+                "TileLang KDA Commit skipped for window %d, block size %s and history dtype %s.",
+                window,
+                block_size,
+                conv_dtype,
+            )
+            return None
+        if not supports_kda(device, state_dtype):
             return None
         cores = int(torch.npu.get_device_properties(device).vector_core_num)
-        return cls(CommitLayout(heads, cores, capacity, window), layers, conv_dtype, block_size)
+        kernels = cls(CommitLayout(heads, cores, capacity, window), layers, conv_dtype, block_size)
+        if warmup:
+            kernels.plan.register_warmup(tuple(kernels.plan_keys.values()))
+            kernels.compact.register_warmup(tuple(kernels.compact_keys.values()))
+            kernels.state.register_warmup(INDEX_DTYPES)
+        return kernels
 
     def __init__(self, layout: CommitLayout, layers: int, conv_dtype: torch.dtype, block_size: int | None):
         self.state = CommitKernel(layout)
@@ -115,9 +130,9 @@ class CommitKernels:
         self.compact = CompactJitKernel()
         capacity, window = layout.capacity, layout.window
         self.block_size = block_size
-        self.plan_keys = tuple(
-            PlanKey(
-                dtypes=("int32",) * 6,
+        self.plan_keys = {
+            (dtype, mapped): PlanKey(
+                dtypes=(dtype,) * 6,
                 strides=((1,),) * 5,
                 table_col_stride=1,
                 capacity=capacity,
@@ -127,28 +142,29 @@ class CommitKernels:
                 align=block_size is not None,
                 grid_blocks=plan_grid_blocks(capacity, layout.cores),
             )
+            for dtype in INDEX_DTYPES
             for mapped in (False, True)
-        )
-        self.compact_key = CompactKey(
-            layers=layers,
-            hv=layout.heads,
-            window=window,
-            channels=3 * layout.heads * HEAD_DIM,
-            hist=3,
-            capacity=capacity,
-            index_stride=(1,),
-            index_dtype="int32",
-            conv_dtype=dtype_name(conv_dtype),
-            align=block_size is not None,
-            block_cap=layout.cores,
-            shared_dim_stride=None,
-        )
-        self.plan.register_warmup(self.plan_keys)
-        self.compact.register_warmup((self.compact_key,))
-        self.state.register_warmup((layout,))
+        }
+        self.compact_keys = {
+            dtype: CompactKey(
+                layers=layers,
+                hv=layout.heads,
+                window=window,
+                channels=3 * layout.heads * HEAD_DIM,
+                hist=3,
+                capacity=capacity,
+                index_stride=(1,),
+                index_dtype=dtype,
+                conv_dtype=dtype_name(conv_dtype),
+                align=block_size is not None,
+                block_cap=layout.cores,
+                shared_dim_stride=None,
+            )
+            for dtype in INDEX_DTYPES
+        }
 
     def bind(self, context: "KDARecoverSSMCommitContext") -> "BoundCommit | None":
-        layout, key = self.state.layout, self.compact_key
+        layout, key = self.state.layout, self.compact_keys["int32"]
         state, conv = context.checkpoints[0], context.conv_states[0]
         pages = state.shape[0]
         # Context creation has checked common inner layouts, record sizes and devices.
@@ -166,6 +182,7 @@ class CommitKernels:
             or dtype_name(conv.dtype) != key.conv_dtype
             or conv.shape[1:] != (key.channels, key.hist + key.window - 1)
         ):
+            logger.debug_once("TileLang KDA Commit skipped due to incompatible checkpoint, history or record layout.")
             return None
         return BoundCommit(self, context)
 
@@ -223,29 +240,32 @@ class BoundCommit:
             or (block_table is None) != (mamba_block_size is None)
             or (num_computed_tokens is None) != (block_table is None)
         ):
+            logger.debug_once("TileLang KDA Commit skipped due to batch shape or incomplete page metadata.")
             return False
-        width = stride = 1
+        width = stride = col_stride = 1
         requests = num_accepted_tokens.numel()
         if block_table is not None:
             assert num_computed_tokens is not None
-            if (
-                block_table.ndim != 2
-                or not block_table.shape[1]
-                or block_table.stride(1) != 1
-                or num_computed_tokens.ndim != 1
-            ):
+            if block_table.ndim != 2 or not block_table.shape[1] or num_computed_tokens.ndim != 1:
+                logger.debug_once("TileLang KDA Commit requires a block table and a vector of computed lengths.")
                 return False
-            width, stride = block_table.shape[1], block_table.stride(0)
+            width = block_table.shape[1]
+            stride, col_stride = block_table.stride()
             requests = min(requests, block_table.shape[0], num_computed_tokens.numel())
         if not requests or (request_indices is None and requests < batch):
+            logger.debug_once("TileLang KDA Commit skipped because sampler metadata does not cover the batch.")
             return False
         args = (num_accepted_tokens, state_indices, query_start_loc, request_indices, block_table, num_computed_tokens)
-        if any(t.dtype != torch.int32 or t.device != self.plan.device for t in args if t is not None):
+        if any(
+            t.dtype not in (torch.int32, torch.int64) or t.device != self.plan.device for t in args if t is not None
+        ):
+            logger.debug_once("TileLang KDA Commit requires INT32 or INT64 metadata on the plan device.")
             return False
 
-        # Resolve the entire backend before launching anything that mutates history or state.
-        executor = kernels.state.executor()
+        index_dtype = dtype_name(state_indices.dtype)
+        executor = kernels.state.executor(index_dtype)
         if executor is None:
+            logger.debug_once("TileLang KDA Commit state kernel was not warmed before graph capture.")
             return False
         ids = state_indices.contiguous()
         inputs = (
@@ -257,20 +277,28 @@ class BoundCommit:
             num_computed_tokens.contiguous() if num_computed_tokens is not None else ids,
             self.plan,
         )
-        plan_key = kernels.plan_keys[request_indices is not None]
+        plan_key = kernels.plan_keys[index_dtype, request_indices is not None]
+        if col_stride != 1 or any(t.dtype != ids.dtype for t in inputs[:-1]):
+            plan_key = replace(
+                plan_key, dtypes=tuple(dtype_name(t.dtype) for t in inputs[:-1]), table_col_stride=col_stride
+            )
+        compact_key = kernels.compact_keys[index_dtype]
         plan_args = (batch, width, stride, requests, self.pages)
         compact_args = (self.state_table, self.conv_table, ids, self.plan, batch, self.pages)
-        if not kernels.plan.is_jit_cached(kernels.plan.kernel(), (*inputs, *plan_args), {"key": plan_key}):
-            return False
-        if not kernels.compact.is_jit_cached(kernels.compact.kernel(), compact_args, {"key": kernels.compact_key}):
+        # A capture miss must select the full fallback before either cache is modified.
+        if torch.npu.is_current_stream_capturing() and (
+            not kernels.plan.is_jit_cached(kernels.plan.kernel(), (*inputs, *plan_args), {"key": plan_key})
+            or not kernels.compact.is_jit_cached(kernels.compact.kernel(), compact_args, {"key": compact_key})
+        ):
+            logger.debug_once("TileLang KDA Commit plan or compaction kernel was not warmed before graph capture.")
             return False
         kernels.plan(plan_key, inputs, *plan_args)
-        kernels.compact(kernels.compact_key, *compact_args)
+        kernels.compact(compact_key, *compact_args)
         executor(*self.addresses, ids, self.plan, self.pages)
         return True
 
 
-def _make_commit(layout: CommitLayout):
+def _make_commit(layout: CommitLayout, index_dtype: str):
     import tilelang.ascend.language as T
 
     heads, cores = layout.heads, layout.cores
@@ -323,7 +351,7 @@ def _make_commit(layout: CommitLayout):
         corrections: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
         decays: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
         keys: T.Tensor((layers,), "int64"),  # type: ignore[valid-type]
-        indices: T.Tensor((batch,), "int32"),  # type: ignore[valid-type]
+        indices: T.Tensor((batch,), index_dtype),  # type: ignore[valid-type]
         plan: T.Tensor((PLAN_ROWS * capacity,), "int32"),  # type: ignore[valid-type]
         pages: T.int32,
     ):

@@ -289,7 +289,10 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
 
     history = sample(capacity + 1, window + 2, channels)
     state = sample(capacity + 1, heads, dim, dim).float() / 8
-    conv, checkpoint = history.to(device), state.to(device)
+    conv = history.to(device)
+    stride = (state.stride(0) + 64, *state.stride()[1:])
+    checkpoint = torch.empty_strided(state.shape, stride, dtype=state.dtype, device=device).copy_(state)
+    commit_dtype = torch.int64 if align else torch.int32
     weight = sample(4, channels)
     norm_weight = sample(dim)
     norm = SimpleNamespace(weight=norm_weight.to(device), eps=1e-5, activation="sigmoid", bias=None)
@@ -330,7 +333,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
     compile_kernel = Mock(wraps=jit_module.compile)
     monkeypatch.setattr(jit_module, "compile", compile_kernel)
     registry.warmup()
-    assert compile_kernel.call_count == 6
+    assert compile_kernel.call_count == 10
     context = builder._get_recoverssm_context()
     monkeypatch.setattr(recoverssm, "prepare_commit_plan", Mock(side_effect=AssertionError("unexpected fallback")))
 
@@ -361,7 +364,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
 
     def run_step():
         assert verifier.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
-        context.commit(counts, indices, starts, **options)
+        context.commit(counts, indices.to(commit_dtype), starts.to(commit_dtype), **options)
 
     for widths, prefix in ((lengths, accepted), ((1,), (1,))):
         replay = len(widths) > 1
@@ -377,13 +380,13 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
         out = torch.empty_like(g)
         indices = torch.tensor(pages, dtype=torch.int32, device=device)
         starts = torch.tensor(offsets, dtype=torch.int32, device=device)
-        counts = torch.tensor(prefix, dtype=torch.int32, device=device)
+        counts = torch.tensor(prefix, dtype=commit_dtype, device=device)
         options = {}
         if align:
             # First row crosses after one token, second ends exactly on the boundary.
-            mapping = torch.arange(len(pages) - 1, -1, -1, dtype=torch.int32, device=device)
-            table = torch.stack((indices, indices), dim=1)
-            computed = torch.zeros_like(indices)
+            mapping = torch.arange(len(pages) - 1, -1, -1, dtype=commit_dtype, device=device)
+            table = torch.stack((indices, indices), dim=1).to(commit_dtype)
+            computed = torch.zeros_like(counts)
             if replay:
                 table[0, 1] = capacity
                 computed[:2] = 7
@@ -416,7 +419,7 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
             before = checkpoint.clone()
             assert verifier.try_fused(x_npu, g, beta_npu[None], z, conv, checkpoint, records, starts, indices, out)
             assert torch.equal(checkpoint, before)
-            context.commit(counts, indices, starts, **options)
+            context.commit(counts, indices.to(commit_dtype), starts.to(commit_dtype), **options)
 
         for row, page in enumerate(pages):
             if page:
@@ -445,4 +448,4 @@ def test_glm_kda_verify_and_commit_accepted_prefix(monkeypatch, align):
         normalized_key_cache=records.normalized_key_cache,
     )
     torch.testing.assert_close(actual, native, rtol=2**-6, atol=2**-6)
-    assert compile_kernel.call_count == 6
+    assert compile_kernel.call_count == 10

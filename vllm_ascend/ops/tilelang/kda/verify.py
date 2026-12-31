@@ -35,7 +35,6 @@ class VerifyLayout:
     device: torch.device
     heads: int
     window: int
-    state_row_stride: int
     cube_cores: int
 
 
@@ -75,7 +74,6 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
             return _make_kda_verify_kernel(
                 window_size=layout.window,
                 num_heads=layout.heads,
-                state_row_stride=layout.state_row_stride,
                 num_cube_cores=layout.cube_cores,
                 norm_eps=norm_eps,
             )
@@ -97,7 +95,12 @@ class VerifyKernel(AscendTileLangJitKernel[VerifyCompileKey]):
 
     def executor(self, key: VerifyCompileKey):
         self._check_device()
-        if self._jit_impl is None or not self.is_jit_cached(self._jit_impl, self._args(key)):
+        if torch.npu.is_current_stream_capturing() and (
+            self._jit_impl is None or not self.is_jit_cached(self._jit_impl, self._args(key))
+        ):
+            logger.debug_once(
+                "TileLang KDA Verify was not warmed before graph capture (fused=%s).", key.norm_eps is not None
+            )
             return None
         return self(key)
 
@@ -120,8 +123,12 @@ class GlmVerify:
             or heads < 1
             or window not in SUPPORTED_VERIFY_WINDOWS
             or pitch * (8 + 10 * window) > SCALAR_STAGE_BYTES
-            or not supports_kda(records.correction.device, state_dtype)
         ):
+            logger.debug_once(
+                "TileLang KDA Verify skipped for %d heads, dimension %d and window %d.", heads, dim, window
+            )
+            return None
+        if not supports_kda(records.correction.device, state_dtype):
             return None
         return cls(capacity, heads, window, records.correction.device)
 
@@ -157,7 +164,7 @@ class GlmVerify:
         self.unbind()
         layout = self.layout(state)
         if layout is None:
-            logger.warning_once("TileLang KDA Verify checkpoint layout is unsupported; using the existing verifier.")
+            logger.debug_once("TileLang KDA Verify requires dense FP32 checkpoint pages without overlap.")
             return
         shape = (self.capacity, self.heads, self.window, HEAD_DIM)
         floats = (records.correction, records.decay_cache, records.normalized_key_cache)
@@ -175,6 +182,7 @@ class GlmVerify:
                 for t in (*floats, a_log, bias)
             )
         ):
+            logger.debug_once("TileLang KDA Verify skipped due to incompatible records or gate parameters.")
             return
         if layout not in self._kernels:
             self._kernels[layout] = VerifyKernel(layout)
@@ -182,8 +190,6 @@ class GlmVerify:
         self.records = records
         self.a_log, self.bias = a_log.view(-1), bias.view(self.heads, HEAD_DIM)
         self.lower_bound = lower_bound
-        # KV teardown clears layer.kv_cache directly. Retain geometry, never the page views.
-        self.state_rows = (state.shape[0] - 1) * layout.state_row_stride + self.heads * HEAD_DIM
         self.verify_key = VerifyCompileKey()
         keys = [self.verify_key]
         if (
@@ -199,6 +205,10 @@ class GlmVerify:
             self.fusion = GlmFusion(conv_weight, norm.weight)
             self.fused_key = VerifyCompileKey(norm.eps)
             keys.append(self.fused_key)
+        else:
+            logger.debug_once(
+                "KDA uses separate convolution and norm due to history or weight layout or norm settings."
+            )
         if warmup:
             self.kernel.register_warmup(tuple(keys))
 
@@ -221,20 +231,9 @@ class GlmVerify:
             or state.shape[1:] != (self.heads, HEAD_DIM, HEAD_DIM)
             or state.stride()[1:] != (HEAD_DIM * HEAD_DIM, HEAD_DIM, 1)
             or state.stride(0) < self.heads * HEAD_DIM * HEAD_DIM
-            or state.stride(0) % HEAD_DIM
         ):
             return None
-        rows = (state.shape[0] - 1) * state.stride(0) // HEAD_DIM + self.heads * HEAD_DIM
-        # Checkpoint row arithmetic uses signed 32-bit indices.
-        if rows > MAX_INDEX:
-            return None
-        return VerifyLayout(
-            self.device,
-            self.heads,
-            self.window,
-            state.stride(0) // HEAD_DIM,
-            self.cube_cores,
-        )
+        return VerifyLayout(self.device, self.heads, self.window, self.cube_cores)
 
     def supports_history(self, history: torch.Tensor, state: torch.Tensor) -> bool:
         channels = VERIFY_QKV_PROJECTIONS * self.heads * HEAD_DIM
@@ -244,7 +243,7 @@ class GlmVerify:
             and history.device == self.device
             and history.dtype == torch.bfloat16
             and history.stride()[1:] == (channels, 1)
-            and rows * channels <= history.stride(0) <= MAX_INDEX
+            and history.stride(0) >= rows * channels
         )
 
     def try_fused(self, qkv, raw_g, beta, gate, history, state, records, starts, indices, out) -> bool:
@@ -260,6 +259,7 @@ class GlmVerify:
             or not gate.is_contiguous()
             or any(t.device != self.device or t.dtype != torch.bfloat16 for t in (qkv, gate))
         ):
+            logger.debug_once("Fused KDA Verify skipped due to QKV or gate layout.")
             return False
         return self._launch(
             (qkv, fusion.conv_weight, history),
@@ -274,10 +274,10 @@ class GlmVerify:
         )
 
     def try_verify(self, q, k, v, raw_g, beta, state, records, starts, indices, out) -> torch.Tensor | None:
+        if self.kernel is None or records is not self.records:
+            return None
         if (
-            self.kernel is None
-            or records is not self.records
-            or q.ndim != 4
+            q.ndim != 4
             or any(
                 t.shape != raw_g.shape
                 or t.dtype != torch.bfloat16
@@ -288,6 +288,7 @@ class GlmVerify:
             )
             or not self.heads * HEAD_DIM <= q.stride(1) <= MAX_INDEX
         ):
+            logger.debug_once("TileLang KDA Verify skipped due to incompatible Q/K/V views.")
             return None
         if out is None:
             # Mixed batches scatter this workspace before the next layer uses the same execution slot.
@@ -317,6 +318,7 @@ class GlmVerify:
             or not out.is_contiguous()
             or any(t.device != self.device or t.dtype != torch.bfloat16 for t in (raw_g, beta, out))
         ):
+            logger.debug_once("TileLang KDA Verify skipped due to batch, request metadata or activation layout.")
             return False
         assert self.kernel is not None and self.records is not None
         executor = self.kernel.executor(key)
@@ -329,7 +331,7 @@ class GlmVerify:
             beta,
             self.a_log,
             self.bias,
-            state.as_strided((self.state_rows, HEAD_DIM), (HEAD_DIM, 1)),
+            state,
             records.correction[:batch],
             records.key_gate[:batch],
             out,

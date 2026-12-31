@@ -34,19 +34,19 @@ The [GLM layer](../../../models/glm5next/kda.py) passes cache views and weights 
 | Packed QKV, convolution weights | Input | Pre-convolution values and four contiguous taps | BF16 | `[T,3HD]`, `[4,3HD]` |
 | Convolution history | Input/Output | Per-page history and speculative rows | BF16 | `[P,W+2,3HD]` |
 | Output gate, norm weight, epsilon | Input | Bias-free sigmoid-gated RMSNorm | BF16 tensors, float epsilon | `[T,H,D]`, `[D]`, scalar |
-| Accepted lengths | Input | Count including the target token | INT32 | `[B]` |
+| Accepted lengths | Input | Count including the target token | INT32 or INT64 | `[B]` |
 | Checkpoint | Input/Output | Commit advances each layer's state in place | FP32 | `[P,H,D,D]` |
 
 For a live window of length `L`, Verify stores the last `L+2` unactivated rows. After sampling, [Commit](../kda/commit.py) compacts three rows from offset `A-1` and applies the first `A` records. A retained request must accept at least its target token (`1 <= A <= L`). Zero skips Commit and cannot restore overwritten history. Use zero only for empty rows, null pages or discarded state.
 
 The [GLM metadata builder](../../../models/glm5next/recoverssm_metadata.py) prepares Commit once per layer group. The adapter registers eligible kernels independently of Verify. After KV allocation it binds the existing KDA context to the group's checkpoint and record tensors. When those tensors change, the builder replaces the binding. The sampler uses the same Commit callback in both cases.
 
-TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [history compaction](../gdn_recoverssm/compact.py). The plan maps Verify rows to sampler requests and selects the page containing the last accepted token. One KDA state kernel reads each initial checkpoint once. When a prefix crosses into a different page, it recovers both the boundary and final states from that checkpoint. An exact page end needs only the final write. Unsupported layouts or missing specializations select the entire existing Commit path before any writes.
+TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [history compaction](../gdn_recoverssm/compact.py). Commit accepts INT32 and INT64 lengths, page IDs, offsets, request indices, block tables and computed lengths in any combination. The plan checks request and page IDs in INT64 before storing the validated destinations in INT32. It selects the page containing the last accepted token. One KDA state kernel reads each initial checkpoint once. When a prefix crosses into a different page, it recovers both the boundary and final states from that checkpoint. An exact page end needs only the final write. Unsupported layouts or a graph capture miss select the existing Commit path before any cache writes.
 
 ## Constraints
 
 - `1 <= B <= C`, `0 < T <= B*W`. Token offsets start at zero and describe windows of at most `W`. For GLM, the last offset can be less than `T` during padded replay. The output tail stays untouched. Active page indices must be valid checkpoint pages. Null pages produce zero output and leave records untouched.
-- Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Verify requires contiguous checkpoint inner dimensions and a page stride divisible by `D` for signed INT32 row addressing. GLM Commit can still use a page stride that fails this divisibility check.
+- Q/K/V are contiguous or views of packed QKV; head/dimension strides are `(D,1)`, also for `raw_g`. Checkpoint pages have contiguous inner dimensions and do not overlap. Kimi Verify requires the page stride to be divisible by `D` for signed INT32 row addressing. GLM Verify and Commit use the actual page stride in elements and INT64 offsets.
 - A window holds one target token and one to seven draft tokens. Each token uses one Q row and one K row in the 16-row projection tile. Other window sizes use the existing verifier.
 
 ### Kimi Verify
@@ -59,10 +59,10 @@ TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [h
 
 ### GLM execution
 
-- History rows must have contiguous channels. The page stride in BF16 elements must fit in INT32 and cover at least `(W+2)*3HD` elements. Verify widens the page index to INT64 before multiplication. Transposed channels, mixed batches and regular TP piecewise graph breaks use separate convolution and normalization.
+- History rows must have contiguous channels. The history page stride must cover at least `(W+2)*3HD` BF16 elements. Fused Verify uses INT64 page strides and offsets for both history and checkpoint tensors. Transposed channels, mixed batches and regular TP piecewise graph breaks use separate convolution and normalization.
 - KV binding checks static layouts and registers standalone Verify plus fused Verify when history and weights permit. Refits refresh the weight views. The two FP32 scale vectors and three beta tiles require `round_up(H,16) * (8 + 10*W)` bytes within a 12 KiB staging budget.
-- The KDA state kernel specializes on head count, Vector core count, record capacity and window. Page count and per-layer strides stay dynamic. Boundary recovery borrows a spare DMA slot, keeping UB use at `192 + 3W` KiB.
-- Disabled warmup and missing compiled keys use the native path. Batch size and accepted lengths stay dynamic during graph replay. Decode rows classified as non-speculative retain the recurrent path.
+- The KDA state kernel specializes on head count, Vector core count, record capacity, window and page ID dtype. Page count and per-layer strides stay dynamic. Boundary recovery borrows a spare DMA slot, keeping UB use at `192 + 3W` KiB.
+- With `enable_jit_warmup`, Commit registers both uniform INT32 and uniform INT64 metadata. Eager execution compiles missing specializations on demand, including mixed dtypes and calls with warmup disabled. ACL Graph capture only uses cached kernels. A fused Verify miss still allows standalone Verify. Debug logs report fallback reasons once. Batch size and accepted lengths stay dynamic during graph replay. Decode rows classified as non-speculative retain the recurrent path.
 
 ## Origin and Differences
 
@@ -73,7 +73,7 @@ TileLang uses the existing [acceptance plan](../gdn_recoverssm/commit.py) and [h
 
 The Kimi tests compare BF16 and FP32 records against an independent FP64 recurrence, check copied data and write boundaries, and apply the [operator accuracy criteria](../../../../docs/source/developer_guide/contribution/operator_quality_bar.md#reference-accuracy-criteria). They cover multilayer graph replay for representative window sizes 2, 4 and 8, a near-unit decay that rounds to one in BF16, and capture-miss fallback.
 
-The GLM CPU cases cover large page offsets, fusion eligibility, fallback before writes and Commit rebinding. The Ascend 950 test replays an MTP5 batch with varying lengths, compares fused output, boundary snapshots and final states with a CPU recurrence, checks untouched pages and reads the committed page on the next eager step.
+The GLM CPU cases cover padded pages, large offsets, mixed metadata dtypes, capture misses before writes and eager execution after rebinding. The Ascend 950 test replays an MTP5 batch with varying lengths, compares fused output, boundary snapshots and final states with a CPU recurrence, checks untouched pages and reads the committed page on the next eager step.
 
 ```bash
 pytest -q tests/e2e/pull_request/ops/tilelang/test_kda_recoverssm.py
