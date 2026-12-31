@@ -616,20 +616,29 @@ def test_pcp_indexer_global_write_invalidates_the_local_layout(monkeypatch, non_
         pcp_cache_group_idx=0,
     )
     local_mapping = torch.zeros(2, dtype=torch.int32)
+    local_computed = torch.tensor([0])
     common._token_to_req_indices_cache = local_mapping
-    common._num_computed_tokens_cache = torch.tensor([0])
-    monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", lambda *_: SimpleNamespace())
+    common._num_computed_tokens_cache = local_computed
+    built_common = {}
+
+    def record_build(self, _prefix_len, common_attn_metadata, _fast_build):
+        built_common[self] = common_attn_metadata
+        return SimpleNamespace()
+
+    monkeypatch.setattr(qsa.QSAIndexerMetadataBuilder, "build", record_build)
     builder = qsa.AscendPCPQSAIndexerMetadataBuilder.__new__(qsa.AscendPCPQSAIndexerMetadataBuilder)
     builder.vllm_config = non_dcp_config
-    builder.write_builder = Mock()
+    builder.write_builder = qsa.AscendQSAStateMetadataBuilder.__new__(qsa.AscendQSAStateMetadataBuilder)
 
     builder.build(0, common)
 
-    global_common = builder.write_builder.build.call_args.args[1]
+    assert built_common[builder] is common
+    global_common = built_common[builder.write_builder]
     assert global_common.num_actual_tokens == 5
     assert global_common._token_to_req_indices_cache is None
     assert global_common._num_computed_tokens_cache is None
     assert common._token_to_req_indices_cache is local_mapping
+    assert common._num_computed_tokens_cache is local_computed
 
 
 @pytest.fixture

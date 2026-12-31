@@ -98,6 +98,10 @@ from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4, store_qsa
 from vllm_ascend.ops.triton.qwen4_exp.qsa import can_fuse_qsa_compress_norm_store, store_qsa_mxfp8_kv
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_idx_k_compress import qsa_indexer_prepare
 from vllm_ascend.ops.triton.qwen4_exp.qsa_c8_main_kv import qsa_c8_main_prepare
+from vllm_ascend.ops.triton.qwen4_exp.qsa_indexer_metadata import (
+    QSAIndexerCacheOutput,
+    QSAIndexerMetadataBatch,
+)
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
     INDEXER_HEAD_DIM,
     INDEXER_MXFP4_KEY_BYTES,
@@ -2272,6 +2276,36 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
         and qsa_metadata.HAS_TRITON
         and common.query_start_loc.shape[0] > 1
     ):
+        finalizers = getattr(common, "step_finalizers", None)
+        rows = common.num_actual_tokens
+        if finalizers is not None and rows > 0 and len(buffers) == 4 and common._token_to_req_indices_cache is None:
+            batch = finalizers.get_or_create(QSAIndexerMetadataBatch)
+            if batch is not None:
+                live = getattr(common, "num_mapped_tokens", None)
+                if live is None:
+                    live = int(common.query_start_loc_cpu[-1])
+                requests, positions, visible, slots = (buffer[:rows] for buffer in buffers)
+                ring = kwargs.get("circular_buffer_size", 0)
+                ratio = kwargs["compress_ratio"]
+                if not ring and ratio == 1:
+                    slots = common.slot_mapping[:rows]
+                batch.add(
+                    common,
+                    live,
+                    QSAIndexerCacheOutput(
+                        block_table=common.block_table_tensor,
+                        common_slots=common.slot_mapping,
+                        token_to_req=requests,
+                        logical_positions=positions,
+                        slot_mapping=slots,
+                        ring_size=ring,
+                        compress_ratio=ratio,
+                        storage_block_size=kwargs["storage_block_size"],
+                        visible_blocks=visible,
+                    ),
+                    lambda: qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs),
+                )
+                return requests, positions, visible, slots
         return qsa_metadata.build_qsa_metadata_ascend(common, *buffers, **kwargs)
     return qsa_indexer._build_qsa_metadata_torch(common, *buffers, **kwargs)
 
@@ -2308,6 +2342,9 @@ class AscendPCPQSAIndexerMetadataBuilder(AscendQSAStateMetadataBuilder):
         self.write_builder = AscendQSAStateMetadataBuilder(kv_cache_spec, layer_names, vllm_config, device)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        # Context-parallel builders can consume coordinates during this call.
+        if getattr(common_attn_metadata, "step_finalizers", None) is not None:
+            common_attn_metadata = common_attn_metadata.replace(step_finalizers=None)
         use_dcp, context, full_pcp_graph = _qsa_cp_layout(self.vllm_config, common_attn_metadata)
         if full_pcp_graph:
             query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
