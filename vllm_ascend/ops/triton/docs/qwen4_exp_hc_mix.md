@@ -80,8 +80,9 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
   ND before pointer access.
 - When Dynamo traces an eligible model, `try_hc_combine_mix` emits
   `vllm::qwen4_exp_ascend_hc_combine_mix`, which checks concrete runtime row
-  counts and layouts and falls back to `combine_final` plus `TextGatedResidual`
-  for smaller or partially padded batches.
+  counts and layouts, dispatches eligible `1..32`-row batches to
+  [HC Decode Mix](qwen4_exp_hc_decode.md), and falls back to `combine_final`
+  plus `TextGatedResidual` for other smaller or partially padded batches.
 
 ## On-Chip Reuse and Memory Traffic
 
@@ -93,8 +94,8 @@ mixed = bf16(sum_c(n[c] * scaled_gate[c]))
    independently and then computes the inverse RMS values. This preserves
    the original one-dimensional reduction order for each stream.
 2. **Down projection, SiLU and injection.** Each on-chip input tile `[BLOCK_M, BLOCK_K]`
-   feeds both the low-rank and gate projections. The four-stream recompute
-   path fills the 16-row gate tile by repeating the four live weight rows.
+   feeds both the low-rank and gate projections. Four-stream mixers fill the
+   16-row gate tile by repeating the four live weight rows.
    Other configurations mask the padded rows. Only live injection columns
    are written to the output.
 3. **Up projection and on-chip gated mixing.** Each program computes a `[BLOCK_M, BLOCK_N]`

@@ -101,7 +101,6 @@ class AscendTextGatedResidual(GatedResidual):
     """Preserve the upstream checkpoint and prepare both Ascend weight layouts."""
 
     _textgr_gamma: torch.Tensor | None
-    _textgr_up: torch.Tensor | None
     _textgr_nz_down: torch.Tensor | None
     _textgr_nz_up: torch.Tensor | None
 
@@ -131,9 +130,8 @@ class AscendTextGatedResidual(GatedResidual):
             down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
             down.skip_weight_nz_conversion = True
             self.input_mix_weight_up.skip_weight_nz_conversion = True
-        # Weight views and derived layouts must not be backed up as buffers
-        # during level-2 sleep; prepare_textgr_weights refreshes them on reload.
-        self._textgr_up = None
+        # Derived layouts must not be backed up as buffers during level-2 sleep;
+        # prepare_textgr_nz_weights refreshes them in place on reload.
         self._textgr_nz_down = None
         self._textgr_nz_up = None
 
@@ -161,9 +159,6 @@ class AscendTextGatedResidual(GatedResidual):
 
         gamma = self.hc_norm.weight.detach().to(dtype=torch.float32, copy=True).contiguous()
         refill_derived(self, "_textgr_gamma", gamma)
-        # Keep the up view for NZ preparation. The CANN and prefill paths
-        # read live parameters so they never retain stale down/gate slices.
-        self._textgr_up = self.input_mix_weight_up.weight.detach().contiguous()
 
     def _merged_textgr_down(self) -> torch.Tensor:
         down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
@@ -171,10 +166,11 @@ class AscendTextGatedResidual(GatedResidual):
 
     def prepare_textgr_nz_weights(self) -> bool:
         """Build the BF16 NZ weight pair used by small decode graphs."""
-        if not self._textgr_enabled or self._textgr_up is None:
+        if not self._textgr_enabled or self._textgr_gamma is None:
             self._textgr_nz_down = self._textgr_nz_up = None
             return False
-        down, up = self._merged_textgr_down().detach(), self._textgr_up
+        down = self._merged_textgr_down().detach()
+        up = self.input_mix_weight_up.weight.detach()
         if (
             any(
                 weight.dtype != torch.bfloat16
@@ -191,7 +187,7 @@ class AscendTextGatedResidual(GatedResidual):
 
         try:
             nz_down = torch_npu.npu_format_cast(down.contiguous(), ACL_FORMAT_FRACTAL_NZ)
-            nz_up = torch_npu.npu_format_cast(up, ACL_FORMAT_FRACTAL_NZ)
+            nz_up = torch_npu.npu_format_cast(up.contiguous(), ACL_FORMAT_FRACTAL_NZ)
         except RuntimeError as exc:
             logger.warning_once("TextGR NZ weight preparation failed, retaining the stock path: %s", exc)
             self._textgr_nz_down = self._textgr_nz_up = None
@@ -241,7 +237,8 @@ class AscendTextGatedResidual(GatedResidual):
             if down is None or up is None:
                 return self.mix(hidden_states)
         else:
-            down, up = self._merged_textgr_down().detach(), self._textgr_up
+            down = self._merged_textgr_down().detach()
+            up = self.input_mix_weight_up.weight.detach().contiguous()
         if normalized is None:
             norm_fn = (
                 _grouped_gemma_rmsnorm

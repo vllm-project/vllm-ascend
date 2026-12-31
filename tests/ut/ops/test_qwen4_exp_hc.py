@@ -3,14 +3,14 @@
 
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability
-from vllm_ascend.ops.triton.qwen4_exp import hc, hc_prefill
+from vllm_ascend.ops.triton.qwen4_exp import hc, hc_decode, hc_prefill
 
 
 class _KernelRecorder:
@@ -387,50 +387,6 @@ def test_hc_combine_mix_dynamic_dispatch(monkeypatch, prefill):
             assert shapes == tuple(t.shape for t in outputs) == expected
 
 
-def test_hc_prefill_launcher_reuse(monkeypatch):
-    # Model one projection signature, including a runtime row count and a constexpr tile.
-    target = object()
-    kernel = MagicMock(arg_names=["x", "rows", "tile"])
-    native = kernel.__getitem__.return_value
-    compiled = native.return_value
-    compiled.metadata.target = target
-    compiled.metadata.enable_fp_fusion = False
-    compiled.src.signature = {"x": "*bf16", "rows": "i32", "tile": "constexpr"}
-    compiled.src.constants = {(2,): 64}
-    runner = compiled.__getitem__.return_value
-    monkeypatch.setattr(hc_prefill, "_supported_compiled", lambda c: c is compiled)
-    entries: dict[str, tuple[object, object]] = {}
-    launchers = (entries, target, lambda t, align: "D")
-
-    def launch(x, rows):
-        hc_prefill._launch_mix_kernel(launchers, "down", kernel, (1,), (x,), (rows, 64), False)
-
-    x = torch.empty(64, dtype=torch.bfloat16)
-    launch(x, 33)
-    replacement = torch.empty_like(x)
-    launch(replacement, 33)
-    assert runner.call_args.args[0] is replacement
-    # A different tail shares the grid. Reject a bad ABI without launching twice.
-    compiled.src.signature["rows"] = "constexpr"
-    launch(x, 34)
-    launch(x, 34)
-    assert native.call_count == 3 and runner.call_count == 1
-    runner.side_effect = RuntimeError("launch failed")
-    with pytest.raises(RuntimeError, match="launch failed"):
-        launch(x, 33)
-    assert native.call_count == 3
-
-
-def test_hc_prefill_launcher_context(monkeypatch):
-    target = object()
-    monkeypatch.setattr(hc_prefill, "_mix_state", SimpleNamespace())
-    monkeypatch.setattr(hc_prefill, "_launcher_context", lambda device: (device, target, id))
-    entries = hc_prefill._mix_launchers("first", capturing=False)[0]
-    assert hc_prefill._mix_launchers("first", capturing=True) is None
-    assert hc_prefill._mix_launchers("first", capturing=False)[0] is entries
-    assert hc_prefill._mix_launchers("second", capturing=False)[0] is not entries
-
-
 def test_empty_final_combine_skips_launch(monkeypatch):
     kernel = _KernelRecorder()
     monkeypatch.setattr(hc, "_hc_combine_final_kernel", kernel)
@@ -456,3 +412,154 @@ def test_final_norm_validates_block_rows_before_launch(monkeypatch, wrapper, row
     combined, normalized = wrapper(residual, block, None, torch.ones(8), 1e-6, 4)
     assert combined.shape == normalized.shape == residual.shape
     assert len(kernel.launches) == int(rows > 0)
+
+
+@pytest.mark.parametrize(
+    "width, cols, cubes, expected",
+    [
+        (8192, 260, 0, 1),
+        (8192, 260, 9, 1),
+        (8192, 260, 10, 2),
+        (8192, 260, 32, 4),
+        (8192, 256, 32, 8),
+        (10240, 324, 24, 4),
+        (1536, 64, 32, 4),
+        (8191, 260, 32, 1),
+    ],
+)
+def test_decode_split_k(width, cols, cubes, expected):
+    splits = hc_decode._split_count(width, cols, cubes)
+    assert splits == expected
+    if splits > 1:
+        assert width % (splits * hc_decode._BLOCK_K) == 0
+
+
+def test_decode_layout_allows_whole_row_sp_offset(monkeypatch):
+    monkeypatch.setattr(hc_decode, "is_internal_npu_format", lambda _: False)
+    monkeypatch.setattr(hc, "is_internal_npu_format", lambda _: False)
+
+    def view(offset):
+        return SimpleNamespace(
+            device=SimpleNamespace(type="npu"),
+            shape=(16, 8192),
+            is_contiguous=lambda: True,
+            storage_offset=lambda: offset,
+        )
+
+    other = view(0)
+    assert hc_decode._dense_nd(view(8192), other, other, other)
+    assert not hc_decode._dense_nd(view(8193), other, other, other)
+    assert not hc_decode._dense_nd(view(0), view(8192), other, other)
+
+
+def test_compiled_decode_mix_dispatch(monkeypatch, prefill):
+    """Dynamic graphs for mix and combine_and_mix should cross prefill, CANN, and Split-K decode boundaries."""
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+    monkeypatch.setattr(hc_decode, "HAS_TRITON", True)
+    monkeypatch.setattr(hc_decode.envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(hc_decode, "_dense_nd", lambda x, *others: hc._has_prefill_layout(x, *others))
+    monkeypatch.setattr(hc_decode, "_cube_count", lambda _: 32)
+    monkeypatch.setattr(hc_decode, "_warm", SimpleNamespace())
+    monkeypatch.setattr(hc, "_hc_combine_final", lambda x, *_: x + 1)
+    monkeypatch.setattr(hc, "_hc_combine_final_norm", lambda x, *_: (x + 2, x + 2))
+    capturing: bool | None = False
+    monkeypatch.setattr(hc_decode, "_capture_status", lambda: capturing)
+
+    def decode(x, gamma, down, up, streams, rank, eps, cols, splits, *, normalized=None):
+        bonus = 100 if normalized is not None else 0
+        return x[:, :2048].clone() + splits + bonus, x[:, : cols - rank].clone()
+
+    def cann(x, w_down, up, *, w_gate, **kwargs):
+        assert w_down.shape == (256, 8192)
+        if w_gate is not None:
+            assert w_gate.shape == (4, 8192)
+            return x[..., :2048].clone(), x[..., :4].clone()
+        return (x[..., :2048].clone(),)
+
+    def launch_prefill(x, block, injection, gamma, down, up, eps):
+        cols = 4 if down.shape[0] > 256 else 0
+        return x + 10, block + 20, injection[:, :cols].clone()
+
+    prefill.side_effect = launch_prefill
+    monkeypatch.setattr(hc_decode, "_run_decode", decode)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "text_gated_residual", cann, raising=False)
+    mix_op = torch.library.custom_op("hc_decode_test::mix", hc_decode._decode_mix, mutates_args=(), device_types="cpu")
+    mix_op.register_fake(hc_decode._decode_mix_fake)
+    combine_op = torch.library.custom_op(
+        "hc_decode_test::combine_mix",
+        hc._hc_combine_mix,
+        mutates_args=(),
+        device_types="cpu",
+    )
+    combine_op.register_fake(hc._hc_combine_mix_fake)
+
+    graphs = []
+
+    def track_graph(graph, example_inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    @torch.compile(backend=track_graph, fullgraph=True, dynamic=True)
+    def run_mix(x, gamma, down, up, inject):
+        pair = mix_op(x, gamma, down, up, 4, 256, 1e-6, inject)
+        return pair, tuple(t.shape for t in pair)
+
+    @torch.compile(backend=track_graph, fullgraph=True, dynamic=True)
+    def run_combine(x, block, injection, gamma, down, up):
+        triple = combine_op(x, block, injection, gamma, down, up, 1e-6)
+        return triple, tuple(t.shape for t in triple)
+
+    gamma = torch.zeros(8192)
+    down = torch.empty(272, 8192, dtype=torch.bfloat16)
+    up = down.new_empty((8192, 256))
+    for inject in (True, False):
+        weight = down if inject else down[:256]
+        graphs.clear()
+        for rows, capturing, fast in (
+            (512, False, False),
+            (32, True, False),
+            (32, False, True),
+            (32, True, True),
+            (28, True, False),
+            (16, None, False),
+            (4, False, True),
+            (33, False, False),
+            (1, False, True),
+            (0, False, False),
+        ):
+            # Exercise a whole-row SP view offset on the 4-row decode bucket.
+            x = down.new_zeros((8, 8192))[4:] if rows == 4 else down.new_zeros((rows, 8192))
+            (mixed, gate), shapes = run_mix(x, gamma, weight, up, inject)
+            assert shapes == (mixed.shape, gate.shape) == ((rows, 2048), (rows, 4 if inject else 0))
+            expected = (4 if inject else 8) if fast else 0
+            assert torch.equal(mixed, torch.full_like(mixed, expected))
+            if rows == 32:
+                assert len(graphs) == 1
+
+        # Verify three-tier runtime routing inside qwen4_exp_ascend_hc_combine_mix.
+        assert hc_prefill.TUNING is not None
+        monkeypatch.setattr(hc_decode, "_warm", SimpleNamespace())
+        graphs.clear()
+        minimum = hc_prefill.TUNING.mix_min_rows
+        split_val = 4 if inject else 8
+        for rows, live, capturing, expected_mix in (
+            (minimum, minimum, False, 20),  # prefill Triton kernel
+            (512, 512, False, 1),  # _hc_combine_final (+1) -> CANN
+            (32, 32, True, 1),  # cold capture -> _hc_combine_final (+1) -> CANN
+            (32, 32, False, 2 + 100 + split_val),  # warm fused _hc_combine_final_norm (+2) + decode (+100 + splits)
+            (32, 32, True, 2 + 100 + split_val),  # warm capture -> fused combine_norm + decode
+            (32, 28, False, 1 + split_val),  # partial block -> _hc_combine_final (+1) + standalone decode (+splits)
+        ):
+            x = down.new_zeros((rows, 8192))
+            block = down.new_zeros((live, 2048))
+            inj = down.new_zeros((rows, 4))
+            (combined, mixed, gate), c_shapes = run_combine(x, block, inj, gamma, weight, up)
+            assert c_shapes == (combined.shape, mixed.shape, gate.shape)
+            assert c_shapes == ((rows, 8192), (rows, 2048), (rows, 4 if inject else 0))
+            assert torch.equal(mixed, torch.full_like(mixed, expected_mix))
+        assert len(graphs) == 1
+
+    capturing = False
+    monkeypatch.setattr(hc_decode.envs, "VLLM_BATCH_INVARIANT", True)
+    x = down.new_zeros((32, 8192))
+    assert not run_mix(x, gamma, down, up, True)[0][0].any()

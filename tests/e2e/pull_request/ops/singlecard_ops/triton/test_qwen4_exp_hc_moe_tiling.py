@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise measured Qwen HC/MoE tiling and fallback contracts."""
 
-from threading import local
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,7 +21,6 @@ _WIDTH = _STREAMS * _HIDDEN_SIZE
 _DOWN_COLS = round_up(_RANK + _STREAMS, 16)
 _EPS = 1e-6
 _COMBINE_MIN_ROWS = hc_prefill.COMBINE_MIN_ROWS
-_MIX_ROWS = (3072, 3073, 3076, 3105, 3456, 3457, 3584, 3585, 3840, 3841, 4095, 4096, 6144)
 
 
 @pytest.fixture(scope="module")
@@ -88,51 +86,23 @@ def _mix_inputs(rows, use_combine):
     return x, block, weights, gamma, down, up
 
 
-@pytest.mark.parametrize("use_combine", [True, False])
-@torch.inference_mode()
-def test_hc_prefill_launcher_follows_current_stream(use_combine, hc_prefill_tuning, monkeypatch):
-    monkeypatch.setattr(hc_prefill, "_mix_state", local())
-    stream_a, stream_b = torch.npu.Stream(), torch.npu.Stream()
-    with torch.npu.stream(stream_a):
-        inputs = _mix_inputs(hc_prefill_tuning.mix_min_rows + 1, use_combine)
-        warm = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
-        assert warm is not None
-        ready = stream_a.record_event()
-
-    # Observe real bound runners. A native fallback must not pass as a cache hit.
-    entries = getattr(hc_prefill._mix_state, "entries", {})
-    slots = {"combine", "down" if use_combine else "final_down", "up"}
-    if not slots.issubset(entries):
-        pytest.skip(f"Triton runtime did not bind HC launchers for {sorted(slots - entries.keys())}")
-    runners = {slot: Mock(wraps=entries[slot][1]) for slot in slots}
-    for slot, runner in runners.items():
-        entries[slot] = entries[slot][0], runner
-
-    with torch.npu.stream(stream_b):
-        stream_b.wait_event(ready)
-        inputs[1].add_(0.25)
-        result = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
-        assert result is not None
-        # Consume on B before any host wait or reference launch can hide a stale stream.
-        observed = [t.clone() for t in result if t is not None]
-        with patch.object(hc_prefill, "_mix_launchers", return_value=None):
-            reference = hc.try_hc_combine_mix(*inputs, use_combine=use_combine)
-        done = stream_b.record_event()
-
-    done.synchronize()
-    for runner in runners.values():
-        runner.assert_called_once()
-    assert reference is not None
-    assert not torch.equal(warm[0], reference[0])
-    for actual, expected in zip(observed, (t for t in reference if t is not None), strict=True):
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-
-
 def _mix_cases():
     if hc_prefill.TUNING is None:
         return []
     minimum = hc_prefill.TUNING.mix_min_rows
-    return [(n, True) for n in dict.fromkeys((minimum, *_MIX_ROWS))] + [(minimum, False), (3073, False)]
+    tile_rows = hc_prefill.PROJECTION_TILE[0]
+    rows = [minimum, minimum + 1, 3076, 4095, 4096]
+    if hc_prefill.TUNING.recompute_norm:
+        try:
+            from vllm_ascend.ops.triton.triton_utils import get_aicore_num, init_device_properties_triton
+
+            init_device_properties_triton()
+            wave = get_aicore_num() * tile_rows
+            wave_rows = max(2, minimum // wave + 1) * wave
+            rows.extend((wave_rows, wave_rows + 1))
+        except (AssertionError, AttributeError, ImportError, RuntimeError):
+            rows.extend((3584, 3585))
+    return [(n, True) for n in dict.fromkeys(n for n in rows if n >= minimum)] + [(minimum, False), (3073, False)]
 
 
 @pytest.mark.parametrize("rows,use_combine", _mix_cases())

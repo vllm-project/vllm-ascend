@@ -166,7 +166,8 @@ def test_textgr_nz_reload_preserves_addresses_without_buffer_backups(monkeypatch
     module = AscendTextGatedResidual.__new__(AscendTextGatedResidual)
     torch.nn.Module.__init__(module)
     module._textgr_enabled = True
-    monkeypatch.setattr(module, "_textgr_up", up, raising=False)
+    module._textgr_gamma = torch.ones(16)
+    module.input_mix_weight_up = SimpleNamespace(weight=up)
     module._textgr_nz_down = module._textgr_nz_up = None
     monkeypatch.setattr(module, "_merged_textgr_down", lambda: down)
 
