@@ -100,7 +100,7 @@ templates:
       - "--additional-config"
       - '{"enable_cpu_binding": true,"enable_fused_mc2":0,"enable_flashcomm1":true,"multistream_overlap_shared_expert":true,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
       - "--kv-transfer-config"
-      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"${PORT}0","engine_id":"4","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
+      - '{"kv_connector":"MooncakeConnectorV2","kv_buffer_device":"npu","kv_role":"kv_producer","kv_port":"3${DP_RANK}000","engine_id":"4","kv_connector_extra_config":{"use_ascend_direct":true,"prefill":{"dp_size":1,"tp_size":1},"decode":{"dp_size":2,"tp_size":1}}}'
 
   # Decode group on node 1: two workers, DP size 2.
   - node_index: 1
