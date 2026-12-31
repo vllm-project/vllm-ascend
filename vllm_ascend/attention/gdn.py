@@ -797,7 +797,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if use_scatter:
                 assert metadata is not None
                 # TP sequence shards can require additional padding beyond the PCP extent.
-                scattered_core_attn_out = input_tensor.new_empty((metadata.pcp_scatter_idx.numel(), *head_shape), dtype=input_dtype)
+                scattered_core_attn_out = input_tensor.new_empty(
+                    (metadata.pcp_scatter_idx.numel(), *head_shape), dtype=input_dtype
+                )
                 torch.ops.vllm.qwen_gdn_packed_attention_core_norm_scatter_with_output(
                     packed_qkvz,
                     packed_ba,

@@ -223,6 +223,76 @@ def test_actual_gdn_forward_dispatch(monkeypatch, launch, tokens, replicated):
     assert torch.equal(x, original_x) and torch.equal(ba, original_ba)
 
 
+@pytest.mark.parametrize("layout", ["packed", "separate", "unpacked"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_prepared_gdn_forward_keeps_activation_dtype(monkeypatch, layout, dtype):
+    """Quantized HC activations must not allocate INT8 attention output buffers."""
+    source = (ROOT / "vllm_ascend/attention/gdn.py").read_text()
+    tree = ast.parse(source)
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendGatedDeltaNetAttention")
+    forward = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
+    project_packed = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_project_packed_qkvz_ba"
+    )
+    tokens, heads, dim = 2, 1, 2
+    prepared = PreparedLinearInput(torch.ones(tokens, 4, dtype=torch.int8), torch.ones(tokens), dtype)
+    qkv = torch.ones(tokens, 6, dtype=dtype)
+    z = torch.ones(tokens, heads * dim, dtype=dtype)
+    ba = torch.ones(tokens, heads * 2, dtype=dtype)
+    calls = []
+
+    def projection(value):
+        def run(h):
+            assert h is prepared
+            calls.append(h)
+            return value, None
+
+        return run
+
+    def packed_core(qkvz, ba, out, prefix, flag, packed_pcp):
+        assert (prefix, flag, packed_pcp) == ("test", False, False)
+        assert out.dtype == dtype and out.shape == (tokens, heads, dim)
+        out.fill_(3)
+
+    def core(qkv, b, a, z, out, prefix, flag):
+        assert (prefix, flag) == ("test", False)
+        assert out.dtype == dtype and out.shape == (tokens, heads, dim)
+        out.fill_(3)
+
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_packed_attention_core_norm_with_output", packed_core, raising=False)
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core_norm_with_output", core, raising=False)
+    scope = {
+        "torch": torch,
+        "nn": torch.nn,
+        "PreparedLinearInput": PreparedLinearInput,
+        "supports_gdn_prepare": lambda *args: False,
+    }
+    exec(compile(ast.Module(body=[project_packed, forward], type_ignores=[]), "gdn.py", "exec"), scope)
+    layer = SimpleNamespace(
+        out_proj=lambda x: (x, None),
+        in_proj_ba=projection(ba),
+        gqa_interleaved_layout=False,
+        use_packed_gdn=layout == "packed",
+        key_dim=2,
+        value_dim=2,
+        tp_size=1,
+        head_v_dim=dim,
+        num_v_heads=heads,
+        prefix="test",
+        _split_ba_for_tp=lambda ba: (ba[:, :1], ba[:, 1:]),
+    )
+    if layout == "separate":
+        layer.in_proj_qkv = projection(qkv)
+        layer.in_proj_z = projection(z)
+    else:
+        layer.in_proj_qkvz = projection(torch.cat((qkv, z), dim=-1))
+    got = scope["forward"](layer, prepared)
+    assert got.dtype == dtype
+    assert torch.equal(got, torch.full((tokens, heads * dim), 3, dtype=dtype))
+    assert len(calls) == (3 if layout == "separate" else 2)
+
+
 @pytest.mark.parametrize("width", [1023, 1024, 1025, 16385])
 def test_column_tail_and_wide_projection(launch, width):
     x, ba = inputs(tokens=2, width=width)
