@@ -13,9 +13,11 @@ from vllm.model_executor.model_loader.reload.direct import reloads_directly
 
 
 class WeightPreservationPolicy(Enum):
-    UNRESTRICTED = auto()
-    FULL_UPDATE_ONLY = auto()
-    ALL_OR_NONE = auto()
+    """Which parameters a weight reload may leave unchanged."""
+
+    ALLOW_ANY_SUBSET = auto()
+    FORBID_PRESERVATION = auto()
+    ALLOW_WHOLE_GROUP_ONLY = auto()
 
 
 @dataclass(frozen=True)
@@ -23,42 +25,56 @@ class WeightReloadGroup:
     """Parameters repacked together, declared by a scheme on its runtime layer."""
 
     names: tuple[str, ...]
-    direct: WeightPreservationPolicy = WeightPreservationPolicy.UNRESTRICTED
-    layerwise: WeightPreservationPolicy = WeightPreservationPolicy.UNRESTRICTED
+    direct: WeightPreservationPolicy = WeightPreservationPolicy.ALLOW_ANY_SUBSET
+    layerwise: WeightPreservationPolicy = WeightPreservationPolicy.ALLOW_ANY_SUBSET
 
     def validate(self, layer: nn.Module, prefix: str, patterns: Sequence[str], *, is_direct: bool) -> None:
         policy = self.direct if is_direct else self.layerwise
-        if not patterns or policy is WeightPreservationPolicy.UNRESTRICTED:
+        if not patterns or policy is WeightPreservationPolicy.ALLOW_ANY_SUBSET:
             return
 
-        names = self.names
-        if not is_direct and policy is WeightPreservationPolicy.ALL_OR_NONE:
+        whole_group_only = policy is WeightPreservationPolicy.ALLOW_WHOLE_GROUP_ONLY
+        parameter_names = self.names
+        if whole_group_only and not is_direct:
             # Even a bias update makes Layerwise copy the entire layer back.
-            names = tuple(name for name, _ in layer.named_parameters(recurse=False))
-        qualified = [f"{prefix}.{name}" if prefix else name for name in names]
-        kept = [name for name in qualified if any(fnmatchcase(name, pattern) for pattern in patterns)]
-        if not kept:
+            parameter_names = tuple(name for name, _ in layer.named_parameters(recurse=False))
+
+        preserved_names = []
+        for name in parameter_names:
+            full_name = f"{prefix}.{name}" if prefix else name
+            if any(fnmatchcase(full_name, pattern) for pattern in patterns):
+                preserved_names.append(full_name)
+
+        if not preserved_names:
             return
-        if policy is WeightPreservationPolicy.ALL_OR_NONE:
-            if len(kept) == len(qualified):
-                return
+
+        if policy is WeightPreservationPolicy.FORBID_PRESERVATION:
             raise RuntimeError(
-                f"Weight reload cannot partially preserve {prefix!r}. sleep_preserve_parameter_names matches {kept[0]}."
+                "Weight reload requires a full update, but "
+                f"sleep_preserve_parameter_names matches {preserved_names[0]}."
             )
-        raise RuntimeError(
-            f"Weight reload requires a full update, but sleep_preserve_parameter_names matches {kept[0]}."
-        )
+
+        if whole_group_only and len(preserved_names) != len(parameter_names):
+            raise RuntimeError(
+                f"Weight reload cannot partially preserve {prefix!r}. "
+                f"sleep_preserve_parameter_names matches {preserved_names[0]}."
+            )
 
 
 def validate_weight_preservation(model: nn.Module, config: VllmConfig, *, is_draft: bool = False) -> None:
     """Check all opted-in layers before any per-layer validator prepares storage."""
     # The target configuration owns the retention patterns for both models.
-    patterns = getattr(getattr(config, "model_config", None), "sleep_preserve_parameter_names", ())
+    model_config = getattr(config, "model_config", None)
+    patterns = getattr(model_config, "sleep_preserve_parameter_names", ())
     if not patterns:
         return
+
+    model_prefix = "draft" if is_draft else ""
     is_direct = reloads_directly(model)
+
     # Use registered names. Empty checkpoint parameters can share a null data pointer.
-    for prefix, layer in model.named_modules(prefix="draft" if is_draft else ""):
+    for layer_name, layer in model.named_modules(prefix=model_prefix):
         group = getattr(layer, "_weight_reload_group", None)
-        if isinstance(group, WeightReloadGroup):
-            group.validate(layer, prefix, patterns, is_direct=is_direct)
+        if not isinstance(group, WeightReloadGroup):
+            continue
+        group.validate(layer, layer_name, patterns, is_direct=is_direct)

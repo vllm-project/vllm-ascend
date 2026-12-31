@@ -400,8 +400,8 @@ class AscendW4A8MXFPDynamicFusedMoEMethod(AscendMoEScheme):
             # The sender skips preserved parameters, but repacking reads all four tensors.
             layer._weight_reload_group = WeightReloadGroup(
                 names=tuple(sources),
-                direct=WeightPreservationPolicy.FULL_UPDATE_ONLY,
-                layerwise=WeightPreservationPolicy.FULL_UPDATE_ONLY,
+                direct=WeightPreservationPolicy.FORBID_PRESERVATION,
+                layerwise=WeightPreservationPolicy.FORBID_PRESERVATION,
             )
         if reloading:
             for name, source in sources.items():

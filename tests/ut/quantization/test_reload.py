@@ -17,8 +17,8 @@ class TestWeightPreservation(unittest.TestCase):
         layer.weight_scale = torch.nn.Parameter(torch.ones(4))
         layer._weight_reload_group = WeightReloadGroup(
             ("weight", "weight_scale"),
-            direct=WeightPreservationPolicy.FULL_UPDATE_ONLY,
-            layerwise=WeightPreservationPolicy.ALL_OR_NONE,
+            direct=WeightPreservationPolicy.FORBID_PRESERVATION,
+            layerwise=WeightPreservationPolicy.ALLOW_WHOLE_GROUP_ONLY,
         )
         patterns = ["draft.*.weight_scale"]
         config = SimpleNamespace(model_config=SimpleNamespace(sleep_preserve_parameter_names=patterns))

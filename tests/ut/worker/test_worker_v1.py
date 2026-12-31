@@ -1740,7 +1740,7 @@ class TestNPUWorkerWeightUpdate(TestBase):
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.empty(0))
                 self._weight_reload_group = WeightReloadGroup(
-                    ("weight",), layerwise=WeightPreservationPolicy.FULL_UPDATE_ONLY
+                    ("weight",), layerwise=WeightPreservationPolicy.FORBID_PRESERVATION
                 )
 
             def validate_weight_reload(self):
