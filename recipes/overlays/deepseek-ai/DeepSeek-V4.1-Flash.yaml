@@ -1883,7 +1883,7 @@ presets:
     source:
       label: DeepSeek-V4.1-Flash v0.34.0rc §5.3.3 · A2 Memcache
       href: https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool
-      revision: 7f5b4a635ff1245b7dd617a7a9ba384637b8232c
+      revision: 7f5fda55d6132c8f57d707e49125e869ea51be29
     description: >-
       Prefill: 1 host, topo TP1 × DP4 × PCP2; Decode: 1 host, topo TP1 × DP8. 910B (8 NPUs per node, 64 GB
       each). Speculative decoding uses DSpark with 5 draft tokens. Memcache with DRAM or DRAM plus SSD.
@@ -2179,4 +2179,4 @@ guide_sections:
     - [950DT FP8 (1214) DP8 Memcache (§5.4.1)](https://github.com/vllm-project/vllm-ascend/blob/ee2000eb6311834dce7b1e0a68e8d3430d6fa918/docs/source/tutorials/models/DeepSeek-V4.1-Flash.md#L1856-L2265) uses HBM, DRAM and SSD. Each worker reserves 20 GiB of DRAM and 5 GiB for SSD I/O.
     - [950DT FP8 (1017) DP8 Memcache (§5.3.1)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#531-memcache-kv-cache-pool) starts one MetaService. Each worker contributes memory through its embedded LocalService. Once Meta is ready, start all worker groups.
     - [A3 Memcache (§5.3.2)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#532-memcache-kv-cache-pool) starts one capacity provider on each model host. Wait for both providers to log `Successfully initialized Memcache` before starting Prefill, then Decode. The engine clients contribute zero DRAM. For SSD reuse, check the provider's configuration on each host.
-    - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. W4A8 (1017 and 1214) uses Prefill (DP2/PCP4) and Decode (DP8) on two hosts.
+    - [A2 Memcache (§5.3.3)](https://docs.vllm.ai/projects/ascend/en/v0.34.0rc/tutorials/models/DeepSeek-V4.1-Flash.html#533-memcache-kv-cache-pool) starts one MetaService on Prefill. W4A8 (1017 and 1214) uses Prefill (DP4/PCP2/TP1) and Decode (DP8/TP1) on two hosts.
