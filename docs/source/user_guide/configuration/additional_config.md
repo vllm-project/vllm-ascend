@@ -631,38 +631,3 @@ Omit the entire `tree_spec_config` key to disable MegaTree.
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
 and top_k disabled. Logit processors and output logprobs are unsupported.
-
-### DeepSeek V4.1 with DSpark
-
-For an Ascend 950 deployment of DeepSeek V4.1 on Model Runner V2, merge
-these settings into the existing server options. Keep the model's other
-additional configuration keys. Use greedy requests with temperature zero.
-
-```bash
---tensor-parallel-size 1 \
---no-enable-prefix-caching \
---no-swa-bounded-replay \
---speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
---additional-config '{"tree_spec_config":{"budget":15,"topk":8}}' \
---compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-```
-
-Use the same settings with `--enforce-eager` in place of the compilation
-option for an eager baseline. The draft predicts five positions. Each
-parent contributes up to eight candidates. The target verifies a root and up
-to 15 non-root nodes per request. Choose a budget between the draft depth
-and the smaller of 63 and depth times `topk`. Omit `tree_spec_config` to
-use ordinary DSpark.
-
-This path requires the native packed DSA backend, 64 query heads, and
-TP, PP, PCP and DCP sizes of one. The target and draft use their existing
-FULL decode graphs. Mixed prompt and decode batches and truncated trees run
-eagerly on the target. The sampler returns a single accepted path. Only that
-path updates packed KV and the C2 ring before the next draft. The commit
-and hidden-state gather run outside graph replay.
-
-To check a deployment, compare generated token IDs for identical greedy
-requests in ordinary DSpark, tree eager and tree FULL decode. Include a batch
-that shrinks between steps and a prompt that ends in a partial chunk.
-Confirm target and draft graph replay in a device trace before interpreting
-performance results.
