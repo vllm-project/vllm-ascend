@@ -1,0 +1,8 @@
+pr: 27305
+entries:
+  - category: bugfix
+    text: >-
+      Extended AllGather MoE LoRA slot gathering and non-EP padding masking to
+      cover Prefill Context Parallelism (`pcp_size > 1`), preventing dropped
+      remote adapter slots and clamped trailing padding slots in AllGather
+      routing.

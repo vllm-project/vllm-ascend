@@ -469,6 +469,89 @@ class TestPrepareAndFinalize(unittest.TestCase):
                 self.assertEqual(mock_pcp_group.all_gather.call_count, 3 if pcp_size > 1 else 0)
                 self.assertEqual(mock_pcp_group.reduce_scatter.call_count, 1 if pcp_size > 1 else 0)
 
+    @patch.object(pf, "get_pcp_group")
+    @patch.object(pf, "_EXTRA_CTX")
+    def test_allgather_prepare_lora_indices(self, context, get_pcp_group):
+        self.moe_config.is_sequence_parallel = False
+        self.moe_config.dp_group.all_gather.side_effect = lambda x, dim: torch.cat([x, torch.full_like(x, 2)], dim)
+        get_pcp_group.return_value.all_gather.side_effect = lambda x, dim: torch.cat([x, torch.full_like(x, 3)], dim)
+        context.max_tokens_across_dp = 3
+        cases: tuple[tuple[str, bool, int, int, int, int, list[int], list[int] | None], ...] = (
+            ("none", False, 1, 1, 0, 2, [0], None),
+            ("dp_ep_idle", True, 2, 1, 0, 0, [], [-1, -1, -1, 2, 2, 2]),
+            ("pcp_non_ep_truncate", False, 1, 2, 3, 2, [0, 1, 9], [0, 1, -1, 3, 3, 3]),
+            ("pcp_ep_pad", True, 1, 2, 3, 1, [0], [0, -1, -1, 3, 3, 3]),
+            ("dp_pcp_ep", True, 2, 2, 7, 2, [0], [0, -1, -1, 2, 2, 2, -1] + [3] * 7),
+        )
+        for name, use_ep, dp_size, pcp_size, max_pcp, local_tokens, local_slots, expected in cases:
+            with self.subTest(name=name):
+                self.moe_config.dp_size = dp_size
+                self.moe_config.pcp_size = pcp_size
+                context.max_tokens_across_pcp = max_pcp
+                layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+                lora = SimpleNamespace(
+                    use_ep=use_ep,
+                    punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor(local_slots, dtype=torch.long)),
+                    gathered_lora_indices=torch.tensor([9]),
+                )
+                layer.set_lora_context(lora)
+                prepared = layer.prepare(torch.randn(local_tokens, 4), torch.randn(local_tokens, 2))
+                if expected is None:
+                    self.assertIsNone(lora.gathered_lora_indices)
+                else:
+                    self.assertEqual(lora.gathered_lora_indices.tolist(), expected)
+                    self.assertEqual(prepared.hidden_states.shape[0], len(expected))
+
+    @patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2)
+    @patch.object(pf, "get_tensor_model_parallel_rank")
+    def test_allgather_prepare_sp_lora_indices(self, mock_tp_rank, mock_tp_size):
+        hidden_states = torch.randn(3, 4)
+        router_logits = torch.randn(3, 2)
+        self.moe_config.is_sequence_parallel = True
+        cases = (("pcp", 1, 2, False), ("dp_ep", 2, 1, True))
+        for name, dp_size, pcp_size, use_ep in cases:
+            for tp_rank, expected in ((0, [0, 1, 2]), (1, [3, -1, -1])):
+                with self.subTest(name=name, tp_rank=tp_rank):
+                    self.moe_config.dp_size = dp_size
+                    self.moe_config.pcp_size = pcp_size
+                    mock_tp_rank.return_value = tp_rank
+                    context = SimpleNamespace(
+                        use_ep=use_ep,
+                        punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, 1, 2, 3])),
+                        gathered_lora_indices=torch.tensor([9]),
+                    )
+                    layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+                    layer.set_lora_context(context)
+                    with patch(
+                        "torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=lambda value: value
+                    ) as gather:
+                        layer.prepare(hidden_states, router_logits)
+
+                    self.assertEqual(gather.call_count, 3)
+                    slots = gather.call_args_list[2].args[0]
+                    torch.testing.assert_close(slots, torch.tensor(expected))
+                    torch.testing.assert_close(context.gathered_lora_indices, slots)
+
+    @patch.object(pf, "get_tensor_model_parallel_world_size", return_value=2)
+    @patch.object(pf, "get_tensor_model_parallel_rank", return_value=0)
+    def test_allgather_prepare_sp_lora_indices_clears_non_distributed_context(self, mock_tp_rank, mock_tp_size):
+        self.moe_config.is_sequence_parallel = True
+        self.moe_config.dp_size = 1
+        self.moe_config.pcp_size = 1
+        context = SimpleNamespace(
+            use_ep=False,
+            punica_wrapper=SimpleNamespace(token_lora_indices=torch.tensor([0, 1, 2, 3])),
+            gathered_lora_indices=torch.tensor([9]),
+        )
+        layer = PrepareAndFinalizeWithAllGather(self.moe_config)
+        layer.set_lora_context(context)
+
+        with patch("torch.ops.vllm.maybe_all_gather_and_maybe_unpad", side_effect=lambda value: value) as gather:
+            layer.prepare(torch.randn(3, 4), torch.randn(3, 2))
+
+        self.assertIsNone(context.gathered_lora_indices)
+        self.assertEqual(gather.call_count, 2)
+
 
 @pytest.mark.parametrize("local_rows,stride", [(4, 4), (2, 4), (0, 4)])
 def test_flat_ep_uses_single_ep_collective(monkeypatch, local_rows, stride):
