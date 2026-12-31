@@ -58,6 +58,7 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fusion.quant_activation import as_quantized_activation
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -180,11 +181,10 @@ from vllm_ascend.worker.v2.pp_transport import (
 
 _FP8_E4M3_MAX = 448.0
 _MAX_FUSED_QKNORM_ROPE_CACHE_INSERT_TOKENS = 262144
-# Prefill batches fuse the O-projection MM + ReduceScatter only inside this
-# token-count range; other batches stay on the plain MM + ReduceScatter path.
+# Minimum prefill rows for O-projection MM + ReduceScatter fusion.
 _MMRS_MIN_TOKENS = 256
-_MMRS_MAX_TOKENS = 16384
-_A3_PREFILL_MAX_TOKENS = 32768
+_MMRS_MAX_TOKENS = None
+_A3_AGMM_MAX_TOKENS = 32768
 _BF16_AGMM_MIN_LOCAL_TOKENS = 1024
 # Padded rows per rank before AllGather. A3 TP4 NZ prefill measurements
 # showed 4.16% lower projection latency at 512 rows and 22.16% at 1024.
@@ -479,7 +479,6 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             vllm_config, prefix, self.head_dim, self.kv_cache_torch_dtype, sparse_cfg["sparse_block_size"]
         )
         capacity = 0 if self.main_kv_cache_format == "native" else wire_capacity(vllm_config.kv_transfer_config)
-        self._wire_prefill = capacity > 0
         if self.main_kv_cache_format == "a8c4":
             if capacity:
                 from vllm_ascend.models.minimax_m3.fp8_wire import wire_shape
@@ -798,23 +797,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         mxfp4_scales = None
         if (
             self.indexer.impl.use_mxfp4
-            and (
-                (
-                    self._wire_prefill
-                    and main_meta.num_prefills > 0
-                    and getattr(self.impl, "use_union_attention", False)
-                    and qkv.shape[0] >= 4096
-                    and qkv.shape[0] == main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                    and self.num_idx_heads == 1
-                )
-                or (
-                    main_meta.num_prefills == 0
-                    and self.num_idx_heads == 4
-                    and torch.float8_e4m3fn == key_cache.dtype
-                    and main_meta.num_actual_tokens == index_meta.num_actual_tokens
-                )
-            )
-            and self.num_kv_heads == 1
+            and key_cache.dtype == torch.float8_e4m3fn
+            and self.num_idx_heads in (1, 2, 4)
+            and main_meta.num_actual_tokens == index_meta.num_actual_tokens
             and self.rotary_emb.rotary_dim == 64
             and index_cache.dtype == torch.uint8
             and index_cache.shape[1:] == (128, 64)
@@ -887,11 +872,8 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
         elif mxfp4_scales is not None:
             packed = index_query.view(-1, self.num_idx_heads, 64)
-            scales = mxfp4_scales[0]
-            if main_meta.num_prefills == 0:
-                actual = index_meta.num_actual_tokens
-                packed, scales = packed[:actual], scales[:actual]
-            packed_query = packed, scales
+            actual = index_meta.num_actual_tokens
+            packed_query = (packed[:actual], mxfp4_scales[0][:actual])
         with attention_transfer_window():
             topk_idx = self.indexer(index_query) if packed_query is None else self.indexer(index_query, packed_query)
             result = self.impl.forward(self, query, self.kv_cache, topk_idx, attn_output)
@@ -928,7 +910,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 and batch.num_prefills > 0
                 and batch.num_decodes == 0
                 and x.shape[0] >= _BF16_AGMM_MIN_LOCAL_TOKENS
-                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_PREFILL_MAX_TOKENS
+                and full_num_tokens == x.shape[0] * proj.tp_size <= _A3_AGMM_MAX_TOKENS
                 and proj.weight.dtype == torch.bfloat16
                 and torch_npu.get_npu_format(proj.weight) == ACL_FORMAT_FRACTAL_ND
             ):
@@ -1227,7 +1209,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             router_logits_dtype=self.gate.out_dtype,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
         )
@@ -1461,15 +1443,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # no external ReduceScatter is needed here. Without SP the
         # O-projection keeps its plain GEMM forward.
         if self.use_sequence_parallel:
-            max_tokens = _MMRS_MAX_TOKENS
-            if self.self_attn.o_proj.tp_size == 4 and get_ascend_device_type() == AscendDeviceType.A3:
-                # MMRS treats max_tokens as exclusive. Include the full 32K chunk.
-                max_tokens = _A3_PREFILL_MAX_TOKENS + 1
             self.self_attn.o_proj.custom_op = SequenceParallelMMReduceScatterOp(
                 self.self_attn.o_proj,
                 attention_layer_name=f"{prefix}.self_attn.attn",
                 min_tokens=_MMRS_MIN_TOKENS,
-                max_tokens=max_tokens,
+                max_tokens=_MMRS_MAX_TOKENS,
             )
 
         if self.is_layer_sparse:

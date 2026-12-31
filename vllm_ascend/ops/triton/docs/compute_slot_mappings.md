@@ -88,5 +88,5 @@ and tile boundaries, empty requests, and padding. It also checks the
 caller's preallocated `out` buffer and its padded tail.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_slot_mapping.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_compute_slot_mapping.py
 ```

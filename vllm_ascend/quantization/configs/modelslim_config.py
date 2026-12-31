@@ -207,13 +207,13 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     },
+    "bailing_moe_v3_vl": {"fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"]},
     "bailing_hybrid": {
         "gate_up_proj": [
             "gate_proj",
             "up_proj",
         ],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-        "o_proj": ["dense"],
     },
     # The step3.5 MTP draft (speculative.py sets model_type="step3p5_mtp")
     # reuses the same fused module layout as the verifier.
@@ -920,11 +920,13 @@ class AscendModelSlimConfig(QuantizationConfig):
                     parts = parts[: exp_idx + 1]
                     prefix = ".".join(parts)
 
-        if model_type in ["bailing_hybrid"]:
-            # Adapt to bailing_hybrid architecture: update layer names to MoE convention
+        self._update_packed_modules_mapping(model_type)
+        if model_type == "bailing_hybrid" and not self._mapper_applied:
+            # V2.5 has no name mapper. V3 already mapped attention to self_attn
+            # and uses separate o_proj (KDA) and dense (MLA) weights.
             prefix = prefix.replace("linear_attn", "attention")
             prefix = prefix.replace("self_attn", "attention")
-        self._update_packed_modules_mapping(model_type)
+            self.packed_modules_mapping["o_proj"] = ["dense"]
         runtime_prefix = prefix
         prefix = self.quant_prefix_mapper(model_type, prefix)
 
@@ -1201,12 +1203,15 @@ class AscendModelSlimConfig(QuantizationConfig):
             revision: Optional revision (branch, tag, or commit hash) for
                 remote repos.
         """
-        from vllm_ascend.quantization.utils import get_model_file
+        if not self.quant_description:
+            self._load_quant_description(model_name, revision)
+        text_config = getattr(hf_config, "text_config", hf_config)
+        get_mapper = getattr(type(text_config), "get_quant_config_mapper", None)
+        if get_mapper is not None and not self._mapper_applied:
+            self.apply_vllm_mapper(get_mapper(text_config))
 
-        # If quant_description is already populated (e.g. from from_config()),
-        # there is nothing to do.
-        if self.quant_description:
-            return
+    def _load_quant_description(self, model_name: str, revision: str | None) -> None:
+        from vllm_ascend.quantization.utils import get_model_file
 
         # Try to get the config file (local or remote)
         config_path = get_model_file(model_name, MODELSLIM_CONFIG_FILENAME, revision=revision)

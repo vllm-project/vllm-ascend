@@ -64,7 +64,7 @@ Final output dtypes are unchanged: quantized output is INT8 with FP32 scales, an
 
 ## Test Cases
 
-[`test_swiglu_quant.py`](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py) contains twenty-nine cases:
+[`test_swiglu_quant.py`](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_swiglu_quant.py) contains twenty-nine cases:
 
 - Quantized correctness: FP16 `[1, 4096]` and BF16 `[65, 14336]`, each with both group-list modes. The BF16 case includes zero-token experts and multiple token rows.
 - MoE-derived correctness: four BF16 inputs `[2, 256]`, `[384, 4096]`, `[198, 4096]`, and `[2, 2048]`, using INT64 expert counts in count mode. These preserve the SwiGLU input shapes from the former W8A8 AllGather tests, with deterministic valid routing counts and empty experts. They directly test this kernel rather than the dispatcher/GMM/combine pipeline.
@@ -79,5 +79,5 @@ The numerical reference computes SwiGLU in FP32. Quantized output is checked wit
 Targeted validation of the first sixteen cases, including the four restored caller combinations, passed on Ascend910B4-1 (A2) and Ascend950PR (A5), using Python 3.11.10, torch-npu 2.10.0.post7, and Triton Ascend 3.6.0. The thirteen column tiling cases were validated separately on Ascend910B3 (A2) with Python 3.12.13, torch-npu 2.10.0.post2, CANN 9.0.1, and triton-ascend 3.2.1, by running the operator module against the same reference outside the package. These results cover this test file; they do not establish full-model correctness or performance.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_swiglu_quant.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_swiglu_quant.py
 ```

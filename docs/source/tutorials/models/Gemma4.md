@@ -71,6 +71,8 @@ python -c "import vllm_ascend; print(vllm_ascend.__version__)"
 
 Expected result: the command prints the installed vLLM Ascend version without errors.
 
+> **Note**: On Atlas A2 and Atlas A3, Gemma4 512-dimensional full attention requires `flash_attn_npu` (`flash_attn_npu_3`) with an FP16/BF16 KV cache. Official A2/A3 Docker images bundle this package; when installing from source, ensure a matching `flash_attn_npu` wheel is installed as well.
+
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
 ### 5.1 Single-Node Online Deployment

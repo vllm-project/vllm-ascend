@@ -32,6 +32,8 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as tar
 
 from vllm_ascend._310p.worker.v2.spec_decode.mtp_speculator import AscendMTPSpeculator310
 from vllm_ascend.ascend_config import AscendConfig, EplbConfig, SparseKVOffloadConfig
+from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadata
+from vllm_ascend.attention.dsa_v1 import AscendDSAMetadata, AscendDSAReqMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLADecodeMetadata, AscendMLAMetadata
 from vllm_ascend.patch.worker import patch_dspark
 from vllm_ascend.platform import _fix_upstream_eplb_config
@@ -451,6 +453,56 @@ def test_pcp_draft_mla_query_lengths_match_real_decode_rows(num_tokens, query_en
         assert draft is target
 
 
+@pytest.mark.parametrize(
+    "case,pcp,mode,live_reqs,expected",
+    [
+        ("padded", False, CUDAGraphMode.NONE, 1, [0, 4, 4, 4, 4]),
+        ("pcp_padded", True, CUDAGraphMode.PIECEWISE, 2, [0, 4, 8, 8, 8]),
+        ("full", False, CUDAGraphMode.FULL, 1, None),
+        ("mixed", False, CUDAGraphMode.NONE, 4, None),
+        ("global_prefill", True, CUDAGraphMode.NONE, 1, None),
+        ("unpadded", True, CUDAGraphMode.NONE, 4, None),
+        ("empty", True, CUDAGraphMode.NONE, 0, None),
+    ],
+)
+def test_draft_prefill_only_trims_padded_dsa_decode(case, pcp, mode, live_reqs, expected):
+    speculator = object.__new__(AscendMTPSpeculator)
+    speculator.draft_attn_layer_names = {"mtp"}
+    speculator.can_reuse_target_attn_metadata = True
+    # Two decode and two prefill requests, with no padding.
+    boundaries = [0, 2, 4, 10, 16] if case == "mixed" else [0, 4, 8, 12, 16]
+    rows = boundaries[live_reqs]
+    req = AscendDSAReqMetadata(
+        block_table=torch.zeros(4, 1, dtype=torch.int32),
+        seq_lens=torch.tensor([100] * live_reqs + [0] * (4 - live_reqs), dtype=torch.int32),
+        slot_mapping=None,
+        storage_block_size=128,
+        query_start_loc=torch.tensor(boundaries, dtype=torch.int32),
+        num_actual_reqs=live_reqs,
+        sas_metadata=torch.empty(1),
+    )
+    num_decodes, decode_tokens, num_prefills = (2, 4, 2) if case == "mixed" else (4, rows, 0)
+    meta = AscendDSAMetadata(rows, num_decodes, decode_tokens, num_prefills, req_metadata=req)
+    if pcp:
+        meta = AscendDSAPCPMetadata.from_local_metadata(meta, 16, torch.arange(16), meta, case == "global_prefill")
+
+    target = {"mtp": meta, "target_only": meta}
+    draft_metadata, _ = speculator._build_drafter_attn_metadata(object(), target, {}, mode)
+    if mode == CUDAGraphMode.FULL:
+        draft_metadata = speculator.draft_graph_replay_metadata
+    assert set(draft_metadata) == {"mtp"}
+    draft = draft_metadata["mtp"]
+    assert target["mtp"] is meta and meta.req_metadata is req
+    assert req.query_start_loc.tolist() == boundaries
+    if expected is None:
+        assert draft is meta
+        return
+    assert draft is not meta and draft.req_metadata is not req
+    assert draft.req_metadata.query_start_loc.tolist() == expected
+    for field in ("sas_metadata", "seq_lens", "block_table"):
+        assert getattr(draft.req_metadata, field) is getattr(req, field)
+
+
 def test_pcp_draft_metadata_preserves_other_attention_paths():
     prefill_only = _mla_pcp_decode_metadata(4, [4])
     prefill_only.decode = None
@@ -464,6 +516,7 @@ def test_pcp_draft_metadata_preserves_other_attention_paths():
 @pytest.mark.parametrize("query_ends", [[2, 4, 6, 8], [2]])
 def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     speculator = object.__new__(AscendMTPSpeculator)
+    speculator.enable_adaptive_verification = False
     speculator.pcp_manager = None
     speculator.draft_attn_layer_names = {"mtp"}
     speculator.dp_size = 1
@@ -514,6 +567,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     replay = speculator.prefill_cudagraph_manager.run_fullgraph
     if mode == CUDAGraphMode.FULL:
         replay.assert_called_once_with(batch_desc)
+        assert speculator.draft_graph_replay_metadata == {"mtp": target}
         parent.assert_not_called()
         return
 
@@ -524,6 +578,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     draft = passed_metadata["mtp"]
     expected = [2] * len(query_ends)
     assert draft.decode.actual_seq_lengths_q == expected
+    assert draft.seq_lens_cpu is target.seq_lens_cpu
     assert draft.slot_mapping is target.slot_mapping
     assert draft.decode.seq_lens_list is target.decode.seq_lens_list
     assert parent.call_args.args[0:2] == (1, 8)
@@ -547,6 +602,7 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     )
     speculator.dp_size = 2
     speculator.pcp_manager = object() if pcp_enabled else None
+    speculator.draft_graph_replay_metadata = {"previous": object()}
     input_batch = object()
     attn_metadata = {"mtp": _mla_pcp_decode_metadata(4, [4, 8])}
     dp_sync = DPSyncState(
@@ -583,8 +639,11 @@ def test_propose_renegotiates_pcp_draft_dp_sync(pcp_enabled, mismatch, dummy_run
     assert parent.call_args.args[11] is (None if pcp_enabled else dp_sync)
     assert speculator.input_batch is input_batch
     passed_metadata = parent.call_args.args[1]["mtp"]
-    assert passed_metadata.decode.actual_seq_lengths_q == [4, 4]
-    assert attn_metadata["mtp"].decode.actual_seq_lengths_q == [4, 8]
+    # Parent propose is mocked here, so its metadata hook has not run yet.
+    # The real propose path is exercised by the padded-query test above.
+    assert passed_metadata is attn_metadata["mtp"]
+    assert passed_metadata.decode.actual_seq_lengths_q == [4, 8]
+    assert speculator.draft_graph_replay_metadata is None
 
 
 @pytest.mark.parametrize("speculator_cls", [AscendMTPSpeculator, AscendEagleSpeculator])

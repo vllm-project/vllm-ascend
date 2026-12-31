@@ -13,7 +13,7 @@
   plans. `HiSparseNPUOps` validates them and launches the kernels below on the
   current stream. Completion dependencies remain owned by the runtime/connector.
 - **Supported modes**: 950PR&950DT Products with the qualified CANN 9.2 stack.
-  A2/A3 use batched written-slot invalidation for small writes. A3 also supports
+  A2/A3 use batched written-slot invalidation for all write counts. A3 also supports
   batched recycled-block invalidation. Refill, layout and written-slot
   invalidation have eager and ACLGraph test cases. Recycled-block invalidation
   runs outside capture and uses an initialization-time sentinel warmup.
@@ -21,7 +21,7 @@
 Source: `vllm_ascend/ops/triton/hisparse.py`. Launch wrappers are in
 `vllm_ascend/hisparse/cache_ops.py` and
 `vllm_ascend/hisparse/recycled_invalidate.py`. For URMA, `prefetch_followers`
-in `vllm_ascend/hisparse/urma_prefetch.py` calls the public wrapper in `hisparse.py`.
+in `vllm_ascend/hisparse/urma/prefetch.py` calls the public wrapper in `hisparse.py`.
 
 ## Parameters
 
@@ -95,7 +95,7 @@ per-follower constants. Graph replay uses the limits captured for that graph.
 For N = rows × topk, a packet contains N source and N target INT64 byte
 addresses, N INT32 lengths and one INT32 used count per batch of up to
 `MAX_BATCH = 65,536` entries. Column offsets, active byte span and 64-byte
-aligned packet stride are defined once in `vllm_ascend/hisparse/urma_layout.py`
+aligned packet stride are defined once in `vllm_ascend/hisparse/urma/layout.py`
 and shared by bank allocation, Triton descriptor generation and frame unpacking.
 Column offsets use actual N even in a larger bank, while the physical packet
 stride comes from the allocated bank. The wrapper returns `None`. Ignore hole
@@ -135,11 +135,15 @@ use `HOT_ROWS` and `TOP_K`.
 
 ### `invalidate_kernel` and `invalidate_written_slots_batched`
 
-On A2/A3, up to 64 writes use one program per group and tag tile, processing
-writes sequentially within that owner. Contiguous stores preserve unmatched
-tags and avoid the cross-program locking of masked scatter stores. INT64
-written slots are range-checked before INT32 comparison. Larger writes and
-950PR&950DT Products retain the existing direct/sorted dispatch.
+On A2/A3, `hisparse_invalidate_written_slots` uses `invalidate_written_slots_batched`
+for both decode and prefill. Crossing 64 writes does not change the kernel.
+One program owns each group and Hot tag tile and processes writes in order.
+Contiguous stores preserve unmatched tags and avoid cross-program locking.
+The kernel checks INT64 slot IDs before narrowing them to INT32.
+
+On 950PR&950DT Products, the wrapper chooses between `invalidate_kernel` and
+`invalidate_written_slots_sorted` based on the estimated scan work and the
+temporary memory needed for sorting.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
 | --- | --- | --- | --- | --- |
@@ -152,7 +156,7 @@ written slots are range-checked before INT32 comparison. Larger writes and
 
 ### `pack_written_slot_keys` and `invalidate_written_slots_sorted`
 
-The large-write route packs `(state << 31) | host_row` keys, sorts them and
+The sorted route on 950PR&950DT Products packs `(state << 31) | host_row` keys, sorts them and
 binary-searches those keys while scanning each Hot table. Invalid writes use
 the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 
@@ -217,6 +221,33 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `base` | Input | First subpage in the current window | INT32 | Scalar |
 | `SHIFT` | Attribute | Number of low slot bits to remove to obtain a subpage ID | Integer | Scalar |
 
+### `sync_cached_tokens`
+
+Reconstructs the logical `cached_tokens` shadow table in place from updated
+`device_global_indices` (`dgi`) tags after a legacy fallback resolution step on
+Ascend 950. Invoked by `FastResidencyResolver.sync_after_fallback` in
+`vllm_ascend/hisparse/fast_residency.py` so subsequent unified multi-core steps
+retain Hot hits without invalidating the cache.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `dgi` | Input | Live Hot-cache Host-row tags updated by the legacy resolver | INT32 | Contiguous `[num_states, hot_size]` |
+| `cached_tokens` | Input/Output, in place | Reconstructed logical token IDs (`-1` for empty/unmapped tags) | INT32 | Contiguous `[num_states, hot_size]` |
+| `request_state_indices` | Input | Active request-to-state mapping | INT32 | Contiguous 1D `[>= requests]` |
+| `source_block_table` | Input | Per-request logical-page to Host-block table | INT32 | 2D `[>= requests, src_cols]`, dense columns |
+| `block_size` | Input | Positive rows per Host page (runtime scalar) | INT32 | Scalar |
+
+Empty request, page, state or Hot dimensions return immediately without
+launching. Tags below `block_size` (page 0 / negative sentinels) are treated as
+empty and written as `-1`. When duplicate valid entries appear in
+`request_state_indices`, only the last matching request updates that state row
+within a launch; existing `cached_tokens` entries whose page still matches `dgi`
+are kept without scanning `source_block_table`. All six dynamic scalar
+parameters (including `block_size`) use `do_not_specialize` and all four tensor
+pointers use `do_not_specialize_on_alignment`, leaving only the fixed internal
+tile constants (`REQ_TILE=256`, `SLOT_TILE=128`, `PAGE_TILE=32`) as
+`tl.constexpr` so runtime calls compile a single static variant.
+
 ## Constraints
 
 - Inputs must satisfy the Python wrappers' device, shape, dtype, stride and
@@ -227,8 +258,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   IDs skip a copy. A nonnegative Host ID beyond capacity writes a zero row.
   Padded request states skip copies and produce `-1` Attention indices.
 - Written-slot invalidation changes tags only. The sorted route treats writes
-  outside INT32 range as nonmatching sentinels. The wrapper selects direct or
-  sorted invalidation from the actual geometry and device capability.
+  outside INT32 range as nonmatching sentinels.
 - Packed KV scatter requires unique valid destinations within one launch. Padding and
   rows beyond the optional valid prefix must leave other storage unchanged.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
@@ -257,6 +287,10 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
   compiles the tuple signature once. Changing IDs or the number of active states
   changes runtime arguments or the launch grid.
   Each program covers up to 2048 tags for one group and active state.
+- Cached-token fallback sync mutates `cached_tokens` in place and is validated
+  against an exact integer CPU reference (`rtol=0`, `atol=0`). It is invoked
+  only when Ascend 950 unified residency planning falls back to the legacy
+  resolver, so startup warmup is not required.
 - These operations do not change quantization or Attention arithmetic. Pure
   copies and tag updates are tested exactly (`rtol=0`, `atol=0`), including
   neighboring bytes, page gaps and invalid rows.
@@ -278,12 +312,12 @@ The URMA test compares packet fields against a CPU reference on Ascend 950.
 The PR integration test replays a graph across the 65,536-entry boundary.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py -k urma
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k urma
 pytest -sv tests/e2e/pull_request/one_card/test_hisparse_integration.py -k urma_triton_descriptors
 ```
 
 The operator suite covers compact and masked refill, page gaps, padding, changing
-Graph inputs, direct/sorted written-slot invalidation, packed KV write/read,
+Graph inputs, batched, direct and sorted written-slot invalidation, packed KV write/read,
 Resident BF16-576 and C8-656 rows, recycled-block bucket boundaries, and
 successive flag windows with different membership at the same offsets.
 Native resolver/DMA and direct-mirror integration cases remain separately in
@@ -291,11 +325,13 @@ Native resolver/DMA and direct-mirror integration cases remain separately in
 operator tests.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py -k sync_cached_tokens
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_invalidate_written_slots.py
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/distributed/kv_transfer/test_hisparse_foundation_cpu.py -k invalidation_dispatch
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_recycled_invalidate.py
 pytest -sv tests/ut/model_executor/warmup/test_hisparse_representatives.py
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hisparse_representatives.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hisparse_representatives.py
 ```
 
 Warmup unit tests use CPU contract doubles for eligibility, the no-write sentinel,
