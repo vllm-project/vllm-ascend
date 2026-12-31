@@ -228,18 +228,26 @@ def test_draft_loading_preserves_target_projection_policy(monkeypatch, fusion, h
 
 @pytest.mark.parametrize(
     "slots,proposals,expected",
-    [(7, None, 5), (7, 1, 1), (7, 2, 2), (7, 3, 3), (7, 4, 4), (7, 5, 5), (3, None, 3), (3, 3, 3)],
+    [(3, None, 3), (5, None, 5), (7, None, 7), (3, 3, 3)] + [(7, k, k) for k in range(1, 8)],
 )
-def test_fuse012_limits_verification_to_six_queries(slots, proposals, expected):
+def test_fuse012_resolves_proposal_count(slots, proposals, expected):
     target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=7, dfly_logit_correction_num_slots=slots)
     spec = SimpleNamespace(num_speculative_tokens=proposals, target_model_config=SimpleNamespace(hf_config=target))
     AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
     assert spec.num_speculative_tokens == expected
 
 
-@pytest.mark.parametrize("slots,proposals,limit", [(7, 6, 5), (3, 4, 3)])
-def test_fuse012_rejects_proposals_above_checkpoint_or_target_limit(slots, proposals, limit):
-    target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=7, dfly_logit_correction_num_slots=slots)
+@pytest.mark.parametrize("proposals", [0, -1])
+def test_fuse012_rejects_unsupported_proposal_counts(proposals):
+    target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=7, dfly_logit_correction_num_slots=7)
+    spec = SimpleNamespace(num_speculative_tokens=proposals, target_model_config=SimpleNamespace(hf_config=target))
+    with pytest.raises(ValueError, match="at least one"):
+        AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
+
+
+@pytest.mark.parametrize("block,slots,proposals,limit", [(8, 8, 8, 7), (7, 3, 4, 3), (6, 7, 7, 6)])
+def test_fuse012_rejects_proposals_above_checkpoint_or_target_limit(block, slots, proposals, limit):
+    target = SimpleNamespace(dfly_mtp_fusion="fuse012", dfly_block_size=block, dfly_logit_correction_num_slots=slots)
     spec = SimpleNamespace(num_speculative_tokens=proposals, target_model_config=SimpleNamespace(hf_config=target))
     with pytest.raises(ValueError, match=f"at most {limit} proposals"):
         AscendFlashDFlyConfig.resolve_num_speculative_tokens(spec)
@@ -252,7 +260,7 @@ def test_slot0_keeps_the_upstream_default_proposal_count():
     assert spec.num_speculative_tokens == 6
 
 
-def test_implicit_fuse012_limits_verification_to_correction_slots():
+def test_implicit_fuse012_limits_default_to_checkpoint_capacity():
     target = SimpleNamespace(
         dfly_use_mtp_fuse012=True,
         dfly_sample_from_anchor=True,

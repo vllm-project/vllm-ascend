@@ -220,6 +220,8 @@ class AscendFlashDFlyConfig(HYV4FlashDFlySpeculatorConfig):
             )
             if spec.num_speculative_tokens is None:
                 spec.num_speculative_tokens = limit
+            elif spec.num_speculative_tokens < 1:
+                raise ValueError("HY4.1 Fuse012 requires at least one speculative token")
             super().resolve_num_speculative_tokens(spec)
             if spec.num_speculative_tokens > limit:
                 raise ValueError(f"HY4.1 DFly supports at most {limit} proposals from the anchor")

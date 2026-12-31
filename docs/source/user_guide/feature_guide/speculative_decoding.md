@@ -4,7 +4,7 @@ This guide shows how to use Speculative Decoding with vLLM Ascend, covering the 
 
 ## Feature Introduction
 
-This guide shows how to use Speculative Decoding with vLLM Ascend. Speculative decoding is a technique which improves inter-token latency in memory-bound LLM inference.
+Speculative decoding is a technique that improves inter-token latency in memory-bound LLM inference.
 
 ### Working Principle
 
@@ -340,6 +340,17 @@ The checkpoint's architecture selects the DFlash variant.
 Use a `DFlash2DraftModel` checkpoint and the target's unquantized,
 full-vocabulary LM head. The checkpoint supplies the candidate selector
 settings and supported draft lengths.
+
+**Supported model examples**
+
+| Target model | DFlash2 draft checkpoint | `aux_hidden_state` |
+| --- | --- | --- |
+| Qwen3.8-27B | `z-lab/Qwen3.8-27B-DFlash2` | Not required |
+| Qwen4-35B-A3B | `RadixArk/Qwen4-35B-A3B-DFlash2` | `hc_mix` |
+
+For models that require `aux_hidden_state`, use the source the draft was
+trained on. If the draft configuration omits this field, set it via
+`--hf-overrides`, for example `--hf-overrides '{"aux_hidden_state":"hc_mix"}'`.
 
 **Offline inference**
 
@@ -1008,6 +1019,45 @@ Use DP=1 and DCP=1. With DP greater than 1, the engine falls back to a fixed
 draft length. Ascend rejects DCP greater than 1 when the dynamic schedule is
 active.
 
+#### Draft Temperature Scale
+
+Set `draft_temperature_scale` in `speculative_config` to scale the request
+temperature for draft tokens only. With probabilistic drafting and a scale
+of `0.5`, a request temperature of `0.8` gives a draft temperature of `0.4`.
+
+**Offline inference**
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="Qwen/Qwen3.5-4B",
+    speculative_config={
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "probabilistic",
+        "draft_temperature_scale": 0.5,
+    },
+)
+sampling_params = SamplingParams(temperature=0.8, max_tokens=32)
+outputs = llm.generate(["The future of AI is"], sampling_params)
+print(outputs[0].outputs[0].text)
+```
+
+**Online serving**
+
+```shell
+vllm serve Qwen/Qwen3.5-4B \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 3,
+    "draft_sample_method": "probabilistic",
+    "draft_temperature_scale": 0.5
+  }'
+```
+
+Ascend 310P does not support draft temperature scaling.
+
 ### Verifying the Feature
 
 For online serving, check the draft-token counter before and after sending a generation request to the same server.
@@ -1027,3 +1077,4 @@ See [vLLM's Prometheus metrics for speculative decoding](https://docs.vllm.ai/en
 | `model` | `str` | `None` | When separate draft or assistant weights cannot be resolved automatically | Local path or checkpoint ID for the draft or assistant model. |
 | `num_speculative_tokens` | `int` | `None` | When the draft length cannot be inferred | Positive number of draft tokens to generate per step (`K`). Some checkpoints supply it through `n_predict`. |
 | `draft_tensor_parallel_size` | `int` | `None` | No | Tensor parallel size of the draft model. Set to `1` or the target TP size, subject to the drafter's requirements. |
+| `draft_temperature_scale` | `float` or `None` | `None` | No | Finite, non-negative scale for model-based drafts. Positive values require probabilistic drafting. Zero selects greedy drafting. See [Draft Temperature Scale](#draft-temperature-scale). |

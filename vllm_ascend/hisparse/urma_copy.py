@@ -33,8 +33,6 @@ class UrmaDescriptorFrame:
 
 def allocate_descriptor_bank(device, capacity: int) -> torch.Tensor:
     """Allocate one aligned packet per follower, independently of the Host KV pool."""
-    if capacity <= 0:
-        raise ValueError("Captured follower plan must have positive capacity")
     layout = urma_packet_layout(capacity)
     return torch.empty((NUM_FOLLOWERS, layout.aligned_stride_bytes), dtype=torch.uint8, device=device)
 

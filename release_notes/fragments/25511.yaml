@@ -1,0 +1,12 @@
+pr: 25511
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 packed mixed FP8/FP4 sparse MLA attention on Ascend A5 now
+      uses the CANN mixed-quantization sparse MLA operator path. In a
+      benchmark with 30K input / 1K output, 128 requests, and concurrency 64 on
+      8-card Ascend 950DT, end-to-end latency improved by 8.9% (411.69s ->
+      374.97s) and output throughput increased by 9.8% (318.38 -> 349.56 tok/s)
+      compared with the previous DSL baseline.
+    model: deepseek-v4.1
+    hardware: [A5]

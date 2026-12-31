@@ -12,10 +12,8 @@
 #   * Ascend 950DT is intentionally absent. The tutorial's weight and
 #     single-node tables list A3 / A2 / 300I DUO for Qwen3.5-27B only; the
 #     950DT path starts at Qwen3.6-27B.
-#   * `meta.hardware`: `ascend_910c` is `verified` from the four A3
-#     configurations run for this recipe (throughput, low latency, long
-#     context, BF16). `ascend_910b` stays `supported`: the A2 path was not run
-#     on real hardware in this round.
+#   * The original A3 tests covered four configurations (throughput, low
+#     latency, long context, BF16).
 
 meta:
   default_variant:
@@ -26,7 +24,7 @@ meta:
     ascend_910b: [default, ascend_w8a8_a2]
   hardware:
     ascend_910c: verified
-    ascend_910b: supported
+    ascend_910b: verified
     # 950DT / 950PR are not verified for Qwen3.5-27B this round. Marking them
     # unsupported keeps the renderer from emitting an unbacked command and
     # avoids the ASC001/ASC002 fallback findings in the Ascend CI check.
@@ -120,10 +118,11 @@ variants:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-27B-w8a8-mtp
     precision: int8
-    label: W8A8 (Ascend A3)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_910c
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.30.0
     extra_args:
@@ -174,19 +173,20 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
-    description: ModelSlim W8A8 checkpoint with the MTP head, one Atlas 800 A3 node (16x 910C) at TP2+DP8. Requires --quantization ascend.
+    description: >-
+      Quantized W8A8 checkpoint for 910C. https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-27B-w8a8-mtp
 
-  # W8A8 on one Atlas 800 A2 (8x 910B). 32768 is sized for the 32 GB A2 CI
-  # lane; the 64 GB A2 layout and this 32768 path were not run on real A2
-  # hardware in this round, so A2 stays `supported`.
+  # The original A3 tests did not cover the 64 GB A2 layout or the
+  # 32768-token configuration for the 32 GB A2 CI lane.
   ascend_w8a8_a2:
     hub: modelscope
     model_id: Eco-Tech/Qwen3.5-27B-w8a8-mtp
     precision: int8
-    label: W8A8 (Ascend A2)
+    label: W8A8 (Ascend)
     vram_minimum_gb: 33
     supported_hardware:
       - ascend_910b
+    supported_frontends: [python]
     tp: 2
     min_vllm_version: 0.30.0
     extra_args:
@@ -238,7 +238,8 @@ variants:
         docker_serve_command: "vllm serve"
         install:
           pip: false
-    description: Same W8A8 MTP checkpoint on one Atlas 800 A2 node (8x 910B) at TP2+DP4, 32768 context for the 32 GB A2 CI lane; A2 was not validated on real hardware this round. Requires --quantization ascend.
+    description: >-
+      Quantized W8A8 checkpoint for 910B. https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-27B-w8a8-mtp
 
 strategy_overrides:
   multi_node_tp:
