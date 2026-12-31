@@ -1,0 +1,4 @@
+pr: 26994
+entries:
+  - category: performance
+    text: Users serving Qwen3.5 MoE on Ascend with pipeline and tensor parallelism can use FlashComm1 to shard tokens within each supported pipeline stage while passing full tensors between stages.
