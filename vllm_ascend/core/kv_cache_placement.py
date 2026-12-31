@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from vllm.config import VllmConfig
+from vllm.config.cache import _layout_from_name
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
@@ -230,8 +231,18 @@ def build_kvpp_kv_cache_tensors(plan: KVPPPhysicalCachePlan, num_blocks: int) ->
     return tuple(tensors)
 
 
+def validate_kvpp_layout(layout: str | None) -> None:
+    """KVPP broadcasts each layer bundle as one contiguous byte range."""
+    if layout is not None and _layout_from_name(layout).is_block_outermost:
+        raise ValueError(
+            f"KVPP does not support block-outermost KV cache layout {layout}. Use LBNHC or LBHNC, or disable KVPP."
+        )
+
+
 def apply_kvpp_kv_cache_plan(config: KVCacheConfig, plan: KVPPPhysicalCachePlan) -> KVCacheConfig:
     """Return a copy of config whose KVCacheTensor descriptors materialize plan."""
+    # A layout already set on CacheConfig bypasses layout negotiation.
+    validate_kvpp_layout(config.kv_cache_layout)
     worker_config = copy(config)
     worker_config.kv_cache_tensors = list(build_kvpp_kv_cache_tensors(plan, config.num_blocks))
     setattr(worker_config, _KVPP_ALLOCATION_PLAN_ATTR, plan)
