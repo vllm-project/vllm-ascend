@@ -11,7 +11,9 @@ metadata use the supplied vLLM/vLLM-Ascend implementations unchanged.
 Draft configuration and quantization metadata use upstream normalization.
 """
 
+import weakref
 from copy import copy
+from functools import cache
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +29,12 @@ from vllm.model_executor.models.qwen3_dflash import (
 from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkModel
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.models.minimax_m3.common.dspark import MiniMaxM3DSparkForCausalLM
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
+)
 
 from vllm_ascend.models.minimax_m3.minimax_m3 import MiniMaxM3MLP
 from vllm_ascend.models.qwen3_dspark import AscendQwen3DSparkForCausalLM
@@ -153,6 +161,100 @@ def _use_dspark_fusion(vllm_config):
     )
 
 
+class DSparkDraftAttention(DFlashQwen3Attention):
+    def __init__(self, *args, **kwargs):
+        from vllm_ascend.attention.fa_v1 import AscendFlashAttentionImpl
+
+        super().__init__(*args, **kwargs)
+        impl = self.attn.impl
+        self.fuse_kv = (
+            type(impl) is AscendFlashAttentionImpl
+            and not impl.use_bnsd_kv_cache
+            and impl.kv_sharing_target_layer_name is None
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (64, 4, 128)
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == 64
+            and kwargs["rms_norm_eps"] == 1e-6
+            and self.v_scale is None
+        )
+        if self.fuse_kv:
+            _register_dspark_query()
+            # Resolve the current model from the forward context without a module cycle.
+            self.attn._dspark_owner = weakref.ref(self)
+
+    def _can_write(self, x, positions, slots):
+        from vllm_ascend.ops.triton.spec_decode.minimax_dspark_qknorm_rope_cache import (
+            supports_minimax_dspark_qknorm_rope_cache,
+        )
+
+        cache = self.attn.kv_cache
+        return (
+            slots is not None
+            and len(cache) == 2
+            and self.q_norm.weight.dtype == self.k_norm.weight.dtype == torch.bfloat16
+            and supports_minimax_dspark_qknorm_rope_cache(
+                x, self.rotary_emb.cos_sin_cache, positions, slots, cache[0], cache[1]
+            )
+        )
+
+    def _write_kv(self, x, positions, slots, with_q=False):
+        from vllm_ascend.ops.triton.spec_decode.minimax_dspark_qknorm_rope_cache import minimax_dspark_qknorm_rope_cache
+
+        cache = self.attn.kv_cache
+        qg = 1.0 + self.q_norm.weight if with_q else None
+        return minimax_dspark_qknorm_rope_cache(
+            x, 1.0 + self.k_norm.weight, self.rotary_emb.cos_sin_cache, positions, slots, cache[0], cache[1], qg
+        )
+
+    def store_context_kv(self, x, positions, slots):
+        if not self.fuse_kv or torch.compiler.is_compiling() or not self._can_write(x, positions, slots):
+            return False
+        self._write_kv(x, positions, slots)
+        return True
+
+    def forward(self, positions, hidden_states):
+        if not self.fuse_kv:
+            return super().forward(positions, hidden_states)
+        qkv, _ = self.qkv_proj(hidden_states)
+        output = torch.ops.vllm.m31_dspark_query(qkv, positions, _encode_layer_name(self.attn.layer_name))
+        return self.o_proj(output)[0]
+
+
+def _dspark_query(x: torch.Tensor, positions: torch.Tensor, name: LayerNameType) -> torch.Tensor:
+    from vllm.model_executor.layers.attention.attention import get_attention_context
+
+    from vllm_ascend.attention.utils import notify_kv_cache_written
+
+    # Read slots at execution time. Tracing sees no draft slots yet.
+    metadata, inner, _, _ = get_attention_context(_resolve_layer_name(name))
+    layer = inner._dspark_owner()
+    if (
+        metadata is not None
+        and metadata.flash_attn_plan is not None
+        and metadata.num_actual_tokens == x.shape[0]
+        and layer._can_write(x, positions, metadata.slot_mapping)
+    ):
+        q = layer._write_kv(x, positions, metadata.slot_mapping, with_q=True)
+        notify_kv_cache_written()
+        return inner(q, None, None)
+
+    # Dummy and padded batches still need the original attention and cache semantics.
+    q, k, v = x.split([layer.q_size, layer.kv_size, layer.kv_size], dim=-1)
+    q = layer.q_norm(q.unflatten(-1, (-1, layer.head_dim))).view(q.shape)
+    k = layer.k_norm(k.unflatten(-1, (-1, layer.head_dim))).view(k.shape)
+    q, k = layer.rotary_emb(positions, q, k)
+    return inner(q, k, v)
+
+
+def _dspark_query_fake(x, positions, name):
+    return x.new_empty((x.shape[0], 8192))
+
+
+@cache
+def _register_dspark_query():
+    direct_register_custom_op("m31_dspark_query", _dspark_query, fake_impl=_dspark_query_fake)
+
+
 class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
     def __init__(self, vllm_config, *, config, layer_idx, cache_config=None, quant_config=None, prefix=""):
         nn.Module.__init__(self)
@@ -163,11 +265,7 @@ class MiniMaxFlashDraftLayer(DFlashQwen3DecoderLayer):
         # so backend selection does not depend on the loader's model tag.
         attn_config = copy(vllm_config)
         attn_config.model_config = vllm_config.speculative_config.draft_model_config
-        attention_cls = DFlashQwen3Attention
-        if _use_dspark_fusion(vllm_config):
-            from .dspark_attention import DSparkDraftAttention
-
-            attention_cls = DSparkDraftAttention
+        attention_cls = DSparkDraftAttention if _use_dspark_fusion(vllm_config) else DFlashQwen3Attention
         with set_current_vllm_config(attn_config, prefix=prefix):
             self.self_attn = attention_cls(
                 hidden_size=config.hidden_size,

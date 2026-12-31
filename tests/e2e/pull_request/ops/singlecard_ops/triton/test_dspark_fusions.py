@@ -10,8 +10,11 @@ import torch_npu
 
 from vllm_ascend.models.minimax_m3.minimax_m3_dspark import MiniMaxFlashDSparkForCausalLM
 from vllm_ascend.ops.triton.rope import rope_forward_triton
-from vllm_ascend.ops.triton.spec_decode.dspark_qkv import dspark_qkv, supports_dspark_qkv
 from vllm_ascend.ops.triton.spec_decode.fused_add_argmax_to_blk import DSparkArgmax
+from vllm_ascend.ops.triton.spec_decode.minimax_dspark_qknorm_rope_cache import (
+    minimax_dspark_qknorm_rope_cache,
+    supports_minimax_dspark_qknorm_rope_cache,
+)
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
@@ -20,7 +23,7 @@ pytestmark = pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5,
 
 @pytest.mark.parametrize("with_q", [False, True])
 @pytest.mark.parametrize("rows", [1, 64, 88])
-def test_dspark_qkv(with_q, rows):
+def test_minimax_dspark_qknorm_rope_cache(with_q, rows):
     init_device_properties_triton()
     rng = torch.Generator().manual_seed(42)
     x = torch.randn(rows, 9216, generator=rng).bfloat16().npu()
@@ -44,11 +47,11 @@ def test_dspark_qkv(with_q, rows):
     torch_npu.npu_scatter_pa_kv_cache(
         key=k, value=v.contiguous(), key_cache=ref[0], value_cache=ref[1], slot_mapping=slots, cache_mode="Norm"
     )
-    assert supports_dspark_qkv(x, table, pos, slots, *cache)
-    assert not supports_dspark_qkv(x[:0], table, pos, slots, *cache)
-    assert not supports_dspark_qkv(x, table, pos, slots[:-1], *cache)
-    assert not supports_dspark_qkv(x, table, pos, slots, cache[0], cache[0])
-    actual = dspark_qkv(x, kg, table, pos, slots, *cache, qg)
+    assert supports_minimax_dspark_qknorm_rope_cache(x, table, pos, slots, *cache)
+    assert not supports_minimax_dspark_qknorm_rope_cache(x[:0], table, pos, slots, *cache)
+    assert not supports_minimax_dspark_qknorm_rope_cache(x, table, pos, slots[:-1], *cache)
+    assert not supports_minimax_dspark_qknorm_rope_cache(x, table, pos, slots, cache[0], cache[0])
+    actual = minimax_dspark_qknorm_rope_cache(x, kg, table, pos, slots, *cache, qg)
     torch.testing.assert_close(cache[0], ref[0], rtol=2**-6, atol=2**-6)
     assert torch.equal(cache[1], ref[1])
     if with_q:
@@ -58,7 +61,10 @@ def test_dspark_qkv(with_q, rows):
 
 
 def test_dspark_query_writes_once_and_declines_padding(monkeypatch):
-    from vllm_ascend.models.minimax_m3 import dspark_attention as attention
+    from vllm.model_executor.layers.attention import attention
+
+    from vllm_ascend.attention import utils as attention_utils
+    from vllm_ascend.models.minimax_m3 import minimax_m3_dspark as dspark
 
     x = torch.ones(2, 9216, device="npu", dtype=torch.bfloat16)
     pos = torch.zeros(2, device="npu", dtype=torch.int64)
@@ -66,7 +72,7 @@ def test_dspark_query_writes_once_and_declines_padding(monkeypatch):
     table[:, :32] = 1
     cache = x.new_zeros((2, 1, 128, 4, 128))
     inner = Mock(layer_name="draft", kv_cache=cache)
-    layer = attention.DSparkDraftAttention.__new__(attention.DSparkDraftAttention)
+    layer = dspark.DSparkDraftAttention.__new__(dspark.DSparkDraftAttention)
     torch.nn.Module.__init__(layer)
     layer.attn = inner
     layer.q_size, layer.kv_size, layer.head_dim = 8192, 512, 128
@@ -78,14 +84,14 @@ def test_dspark_query_writes_once_and_declines_padding(monkeypatch):
     )
     notify = Mock()
     monkeypatch.setattr(attention, "get_attention_context", lambda _: (metadata, inner, cache, None))
-    monkeypatch.setattr(attention, "notify_kv_cache_written", notify)
-    attention._query(x, pos, attention._encode_layer_name("draft"))
+    monkeypatch.setattr(attention_utils, "notify_kv_cache_written", notify)
+    dspark._dspark_query(x, pos, dspark._encode_layer_name("draft"))
     assert inner.call_args.args[1] is not None
     assert not cache.any()
     notify.assert_not_called()
     inner.reset_mock()
     metadata.num_actual_tokens = 2
-    attention._query(x, pos, attention._encode_layer_name("draft"))
+    dspark._dspark_query(x, pos, dspark._encode_layer_name("draft"))
     notify.assert_called_once_with()
     inner.assert_called_once()
     q, k, v = inner.call_args.args

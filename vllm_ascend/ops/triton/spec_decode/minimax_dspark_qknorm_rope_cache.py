@@ -32,7 +32,7 @@ def _gemma_neox(x, gamma, c, s, EPS: tl.constexpr, H: tl.constexpr):
 
 
 @triton.jit
-def _draft_qkv(
+def _minimax_dspark_qknorm_rope_cache_kernel(
     x,
     qg,
     kg,
@@ -89,7 +89,7 @@ def _draft_qkv(
             tl.store(out + r * 8192 + j, y)
 
 
-def supports_dspark_qkv(x, table, pos, slots, kc, vc):
+def supports_minimax_dspark_qknorm_rope_cache(x, table, pos, slots, kc, vc):
     """Only use the dense BF16 layout. Page and token strides can be padded."""
     n = x.size(0)
     return (
@@ -116,11 +116,11 @@ def supports_dspark_qkv(x, table, pos, slots, kc, vc):
     )
 
 
-def dspark_qkv(x, kg, table, pos, slots, kc, vc, qg=None):
+def minimax_dspark_qknorm_rope_cache(x, kg, table, pos, slots, kc, vc, qg=None):
     """Pass effective Gemma scales (1 + weight). Omitting qg skips Q entirely."""
     n = x.size(0)
     q = x.new_empty((n, 8192)) if qg is not None else None
-    _draft_qkv[(3 * n if q is not None else n,)](
+    _minimax_dspark_qknorm_rope_cache_kernel[(3 * n if q is not None else n,)](
         x,
         qg if q is not None else kg,
         kg,

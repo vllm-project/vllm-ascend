@@ -1,4 +1,4 @@
-# dspark_qkv
+# minimax_dspark_qknorm_rope_cache
 
 ## Description
 
@@ -30,7 +30,7 @@ The Ascend kernel combines Gemma RMSNorm, partial RoPE and cache scatter for the
 ## Test Cases
 
 ```bash
-pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dspark_fusions.py -k "qkv or query"
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_dspark_fusions.py -k "qknorm_rope_cache or query"
 ```
 
 Compare against NPU RMSNorm, Triton RoPE and native cache scatter, including a page boundary, skipped slots and a single token.

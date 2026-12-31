@@ -56,6 +56,18 @@ def _load_model_module(monkeypatch, *, draft_loader=None, mock_fusion=True):
     return model_module
 
 
+def test_dspark_query_registration_is_lazy_and_shared(monkeypatch):
+    from vllm.utils import torch_utils
+
+    register = Mock()
+    monkeypatch.setattr(torch_utils, "direct_register_custom_op", register)
+    module = _load_model_module(monkeypatch)
+    register.assert_not_called()
+    module._register_dspark_query()
+    module._register_dspark_query()
+    register.assert_called_once_with("m31_dspark_query", module._dspark_query, fake_impl=module._dspark_query_fake)
+
+
 def test_fusion_follows_full_decode_graphs(monkeypatch):
     from vllm import triton_utils
     from vllm.config.compilation import CUDAGraphMode
