@@ -47,6 +47,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -56,7 +57,6 @@ from vllm.v1.request import RequestStatus
 
 from vllm_ascend.ascend_config import get_ascend_config, init_ascend_config
 from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layout,
@@ -2226,16 +2226,9 @@ class MooncakeConnectorWorker:
         self.kv_cache_config = kv_cache_config
         self.num_blocks: int = kv_cache_config.num_blocks
         self.kv_group2layeridx: dict[int, tuple[dict[str, Any], list[int]]] = {}
-        _is_fullattn_group = []
-        for g in self.kv_cache_config.kv_cache_groups:
-            if isinstance(get_group_layout(g), UniformTypeKVCacheSpecs):
-                is_fullattn_spec = []
-                for layer_name in g.layer_names:
-                    layer_spec = get_group_layout(g).kv_cache_specs[layer_name]
-                    is_fullattn_spec.append(isinstance(layer_spec, FullAttentionSpec))
-                _is_fullattn_group.append(all(is_fullattn_spec))
-            else:
-                _is_fullattn_group.append(isinstance(get_group_layout(g), FullAttentionSpec))
+        _is_fullattn_group = [
+            issubclass(g.manager_cls, FullAttentionManager) for g in self.kv_cache_config.kv_cache_groups
+        ]
         self.use_hybrid = (
             not self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and not all(_is_fullattn_group)

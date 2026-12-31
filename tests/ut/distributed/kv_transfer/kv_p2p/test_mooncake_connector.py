@@ -18,7 +18,8 @@ import zmq
 from vllm.config import KVTransferConfig
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
-from vllm.v1.kv_cache_interface import MLAAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec, MLAAttentionSpec
 from vllm.v1.request import RequestStatus
 from zmq.constants import ROUTER
 from zmq.sugar.socket import Socket
@@ -1796,9 +1797,10 @@ class MockRequest:
 
 
 class MockKVCacheGroup:
-    def __init__(self, layer_names=None, kv_cache_spec=None):
+    def __init__(self, layer_names=None, kv_cache_spec=None, manager_cls=None):
         self.layer_names = layer_names or ["model.layers.0.self_attn"]
         self.kv_cache_spec = kv_cache_spec or MagicMock()
+        self.manager_cls = manager_cls or FullAttentionManager
 
 
 class MockKVCacheConfig:
@@ -3242,6 +3244,19 @@ class TestMooncakeConnectorWorker(unittest.TestCase):
         self.assertEqual(len(worker.kv_caches), 1)
         self.assertIsNotNone(worker.kv_send_thread)
         self.assertIsNone(worker.kv_recv_thread)
+
+    def test_worker_init_classifies_native_kv_cache_groups_by_manager_cls(self):
+        self.vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+        attn = AttentionSpec(block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        mamba = MambaSpec(block_size=16, shapes=((4,),), dtypes=(torch.float32,))
+        full = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(attn)})
+        swa = KVCacheGroup.from_layers({"l1": SlidingWindowManager.layer_config(attn, sliding_window=64)})
+        rec = KVCacheGroup.from_layers({"l2": MambaManager.layer_config(mamba)})
+        for groups, expected in (([full], False), ([full, swa], True), ([full, rec], True)):
+            with self.subTest(managers=[g.manager_cls.__name__ for g in groups]):
+                worker = MooncakeConnectorWorker(self.vllm_config, self.engine_id, MockKVCacheConfig(groups))
+                self.assertIs(worker.use_hybrid, expected)
+                self.assertIs(worker._is_hma_required, expected)
 
     def test_register_combined_attention_cache_preserves_views_and_kernel_scale(self):
         for num_blocks in (2, 5):

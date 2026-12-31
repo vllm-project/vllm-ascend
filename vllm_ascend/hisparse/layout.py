@@ -23,7 +23,6 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
-from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
@@ -189,7 +188,7 @@ def _get_hisparse_page_runs(source_group, page_entries) -> list[list[_PageUnit]]
     A run contains adjacent units whose leader entries match for both
     Resident and Hot. Unit sizes come from the corresponding Source pages.
     """
-    source_specs = get_group_layer_layouts(source_group)
+    source_specs = source_group.kv_cache_specs
     index_groups: list[list[str]] = []
     for name, spec in source_specs.items():
         if not index_groups or spec.is_index_group_leader:
@@ -303,30 +302,26 @@ def get_hybrid_sfa_hisparse_groups(vllm_config: VllmConfig, layers):
     if vllm_config.cache_config.kv_cache_layout is None:
         # Before the physical layout is resolved, keep Core's sparse groups
         # and size the provisional recurrent groups from the largest sparse device group.
-        largest_sparse_group_bytes = max(
-            sum(spec.page_size_bytes for spec in get_group_layer_layouts(group).values())
-            for group in sparse_groups
-            if not group.host_resident
-        )
+        largest_sparse_group_bytes = max(group.page_size_bytes for group in sparse_groups if not group.host_resident)
         return sparse_groups + make_recurrent_groups(largest_sparse_group_bytes)
 
     # With a resolved layout, score the full device grouping. Core returns
     # Host Source and Indexer before the Resident and Hot page groups.
     source_group, indexer_group, *page_groups = sparse_groups
-    page_specs = {name: spec for group in page_groups for name, spec in get_group_layer_layouts(group).items()}
+    page_specs = {name: spec for group in page_groups for name, spec in group.kv_cache_specs.items()}
     page_entries = {
-        name: KVCacheLayerConfig(group.manager_config, page_specs[name])
+        name: KVCacheLayerConfig(group.manager_config, spec)
         for group in page_groups
-        for name in group.layer_names
+        for name, spec in group.kv_cache_specs.items()
     }
     page_runs = _get_hisparse_page_runs(source_group, page_entries)
-    indexer_specs = get_group_layer_layouts(indexer_group).values()
+    indexer_specs = indexer_group.kv_cache_specs.values()
     recurrent_specs = [layer_specs[name] for names in recurrent_buckets.values() for name in names]
     device_specs = [*indexer_specs, *page_specs.values(), *recurrent_specs]
     # HiSparse uses a block-outermost layout. Its alignment is common to all groups.
     alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in device_specs))
     candidate_strides = _get_candidate_block_strides(
-        sum(spec.page_size_bytes for spec in indexer_specs),
+        indexer_group.page_size_bytes,
         page_runs,
         [(page_bytes, len(names)) for (page_bytes, _), names in recurrent_buckets.items()],
         alignment,

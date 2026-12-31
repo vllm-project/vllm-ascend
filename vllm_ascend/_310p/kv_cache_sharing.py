@@ -6,11 +6,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
-
 
 def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
     """Map layers to slots when uniform Mamba groups can share storage."""
@@ -23,15 +18,11 @@ def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
     mamba_group_size = None
     shared_slots: dict[str, int] = {}
     for group in kv_cache_groups:
-        if not group.layer_names:
+        if not group.kv_cache_specs:
             return {}
         has_attention = False
         has_mamba = False
-        for slot, layer_name in enumerate(group.layer_names):
-            group_spec = get_group_layout(group)
-            spec = (
-                group_spec.kv_cache_specs[layer_name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
-            )
+        for slot, (layer_name, spec) in enumerate(group.kv_cache_specs.items()):
             page_sizes.add(spec.page_size_bytes)
             if isinstance(spec, AttentionSpec):
                 has_attention = True
@@ -48,9 +39,9 @@ def get_310p_shared_cache_slots(kv_cache_groups, layout) -> dict[str, int]:
         attention_group_count += has_attention
         if has_mamba:
             # MTP may add attention layers, but Mamba groups still share slots.
-            if mamba_group_size is not None and len(group.layer_names) != mamba_group_size:
+            if mamba_group_size is not None and len(group.kv_cache_specs) != mamba_group_size:
                 return {}
-            mamba_group_size = len(group.layer_names)
+            mamba_group_size = len(group.kv_cache_specs)
 
     if len(page_sizes) != 1 or attention_group_count != 1 or mamba_spec is None:
         return {}
