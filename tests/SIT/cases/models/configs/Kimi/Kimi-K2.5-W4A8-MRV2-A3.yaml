@@ -23,6 +23,9 @@
 #
 # Full launch command (inside the container):
 #   docker exec vllm-ascend-a3 bash /mnt/weight/serve_kimi_mrv.sh mrv2
+# --additional-config {"ascend_scheduler_config":{"enabled":false},
+# "torchair_graph_config":{"enabled":false}} is intentionally omitted: the
+# VllmConfig in this image rejects both keys as unexpected keyword arguments.
 #
 test_name: "Kimi-K2.5-W4A8-MRV2-A3"
 model: "Eco-Tech/Kimi-K2.5-W4A8"
@@ -71,7 +74,6 @@ deployment:
         --mm-processor-cache-type shm
         --mm-encoder-tp-mode data
         --compilation-config '{"cudagraph_capture_sizes":[256,192,160,128,96,64,32,16,8,4,2,1], "cudagraph_mode":"FULL_DECODE_ONLY"}'
-        --additional-config '{"ascend_scheduler_config":{"enabled":false},"torchair_graph_config":{"enabled":false}}'
 
 benchmarks:
   acc_greedy_mrv1_mrv2:
