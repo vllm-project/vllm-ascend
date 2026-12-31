@@ -177,6 +177,7 @@
 /vllm_ascend/ops/dsa.py @lcfenglinwan @GDzhu01 @linfeng-yuan
 /vllm_ascend/ops/linear_op.py @joy-oung @xuchi-0808
 /vllm_ascend/ops/vocab_parallel_embedding.py @joy-oung @xuchi-0808
+/vllm_ascend/ops/catlass/ @lijiahang226
 /vllm_ascend/ops/tilelang/ @Biuapha @lijiahang226 @Bybbbb11 @ShyRa1n
 /vllm_ascend/ops/triton @ShyRa1n @ZT-AIA @yiz-liu
 /vllm_ascend/ops/triton/eplb.py @freyfwt

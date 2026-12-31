@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional FlashInfer Ascend QLI for the GLM-5.4 MXFP8 indexer."""
+"""Optional FlashInfer Ascend operators for GLM-5.4."""
 
 from functools import lru_cache
 from importlib import import_module
@@ -9,11 +9,16 @@ from vllm.logger import logger
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.models.glm54.config import GLM54_INDEX_TOPK
+from vllm_ascend.ops.catlass import HAS_CATLASS
+from vllm_ascend.ops.catlass.compile_lock import ensure_catlass_compile_lock
 
 PAGE_SIZE = 128
 INDEX_HEADS = 32
 INDEX_DIM = 128
 MAX_QLI_ROWS = 4096
+GLM_DSL_MODULE = "flashinfer.catlass_dsl.models.glm_v5"
+QSFA = "quant_sparse_flash_attention"
+QSMLA = "mixed_quant_sparse_flash_mla"
 _QLI_PATH = "attention/quant_lightning_indexer"
 
 
@@ -27,9 +32,48 @@ def catlass_available() -> bool:
         if import_module("flashinfer.config").jit_disabled():
             return False
         import_module("catlass.tla")
+        if HAS_CATLASS:
+            ensure_catlass_compile_lock()
     except (ImportError, AttributeError, OSError):
         return False
     return True
+
+
+def prepare_paged_attention(name: str, options: tuple[bool, ...]) -> None:
+    # TODO: Replace the two private launch APIs with FlashInfer's public compile-only entry.
+    try:
+        kernels = import_module(f"{GLM_DSL_MODULE}.{name}.kernels")
+        launcher = import_module(f"{GLM_DSL_MODULE}.{QSFA}.qsfa_launch")
+        kernel = kernels.online_attention_kernel if name == QSFA else kernels.csa_attention_kernel
+        cache, arch, scalar_types = kernels._cache, kernels.base.NPU_ARCH, kernels._SCALARS
+        launch_args = getattr(launcher, "launch_args", None)
+        if launch_args is None:
+            prepare, lock = launcher._prepare, launcher._compile_lock
+    except (ImportError, AttributeError, OSError) as error:
+        logger.warning_once("Skipping FlashInfer %s warmup, incompatible compile-only API (%s).", name, error)
+        return
+
+    # FlashInfer flattens contiguous arguments and rebinds their sizes and pointers at launch.
+    device = torch.npu.current_device()
+    q = torch.empty(1, dtype=torch.bfloat16, device=device)
+    kv = torch.empty(1, dtype=torch.uint8, device=device)
+    index = torch.empty(1, dtype=torch.int32, device=device)
+    stats = torch.empty(1, dtype=torch.float32, device=device)
+    tensors: tuple[torch.Tensor, ...]
+    if name == QSFA:
+        tensors = (q, kv, index, index, index, index, index, stats, q, stats, index)
+    else:
+        tensors = (q, kv, kv, index, index, index, index, index, index, q, stats, index)
+    scalars = (1.0,) + (1,) * (len(scalar_types) - 1)
+    if launch_args is not None:
+        launch_args(cache, kernel, tensors, scalars, options, arch, scalar_types=scalar_types)
+        return
+
+    # launch_attention also launches the kernel. Publish only its prepared entry under the same lock.
+    key = (q.device.index, tuple((t.dtype, t.is_contiguous()) for t in tensors), options)
+    with lock:
+        if key not in cache:
+            cache[key] = prepare(f"glm_v5.{name}", kernel, tensors, scalars, options, arch, scalar_types)
 
 
 @lru_cache(maxsize=1)
