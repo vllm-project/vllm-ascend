@@ -146,6 +146,9 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    # Lazily materialized int64 NPU tensor for the FlashInfer KDA prefill backend;
+    # shared across all KDA layers in one batch.
+    cu_seqlens_flashinfer: torch.Tensor | None = None
 
 
 @dataclass
