@@ -209,6 +209,66 @@ def test_worker_uses_h2d_for_restore_and_resets_direction_on_failure(monkeypatch
 
 
 @pytest.mark.parametrize(
+    ("background", "count", "expected"),
+    [
+        (True, 32, [32]),
+        (True, 33, [32, "wait", 1, "wait"]),
+        (True, 64, [32, "wait", 32, "wait"]),
+        (False, 65, [65]),
+    ],
+)
+def test_restore_window_only_drains_large_background_copies(monkeypatch, background, count, expected):
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import HiSparseConnectorWorker
+
+    from vllm_ascend.hisparse.worker import AscendHiSparseConnectorWorker
+
+    calls = []
+    stream = Mock()
+    stream.synchronize.side_effect = lambda: calls.append("wait")
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    descriptors = torch.arange(count, dtype=torch.int64)
+
+    offset = 0
+
+    def submit(src, dst, sizes, direction, *, prefer_small_async):
+        nonlocal offset
+        assert direction == 0
+        assert torch.equal(src, descriptors[offset : offset + len(src)])
+        offset += len(src)
+        assert torch.equal(dst, src + 1)
+        assert torch.equal(sizes, src + 2)
+        calls.append(len(src))
+
+    def restore(worker, transfers):
+        worker.backend.swap_blocks_batch(descriptors, descriptors + 1, descriptors + 2)
+
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    monkeypatch.setattr(HiSparseConnectorWorker, "_restore_pages", restore)
+    worker = AscendHiSparseConnectorWorker.__new__(AscendHiSparseConnectorWorker)
+    worker.async_restore = background
+    worker.backend = AscendHiSparseBackend()
+    worker.shared_host_region = None
+    worker._copy_pages([object()])
+    assert calls == expected
+
+
+def test_restore_window_failure_retains_descriptors_and_prevents_resubmission(monkeypatch):
+    backend = AscendHiSparseBackend()
+    stream = Mock()
+    stream.synchronize.side_effect = RuntimeError("restore stream failed")
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: stream)
+    submit = Mock()
+    monkeypatch.setattr(torch.ops._C_ascend, "swap_blocks_batch", submit, raising=False)
+    descriptors = torch.arange(65, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="restore stream failed"), backend.host_to_device_dma(background=True):
+        backend.swap_blocks_batch(descriptors, descriptors, descriptors)
+    assert backend._failed_dma_batches[0][0] is descriptors
+    with pytest.raises(RuntimeError, match="previously failed"):
+        backend.swap_blocks_batch(descriptors, descriptors, descriptors)
+    submit.assert_called_once()
+
+
+@pytest.mark.parametrize(
     ("device_base", "device_type", "batch_size"),
     [
         (4096, "A5", 2),

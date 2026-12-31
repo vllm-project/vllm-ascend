@@ -113,7 +113,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         mapping = None
         if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
-        with self.backend.host_to_device_dma(mapping):
+        with self.backend.host_to_device_dma(mapping, background=self.async_restore):
             super()._restore_pages(transfers)
 
     def invalidate_blocks(self, block_ids, request_state_indices):
