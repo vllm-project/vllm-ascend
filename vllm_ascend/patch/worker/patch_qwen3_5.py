@@ -24,10 +24,12 @@ import torch
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
 from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+from vllm.utils.torch_utils import direct_register_custom_op
 
 try:
     from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
@@ -132,6 +134,109 @@ def _uses_multimodal_rope(attention: Qwen3NextAttention) -> bool:
     return "qwen3_5" in attention.config.model_type and hasattr(attention.rotary_emb, "mrope_section")
 
 
+def _packed_decode_fake(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    table: torch.Tensor,
+    name: str,
+    hq: int,
+    hk: int,
+    eps: float,
+    sections: list[int],
+) -> torch.Tensor:
+    return qkv.new_empty((qkv.shape[0], hq * 256))
+
+
+def _packed_decode(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    qw: torch.Tensor,
+    kw: torch.Tensor,
+    table: torch.Tensor,
+    name: str,
+    hq: int,
+    hk: int,
+    eps: float,
+    sections: list[int],
+) -> torch.Tensor:
+    """Capture KV preparation and gating together. Never retry after writing cache slots."""
+    from vllm_ascend.device.device_config import is_950
+    from vllm_ascend.ops.triton.linearnorm.split_qkv_rmsnorm_mrope_mxfp8 import (
+        apply_qfa_output_gate,
+        plan_mxfp8_decode,
+    )
+
+    ctx = get_forward_context()
+    layer = ctx.no_compile_layers[name]
+    impl = layer.impl
+    md = ctx.attn_metadata.get(name) if isinstance(ctx.attn_metadata, dict) else None
+    if (
+        md is not None
+        and is_950()
+        and md.causal
+        and not md.pcp_partitioned
+        and not md.num_prefills
+        and md.query_start_loc_gpu is not None
+        and md.seq_lens_gpu is not None
+        and md.slot_mapping is not None
+        and 0 < md.num_actual_tokens <= qkv.shape[0]
+    ):
+        n = md.num_actual_tokens
+        cache = layer.kv_cache
+        launch = plan_mxfp8_decode(
+            qkv[:n],
+            qw,
+            kw,
+            positions[..., :n],
+            table,
+            layer.v_cache_scale_float_reciprocal,
+            md.slot_mapping[:n],
+            cache,
+            hq=hq,
+            hk=hk,
+            eps=eps,
+            sections=sections,
+        )
+        if launch is not None:
+            attn, gate = impl.run_packed_mxfp8_decode(name, cache, md, launch)
+            return apply_qfa_output_gate(attn, gate, padded_tokens=qkv.shape[0])
+    # Warmup and unsupported batches preserve the stock split and attention.
+    q, k, v, g = torch.ops.vllm.triton_split_qkv_rmsnorm_mrope(
+        qkv=qkv,
+        q_weight=qw,
+        k_weight=kw,
+        cos_sin=table,
+        positions=positions,
+        num_q_heads=hq,
+        num_kv_heads=hk,
+        head_size=256,
+        eps=eps,
+        mrope_section=sections,
+        is_interleaved=True,
+        rope_dim=64,
+        has_gate=True,
+    )
+    return layer(q, k, v) * torch.sigmoid(g)
+
+
+direct_register_custom_op(
+    op_name="ascend_packed_mxfp8_decode",
+    op_func=_packed_decode,
+    fake_impl=_packed_decode_fake,
+    mutates_args=[],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _project_attention_output(attention, attn_output: torch.Tensor, output: torch.Tensor | None) -> torch.Tensor:
+    out, _ = attention.o_proj(attn_output)
+    if output is not None:
+        output[:] = out
+    return out
+
+
 class AscendQwen3NextAttention(Qwen3NextAttention):
     def forward(
         self, positions: torch.Tensor, hidden_states: torch.Tensor | QuantizedActivation, output: torch.Tensor = None
@@ -147,6 +252,40 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
                 and qkv.dtype == cos_sin.dtype == torch.bfloat16
                 and qkv.device == cos_sin.device == positions.device
             )
+            from vllm_ascend.attention.attention_c8_mxfp import AscendC8MXFPAttentionBackendImpl
+
+            impl = getattr(self.attn, "impl", None)
+            if (
+                gather_in_kernel
+                and isinstance(impl, AscendC8MXFPAttentionBackendImpl)
+                and self.attn_output_gate
+                and self.rotary_emb.mrope_interleaved
+                and self.head_dim == 256
+                and self.rotary_emb.rotary_dim == 64
+                and impl.kv_sharing_target_layer_name is None
+                and impl.sliding_window is None
+                and not impl.enable_hamming_sparse
+                and self.num_heads == 16
+                and self.num_kv_heads == 1
+                and hasattr(self.attn, "v_cache_scale_float_reciprocal")
+                and impl.vllm_config.kv_transfer_config is not None
+                and impl.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
+                and impl.vllm_config.kv_transfer_config.kv_connector == "MooncakeConnectorV2"
+            ):
+                packed = torch.ops.vllm.ascend_packed_mxfp8_decode(
+                    qkv,
+                    positions,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.rotary_emb.cos_sin_cache,
+                    self.attn.layer_name,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.config.rms_norm_eps,
+                    self.rotary_emb.mrope_section,
+                )
+                return _project_attention_output(self, packed, output)
+
             if not gather_in_kernel:
                 if positions.ndim == 1:
                     positions = positions.unsqueeze(0).expand(3, -1)
@@ -190,10 +329,7 @@ class AscendQwen3NextAttention(Qwen3NextAttention):
             gate = torch.sigmoid(gate)
             attn_output = attn_output * gate
 
-        out, _ = self.o_proj(attn_output)
-        if output is not None:
-            output[:] = out
-        return out
+        return _project_attention_output(self, attn_output, output)
 
 
 def _sequence_parallel_dense_mlp_forward(mlp: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:

@@ -72,6 +72,13 @@
 #   Related PR: No upstream platform-specific ReplaySSM selector exists yet.
 #   Future plan: Remove when upstream supports the Ascend KDA configuration contract.
 # --------------------------------
+# * worker/patch_qwen3_5.py (packed MXFP8 decode):
+#   Target: Qwen3NextAttention.forward on Qwen3.5.
+#   Why: The packed input and output gate are visible together before projection.
+#   How: Route compatible A5 consumers through a graph-visible operator with runtime metadata checks.
+#   Related PR: https://github.com/vllm-project/vllm-ascend/pull/29086
+#   Future plan: Move dispatch upstream when the attention interface accepts packed QKV and gate.
+# --------------------------------
 # * worker/patch_qwen3_5.py (RecoverSSM):
 #   Target: QwenGatedDeltaNetAttention descriptors/forward and Qwen3.5/Qwen3-Next text model descriptors.
 #   Why: Qwen GDN has scalar gates and grouped Q/K heads, unlike KDA.

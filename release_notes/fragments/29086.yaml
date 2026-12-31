@@ -1,0 +1,5 @@
+pr: 29086
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, Qwen3.5 MXFP8 decode with a MooncakeConnectorV2 KV consumer can fuse attention preparation and output gating to reduce kernel launches for the 16-query-head, one-KV-head local layout.
