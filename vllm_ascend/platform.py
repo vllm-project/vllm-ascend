@@ -597,6 +597,29 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # Upstream update_block_size_for_backend() passes backend_classes[0] in
+        # layer construction order. Sparse MLA models (e.g. Kimi K3.1) construct
+        # their indexer before the main MLA layer, so backend_classes[0] can be
+        # an indexer backend. Resolve the main non-indexer backend so upstream's
+        # customize_spec(mla_spec) probe sees the main cache's packed geometry.
+        if vllm_config.model_config.use_mla and isinstance(backend_cls, type):
+            from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+            from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+
+            if issubclass(backend_cls, AscendSFAIndexerBackend):
+                non_ssm_backends = cls._find_non_ssm_backends(vllm_config)
+                backend_cls = next(
+                    (b for b in non_ssm_backends if isinstance(b, type) and issubclass(b, AscendSFABackend)),
+                    next(
+                        (
+                            b
+                            for b in non_ssm_backends
+                            if isinstance(b, type) and not issubclass(b, AscendSFAIndexerBackend)
+                        ),
+                        backend_cls,
+                    ),
+                )
+
         # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
         tree = get_tree_spec_config(vllm_config)
         if tree is not None:
