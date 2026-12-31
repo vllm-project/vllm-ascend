@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """DSV4.1 A5 DP8 x TP1 three-level (HBM -> DRAM -> UnderFS file) Memcache watch.
 
-The pool leg uses the smallest DRAM tier Memcache accepts (1 GB per rank) and
-watermarks below the documented 70/60. A load of 256 distinct 16K prefixes over
-1024 requests stores more than the tier holds, so Memcache evicts to the UBS IO
-UnderFS local-directory file backend; no raw block device is required. After
-the load and the timed waves, the tier-3 probe asserts the eviction/flush
-counters and the UnderFS files, then clears the local prefix cache and reads a
-small prompt back through the SSD->DRAM rewarm path. The A/B part compares the
-pool throughput with the local prefix-caching control.
+The pool leg uses a 4 GB DRAM tier per rank with watermarks below the documented
+70/60 and the UBS IO UnderFS local-directory file backend (no raw block device).
+The A/B throughput comparison runs first, on a clean DRAM tier: a light hit
+sequence warms the pool, then the timed perf waves measure pool vs local
+prefix-caching control. Running the eviction load before perf would leave the
+DRAM tier full and thrash the pool leg through UnderFS rewarm, so the heavy load
+is deferred to after_perf. There a load of 1024 distinct 16K prefixes over 4096
+requests overflows the tier, Memcache evicts to UnderFS, and the tier-3 probe
+asserts the eviction/flush counters and the UnderFS files, then clears the local
+prefix cache and reads a small prompt back through the SSD->DRAM rewarm path.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from tests.e2e.pull_request.kv_pool_watch import (
     reset_local_prefix_cache,
     resolve_model_path,
     run_pool_ab,
+    run_pool_hit_sequence,
     run_pool_load,
     snapshot_metrics,
 )
@@ -300,6 +303,28 @@ def test_dsv41_flash_fp8_memcache_ssd_dp8(tmp_path: Path) -> None:
         print(f"[kv_pool_acc] dsv41-a5 memcache-ssd answers={answers} tier3 answers={tier3_answers}", flush=True)
 
     def hit(runner: Any) -> dict[str, Any]:
+        # Light hit sequence only: keep the DRAM tier clean so the perf waves
+        # below measure the pool without load residue thrashing it. The heavy
+        # eviction load runs in verify_tier3 (after_perf), after the A/B gate.
+        summary = run_pool_hit_sequence(
+            runner,
+            block_size=BLOCK_SIZE,
+            prompt_tokens=len(prompt_ids),
+            prompt_ids=prompt_ids,
+            replicas=DP_SIZE,
+            max_tokens=MAX_OUTPUT_TOKENS,
+            lcm_block_size=BLOCK_SIZE,
+            min_hit_tokens=expected_pool_hit_tokens(len(prompt_ids), BLOCK_SIZE),
+            check_output=False,
+            answer_secret=SECRET,
+            tag=TAG,
+        )
+        summary["hit_outputs"] = summary["hit_outputs"][:1]
+        return summary
+
+    def verify_tier3(runner: Any) -> None:
+        # Drive eviction AFTER the perf waves so the A/B throughput gate above
+        # ran on a clean DRAM tier. This load overflows the tier to UnderFS.
         metrics_before = _read_memcache_metrics()
         state["evict_before"] = _metric(metrics_before, "memcache_evict_operations_total")
         state["flush_before"] = _metric(metrics_before, "memcache_flush_bytes_total")
@@ -311,18 +336,12 @@ def test_dsv41_flash_fp8_memcache_ssd_dp8(tmp_path: Path) -> None:
             tag=TAG,
         )
         assert result["pool_hits"] > 0, f"[{TAG}] the pool served no hit in {result['hit_waves']} hit waves"
-        # With storage prefetch enabled, L3 reads are served through the
-        # SSD->DRAM rewarm and may not increment get_hit_ssd; the tier-3
-        # evidence is asserted by verify_tier3 instead.
         print(
             f"[kv_pool_ssd] {TAG} load done: requests={LOAD_REQUESTS} prefixes={LOAD_PREFIXES} "
             f"pool_hits=+{result['pool_hits']:.0f} ssd_hits=+{result['ssd_hits']:.0f} "
             f"elapsed_s={result['elapsed']:.1f}",
             flush=True,
         )
-        return {"hit_outputs": []}
-
-    def verify_tier3(runner: Any) -> None:
         expected_hits = expected_pool_hit_tokens(len(tier3_prompt_ids), BLOCK_SIZE) * DP_SIZE
         deadline = time.monotonic() + TIER3_DRAIN_TIMEOUT_S
         metrics = _read_memcache_metrics()
