@@ -1,0 +1,4 @@
+pr: 28534
+entries:
+  - category: bugfix
+    text: Gated DeltaNet prefill with packed variable-length inputs can use Triton when the AscendC chunk operators are missing and prefill context parallelism is off.
