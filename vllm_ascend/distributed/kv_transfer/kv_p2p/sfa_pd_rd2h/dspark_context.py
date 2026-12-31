@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 MAX_DSPARK_CONTEXT_CHUNK_TOKENS = 64
 
 
-def uses_sfa_dspark_kv_transfer(vllm_config: VllmConfig) -> bool:
+def uses_sfa_dspark_kv_transfer(vllm_config: VllmConfig, *, builtin_only: bool = False) -> bool:
     """Opt into this backend's draft-KV protocol, including MultiConnector.
 
     P deliberately disables sparse offload, so connector selection, not the
@@ -35,6 +35,8 @@ def uses_sfa_dspark_kv_transfer(vllm_config: VllmConfig) -> bool:
         return False
     if not (transfer.is_kv_producer or transfer.is_kv_consumer):
         return False
+    if builtin_only and getattr(transfer, "kv_connector_module_path", None) is not None:
+        return False
     pending = [(transfer.kv_connector, transfer.kv_connector_extra_config or {})]
     while pending:
         name, extra = pending.pop()
@@ -44,6 +46,7 @@ def uses_sfa_dspark_kv_transfer(vllm_config: VllmConfig) -> bool:
             pending.extend(
                 (child.get("kv_connector"), child.get("kv_connector_extra_config") or {})
                 for child in extra.get("connectors", ())
+                if not builtin_only or child.get("kv_connector_module_path") is None
             )
     return False
 

@@ -143,7 +143,12 @@ def selection_impl():
         use_dcp=False,
         use_pcp=False,
         vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(method="dspark", enforce_eager=True),
+            speculative_config=SimpleNamespace(
+                method="dspark",
+                enforce_eager=True,
+                draft_model_config=SimpleNamespace(use_mla=True),
+                prefill_context_kv_only=False,
+            ),
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type="kimi_k31"), max_model_len=16384, enforce_eager=True
             ),
@@ -185,10 +190,12 @@ def k3_impl():
     return impl
 
 
-def test_k3_dspark_selection(monkeypatch):
+@pytest.mark.parametrize("target", ["KimiK3ForConditionalGeneration", "OtherTarget"])
+def test_dspark_mla_selection(monkeypatch, target):
     monkeypatch.setattr(sink, "version", lambda _: "0.6.0.post2")
     impl = k3_impl()
     cfg = impl.vllm_config
+    cfg.speculative_config.target_model_config.architecture = target
     cfg.cache_config = SimpleNamespace(block_size=64, user_specified_block_size=False)
     kwargs = dict(is_a3=True, supports_pd_layout=use_component_major_mla_pd_layout)
     assert sink.supports_a3_mla(impl, is_draft=True, **kwargs)
@@ -199,7 +206,9 @@ def test_k3_dspark_selection(monkeypatch):
         (impl, "use_pcp", True),
         (impl, "sliding_window", 256),
         (cfg.speculative_config, "method", "mtp"),
-        (cfg.speculative_config, "target_model_config", None),
+        (cfg.speculative_config, "draft_model_config", None),
+        (cfg.speculative_config.draft_model_config, "use_mla", False),
+        (cfg.speculative_config, "prefill_context_kv_only", True),
         (sink, "version", lambda _: "0.5.0"),
     ):
         with monkeypatch.context() as patcher:
@@ -250,7 +259,7 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
 @pytest.mark.parametrize(
     "reason",
     [
-        "model",
+        "non_mla_draft",
         "method",
         "no_spec",
         "page",
@@ -266,8 +275,8 @@ def test_dflash_window_rejects_dcp_with_split_provider(monkeypatch):
 def test_unsupported_config_retains_fia(reason):
     impl = selection_impl()
     cfg = impl.vllm_config
-    if reason == "model":
-        cfg.model_config.hf_config.model_type = "deepseek_v3"
+    if reason == "non_mla_draft":
+        cfg.speculative_config.draft_model_config.use_mla = False
     elif reason == "method":
         cfg.speculative_config.method = "eagle"
     elif reason == "no_spec":

@@ -35,7 +35,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, supports_a3_mla
+from vllm_ascend.attention.a3_mla_sink import A3MLAAdapter, A3MLAConfig, get_a3_mla_ops, is_k3_target, supports_a3_mla
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
@@ -70,7 +70,6 @@ from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
     is_dcp_enabled,
     is_pcp_enabled,
-    is_replicated_draft_model_tag,
     mark_fused_preprocess_lora_unsupported,
     maybe_save_kv_layer_to_connector,
     merge_prefill_chunks,
@@ -81,7 +80,7 @@ from vllm_ascend.attention.utils import (
     wait_for_kv_layer_from_connector,
 )
 from vllm_ascend.compilation.updatable_graph import get_capture_resource, register_task
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, supports_component_major_mla_pd
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
@@ -1394,8 +1393,10 @@ class AscendMLAImpl(MLAAttentionImpl):
         if supports_a3_mla(
             self,
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,
-            is_draft=is_replicated_draft_model_tag(),
-            supports_pd_layout=lambda config: use_component_major_mla_pd_layout(config, impl=self),
+            is_draft=backends.model_tag == "dspark_head"
+            if getattr(self.speculative_config, "method", None) == "dspark"
+            else backends.model_tag == "dflash_head",
+            supports_pd_layout=self._supports_a3_mla_pd,
             dflash_draft_window=dflash_draft_window,
         ):
             ops = get_a3_mla_ops()
@@ -1413,6 +1414,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._flashmla_strided_kv_writer = self._enable_flashmla_strided_kv_writer()
         self._quant_flashmla_writer_scales: tuple[torch.Tensor, torch.Tensor] | None = None
         self._quant_flashmla_prolog_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def _supports_a3_mla_pd(self, config: VllmConfig) -> bool:
+        # Kimi must agree with the runner's MultiConnector cache layout.
+        if (
+            config.speculative_config.method != "dspark"
+            or is_k3_target(config)
+            or config.model_config.hf_config.model_type == "kimi_k31"
+        ):
+            return use_component_major_mla_pd_layout(config, impl=self)
+        # The built-in SFA transport also supplies separate NoPE and RoPE views.
+        return supports_component_major_mla_pd(config) or uses_sfa_dspark_kv_transfer(config, builtin_only=True)
 
     def _supports_flashmla(self, supported_q_heads: frozenset[int]) -> bool:
         return (
