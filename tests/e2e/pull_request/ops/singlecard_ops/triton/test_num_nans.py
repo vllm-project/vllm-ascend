@@ -23,10 +23,11 @@ prefix. This file adds the dimensions that sweep does not cover:
    guarding against a CANN ``isnan`` that degenerates into an infinity or
    exponent-class check.
 
-Kernel signature (unchanged):
+Kernel signature:
     _num_nans_kernel(
-        logits_ptr,               # logits [num_reqs, vocab_size]
+        logits_ptr,               # logits [num_rows, vocab_size]
         logits_stride,            # stride(0) of logits
+        cu_num_logits_ptr,        # int32 prefix sums of rows per request [num_reqs + 1]
         num_nans_ptr,             # int32 output [num_reqs]
         vocab_size,               # vocab size
         BLOCK_SIZE: tl.constexpr, # block size for iteration
@@ -96,13 +97,16 @@ def _inject_nans(logits: torch.Tensor, num_nan: int, layout: str, gen: torch.Gen
             logits[row, idx] = float("nan")
 
 
-def _run_kernel(logits: torch.Tensor) -> torch.Tensor:
+def _run_kernel(logits: torch.Tensor, cu_num_logits: torch.Tensor | None = None) -> torch.Tensor:
     """Launch _num_nans_kernel on the NPU tensor and return the CPU counts."""
     num_reqs, vocab_size = logits.shape
-    num_nans = torch.empty(num_reqs, dtype=torch.int32, device=logits.device)
-    _num_nans_kernel[(num_reqs,)](
+    if cu_num_logits is None:
+        cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=logits.device)
+    num_nans = torch.empty(cu_num_logits.shape[0] - 1, dtype=torch.int32, device=logits.device)
+    _num_nans_kernel[(num_nans.shape[0],)](
         logits,
         logits.stride(0),
+        cu_num_logits,
         num_nans,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
@@ -186,4 +190,36 @@ class TestNumNansKernelPrecision:
 
         logits_npu = logits.to(device=self.device)
         num_nans = _run_kernel(logits_npu)
+        torch.testing.assert_close(num_nans, expected, rtol=0, atol=0)
+
+    @pytest.mark.skipif(
+        get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3), reason="Requires Ascend A2/A3"
+    )
+    @pytest.mark.parametrize(
+        "cu_num_logits",
+        [
+            [0, 2, 5, 5, 6],  # multi-row request followed by an empty request
+            [0, 0, 3, 3, 5, 5],  # leading, interior, and trailing empty requests
+            [0, 1, 1, 1, 4],  # consecutive empty requests
+        ],
+        ids=["multi_row_and_empty", "empty_requests", "consecutive_empty"],
+    )
+    def test_num_nans_per_request_rows(self, cu_num_logits):
+        """Per-request row ranges aggregate NaN counts, including empty requests."""
+        num_rows, vocab_size = cu_num_logits[-1], 512
+        logits = torch.randn(num_rows, vocab_size, dtype=torch.float32)
+        for row in range(num_rows):
+            num_nan = (row * 17 + 3) % (vocab_size // 4)
+            logits[row, torch.randperm(vocab_size, generator=self.gen)[:num_nan]] = float("nan")
+
+        expected = torch.tensor(
+            [
+                int(_num_nans_ref(logits[cu_num_logits[i] : cu_num_logits[i + 1]]).sum())
+                for i in range(len(cu_num_logits) - 1)
+            ],
+            dtype=torch.int32,
+        )
+        logits_npu = logits.to(device=self.device)
+        cu_num_logits_npu = torch.tensor(cu_num_logits, dtype=torch.int32, device=self.device)
+        num_nans = _run_kernel(logits_npu, cu_num_logits_npu)
         torch.testing.assert_close(num_nans, expected, rtol=0, atol=0)

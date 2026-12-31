@@ -1,65 +1,67 @@
 # _num_nans_kernel
 
-## 功能说明
+## Description
 
-- 算子功能：`_num_nans_kernel` 逐请求（逐行）统计 logits 中的 NaN 数量，
-  输出 INT32 计数张量，供采样链路上报 `num_nans_in_logits` 指标（如
-  `recompute_scheduler` 依据该指标判断 logits 质量并触发重算）。生产环境经
-  `vllm_ascend/triton_kernel_overrides.py` 将上游
-  `vllm.v1.worker.gpu.metrics.logits.get_num_nans` 整体替换为本实现（包装
-  函数为 `get_num_nans`）。
-
-- 计算公式（逐行独立处理，`r` 为请求行索引）：
+- **Function**: `_num_nans_kernel` counts the NaNs in logits within the row range of each request and outputs an INT32 count tensor, which is reported on the sampling path as the `num_nans_in_logits` metric (consumed by `raise_if_nan_logits` in `vllm/v1/worker/utils.py` when `VLLM_RAISE_ON_LOGIT_NANS` is enabled, and by the corruption flag in `vllm/v1/metrics/stats.py`). In production, `vllm_ascend/triton_kernel_overrides.py` replaces the whole upstream `vllm.v1.worker.gpu.metrics.logits.get_num_nans` with this implementation (the wrapper function is `get_num_nans`). Each request may correspond to multiple rows or zero rows, and the row range is given by the prefix sums `cu_num_logits`.
+- **Formula** (`r` is the request index and `cu_num_logits` has length `num_reqs + 1`):
 
     $$
-    num\_nans[r] = \sum_{i=0}^{vocab\_size-1} \mathbb{1}\left[isnan(logits[r, i])\right]
+    num\_nans[r] = \sum_{row=cu\_num\_logits[r]}^{cu\_num\_logits[r+1]-1} \sum_{i=0}^{vocab\_size-1} \mathbb{1}\left[isnan(logits[row, i])\right]
     $$
 
-- 算法流程（逐行并行，`tl.program_id(0)` 即请求行索引）：
+  When `cu_num_logits[r] == cu_num_logits[r + 1]`, the request is empty and its count is 0.
 
-    1. 按 `BLOCK_SIZE` 分块遍历该行 vocab 维度（`vocab_size` 不是
-       `BLOCK_SIZE` 整数倍时多一轮迭代）。
-    2. 掩码加载 `block < vocab_size`，越界位置以 `other=0` 填充（0 非
-       NaN，不会污染计数）。
-    3. 加载数据转为 FLOAT32，调用 CANN libdevice 的 `isnan` 判 NaN，结果转
-       INT32。
-    4. `tl.sum` 块内求和并累加到标量 `num_nans`。
-    5. 循环结束后将该行总计数写入 `num_nans_ptr[r]`。
+- **Algorithm flow** (processed per request in parallel, where `tl.program_id(0)` is the request index):
+    1. Read the request's row range `[start, end)` from `cu_num_logits_ptr` (converted to INT64).
+    2. Iterate over each row in the range and chunk the row's vocab dimension by `BLOCK_SIZE` (one extra iteration is needed when `vocab_size` is not an integer multiple of `BLOCK_SIZE`).
+    3. Load with the mask `block < vocab_size` and fill out-of-range positions with `other=0` (0 is not NaN and does not pollute the count).
+    4. Convert the loaded data to FLOAT32, call the CANN libdevice `isnan` to identify NaNs, and convert the result to INT32.
+    5. Sum the block with `tl.sum` and accumulate into the scalar `num_nans`.
+    6. After processing all rows of the request, store the total count into `num_nans_ptr[r]`.
+- **Supported modes**: Atlas A2, Atlas A3, and 950PR&950DT Products (Triton kernel).
 
-## 与上游实现的差异
+## Parameters
 
-- 上游 vLLM 版本（`vllm/v1/worker/gpu/metrics/logits.py`）的 libdevice 从
-  `torch._inductor.runtime.triton_helpers` 导入，会解析到 CUDA 符号，在
-  Ascend 上内核编译失败；且其启动路径依赖 `triton.experimental.gluon.nvidia`，
-  triton-ascend 不提供该模块。
-- vLLM Ascend 版本直接导入 `triton.language.extra.cann.libdevice`，内核逻辑
-  与上游一致，仅 libdevice 来源不同。
-- 通过 kernel dispatcher 注册整体替换 `sampler.get_num_nans` 与
-  `rejection_sampler.get_num_nans`；待编译器与 Triton Ascend toolkit 支持上游
-  实现后可回退（见 `triton_kernel_overrides.py` 内注释）。
-
-## 参数说明
-
-| 参数名 | 输入/输出/属性 | 描述 | 数据类型 | 数据格式 |
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
 |:--------|:----------------|:------|:---------|:---------|
-| logits_ptr | 输入 | 二维 `[num_reqs, vocab_size]` logits 张量。 | FLOAT32 | ND |
-| logits_stride | 属性 | `logits` 的 stride(0)，即行跨度。 | INT | - |
-| num_nans_ptr | 输出 | 一维 `[num_reqs]`，每行的 NaN 计数。 | INT32 | ND |
-| vocab_size | 属性 | vocab 维度长度。 | INT | - |
-| BLOCK_SIZE | 属性 | 常量，分块遍历宽度，生产固定为 8192。 | constexpr INT | - |
+| logits_ptr | Input | 2D `[num_rows, vocab_size]` logits tensor, where `num_rows` is the total number of rows across all requests. | FP32/FP16/BF16 | ND |
+| logits_stride | Attribute | `stride(0)` of `logits`, i.e. the row stride. | INT | - |
+| cu_num_logits_ptr | Input | 1D `[num_reqs + 1]` prefix sums of row ranges; request `r` processes rows `[cu_num_logits[r], cu_num_logits[r + 1])`. | INT32 | ND |
+| num_nans_ptr | Output | 1D `[num_reqs]` tensor, the total NaN count within each request's row range. | INT32 | ND |
+| vocab_size | Attribute | Length of the vocab dimension. | INT | - |
+| BLOCK_SIZE | Attribute | Constant, chunk width for the vocab traversal, fixed to 8192 in production. | constexpr INT | - |
 
-## 约束说明
+## Constraints
 
-- `logits` 必须为二维 FLOAT32；按 `logits_stride + 偏移` 访问行内元素，
-  支持行跨度大于 `vocab_size` 的排布。
-- `num_nans` 必须为一维 INT32，长度等于 `num_reqs`。
-- `BLOCK_SIZE` 生产固定 8192；`vocab_size` 小于 `BLOCK_SIZE` 时靠掩码保护，
-  大于时多轮迭代，两者均正确。
-- 每个 program 只处理一个请求行，grid 尺寸应为 `(num_reqs,)`。
-- 输出为精确整数计数，无浮点累加误差，对比应逐位相等
-  （`rtol=0, atol=0`）。
+- `logits` must be a 2D floating-point tensor (FLOAT32, BF16, or FP16); each loaded block is upcast to FLOAT32 inside the kernel, and row `row` is addressed as `row * logits_stride + offset`, so layouts with a row stride larger than `vocab_size` are supported.
+- `cu_num_logits` must be a 1D INT32 tensor of length `num_reqs + 1`, with a first element of 0, a last element not exceeding `logits.shape[0]`, and monotonically non-decreasing values; empty request ranges are allowed.
+- `num_nans` must be a 1D INT32 tensor of length `num_reqs` (that is, `cu_num_logits.shape[0] - 1`).
+- `BLOCK_SIZE` is fixed to 8192 in production; when `vocab_size` is smaller than `BLOCK_SIZE` the mask protects the load, and when it is larger the kernel iterates multiple times; both cases are correct.
+- Each program handles one request (which may contain multiple rows), so the grid size must be `(num_reqs,)`.
+- The output is an exact integer count with no floating-point accumulation error, so comparisons must be bit-exact (`rtol=0, atol=0`).
 
-## 调用示例
+## Origin and Differences
+
+- **Origin**: Derived from the upstream vLLM `vllm/v1/worker/gpu/metrics/logits.py` implementation (`get_num_nans` / `_num_nans_kernel`), reimplemented as an Ascend NPU Triton kernel.
+- **Differences**:
+    - libdevice import: upstream imports `tldevice` from `vllm.triton_utils` (which re-exports `triton.language.extra.libdevice`), so `isnan` resolves to CUDA symbols and fails to compile on Ascend. vLLM Ascend calls `tl.extra.cann.libdevice.isnan` from `triton.language.extra.cann.libdevice` directly.
+    - Algorithm and launch: upstream aggregates NaNs per request using `cu_num_logits`, launches a 2D grid (`(num_reqs, cdiv(vocab_size, BLOCK_SIZE))`), iterates each request's rows while handling vocab blocks with `tl.program_id(1)`, and accumulates into a zero-initialized output tensor with `tl.atomic_add`. vLLM Ascend launches a 1D grid over requests (`(num_reqs,)`), loops over each request's rows and vocab blocks inside the kernel, accumulates into a scalar, and writes the per-request result with `tl.store`. Unlike upstream's required `cu_num_logits` argument, the Ascend wrapper makes `cu_num_logits` optional and defaults to one row per request via `torch.arange`.
+    - Integration: the whole upstream `get_num_nans` is replaced through the kernel dispatcher registration on `vllm.v1.worker.gpu.metrics.logits.get_num_nans`; it can be reverted once the compiler and Triton-Ascend toolkit support the upstream implementation (see the comment in `triton_kernel_overrides.py`).
+
+## Test Cases
+
+The accuracy UT is located at
+`tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py` and tests this Ascend kernel directly, comparing bit-exactly (`rtol=0, atol=0`) against the CPU reference implementation (`torch.isnan(logits).sum(dim=-1).to(torch.int32)`):
+
+- Parameter combinations: `dtype ∈ {fp32, bf16, fp16}` × 7 fixed `SHAPE_CASES` scenes `(num_reqs, vocab_size, layout, frac_nan)` covering vocab 128/5000/8192/10000/16384, prefix/scattered layouts, and `frac_nan ∈ {0.0, 0.1, 0.5, 1.0}` (including tail masking, non-power-of-two, and single-block/multi-block cases), 21 combinations in total; `frac_nan=0.0/1.0` also covers the all-non-NaN and all-NaN boundaries. Data is constructed on CPU in fp32, injected with NaNs, and then converted to the target dtype; the reference is computed on the converted tensor, verifying that low-precision inputs do not lose or falsely produce NaNs after the kernel's `.to(tl.float32)` upcast.
+- Special values: `test_num_nans_special_values_not_counted` tiles ±Inf/±0.0/max-finite/min-normal/subnormal across the row and requires a count of 0; another row overlays scattered NaNs on top of them and requires an exact count, preventing CANN `isnan` from degenerating into an infinity/exponent-style check.
+- Multi-row requests: `test_num_nans_per_request_rows` covers one request spanning multiple rows and empty request ranges (at the beginning/middle/end and consecutive empty requests), verifying NaN counts are aggregated over the row range given by `cu_num_logits`.
+
+```bash
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py
+```
+
+## Example
 
 ```python
 import torch
@@ -73,43 +75,24 @@ device = "npu"
 num_reqs, vocab_size = 4, 4096
 
 logits = torch.randn(num_reqs, vocab_size, dtype=torch.float32, device=device)
-logits[0, :10] = float("nan")  # 请求 0 注入 10 个 NaN
+logits[0, :10] = float("nan")  # inject 10 NaNs into request 0
 
-# 方式一：生产包装函数（patch 后 sampler 实际调用的入口）
-num_nans = get_num_nans(logits)
+# One row per request: cu_num_logits = [0, 1, 2, ..., num_reqs]
+cu_num_logits = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
 
-# 方式二：直接启动内核（与精度 UT 一致）
+# Option 1: production wrapper function (the entry point called by sampler after patching)
+num_nans = get_num_nans(logits, cu_num_logits)
+
+# Option 2: launch the kernel directly (same as the accuracy UT)
 num_nans = torch.empty(num_reqs, dtype=torch.int32, device=device)
 _num_nans_kernel[(num_reqs,)](
     logits,
     logits.stride(0),
+    cu_num_logits,
     num_nans,
     vocab_size,
     BLOCK_SIZE=8192,
 )
 torch.npu.synchronize()
-print(num_nans.cpu())  # 期望 [10, 0, 0, 0]
-```
-
-## test ut
-
-精度 UT 位于
-`tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py`，
-直接测试本 Ascend 内核，与 CPU 参考实现
-（`torch.isnan(logits).sum(dim=-1).to(torch.int32)`）逐位比对
-（`rtol=0, atol=0`）：
-
-- 参数组合：`dtype ∈ {fp32, bf16, fp16}` × NaN 布局（行头连续 / 逐行
-  随机散布） × 形状（`(num_reqs, vocab_size)` 覆盖 128/5000/8192/10000/
-  16384，含尾部掩码、非 2 幂、单块/多块 + 部分尾部掩码组合） ×
-  `frac_nan ∈ {0.0, 0.1, 0.5, 1.0}`，共 120 组；`frac_nan=0.0/1.0` 同时
-  覆盖全无 NaN 与全 NaN 边界。数据在 CPU 上以 fp32 构造并注入 NaN 后
-  再转目标 dtype，参考值按转换后的张量计算，验证低精度输入经内核
-  `.to(tl.float32)` 上转后 NaN 不丢失、不误产生。
-- 特殊值专项：`test_num_nans_special_values_not_counted`，将 ±Inf/±0.0/
-  max-finite/min-normal/subnormal 平铺满行，要求计数为 0；另一行在其上
-  叠加散布 NaN，要求恰好计数，防止 CANN `isnan` 退化为无穷/指数类判断。
-
-```bash
-pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_num_nans.py
+print(num_nans.cpu())  # expected [10, 0, 0, 0]
 ```
