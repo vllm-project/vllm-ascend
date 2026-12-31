@@ -648,14 +648,19 @@
 #    Why:
 #       Qwen3.5 target attention launches separate operations for MRoPE lookup
 #       and the RMSNorm weight offsets before splitting QKV.
+#       Gated full attention also materializes two BF16 intermediates before
+#       per-token INT8 quantization in the output projection.
 #    How:
 #       For contiguous BF16 QKV and a BF16 rotary cache on the same device as
 #       positions, the Triton split kernel looks up rotary values and adds the
 #       unit offsets. MTP and incompatible inputs keep the pre-gathered path.
+#       Eligible Qwen3.5 decoder layers register a fused gate and dynamic quantizer
+#       and pass the INT8 rows and scales to the existing row-parallel projection.
 #    Related PR:
 #       https://github.com/vllm-project/vllm-ascend/pull/25878
 #    Future Plan:
-#       Remove the override when upstream supports the fused Ascend attention preparation.
+#       Remove the override when upstream supports fused Ascend attention
+#       preparation and the dynamic INT8 output gate.
 #
 # ** 15. File: worker/patch_qwen3_dflash.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

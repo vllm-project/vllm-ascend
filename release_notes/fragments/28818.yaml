@@ -1,0 +1,7 @@
+pr: 28818
+entries:
+  - category: performance
+    text: >-
+      Qwen3.5 full attention now combines output gating and dynamic INT8
+      quantization for compatible W8A8 deployments, avoiding two intermediate
+      BF16 tensors per layer.
