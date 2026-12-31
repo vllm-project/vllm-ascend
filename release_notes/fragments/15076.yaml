@@ -1,0 +1,12 @@
+pr: 15076
+entries:
+  - category: feature
+    text: >-
+      Users can now serve LoRA adapters for DeepSeek-V4.1 language-model attention,
+      shared-expert, and per-channel W4A8 routed-expert projections on Atlas A3
+      under `data_parallel_size=1` (TP and TP+EP with
+      `--additional-config '{"enable_fused_mc2":0}'`), across `FULL_DECODE_ONLY`
+      ACL graph capture and `--enforce-eager`.
+    highlight: true
+    model: DeepSeek-V4.1-Flash
+    hardware: [A3]

@@ -116,3 +116,42 @@ def test_dp_pcp_split_table_round_trip_preserves_query_and_head_order(runtime, m
         expected = ids[:, 0, 0].view(-1, 1, 1) * 100 + torch.arange(8).view(1, 8, 1)
         torch.testing.assert_close(output, expected)
         assert parallel.gather_engram_hashes(ids, dp_shared_memory=True) is ids
+
+
+@pytest.mark.parametrize(
+    "dp_size,pcp_size,engram_size,counts,expected_slices",
+    [
+        # Single-node DP4 x PCP2 -> engram_size=8 spans all 4 DP ranks.
+        (4, 2, 8, [512, 1024, 64, 128], {(d, p): 1024 for d in range(4) for p in range(2)}),
+        # Two-node DP8 x PCP2 -> engram_size=8 spans DP0..3 on node 0 and DP4..7 on node 1.
+        (
+            8,
+            2,
+            8,
+            [512, 1024, 64, 128, 32, 48, 256, 16],
+            {
+                **{(d, p): 1024 for d in range(4) for p in range(2)},
+                **{(d, p): 256 for d in range(4, 8) for p in range(2)},
+            },
+        ),
+        # Sub-DP PCP slice (DP1 x PCP8, engram_size=4).
+        (1, 8, 4, [777], {(0, p): 777 for p in range(8)}),
+    ],
+)
+def test_dp_pcp_engram_slot_maps_flattened_ranks_to_dp_slice(
+    runtime, monkeypatch, dp_size, pcp_size, engram_size, counts, expected_slices
+):
+    _, ascend, context = runtime
+    ascend.scheduler_config.recompute_scheduler_enable = False
+    context.dp_metadata.num_tokens_across_dp_cpu = torch.tensor(counts)
+
+    for (dp_rank, pcp_rank), expected in expected_slices.items():
+        flat_rank = dp_rank * pcp_size + pcp_rank
+        engram_rank = flat_rank % engram_size
+        dp_group = SimpleNamespace(rank_in_group=dp_rank, world_size=dp_size)
+        pcp_group = SimpleNamespace(rank_in_group=pcp_rank, world_size=pcp_size)
+        engram_group = SimpleNamespace(rank_in_group=engram_rank, world_size=engram_size)
+        monkeypatch.setattr(parallel, "get_dp_group", lambda g=dp_group: g)
+        monkeypatch.setattr(parallel, "get_pcp_group", lambda g=pcp_group: g)
+        monkeypatch.setattr(parallel, "get_engram_dp_group", lambda g=engram_group: g)
+        assert parallel.engram_gathered_num_tokens() == expected

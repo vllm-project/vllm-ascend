@@ -12,9 +12,9 @@ meta:
     ascend_950dt: [ascend_w8a8_mxfp8]
   hardware:
     ascend_950pr_8x: verified
-    ascend_950dt: supported
-    ascend_910b: supported
-    ascend_910c: supported
+    ascend_950dt: verified
+    ascend_910b: verified
+    ascend_910c: verified
 hardware_notes:
   ascend_950pr_8x:
     title: vLLM Ascend A5 image required
@@ -248,8 +248,6 @@ presets:
     args: &a2_pd_args
       - --host
       - 0.0.0.0
-      - --enable-chunked-prefill
-      - --enable-prefix-caching
       - --max-model-len
       - '1048576'
       - --limit-mm-per-prompt
@@ -260,7 +258,6 @@ presets:
       - int8
       - --attention-config.indexer_kv_dtype
       - int8
-      - --async-scheduling
       - --prefix-cache-retention-interval
       - None
     env: &a2_pd_env
@@ -302,8 +299,6 @@ presets:
           - --max-num-batched-tokens
           - '8192'
           - --enforce-eager
-          - --additional-config
-          - &a2_p_additional '{"enable_flashcomm1":false}'
         json_args:
           --kv-transfer-config: &a2_p_live
             kv_connector: MooncakeConnectorV2
@@ -334,7 +329,7 @@ presets:
           - --compilation-config
           - '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
           - --additional-config
-          - &a2_d_additional '{"enable_shared_expert_dp":true,"scheduler_config":{"recompute_scheduler_enable":true},"enable_flashcomm1":false,"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
+          - &a2_d_additional '{"enable_shared_expert_dp":true,"scheduler_config":{"recompute_scheduler_enable":true},"ascend_compilation_config":{"enable_npugraph_ex":true,"enable_static_kernel":false,"enable_super_kernel":false}}'
         json_args:
           --kv-transfer-config: &a2_d_live
             kv_connector: MooncakeConnectorV2
@@ -471,8 +466,6 @@ presets:
           - --max-num-batched-tokens
           - '8192'
           - --enforce-eager
-          - --additional-config
-          - *a2_p_additional
         json_args:
           --kv-transfer-config:
             kv_connector: MultiConnector
