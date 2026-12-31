@@ -218,8 +218,11 @@ def _assert_manager_bucket_widths(manager, layers, device):
         layers.context_factory,
     )
     padding_marker = None
+    graph_bucket = None
 
     def run_graph_runner(*inputs):
+        assert graph_bucket is not None
+        assert [tensor.shape[0] for tensor in inputs] == [graph_bucket] * 4
         if padding_marker is not None:
             num_rows, marker = padding_marker
             padding = inputs[0][num_rows:]
@@ -232,6 +235,7 @@ def _assert_manager_bucket_widths(manager, layers, device):
         for requested_bucket, executed_bucket in ((None, _expected_bucket(rows.numel())), (256, 256)):
             marker = 7.0
             padding_marker = (rows.numel(), marker)
+            graph_bucket = executed_bucket
             replay_calls.clear()
             layers.rows = rows
             layers.num_actual_rows = rows.numel()
@@ -251,6 +255,7 @@ def _assert_manager_bucket_widths(manager, layers, device):
         assert {key: entry.capture for key, entry in original_runner.entries.items()} == captured_entries
     finally:
         padding_marker = None
+        graph_bucket = None
         manager.breakable_cg_runner = original_runner
         original_runner._replay = original_replay
         manager.largest_buffer.clear_padding(rows.numel())
