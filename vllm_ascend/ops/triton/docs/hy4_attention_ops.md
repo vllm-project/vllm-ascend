@@ -96,10 +96,10 @@ Ascend 950DT/CANN 9.3.0.P253, torch/torch-npu 2.13 and Triton-Ascend 3.6.
 Selected token IDs were compared exactly. Matched model checks are pending;
 these operator results do not establish an end-to-end accuracy score.
 
-The existing [C8 attention NPU test](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. The IndexPool results above do not qualify the other attention entries.
+The existing [C8 attention NPU test](../../../../tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py) exercises the corresponding public wrapper/composition. Integer IDs, masks and raw copies require exact comparisons; floating arithmetic uses that test's independent reference and explicit tolerance. The IndexPool results above do not qualify the other attention entries.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_hy4_c8_sparse_attention.py
 ```
 
 Host/model regression entry:

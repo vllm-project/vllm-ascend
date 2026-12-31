@@ -7,6 +7,7 @@ import torch
 from vllm_ascend.ops.linear import AscendQKVParallelLinear, AscendReplicatedLinear
 from vllm_ascend.ops.linear_op import CustomReplicatedOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
+from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
@@ -34,8 +35,12 @@ def can_reuse_qsa_dynamic_quant(main, side) -> bool:
         or side.bias is not None
     ):
         return False
+    # Both slices of a packed projection must use the same weight loader.
     adapters = (main.quant_method, side.quant_method)
-    if any(type(adapter) is not AscendLinearMethod for adapter in adapters):
+    if not (
+        all(type(adapter) is AscendLinearMethod for adapter in adapters)
+        or all(type(adapter) is AscendInt8PerChannelOnlineLinearMethod for adapter in adapters)
+    ):
         return False
     schemes = tuple(adapter.quant_method for adapter in adapters)
     if all(type(scheme) is AscendW8A8DynamicLinearMethod for scheme in schemes):

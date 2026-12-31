@@ -797,7 +797,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```bash
     PROXY_PORT="<PROXY_PORT>"
@@ -914,7 +914,7 @@ The Decode launcher is located at [`vllm-ascend/examples/external_online_dp/laun
         --decoder-ports '<D0_API_PORT>' '<D1_API_PORT>' '<D2_API_PORT>' '<D3_API_PORT>'
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```bash
     PROXY_PORT="<PROXY_PORT>"
@@ -2328,7 +2328,7 @@ On A3, each standalone provider contributes `1GB` of host DRAM and engine client
 
     Deploy `launch_online_dp.py` on the D nodes and save the matching Decode template as `run_dp_template.sh` in the same directory. Run the following command from that directory on each Decode node to start one local data-parallel rank across all 16 NPUs.
 
-    D0–D3 form a single DP4 instance with TP16 and DCP16. Leave the launcher’s PCP and PP settings at their defaults.
+    D0–D3 form a single DP4 instance with TP16 and DCP16. Leave the launcher's PCP and PP settings at their defaults.
 
     ```bash
     python launch_online_dp.py \
@@ -2992,7 +2992,7 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
 
     **Start Decode (D0–D7)**
 
-    Run the following command on each Decode node from the directory containing both scripts. Use the high-throughput Decode template from [Section 5.4.1](#541-create-the-engine-templates). Leave the launcher’s PCP and PP settings at their defaults.
+    Run the following command on each Decode node from the directory containing both scripts. Use the high-throughput Decode template from [Section 5.4.1](#541-create-the-engine-templates). Leave the launcher's PCP and PP settings at their defaults.
 
     ```bash
     python launch_online_dp.py \
@@ -3032,7 +3032,7 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         --decoder-ports "${DECODER_PORTS[@]}"
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```bash
     PROXY_PORT="<PROXY_PORT>"
@@ -3121,7 +3121,7 @@ Atlas 800I A3 uses 2 Prefill instances (4 nodes each) + 1 shared Decode instance
         --decoder-ports "${DECODER_PORTS[@]}"
     ```
 
-    Alternatively, use the MindIE-Motor Coordinator as the inference proxy for PD disaggregation.
+    Alternatively, use the MindIE Motor Coordinator as the inference proxy for PD disaggregation.
 
     ```bash
     PROXY_PORT="<PROXY_PORT>"

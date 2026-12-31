@@ -17,7 +17,6 @@
 
 from vllm.triton_utils import HAS_TRITON
 
-import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 # The platform hook registers NPU Triton overrides with the vLLM dispatcher
@@ -46,8 +45,6 @@ else:
 
 import vllm_ascend.patch.worker.patch_deepseek_mtp  # noqa
 import vllm_ascend.patch.worker.patch_deepseek_v2  # noqa
-
-import vllm_ascend.patch.worker.patch_fused_moe  # noqa
 
 import vllm_ascend.patch.worker.patch_uva  # noqa
 import vllm_ascend.patch.worker.patch_input_batch  # noqa

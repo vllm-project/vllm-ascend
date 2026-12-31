@@ -344,3 +344,103 @@ def test_full_replay_skips_forward_context_when_no_pending_engram(monkeypatch):
     manager.run_fullgraph(desc)
     prepare_engram.assert_not_called()
     manager._updatable_graph_replay.assert_called_once()
+
+
+def test_pw_replay_refreshes_pending_engram_before_replay(monkeypatch):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    calls = []
+    metadata = Mock()
+
+    def prepare_engram():
+        calls.append("lookup")
+        return {"engram_lookups": {"layer": "fresh"}}
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = True
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=True,
+            device_metadata=metadata,
+        )
+    )
+
+    def replay(_self, model, model_inputs):
+        calls.append("replay")
+        assert model_inputs["engram_lookups"] == {"layer": "fresh"}
+        return "result"
+
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
+    # The PIECEWISE caller already owns the ForwardContext; do not recreate it.
+    monkeypatch.setattr(graph_mod, "set_forward_context", Mock(side_effect=AssertionError("unexpected context")))
+    model_inputs = {"engram_lookups": {"layer": "stale"}}
+
+    assert manager.run_pw_graph(object(), model_inputs) == "result"
+    assert calls == ["lookup", "replay"]
+    assert model_inputs == {"engram_lookups": {"layer": "fresh"}}
+    metadata.finish.assert_called_once_with()
+
+
+@pytest.mark.parametrize("use_breakable,pending", [(True, False), (False, True)])
+def test_pw_replay_skips_engram_refresh_when_not_applicable(monkeypatch, use_breakable, pending):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    prepare_engram = Mock()
+    metadata = Mock()
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = use_breakable
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=pending,
+            device_metadata=metadata,
+        )
+    )
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", lambda _self, model, inputs: "result")
+    model_inputs = {"engram_lookups": {"layer": "stale"}}
+
+    assert manager.run_pw_graph(object(), model_inputs) == "result"
+    prepare_engram.assert_not_called()
+    assert model_inputs == {"engram_lookups": {"layer": "stale"}}
+    if use_breakable:
+        metadata.finish.assert_called_once_with()
+    else:
+        metadata.finish.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["lookup", "replay"])
+def test_pw_replay_finishes_metadata_on_failure(monkeypatch, failure):
+    from vllm_ascend.worker.v2 import aclgraph_utils as graph_mod
+
+    calls = []
+    metadata = Mock()
+
+    def prepare_engram():
+        calls.append("lookup")
+        if failure == "lookup":
+            raise RuntimeError("lookup")
+        return {"engram_lookups": {"layer": "fresh"}}
+
+    def replay(_self, model, model_inputs):
+        calls.append("replay")
+        if failure == "replay":
+            raise RuntimeError("replay")
+        return "result"
+
+    manager = graph_mod.ModelAclGraphManager.__new__(graph_mod.ModelAclGraphManager)
+    manager.use_breakable_cg = True
+    manager.model_runner = SimpleNamespace(
+        model_state=SimpleNamespace(
+            prepare_engram=prepare_engram,
+            has_pending_engram=True,
+            device_metadata=metadata,
+        )
+    )
+    monkeypatch.setattr(graph_mod.ModelCudaGraphManager, "run_pw_graph", replay)
+
+    with pytest.raises(RuntimeError, match=failure):
+        manager.run_pw_graph(object(), {"engram_lookups": {"layer": "stale"}})
+
+    assert calls == (["lookup"] if failure == "lookup" else ["lookup", "replay"])
+    metadata.finish.assert_called_once_with()

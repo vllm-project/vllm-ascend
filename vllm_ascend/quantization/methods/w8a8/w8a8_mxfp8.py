@@ -26,7 +26,7 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation, as_quantized_activation
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
@@ -35,7 +35,7 @@ from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
 from vllm_ascend.ops.fused_moe.deepgemm_mega_moe import DeepGemmPackedWeights
 from vllm_ascend.ops.fused_moe.moe_utils import cumsum_group_list, maybe_normalize_mxfp_scale_layout
-from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts  # noqa: F401
+from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts, EplbExpertTensorList
 from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import (
     DynamicMXQuantScaleAlg,
@@ -330,8 +330,19 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
             reshaped_scale = reshaped_scale.reshape(n_dim, k_dim // 2 + 1, 2)
         else:
             reshaped_scale = layer.weight_scale.data.reshape(n_dim, k_dim // 2, 2)
-        target_scale = reshaped_scale.transpose(0, 1)
 
+        # Plain attributes survive layerwise reload when it removes the non-persistent V3 buffers.
+        has_v3_cache = hasattr(layer, "_mxfp8_agmm_v3_weight")
+        if has_v3_cache or hasattr(layer, "agmm_v3_weight"):
+            # Refill before QMM repacking overwrites the checkpoint bytes on direct reload.
+            # Keep strides stable even when the loader restores a transposed weight view.
+            v3_weight = refill_derived(layer, "_mxfp8_agmm_v3_weight", padded_weight.contiguous())
+            v3_scale = refill_derived(layer, "_mxfp8_agmm_v3_scale", reshaped_scale.contiguous())
+            if not has_v3_cache:
+                layer.agmm_v3_weight = v3_weight.t()
+                layer.agmm_v3_scale = v3_scale
+
+        target_scale = reshaped_scale.transpose(0, 1)
         transposed_weight = padded_weight.transpose(0, 1).contiguous()
         skip_weight_nz_conversion = getattr(layer, "skip_weight_nz_conversion", False)
         layer._mxfp8_gmm_nz_layout = (
@@ -367,11 +378,6 @@ class AscendW8A8MXFP8DynamicLinearMethod(AscendLinearScheme):
                 transposed_weight = maybe_trans_nz(transposed_weight, **mxfp8_nz().cast_kwargs())
             weight_buffer.copy_(transposed_weight)
             layer._mxfp8_scale_buf.copy_(target_scale.contiguous())
-
-        # V3 keeps views of the original ND storage. Ordinary QMM still uses NZ.
-        if hasattr(layer, "agmm_v3_weight"):
-            layer.agmm_v3_weight = padded_weight.t()
-            layer.agmm_v3_scale = reshaped_scale
 
         layer.weight.data = layer._mxfp8_weight_buf
         layer.weight_scale.data = layer._mxfp8_scale_buf
@@ -570,25 +576,22 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "_deepgemm_mega_moe", None) is not None:
             return [layer.w13_weight, layer.w2_weight, layer.w13_weight_scale, layer.w2_weight_scale]
         if hasattr(layer, "cann_mega_moe_w13_weight_list"):
-            return [
-                layer.cann_mega_moe_w13_weight_list,
-                layer.cann_mega_moe_w2_weight_list,
-                layer.cann_mega_moe_w13_weight_scale_list,
-                layer.cann_mega_moe_w2_weight_scale_list,
-            ]
-        if not hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.cann_mega_moe_w13_weight_list, layer.cann_mega_moe_w2_weight_list
+            w13_scale, w2_scale = layer.cann_mega_moe_w13_weight_scale_list, layer.cann_mega_moe_w2_weight_scale_list
+        elif hasattr(layer, "w13_weight_list"):
+            w13, w2 = layer.w13_weight_list, layer.w2_weight_list
+            w13_scale, w2_scale = layer.w13_weight_scale_list, layer.w2_weight_scale_list
+        else:
             return [
                 layer.w13_weight.transpose(1, 2),
                 layer.w2_weight.transpose(1, 2),
                 layer.w13_weight_scale.transpose(1, 2),
                 layer.w2_weight_scale.transpose(1, 2),
             ]
-        return [
-            layer.w13_weight_list,
-            layer.w2_weight_list,
-            layer.w13_weight_scale_list,
-            layer.w2_weight_scale_list,
-        ]
+
+        # Gloo must reproduce the NZ cast used by _per_expert_nz_weights for both MegaMoE and GMM. Scales stay ND.
+        spec = mxfp8_nz()
+        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), w13_scale, w2_scale]
 
     def process_weights_after_loading(self, layer):
         """Process weights after loading for MXFP8 inference.

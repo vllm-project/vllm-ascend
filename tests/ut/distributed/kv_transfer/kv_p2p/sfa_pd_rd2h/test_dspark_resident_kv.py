@@ -16,6 +16,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     apply_layerwise_kv_cache_plan,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -457,7 +458,7 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
     runtime = SimpleNamespace(
         max_in_flight_tokens=1024,
         model_config=SimpleNamespace(max_model_len=1024),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     device_page_bytes = draft.page_size_bytes + indexer.page_size_bytes
@@ -572,9 +573,8 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
         kv_role="kv_producer",
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 1},
     )
-    layout = LayerwiseCachePlanner(
-        config, runtime, transfer.kv_connector_extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
-    ).build()
+    policy = CacheReusePolicy(spec_reuse_rules={AscendMLAAttentionSpec: True})
+    layout = LayerwiseCachePlanner(config, runtime, transfer.kv_connector_extra_config, reuse_policy=policy).build()
     worker_config = apply_layerwise_kv_cache_plan(config, transfer, layout)
     assert layout.draft_entry_names == frozenset(draft_names)
     assert layout.reused_cache_names == frozenset(target_names[1:])

@@ -146,11 +146,20 @@ def initialize_kv_cache(
     )
     if self.speculator is not None:
         self.speculator.pcp_manager = self.pcp_manager
-    upstream.initialize_mamba_ssu_backend(
-        self.vllm_config.mamba_config,
-        self.kv_cache_config,
-        use_replayssm=self.cache_config.use_replayssm,
-    )
+    if vllm_version_is("0.36.0"):
+        upstream.initialize_mamba_ssu_backend(
+            self.vllm_config.mamba_config,
+            self.kv_cache_config,
+            use_replayssm=self.cache_config.use_replayssm,
+        )
+    else:
+        upstream.initialize_mamba_ssu_backend(
+            self.vllm_config.mamba_config,
+            self.kv_cache_config,
+            use_replayssm=self.cache_config.use_replayssm,
+            device=self.device,
+            target_layer_names=target_attn_layer_names,
+        )
     breakable_cg = upstream.is_breakable_cudagraph_enabled(self.compilation_config)
     graph_kwargs = {"decode_query_lens": self.vllm_config.get_decode_cudagraph_query_lens(self.decode_query_len)}
     piecewise_capture_available = bool(breakable_cg or upstream.has_compiled_submodule(self.model))
@@ -193,7 +202,15 @@ def initialize_kv_cache(
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
         # to its own attention support.
-        self.speculator.init_cudagraph_manager(cudagraph_mode)
+        if vllm_version_is("0.36.0"):
+            self.speculator.init_cudagraph_manager(cudagraph_mode)
+        else:
+            # A full draft graph cannot hold the PCP sparse indexer, so the
+            # draft runs eagerly on PCP (prefill) instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     # Ascend allocates the backend's kernel-block views directly.
