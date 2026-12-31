@@ -464,6 +464,20 @@ def test_packed_indexer_reset_waits_for_write_back():
     assert manager.get_computed_blocks(second)[1] == 0
 
 
+def test_packed_indexer_deferred_free_allows_reset():
+    manager = _packed_cache_manager(2)
+    initial_free = manager.block_pool.get_num_free_blocks()
+    request = _packed_request("first", 256)
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, 256) is not None
+    # Mirror the scheduler's defer_block_free path: pop without freeing refs.
+    deferred = manager.pop_blocks_for_free(request)
+    assert manager.block_pool.get_num_free_blocks() < initial_free
+    assert manager.reset_prefix_cache(deferred_blocks=deferred)
+    manager.free_blocks(deferred)
+    assert manager.block_pool.get_num_free_blocks() == initial_free
+
+
 def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
     manager = _packed_cache_manager(17, in_flight=2048)
     coordinator = get_hisparse_coordinator(manager)

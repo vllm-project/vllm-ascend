@@ -9,6 +9,7 @@ views in binding.py and verify them against Core's block ID mapping.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -70,6 +71,28 @@ class _PackedPagePool(SharedEventQueueBlockPool):
         if not deferred_blocks and self.device.get_usage() != 0:
             return False
         return super().can_reset_prefix_cache(deferred_blocks)
+
+    def deferred_device_blocks(self, deferred_blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
+        """Return device slabs pinned only by this pool's deferred pages."""
+        deferred = Counter(
+            block.block_id for block in deferred_blocks if not block.is_null and block.pool is self._weak_self
+        )
+        slabs = []
+        seen = set()
+        for block_id in deferred:
+            slab_id = block_id // self.blocks_per_slab
+            if slab_id in seen:
+                continue
+            seen.add(slab_id)
+            slab = self.device.blocks[slab_id]
+            if slab.is_null or slab.ref_cnt != 1:
+                continue
+            if all(
+                page.is_null or page.ref_cnt == 0 or page.ref_cnt == deferred.get(page.block_id, 0)
+                for page in self._pages(slab_id)
+            ):
+                slabs.append(slab)
+        return slabs
 
     def _idle_slabs(self, blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         slab_ids = dict.fromkeys(p.block_id // self.blocks_per_slab for p in blocks if not p.is_null)

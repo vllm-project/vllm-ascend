@@ -25,6 +25,19 @@ class AscendHybridKVCacheCoordinator(upstream.HybridKVCacheCoordinator):
         )
         return lcm(super()._cache_hit_alignment_tokens, tail_alignment)
 
+    def reset_prefix_cache(self, deferred_blocks=()):
+        # Deferred packed indexer pages pin device slabs without being blocks
+        # of the device pool. Include slabs only those pages still reference so
+        # the device pool can tell they are eligible for reset.
+        extra = []
+        for manager in self.single_type_managers:
+            deferred_device_blocks = getattr(manager.block_pool, "deferred_device_blocks", None)
+            if deferred_device_blocks is not None:
+                extra.extend(deferred_device_blocks(deferred_blocks))
+        if extra:
+            deferred_blocks = [*deferred_blocks, *extra]
+        return super().reset_prefix_cache(deferred_blocks)
+
 
 def get_kv_cache_coordinator(
     kv_cache_config,
