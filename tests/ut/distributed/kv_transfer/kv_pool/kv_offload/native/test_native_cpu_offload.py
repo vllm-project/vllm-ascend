@@ -64,6 +64,7 @@ def _make_config(extra_config: dict[str, object]) -> OffloadingConfig:
         cache=OffloadingCacheConfig(
             tokens_per_hash=16,
             blocks_per_chunk=2,
+            **({} if vllm_version_is("0.36.0") else {"hash_algo": "sha256"}),
         ),
         parallel=OffloadingParallelConfig(
             rank=0,

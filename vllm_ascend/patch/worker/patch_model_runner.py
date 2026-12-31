@@ -205,7 +205,15 @@ def initialize_kv_cache(
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
         # to its own attention support.
-        self.speculator.init_cudagraph_manager(cudagraph_mode)
+        if vllm_version_is("0.36.0"):
+            self.speculator.init_cudagraph_manager(cudagraph_mode)
+        else:
+            # A full draft graph cannot hold the PCP sparse indexer, so the
+            # draft runs eagerly on PCP (prefill) instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
     if extensible:
         from vllm.utils.extensible_tensor import granule_size
