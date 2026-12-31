@@ -41,7 +41,7 @@ BUFFER_NAMES = ("hidden_states", "pre_mix", "positions", "input_ids")
 
 
 def _run_layers(hidden_states, pre_mix, positions, input_ids):
-    # Elementwise per row, so padding rows cannot change the kept rows.
+    # Per-row outputs plus a hidden-row sum so padding markers expose graph width.
     positions_f = positions.to(hidden_states.dtype).view(-1, 1, 1)
     ids_f = input_ids.to(pre_mix.dtype).view(-1, 1)
     return hidden_states * 2.0 + positions_f + hidden_states.sum(dim=0, keepdim=True), pre_mix + ids_f
@@ -160,6 +160,140 @@ def _assert_outputs_match_eager(outputs, hidden, pre_mix, positions, input_ids, 
     torch.testing.assert_close(out_pre_mix, reference_pre_mix * 3.0)
 
 
+def _assert_state_prepared(
+    state,
+    recorder,
+    run_graph,
+    *,
+    metadata_before,
+    expected_bucket,
+    expected_rows,
+    kept_lens,
+):
+    if expected_bucket is None:
+        assert state.layers.rows is None
+        assert state.layers.run_graph is None
+        assert state.layers.num_padded_rows is None
+        assert len(recorder.calls) == metadata_before
+        return
+
+    assert state.layers.rows is not None
+    assert state.layers.rows.cpu().tolist() == expected_rows
+    assert state.layers.run_graph is run_graph
+    assert state.layers.num_padded_rows == expected_bucket
+    kept_total = sum(kept_lens)
+    assert (state.num_actual_tokens, state.num_tokens) == (kept_total, expected_bucket)
+    expected_offsets = [0]
+    for kept in kept_lens:
+        expected_offsets.append(expected_offsets[-1] + kept)
+    assert recorder.calls[-1] == (kept_total, expected_bucket, tuple(expected_offsets))
+
+
+def _assert_manager_bucket_widths(manager, layers, device):
+    rows = torch.tensor([4, 5, 0], dtype=torch.int64, device=device)
+    hidden = torch.arange(6 * HC * HIDDEN, dtype=torch.float32, device=device).reshape(6, HC, HIDDEN)
+    pre_mix = torch.arange(6 * HC, dtype=torch.float32, device=device).reshape(6, HC)
+    positions = torch.arange(6, dtype=torch.int64, device=device)
+    input_ids = torch.arange(100, 106, dtype=torch.int32, device=device)
+    reference_hidden, reference_pre_mix = _run_layers(hidden[rows], pre_mix[rows], positions[rows], input_ids[rows])
+
+    original_runner = manager.breakable_cg_runner
+    captured_entries = {key: entry.capture for key, entry in original_runner.entries.items()}
+    required_descriptors = (BatchDescriptor(num_tokens=128), BatchDescriptor(num_tokens=256))
+    assert all(captured_entries.get(descriptor) is not None for descriptor in required_descriptors)
+
+    replay_calls = []
+    original_replay = original_runner._replay
+
+    def replay_spy(entry, args, kwargs):
+        replay_calls.append(entry.batch_descriptor)
+        return original_replay(entry, args, kwargs)
+
+    original_runner._replay = replay_spy
+    original_layers = (
+        layers.rows,
+        layers.num_actual_rows,
+        layers.num_padded_rows,
+        layers.run_graph,
+        layers.context_factory,
+    )
+    padding_marker = None
+
+    def run_graph_runner(*inputs):
+        if padding_marker is not None:
+            num_rows, marker = padding_marker
+            padding = inputs[0][num_rows:]
+            assert not padding.count_nonzero()
+            padding.fill_(marker)
+        return original_runner(*inputs)
+
+    manager.breakable_cg_runner = run_graph_runner
+    try:
+        for requested_bucket, executed_bucket in ((None, _expected_bucket(rows.numel())), (256, 256)):
+            marker = 7.0
+            padding_marker = (rows.numel(), marker)
+            replay_calls.clear()
+            layers.rows = rows
+            layers.num_actual_rows = rows.numel()
+            layers.num_padded_rows = requested_bucket
+            layers.run_graph = manager.run
+            layers.context_factory = lambda bucket=executed_bucket: override_forward_context(_graph_context(bucket))
+            outputs = layers._run_replay((hidden, pre_mix, positions, input_ids))
+
+            extra = (executed_bucket - rows.numel()) * marker
+            expected_hidden = torch.zeros_like(hidden)
+            expected_hidden[rows] = reference_hidden + extra
+            expected_pre_mix = torch.zeros_like(pre_mix)
+            expected_pre_mix[rows] = reference_pre_mix
+            torch.testing.assert_close(outputs[0], expected_hidden)
+            torch.testing.assert_close(outputs[1], expected_pre_mix)
+            assert replay_calls == [BatchDescriptor(num_tokens=executed_bucket)]
+        assert {key: entry.capture for key, entry in original_runner.entries.items()} == captured_entries
+    finally:
+        padding_marker = None
+        manager.breakable_cg_runner = original_runner
+        original_runner._replay = original_replay
+        manager.largest_buffer.clear_padding(rows.numel())
+        assert not manager.largest_buffer.hidden_states[rows.numel() :].count_nonzero()
+        (
+            layers.rows,
+            layers.num_actual_rows,
+            layers.num_padded_rows,
+            layers.run_graph,
+            layers.context_factory,
+        ) = original_layers
+
+
+def _make_validated_manager(config, layers, device):
+    compilation = config.compilation_config
+    original_compilation = (
+        deepcopy(compilation.cudagraph_capture_sizes),
+        compilation.max_cudagraph_capture_size,
+        deepcopy(compilation.prefill_cudagraph_capture_token_sizes),
+    )
+
+    filtered = acl_mod.DecoderReplayAclGraphManager(config, device, layers, [*SIZES, OVERSIZE], ids_dtype=torch.int32)
+    assert filtered.sizes == SIZES
+    assert filtered.vllm_config.compilation_config is not compilation
+    no_valid = acl_mod.DecoderReplayAclGraphManager(config, device, layers, [OVERSIZE], ids_dtype=torch.int32)
+    assert no_valid.sizes == []
+    assert no_valid.buffers == {}
+
+    manager = acl_mod.DecoderReplayAclGraphManager(config, device, layers, SIZES, ids_dtype=torch.int32)
+    assert manager.sizes == SIZES
+    assert manager.vllm_config.compilation_config is not compilation
+    assert (
+        compilation.cudagraph_capture_sizes,
+        compilation.max_cudagraph_capture_size,
+        compilation.prefill_cudagraph_capture_token_sizes,
+    ) == original_compilation
+    for bucket in SIZES:
+        buffers = manager.buffers[bucket]
+        for name in BUFFER_NAMES:
+            assert getattr(buffers, name).data_ptr() == getattr(manager.largest_buffer, name).data_ptr()
+    return manager
+
+
 class _MetadataRecorder:
     """Minimal attention backend that records the metadata width contract."""
 
@@ -249,7 +383,6 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
 
     try:
         config = _config()
-        compilation = config.compilation_config
         layers = AscendDecoderReplayLayers(WINDOW, _run_layers, [], has_early_aux=lambda: True)
         layers.trim_threshold = TRIM_THRESHOLD
         input_buffers = AscendInputBuffers(MAX_REQS, OUTER_ROWS, device)
@@ -268,35 +401,8 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 torch.zeros(batch.num_reqs, dtype=torch.int32, device=device),
             )
 
-        original_compilation = (
-            deepcopy(compilation.cudagraph_capture_sizes),
-            compilation.max_cudagraph_capture_size,
-            deepcopy(compilation.prefill_cudagraph_capture_token_sizes),
-        )
-
-        # Keep manager filtering, config isolation and shared-buffer assertions
-        # local to the real adapter; these managers are not captured.
-        filtered = acl_mod.DecoderReplayAclGraphManager(
-            config, device, layers, [*SIZES, OVERSIZE], ids_dtype=torch.int32
-        )
-        assert filtered.sizes == SIZES
-        assert filtered.vllm_config.compilation_config is not compilation
-        no_valid = acl_mod.DecoderReplayAclGraphManager(config, device, layers, [OVERSIZE], ids_dtype=torch.int32)
-        assert no_valid.sizes == []
-        assert no_valid.buffers == {}
-
-        manager = acl_mod.DecoderReplayAclGraphManager(config, device, layers, SIZES, ids_dtype=torch.int32)
-        assert manager.sizes == SIZES
-        assert manager.vllm_config.compilation_config is not compilation
-        assert (
-            compilation.cudagraph_capture_sizes,
-            compilation.max_cudagraph_capture_size,
-            compilation.prefill_cudagraph_capture_token_sizes,
-        ) == original_compilation
-        for bucket in SIZES:
-            buffers = manager.buffers[bucket]
-            for name in BUFFER_NAMES:
-                assert getattr(buffers, name).data_ptr() == getattr(manager.largest_buffer, name).data_ptr()
+        # Manager initialization and adapter-contract checks.
+        manager = _make_validated_manager(config, layers, device)
 
         def outer_layers(hidden_states, pre_mix, positions, input_ids):
             # This tensor is produced before the break and must stay live while
@@ -402,21 +508,15 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
             metadata_before = len(recorder.calls)
 
             state.prepare(replay_inputs(batch, OUTER_ROWS), CUDAGraphMode.PIECEWISE)
-            if expected_bucket is None:
-                assert state.layers.rows is None
-                assert state.layers.run_graph is None
-                assert state.layers.num_padded_rows is None
-                assert len(recorder.calls) == metadata_before
-            else:
-                assert state.layers.rows is not None
-                assert state.layers.rows.cpu().tolist() == expected_rows
-                assert state.layers.run_graph is run_graph
-                assert state.layers.num_padded_rows == expected_bucket
-                assert (state.num_actual_tokens, state.num_tokens) == (kept_total, expected_bucket)
-                expected_offsets = [0]
-                for kept in kept_lens:
-                    expected_offsets.append(expected_offsets[-1] + kept)
-                assert recorder.calls[-1] == (kept_total, expected_bucket, tuple(expected_offsets))
+            _assert_state_prepared(
+                state,
+                recorder,
+                run_graph,
+                metadata_before=metadata_before,
+                expected_bucket=expected_bucket,
+                expected_rows=expected_rows,
+                kept_lens=kept_lens,
+            )
             assert run_calls == []
 
             hidden, pre_mix, positions, input_ids, outputs = run_outer(step)
@@ -429,35 +529,8 @@ def test_bucket_graphs_on_real_npu(monkeypatch):
                 for name in BUFFER_NAMES:
                     assert not getattr(buffers, name)[kept_total:].count_nonzero()
 
-        # Reuse the captured buckets to cover Manager auto/explicit selection.
-        # Markers injected after clear_padding() are summed by the captured
-        # layers, so the returned valid rows expose the executed graph width.
-        original_runner = manager.breakable_cg_runner
-        padding_marker = None
-
-        def run_graph_runner(*inputs):
-            if padding_marker is not None:
-                num_rows, marker = padding_marker
-                inputs[0][num_rows:].fill_(marker)
-            return original_runner(*inputs)
-
-        manager.breakable_cg_runner = run_graph_runner
-        rows = torch.tensor([4, 5, 0], dtype=torch.int64, device=device)
-        hidden = torch.arange(6 * HC * HIDDEN, dtype=torch.float32, device=device).reshape(6, HC, HIDDEN)
-        pre_mix = torch.arange(6 * HC, dtype=torch.float32, device=device).reshape(6, HC)
-        positions = torch.arange(6, dtype=torch.int64, device=device)
-        input_ids = torch.arange(100, 106, dtype=torch.int32, device=device)
-        reference_hidden, reference_pre_mix = _run_layers(hidden[rows], pre_mix[rows], positions[rows], input_ids[rows])
-        for requested_bucket, executed_bucket in ((None, _expected_bucket(rows.numel())), (256, 256)):
-            marker = 7.0
-            padding_marker = (rows.numel(), marker)
-            outputs = manager.run(rows, hidden, pre_mix, positions, input_ids, bucket=requested_bucket)
-            extra = (executed_bucket - rows.numel()) * marker
-            torch.testing.assert_close(outputs[0], reference_hidden + extra)
-            torch.testing.assert_close(outputs[1], reference_pre_mix)
-            assert [out.shape[0] for out in outputs] == [3, 3]
-        padding_marker = None
-        manager.breakable_cg_runner = original_runner
+        # Reuse the captured buckets through the real replay-layer entry point.
+        _assert_manager_bucket_widths(manager, layers, device)
 
         # Statistics cover five graph hits, one eager fallback, and no hit for
         # the dummy step.

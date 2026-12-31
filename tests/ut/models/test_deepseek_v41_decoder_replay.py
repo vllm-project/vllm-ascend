@@ -498,6 +498,7 @@ def test_piecewise_break_fixed_outputs_skip_and_eager_fallback():
 
     replay.rows = torch.tensor([2, 3])
     replay.num_actual_rows = 2
+    replay.num_padded_rows = 2
     first = replay._run_in_graph_break(hidden, pre_mix, positions, None)
     addresses = [out.data_ptr() for out in first]
     torch.testing.assert_close(first[0], torch.tensor([[0.0, 0.0], [0.0, 0.0], [5.0, 6.0], [7.0, 8.0]]))
