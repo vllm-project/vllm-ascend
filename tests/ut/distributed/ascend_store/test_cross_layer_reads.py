@@ -84,11 +84,15 @@ def test_loop_packs_and_last_reader(fixed, packed, monkeypatch):
     # Window slots overlay the full group's prefix. Their logical source
     # is still the named Loop1 entry, independent of this placement.
     for i in range(28):
-        assert slot[entry(i)] is slot[entry(i + 54)]
-    assert set(slot[entry(54)].layers) == {entry(0), entry(54)}
+        assert (slot[entry(i)].offset, slot[entry(i)].block_stride, slot[entry(i)].layer_stride) == (
+            slot[entry(i + 54)].offset,
+            slot[entry(i + 54)].block_stride,
+            slot[entry(i + 54)].layer_stride,
+        )
+    assert {name for name, t in slot.items() if t.offset == slot[entry(54)].offset} == {entry(0), entry(54)}
     if 26 in fixed:
         assert 54 not in plan.restore_entries
-        assert set(slot[entry(26)].layers) == {entry(26), entry(80)}
+        assert {name for name, t in slot.items() if t.offset == slot[entry(26)].offset} == {entry(26), entry(80)}
     else:
         assert {26, 52} <= set(plan.prefetch_layer_map[54])
         assert plan.prefetch_layer_map[56] == (28, 54)

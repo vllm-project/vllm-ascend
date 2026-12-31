@@ -163,7 +163,7 @@ class TestAscendAttentionBackend(TestBase):
             AscendFABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBNHC),
             (((3, 4, 2, 8), (3, 4, 2, 8)), (torch.float16, torch.float16)),
         )
-        with self.assertRaisesRegex(ValueError, "only supports LBNHC"):
+        with self.assertRaisesRegex(ValueError, "only supports NHD"):
             AscendFABackend.get_runtime_shapes_and_dtypes(spec, 3, layout=KVCacheLayout.LBHNC)
 
     def test_get_kv_cache_shape(self):

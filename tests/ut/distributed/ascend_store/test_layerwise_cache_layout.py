@@ -404,7 +404,7 @@ def test_glm54_window_writers_follow_execution_order(window_layers, buffers, exp
     config = _native_config([_group(full, spec), _group(window, spec)], num_blocks=1)
     page = spec.page_size_bytes
     config.kv_cache_tensors = [
-        KVCacheTensor(size=len(full) * page, layers=[name], offset=i * page, layer_stride=0, block_stride=page)
+        KVCacheTensor(size=len(full) * page, layers=[name], offset=i * page, layer_stride=page, block_stride=page)
         for entries in (full, window)
         for i, name in enumerate(entries)
     ]

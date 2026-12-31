@@ -143,7 +143,7 @@ def bind_kv_caches(
             contiguous=uses_contiguous_cache_components(
                 backend, spec, layer=forward_context[name], vllm_config=vllm_config
             ),
-            kernel_block_stride=attn_group.kernel_block_stride if attn_group is not None else 0,
+            kernel_block_stride=getattr(attn_group, "kernel_block_stride", 0),
             layer_name=name,
             kernel_block_size=kbs,
         )

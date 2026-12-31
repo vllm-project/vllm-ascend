@@ -29,6 +29,7 @@ from vllm_ascend.models.step5.sparse_attention import (
     AscendStep5SWABackend,
 )
 from vllm_ascend.patch.worker import patch_attn_utils
+from vllm_ascend.utils import vllm_version_is
 
 with patch.dict(sys.modules, {"flash_attn_npu_3": Mock()}):
     from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionBackend
@@ -202,7 +203,7 @@ def test_step5_blnhc_allocation_shares_one_backing_and_preserves_strides(monkeyp
             storage_ptrs.add(tensor.untyped_storage().data_ptr())
     assert len(storage_ptrs) == 1
     assert set(caches) == set(_specs())
-    if not attn_utils_v2.vllm_version_is("0.36.0"):
+    if not vllm_version_is("0.36.0"):
         (pool,) = raw_caches.memory.base_tensors
         assert pool.nbytes == config.num_blocks * block_stride
         if kv_transfer is not None:

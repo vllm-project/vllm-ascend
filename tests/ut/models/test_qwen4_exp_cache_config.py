@@ -918,6 +918,8 @@ def _plan_qsa_runtime_cache(monkeypatch, text_model_type, outer_model_type, mana
 def test_qsa_unified_allocation_preserves_runtime_views(
     monkeypatch, text_model_type, outer_model_type, manager_block_size, indexer_dtype
 ) -> None:
+    from vllm.v1.worker.gpu import attn_utils as upstream_attn_utils
+
     from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 
     runtime, config, kernel_sizes, layers = _plan_qsa_runtime_cache(
@@ -925,13 +927,13 @@ def test_qsa_unified_allocation_preserves_runtime_views(
     )
     num_blocks = config.num_blocks
     allocator_calls = []
-    allocate = attn_utils_v2.v1_worker_utils.allocate_kv_cache
+    allocate = upstream_attn_utils.allocate_kv_cache
 
     def record_unified_allocation(config, device, layout, block_sizes, **kwargs):
         allocator_calls.append(config)
         return allocate(config, device, layout, block_sizes, **kwargs)
 
-    monkeypatch.setattr(attn_utils_v2.v1_worker_utils, "allocate_kv_cache", record_unified_allocation)
+    monkeypatch.setattr(upstream_attn_utils, "allocate_kv_cache", record_unified_allocation)
     _, caches = allocate_and_bind_kv_caches(
         config, torch.device("cpu"), KVCacheLayout.LBNHC, kernel_sizes, layers, runtime
     )
@@ -1375,8 +1377,16 @@ def _allocate_qsa_composite_cache(monkeypatch, groups, runtime_config, compresse
 
     grouped = _make_test_attn_groups(config, layers)
     block_sizes = prepare_ascend_kernel_block_sizes(config, grouped)
+    for group in grouped[0]:
+        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, block_sizes[0])
     _, caches = allocate_and_bind_kv_caches(
-        config, device, KVCacheLayout.LBNHC, block_sizes, layers, runtime_config
+        config,
+        device,
+        KVCacheLayout.LBNHC,
+        block_sizes,
+        layers,
+        runtime_config,
+        attn_groups=grouped[0],
     )
     return config, grouped[0], block_sizes[0], caches
 
@@ -1407,9 +1417,6 @@ def test_qsa_composite_retains_manager_block_for_distinct_kernel_sizes(
     assert compressed_group.backend is expected_compressed_backend
     assert group_block_size == expected_group_block_size
 
-    device = torch.device("cpu")
-    for group in (main_group, compressed_group):
-        _create_qsa_metadata_builders(group, config.kv_cache_groups[0], runtime_config, device, group_block_size)
     manager_table = torch.tensor([[1, 2]], dtype=torch.int32)
     common = _qsa_page_boundary_metadata(manager_block_size, manager_table)
     main_metadata = main_group.build_metadata(common)

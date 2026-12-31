@@ -442,15 +442,15 @@ def reshape_kv_cache_tensors_for_sparse_kv_offload(
 
 
 def _filter_device_kv_cache_group(group: typing.Any, device_specs: dict[str, KVCacheSpec]) -> typing.Any:
-    if hasattr(group, "kv_cache_specs"):
-        return replace(group, kv_cache_specs=device_specs)
-    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
-        return replace(
-            group,
-            layer_names=list(device_specs),
-            kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(device_specs),
-        )
-    return replace(group, layer_names=list(device_specs))
+    if hasattr(group, "kv_cache_spec"):
+        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
+            return replace(
+                group,
+                layer_names=list(device_specs),
+                kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(device_specs),
+            )
+        return replace(group, layer_names=list(device_specs))
+    return replace(group, kv_cache_specs=device_specs)
 
 
 def init_sparse_kv_offload_kv_cache(

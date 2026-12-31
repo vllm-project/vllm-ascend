@@ -58,9 +58,6 @@ def test_hybrid_model_initializes_kda_state_views(monkeypatch, model_state, hisp
     assert allocated["raw"] is pages
     assert layers["tuple"].kv_cache is allocated["tuple"]
     assert layers["list"].kv_cache is allocated["list"]
-    if not hisparse:
-        assert layers["raw"].kv_cache is pages
-        return
 
     conv, recurrent = layers["raw"].kv_cache
     assert conv.shape == (3, 2, 4) and conv.dtype == torch.float8_e4m3fn

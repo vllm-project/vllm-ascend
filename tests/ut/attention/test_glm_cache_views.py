@@ -171,12 +171,14 @@ def _assert_write_isolation(
 ) -> None:
     snapshot = raw.clone()
     for name, parts in caches.items():
-        for comp_idx, part in enumerate(parts):
+        items = (parts,) if isinstance(parts, torch.Tensor) else parts
+        for comp_idx, part in enumerate(items):
             if part.numel() == 0:
                 continue
             part.view(torch.uint8).fill_(probe)
             for other_name, other_parts in caches.items():
-                for other_idx, other_part in enumerate(other_parts):
+                other_items = (other_parts,) if isinstance(other_parts, torch.Tensor) else other_parts
+                for other_idx, other_part in enumerate(other_items):
                     if (other_name, other_idx) == (name, comp_idx) or other_part.numel() == 0:
                         continue
                     assert bool((other_part.view(torch.uint8) == sentinel).all()), (
@@ -378,7 +380,12 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     draft_spec = draft._get_ascend_cache_layout(runtime, replace(main, is_draft=True), is_draft=True)
     specs = {"main.0": main, "indexer.0": indexer, "draft.0": draft_spec}
     config = _build_glm_plan(runtime, specs, num_blocks=3)
-    raw, caches = _allocate_unified(config, runtime, extra_layers={"draft.0": draft})
+    raw, caches = _allocate_unified(
+        config,
+        runtime,
+        extra_layers={"draft.0": draft},
+        kernel_block_sizes=[128] * len(config.kv_cache_groups),
+    )
 
     nope, rope = caches["main.0"]
     assert nope.shape == (6, 128, 1, 512)
@@ -393,12 +400,12 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
     assert scale.data_ptr() == key.data_ptr() + key.nbytes
 
     parts = caches["draft.0"]
-    draft.bind_kv_cache(parts)
     if flashmla:
-        (fused,) = parts
+        fused = parts
         assert draft.kv_cache is fused
         assert fused.shape == (6, 128, 1, 576)
         assert fused.stride() == (128 * 576, 576, 576, 1)
+        assert fused.untyped_storage().data_ptr() == raw.data_ptr()
     else:
         draft_nope, draft_rope = parts
         assert draft.kv_cache is parts
@@ -407,7 +414,7 @@ def test_glm_mla_draft_with_split_blocks_and_replicated_indexer(replicas, flashm
         assert not draft_nope.is_contiguous() and not draft_rope.is_contiguous()
         assert draft_rope.data_ptr() == draft_nope.data_ptr() + draft_nope[0].nbytes
         assert draft_nope.stride(0) * draft_nope.element_size() == draft_nope[0].nbytes + draft_rope[0].nbytes
-    assert all(part.untyped_storage().data_ptr() == raw.data_ptr() for part in parts)
+        assert all(part.untyped_storage().data_ptr() == raw.data_ptr() for part in parts)
     _assert_write_isolation(raw, caches)
 
 
@@ -682,7 +689,8 @@ def test_non_whitelisted_mla_and_sfa_models_use_unified_pool_with_indexer_cp(mod
         )
     config = _build_glm_plan(runtime, specs, num_blocks=3)
     kernel_sizes = [
-        4 if isinstance(get_group_layout(g), AscendSFAIndexerCacheSpec) else 8 for g in config.kv_cache_groups
+        4 if any(isinstance(s, AscendSFAIndexerCacheSpec) for s in get_group_layer_layouts(g).values()) else 8
+        for g in config.kv_cache_groups
     ]
     raw, caches = _allocate_unified(config, runtime, extra_layers=extra_layers, kernel_block_sizes=kernel_sizes)
 

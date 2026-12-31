@@ -65,6 +65,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -150,14 +151,14 @@ def _spec_compress_ratio(spec) -> int:
 
 @pytest.fixture(autouse=True)
 def default_pa_disabled(monkeypatch):
-    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(attention_v1, "requires_contiguous_pa_kv_cache", lambda *_args, **_kwargs: False)
 
 
 def _configure_pa_allocation_check(monkeypatch, vllm_config, pa_enabled):
     """Exercise PA allocation policy using actual config and Attention implementations."""
     vllm_config.speculative_config = None
     vllm_config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
-    monkeypatch.setattr(attn_utils, "requires_contiguous_pa_kv_cache", attention_utils.requires_contiguous_pa_kv_cache)
+    monkeypatch.setattr(attention_v1, "requires_contiguous_pa_kv_cache", attention_utils.requires_contiguous_pa_kv_cache)
     monkeypatch.setattr(
         attention_utils, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )
@@ -336,11 +337,12 @@ def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffe
     config = KVCacheConfig(
         num_blocks=3,
         kv_cache_tensors=[
-            _make_kv_cache_tensor(
-                3 * (spec.page_size_bytes + indexer_spec.page_size_bytes),
-                [name],
-                spec.page_size_bytes,
+            KVCacheTensor(
+                size=3 * (spec.page_size_bytes + indexer_spec.page_size_bytes),
+                layers=[name],
+                offset=0,
                 layer_stride=3 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
             ),
             KVCacheTensor(
                 size=3 * (spec.page_size_bytes + indexer_spec.page_size_bytes),
@@ -2583,6 +2585,7 @@ def test_v2_sparse_offload_marks_main_mla_cache_host_resident(monkeypatch):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(kv_lora_rank=128, qk_rope_head_dim=64),
@@ -2651,6 +2654,7 @@ def test_sfa_indexer_allocates_and_reshapes_scale_views(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(kv_lora_rank=128, qk_rope_head_dim=64),
@@ -2850,6 +2854,7 @@ def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
         attention_config=AttentionConfig(indexer_kv_dtype="int8"),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(
             dtype=torch.bfloat16,
             hf_text_config=SimpleNamespace(kv_lora_rank=128, qk_rope_head_dim=64),
@@ -3500,20 +3505,26 @@ def test_mla_cache_view_matches_group_kernel_pages(monkeypatch, manager_block_si
     vllm_config.compilation_config = SimpleNamespace(static_forward_context={name: layer})
     monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: vllm_config)
     monkeypatch.setattr(attention_v1, "get_current_vllm_config", lambda: vllm_config)
-    _, bound = allocate_and_bind_kv_caches(
-        config, torch.device("cpu"), KVCacheLayout.LBNHC, [common_size], {name: layer}, vllm_config
-    )
-    key, value = bound[name]
-
     factor = manager_block_size // 128
-    assert key.shape == (num_blocks * factor, 128, 1, 8)
-    assert value.shape == (num_blocks * factor, 128, 1, 4)
-    assert not key.is_contiguous() and not value.is_contiguous()
-    # The actual native Group mapper must address the same row as flat slots.
     if factor > 1:
         group.kernel_block_size = 128
         group.kernel_block_offsets = torch.arange(factor, dtype=torch.int32)
         group.kernel_block_table = torch.empty((1, 1, factor), dtype=torch.int32)
+    _, bound = allocate_and_bind_kv_caches(
+        config,
+        torch.device("cpu"),
+        KVCacheLayout.LBNHC,
+        [common_size],
+        {name: layer},
+        vllm_config,
+        attn_groups=[group],
+    )
+    key, value = bound[name]
+
+    assert key.shape == (num_blocks * factor, 128, 1, 8)
+    assert value.shape == (num_blocks * factor, 128, 1, 4)
+    assert not key.is_contiguous() and not value.is_contiguous()
+    # The actual native Group mapper must address the same row as flat slots.
     table = group.map_to_kernel_block_table(torch.tensor([[7]], dtype=torch.int32))
     for position in (0, 127, manager_block_size - 1):
         slot = 7 * manager_block_size + position
@@ -4169,9 +4180,9 @@ def test_unified_mistral5_and_cross_attention_models(monkeypatch, layout):
     _, m5_caches = allocate_and_bind_kv_caches(
         m5_cfg, torch.device("cpu"), layout, [128, 128], m5_layers, m5_vllm, allocate=lambda _size: m5_backing
     )
-    page = m5_caches["sparse.0"]
+    (page,) = m5_caches["sparse.0"]
     conv, ssm = m5_caches["gdp.0"]
-    assert sparse_layer.kv_cache is page
+    assert sparse_layer.kv_cache == (page,)
     assert page.shape == (2, 128, 640) and page.dtype == torch.bfloat16 and page.is_contiguous()
     assert page.data_ptr() - m5_backing.data_ptr() == m5_offsets["sparse.0"]
     assert conv.data_ptr() - m5_backing.data_ptr() == m5_offsets["gdp.0"]
@@ -4339,7 +4350,7 @@ def test_bind_kv_caches_block_outermost_packed_kernel_block_stride():
     _, bound = allocate_and_bind_kv_caches(
         config,
         torch.device("cpu"),
-        KVCacheLayout.BLNHC,
+        KVCacheLayout.BLHNC,
         [256],
         layers,
         attn_groups=[group],

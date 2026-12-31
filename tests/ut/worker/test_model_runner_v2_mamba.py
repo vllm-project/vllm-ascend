@@ -1143,7 +1143,7 @@ def test_hybrid_dflash_writes_preserve_other_request_blocks(
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
-        kernel_block_sizes=[128] * len(specs),
+        kernel_block_sizes=[spec.block_size if isinstance(spec, MambaSpec) else 128 for spec in specs.values()],
         forward_context=layers,
         vllm_config=config,
     )
@@ -1642,7 +1642,7 @@ def test_reshape_hybrid_dense(monkeypatch):
         kv_cache_config,
         device=torch.device("cpu"),
         layout=KVCacheLayout.LBNHC,
-        kernel_block_sizes=[128] * len(specs),
+        kernel_block_sizes=[spec.block_size if isinstance(spec, MambaSpec) else 128 for spec in specs.values()],
         forward_context=layers,
         vllm_config=config,
     )

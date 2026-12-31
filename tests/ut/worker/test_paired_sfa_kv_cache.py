@@ -23,6 +23,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import paired_sfa_cache_config, paired_sfa_cache_groups
 from vllm_ascend.ops.kimi_kda import KimiKDAHostMetadataBackend
@@ -414,7 +415,7 @@ def test_paired_indexer_and_mamba_writes_stay_in_their_pages(
     layers = _make_paired_layers(specs)
     vllm_config.compilation_config = SimpleNamespace(static_forward_context=layers)
     kernel_sizes = [
-        group.kv_cache_spec.block_size if isinstance(group.kv_cache_spec, MambaSpec) else kernel_block_size
+        spec.block_size if isinstance((spec := get_group_layout(group)), MambaSpec) else kernel_block_size
         for group in plan.kv_cache_groups
     ]
     _, caches = allocate_and_bind_kv_caches(

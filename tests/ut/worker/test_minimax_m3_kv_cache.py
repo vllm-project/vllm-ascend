@@ -73,17 +73,9 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         ],
         kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
     )
-    group = SimpleNamespace(
-        kernel_block_size=None,
-        kv_cache_spec=spec,
-        kv_cache_group_id=0,
-        layer_names=[name],
-        backend=AscendMiniMaxM3IndexerBackend,
-    )
     from tests.ut.kv_cache_utils import allocate_and_bind_kv_caches
 
     backing = torch.zeros(total_bytes, dtype=torch.int8)
-    monkeypatch.setattr(attn_utils, "get_current_vllm_config_or_none", lambda: SimpleNamespace(kv_transfer_config=None))
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendMiniMaxM3IndexerBackend)}
     _, bound = allocate_and_bind_kv_caches(
         config,
@@ -103,10 +95,8 @@ def test_indexer_views_split_scheduler_blocks_into_kernel_pages(
         scale = cache[1]
         assert scale.shape == (expected_pages, 128, 1)
         assert scale.dtype == torch.float32
-        assert scale.data_ptr() == key.data_ptr() + key[0].nbytes
-        assert key.stride(0) * key.element_size() == scale.stride(0) * scale.element_size() == (
-            key[0].nbytes + scale[0].nbytes
-        )
+        assert key.is_contiguous() and scale.is_contiguous()
+        assert scale.data_ptr() == key.data_ptr() + key.nbytes
         key.fill_(5)
         assert torch.count_nonzero(scale) == 0
         scale.fill_(3.0)
