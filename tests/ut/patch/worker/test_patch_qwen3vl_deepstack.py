@@ -18,7 +18,11 @@ class TestQwen3VLDeepStack(TestCase):
         config = SimpleNamespace(parallel_config=SimpleNamespace(use_sequence_parallel_moe=True))
         pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
         # Both ranks have identical text inputs. Only the visual rows distinguish tokens.
-        tp = SimpleNamespace(world_size=2, rank_in_group=1, all_gather=lambda x, dim: torch.cat((x, x), dim=dim))
+        tp = SimpleNamespace(
+            world_size=2,
+            rank_in_group=1,
+            all_gather=lambda input_, dim=-1: torch.cat((input_, input_), dim=dim),
+        )
         visual = torch.arange(8, dtype=torch.float32).view(4, 2)
         model = SimpleNamespace(deepstack_num_level=1, deepstack_input_embeds=[visual])
         moe = SimpleNamespace(is_sequence_parallel=True, experts=lambda hidden_states, router_logits: hidden_states)
