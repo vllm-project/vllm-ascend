@@ -1,0 +1,14 @@
+pr: 29675
+entries:
+  - category: performance
+    text: >-
+      Qwen4Exp long-context prefill on Ascend A3 now automatically accelerates
+      HyperConnection prefill layers with a fused AscendC combine-and-norm
+      path and NZ-formatted down-projection weights, including models with
+      non-power-of-two hidden dimensions. On Qwen4-35B-A3B BF16 in
+      disaggregated 2P+2D serving across 2 Ascend A3 cards (128K input with
+      90% shared prefix, 1K output, concurrency 64), this increased
+      steady-state output throughput by 3.46%-3.65% and reduced median TTFT
+      by 14.2%-15.0%.
+    model: Qwen4-35B-A3B
+    hardware: [A3]
