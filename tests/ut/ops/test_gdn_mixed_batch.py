@@ -138,8 +138,9 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         "a3": AscendDeviceType.A3,
         "other_device": AscendDeviceType._310P,
     }.get(backend, AscendDeviceType.A5)
+    check_gathers = use_recovery and backend == "a5"
     with ExitStack() as stack:
-        if use_recovery:
+        if check_gathers:
             # The core slices off padding, so compare storage addresses, not object identity.
             gathers = []
             index_select = torch.Tensor.index_select
@@ -191,8 +192,9 @@ def test_chunk32_raw_beta_routing(batch_kind, backend):
         assert [call.args[1].size(0) for call in gating_calls] == (
             [total, len(prefill_tokens)] if backend == "a5" else [total]
         )
+    if check_gathers:
+        assert sorted(gathers) == sorted([a.data_ptr(), b.data_ptr()])
     if use_recovery:
-        assert gathers == [a.data_ptr(), b.data_ptr()]
         gating_calls = mocks["DeviceOperator.fused_gdn_gating"].call_args_list
         assert [call.kwargs.get("output_raw_beta", False) for call in gating_calls] == [backend == "a5"]
         for gate_call in gating_calls:

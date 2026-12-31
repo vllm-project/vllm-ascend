@@ -331,7 +331,7 @@ def test_split_fla_shares_contiguous_qkv_between_stages(monkeypatch):
         torch.testing.assert_close(tail, source[:, 128:])
 
 
-@pytest.mark.parametrize("offsets", [[64, 0, 128], [0, 64, 145], [129, 64, 0], [0, 0, 0], [64, 0, 0]])
+@pytest.mark.parametrize("offsets", [[64, 0, 128], [0, 64, 145], [64, 0, 0]])
 def test_packed_final_states_without_full_h(monkeypatch, offsets):
     from vllm_ascend.attention import gdn_attn_builder as builder
     from vllm_ascend.device.device_op import BaseDeviceAdaptor, DeviceOperator

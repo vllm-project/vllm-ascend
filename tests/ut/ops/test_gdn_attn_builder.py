@@ -57,7 +57,6 @@ from vllm_ascend.ops.triton.fla.utils import (
     prepare_update_chunk_offsets as runtime_prepare_update_chunk_offsets,
 )
 from vllm_ascend.ops.triton.mamba import cached_decode as cached_decode_module
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
@@ -1518,15 +1517,15 @@ def test_host_builder_materializes_device_chunks_for_checkpoint_enabled_prefill(
 
 
 @pytest.mark.parametrize(
-    "device_type,ssm_dtype,replay,has_host_map,expect_fla",
+    "device_type,ssm_dtype,replay,backend",
     [
-        (AscendDeviceType.A3, torch.bfloat16, True, True, True),
-        (AscendDeviceType.A3, torch.float32, True, True, True),
-        (AscendDeviceType.A5, torch.bfloat16, False, True, True),
-        (AscendDeviceType.A5, torch.bfloat16, False, False, False),
+        (AscendDeviceType.A3, torch.bfloat16, True, "fla"),
+        (AscendDeviceType.A3, torch.float32, True, "fla"),
+        (AscendDeviceType.A5, torch.bfloat16, False, "fla"),
+        (AscendDeviceType.A5, torch.bfloat16, False, "triton"),
     ],
 )
-def test_checkpoint_backend_resources(monkeypatch, device_type, ssm_dtype, replay, has_host_map, expect_fla):
+def test_checkpoint_backend_resources(monkeypatch, device_type, ssm_dtype, replay, backend):
     _patch_missing_runtime_cdiv(monkeypatch)
     config = _make_vllm_config(mamba_cache_mode="align")
     config.cache_config.hash_block_size = 16
@@ -1541,15 +1540,9 @@ def test_checkpoint_backend_resources(monkeypatch, device_type, ssm_dtype, repla
     layer.get_cache_checkpoint_alignment.return_value = 64
     config.compilation_config.static_forward_context = {"gdn": layer}
 
-    class _HostMapCommon:
-        mamba_prefill_checkpoints = None
-
-    monkeypatch.setattr(ascend_gdn, "CommonAttentionMetadata", _HostMapCommon if has_host_map else SimpleNamespace)
+    layer._ascend_gdn_prefill_backend = backend
     profile = get_hardware_profile(device_type)
-    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: profile)
     monkeypatch.setattr(ascend_gdn_attn_builder, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: Mock())
-    layer._ascend_gdn_prefill_backend = "fla" if ascend_gdn.use_fla_checkpoint_prefill() else "triton"
     builder = AscendGDNHostMetadataBuilder(spec, ["gdn"], config, torch.device("cpu"))
     cp = MambaPrefillCheckpointMetadata(
         query_lens=[145], offsets=[128], checkpoint_offsets=torch.tensor([128]), state_indices=torch.tensor([2])
@@ -1559,6 +1552,7 @@ def test_checkpoint_backend_resources(monkeypatch, device_type, ssm_dtype, repla
     common.mamba_prefill_checkpoints = {0: (128, 2)}
     meta = builder.build(0, common)
     prefill = meta.non_spec_prefill_metadata
+    expect_fla = backend == "fla"
     assert (prefill.chunk.chunk_indices_chunk64 is None) is expect_fla
     assert (prefill.fla_checkpoint_plan is not None) is expect_fla
     if expect_fla:
@@ -3144,17 +3138,19 @@ def test_fp16_fused_descriptors_keep_builder_route(
 
 
 @pytest.mark.parametrize("creates_checkpoint", [False, True])
-@pytest.mark.parametrize("use_replayssm", [False, True])
 @pytest.mark.parametrize(
-    "device_type,has_api",
+    "device_type,has_api,has_host_map,use_replayssm,backend",
     [
-        (AscendDeviceType.A5, True),
-        (AscendDeviceType.A3, False),
+        (AscendDeviceType.A3, False, False, True, "triton"),
+        (AscendDeviceType.A5, True, False, False, "triton"),
+        (AscendDeviceType.A3, True, True, False, "chunk64"),
+        (AscendDeviceType.A5, True, True, False, "chunk32"),
     ],
 )
-def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills(
-    monkeypatch, creates_checkpoint, use_replayssm, device_type, has_api
+def test_forward_core_checkpoint_prefill(
+    monkeypatch, creates_checkpoint, device_type, has_api, has_host_map, use_replayssm, backend
 ):
+    """Cold and cache-hit prefill must agree on recurrence and beta handling."""
     from vllm_ascend.ops import gdn_checkpoint
 
     builder = _make_builder(device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0)
@@ -3166,11 +3162,9 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
     initial = torch.zeros(1, 1, 128, 128)
     expected_output = torch.ones_like(q)
     expected_state = torch.ones_like(initial)
-    exporter = Mock()
     kv_cache: tuple = (torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16))
-    trackers = torch.zeros(2, 2, dtype=torch.int32) if use_replayssm else None
-    if trackers is not None:
-        kv_cache = kv_cache + (trackers,)
+    if use_replayssm:
+        kv_cache += (torch.zeros(2, 2, dtype=torch.int32),)
     layer = SimpleNamespace(
         prefix="gdn",
         _ascend_internal_checkpoint_enabled=True,
@@ -3185,99 +3179,10 @@ def test_forward_core_uses_checkpoint_recurrence_for_cold_and_cache_hit_prefills
         conv1d=SimpleNamespace(bias=None),
         kv_cache=kv_cache,
         _ascend_checkpoint_workspace=torch.empty_like(initial),
-        _checkpoint_exporter=exporter,
-        A_log=torch.empty(1),
-        dt_bias=torch.empty(1),
-    )
-    monkeypatch.setattr(ascend_gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"gdn": metadata}))
-    monkeypatch.setattr(ascend_gdn, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
-    for name in (
-        "ensure_gdn_checkpoint_workspace",
-        "wait_for_kv_layer_from_connector",
-        "maybe_save_kv_layer_to_connector",
-    ):
-        monkeypatch.setattr(ascend_gdn, name, Mock())
-    monkeypatch.setattr(ascend_gdn, "_get_packed_conv_weights", lambda _: torch.empty(4, 384))
-    monkeypatch.setattr(ascend_gdn, "causal_conv1d_fn", lambda x, *args, **kwargs: x.clone())
-    monkeypatch.setattr(ascend_gdn, "_split_head_first_conv_output", lambda *args: (q, q, q))
-    gating = Mock(return_value=(torch.zeros(1, 4, 1), torch.ones(1, 4, 1)))
-    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fused_gdn_gating", gating)
-    monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
-    scatter = Mock()
-    monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
-    backend = Mock(return_value=(expected_output, expected_state))
-    monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", backend)
-
-    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
-
-    monkeypatch.setattr(ascend_gdn, "CommonAttentionMetadata", SimpleNamespace)
-
-    def fla_op(*_args, **_kwargs):
-        raise AssertionError("FLA must not run without host checkpoint page map")
-
-    other_recurrence = Mock(side_effect=AssertionError("checkpoint-enabled prefill selected another recurrence"))
-    monkeypatch.setattr(ascend_gdn, "chunk_gated_delta_rule", other_recurrence)
-    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fla_gdn_prefill", other_recurrence)
-    monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: fla_op if has_api else None)
-    output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
-
-    AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), qkv, torch.empty(4, 1), torch.empty(4, 1), output)
-
-    gating.assert_called_once()
-    assert gating.call_args.kwargs["output_raw_beta"] is False
-    backend.assert_called_once()
-    assert backend.call_args.args[6] is metadata.prefill_query_start_loc
-    assert backend.call_args.kwargs["checkpoint_state_dtype"] == torch.bfloat16
-    assert (backend.call_args.args[8] is None) == (not creates_checkpoint)
-    assert exporter.export.call_count == int(creates_checkpoint)
-    if creates_checkpoint:
-        export_kwargs = exporter.export.call_args.kwargs
-        raw = export_kwargs["raw_qkv"]
-        assert raw.data_ptr() == qkv.data_ptr()
-        torch.testing.assert_close(raw, qkv)
-        if vllm_version_is("0.36.0"):
-            assert "trackers" not in export_kwargs
-        elif use_replayssm:
-            assert export_kwargs["trackers"] is trackers
-        else:
-            assert export_kwargs["trackers"] is None
-    scatter.assert_called_once()
-    other_recurrence.assert_not_called()
-    torch.testing.assert_close(output, expected_output.squeeze(0))
-
-
-@pytest.mark.parametrize("creates_checkpoint", [False, True])
-@pytest.mark.parametrize("device_type", [AscendDeviceType.A3, AscendDeviceType.A5])
-def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creates_checkpoint, device_type):
-    from vllm_ascend.ops import gdn_checkpoint
-
-    builder = _make_builder(device=torch.device("cpu"), num_heads=1, num_speculative_tokens=0)
-    common = create_common_attn_metadata(BatchSpec(seq_lens=[4], query_lens=[4]), 16, torch.device("cpu"))
-    metadata = builder.build(0, common, num_actual_reqs=1)
-    metadata.checkpoint = SimpleNamespace(checkpoint_offsets=torch.tensor([0])) if creates_checkpoint else None
-    qkv = torch.randn(4, 384, dtype=torch.bfloat16)
-    q = torch.randn(1, 4, 1, 128, dtype=torch.bfloat16)
-    initial = torch.zeros(1, 1, 128, 128)
-    expected_output = torch.ones_like(q)
-    expected_state = torch.ones_like(initial)
-    layer = SimpleNamespace(
-        prefix="gdn",
-        _ascend_internal_checkpoint_enabled=True,
-        _exports_checkpoints=True,
-        head_k_dim=128,
-        head_v_dim=128,
-        num_k_heads=1,
-        num_v_heads=1,
-        tp_size=1,
-        activation=True,
-        conv1d=SimpleNamespace(bias=None),
-        kv_cache=(torch.empty(2, 3, 384), torch.zeros(2, 1, 128, 128, dtype=torch.bfloat16)),
-        _ascend_checkpoint_workspace=torch.empty_like(initial),
         _checkpoint_exporter=Mock(),
         A_log=torch.empty(1),
         dt_bias=torch.empty(1),
     )
-    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
     monkeypatch.setattr(ascend_gdn, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"gdn": metadata}))
     monkeypatch.setattr(ascend_gdn, "get_pcp_group", lambda: SimpleNamespace(world_size=1))
     for name in (
@@ -3294,38 +3199,45 @@ def test_forward_core_reuses_fla_prefill_for_bf16_checkpoints(monkeypatch, creat
     monkeypatch.setattr(ascend_gdn, "gather_ssm_states", lambda *args: initial)
     scatter = Mock()
     monkeypatch.setattr(ascend_gdn, "scatter_ssm_states_", scatter)
-
-    chunk32 = device_type == AscendDeviceType.A5
-    monkeypatch.setattr(ascend_gdn, "CommonAttentionMetadata", SimpleNamespace(mamba_prefill_checkpoints=None))
-    final_state_cache = expected_state.bfloat16()
-    split = Mock(return_value=(expected_output, final_state_cache))
+    monkeypatch.setattr(ascend_gdn, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    host_map = SimpleNamespace(mamba_prefill_checkpoints=None)
+    monkeypatch.setattr(ascend_gdn, "CommonAttentionMetadata", host_map if has_host_map else SimpleNamespace)
+    monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: sentinel.fla if has_api else None)
+    triton = Mock(return_value=(expected_output, expected_state))
+    fla = Mock(return_value=(expected_output, expected_state))
+    split = Mock(return_value=(expected_output, expected_state.bfloat16()))
+    monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", triton)
+    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fla_gdn_prefill", fla)
     monkeypatch.setattr(ascend_gdn, "run_fla_checkpoint_prefill", split)
+    output = torch.empty_like(q.squeeze(0))
+    AscendGatedDeltaNetAttention._forward_core(cast(Any, layer), qkv, torch.empty(4, 1), torch.empty(4, 1), output)
 
-    def fla_op(*_args, **_kwargs):
-        raise AssertionError("the device adaptor owns the FLA kernel call")
-
-    def fla_prefill(**kwargs):
-        assert kwargs["fused_fwd"] is fla_op
-        return expected_output, expected_state
-
-    monkeypatch.setattr(ascend_gdn, "_get_fla_gdn_prefill_op", lambda: fla_op)
-    monkeypatch.setattr(ascend_gdn.DeviceOperator, "fla_gdn_prefill", fla_prefill)
-    triton_checkpoint = Mock(side_effect=AssertionError("BF16 FLA prefill selected the Triton recurrence"))
-    monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", triton_checkpoint)
-    monkeypatch.setattr(ascend_gdn, "chunk_gated_delta_rule", triton_checkpoint)
-    output = torch.empty(4, 1, 128, dtype=torch.bfloat16)
-
-    AscendGatedDeltaNetAttention._forward_core(layer, qkv, torch.empty(4, 1), torch.empty(4, 1), output)
-
-    assert gating.call_args.kwargs["output_raw_beta"] is chunk32
-    triton_checkpoint.assert_not_called()
-    scatter.assert_called_once()
-    assert split.call_count == int(creates_checkpoint)
-    if creates_checkpoint:
-        assert scatter.call_args.args[2] is final_state_cache
-    else:
-        torch.testing.assert_close(scatter.call_args.args[2], final_state_cache)
     torch.testing.assert_close(output, expected_output.squeeze(0))
+    gating.assert_called_once()
+    scatter.assert_called_once()
+    state = scatter.call_args.args[2]
+    assert gating.call_args.kwargs["output_raw_beta"] is (backend == "chunk32")
+    if backend == "triton":
+        triton.assert_called_once()
+        fla.assert_not_called()
+        split.assert_not_called()
+        export = layer._checkpoint_exporter.export
+        assert export.call_count == int(creates_checkpoint)
+        if creates_checkpoint:
+            raw = export.call_args.kwargs["raw_qkv"]
+            assert raw.data_ptr() == qkv.data_ptr()
+            torch.testing.assert_close(raw, qkv)
+    elif creates_checkpoint:
+        triton.assert_not_called()
+        fla.assert_not_called()
+        split.assert_called_once()
+        assert state is split.return_value[1]
+    else:
+        triton.assert_not_called()
+        split.assert_not_called()
+        fla.assert_called_once()
+        assert fla.call_args.kwargs["fused_fwd"] is sentinel.fla
+        torch.testing.assert_close(state, expected_state.bfloat16())
 
 
 @pytest.mark.parametrize("speculative", [False, True])

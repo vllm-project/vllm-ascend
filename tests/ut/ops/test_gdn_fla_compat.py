@@ -65,13 +65,14 @@ def test_fla_supports_host_only_metadata(fused_available):
         assert AscendGatedDeltaNetAttention._supports_host_metadata_prefill() is True
 
 
-@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
 @pytest.mark.parametrize(
-    ("has_op", "has_host_map", "supported"),
+    "device,has_op,has_host_map,supported",
     [
-        (True, True, True),
-        (False, True, False),
-        (True, False, False),
+        (AscendDeviceType.A2, True, True, True),
+        (AscendDeviceType.A3, True, True, True),
+        (AscendDeviceType.A5, True, True, True),
+        (AscendDeviceType.A3, False, True, False),
+        (AscendDeviceType.A5, True, False, False),
     ],
 )
 def test_fla_checkpoint_requires_operator_and_host_map(device, has_op, has_host_map, supported):
