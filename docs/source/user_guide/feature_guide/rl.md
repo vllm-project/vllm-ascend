@@ -13,11 +13,11 @@ with RL frameworks.
 
 RL workloads commonly need the following capabilities:
 
-- release NPU memory while a colocated trainer is running;
-- update model weights without restarting the rollout engine;
-- pause generation while weights are being updated;
+- release NPU memory while a colocated trainer is running.
+- update model weights without restarting the rollout engine.
+- pause generation while weights are being updated.
 - return token log probabilities and, for supported MoE workflows, expert
-  routing decisions;
+  routing decisions.
 - accept and return token IDs without redundant tokenization; and
 - produce reproducible results across different batch compositions.
 
@@ -153,11 +153,11 @@ because it serializes IPC handles. Only enable it in a trusted environment.
 
 The control flow is:
 
-1. initialize the transfer engine;
-2. pause generation;
-3. start the weight update;
-4. transfer one or more groups of weights;
-5. finish the weight update;
+1. initialize the transfer engine.
+2. pause generation.
+3. start the weight update.
+4. transfer one or more groups of weights.
+5. finish the weight update.
 6. resume generation.
 
 The repository contains runnable examples for weight transfer:
@@ -269,10 +269,10 @@ Replace the method and draft checkpoint with a compatible `mtp`, `eagle3`,
 
 The control flow is:
 
-1. initialize the HCCL transfer engine;
+1. initialize the HCCL transfer engine.
 2. pause generation;
-3. start the draft weight update;
-4. transfer the draft weights;
+3. start the draft weight update.
+4. transfer the draft weights.
 5. finish the weight update;
 6. resume generation only after success.
 

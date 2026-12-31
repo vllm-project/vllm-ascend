@@ -98,7 +98,7 @@ GQA models, and DSpark with SFA, Kimi-K3, DeepSeek-V4 DSA, and DeepSeek-V4.1 DSA
 model runs with the configured PCP topology, while the draft model is replicated on every PCP rank
 and runs with a logical PCP size of `1`. Configure PCP only for the target
 model. DFlash and DFlash2 also use a replicated draft with logical PCP size `1`.
-DFlash2 candidate selection merges the target LM head's vocabulary shards across
+DFlash2 candidate selection merges the target LM Head's vocabulary shards across
 both PCP and TP before computing the global candidate Top-K.
 For replicated DFlash/DFlash2 with `TP=1` and `DP=1`, keep EPLB disabled.
 
