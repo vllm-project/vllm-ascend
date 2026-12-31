@@ -21,12 +21,6 @@ msgstr ""
 msgid "# Speculative Decoding Guide"
 msgstr "# 推测解码指南"
 
-msgid ""
-"This guide shows how to use Speculative Decoding with vLLM Ascend. "
-"Speculative decoding is a technique which improves inter-token latency in "
-"memory-bound LLM inference."
-msgstr "本指南介绍如何在 vLLM Ascend 中使用推测解码。推测解码是一种在内存受限的 LLM 推理中改善令牌间延迟的技术。"
-
 msgid "## Feature Introduction"
 msgstr "## 特性介绍"
 
@@ -688,3 +682,8 @@ msgstr ""
 
 msgid "## Configuration Parameters {: #configuration-parameters}"
 msgstr "## 配置参数 {: #configuration-parameters}"
+
+msgid ""
+"Speculative decoding is a technique that improves inter-token latency in "
+"memory-bound LLM inference."
+msgstr "投机解码是一种用于改善内存受限型 LLM 推理中 token 间延迟的技术。"
