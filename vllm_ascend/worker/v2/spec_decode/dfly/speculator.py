@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+from vllm_ascend.ascend_config import draft_config_context
 from vllm_ascend.models.hy_v4_flash.dfly import (
     CHECKPOINT_PREFIX,
     MODEL_PREFIX,
@@ -100,6 +101,7 @@ class AscendFlashDFlySpeculator(LmheadTPDraftSamplingMixin, HYV4DFlySpeculator):
         self.anchors = torch.zeros_like(self.source_rows)
         self.mrope_positions = None
 
+    @draft_config_context()
     def load_draft_model(self, target_model, target_attn_layer_names):
         config = copy(self._draft_vllm_config)
         config.load_config = get_draft_load_config(config)

@@ -227,7 +227,12 @@ class AscendLinearMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if isinstance(layer, RowParallelLinear):
-            if layer.prefix.find("o_proj") != -1 and oproj_tp_enable():
+            custom_op = getattr(layer, "custom_op", None)
+            if custom_op is not None:
+                tp_rank = custom_op.tp_rank
+            elif hasattr(layer, "custom_op"):
+                tp_rank = getattr(layer, "tp_rank", get_tensor_model_parallel_rank())
+            elif layer.prefix.find("o_proj") != -1 and oproj_tp_enable():
                 tp_rank = get_otp_group().rank_in_group
             elif layer.prefix.find("down_proj") != -1 and mlp_tp_enable():
                 tp_rank = get_mlp_tp_group().rank_in_group

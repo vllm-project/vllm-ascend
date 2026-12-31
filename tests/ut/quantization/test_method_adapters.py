@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoeWeightScaleSupported
-from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.parameter import BlockQuantScaleParameter
 
 from tests.ut.base import TestBase
@@ -198,6 +198,28 @@ class TestAscendLinearMethod(TestBase):
         output = self.method.apply(layer, x)
         self.mock_scheme.apply.assert_called_once()
         self.assertEqual(output.shape, (4, 128))
+
+    def test_apply_row_parallel_respects_custom_op_tp_rank(self):
+        x = torch.randn(4, 256)
+        draft_o_proj = MagicMock(spec=RowParallelLinear)
+        draft_o_proj.prefix = "model.layers.0.self_attn.o_proj"
+        draft_o_proj.custom_op = None
+        draft_o_proj.tp_rank = 0
+
+        target_o_proj = MagicMock(spec=RowParallelLinear)
+        target_o_proj.prefix = "model.layers.0.self_attn.o_proj"
+        target_o_proj.custom_op = MagicMock(tp_rank=1)
+
+        with (
+            patch("vllm_ascend.quantization.method_adapters.oproj_tp_enable", return_value=True),
+            patch("vllm_ascend.quantization.method_adapters.get_otp_group") as mock_otp,
+        ):
+            self.method.apply(draft_o_proj, x)
+            self.assertEqual(self.mock_scheme.apply.call_args.args[3], 0)
+            mock_otp.assert_not_called()
+
+            self.method.apply(target_o_proj, x)
+            self.assertEqual(self.mock_scheme.apply.call_args.args[3], 1)
 
 
 class TestAscendKVCacheMethod(TestBase):
