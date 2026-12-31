@@ -60,7 +60,6 @@ from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
     get_kv_cache_coordinator as _get_kv_cache_coordinator,
 )
-from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 
 # vLLM #60043 removed the leftover `mamba_cache_mode="all"` path and now asserts
 # that prefix caching requires `mamba_cache_mode="align"` in both supported lanes.
@@ -1524,7 +1523,7 @@ def test_verify_and_split_merges_matching_deepseek_v4_groups() -> None:
 
 
 @pytest.mark.parametrize("dcp,pcp", [(1, 1), (2, 1), (2, 4)])
-def test_ascend_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, pcp) -> None:
+def test_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, pcp) -> None:
     mamba_spec = LegacyMambaSpec(
         block_size=16,
         shapes=((1,),),
@@ -1547,9 +1546,8 @@ def test_ascend_mamba_manager_uses_logical_block_size_with_prefix_caching(dcp, p
     )
     manager_kwargs["scheduler_block_size"] = mamba_spec.block_size
     cache = KVCacheGroupSpec(["state"], mamba_spec)
-    manager = AscendMambaManager(cache, **manager_kwargs)
+    manager = MambaManager(cache, **manager_kwargs)
 
-    assert AscendMambaManager.__init__ is AscendMambaManager.__base__.__init__
     assert manager.dcp_world_size == 1
     assert not hasattr(manager, "pcp_world_size")
     assert manager.block_size == mamba_spec.block_size
@@ -1567,10 +1565,6 @@ def test_mamba_cache_lookup_uses_native_manager() -> None:
 
     group = KVCacheGroupSpec(["state"], mamba_spec)
     assert not group.dcp_sharded
-    assert (
-        AscendMambaManager.find_longest_cache_hit.__func__
-        is AscendMambaManager.__base__.find_longest_cache_hit.__func__
-    )
 
 
 def test_native_hybrid_cache_lookup_uses_mamba_group_dcp_size() -> None:

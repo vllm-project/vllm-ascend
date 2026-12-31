@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -31,10 +32,12 @@ from .test_shared_layout import copy_modes, get_conv_state_layout, state
 from .test_shared_transfer import step, transfer
 
 
-def _scheduler(monkeypatch, state_spec, *, shared=False):
+def _scheduler(monkeypatch, state_spec, *, shared=False, pp_size=1):
     backend = "memcache" if shared else "mooncake"
     extra = {"backend": backend, "store_tp_size": 2} if shared else {"backend": backend}
     config = make_config(extra_config=extra)
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.world_size = pp_size
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.speculative_config = None
     config.num_hash_lookahead_tokens = 0
@@ -96,10 +99,11 @@ def _first_prefill(scheduler, request, hit, chunk, ids):
     return scheduler._process_new_request(new, SimpleNamespace(num_scheduled_tokens={new.req_id: chunk}), False)
 
 
-def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatch):
+@pytest.mark.parametrize("pp_size", [1, 2], ids=["local", "rpc-missing-pp-owners"])
+def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatch, pp_size):
     swa = SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    scheduler = _scheduler(monkeypatch, swa)
-    db = ChunkedTokenDatabase([KeyMetadata("model", 0, 0, 0)] * 2, [16, 16], None, 16)
+    scheduler = _scheduler(monkeypatch, swa, pp_size=pp_size)
+    db = ChunkedTokenDatabase([KeyMetadata(scheduler.model_name, 0, 0, 0, g) for g in range(2)], [16, 16], None, 16)
     buffers = torch.zeros((2, 128), dtype=torch.uint8)
     db.set_group_buffers({i: [row.data_ptr()] for i, row in enumerate(buffers)}, {0: [16], 1: [16]})
     db.cache_coordinator = scheduler.cache_coordinator
@@ -122,6 +126,7 @@ def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatc
     )
     assert tail_key not in stored
 
+    scheduler.store_scheduler = store
     worker = KVPoolWorker.__new__(KVPoolWorker)
     worker.cache_coordinator = scheduler.cache_coordinator
     worker.num_kv_cache_groups, worker.max_model_len, worker.hash_block_size = 2, 128, 16
@@ -131,6 +136,7 @@ def test_recomputed_swa_tail_is_published_without_rewriting_attention(monkeypatc
         request = _request(hashes[:4])
         assert worker.lookup_scheduler(64, request.block_hashes, [0, 1]).hit_length == 64
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert (scheduler.client is not None) == (pp_size > 1)
         meta = _first_prefill(scheduler, request, 0, 48, [group[:3] for group in ids])
         assert meta is not None and meta.can_save
         store.put.reset_mock()

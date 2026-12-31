@@ -10,21 +10,31 @@ namespace ops {
 class HisparseResolveResidency : public OpDef {
 public:
     explicit HisparseResolveResidency(const char* name) : OpDef(name) {
-        const std::initializer_list<ge::Format> formats = {ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+        const std::initializer_list<ge::Format> formats = {ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+        const std::initializer_list<ge::DataType> i32Types = {ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32};
+        const std::initializer_list<ge::DataType> i16Types = {ge::DT_INT16, ge::DT_INT16, ge::DT_INT16, ge::DT_INT16};
+        const std::initializer_list<ge::DataType> i64Types = {ge::DT_INT64, ge::DT_INT64, ge::DT_INT64, ge::DT_INT64};
         Input("logical").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("hot_table").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("requests").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("states").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("source").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("resident").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Input("valid_rows").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+        Input("query_start_loc").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+        Input("seq_lens").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
+        Input("slot_mapping").ParamType(OPTIONAL)
+            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT64})
+            .Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Attr("hostRows").AttrType(REQUIRED).Int();
         Attr("hotBlockSize").AttrType(REQUIRED).Int();
         Attr("sourceBlockSize").AttrType(REQUIRED).Int();
@@ -40,30 +50,35 @@ public:
         Attr("attentionStride").AttrType(REQUIRED).Int();
         Attr("countsStride").AttrType(REQUIRED).Int();
         Attr("byteMissMask").AttrType(REQUIRED).Int();
+        Attr("numRequests").AttrType(REQUIRED).Int();
+        Attr("hotRows").AttrType(REQUIRED).Int();
         Output("tags").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("lru").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT16, ge::DT_INT16, ge::DT_INT16}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i16Types).Format(formats).UnknownShapeFormat(formats);
         Output("physical").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("resolved").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("errors").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("attention").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Output("counts").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats).IgnoreContiguous();
         Output("swap_host").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("swap_device").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("swap_counts").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_INT32, ge::DT_INT32}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         Output("miss_mask").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT32, ge::DT_UINT8, ge::DT_BOOL}).Format(formats).UnknownShapeFormat(formats);
+            .DataType({ge::DT_INT32, ge::DT_UINT8, ge::DT_BOOL, ge::DT_INT32})
+            .Format(formats).UnknownShapeFormat(formats);
         Output("stats").ParamType(OPTIONAL)
-            .DataType({ge::DT_INT64, ge::DT_INT64, ge::DT_INT64}).Format(formats).UnknownShapeFormat(formats);
+            .DataType(i64Types).Format(formats).UnknownShapeFormat(formats);
+        Output("cached_tokens").ParamType(OPTIONAL)
+            .DataType(i32Types).Format(formats).UnknownShapeFormat(formats);
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
             .DynamicShapeSupportFlag(true)

@@ -355,10 +355,11 @@ class NPUModelRunner(GPUModelRunner):
         return AscendPCPManager
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
-        from vllm_ascend.lora.utils import finalize_mla_lora
+        from vllm_ascend.lora.utils import finalize_mla_lora, prepare_model_for_lora
 
+        prepare_model_for_lora(model)
         model = super().load_lora_model(model, vllm_config, device)
-        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None)
+        finalize_mla_lora(model, pp_group=get_pp_group() if self.use_pp else None, lora_manager=self.lora_manager)
         return model
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
@@ -1621,7 +1622,11 @@ class NPUModelRunner(GPUModelRunner):
                     and spec is not None
                     and spec.method == "dflash"
                     and spec.draft_model_config is not None
-                    and "DFlash2DraftModel" in (spec.draft_model_config.architectures or ())
+                    and bool(
+                        {"DFlash2DraftModel", "LiLiCorrDraftModel"}.intersection(
+                            spec.draft_model_config.architectures or ()
+                        )
+                    )
                     and isinstance(getattr(self, "model_state", None), MambaHybridModelState)
                     and self.vllm_config.kv_transfer_config is None
                 )

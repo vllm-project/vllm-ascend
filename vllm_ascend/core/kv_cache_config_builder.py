@@ -243,9 +243,6 @@ _PER_LAYER_MULTI_GROUP_MODEL_TYPES = (
     "cohere_asr",
     # Exercised by tests/e2e/models/configs/gemma-3-4b-it.yaml.
     "gemma3_text",
-    "minimax_m3",
-    "minimax_m3_text",
-    "minimax_m3_vl_text",
     "muse_glimmer",
     "muse_glimmer_text",
     # Still exercised by PR E2E tests/e2e/pull_request/one_card/test_vlm.py.
