@@ -126,7 +126,7 @@ def a5_npu():
         yield npu
 
 
-@pytest.mark.parametrize("cube_core_num", [32, 36])
+@pytest.mark.parametrize("cube_core_num", [28, 32, 36])
 def test_external_megamhc_package_is_loaded_once(clear_deepgemm_cache, a5_npu, cube_core_num):
     a5_npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cube_core_num)
     module = SimpleNamespace(mega_mhc=MagicMock())
@@ -153,6 +153,14 @@ def test_megamhc_skips_non_a5_before_query_or_import():
 @pytest.mark.parametrize("properties", [SimpleNamespace(cube_core_num=24), SimpleNamespace()])
 def test_megamhc_skips_incompatible_a5_before_import(clear_deepgemm_cache, a5_npu, properties):
     a5_npu.get_device_properties.return_value = properties
+    with patch.object(deepgemm, "import_module") as load:
+        assert not deepgemm.supports_deepgemm_mega_mhc()
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize("error", [AttributeError("no npu"), RuntimeError("no device")])
+def test_megamhc_returns_false_when_device_properties_fail(clear_deepgemm_cache, a5_npu, error):
+    a5_npu.get_device_properties.side_effect = error
     with patch.object(deepgemm, "import_module") as load:
         assert not deepgemm.supports_deepgemm_mega_mhc()
     load.assert_not_called()

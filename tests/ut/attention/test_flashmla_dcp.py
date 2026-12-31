@@ -218,6 +218,7 @@ def runtime(monkeypatch):
         query_capacity=None,
         max_requests=8,
         pcp_size=1,
+        logical_pcp_size=1,
         sliding_window=None,
         a3_adapter=None,
     ):
@@ -262,6 +263,7 @@ def runtime(monkeypatch):
             torch.triu(torch.ones(2048, 2048, dtype=torch.int8), diagonal=1),
             adapter=adapter,
             max_query_len=query_capacity,
+            pcp_size=logical_pcp_size,
         )
 
     class AttentionKind(Enum):
