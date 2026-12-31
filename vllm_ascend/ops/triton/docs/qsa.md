@@ -7,12 +7,11 @@ LightningIndexerV2 ranks four-token groups with one FP32 scale per indexer
 row and head. The main attention cache stores E4M3 keys and values with
 E8M0 scales. Both paths use [QSA Triton kernels](../qwen4_exp/qsa.py).
 
-For an MXFP8 layer, a prefill-only KV producer can restore selected history
-to a temporary BF16 workspace and overlay the current K/V rows. Direct GBSA
-consumes the persistent MXFP8 cache in quantization mode 6, including during
-decode. Layers skipped by the cache recipe can keep BF16 KV. A2/A3 INT8 C8 cache
+On Ascend 950 the dedicated prefill producer uses MXFP8 Union GBSA, while decode
+uses ordinary GBSA. Both consume the persistent MXFP8 cache in quantization mode 6.
+Layers skipped by the cache recipe can keep BF16 KV. A2/A3 INT8 C8 cache
 writes and query preparation are documented in [qwen4_exp_c8.md](qwen4_exp_c8.md).
-See [Union prefill](union_cache.md) and [GBSA input preparation](qwen4_exp_qsa_dispatch.md).
+See [GBSA input preparation](qwen4_exp_qsa_dispatch.md).
 
 ## Parameters
 
@@ -107,7 +106,7 @@ two commands require Ascend 950 and check FP8 rounding, paged writes and graph r
 ```bash
 pytest -q tests/ut/models/qwen4_exp/test_unified_c8_framework.py
 pytest -q tests/ut/models/qwen4_exp/test_gbsa_adapter.py
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k "indexer_fp8_rounding or mxfp8_store"
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_qwen4_exp_qsa.py -k "indexer_fp8_rounding or mxfp8_store"
 pytest -q tests/e2e/pull_request/one_card/aclgraph/test_qsa_v_scale_reload_a5.py
 ```
 

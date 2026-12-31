@@ -22,20 +22,10 @@ from functools import wraps
 
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import tensor_model_parallel_all_gather
-from vllm.distributed.parallel_state import get_pp_group
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import QwenGatedDeltaNetAttention as _GDNBaseCls
 from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM
-from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
-
-try:
-    from vllm.model_executor.models.qwen3_5_mtp import Qwen3_5MultiTokenPredictor
-    from vllm.sequence import IntermediateTensors
-except ImportError:
-    Qwen3_5MultiTokenPredictor = None
-    IntermediateTensors = None
-from vllm.model_executor.models.qwen3_next import Qwen3NextForCausalLM
+from vllm.model_executor.models.qwen3_next import Qwen3NextAttention, Qwen3NextForCausalLM, Qwen3NextSparseMoeBlock
 
 from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention, initialize_packed_conv_weight
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -338,66 +328,6 @@ def _qwen3_5_decoder_layer_init_with_dense_sp(
         self.mlp.down_proj.reduce_results = False
 
 
-if Qwen3_5MultiTokenPredictor is not None:
-
-    def qwen3_5_mtp_forward(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        intermediate_tensors: IntermediateTensors | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        spec_step_idx: int = 0,
-    ) -> torch.Tensor:
-        # Backport upstream Qwen3.5 MTP behavior: the local drafter runs on the
-        # last PP stage and should always combine token embeddings with the
-        # target hidden states instead of consuming PP intermediate tensors.
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_input_ids(input_ids)
-        assert hidden_states.shape[-1] == inputs_embeds.shape[-1]
-        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
-        hidden_states = self.pre_fc_norm_hidden(hidden_states)
-        hidden_states = torch.cat([inputs_embeds, hidden_states], dim=-1)
-        hidden_states = self.fc(hidden_states)
-        residual = None
-
-        current_step_idx = spec_step_idx % self.num_mtp_layers
-        mtp_layer = self.layers[current_step_idx]
-        if mtp_layer.use_attn_reduce_scatter_for_moe:
-            # SP chunk before decoder to keep residual shape consistent with
-            # reduced hidden_states after Qwen3NextDecoderLayer's reduce_scatter.
-            from vllm.model_executor.models.utils import sequence_parallel_chunk
-
-            assert hidden_states.shape[0] == positions.shape[-1]
-            hidden_states = sequence_parallel_chunk(hidden_states)
-            assert residual is None
-        hidden_states, residual = mtp_layer(
-            positions=positions,
-            hidden_states=hidden_states,
-            residual=residual,
-        )
-
-        if not get_pp_group().is_last_rank:
-            return IntermediateTensors(
-                {
-                    "hidden_states": hidden_states,
-                    "residual": residual,
-                }
-            )
-
-        hidden_states, _ = self.norm(hidden_states, residual)
-        if mtp_layer.use_attn_reduce_scatter_for_moe:
-            hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
-            hidden_states = hidden_states[: positions.shape[-1]]
-        return hidden_states
-
-
-@wraps(_GDN_ORIGINAL_INIT)
-def _gdn_init_with_packed_weight(self, *args, **kwargs):
-    _GDN_ORIGINAL_INIT(self, *args, **kwargs)
-    initialize_packed_conv_weight(self)
-
-
 def _patch_gdn_model_state_classmethods(target):
     # Delegate upstream text model entrypoints to the shared Ascend descriptors.
     if getattr(target, "_gdn_recoverssm_state_patched", False):
@@ -423,9 +353,6 @@ def _patch_gdn_model_state_classmethods(target):
 # devices that exclude this patch (310P wires its GDN stack through
 # patch_idex_310 instead).
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    if Qwen3_5MultiTokenPredictor is not None:
-        Qwen3_5MultiTokenPredictor.forward = qwen3_5_mtp_forward
-
     Qwen3NextAttention.forward = AscendQwen3NextAttention.forward
     # Sequence-parallel decoder layout (upstream SP-MoE contract plus the dense
     # Qwen3.5-family FlashComm SP extension) and the dense-SP layer wiring.

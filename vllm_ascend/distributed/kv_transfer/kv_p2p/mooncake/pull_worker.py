@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import suppress
+from functools import partial
 from typing import Any, TypeVar
 
 import msgspec
@@ -48,6 +49,8 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
     ReqMeta,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transform.executor import TransformExecutor
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     REMOTE_ENGINE_CACHE_MAX_SIZE,
@@ -77,6 +80,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
     the transfer algorithm. Metadata lookup, block mapping, and Mooncake READ
     submission belong in the selected queue-processing strategy.
     """
+
+    transform_executor: TransformExecutor | None = None
 
     def __init__(
         self,
@@ -180,6 +185,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         self.finished_requests: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
         self.invalid_block_ids: set[int] = set()
         self.invalid_block_ids_lock = threading.Lock()
+        self.transfer_stats = MooncakeKVConnectorStats()
+        self.transfer_stats_lock = threading.Lock()
         assert self.local_metadata is not None
 
     def add_not_transfer_request(self, request_id: str) -> None:
@@ -214,6 +221,12 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             results.finished_recving.add(request_id)
             if failed:
                 results.failed_recving.add(request_id)
+
+    def get_and_clear_transfer_stats(self) -> MooncakeKVConnectorStats | None:
+        with self.transfer_stats_lock:
+            if self.transfer_stats.is_empty():
+                return None
+            return self.transfer_stats.clone_and_reset()
 
     def get_and_clear_invalid_block_ids(self) -> set[int]:
         """Drain local block IDs affected by failed pull attempts."""
@@ -332,6 +345,8 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         """Publish completion only after all submitted reads have stopped."""
         if failed:
             self._mark_request_failed(request)
+            with self.transfer_stats_lock:
+                self.transfer_stats.record_failed_transfer()
         self.finished_requests.put((request_id, failed))
 
     def _track_request(
@@ -1482,6 +1497,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         ``transfer_entries_by_spec`` maps local spec index to layer-index pairs,
         then to ``(request_id, local_block_ids, remote_block_ids)`` records.
         """
+        tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
+        executor = self.transform_executor
+        ret = 0
         post_read_actions: list[Callable[[], None]] = []
         src_chunks: list[npt.NDArray[np.uint64]] = []
         dst_chunks: list[npt.NDArray[np.uint64]] = []
@@ -1491,6 +1510,27 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             # layouts. Only share block/address caches within one such layout.
             entries_by_dcp_size: dict[int, dict[tuple[int, int], list[tuple[str, list[int], list[int]]]]] = {}
             for layer_pair, entries in transfer_entries_by_layer.items():
+                if executor is not None or remote_metadata.kv_transforms:
+                    name = self.layer_names[layer_pair[0]]
+                    if self.local_metadata.kv_transforms.get(name) != remote_metadata.kv_transforms.get(name):
+                        ret = -1
+                        continue
+                    if executor is not None and name in executor.layers:
+                        remote_index = layer_pair[1]
+                        read = partial(batch_transfer_sync_read, self.engine, session_id)
+                        for _, local_ids, remote_ids in entries:
+                            if ret < 0:
+                                break
+                            ret = executor.transfer(
+                                name,
+                                local_ids,
+                                remote_ids,
+                                remote_metadata,
+                                remote_index,
+                                tp_metadata.kv_caches_base_addr[remote_index],
+                                read,
+                            )
+                        continue
                 layer_dcp_size = remote_metadata.layer_dcp_sizes[layer_pair[1]]
                 entries_by_dcp_size.setdefault(layer_dcp_size, {})[layer_pair] = entries
             for grouped_entries in entries_by_dcp_size.values():
@@ -1510,8 +1550,14 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 if post_read_action is not None:
                     post_read_actions.append(post_read_action)
 
+        if ret < 0:
+            raise RuntimeError(
+                "Mooncake KV transfer failed for remote "
+                f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
+            )
+
         src_addrs = concat_uint64_chunks(src_chunks)
-        if not src_addrs.size:
+        if not src_addrs.size and ret == 0:
             return
         dst_addrs = concat_uint64_chunks(dst_chunks)
         lengths = concat_uint64_chunks(length_chunks)
@@ -1541,14 +1587,17 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             )
         for action in post_read_actions:
             action()
-        transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
+        transfer_duration = time.perf_counter() - transfer_start_time
+        transferred_bytes = int(lengths.sum())
+        with self.transfer_stats_lock:
+            self.transfer_stats.record_transfer(transfer_duration, transferred_bytes)
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
-            transfer_elapsed_ms,
+            transfer_duration * 1000,
             int(lengths.size),
-            int(lengths.sum()),
+            transferred_bytes,
             self.local_metadata.local_ip,
             self.tp_rank,
             session_id,
@@ -1714,7 +1763,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         thread_cls = self.receiving_thread_cls or MooncakePullRecvingThread
-        return self._build_recving_thread(thread_cls, ready_event)
+        thread = self._build_recving_thread(thread_cls, ready_event)
+        # The transfer itself runs on this thread; it needs the executor that
+        # was bound by the worker during register_kv_caches.
+        thread.transform_executor = self.transform_executor
+        return thread
 
     def register_kv_caches(
         self,
@@ -1756,6 +1809,11 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
             if self._recving_thread is not None
             else KVConnectorTransferResults()
         )
+
+    def get_kv_connector_stats(self) -> MooncakeKVConnectorStats | None:
+        if self._recving_thread is None:
+            return None
+        return self._recving_thread.get_and_clear_transfer_stats()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Return local block IDs whose pull operations failed."""

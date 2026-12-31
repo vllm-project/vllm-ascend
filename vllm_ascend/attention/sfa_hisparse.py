@@ -41,13 +41,15 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 )
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
+from vllm_ascend.hisparse.fast_residency import build_fast_residency_inputs, supports_fast_residency
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.hisparse.urma_group import (
     register_urma_index_layer,
     resolve_direct,
-    resolve_urma_mode,
     select_batch_resolver,
+    validate_urma_runtime,
 )
+from vllm_ascend.hisparse.utils import is_urma_prefetch_enabled
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 from vllm_ascend.utils import vllm_version_is
 
@@ -239,6 +241,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    _use_fast_residency = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -267,7 +271,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             row_width = self.sfa_qsfa_packed_kv_head_dim
         else:
             row_width = self.kv_lora_rank + self.qk_rope_head_dim
-        if resolve_urma_mode(self.vllm_config).enabled:
+        if is_urma_prefetch_enabled(self.vllm_config):
+            validate_urma_runtime()
             self.index_group, self.index_group_index = register_urma_index_layer(
                 builder,
                 self.has_indexer and not self.skip_topk,
@@ -286,6 +291,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise RuntimeError("Ascend HiSparse was initialized without a HiSparse index group")
         self.hisparse_cache = self.index_group.cache(self.index_group_index)
         self.topk = self.index_group.logical_topk_indices.shape[-1]
+        runtime = self.hisparse_cache.runtime
+        if self.has_indexer and not self.skip_topk and supports_fast_residency(runtime, self.vllm_config, self.topk):
+            self._use_fast_residency = True
+            # Bind before workspace profiling. Followers reuse the physical
+            # mapping and descriptors managed by the group's leader.
+            runtime.index_group._ascend_fast_residency = True
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
@@ -535,17 +546,21 @@ class AscendHiSparseImpl(AscendSFAImpl):
 
         return finish if defer_wait else finish()
 
+    def _native_c8_kv(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
+        from vllm_ascend.hisparse.c8 import pack_c8_components
+
+        rope, latent, scales = super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
+        packed = pack_c8_components(
+            latent.contiguous(), rope.contiguous(), scales.contiguous(), rope_head_dim=self.qk_rope_head_dim
+        )
+        return rope, latent, scales, packed
+
     def _exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
         from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 
         assert self.kv_a_layernorm is not None
         if self.enable_sparse_sfa_c8:
-            from vllm_ascend.hisparse.c8 import pack_c8_components
-
-            rope, latent, scales = super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
-            packed = pack_c8_components(
-                latent.contiguous(), rope.contiguous(), scales.contiguous(), rope_head_dim=self.qk_rope_head_dim
-            )
+            rope, latent, scales, packed = self._native_c8_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
             self._scatter_c8_kv(packed, slots.numel(), attn_metadata)
             return rope, latent, scales
         values = kv_no_split.reshape(-1, self.kv_lora_rank + self.qk_rope_head_dim)
@@ -592,6 +607,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         indices_are_mapped=False,
         lengths=None,
         overlap_inputs=None,
+        return_lse=False,
     ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
@@ -664,9 +680,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=rope_head_dim,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
         )
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) and not return_lse:
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
         # Avoid rescanning indices and allocating a second masked output.
@@ -780,6 +796,31 @@ class AscendHiSparseImpl(AscendSFAImpl):
             query, query_rope, logical_topk, metadata, query_ends, key_lengths
         ):
             return None
+        resident = self._c8_resident_prefill_view(metadata)
+        if resident is None:
+            return None
+        storage, table = resident
+        num_decodes = metadata.num_decodes
+        pa_block_size = storage.shape[1]
+        output = self._run_paged_prefill(
+            query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage.unsqueeze(2),), table
+        )
+        logger.info_once(
+            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
+            bool(num_decodes),
+            pa_block_size,
+            scope="process",
+        )
+        return output
+
+    def _c8_resident_prefill_view(self, metadata):
+        if (
+            not self.enable_sparse_sfa_c8
+            or metadata.hisparse_for_capture
+            or metadata.num_actual_tokens <= metadata.num_decode_tokens
+            or metadata.num_reqs != metadata.num_decodes + metadata.num_prefills
+        ):
+            return None
         cache = self.hisparse_cache
         view = cache.view
         state_indices = cache.runtime.request_state_indices
@@ -809,7 +850,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return None
         sub_pages = block // pa_block_size
         page_stride = stride_rows // pa_block_size
-        storage = flat_view.view(-1, pa_block_size, 1, self.sfa_qsfa_packed_kv_head_dim)
+        storage = flat_view.view(-1, pa_block_size, self.sfa_qsfa_packed_kv_head_dim)
 
         num_decodes = metadata.num_decodes
         prefill_states = state_indices[num_decodes : metadata.num_reqs].clamp_min(0).to(torch.long)
@@ -817,16 +858,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if sub_pages > 1:
             offsets = torch.arange(sub_pages, device=table.device, dtype=table.dtype)
             table = (table.unsqueeze(-1) + offsets).flatten(1)
-        output = self._run_paged_prefill(
-            query, query_rope, logical_topk, metadata, query_ends, key_lengths, (storage,), table
-        )
-        logger.info_once(
-            "[hisparse] Resident paged Prefill active: mixed=%s, pa_block_size=%d",
-            bool(num_decodes),
-            pa_block_size,
-            scope="process",
-        )
-        return output
+        return storage, table
 
     def _execute_sparse_flash_attention_process(
         self,
@@ -862,53 +894,72 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decode_query = ql_nope[:num_decode]
             decode_rope = q_pe[:num_decode] if q_pe is not None else None
             physical_cache = self.index_group.physical_kv_cache(self.index_group_index)
+            use_fast_residency = (
+                self._use_fast_residency
+                and cache.runtime.is_group_leader
+                and not getattr(cache.runtime.index_group, "_ascend_gather_plan", False)
+            )
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             overlap_inputs = None
             resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
-            if overlap is not None and cache.runtime.is_group_leader:
-                if metadata.num_prefills:
-                    valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
-                physical, plan, host = resolve_and_wait(
-                    cache,
-                    overlap.resolve_residency,
-                    request_ids,
-                    logical[:num_decode],
-                    metadata.block_size,
-                    valid_rows,
-                    prefetch_followers=bool(cache.runtime.index_group.followers),
-                )
-                overlap_inputs = plan, host
-            else:
-                if overlap is not None:
-                    staged = (
-                        cache.runtime._swap_staged
-                        if vllm_version_is("0.36.0")
-                        else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
+            try:
+                if use_fast_residency:
+                    # Upstream HiSparseRuntime.resolve_residency does not carry decode query_start_loc /
+                    # seq_lens / slot_mapping, so stash them on cache_ops for this single call.
+                    cache.runtime.cache_ops.fast_residency_inputs = build_fast_residency_inputs(cache, metadata)
+                if overlap is not None and cache.runtime.is_group_leader:
+                    if metadata.num_prefills:
+                        valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]
+                    physical, plan, host = resolve_and_wait(
+                        cache,
+                        overlap.resolve_residency,
+                        request_ids,
+                        logical[:num_decode],
+                        metadata.block_size,
+                        valid_rows,
+                        prefetch_followers=bool(cache.runtime.index_group.followers),
                     )
-                    if not staged:
-                        raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
-                host_block_table = get_host_block_table(cache)
-                assert host_block_table is not None
-                physical = resolve_and_wait(
-                    cache,
-                    get_residency_resolver(cache),
-                    request_ids,
-                    block_table=host_block_table,
-                    logical_topk_indices=logical[:num_decode],
-                    block_size=metadata.block_size,
-                    num_valid_rows=valid_rows,
-                )
-                if overlap is not None:
-                    overlap_inputs = overlap.all_hit_inputs(num_decode)
+                    overlap_inputs = plan, host
+                else:
+                    if overlap is not None:
+                        staged = (
+                            cache.runtime._swap_staged
+                            if vllm_version_is("0.36.0")
+                            else cache.runtime._swap_staged.get(hisparse_runtime._ubatch_key(), False)
+                        )
+                        if not staged:
+                            raise RuntimeError("HiSparse overlap leader did not prefetch the follower swap")
+                    host_block_table = get_host_block_table(cache)
+                    assert host_block_table is not None
+                    physical = resolve_and_wait(
+                        cache,
+                        get_residency_resolver(cache),
+                        request_ids,
+                        block_table=host_block_table,
+                        logical_topk_indices=logical[:num_decode],
+                        block_size=metadata.block_size,
+                        num_valid_rows=valid_rows,
+                    )
+                    if overlap is not None:
+                        overlap_inputs = overlap.all_hit_inputs(num_decode)
+            finally:
+                if use_fast_residency:
+                    cache.runtime.cache_ops.fast_residency_inputs = None
+            ops = cache.runtime.cache_ops
+            mapped = overlap_inputs is not None or ops.attention_capacity > 0
+            if overlap_inputs is None and getattr(ops, "logical_attention_capacity", 0) > 0:
+                # Retain Hot's inter-page stride for both QSMLA and native SFA.
+                physical_cache = cache.runtime.hot.cache
+                mapped = False
             output = self._attention_physical(
                 decode_query,
                 decode_rope,
                 physical_cache,
                 physical,
-                indices_are_mapped=overlap_inputs is not None or cache.runtime.cache_ops.attention_capacity > 0,
+                indices_are_mapped=mapped,
                 lengths=lengths,
                 overlap_inputs=overlap_inputs,
             )
@@ -942,7 +993,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     if metadata.num_actual_tokens < logical.shape[0]:
                         # Padded rows have masked TopK and may have negative request IDs.
                         req_ids = req_ids.clamp_min(0)
-                    request_tables = staged_table[req_ids.to(torch.int64)]
+                    request_tables = staged_table[req_ids[: selected.shape[0]].to(torch.int64)]
                     physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
                     physical = physical + nonnegative % metadata.block_size
                     physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
