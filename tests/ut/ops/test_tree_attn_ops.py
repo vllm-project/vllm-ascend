@@ -19,7 +19,7 @@ from vllm_ascend.worker.v2.spec_decode.tree import T_MAX, chain, comb_tree
 
 def test_tree_attn_merge_does_not_import_torch_npu_at_top_level():
     tree = ast.parse(Path(tree_attn_merge.__file__).read_text(encoding="utf-8"))
-    top_level_imports = []
+    top_level_imports: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.Import):
             top_level_imports.extend(alias.name for alias in node.names)
