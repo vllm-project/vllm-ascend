@@ -21,16 +21,18 @@ from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManag
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
-    assert_memcache_ssd_tier3,
     build_pool_accuracy_prompt,
-    build_ssd_pressure_prompt,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
-    make_memcache_ssd_hit_probe,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
+)
+from tests.SIT.cases.features.kv_pool.memcache_ssd import (
+    assert_memcache_ssd_tier3,
+    build_ssd_pressure_prompt,
+    make_memcache_ssd_hit_probe,
 )
 
 QWEN38_MODEL = os.environ.get("QWEN38_DENSE_MODEL", "Eco-Tech/Qwen3.8-27B-w8a8")

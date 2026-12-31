@@ -39,17 +39,19 @@ from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
     WatchSetupError,
     assert_hit_tokens_at_least,
-    assert_memcache_ssd_tier3,
     build_pool_accuracy_prompt,
-    build_ssd_pressure_prompt,
     expected_hit_token_count,
     expected_pool_hit_tokens,
     extract_pool_answer,
-    make_memcache_ssd_hit_probe,
     resolve_model_path,
     run_pool_ab,
     run_pool_hit_sequence,
     snapshot_metrics,
+)
+from tests.SIT.cases.features.kv_pool.memcache_ssd import (
+    assert_memcache_ssd_tier3,
+    build_ssd_pressure_prompt,
+    make_memcache_ssd_hit_probe,
 )
 
 DSV41_MODEL = os.environ.get("DEEPSEEK_V41_MODEL_PATH", "Eco-Tech/DeepSeek-V4.1-Flash-1017-w4a8")
