@@ -270,11 +270,9 @@ def test_qwen38_27B_w8a8_memcache_align(tmp_path: Path) -> None:
             hit=hit,
             prompt_ids=prompt_ids,
             token_identity=False,
-            # Perf: 64K tokens per request, both legs reuse the 66-block shared
-            # prefix (59,136 = 90.2%) and recompute the same unique 6,400-token
-            # tail. The seed request ends one block after the prefix so the hybrid
-            # checkpoint lands at the shared boundary; the probe asserts both legs
-            # report the same per-request hit count before timing is compared.
+            # Perf: 64K/request; both legs reuse 66 blocks (59,136 tokens, 90.2%) plus a
+            # unique 6,400-token tail. Seed ends one block after the prefix to align the
+            # hybrid checkpoint; both legs must report equal per-request hits before timing.
             perf_prompt_tokens=QWEN_POOL_PERF_PROMPT_TOKENS,
             perf_shared_tokens=QWEN_POOL_PERF_SHARED_TOKENS,
             perf_seed_block_tokens=QWEN_POOL_LCM_BLOCK_SIZE,

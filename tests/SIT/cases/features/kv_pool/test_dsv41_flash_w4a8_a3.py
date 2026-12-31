@@ -612,9 +612,7 @@ def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoo
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=config,
-        # DSV4.1's measured 64K pool payload is a few hundred MiB, so this tier
-        # leaves the perf working set resident while the pressure loop can still
-        # overflow it to SSD.
+        # DSV4.1's 64K perf set is small; 16GB keeps it resident while pressure spills to SSD.
         standalone_dram_size="16GB",
     )
 
@@ -759,10 +757,8 @@ def test_dsv41_flash_memcache_colocation(tmp_path: Path) -> None:
             prompt_ids=prefix,
             token_identity=False,
             acceptance_ratio=None,
-            # Perf: 64K tokens per request, both legs reuse the same 59,008-token
-            # prefix (90.04%) and recompute the same unique tail. The seed ends one
-            # page after the prefix so the pool's last reusable page sits at the
-            # shared boundary.
+            # Perf: 64K/request; both legs reuse 59,008 tokens (90.04%) and recompute a unique tail.
+            # Seed ends one page after the prefix to align the last reusable pool page.
             perf_prompt_tokens=COLOCATION_PERF_PROMPT_TOKENS,
             perf_shared_tokens=COLOCATION_PERF_SHARED_TOKENS,
             perf_seed_block_tokens=COLOCATION_SEED_BLOCK_TOKENS,

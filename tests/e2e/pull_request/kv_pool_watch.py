@@ -356,9 +356,7 @@ def run_pool_hit_sequence(
     check_output: bool = False,
     answer_secret: str | None = None,
     pressure_prompts: list[list[int]] | None = None,
-    # Batch pressure prompts for DP cases whose replicas need distinct
-    # content: each batch is sent in one call, one prompt per replica.
-    # Pool keys omit the DP rank, so repeating one prompt would deduplicate.
+    # DP pressure batches: one distinct prompt per replica; pool keys omit DP rank.
     pressure_batches: list[list[list[int]]] | None = None,
     pressure_settle_seconds: float = 0.0,
     storage_probe: Callable[[str], None] | None = None,

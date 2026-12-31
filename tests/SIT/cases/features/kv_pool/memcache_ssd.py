@@ -90,13 +90,11 @@ def assert_memcache_ssd_tier3(
     poll_seconds: float = 5.0,
     tag: str = "",
 ) -> None:
-    """Prove the memcache tier-3 path with eviction, SSD flush and read-back.
+    """Validate memcache tier-3 eviction, SSD flush, and read-back.
 
-    Distinct pressure prompts overflow the DRAM tier; the readback prompt must
-    then hit from the pool while the MetaService flush, the UnderFS directory
-    data and the SSD->DRAM rewarm counters all advance. A run that never spills
-    or never rewarms is a watch precondition failure (``TEST_DEFECT``), not a
-    pool defect; a missing hit or a wrong readback answer stays a pool assertion.
+    Pressure prompts must overflow DRAM and readback must hit while flush,
+    UnderFS data, and SSD->DRAM rewarm advance. Missing spill/rewarm is
+    ``TEST_DEFECT``; missing hits or wrong answers are pool assertions.
     """
 
     start_metrics = _read_memcache_metrics(metrics_url)
@@ -226,13 +224,11 @@ def make_memcache_ssd_hit_probe(
     poll_seconds: float = 5.0,
     drain_poll_seconds: float = 1.0,
 ) -> Callable[[str], None]:
-    """Return a ``storage_probe`` that gates memcache SSD write and read in R1-R3.
+    """Gate memcache SSD write and read across R1-R3 via a ``storage_probe``.
 
-    ``after_r1`` records the eviction/flush baseline. ``before_r2`` requires
-    DRAM eviction, SSD flush and UnderFS data after the pressure prompts, then
-    waits for eviction to drain. ``after_r3`` requires SSD->DRAM read evidence
-    for the R2/R3 hits. Missing storage activity is a watch setup failure, not
-    a pool assertion.
+    Record the baseline after R1, require eviction/flush/UnderFS data and drained
+    eviction before R2, and require SSD->DRAM reads after R3. Missing storage
+    activity is a watch setup failure, not a pool assertion.
     """
     window: dict[str, Any] = {}
 
