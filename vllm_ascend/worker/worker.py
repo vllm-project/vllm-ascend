@@ -119,7 +119,6 @@ from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, _force_fx_aot_cache
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
-from vllm_ascend.quantization.reload import validate_weight_preservation
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
@@ -467,7 +466,6 @@ class NPUWorker(GPUWorker):
 
         model = self.get_draft_model() if is_draft else self.get_model()
         if model is not None:
-            validate_weight_preservation(model, self.vllm_config, is_draft=is_draft)
             for module in model.modules():
                 if isinstance(module, WeightReloadValidator):
                     module.validate_weight_reload()
@@ -1633,7 +1631,6 @@ class NPUWorker(GPUWorker):
 
     def reload_weights(self, *args, **kwargs) -> None:
         require_private_weights(self._loaded_model(), "reload_weights")
-        validate_weight_preservation(self.get_model(), self.vllm_config)
         super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 

@@ -26,7 +26,6 @@ from vllm_ascend.core.kv_cache_placement import create_kvpp_cache_allocation_pla
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
-from vllm_ascend.quantization.reload import WeightPreservationPolicy, WeightReloadGroup
 from vllm_ascend.utils import get_potential_max_tokens, vllm_version_is
 from vllm_ascend.worker import worker as worker_module
 
@@ -1730,35 +1729,6 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
         engine.start_weight_update.assert_called_once_with()
         self.assertTrue(worker._weight_update_active)
-
-    @patch("vllm_ascend.worker.worker.get_ascend_config")
-    def test_preservation_checked_before_preparing_any_layer(self, mock_get_ascend_config):
-        from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
-
-        class DeferredLayer(torch.nn.Module, WeightReloadValidator):
-            def __init__(self):
-                super().__init__()
-                self.weight = torch.nn.Parameter(torch.empty(0))
-                self._weight_reload_group = WeightReloadGroup(
-                    ("weight",), layerwise=WeightPreservationPolicy.FORBID_PRESERVATION
-                )
-
-            def validate_weight_reload(self):
-                self.weight.data = torch.empty(4)
-
-        mock_get_ascend_config.return_value.weight_nz_mode = 0
-        worker = self._make_worker(engine=MagicMock())
-        model = torch.nn.Sequential(DeferredLayer(), DeferredLayer())
-        worker.model_runner.get_model.return_value = model
-        worker.vllm_config.model_config = SimpleNamespace(sleep_preserve_parameter_names=["1.weight"])
-        for start in (worker.reload_weights, worker.start_weight_update):
-            with self.subTest(start=start.__name__):
-                with self.assertRaisesRegex(RuntimeError, "1.weight"):
-                    start()
-                self.assertEqual(model[0].weight.untyped_storage().nbytes(), 0)
-                worker.model_runner.reload_weights.assert_not_called()
-                worker.weight_transfer_engine.start_weight_update.assert_not_called()
-                self.assertFalse(worker._incomplete_weight_updates)
 
     @patch("vllm_ascend.worker.worker.get_ascend_config")
     def test_start_weight_update_validates_nested_model_before_dispatch(self, mock_get_ascend_config):
