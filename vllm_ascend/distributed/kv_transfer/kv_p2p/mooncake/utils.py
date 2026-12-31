@@ -77,23 +77,27 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
-def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
-    """Leave the last prompt token to D, before P performs prefix lookup.
+def truncate_request_for_prefill(
+    request, *, hash_block_size: int | None = None, lookahead: int = 0, replay_tokens: int = 1
+) -> None:
+    """Leave the requested prompt suffix to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the
     cache contract requires truncation and retain any original prompt identity.
     """
+    if replay_tokens < 1:
+        raise ValueError("replay_tokens must be positive")
     params = request.kv_transfer_params
-    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
+    if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= replay_tokens:
         return
     if request.prompt_token_ids is not None:
-        request.prompt_token_ids.pop()
+        del request.prompt_token_ids[-replay_tokens:]
     elif request.prompt_embeds is not None:
-        request.prompt_embeds = request.prompt_embeds[:-1]
+        request.prompt_embeds = request.prompt_embeds[:-replay_tokens]
     else:
         return
-    request._all_token_ids.pop()
-    request.num_prompt_tokens -= 1
+    del request._all_token_ids[-replay_tokens:]
+    request.num_prompt_tokens -= replay_tokens
     request.max_tokens = 1
     if hash_block_size is None:
         request.block_hashes.clear()
