@@ -1,9 +1,11 @@
 # Shared KV lengths for FIA ACL Graph replay
 
-This local experiment targets single-card BF16 models with the V2 runner,
-a single full-attention cache group, and single-token `FULL_DECODE_ONLY`
-mode. The experiment caps the capture size at eight requests and the
-context length at 2,048 tokens. The original
+This local experiment targets BF16 models with the V2 runner on one card.
+It covers unmasked, single-token `FULL_DECODE_ONLY` graphs with one
+full-attention cache group and a shared block table. Both kernels used by
+standard capture can read the changing lengths from the shared device buffer.
+Flash Decode with length-dependent work allocation uses the existing task
+update path. The original
 `torch_npu.npu_fused_infer_attention_score.out` call captures the attention
 kernel. After capture, the experiment binds that kernel in each layer to the
 same device tensor of KV lengths. Capture omits the update wait and reset.

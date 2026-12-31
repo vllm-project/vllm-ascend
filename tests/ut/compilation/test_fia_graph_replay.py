@@ -47,6 +47,7 @@ def test_replay_shares_one_device_length_buffer(monkeypatch):
         [1, 1],
         replay.lengths.data_ptr(),
         replay.launch_args.data_ptr(),
+        replay.launch_args.shape[1],
     )
 
     metadata = SimpleNamespace(
@@ -110,7 +111,7 @@ def test_capture_discards_partially_bound_graphs_before_recapture(monkeypatch):
     manager.decode_query_len = 1
     manager.varlen_decode = False
     manager.ubatch_runner = None
-    manager.compilation_config = SimpleNamespace(max_cudagraph_capture_size=8)
+    manager.compilation_config = SimpleNamespace(max_cudagraph_capture_size=32)
     manager.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size_across_dp=1),
         speculative_config=None,
@@ -119,7 +120,7 @@ def test_capture_discards_partially_bound_graphs_before_recapture(monkeypatch):
             architecture="OlmoeForCausalLM",
             dtype=torch.bfloat16,
             quantization=None,
-            max_model_len=2048,
+            max_model_len=4096,
         ),
     )
     spec = AttentionSpec(block_size=128, num_kv_heads=16, head_size=128, dtype=torch.bfloat16)

@@ -74,9 +74,19 @@ class FIAReplay:
             query_outputs.append((kwargs["query"].data_ptr(), kwargs["out"][0].data_ptr()))
 
         shared_lengths = torch.empty(len(lengths), dtype=torch.int64, device=table.device)
-        launch_args = torch.empty((len(tasks), _native.ARGS_CAPACITY), dtype=torch.uint8, device=table.device)
+        # The launch payload packs both query and KV length arrays, one entry per
+        # request. Scale the per-task storage with the captured batch.
+        lengths_bytes = 2 * len(lengths) * shared_lengths.element_size()
+        args_stride = _native.ARGS_CAPACITY + ((lengths_bytes + 31) // 32) * 32
+        launch_args = torch.empty((len(tasks), args_stride), dtype=torch.uint8, device=table.device)
         if not _native.bind_lengths(
-            model, query_outputs, table.data_ptr(), lengths, shared_lengths.data_ptr(), launch_args.data_ptr()
+            model,
+            query_outputs,
+            table.data_ptr(),
+            lengths,
+            shared_lengths.data_ptr(),
+            launch_args.data_ptr(),
+            args_stride,
         ):
             logger.debug("FIA capture did not match the experimental ACL Graph ABI.")
             return None

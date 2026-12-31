@@ -28,6 +28,7 @@ constexpr size_t kLaunchArgs = 37;
 constexpr size_t kArgsCapacity = 4096;
 constexpr std::string_view kFiaPrefix = "FusedInferAttentionScore_";
 constexpr std::string_view kFiaDecodeSinglePass = "_5000000000010200200";
+constexpr std::string_view kFiaDecodeBatched = "_5200000000010200200";
 
 using Address = uintptr_t;
 
@@ -54,8 +55,9 @@ void check_update(aclError result, const char* function) {
 }
 
 bool bind_lengths(Address model_address, const std::vector<std::array<Address, 2>>& query_outputs, Address block_table,
-                  const std::vector<int64_t>& capture_lengths, Address kv_lengths, Address args_storage) {
-  if (query_outputs.empty() || capture_lengths.empty()) {
+                  const std::vector<int64_t>& capture_lengths, Address kv_lengths, Address args_storage,
+                  size_t args_stride) {
+  if (query_outputs.empty() || capture_lengths.empty() || args_stride % alignof(Address)) {
     return false;
   }
   auto model = reinterpret_cast<aclmdlRI>(model_address);
@@ -98,10 +100,13 @@ bool bind_lengths(Address model_address, const std::vector<std::array<Address, 2
     if (function.substr(0, kFiaPrefix.size()) != kFiaPrefix) {
       continue;
     }
-    if (function.size() < kFiaDecodeSinglePass.size() ||
-        function.substr(function.size() - kFiaDecodeSinglePass.size()) != kFiaDecodeSinglePass ||
-        bindings.size() >= query_outputs.size() || kernel.isHostArgs || kernel.argsSize % sizeof(Address) ||
-        kernel.argsSize < kLaunchArgs * sizeof(Address) || kernel.argsSize > kArgsCapacity) {
+    const auto suffix = function.size() >= kFiaDecodeSinglePass.size()
+                            ? function.substr(function.size() - kFiaDecodeSinglePass.size())
+                            : std::string_view{};
+    // Flash Decode also captures length-dependent tiling, so it needs task updates.
+    if ((suffix != kFiaDecodeSinglePass && suffix != kFiaDecodeBatched) || bindings.size() >= query_outputs.size() ||
+        kernel.isHostArgs || kernel.argsSize % sizeof(Address) || kernel.argsSize < kLaunchArgs * sizeof(Address) ||
+        kernel.argsSize > args_stride) {
       return false;
     }
 
@@ -116,7 +121,7 @@ bool bind_lengths(Address model_address, const std::vector<std::array<Address, 2
     }
 
     const auto old_address = reinterpret_cast<Address>(kernel.args);
-    const auto new_address = args_storage + bindings.size() * kArgsCapacity;
+    const auto new_address = args_storage + bindings.size() * args_stride;
     const auto is_local = [&](Address pointer, size_t size) {
       return pointer >= old_address + kLaunchArgs * sizeof(Address) && pointer % alignof(Address) == 0 &&
              size <= kernel.argsSize && pointer - old_address <= kernel.argsSize - size;
@@ -147,7 +152,7 @@ bool bind_lengths(Address model_address, const std::vector<std::array<Address, 2
 
   for (const auto& binding : bindings) {
     const auto bytes = binding.old_params.kernelTaskParams.argsSize;
-    if (aclrtMemcpy(reinterpret_cast<void*>(binding.address), kArgsCapacity, binding.args.data(), bytes,
+    if (aclrtMemcpy(reinterpret_cast<void*>(binding.address), args_stride, binding.args.data(), bytes,
                     ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
       return false;
     }
@@ -175,5 +180,7 @@ bool bind_lengths(Address model_address, const std::vector<std::array<Address, 2
 PYBIND11_MODULE(_experimental_fia_replay, module) {
   module.attr("ARGS_CAPACITY") = kArgsCapacity;
   module.def("capture_model", &capture_model);
-  module.def("bind_lengths", &bind_lengths);
+  module.def("bind_lengths", &bind_lengths, pybind11::arg("model"), pybind11::arg("query_outputs"),
+             pybind11::arg("block_table"), pybind11::arg("capture_lengths"), pybind11::arg("kv_lengths"),
+             pybind11::arg("args_storage"), pybind11::arg("args_stride") = kArgsCapacity);
 }

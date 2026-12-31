@@ -59,7 +59,7 @@ def _build_replay_extension(tmp_path: Path) -> ModuleType:
 def _generate(
     monkeypatch: pytest.MonkeyPatch,
     native: ModuleType | None,
-    prompts: list[TokensPrompt],
+    prompt_batches: list[tuple[int, list[TokensPrompt]]],
 ) -> list[list[int]]:
     replays: list[tuple[int, bool, int]] = []
     run_fullgraph = ModelAclGraphManager.run_fullgraph
@@ -81,30 +81,34 @@ def _generate(
             dtype="bfloat16",
             block_size=BLOCK_SIZE,
             skip_tokenizer_init=True,
-            max_model_len=2048,
-            max_num_seqs=4,
-            max_num_batched_tokens=2048,
-            kv_cache_memory_bytes=384 * 1024**2,
+            max_model_len=4096,
+            max_num_seqs=32,
+            max_num_batched_tokens=4096,
+            kv_cache_memory_bytes=1024 * 1024**2,
             gpu_memory_utilization=0.12,
             enable_prefix_caching=False,
             additional_config={"enable_cpu_binding": False, "ascend_compilation_config": {"fuse_norm_quant": False}},
             compilation_config=CompilationConfig(
                 cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
-                cudagraph_capture_sizes=[1, 2, 4],
+                cudagraph_capture_sizes=[1, 2, 4, 32],
                 pass_config=PassConfig(fuse_act_quant=False, fuse_norm_quant=False),
             ),
         ) as runner:
             sampling = SamplingParams(max_tokens=NEW_TOKENS, temperature=0, ignore_eos=True, detokenize=False)
-            replays.clear()
-            outputs = runner.model.generate(prompts, sampling, use_tqdm=False)
-
-    # Three active requests replay a size-4 graph with one padded row.
-    assert any(size == 4 for size, _, _ in replays), replays
-    expected_rebound = native is not None
-    expected_updates = 0 if expected_rebound else 28  # One FIA task per Qwen3-0.6B layer.
-    assert all(rebound == expected_rebound and updates == expected_updates for _, rebound, updates in replays), replays
-    tokens = [list(output.outputs[0].token_ids) for output in outputs]
-    assert [len(ids) for ids in tokens] == [NEW_TOKENS] * len(prompts)
+            tokens: list[list[int]] = []
+            for capture_size, prompts in prompt_batches:
+                replays.clear()
+                outputs = runner.model.generate(prompts, sampling, use_tqdm=False)
+                # Both workloads replay a graph with one padded row.
+                assert any(size == capture_size for size, _, _ in replays), replays
+                expected_rebound = native is not None
+                expected_updates = 0 if expected_rebound else 28  # One FIA task per Qwen3-0.6B layer.
+                assert all(
+                    rebound == expected_rebound and updates == expected_updates for _, rebound, updates in replays
+                ), replays
+                token_batch = [list(output.outputs[0].token_ids) for output in outputs]
+                assert [len(ids) for ids in token_batch] == [NEW_TOKENS] * len(prompts)
+                tokens.extend(token_batch)
     return tokens
 
 
@@ -124,10 +128,20 @@ def test_shared_fia_replay_matches_standard_decode(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     native = _build_replay_extension(tmp_path)
     seed_tokens = [785, 6722, 315, 9625, 374]
-    # KV lengths cross page boundaries during generation.
-    prompts = [
-        TokensPrompt(prompt_token_ids=(seed_tokens * ((length + len(seed_tokens) - 1) // len(seed_tokens)))[:length])
-        for length in (125, 252, 508)
+
+    # The long prompt exceeds the old context limit. The larger batch exercises
+    # the batched FIA kernel, including a padded row.
+    prompt_batches = [
+        (
+            size,
+            [
+                TokensPrompt(
+                    prompt_token_ids=(seed_tokens * ((length + len(seed_tokens) - 1) // len(seed_tokens)))[:length]
+                )
+                for length in lengths
+            ],
+        )
+        for size, lengths in ((4, [125, 252, 2150]), (32, [125, 252, 2150] + [7] * 28))
     ]
-    baseline_tokens = _generate(monkeypatch, None, prompts)
-    assert _generate(monkeypatch, native, prompts) == baseline_tokens
+    baseline_tokens = _generate(monkeypatch, None, prompt_batches)
+    assert _generate(monkeypatch, native, prompt_batches) == baseline_tokens

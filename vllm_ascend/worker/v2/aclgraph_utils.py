@@ -215,13 +215,11 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
             and self.decode_query_len == 1
             and not self.varlen_decode
             and self.ubatch_runner is None
-            and self.compilation_config.max_cudagraph_capture_size <= 8
             and config.parallel_config.world_size_across_dp == 1
             and config.speculative_config is None
             and config.lora_config is None
             and config.model_config.dtype == torch.bfloat16
             and config.model_config.quantization is None
-            and config.model_config.max_model_len <= 2048
             # Full and sliding-window managers can both use a plain AttentionSpec.
             and cache_group.manager_cls is FullAttentionManager
             and type(get_group_layout(cache_group)) in (AttentionSpec, FullAttentionSpec)
