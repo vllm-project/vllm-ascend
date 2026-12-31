@@ -315,6 +315,15 @@ ln -sfn "$(python3 -c 'import deep_jit_cache_a5; print(deep_jit_cache_a5.CACHE_D
     This example uses DP8/TP1/EP8 on one eight-NPU server. Set `MODEL_PATH`
     to the local checkpoint path.
 
+    On Ascend 950, `FLASHINFER_MLA_SPARSE_DSV41` can fuse input and output
+    projections independently. Use a compatible FlashInfer Ascend A5 wheel
+    with FP8 QR and E8M0 scales. CEIL scaling can change query values and
+    token selection. LoRA keeps both projections native. Output projection
+    also stays native for sharded output buffers, fine-grained output TP
+    and group counts other than 1, 2 or 8 per rank.
+    C2 compression stays native because FlashInfer can overflow state-page
+    offsets at high physical block IDs.
+
     ```bash
     #!/usr/bin/env bash
 

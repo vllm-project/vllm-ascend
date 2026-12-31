@@ -1168,6 +1168,11 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
         )
         context[self.v41_layer_name] = self
 
+    def process_weights_after_loading(self) -> None:
+        prepare = getattr(self.packed_cache_ops, "prepare_weights", None)
+        if prepare is not None:
+            prepare(self)
+
     def forward(self, positions, hidden_states, llama_4_scaling=None, *, packed_qkv=None):
         shard_size = getattr(self, "output_token_shard_size", 1)
         if shard_size > 1:

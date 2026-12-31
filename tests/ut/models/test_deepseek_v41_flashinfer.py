@@ -158,6 +158,10 @@ class TestFlashInferSelection(TestCase):
         assert isinstance(backend, mla.FlashInferPackedCacheOps)
         self.assertIs(backend.kv_format, resolve_packed_kv_format(self.config))
         self.assertTrue(backend.capabilities.mla)
+        self.assertTrue(backend.capabilities.prolog)
+        self.assertTrue(backend.capabilities.epilogue)
+        self.assertFalse(backend.capabilities.compressor)
+        self.assertIsNone(backend.projections)
         self.assertIsNone(backend.run_prolog(None, None, None, None, None))
         self.assertIsNone(backend.run_epilogue(None, None, None, None))
         self.assertIsNone(backend.run_indexer(None, None, None, None, None, sparse=False))
@@ -232,9 +236,11 @@ class TestFlashInferSelection(TestCase):
     def test_reject_incompatible_configuration_before_import(self):
         with (
             patch.object(runtime, "uses_a5_packed_cache", return_value=False),
+            patch.object(runtime, "load_sparse_mla") as load,
             self.assertRaisesRegex(ValueError, "Ascend 950"),
         ):
             runtime.validate_flashinfer_config(self.config)
+        load.assert_not_called()
         with patch.object(runtime, "uses_a5_packed_cache", return_value=True):
             for field in (
                 "prefill_context_parallel_size",

@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """FlashInfer-Ascend paged sparse MLA for DeepSeek V4.1 on Ascend 950."""
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch_npu
 
 from ..cache_config import MLA_HEAD_DIM, MX_1B_SCALE_KV
-from ..operator_backend import BackendCapabilities, DSV41OperatorBackend
+from ..operator_backend import BackendCapabilities, DSV41OperatorBackend, PrologResult
 from .runtime import MAX_QUERY_ROWS, load_sparse_mla
+
+if TYPE_CHECKING:
+    from .prolog_epilogue import FlashInferProjections
 
 
 def _check_cache(cache: torch.Tensor, width: int) -> None:
@@ -54,13 +57,40 @@ def _cumulative(lengths: torch.Tensor) -> torch.Tensor:
 
 class FlashInferPackedCacheOps(DSV41OperatorBackend):
     kv_format = MX_1B_SCALE_KV
-    capabilities = BackendCapabilities(mla=True)
+    # Keep C2 native until the FI wheel fixes signed state-page offset overflow (#28718).
+    capabilities = BackendCapabilities(mla=True, prolog=True, epilogue=True)
     uses_a5_smla_metadata: ClassVar[bool] = False
     needs_graph_replay_window_buffer: ClassVar[bool] = True
     write_attention_cache = staticmethod(write_attention_cache)
 
     def __init__(self, config=None):
-        del config
+        self._use_lora = getattr(config, "lora_config", None) is not None
+        self.projections: FlashInferProjections | None = None
+
+    def prepare_weights(self, module) -> None:
+        # LoRA wrappers are installed after loading. Raw FI weights would bypass their deltas.
+        if self._use_lora:
+            return
+        if self.projections is None:
+            from .prolog_epilogue import FlashInferProjections
+
+            self.projections = FlashInferProjections(module.role, enable_c2=self.capabilities.compressor)
+        self.projections.process_weights_after_loading(module)
+
+    def run_prolog(self, attn, hidden_states, positions, kv_cache, metadata) -> PrologResult | None:
+        if self.projections is None:
+            return None
+        return self.projections.run_prolog(attn, hidden_states, positions, kv_cache, metadata)
+
+    def run_epilogue(self, attn, attn_out, positions, metadata) -> torch.Tensor | None:
+        if self.projections is None:
+            return None
+        return self.projections.run_epilogue(attn, attn_out, positions, metadata)
+
+    def run_compressor(self, attn, hidden_states, state_metadata) -> torch.Tensor | None:
+        if self.projections is None:
+            return None
+        return self.projections.run_compressor(attn, hidden_states, state_metadata)
 
     def run_sparse_mla(
         self,

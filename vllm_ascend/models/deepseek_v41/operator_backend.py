@@ -61,7 +61,11 @@ class PrologResult:
     q_nope: torch.Tensor
     q_rope: torch.Tensor
     qr_out: torch.Tensor | None = None
+    # FP8 QR must travel with its paired E8M0 scales for the fused indexer.
     qr_fp8: torch.Tensor | None = None
+    qr_scale: torch.Tensor | None = None
+    # Backends returning views of a single rotated query can avoid a concatenation.
+    q_full: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

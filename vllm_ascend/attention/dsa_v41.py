@@ -20,6 +20,7 @@ import torch_npu
 from torch import nn
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config_or_none
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import (
@@ -459,6 +460,27 @@ class AscendDSAV41Impl:
             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
 
     def _prepare_inputs_and_caches(self, attn, hidden_states, metadata, metadata_by_prefix):
+        run_prolog = getattr(getattr(attn, "packed_cache_ops", None), "run_prolog", None)
+        if run_prolog is not None:
+            rows = metadata.swa.num_actual_tokens
+            x = hidden_states[:rows]
+            cache = attn.dsa_attn.swa_cache_layer.kv_cache
+            result = run_prolog(attn, x, metadata.positions, cache, metadata)
+            if result is not None:
+                # The kernel has already rotated Q and written the paged SWA cache.
+                q = result.q_full
+                if q is None:
+                    q = torch.cat((result.q_nope, result.q_rope), dim=-1)
+                if result.qr_fp8 is not None:
+                    if result.qr_scale is None:
+                        raise ValueError("FP8 QR requires qr_scale")
+                    qr = (result.qr_fp8, result.qr_scale)
+                else:
+                    qr = result.qr_out
+                cos, sin = metadata.rope(attn.rotary_emb.layername, rows)
+                prepared = self._prepare_indexer_inputs(attn, x, qr, cos, sin)
+                self._prepare_compressed_cache(attn, x, cos, sin, metadata, metadata, prepared)
+                return q, prepared
         return self._preprocess(attn, hidden_states, metadata, metadata)
 
     def _preprocess(
@@ -582,6 +604,23 @@ class AscendDSAV41Impl:
             prepared.quantized_query, prepared.query_scale = attn.indexer.quantize_query(prepared.query)
             prepared.quantize_done = aux_stream.record_event()
 
+    def _finish_output(self, attn, attention_output, hidden_states, metadata, output):
+        """Apply inverse RoPE exactly once, including fallback and empty batches."""
+        rows = attention_output.shape[0]
+        if rows:
+            run_epilogue = getattr(getattr(attn, "packed_cache_ops", None), "run_epilogue", None)
+            if run_epilogue is not None and not oproj_tp_enable() and output.shape == hidden_states.shape:
+                fused = run_epilogue(attn, attention_output, metadata.positions[:rows], metadata)
+                if fused is not None:
+                    if attn.wo_b.reduce_results and attn.wo_b.tp_size > 1:
+                        fused = tensor_model_parallel_all_reduce(fused)
+                    output[:rows].copy_(fused)
+                    output[rows:].zero_()
+                    return
+            cos, sin = metadata.rope(attn.rotary_emb.layername, rows)
+            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
+        self._project_output(attn, attention_output, hidden_states, projected=output)
+
     def _project_output(self, attn, output, hidden_states, *, projected):
         padded = output
         if output.shape[0] != hidden_states.shape[0]:
@@ -680,13 +719,23 @@ class AscendDSAV41Impl:
             state_metadata = compressor_metadata.state
             if state_metadata.c2_metadata_group_id is not None:
                 wait_for_device_metadata(DeviceMetadataStage.COMPRESSOR, state_metadata.c2_metadata_group_id)
-            hidden_states_fp32 = hidden_states.float()
-            # Finish the input cast before query quantization starts on the
-            # auxiliary stream, so the WKV matmul can overlap that quantization.
+            capabilities = getattr(getattr(attn, "packed_cache_ops", None), "capabilities", None)
+            latent = None
+            if (
+                local_metadata is global_metadata
+                and ratio == 2
+                and capabilities is not None
+                and capabilities.compressor
+            ):
+                latent = attn.packed_cache_ops.run_compressor(attn, hidden_states, state_metadata)
+            # Preserve the native cast before the auxiliary-stream query quantization.
+            if latent is None:
+                hidden_states_fp32 = hidden_states.float()
             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
-            kv = compressor.wkv(hidden_states_fp32)
-            score = compressor.wgate(hidden_states_fp32)
-            latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
+            if latent is None:
+                kv = compressor.wkv(hidden_states_fp32)
+                score = compressor.wgate(hidden_states_fp32)
+                latent = compressor.pool_projected(kv, score, state_metadata, prev_rows=None, prev_row_indices=None)
             source_cos = state_metadata.c2_source_cos
             source_sin = state_metadata.c2_source_sin
             if source_cos is None or source_sin is None:
@@ -999,17 +1048,15 @@ class AscendDSAV41Impl:
         num_tokens = metadata.swa.num_actual_tokens
         if num_tokens:
             positions = metadata.positions[:num_tokens]
-            cos, sin = metadata.rope(attn.rotary_emb.layername, num_tokens)
             compressed_indices = self._select_sparse_indices(
                 attn, positions, metadata, prepared_indexer=prepared_indexer
             )
             attention_output = self._forward_attention(attn, q, metadata, compressed_indices)
-            AscendDSAV41Impl._apply_rotary(attn, attention_output, cos, sin, inverse=True)
         else:
             self._supply_cache_pages(attn, metadata, forward_context)
             heads = attn.n_local_heads
             attention_output = hidden_states.new_empty((0, heads, attn.head_dim))
-        self._project_output(attn, attention_output, hidden_states, projected=output)
+        self._finish_output(attn, attention_output, hidden_states, metadata, output)
         maybe_save_kv_layer_to_connector(attn.v41_layer_name, attn.dsa_attn.swa_cache_layer.kv_cache)
         return output
 
