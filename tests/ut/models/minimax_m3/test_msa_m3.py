@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -2864,6 +2865,21 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, e
     assert caught.value is failure
     gather.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 2
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,packed_rows,local_only",
+    [(4, 191, None, False), (4, 192, None, True), (5, 192, None, False), (4, 0, 10_000, False)],
+)
+def test_index_page_exchange(monkeypatch, heads, tokens, packed_rows, local_only):
+    group = MagicMock(world_size=4)
+    exchange = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    rows = heads * tokens if packed_rows is None else packed_rows
+    packed = torch.empty(rows, 16, 2, dtype=torch.int32)
+    _, owned = msa_m3_npu_module._exchange_index_pages(packed, tokens, group)
+    assert owned is exchange.called is local_only
+    assert group.all_gather.called is not local_only
 
 
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:
