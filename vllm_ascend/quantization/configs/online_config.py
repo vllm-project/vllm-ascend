@@ -22,14 +22,16 @@ from vllm.config.quantization import QuantizationConfigArgs, QuantSpec, merge_qu
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8StaticChannelSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8StaticChannelSym, kMxfp8Static
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
 from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_METHODS
+from vllm_ascend.quantization.methods.online.mxfp8 import get_mxfp8_checkpoint_method
 
 
 def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool | None = None) -> type | None:
@@ -37,6 +39,12 @@ def _check_spec(spec: QuantSpec | None, where: str, *, moe: bool | None = None) 
         return None
     if spec.hadamard_size is not None:
         raise NotImplementedError(f"Ascend online {where} does not support hadamard_size.")
+    if envs.VLLM_RELOAD_MODE == "direct":
+        if spec.weight != kMxfp8Static:
+            raise NotImplementedError("Ascend direct online reload only supports MXFP8.")
+        # TODO: Remove this guard when the minimum vLLM includes vllm-project/vllm#77732.
+        if not hasattr(OnlineQuantizationConfig, "get_checkpoint_method"):
+            raise NotImplementedError("Direct online MXFP8 requires vLLM's get_checkpoint_method hook (vLLM #77732).")
     if spec.weight not in DEFAULT_ACTIVATIONS:
         supported = ", ".join(sorted(str(quant_key_name(key)) for key in DEFAULT_ACTIVATIONS))
         raise ValueError(
@@ -82,8 +90,6 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
                 "online quantization is not supported on this hardware profile: only the standard Ascend "
                 "quantization backend (A2/A3/A5) supports online quantization."
             )
-        if envs.VLLM_RELOAD_MODE == "direct":
-            raise NotImplementedError("Ascend online quantization requires layerwise loading, not direct reload.")
         # TODO: Use args.lm_head directly once the oldest supported vLLM exposes it (v0.36.0 does not).
         if getattr(args, "lm_head", None) is not None:
             raise NotImplementedError("Ascend online quantization does not support lm_head.")
@@ -125,6 +131,13 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
                 raise ValueError(f"{prefix} is absorbed by attention and must remain in floating point.")
             return None
         return resolved
+
+    def get_checkpoint_method(
+        self, layer: torch.nn.Module, spec: QuantSpec, default: QuantKey | None
+    ) -> QuantizeMethodBase | None:
+        if spec.weight != kMxfp8Static or spec.activation != default or spec.hadamard_size is not None:
+            return None
+        return get_mxfp8_checkpoint_method(layer)
 
     def get_quant_method(self, layer, prefix):
         # Choose the NPU fallback before upstream instantiates a default

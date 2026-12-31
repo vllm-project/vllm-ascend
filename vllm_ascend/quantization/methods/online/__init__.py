@@ -20,17 +20,24 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
+    kMxfp8Dynamic,
+    kMxfp8Static,
 )
 
 from vllm_ascend.quantization.method_adapters import AscendOnlineFusedMoEMethod, AscendOnlineLinearMethod
 
 from .int8 import AscendInt8PerChannelOnlineLinearMethod, AscendInt8PerChannelOnlineMoEMethod
+from .mxfp8 import AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod
 
 # Only an omitted activation selects the default. Explicit null is a distinct key.
-DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey] = {kInt8StaticChannelSym: kInt8DynamicTokenSym}
+DEFAULT_ACTIVATIONS: dict[QuantKey, QuantKey] = {
+    kInt8StaticChannelSym: kInt8DynamicTokenSym,
+    kMxfp8Static: kMxfp8Dynamic,
+}
 
 _MethodPair = tuple[type[AscendOnlineLinearMethod] | None, type[AscendOnlineFusedMoEMethod] | None]
 ONLINE_METHODS: dict[tuple[QuantKey, QuantKey | None], _MethodPair] = {
+    (kMxfp8Static, kMxfp8Dynamic): (AscendMxfp8OnlineLinearMethod, AscendMxfp8OnlineMoEMethod),
     (kInt8StaticChannelSym, kInt8DynamicTokenSym): (
         AscendInt8PerChannelOnlineLinearMethod,
         AscendInt8PerChannelOnlineMoEMethod,
