@@ -745,14 +745,12 @@ while earlier requests are waiting. A large request at the head can leave smalle
 free regions idle until enough space is released. Shared PUTs retain existing
 staged regions without making another space request.
 
-Before selecting new encoder inputs, the Scheduler applies the configured NPU
-pool capacity as a per-step byte budget alongside the existing Encoder Cache
-and compute budgets. New Store GETs and local encoder outputs share this budget,
-including object alignment and optional Store headers. A smaller pool therefore
-reduces the work selected per step without shrinking the Encoder Cache. This
-budget uses total configured capacity, not currently free pool space; prior-step
-transfers can still hold regions and cause FIFO waits. A single encoder output
-larger than the pool is rejected; increase `ec_buffer_size` to accommodate it.
+Input admission uses the upstream Encoder Cache and compute budgets. The
+Scheduler does not add a separate pool byte budget. Size `ec_buffer_size` against
+the byte size of encoder outputs covered by the cache capacity, allowing for
+Store headers, object alignment and overlapping transfers. A larger pool can
+reduce waits; active P2P and PUT readers may retain regions after cache references
+are released. Each required object must fit the pool individually.
 
 The inherited Prometheus exporter also reports Ascend sends: push bytes,
 data-plane write time, and push duration/size histograms are recorded after
