@@ -119,22 +119,4 @@ def register_model():
     register_model()
 
 
-def register_quantization():
-    """Register the Ascend online quantization config on NPU."""
-    from vllm.platforms import current_platform
-
-    if current_platform.device_type != "npu":
-        return
-
-    from vllm.model_executor.layers.quantization import register_quantization_config
-    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-
-    if not hasattr(OnlineQuantizationConfig, "for_draft_lm_head"):
-        return
-
-    from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
-
-    register_quantization_config("online")(AscendOnlineQuantizationConfig)
-
-
 import vllm_ascend.logger  # noqa: E402, F401

@@ -3,22 +3,22 @@
 
 """Tests for online quantization of Ascend draft LM heads."""
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
-from vllm.model_executor.layers.quantization import _CUSTOMIZED_METHOD_TO_QUANT_CONFIG, get_quantization_config
+from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.platforms import current_platform
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-import vllm_ascend
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
-from vllm_ascend.quantization.draft_lm_head import AscendOnlineQuantizationConfig
+from vllm_ascend.quantization.configs.online_config import AscendOnlineQuantizationConfig
 from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
+from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
 from vllm_ascend.quantization.methods.registry import get_scheme_class
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLmHeadMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
@@ -53,10 +53,19 @@ requires_draft_config = pytest.mark.skipif(
 )
 
 
-def test_quantization_plugin_skips_online_import_on_cpu(monkeypatch):
-    monkeypatch.setattr(current_platform, "device_type", "cpu")
-    monkeypatch.setitem(sys.modules, "vllm.model_executor.layers.quantization.online.base", None)
-    vllm_ascend.register_quantization()
+@requires_draft_config
+def test_online_linear_and_draft_head_share_registration(hardware_profile):
+    from vllm.model_executor.layers.quantization.online.lm_head import lm_head_quant_config
+
+    args = QuantizationConfigArgs(linear="int8_per_channel_static", draft_lm_head="mxfp8")
+    target = get_quantization_config("online")(args)
+    draft = lm_head_quant_config(args.draft_lm_head)
+
+    assert target.resolve_quant_method_cls(LinearBase, "model.proj")[-1] is AscendInt8PerChannelOnlineLinearMethod
+    assert target.resolve_quant_method_cls(ParallelLMHead, "lm_head") is None
+    assert isinstance(
+        draft.get_quant_method(torch.nn.Module(), "lm_head").quant_method, AscendW8A8MXFP8DynamicLmHeadMethod
+    )
 
 
 @requires_draft_config
@@ -70,22 +79,16 @@ def test_quantization_plugin_skips_online_import_on_cpu(monkeypatch):
     ],
     indirect=["hardware_profile"],
 )
-def test_npu_plugin_builds_fresh_draft_methods(hardware_profile, fmt, scheme):
+def test_online_config_builds_fresh_draft_methods(hardware_profile, fmt, scheme):
     from vllm.model_executor.layers.quantization.online.lm_head import lm_head_quant_config
 
-    with (
-        patch.dict(_CUSTOMIZED_METHOD_TO_QUANT_CONFIG),
-        patch.object(current_platform, "device_type", "npu"),
-    ):
-        _CUSTOMIZED_METHOD_TO_QUANT_CONFIG.pop("online", None)
-        vllm_ascend.register_quantization()
-        assert get_quantization_config("online") is AscendOnlineQuantizationConfig
-        config = lm_head_quant_config(QuantizationConfigArgs(draft_lm_head=fmt).draft_lm_head)
-        layer = torch.nn.Module()
-        method = config.get_quant_method(layer, "lm_head")
-        assert type(method) is AscendEmbeddingMethod
-        assert type(method.quant_method) is scheme
-        assert method.quant_method is not config.get_quant_method(layer, "lm_head").quant_method
+    assert get_quantization_config("online") is AscendOnlineQuantizationConfig
+    config = lm_head_quant_config(QuantizationConfigArgs(draft_lm_head=fmt).draft_lm_head)
+    layer = torch.nn.Module()
+    method = config.get_quant_method(layer, "lm_head")
+    assert type(method) is AscendEmbeddingMethod
+    assert type(method.quant_method) is scheme
+    assert method.quant_method is not config.get_quant_method(layer, "lm_head").quant_method
 
 
 @requires_draft_config

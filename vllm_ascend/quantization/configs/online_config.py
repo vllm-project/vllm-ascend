@@ -23,10 +23,10 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8StaticChannelSym
+from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey, kInt8StaticChannelSym, kMxfp8Static
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import QuantizationBackendFamily, WeightFormat, get_current_hardware_profile
 from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.methods.online import DEFAULT_ACTIVATIONS, ONLINE_METHODS
@@ -96,6 +96,11 @@ class AscendOnlineQuantizationConfig(OnlineQuantizationConfig):
         super().__init__(args)
 
     @classmethod
+    def for_draft_lm_head(cls, spec: QuantSpec) -> OnlineQuantizationConfig:
+        # Only the private draft copy may use LM head quantization.
+        return _AscendDraftLMHeadConfig(QuantizationConfigArgs(lm_head=spec))
+
+    @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
         return [torch.bfloat16]
 
@@ -151,3 +156,32 @@ class AscendInt8PerChannelConfig(AscendOnlineQuantizationConfig):
             )
             args = merge_quantization_config(defaults, args)
         super().__init__(args)
+
+
+class _AscendDraftLMHeadConfig(OnlineQuantizationConfig):
+    """Only used for the drafter. Verifier layers retain normal online dispatch."""
+
+    def get_quant_method(self, layer, prefix):
+        from vllm_ascend.quantization.method_adapters import AscendEmbeddingMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLmHeadMethod
+        from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLmHeadMethod
+
+        spec = self.args.lm_head
+        assert spec is not None
+        scheme_cls = {
+            kInt8StaticChannelSym: AscendW8A8DynamicLmHeadMethod,
+            kMxfp8Static: AscendW8A8MXFP8DynamicLmHeadMethod,
+        }.get(spec.weight)
+        if scheme_cls is None:
+            available = ["int8"]
+            if get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8):
+                available.append("mxfp8")
+            raise ValueError(
+                f"Unsupported draft_lm_head_quantization {str(spec)!r}; supported formats on this platform: {available}"
+            )
+        scheme = scheme_cls()
+        if spec.hadamard_size is not None or (
+            "activation" in spec.fields_set and spec.activation != scheme.input_quant_key()
+        ):
+            raise ValueError(f"Unsupported Ascend draft LM head recipe: {spec}")
+        return AscendEmbeddingMethod(scheme)

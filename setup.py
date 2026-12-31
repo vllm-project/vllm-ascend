@@ -529,7 +529,6 @@ setup(
             "ascend_model_loader = vllm_ascend:register_model_loader",
             "ascend_service_profiling = vllm_ascend:register_service_profiling",
             "ascend_model = vllm_ascend:register_model",
-            "ascend_quantization = vllm_ascend:register_quantization",
         ],
         "ms_service_metric.providers": [
             "vllm-ascend = vllm_ascend.observability.ms_metrics:get_metric_provider",
