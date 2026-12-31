@@ -417,3 +417,70 @@ def test_mla_owner_and_backend_customize_hisparse_source_spec(monkeypatch, use_c
     dense_layer = _make_owner(dense_impl, AscendMLABackend)
     dense_layer.hisparse_cache = None
     assert isinstance(dense_layer.get_kv_cache_spec(config), AscendMLAAttentionSpec)
+
+
+def _nz_mixed_spec() -> AscendMLAAttentionSpec:
+    return AscendMLAAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        # The impl publishes kv_lora_rank + rope_dim; the mixed-dtype page
+        # budget must come from the plane bytes, not from this head size.
+        head_size=576,
+        dtype=torch.int8,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        rope_dtype=torch.bfloat16,
+        mla_cache_layout="nz_mixed",
+        contiguous_cache_components=True,
+    )
+
+
+def test_nz_mixed_page_budget_and_runtime_planes():
+    spec = _nz_mixed_spec()
+
+    assert spec.state_content_size_bytes == 640
+    assert spec.page_size_bytes == 128 * 640
+    shapes, dtypes = AscendMLABackend.get_runtime_shapes_and_dtypes(spec, 3)
+    assert shapes == ((3, 1, 16, 128, 32), (3, 1, 4, 128, 16))
+    assert dtypes == (torch.int8, torch.bfloat16)
+
+
+def test_nz_mixed_requires_a_mixed_dtype_rope_plane():
+    with pytest.raises(ValueError, match="mixed-dtype RoPE plane"):
+        AscendMLABackend.get_runtime_shapes_and_dtypes(replace(_nz_mixed_spec(), rope_dtype=None), 3)
+
+
+@pytest.mark.parametrize(
+    "nope_shape,rope_shape,message",
+    [
+        ((2, 128, 1, 512), (2, 128, 1, 64), "5-D blocked PA_NZ"),
+        ((2, 1, 8, 128, 32), (2, 1, 4, 128, 16), "MLA geometry"),
+        ((2, 1, 16, 128, 32), (3, 1, 4, 128, 16), "same blocks"),
+    ],
+)
+def test_nz_mixed_cache_validation(nope_shape, rope_shape, message):
+    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
+    nope = torch.zeros(nope_shape, dtype=torch.int8)
+    rope = torch.zeros(rope_shape, dtype=torch.bfloat16)
+
+    with pytest.raises(RuntimeError, match=message):
+        AscendMLAImpl._validate_nz_mixed_cache(impl, nope, rope)
+
+
+def test_nz_mixed_cache_validation_accepts_operator_planes():
+    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
+    nope = torch.zeros((2, 1, 16, 128, 32), dtype=torch.int8)
+    rope = torch.zeros((2, 1, 4, 128, 16), dtype=torch.bfloat16)
+
+    AscendMLAImpl._validate_nz_mixed_cache(impl, nope, rope)
+
+
+def test_nz_mixed_cache_validation_rejects_page_strided_planes():
+    """arch22 ignores view strides, so each plane must be contiguous."""
+    impl = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
+    nope = torch.zeros((4, 1, 16, 128, 32), dtype=torch.int8)[::2]
+    rope = torch.zeros((2, 1, 4, 128, 16), dtype=torch.bfloat16)
+    assert nope.shape == (2, 1, 16, 128, 32) and not nope.is_contiguous()
+
+    with pytest.raises(RuntimeError, match="contiguous PA_NZ planes"):
+        AscendMLAImpl._validate_nz_mixed_cache(impl, nope, rope)

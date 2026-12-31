@@ -15,6 +15,7 @@ from vllm_ascend.attention import utils as flashmla
 from vllm_ascend.attention.flashmla import FlashMLAConfig, prepare_flashmla_batch_req_state, split_flashmla_requests
 from vllm_ascend.attention.mla_v1 import AscendMLAImpl
 from vllm_ascend.device.hardware_profile import HardwareCapability
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 
 
 def _selector_impl(**attrs):
@@ -234,6 +235,66 @@ def test_quant_flashmla_selection_supports_k31_dspark_draft_c8(monkeypatch):
     # draft is allowed to use the dense 576-wide QuantFlashMLA cache.
     impl._is_k3_dspark_draft = False
     assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+
+def test_quant_flashmla_int8_selection_requires_a_decode_d_node(monkeypatch):
+    config = SimpleNamespace(
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        kv_transfer_config=SimpleNamespace(is_kv_consumer=True, is_kv_producer=False),
+    )
+    impl = _selector_impl(
+        vllm_config=config,
+        num_heads=8,
+        num_heads_padded=8,
+        num_kv_heads=1,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        fa_quant_layer=True,
+        dtype=torch.int8,
+        use_pcp=False,
+    )
+    monkeypatch.setattr(mla_v1, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: True))
+    monkeypatch.setattr(mla_v1, "use_component_major_mla_pd_layout", lambda _: True)
+    monkeypatch.setattr(mla_v1, "get_quant_flashmla_ops", lambda: (object(), object()))
+
+    assert AscendMLAImpl._can_use_quant_flashmla(impl)
+
+    # A standalone server and a prefill node both have to prefill, which the
+    # decode-only arch22 cache cannot serve.
+    config.kv_transfer_config = None
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+    # arch22 has no BAND mask mode, so a windowed DSpark draft keeps a floating cache.
+    config.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+    impl.sliding_window = 2048
+    assert not AscendMLAImpl._can_use_quant_flashmla(impl)
+
+
+def test_quant_flashmla_int8_keeps_the_standard_weight_path():
+    """arch22 consumes the standard projections, so no PROLOG_V3 weights or writer."""
+    impl = _selector_impl(
+        use_quant_flashmla_int8=True,
+        support_fp8_attention=True,
+        enable_mlapo=True,
+        fa_quant_layer=True,
+        fused_qkv_a_proj=SimpleNamespace(
+            quant_method=AscendLinearMethod(object.__new__(mla_v1.AscendW8A8MXFP8DynamicLinearMethod))
+        ),
+        q_proj=object(),
+        supports_prolog_v3_writer=lambda: True,
+    )
+
+    assert impl._fused_preprocess_type() is None
+    assert impl._cache_requires_prolog_v3_writer((torch.empty(1), torch.empty(1))) is False
+
+    # Without the INT8 flag the same layer qualifies for PROLOG_V3, so the flag
+    # is what opts it out of the fused weight transform.
+    impl.use_quant_flashmla_int8 = False
+    assert impl._fused_preprocess_type() == mla_v1.PreprocessType.PROLOG_V3
 
 
 @pytest.mark.parametrize("dcp_size", [1, 8])
