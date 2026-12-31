@@ -11,6 +11,7 @@ import torch_npu
 from vllm_ascend.ops.fused_moe import moe_mlp
 from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts, SharedExpertMLPPath
+from vllm_ascend.quantization.configs.modelslim_config import create_scheme_for_layer
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic, w8a8_hif8
 from vllm_ascend.quantization.quant_type import QuantType
@@ -50,11 +51,9 @@ def test_hif8_shared_experts_do_not_inherit_routed_int8(config):
     assert shared._select_mlp_path() is SharedExpertMLPPath.LINEAR_WRAPPER
 
 
-@pytest.mark.parametrize("mode", ["cast", "dynamic_pertensor"])
-def test_hif8_moe_mlp(config, monkeypatch, mode):
-    runtime, _ = config
-    runtime.quant_config.quant_description["hif8_act_quant_mode"] = mode
-    method = w8a8_hif8.AscendW8A8HIF8FusedMoEMethod()
+@pytest.mark.parametrize("quant_type", ["W8A8_HIF8_CAST", "W8A8_HIF8_DYNAMIC"])
+def test_hif8_moe_mlp(config, monkeypatch, quant_type):
+    method = create_scheme_for_layer(quant_type, "experts", "moe")
     quant = MoEQuantParams(quant_type=method.quant_type)
     assert quant.quant_type == QuantType.W8A8_HIF8 and quant.is_quant and not quant.dispatch_with_quant
     assert not method.supports_fused_activation("silu")
@@ -95,7 +94,7 @@ def test_hif8_moe_mlp(config, monkeypatch, mode):
     monkeypatch.setattr(moe_mlp, "maybe_record_event", lambda: None)
     output, _ = moe_mlp.apply_moe_mlp(inputs, method)
     assert output.dtype == torch.bfloat16
-    assert (dynamic.call_count, cast.call_count) == ((2, 0) if mode == "dynamic_pertensor" else (0, 2))
+    assert (dynamic.call_count, cast.call_count) == ((2, 0) if quant_type == "W8A8_HIF8_DYNAMIC" else (0, 2))
     assert gmm.call_count == 2
     for idx, call in enumerate(gmm.call_args_list):
         kw = call.kwargs
@@ -103,7 +102,7 @@ def test_hif8_moe_mlp(config, monkeypatch, mode):
         assert kw["output_dtype"] == torch.bfloat16 and kw["group_list"] is inputs.group_list
         assert kw["x"][0].dtype == torch.uint8 and kw["x"][0].shape == (5, (8, 4)[idx])
         assert kw["weight"][0] is (layer.w13_weight, layer.w2_weight)[idx]
-        expected = (3.0, 10.0) if mode == "dynamic_pertensor" else (1.0, 2.0)
+        expected = (3.0, 10.0) if quant_type == "W8A8_HIF8_DYNAMIC" else (1.0, 2.0)
         torch.testing.assert_close(kw["scale"][0], torch.full((3, 8), expected[idx]))
         assert "per_token_scale" not in kw
     inputs.hidden_states = inputs.hidden_states[:0]
@@ -114,12 +113,10 @@ def test_hif8_moe_mlp(config, monkeypatch, mode):
         method.apply_gmm1(inputs)
 
 
-@pytest.mark.parametrize("mode", ["cast", "dynamic_pertensor"])
+@pytest.mark.parametrize("quant_type", ["W8A8_HIF8_CAST", "W8A8_HIF8_DYNAMIC"])
 @pytest.mark.parametrize("group_type,groups,valid", [(0, [1, 1, 3], 3), (1, [1, 0, 2], 3), (0, [0, 0, 0], 0)])
-def test_hif8_moe_padded_rows(config, monkeypatch, mode, group_type, groups, valid):
-    runtime, _ = config
-    runtime.quant_config.quant_description["hif8_act_quant_mode"] = mode
-    method = w8a8_hif8.AscendW8A8HIF8FusedMoEMethod()
+def test_hif8_moe_padded_rows(config, monkeypatch, quant_type, group_type, groups, valid):
+    method = create_scheme_for_layer(quant_type, "experts", "moe")
     x = torch.full((32, 8), float("nan"), dtype=torch.bfloat16)
     x[:valid] = 1
     act = torch.full((32, 4), 65536.0, dtype=torch.bfloat16)
@@ -136,7 +133,7 @@ def test_hif8_moe_padded_rows(config, monkeypatch, mode, group_type, groups, val
     first = method.apply_gmm1(inputs)
     second = method.apply_act_quant(inputs, act)
     for original, (quant_input, scale) in ((x, first), (act, second)):
-        if mode == "cast":
+        if quant_type == "W8A8_HIF8_CAST":
             assert quant_input is original and scale is None
         else:
             expected = torch.zeros_like(original)

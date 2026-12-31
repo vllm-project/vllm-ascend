@@ -6,29 +6,32 @@ import torch_npu
 
 from tests.ut.base import TestBase
 from vllm_ascend.device.hardware_profile import WeightFormat
+from vllm_ascend.quantization.configs.modelslim_config import create_scheme_for_layer, get_quant_type_for_layer
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
-from vllm_ascend.quantization.methods.registry import get_scheme_class
 from vllm_ascend.quantization.methods.w8a8 import w8a8_hif8
 
 
-def _build_method(**description):
+def _build_method(quant_type="W8A8_HIF8_DYNAMIC", **description):
     with (
         patch.object(w8a8_hif8, "get_current_hardware_profile") as profile,
         patch.object(w8a8_hif8, "get_current_vllm_config") as config,
     ):
         profile.return_value.supports_weight_format.return_value = True
         config.return_value.quant_config.quant_description = description
-        return w8a8_hif8.AscendW8A8HIF8LinearMethod()
+        return create_scheme_for_layer(quant_type, "proj", "linear")
 
 
 class TestHIF8Config(TestBase):
     def test_modelslim_dispatch(self):
-        for kind, expected in (
-            ("linear", w8a8_hif8.AscendW8A8HIF8LinearMethod),
-            ("moe", w8a8_hif8.AscendW8A8HIF8FusedMoEMethod),
-        ):
-            with self.subTest(kind=kind):
-                self.assertIs(get_scheme_class("W8A8_HIF8", kind), expected)
+        description = {
+            "gate_up_proj.weight": "W8A8_HIF8_CAST",
+            "down_proj.weight": "W8A8_HIF8_DYNAMIC",
+            "hif8_act_quant_mode": "cast",  # Legacy metadata must not override a layer's recipe.
+        }
+        for prefix, mode in (("gate_up_proj", "cast"), ("down_proj", "dynamic_pertensor")):
+            with self.subTest(prefix=prefix):
+                quant_type = get_quant_type_for_layer(description, prefix)
+                self.assertEqual(_build_method(quant_type, **description).act_quant_mode, mode)
 
     def test_rejects_hardware_without_hif8(self):
         with patch.object(w8a8_hif8, "get_current_hardware_profile") as profile:
@@ -37,14 +40,10 @@ class TestHIF8Config(TestBase):
                 w8a8_hif8.AscendW8A8HIF8LinearMethod()
             profile.return_value.supports_weight_format.assert_called_once_with(WeightFormat.HIF8)
 
-    def test_invalid_activation_recipe(self):
-        for key, values in (
-            ("hif8_act_quant_mode", ("per_group", "dynamic_pertoken", "static_pertensor")),
-            ("hif8_dst_type_max", ("wide", -1, 40000)),
-        ):
-            for value in values:
-                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
-                    _build_method(**{key: value})
+    def test_invalid_dst_type_max(self):
+        for value in ("wide", -1, 40000):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "hif8_dst_type_max"):
+                _build_method(hif8_dst_type_max=value)
 
     def test_checkpoint_parameters(self):
         method = _build_method()
@@ -73,8 +72,8 @@ class TestHIF8Apply(TestBase):
         scale = torch.tensor([0.25])
         for recipe, expected_max in (
             ({}, 16.0),
-            ({"hif8_act_quant_mode": "dynamic_pertensor", "hif8_dst_type_max": 0}, 0.0),
-            ({"hif8_act_quant_mode": "cast"}, None),
+            ({"quant_type": "W8A8_HIF8_DYNAMIC", "hif8_dst_type_max": 0}, 0.0),
+            ({"quant_type": "W8A8_HIF8_CAST"}, None),
         ):
             with (
                 self.subTest(recipe=recipe),
@@ -106,19 +105,19 @@ class TestHIF8Apply(TestBase):
         pad = torch.tensor([False, True, False, True])
         x = torch.tensor([[1, -2], [float("nan"), 0], [-4, 3], [65536, 0]], dtype=torch.bfloat16).repeat(1, 4)
         original = x.clone()
-        for mode in ("dynamic_pertensor", "cast"):
+        for quant_type in ("W8A8_HIF8_DYNAMIC", "W8A8_HIF8_CAST"):
             with (
-                self.subTest(mode=mode),
+                self.subTest(quant_type=quant_type),
                 patch.object(w8a8_hif8, "is_forward_context_available", return_value=True),
                 patch.object(w8a8_hif8, "get_forward_context", return_value=SimpleNamespace(is_padding=pad)),
                 patch("torch_npu.npu_dynamic_quant", side_effect=lambda t, **kw: (t, t.abs().amax())),
                 patch("torch_npu.npu_dtype_cast", side_effect=lambda t, dtype: t, create=True),
             ):
-                method = _build_method(hif8_act_quant_mode=mode)
+                method = _build_method(quant_type)
                 prepared = method.prepare_input_for_overlap(self.layer, x)
                 self.assertEqual(prepared.output_dtype, x.dtype)
                 torch.testing.assert_close(x, original, equal_nan=True)
-                if mode == "cast":
+                if quant_type == "W8A8_HIF8_CAST":
                     self.assertIs(prepared.quantized, x)
                     self.assertIsNone(prepared.scale)
                 else:

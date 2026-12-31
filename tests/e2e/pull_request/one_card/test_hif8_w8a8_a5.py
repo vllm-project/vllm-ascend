@@ -9,19 +9,17 @@ import pytest
 import torch
 import torch_npu
 
-from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import (
-    AscendW8A8HIF8FusedMoEMethod,
-    AscendW8A8HIF8LinearMethod,
-)
+from vllm_ascend.quantization.methods.registry import get_scheme_class
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 HIDDEN = 4096
 
 
-def _scheme(cls, mode):
+def _scheme(quant_type, layer_type):
     # Bypass server configuration only. Keep both quantizers and matmuls real.
+    cls = get_scheme_class(quant_type, layer_type)
+    assert cls is not None
     scheme = cls.__new__(cls)
-    scheme.act_quant_mode = mode
     scheme.dst_type_max = 16.0
     return scheme
 
@@ -43,11 +41,11 @@ def _scales(*shape):
     return values.remainder(8).add(1).float() / 128
 
 
-@pytest.mark.parametrize("mode", ["cast", "dynamic_pertensor"])
+@pytest.mark.parametrize("quant_type", ["W8A8_HIF8_CAST", "W8A8_HIF8_DYNAMIC"])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
-def test_kda_packed_linear_nz(tp, mode):
+def test_kda_packed_linear_nz(tp, quant_type):
     width = (8192 * 3 + 64) // tp + 2 * 128
-    scheme = _scheme(AscendW8A8HIF8LinearMethod, mode)
+    scheme = _scheme(quant_type, "linear")
     x = _signs(5, HIDDEN, seed=2).float()
     # Repeat a small basis to avoid a full-width FP32 reference weight.
     basis = _signs(31, HIDDEN, seed=3)
@@ -81,11 +79,11 @@ def _expert_stage(k, n, amplitude):
     return x.bfloat16().npu(), _codes(basis[:, :, columns].contiguous()), scales.npu(), expected.bfloat16()
 
 
-@pytest.mark.parametrize("mode", ["cast", "dynamic_pertensor"])
+@pytest.mark.parametrize("quant_type", ["W8A8_HIF8_CAST", "W8A8_HIF8_DYNAMIC"])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
-def test_routed_hif8_gmm(tp, mode):
+def test_routed_hif8_gmm(tp, quant_type):
     local = 2048 // tp
-    scheme = _scheme(AscendW8A8HIF8FusedMoEMethod, mode)
+    scheme = _scheme(quant_type, "moe")
     scheme.in_dtype = torch.bfloat16
     x, w13, s13, first = _expert_stage(HIDDEN, 2 * local, 1.0)
     # Supply a known SwiGLU output so GMM2 has an independent activation scale.
@@ -99,7 +97,7 @@ def test_routed_hif8_gmm(tp, mode):
     )
     torch.testing.assert_close(scheme.apply_gmm1(inputs).cpu(), first, rtol=0.008, atol=0.001)
     codes, scale = scheme.apply_act_quant(inputs, act)
-    assert (scale is None) == (mode == "cast")
+    assert (scale is None) == (quant_type == "W8A8_HIF8_CAST")
     torch.testing.assert_close(scheme.apply_gmm2(inputs, codes, scale).cpu(), second, rtol=0.008, atol=0.001)
 
     # MC2 reserves more rows than the five routed tokens. Poison both tails

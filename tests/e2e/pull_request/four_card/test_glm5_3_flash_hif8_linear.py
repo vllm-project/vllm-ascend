@@ -27,9 +27,7 @@ from tests.e2e.pull_request.four_card.test_glm5_3_flash import (
     _write_model,
 )
 
-MOE_SCHEME = "AscendW8A8HIF8FusedMoEMethod"
 LOADER = "glm53flash_hif8_linear_dummy"
-SCHEME_NAME = "AscendW8A8HIF8LinearMethod"
 DST_TYPE_MAX = 16.0
 # HiFloat8 codes 8..15 decode to +1.0 .. +1.875: the 4-bit "dot" field is 1, so
 # the exponent is 0 and the low three bits are the mantissa. They avoid the
@@ -40,7 +38,7 @@ HIF8_CODE_LO = 8
 HIF8_CODE_HI = 16
 
 
-def _write_hif8_linear_model(destination, act_quant_mode):
+def _write_hif8_linear_model(destination, quant_type):
     """Build a ModelSlim description for the shared nine-layer Flash fixture."""
     config = _write_model(destination)
     quant_path = destination / "quant_model_description.json"
@@ -56,7 +54,7 @@ def _write_hif8_linear_model(destination, act_quant_mode):
             if not key.endswith(".weight_scale"):
                 quant[key] = "FLOAT"
         else:
-            quant[key] = "W8A8_HIF8" if value == "W8A8_DYNAMIC" else value
+            quant[key] = quant_type if value == "W8A8_DYNAMIC" else value
 
     dsa = ("q_a_proj", "kv_a_proj_with_mqa", "q_b_proj", "o_proj")
     kda = (
@@ -76,8 +74,7 @@ def _write_hif8_linear_model(destination, act_quant_mode):
             key = f"model.language_model.layers.{i}.self_attn.{leaf}.weight"
             assert quant[key] == "FLOAT"
             for suffix in ("", "_scale"):
-                quant[key + suffix] = "W8A8_HIF8"
-    quant["hif8_act_quant_mode"] = act_quant_mode
+                quant[key + suffix] = quant_type
     quant["hif8_dst_type_max"] = DST_TYPE_MAX
     quant_path.write_text(json.dumps(quant))
     return config
@@ -111,7 +108,10 @@ class FlashHif8LinearWorker(FlashWorker):
     model_runner: Any  # Supplied by the worker extension host at runtime.
 
     def check_hif8_linear_paths(self, expected_mode):
-        assert self.check_flash_paths(MOE_SCHEME)
+        prefix = "AscendW8A8HIF8Dynamic" if expected_mode == "dynamic_pertensor" else "AscendW8A8HIF8"
+        moe_scheme = f"{prefix}FusedMoEMethod"
+        linear_scheme = f"{prefix}LinearMethod"
+        assert self.check_flash_paths(moe_scheme)
         expected = set()
         for i in range(NUM_LAYERS):
             leaves = (
@@ -126,13 +126,13 @@ class FlashHif8LinearWorker(FlashWorker):
             method = getattr(module, "quant_method", None)
             scheme = getattr(method, "quant_method", method)
             kind = type(scheme).__name__
-            if kind not in (SCHEME_NAME, MOE_SCHEME):
+            if kind not in (linear_scheme, moe_scheme):
                 continue
             assert scheme.act_quant_mode == expected_mode and scheme.dst_type_max == DST_TYPE_MAX
             match = re.search(r"layers\.(\d+)\.", name)
             assert match, name
             i = int(match[1])
-            if kind == MOE_SCHEME:
+            if kind == moe_scheme:
                 if "w13_weight" not in module._parameters:
                     continue
                 experts.remove(i)
@@ -159,8 +159,10 @@ class FlashHif8LinearWorker(FlashWorker):
         return True
 
 
-@pytest.mark.parametrize("act_quant_mode", ["cast", "dynamic_pertensor"])
-def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, act_quant_mode):
+@pytest.mark.parametrize(
+    "quant_type,act_quant_mode", [("W8A8_HIF8_CAST", "cast"), ("W8A8_HIF8_DYNAMIC", "dynamic_pertensor")]
+)
+def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, quant_type, act_quant_mode):
     for name, value in {
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "HCCL_OP_EXPANSION_MODE": "AIV",
@@ -168,7 +170,7 @@ def test_glm53flash_hif8_linear_tp4(tmp_path, monkeypatch, act_quant_mode):
     }.items():
         monkeypatch.setenv(name, value)
     model = tmp_path / "model"
-    config = _write_hif8_linear_model(model, act_quant_mode)
+    config = _write_hif8_linear_model(model, quant_type)
     assert config["architectures"] == ["Glm5NextForConditionalGeneration"]
     settings = dict(
         load_format=LOADER,

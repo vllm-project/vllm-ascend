@@ -1211,8 +1211,8 @@ class TestQuantPrefixMapper(TestBase):
         def resolve_projections(recipe, mixed_shard=None):
             description = {f"{checkpoint}.{leaf}.weight": recipe for leaf in leaves}
             if mixed_shard is not None:
-                description[f"{checkpoint}.{mixed_shard}.weight"] = "W8A8_HIF8"
-            description[f"{checkpoint}.forget_gate.f_b_proj.weight"] = "W8A8_HIF8"
+                description[f"{checkpoint}.{mixed_shard}.weight"] = "W8A8_HIF8_CAST"
+            description[f"{checkpoint}.forget_gate.f_b_proj.weight"] = "W8A8_HIF8_CAST"
             description[f"{checkpoint}.g_b_proj.weight"] = "FLOAT"
             config = AscendModelSlimConfig(description)
             configure_quant_config(config, Glm5NextForCausalLM)
@@ -1227,14 +1227,20 @@ class TestQuantPrefixMapper(TestBase):
                 for name in ("in_proj_qkvbfg_a", "f_b_proj", "g_b_proj")
             )
 
-        for recipe, expected in (("W8A8_HIF8", "W8A8_HIF8"), ("W8A8_DYNAMIC", "W8A8_DYNAMIC"), ("FLOAT", None)):
+        for recipe, expected in (
+            ("W8A8_HIF8_CAST", "W8A8_HIF8_CAST"),
+            ("W8A8_HIF8_DYNAMIC", "W8A8_HIF8_DYNAMIC"),
+            ("W8A8_DYNAMIC", "W8A8_DYNAMIC"),
+            ("FLOAT", None),
+        ):
             with self.subTest(recipe=recipe):
-                self.assertEqual(resolve_projections(recipe), (expected, "W8A8_HIF8", None))
+                self.assertEqual(resolve_projections(recipe), (expected, "W8A8_HIF8_CAST", None))
 
         # A different recipe on any one of the six shards must invalidate the pack.
-        for leaf in leaves:
-            with self.subTest(leaf=leaf), self.assertRaisesRegex(ValueError, "in_proj_qkvbfg_a"):
-                resolve_projections("FLOAT", mixed_shard=leaf)
+        for recipe in ("FLOAT", "W8A8_HIF8_DYNAMIC"):
+            for leaf in leaves:
+                with self.subTest(recipe=recipe, leaf=leaf), self.assertRaisesRegex(ValueError, "in_proj_qkvbfg_a"):
+                    resolve_projections(recipe, mixed_shard=leaf)
 
     def test_glm5_quant_prefix_matches_modelslim_checkpoint(self):
         runtime_prefix = "language_model.model.layers.0.mlp.gate_up_proj"

@@ -21,7 +21,10 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import (
     flatten_expert_dims,
     scale_from_float_to_int64,
 )
-from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import AscendW8A8HIF8FusedMoEMethod
+from vllm_ascend.quantization.methods.w8a8.w8a8_hif8 import (
+    AscendW8A8HIF8DynamicFusedMoEMethod,
+    AscendW8A8HIF8FusedMoEMethod,
+)
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_NZ,
     ASCEND_QUANTIZATION_METHOD,
@@ -148,7 +151,7 @@ class _QuantReloadDefinition:
 
 def _cast_weights_to_nz(definition: _QuantReloadDefinition, weight: torch.Tensor) -> torch.Tensor:
     """Match the runtime format for each expert scheme, including ND for HiF8."""
-    if definition.quant_method is AscendW8A8HIF8FusedMoEMethod:
+    if issubclass(definition.quant_method, AscendW8A8HIF8FusedMoEMethod):
         return weight  # Grouped HiF8 uses transposed ND, including on scale-down.
     if definition.quant_method is AscendUnquantizedFusedMoEMethod:
         return maybe_trans_nz(weight)
@@ -202,6 +205,7 @@ _RELOAD_DEFINITIONS: tuple[_QuantReloadDefinition, ...] = (
     _UNQUANTIZED_DEFINITION,
     _W8A8_DYNAMIC_DEFINITION,
     _QuantReloadDefinition(AscendW8A8HIF8FusedMoEMethod, _W8A8_DYNAMIC_DEFINITION.pipelines),
+    _QuantReloadDefinition(AscendW8A8HIF8DynamicFusedMoEMethod, _W8A8_DYNAMIC_DEFINITION.pipelines),
     _W4A8_ASCEND_DEFINITION,
 )
 

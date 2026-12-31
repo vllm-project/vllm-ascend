@@ -55,16 +55,7 @@ from ..base import AscendLinearScheme, PreparedLinearInput
 from ..registry import register_scheme
 from .w8a8_dynamic import AscendW8A8DynamicFusedMoEMethod
 
-# Checkpoint-level metadata keys, read from ``quant_model_description.json``
-# next to ``kv_cache_type``/``fa_quant_type``. The activation recipe is a
-# property of the checkpoint, so it is one value for the whole model rather
-# than a per-layer entry.
-HIF8_ACT_QUANT_MODE_KEY = "hif8_act_quant_mode"
 HIF8_DST_TYPE_MAX_KEY = "hif8_dst_type_max"
-
-# Only dynamic_pertensor produces an activation scale.
-HIF8_ACT_QUANT_MODES = ("dynamic_pertensor", "cast")
-DEFAULT_HIF8_ACT_QUANT_MODE = "dynamic_pertensor"
 
 # ``dst_type_max`` rescales the activation into ``[-max, max]`` instead of
 # HiFloat8's own maximum (which is far wider than any activation needs, so the
@@ -85,20 +76,13 @@ def require_hif8_weight_format() -> None:
     )
 
 
-def _resolve_hif8_options() -> tuple[str, float]:
-    """Read the HiFloat8 activation recipe from the loaded checkpoint config."""
+def _resolve_hif8_dst_type_max(act_quant_mode: str) -> float:
+    """Read the checkpoint-wide clipping range for dynamic HiFloat8 quantization."""
     quant_description: dict[str, Any] = {}
     vllm_config = get_current_vllm_config()
     quant_config = getattr(vllm_config, "quant_config", None)
     if quant_config is not None:
         quant_description = getattr(quant_config, "quant_description", None) or {}
-
-    act_quant_mode = quant_description.get(HIF8_ACT_QUANT_MODE_KEY, DEFAULT_HIF8_ACT_QUANT_MODE)
-    if act_quant_mode not in HIF8_ACT_QUANT_MODES:
-        raise ValueError(
-            f"Unsupported {HIF8_ACT_QUANT_MODE_KEY}={act_quant_mode!r} in the quantization "
-            f"description. Supported values are {', '.join(HIF8_ACT_QUANT_MODES)}."
-        )
 
     dst_type_max = quant_description.get(HIF8_DST_TYPE_MAX_KEY, DEFAULT_HIF8_DST_TYPE_MAX)
     try:
@@ -116,14 +100,14 @@ def _resolve_hif8_options() -> tuple[str, float]:
         act_quant_mode,
         dst_type_max,
     )
-    return act_quant_mode, dst_type_max
+    return dst_type_max
 
 
 class _HiF8Activation:
     """Share cast and per-tensor semantics across linear and grouped matmuls."""
 
     act_quant_type: torch.dtype = torch_npu.hifloat8
-    act_quant_mode: str
+    act_quant_mode: str = "cast"
     dst_type_max: float
 
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -156,13 +140,9 @@ class _HiF8Activation:
         return weight_scale * self._per_tensor_scale(act_scale).to(weight_scale.dtype)
 
 
-@register_scheme("W8A8_HIF8", "linear")
+@register_scheme("W8A8_HIF8_CAST", "linear")
 class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
-    """Linear method for Ascend W8A8_HIF8.
-
-    HiFloat8 per-channel weights; the activation recipe is selected by the
-    checkpoint's ``hif8_act_quant_mode``.
-    """
+    """HiFloat8 linear with per-channel weights and direct activation casting."""
 
     # Shared experts can use HiF8 even when the routed experts use INT8.
     quant_type: QuantType = QuantType.W8A8_HIF8
@@ -173,7 +153,7 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
 
     def __init__(self) -> None:
         require_hif8_weight_format()
-        self.act_quant_mode, self.dst_type_max = _resolve_hif8_options()
+        self.dst_type_max = _resolve_hif8_dst_type_max(self.act_quant_mode)
         self._weight_is_nz = False
 
     def _quantize_activation(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -296,7 +276,12 @@ class AscendW8A8HIF8LinearMethod(_HiF8Activation, AscendLinearScheme):
         layer.weight_scale_fp32 = layer.weight_scale.data.to(torch.float32)
 
 
-@register_scheme("W8A8_HIF8", "moe")
+@register_scheme("W8A8_HIF8_DYNAMIC", "linear")
+class AscendW8A8HIF8DynamicLinearMethod(AscendW8A8HIF8LinearMethod):
+    act_quant_mode = "dynamic_pertensor"
+
+
+@register_scheme("W8A8_HIF8_CAST", "moe")
 class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMethod):
     """Stacked ND experts with independent rank-local scaling at each GMM."""
 
@@ -310,7 +295,7 @@ class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMet
         config = get_ascend_config()
         if self.use_expert_weight_list or config.enable_fused_mc2 or config.combine_quant_mode:
             raise ValueError("HiF8 MoE requires stacked experts, non-fused MC2 and unquantized communication")
-        self.act_quant_mode, self.dst_type_max = _resolve_hif8_options()
+        self.dst_type_max = _resolve_hif8_dst_type_max(self.act_quant_mode)
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -387,3 +372,8 @@ class AscendW8A8HIF8FusedMoEMethod(_HiF8Activation, AscendW8A8DynamicFusedMoEMet
         if hidden_states.shape[0] == 0:
             return hidden_states.new_empty((0, layer.w2_weight.shape[-1]), dtype=self.in_dtype)
         return self._gmm(mlp_compute_input, hidden_states, layer.w2_weight, layer.w2_weight_scale, act_out_scale)
+
+
+@register_scheme("W8A8_HIF8_DYNAMIC", "moe")
+class AscendW8A8HIF8DynamicFusedMoEMethod(AscendW8A8HIF8FusedMoEMethod):
+    act_quant_mode = "dynamic_pertensor"
