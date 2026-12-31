@@ -577,17 +577,22 @@ COLOCATION_SSD_PRESSURE_PROMPTS = 64
 COLOCATION_SSD_PRESSURE_SETTLE_SECONDS = 10.0
 
 MEMCACHE_ENV: dict[str, dict[str, Any]] = {
-    "meta": {"ock.mmc.log_level": "error"},
+    "meta": {
+        "ock.mmc.log_level": "error",
+        "ock.mmc.evict_threshold_high": PD_SSD_EVICT_HIGH,
+        "ock.mmc.evict_threshold_low": PD_SSD_EVICT_LOW,
+    },
     "local": {
         "ock.mmc.log_level": "error",
         "ock.mmc.local_service.world_size": 256,
         "ock.mmc.local_service.protocol": "device_sdma",
-        "ock.mmc.local_service.dram.size": "6GB",
+        # Per-worker value; standalone_dram_size below sets the provider total.
+        "ock.mmc.local_service.dram.size": "1GB",
     },
 }
 
 # Host DRAM reserved for the UBSIO write cache in front of the local-disk SSD tier.
-MEMCACHE_UBSIO_MEM_GB = 5
+MEMCACHE_UBSIO_MEM_GB = 10
 
 
 def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoolConfig:
@@ -612,7 +617,8 @@ def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoo
         meta_service_port=get_open_port(),
         config_store_port=get_open_port(),
         config=config,
-        # DSV4.1's 64K perf set is small; 16GB keeps it resident while pressure spills to SSD.
+        # 16GB keeps the 64K perf set below the 70% watermark while the 64 unique
+        # pressure prompts spill the shared prefix to SSD.
         standalone_dram_size="16GB",
     )
 

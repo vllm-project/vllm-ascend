@@ -52,12 +52,19 @@ QWEN_POOL_MAX_MODEL_LEN = max(QWEN_POOL_PROMPT_TOKENS, QWEN_POOL_PERF_PROMPT_TOK
 QWEN_TP_SIZE = 2
 QWEN_REPLICAS = 1
 SECRET_ACC_MAX_TOKENS = 32
-# Pressure before R2 spills DRAM so R2/R3 exercise the SSD read path.
-QWEN_POOL_SSD_PRESSURE_PROMPTS = 32
+# One 64K prompt is ~4GiB of full-attention KV on this hybrid model; 8 prompts
+# cross the 30GB tier's watermark before R2.
+QWEN_POOL_SSD_PRESSURE_PROMPTS = 8
 QWEN_POOL_SSD_PRESSURE_SETTLE_SECONDS = 10.0
+QWEN_POOL_SSD_EVICT_HIGH = 70
+QWEN_POOL_SSD_EVICT_LOW = 60
 
 MEMCACHE_ENV: dict[str, dict[str, Any]] = {
-    "meta": {"ock.mmc.log_level": "error"},
+    "meta": {
+        "ock.mmc.log_level": "error",
+        "ock.mmc.evict_threshold_high": QWEN_POOL_SSD_EVICT_HIGH,
+        "ock.mmc.evict_threshold_low": QWEN_POOL_SSD_EVICT_LOW,
+    },
     "local": {
         "ock.mmc.log_level": "error",
         "ock.mmc.local_service.world_size": 256,
@@ -67,7 +74,7 @@ MEMCACHE_ENV: dict[str, dict[str, Any]] = {
 }
 
 # Host DRAM reserved for the UBSIO write cache in front of the local-disk SSD tier.
-MEMCACHE_UBSIO_MEM_GB = 5
+MEMCACHE_UBSIO_MEM_GB = 10
 
 
 def _build_memcache_config(underfs_root: str, metrics_url: str) -> MemcacheKVPoolConfig:
