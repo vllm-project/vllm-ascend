@@ -1649,6 +1649,17 @@ guide_sections:
     single-node serving. For MemCache, check the additional device and
     configuration mounts below before creating containers.
 
+    **Decode batch size tuning.** For decode-only instances with fine-grained
+    Embedding TP enabled (`finegrained_tp_config.embedding_tensor_parallel_size > 1`)
+    and DSpark speculative decoding, consider setting `--max-num-batched-tokens`
+    to `max_num_seqs × (1 + num_speculative_tokens)` as a starting point, where
+    `num_speculative_tokens` comes from `--speculative-config`.
+
+    Since this value scales with `--max-num-seqs`, set `--max-num-seqs` close to
+    the expected concurrency per DP rank, allowing for traffic spikes and uneven
+    load across ranks. At low concurrency, an oversized batch token budget may
+    still increase decode latency.
+
     #### Atlas 800I A3
 
     Use the [W4A8 checkpoint](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M3.1-Flash-w4a8c8)
