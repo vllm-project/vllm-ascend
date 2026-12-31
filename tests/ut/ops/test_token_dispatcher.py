@@ -709,6 +709,10 @@ def test_allgather_mxfp4_routing_without_scale(tokens, local_experts, scale_alg,
         patch(f"{module}.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
         patch(f"{module}.get_dynamic_mx_quant_scale_alg", return_value=scale_alg),
         patch(
+            f"{module}.moe_expert_mask_weights",
+            side_effect=lambda weights, ids, expert_map: weights * (expert_map[ids] != -1),
+        ),
+        patch(
             f"{module}.DeviceOperator.npu_moe_init_routing",
             return_value=(states, torch.empty(0), torch.empty(local_experts, dtype=torch.int32), scales),
         ) as route,
@@ -760,6 +764,53 @@ def test_allgather_w8a8_lora_controls_dispatch_quantization(
 
     assert mock_init_routing.call_args.kwargs["quant_mode"] == expected_quant_mode
     assert (output.dynamic_scale is not None) == expect_dynamic_scale
+
+
+@pytest.mark.parametrize(
+    ("topk_weights", "use_fused"),
+    [
+        (torch.tensor([[0.7, 0.3], [0.6, 0.4], [0.5, 0.5]]), True),
+        (torch.tensor([[0.7], [0.6], [0.5]]), False),
+    ],
+)
+def test_allgather_expert_mask_uses_fused_op_only_for_matching_routing(topk_weights, use_fused):
+    dispatcher = TokenDispatcherWithAllGather(top_k=2, num_local_experts=2)
+    hidden_states = torch.randn(3, 4)
+    topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32)
+    expert_map = torch.tensor([0, -1, 2, 3], dtype=torch.int32)
+    token_dispatch_input = build_token_dispatch_input_fixture(
+        hidden_states=hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        expert_map=expert_map,
+    )
+    init_routing_output = (
+        hidden_states,
+        torch.arange(3, dtype=torch.int32),
+        torch.ones(2, dtype=torch.int32),
+        None,
+    )
+    fused_weights = torch.full((3, 2), 9.0)
+    with (
+        patch("vllm_ascend.ops.fused_moe.token_dispatcher.get_ep_group", return_value=SimpleNamespace(rank_in_group=0)),
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.moe_expert_mask_weights",
+            return_value=fused_weights,
+        ) as fused,
+        patch(
+            "vllm_ascend.ops.fused_moe.token_dispatcher.DeviceOperator.npu_moe_init_routing",
+            return_value=init_routing_output,
+        ),
+    ):
+        output = dispatcher.token_dispatch(token_dispatch_input)
+
+    if use_fused:
+        fused.assert_called_once_with(topk_weights, topk_ids, expert_map)
+        assert output.combine_metadata.topk_weights is fused_weights
+    else:
+        fused.assert_not_called()
+        expected = topk_weights * (expert_map[topk_ids] != -1)
+        torch.testing.assert_close(output.combine_metadata.topk_weights, expected)
 
 
 def test_allgather_bf16_lora_skips_quant_backend_validation():

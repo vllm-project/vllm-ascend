@@ -52,6 +52,7 @@ from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import (
     TMoECombineMetadata,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+from vllm_ascend.ops.triton.qwen4_exp.moe_expert_mask import moe_expert_mask_weights
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import requires_lmhead_dp_sync, should_skip_allreduce_across_dp_group
@@ -448,8 +449,11 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             global_num_experts = len(expert_map) + global_redundant_expert_num
             # The hook handles remote experts using the original routing weights.
             if post_gemm2_hook is None:
-                mask = expert_map[topk_ids] != -1
-                topk_weights = topk_weights * mask
+                if topk_ids.shape == topk_weights.shape and topk_ids.dim() == 2 and expert_map.dim() == 1:
+                    topk_weights = moe_expert_mask_weights(topk_weights, topk_ids, expert_map)
+                else:
+                    mask = expert_map[topk_ids] != -1
+                    topk_weights = topk_weights * mask
             first_expert_idx = get_ep_group().rank_in_group * self.num_experts_local
             last_expert_idx = first_expert_idx + self.num_experts_local
         else:
