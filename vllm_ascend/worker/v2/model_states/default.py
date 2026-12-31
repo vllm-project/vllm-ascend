@@ -89,9 +89,12 @@ class ReplayAttnMetadata(ModelSpecificAttnMetadata):
 
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import NewRequestData
+
     from vllm_ascend.ascend_config import XliteGraphConfig
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Metadata, AscendDSAV41MetadataBuilder
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.hisparse.fused_runner import FusedHiSparseDecode
     from vllm_ascend.models.deepseek_v41.calibration import C2Calibration
     from vllm_ascend.models.deepseek_v41.decoder_replay_layers import AscendDecoderReplayLayers
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
@@ -118,14 +121,48 @@ class AscendModelState(DefaultModelState):
     attn_metadata: dict[str, Any]
     block_tables: tuple[torch.Tensor, ...]
     slot_mappings: torch.Tensor
+    # Fused HiSparse decode (LIM + Copy-SFA). ``None`` keeps upstream's decode.
+    speculator: Any = None
+    hisparse_fused_decode: "FusedHiSparseDecode | None" = None
+    hisparse_plan_pipeline: Any = None
+    # Rows taken over by new requests in this step; flushed by ``apply_staged_writes``.
+    _hisparse_new_rows: list[int]
 
     def runner_plan_launch_d2h(self, **kwargs) -> None:
         """Runner-assigned hook: plan and launch the delayed D2H batch."""
 
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: tuple[torch.Tensor, ...]) -> None:
+        """Bind the fused HiSparse decode once the hot tables exist. Redone for every KV layout."""
+        from vllm_ascend.hisparse.fused_runner import bind_fused_hisparse_decode
+
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            fused = bind_fused_hisparse_decode(self, getattr(self.speculator, "draft_attn_layer_names", set()))
+            self.hisparse_fused_decode = fused
+            self.hisparse_plan_pipeline = None if fused is None else fused.plan_pipeline
+
+    def add_request(self, req_index: int, new_req_data: "NewRequestData") -> None:
+        super().add_request(req_index, new_req_data)
+        if self.hisparse_fused_decode is not None:
+            self._hisparse_new_rows.append(req_index)
+
+    def apply_staged_writes(self) -> None:
+        super().apply_staged_writes()
+        fused = self.hisparse_fused_decode
+        rows = self._hisparse_new_rows
+        if rows and fused is not None:
+            self._hisparse_new_rows = []
+            fused.invalidate_new_requests(rows)
+
     def finish_execution(self, *, failed: bool) -> None:
         """Join auxiliary metadata work even if input preparation failed."""
-        if self.device_metadata is not None:
-            self.device_metadata.finish()
+        try:
+            # A forward that ended early may leave a plan waiting; drain it first.
+            if self.hisparse_plan_pipeline is not None:
+                self.hisparse_plan_pipeline.finish(failed=failed)
+        finally:
+            if self.device_metadata is not None:
+                self.device_metadata.finish()
 
     # TODO(vllm-project/vllm#74277): Remove local slot-mapping row caching
     # (_SLOT_MAPPING_ROW_CACHE_SIZE / _slot_mapping_rows / _get_slot_mapping_rows)
@@ -147,6 +184,7 @@ class AscendModelState(DefaultModelState):
 
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
+        self._hisparse_new_rows = []
         self._offload_req_ids: CpuGpuBuffer | None = None
         self._offload_token_to_req: CpuGpuBuffer | None = None
         self._offload_pool_slots: CpuGpuBuffer | None = None
@@ -517,6 +555,9 @@ class AscendModelState(DefaultModelState):
         expert_offload.prepare_inputs(self.model, input_batch)
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
+        # Dummy batches run with the connector disabled, so nobody stages request rows for them.
+        if getattr(input_batch, "is_dummy", False) and self.hisparse_fused_decode is not None:
+            self.hisparse_fused_decode.prepare_dummy()
         model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
         return model_inputs

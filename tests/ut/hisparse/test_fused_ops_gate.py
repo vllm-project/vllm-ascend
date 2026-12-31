@@ -4,14 +4,16 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vllm.config import KVTransferConfig
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.hisparse import fused_ops
+from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 HISPARSE = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
 MOONCAKE = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"}
@@ -85,6 +87,15 @@ def _fused_enabled(layers):
     return [layer.impl._fused_enabled for layer in layers.values() if isinstance(layer.impl, AscendHiSparseImpl)]
 
 
+def _model_state(config):
+    """An AscendModelState without a model, holding only what the fused decode's hooks touch."""
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config, state.model = config, None
+    state.mm_prefix_ranges = state.rope_state = state.prompt_embeds_state = None
+    state._hisparse_new_rows = []
+    return state
+
+
 # Layers a worker builds that the kernels do not all fit: the speculative config, the layers, and
 # what keeps every one of them on upstream's decode.
 UNFIT_LAYERS = [
@@ -115,6 +126,32 @@ class FusedOpsGateTest(unittest.TestCase):
                         self.assertIsNone(fused_ops.resolve_fused_decode(config, layers))
                         self.assertTrue(fused_ops.fused_decode_enabled())
                         self.assertEqual(_fused_enabled(layers), [True, True])
+
+        # The model state binds it once the KV cache exists, and drives it for every step.
+        without = dict(attention_config=SimpleNamespace(hisparse_config=None))
+        with patch("vllm_ascend.hisparse.fused_runner.bind_fused_hisparse_decode") as bind:
+            _model_state(_config(dtype, **without)).initialize_kv_cache(None, ())
+            bind.assert_not_called()
+            state = _model_state(_config(dtype))
+            state.initialize_kv_cache(None, ())
+            bind.assert_called_once_with(state, set())
+            fused = state.hisparse_fused_decode
+            self.assertIs(fused, bind.return_value)
+        fused.plan_pipeline.finish.side_effect = RuntimeError("undrained")
+        state.add_request(3, None)
+        state.add_request(5, None)
+        state.apply_staged_writes()
+        state.apply_staged_writes()
+        fused.invalidate_new_requests.assert_called_once_with([3, 5])
+        with patch.object(DefaultModelState, "prepare_inputs", return_value={}):
+            state.prepare_inputs(SimpleNamespace(is_dummy=True), None)
+            state.prepare_inputs(SimpleNamespace(is_dummy=False), None)
+        fused.prepare_dummy.assert_called_once_with()
+        state.device_metadata = SimpleNamespace(finish=Mock())
+        with self.assertRaises(RuntimeError):
+            state.finish_execution(failed=True)
+        fused.plan_pipeline.finish.assert_called_once_with(failed=True)
+        state.device_metadata.finish.assert_called_once_with()
 
     def test_what_does_not_fit_keeps_upstreams_decode(self):
         for device, dtype in DEVICES:
