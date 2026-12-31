@@ -105,5 +105,5 @@ for reordered groups, mixed page sizes, negative slots, 64-bit addresses,
 strided reads and changing batch sizes.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_packed_cache_slot_mapping.py
 ```
