@@ -30,7 +30,7 @@ name: CI Gate Status
 # Triggers:
 # - completed `pull_request` (basic mode) runs of the PR CI workflow (fork PRs
 #   have no secrets on `pull_request`, so this bot publishes `ci-basic` from
-#   the run's artifact and evaluates `ci-gate`); dispatched e2e / main2main
+#   the run's artifact and evaluates `ci-gate`); all dispatched PR CI
 #   runs dispatch `ci-gate-evaluate` explicitly from `publish-suite-status`, so
 #   their `workflow_run` completions are skipped at the job level here;
 # - completed runs of the CI Gate Review Signal relay (review approvals changed);
@@ -59,21 +59,19 @@ permissions:
   pull-requests: write
   statuses: write
 
-concurrency:
-  # Serialize per head SHA: two nearly-simultaneous triggers (e.g. basic
-  # and e2e completing together) would write the same status twice.
-  group: ci-gate-${{ github.event.workflow_run.head_sha || github.event.client_payload.head_sha || github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   evaluate:
-    # Dispatched PR CI runs (e2e / main2main) trigger ci-gate evaluation
-    # via `ci-gate-evaluate` dispatch from `publish-suite-status`; skip their
-    # `workflow_run` completions at the job level so zero duplicate runners are
-    # allocated.
+    # Dispatched runs request evaluation themselves. A cancelled basic run
+    # has no ci-gate-result artifact to publish.
     if: >-
-      ${{ github.event_name != 'workflow_run' ||
-          github.event.workflow_run.event != 'repository_dispatch' }}
+      ${{ github.event_name == 'repository_dispatch' ||
+          github.event.workflow_run.event == 'pull_request_review' ||
+          (github.event.workflow_run.event == 'pull_request' &&
+           github.event.workflow_run.conclusion != 'cancelled') }}
+    # Serialize only eligible jobs so a skipped event cannot displace a pending evaluation.
+    concurrency:
+      group: ci-gate-${{ github.event.workflow_run.head_sha || github.event.client_payload.head_sha || github.run_id }}
+      cancel-in-progress: false
     name: Evaluate ci-gate
     runs-on: linux-cpu-2
     timeout-minutes: 15
@@ -285,7 +283,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$BASE_REF" in
-            main|*-dev|releases/v*) ;;
+            main|releases/v*) ;;
             *)
               echo "::error::Unexpected base_ref '$BASE_REF'; refusing to fetch."
               exit 1

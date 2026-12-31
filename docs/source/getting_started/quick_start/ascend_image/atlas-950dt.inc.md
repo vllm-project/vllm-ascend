@@ -24,6 +24,10 @@
 
     #### Start the Container {: #quick-start-atlas-950dt-container }
 
+    ???+ note "950DT container startup requirements"
+
+        Add `--pid=host` so that the container can see the host PID namespace. CPU binding is enabled by default on ARM-based 950DT Products servers and pins the host `uvb_poll_window_thread` threads; without this option, vLLM Ascend logs `uvb_poll_window_thread not found` at startup. See [CPU Binding](../user_guide/feature_guide/cpu_binding.md#requirements).
+
     === "Ubuntu"
 
         ```bash
@@ -34,6 +38,7 @@
         docker run --rm \
             --name vllm-ascend \
             --net=host \
+            --pid=host \
             --shm-size=1g \
             -e ASCEND_VISIBLE_DEVICES=0 \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
@@ -51,6 +56,7 @@
         docker run --rm \
             --name vllm-ascend \
             --net=host \
+            --pid=host \
             --shm-size=1g \
             -e ASCEND_VISIBLE_DEVICES=0 \
             -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \

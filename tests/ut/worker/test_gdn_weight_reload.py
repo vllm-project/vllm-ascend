@@ -22,6 +22,7 @@ def _init_update_state(worker):
     worker._static_kernel_runtime_initialized = False
     worker._weight_update_is_draft = False
     worker._incomplete_weight_updates = set()
+    worker._weight_update_states = {}
     worker._kv_cache_reclaimable = False
     worker._weight_update_kv_cache_loan = ExitStack()
     worker.vllm_config = SimpleNamespace(

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import TYPE_CHECKING
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 import vllm.envs as envs
 import zmq
@@ -18,7 +19,9 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult, TailKeyBoundary
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import block_hash_to_str
 
 if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
@@ -30,6 +33,45 @@ SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
+
+
+def iter_present_lookup_candidates(store: Any, keys: list[str], variant_counts: list[int]) -> Iterator[int]:
+    """Yield a candidate's index when all of its rank keys exist."""
+    if not keys:
+        return
+    values = store.exists(keys)
+    if values is None or len(values) != len(keys):
+        raise ValueError("Incomplete Store existence response")
+    offset = 0
+    for index, count in enumerate(variant_counts):
+        end = offset + count
+        if count and all(value == 1 for value in values[offset:end]):
+            yield index
+        offset = end
+
+
+def lookup_partial_hashes(
+    coordinator: AscendStoreCoordinator,
+    hashes: Sequence[BlockHash],
+    token_len: int,
+    hbm_hit_tokens: int,
+    prefixes: dict[int, list[str]],
+    store: Any,
+    kv_role: str,
+) -> StoreLookupResult:
+    """Resolve a recoverable prefix and its page keys for local and RPC lookups."""
+
+    def query(candidates: list[tuple[int, BlockHash]]) -> Iterator[int]:
+        keys: list[str] = []
+        counts: list[int] = []
+        for group, value in candidates:
+            digest = block_hash_to_str(value)
+            keys.extend(prefix + digest for prefix in prefixes[group])
+            counts.append(len(prefixes[group]))
+        return iter_present_lookup_candidates(store, keys, counts)
+
+    # Dedicated prefill keeps the GDN checkpoint without the EAGLE block drop.
+    return coordinator.lookup_partial_hit(hashes, token_len, hbm_hit_tokens, kv_role != "kv_producer", query)
 
 
 def validate_shared_groups(description, group_count):

@@ -17,7 +17,7 @@ vLLM Ascend Plugin
 </div>
 
 <p align="center">
-| <a href="https://www.hiascend.com/"><b>关于昇腾</b></a> | <a href="https://docs.vllm.ai/projects/ascend/zh-cn/latest/"><b>官方文档</b></a> | <a href="https://docs.vllm.ai/projects/ascend/zh-cn/latest/user_guide/support_matrix/"><b>支持矩阵</b></a> | <a href="https://slack.vllm.ai"><b>#sig-ascend</b></a> | <a href="https://discuss.vllm.ai/c/hardware-support/vllm-ascend-support"><b>用户论坛</b></a> | <a href="https://tinyurl.com/vllm-ascend-meeting"><b>社区例会</b></a> |
+| <a href="https://www.hiascend.com/"><b>关于昇腾</b></a> | <a href="https://docs.vllm.ai/projects/ascend/zh-cn/latest/"><b>官方文档</b></a> | <a href="https://docs.vllm.ai/projects/ascend/zh-cn/latest/user_guide/support_matrix/"><b>支持矩阵</b></a> | <a href="https://inviter.co/vllm-slack"><b>#sig-ascend</b></a> | <a href="https://discuss.vllm.ai/c/hardware-support/vllm-ascend-support"><b>用户论坛</b></a> | <a href="https://tinyurl.com/vllm-ascend-meeting"><b>社区例会</b></a> |
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@ vLLM Ascend Plugin
 ---
 *最新消息* 🔥
 
-- [2026/12] 我们发布了新的候选版本 [v0.35.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.35.0rc1)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
+- [2026/12] 我们发布了新的候选版本 [v0.35.0rc2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.35.0rc2)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/12] 我们发布了新的补丁版本 [v0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/10] 我们发布了新的正式版本 [v0.30.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
 - [2026/08] 我们发布了新的正式版本 [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)！请按照[官方指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/)开始在 Ascend 上部署 vLLM Ascend Plugin。
@@ -93,7 +93,7 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在 Huawei A
 
 | Version    | Release type | Doc                                  |
 |------------|--------------|--------------------------------------|
-| v0.35.0rc1 | 候选版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/installation.html)了解更多 |
+| v0.35.0rc2 | 候选版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.35.0rc/getting_started/installation.html)了解更多 |
 | v0.30.0.post2 | 最新正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.30.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.30.0/installation.html)了解更多 |
 | v0.23.0 | 正式/稳定版本 | 请查看[快速开始](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/quick_start.html)和[安装指南](https://docs.vllm.ai/projects/ascend/zh-cn/v0.23.0/installation.html)了解更多 |

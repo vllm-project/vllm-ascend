@@ -18,18 +18,55 @@ def _flashinfer(**operators):
 
 class TestHy4IndexPool(unittest.TestCase):
     def test_pki_admission_for_expanded_paged_geometry(self):
-        query = torch.zeros((16 * 6, 16, 128), dtype=torch.bfloat16)
+        query = torch.zeros((4 * 8, 16, 128), dtype=torch.bfloat16)
         pages = torch.empty((2, 16, 1, 128), dtype=torch.float8_e4m3fn)
-        table = torch.zeros((16, 16384), dtype=torch.int32)
+        table = torch.zeros((4, 16384), dtype=torch.int32)
         with (
             patch.object(hy4_keypool, "is_950", return_value=True),
             patch.object(hy4_keypool, "_flashinfer_ops_available", return_value=True),
+            patch.object(hy4_keypool, "_has_dynamic_pki_schedule", return_value=True),
         ):
-            self.assertTrue(hy4_keypool.supports_decode_pki(query, pages, table, 262144, 4))
+            for width in (6, 8):
+                with self.subTest(width=width):
+                    self.assertTrue(hy4_keypool.supports_decode_pki(query[: 4 * width], pages, table, 262144, 4))
             self.assertFalse(hy4_keypool.supports_decode_pki(query, pages, table, 262145, 4))
             self.assertFalse(
-                hy4_keypool.supports_decode_pki(query, pages, torch.zeros((16, 16385), dtype=torch.int32), 262144, 4)
+                hy4_keypool.supports_decode_pki(query, pages, torch.zeros((4, 16385), dtype=torch.int32), 262144, 4)
             )
+
+    def test_prefill_pki_for_partial_waves(self):
+        query = torch.empty((16, 16, 128), dtype=torch.bfloat16)
+        with (
+            patch.object(hy4_keypool, "is_950", return_value=True),
+            patch.object(hy4_keypool, "pki_enabled", return_value=True),
+            patch.object(hy4_keypool, "_has_dynamic_pki_schedule") as dynamic,
+        ):
+            for supported in (False, True):
+                dynamic.return_value = supported
+                for rows in (1728, 2368):
+                    with self.subTest(dynamic=supported, rows=rows):
+                        self.assertEqual(
+                            hy4_keypool.supports_prefill_pki(
+                                query, rows, 307200, 76800, tp_shard=False, ratio=4, budget=511
+                            ),
+                            supported,
+                        )
+
+    def test_pki_schedule(self):
+        with (
+            patch.object(hy4_keypool, "_has_dynamic_pki_schedule") as dynamic,
+            patch.object(torch.npu, "get_device_properties") as properties,
+        ):
+            for cores in (28, 32):
+                properties.return_value = SimpleNamespace(cube_core_num=cores)
+                for dynamic_schedule in (False, True):
+                    dynamic.return_value = dynamic_schedule
+                    with self.subTest(cores=cores, dynamic=dynamic_schedule):
+                        supports = hy4_keypool._supports_pki_schedule
+                        for rows, pools in ((16, 2047), (17, 2048), (96, 2048), (256, 2048), (512, 2048)):
+                            self.assertEqual(supports("npu", rows, pools), dynamic_schedule or cores >= 32)
+                        for rows in (12, 16, 257):
+                            self.assertFalse(supports("npu", rows, 2048))
 
     def test_pool_adapter_preserves_parameters_and_fp32_inputs(self):
         raw = torch.arange(2 * 4 * 128, dtype=torch.float32).reshape(2, 128, 4).transpose(1, 2)
@@ -82,12 +119,13 @@ class TestFlashInferAvailability(unittest.TestCase):
                 self.subTest(expected=expected, module=module),
                 patch.dict(sys.modules, {"flashinfer": module}),
                 patch.object(hy4_keypool, "is_950", return_value=True),
+                patch.object(hy4_keypool, "_has_dynamic_pki_schedule", return_value=True),
             ):
                 hy4_keypool._flashinfer_ops_available.cache_clear()
                 self.assertEqual(hy4_keypool.supports_decode_keypool(raw, projection, ape, gamma), expected[0])
                 self.assertEqual(hy4_keypool.supports_decode_pki(query, pages, table, 16, 4), expected[1])
                 self.assertEqual(
-                    hy4_keypool.supports_prefill_pki(query, 1, 2048, 512, tp_shard=False, ratio=4, budget=511),
+                    hy4_keypool.supports_prefill_pki(query, 1, 4096, 1024, tp_shard=False, ratio=4, budget=511),
                     expected[1],
                 )
                 self.assertEqual(hy4_keypool._flashinfer_ops_available.cache_info().misses, 2)

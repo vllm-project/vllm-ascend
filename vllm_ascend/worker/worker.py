@@ -30,6 +30,7 @@ from types import NoneType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import psutil
 import torch
 import torch.distributed
 import torch_npu
@@ -48,8 +49,10 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group, get_world_group
+from vllm.distributed.pp_transport import AsyncIntermediateTensors
 from vllm.logger import logger
+from vllm.model_executor.model_loader import get_model_loader
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_heap
@@ -72,6 +75,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.worker_base import CompilationTimes
 from vllm.v1.worker.workspace import init_workspace_manager  # noqa: F401  (re-exported for _310p)
 
@@ -111,7 +115,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.distributed.pp_transport import create_pp_transport
+from vllm_ascend.model_loader.preload.config import require_private_weights
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -120,6 +124,7 @@ from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
     check_ascend_device_type,
     enable_custom_op,
+    enable_sp,
     register_ascend_customop,
     register_ascend_fla_customop,
     register_device_print,
@@ -131,7 +136,6 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.sentinel.npu_worker_sentinel import WorkerSentinel, fault_barrier_wrapper
 
 if TYPE_CHECKING:
-    from vllm.distributed.pp_transport import PPTransport
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
 
@@ -275,12 +279,14 @@ class NPUWorker(GPUWorker):
             )
         vllm_config.parallel_config.enable_fault_tolerance = ft_enabled
 
+        # Ascend's worker still owns the HCCL pipeline sends and their handles.
+        self._pp_send_work: list[Handle] = []
+
         if self.cache_config.cache_dtype == "auto":
             self.cache_dtype = self.model_config.dtype
         else:
             self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
 
-        self._pp_transport: PPTransport | None = None
         self.npugraph_memory_bytes = 0
         # Set once the RL extra cleanup has torn down HCCL groups and ACL graphs,
         # cleared when the KV cache wakes and the graphs are recaptured.
@@ -387,6 +393,7 @@ class NPUWorker(GPUWorker):
         return apply_process_metrics_level(level)
 
     def sleep(self, level: int = 1) -> None:
+        require_private_weights(self._loaded_model(), "sleep")
         rl_config = get_ascend_config().rl_config
         if rl_config.enabled and rl_config.sleep_mode_extra_cleanup:
             self.synchronize_device()
@@ -472,6 +479,7 @@ class NPUWorker(GPUWorker):
             )
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
+        require_private_weights(self._loaded_model(), "start_weight_update")
         self._check_nz_disabled()
         # TODO: remove this local preflight when the pinned vLLM includes
         # vllm-project/vllm#75256 (WeightReloadValidator in the weight-update
@@ -490,6 +498,10 @@ class NPUWorker(GPUWorker):
     def finish_weight_update(self) -> None:
         super().finish_weight_update()
         self._refresh_after_weight_update()
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        require_private_weights(self._loaded_model(), "update_weights")
+        super().update_weights(update_info)
 
     def shutdown(self) -> None:
         from vllm_ascend.hisparse.urma_prefetch import has_active_resources
@@ -625,26 +637,34 @@ class NPUWorker(GPUWorker):
         if HAS_TRITON:
             import torch_npu._inductor  # noqa: F401
 
-        gc.collect()
+        # Skip startup objects in GC scans during weight loading and memory profiling.
+        freeze_gc_heap()
         torch.npu.empty_cache()
 
         if get_current_hardware_profile().supports(HardwareCapability.LOCAL_KV_COMM_RESOURCE):
             setup_ascend_local_comm_res(visible_device_index, self.vllm_config.kv_transfer_config)
 
-        # take current memory snapshot
+        # Wait for externally held weights before taking the snapshot, like
+        # upstream GPUWorker. Shared weights consume the utilization budget,
+        # but must not be allocated or charged again by this worker.
+        loader = get_model_loader(self.load_config)
+        query_external_memory = getattr(loader, "get_external_weight_memory", None)
+        charges = getattr(self, "_external_weight_charges", None)
+        if self.load_config.load_format == "ipc_cache" and charges is None:
+            # Platform validation already rejected ipc_cache on unsupported vLLM.
+            from vllm.preload.utils import ExternalWeightCharges
+
+            charges = ExternalWeightCharges()
+        with charges.track() if charges is not None else nullcontext():
+            external_weight_memory = query_external_memory(self.vllm_config) if query_external_memory is not None else 0
+        self._external_weight_charges = charges
+        self._preload_external_weight_memory = external_weight_memory
+        self._preload_daemon_process = getattr(loader, "preload_daemon_process", None)
         self.init_snapshot = MemorySnapshot(device=device)
-        self.requested_memory = self.init_snapshot.total_memory * self._get_gpu_memory_utilization()
-        if self.init_snapshot.free_memory < self.requested_memory:
-            GiB = lambda b: round(b / GiB_bytes, 2)
-            raise ValueError(
-                f"Free memory on device "
-                f"({GiB(self.init_snapshot.free_memory)}/"
-                f"{GiB(self.init_snapshot.total_memory)} GiB) on startup "
-                f"is less than desired GPU memory utilization "
-                f"({self._get_gpu_memory_utilization()}, "
-                f"{GiB(self.requested_memory)} GiB). Decrease GPU memory "
-                f"utilization or reduce GPU memory used by other processes."
-            )
+        if external_weight_memory:
+            self.requested_memory = request_memory(self.init_snapshot, self.cache_config, external_weight_memory)
+        else:
+            self.requested_memory = request_memory(self.init_snapshot, self.cache_config)
 
         if (
             self.parallel_config.data_parallel_size > 1
@@ -668,6 +688,7 @@ class NPUWorker(GPUWorker):
         set_random_seed(self.model_config.seed)
         # Initialize device properties used by triton kernels.
         init_device_properties_triton()
+        self._record_preload_init_overhead(device)
 
         return device
 
@@ -815,14 +836,47 @@ class NPUWorker(GPUWorker):
         ):
             self.model_runner.profile_run(randomize_inputs=randomize_inputs)
 
+        preload_disk_fallback = getattr(self, "_preload_disk_fallback", False)
+        # Upstream treats a fallen-back charge as free again when it updates
+        # the budget; the sanity check below allows for that release as well.
+        preload_release_allowance = 0
+        if preload_disk_fallback:
+            charges = getattr(self, "_external_weight_charges", None)
+            if charges is not None:
+                preload_release_allowance = charges.fallback_bytes
+
+            # Non-torch memory is measured device-wide, so a producer that
+            # exited during loading or profiling hides this worker's overhead.
+            # Add the released charge back, and never count less than the
+            # overhead already measured at device initialization.
+            preload_released = self._preload_producer_released()
+            if preload_released:
+                # A confirmed exit can also free daemon runtime buffers. Allow
+                # the observed non-torch drop only in the sanity check below.
+                preload_release_allowance = max(preload_release_allowance, -profile_result.non_torch_increase)
+
+            measured_non_torch = profile_result.non_torch_increase
+            profile_result.non_torch_increase = max(
+                measured_non_torch + preload_released,
+                getattr(self, "_preload_init_overhead", 0),
+            )
+            # total_consumed is the device-wide drop in free memory, i.e. the
+            # torch growth plus the measured non-torch growth. Apply the same
+            # correction so the non-KV total no longer absorbs the producer
+            # release or loses this worker's own overhead.
+            correction = profile_result.non_torch_increase - measured_non_torch
+            profile_result.total_consumed += correction
+            profile_result.non_kv_cache_memory += correction
+
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
         self.non_torch_memory = profile_result.non_torch_increase
 
         free_gpu_memory = profile_result.after_profile.free_memory
-        assert self.init_snapshot.free_memory > free_gpu_memory, (
+        init_free_memory = self.init_snapshot.free_memory + preload_release_allowance
+        assert init_free_memory > free_gpu_memory, (
             "Error in memory profiling. "
-            f"Initial free memory {GiB(self.init_snapshot.free_memory)} GiB, "
+            f"Initial free memory {GiB(init_free_memory)} GiB, "
             f"current free memory {GiB(free_gpu_memory)} GiB. "
             "This happens when other processes sharing the same container "
             "release GPU memory while vLLM is profiling during initialization. "
@@ -831,6 +885,11 @@ class NPUWorker(GPUWorker):
         )
         self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
         self.available_kv_cache_memory_bytes = self.requested_memory - self._profiled_non_kv_memory
+        if preload_disk_fallback:
+            # A live daemon may still hold the weights. Profile activations
+            # have been freed, so leave room for them on the next forward.
+            physical_limit = free_gpu_memory - profile_result.transient_peak_headroom
+            self.available_kv_cache_memory_bytes = min(self.available_kv_cache_memory_bytes, physical_limit)
         self.available_kv_cache_memory_bytes = self._reserve_hisparse_alignment_budget(
             self.available_kv_cache_memory_bytes,
         )
@@ -849,8 +908,11 @@ class NPUWorker(GPUWorker):
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
-            transfer = self.vllm_config.kv_transfer_config
-            if transfer is not None and transfer.has_connector("AscendStoreConnector"):
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import (
+                uses_hisparse_store_views,
+            )
+
+            if uses_hisparse_store_views(self.vllm_config.kv_transfer_config):
                 return max(0, available_memory - (DEVICE_BUFFER_ALIGNMENT - 1))
         return available_memory
 
@@ -876,14 +938,27 @@ class NPUWorker(GPUWorker):
         if get_ascend_config().msmonitor_use_daemon:
             dp.step()
 
-        if self._pp_transport is not None:
-            self._pp_transport.wait_sends()
+        if self._pp_send_work:
+            for handle in self._pp_send_work:
+                handle.wait()
+            self._pp_send_work = []
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
-            assert self._pp_transport is not None
-            intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            if enable_sp(self.vllm_config):
+                all_gather_group = None
+            else:
+                all_gather_group = get_tp_group()
+            tensor_dict, comm_handles, comm_postprocess = get_pp_group().irecv_tensor_dict(
+                all_gather_group=all_gather_group
+            )
+            assert tensor_dict is not None
+            intermediate_tensors = AsyncIntermediateTensors(
+                tensor_dict,
+                comm_handles=comm_handles,
+                comm_postprocess=comm_postprocess,
+            )
 
         if (profiler := self.profiler) is not None:  # type: ignore[has-type]
             profiler.step()
@@ -897,8 +972,14 @@ class NPUWorker(GPUWorker):
         assert isinstance(output, IntermediateTensors)
         parallel_config = self.vllm_config.parallel_config
         assert parallel_config.distributed_executor_backend != ("external_launcher") and not get_pp_group().is_last_rank
-        assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        if enable_sp(self.vllm_config):
+            all_gather_group = None
+        else:
+            all_gather_group = get_tp_group()
+        self._pp_send_work = get_pp_group().isend_tensor_dict(
+            output.tensors,
+            all_gather_group=all_gather_group,
+        )
 
         # Model Runner V2 has no kv_connector_output to propagate from
         # non-last PP ranks.
@@ -932,7 +1013,12 @@ class NPUWorker(GPUWorker):
         else:
             empty_cache_context = nullcontext()
 
-        with empty_cache_context, set_current_vllm_config(self.vllm_config):
+        charges = getattr(self, "_external_weight_charges", None)
+        with (
+            empty_cache_context,
+            set_current_vllm_config(self.vllm_config),
+            charges.track() if charges is not None else nullcontext(),
+        ):
             if self.vllm_config.model_config.enable_sleep_mode:
                 # Runtime state must survive a weights-only reload.
                 self.model_runner.load_model(
@@ -943,13 +1029,13 @@ class NPUWorker(GPUWorker):
                 with context:
                     self.model_runner.load_model()
 
-        # Model loading establishes the receive buffers and their sequence-parallel layout.
-        if self._pp_transport is None:
-            self._pp_transport = create_pp_transport(
-                self.vllm_config,
-                self.model_runner.intermediate_tensors,
-                self.model_runner.pp_handler,
-            )
+        external_weight_memory = getattr(self, "_preload_external_weight_memory", 0)
+        if external_weight_memory and charges is not None and charges.fallback_bytes:
+            self._preload_disk_fallback = True
+            # Keep init_snapshot as the profiling baseline, like upstream, so
+            # this worker's own non-torch overhead stays counted. A producer
+            # release is reconciled after profiling instead.
+            self.requested_memory = self._resolve_requested_memory()
 
         if shared_expert_tp_enable():
             from vllm_ascend.ops.fused_moe.fused_moe import AscendMoERunner
@@ -979,6 +1065,33 @@ class NPUWorker(GPUWorker):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+    def _record_preload_init_overhead(self, device: torch.device) -> None:
+        # A lower bound on this worker's own non-torch memory, such as HCCL
+        # buffers. A producer release in this window can only lower it.
+        self._preload_init_overhead = 0
+        if self._preload_external_weight_memory:
+            current = MemorySnapshot(device=device)
+            self._preload_init_overhead = max(0, current.non_torch_memory - self.init_snapshot.non_torch_memory)
+
+    def _preload_producer_released(self) -> int:
+        """Charge freed by a preload daemon confirmed to have exited.
+
+        Like upstream's budget update, the removed charge stands for the
+        released memory. A live or unobservable producer releases nothing.
+        """
+        producer = getattr(self, "_preload_daemon_process", None)
+        charges = getattr(self, "_external_weight_charges", None)
+        if producer is None or charges is None:
+            return 0
+        try:
+            if producer.is_running() and producer.status() != psutil.STATUS_ZOMBIE:
+                return 0
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            return 0
+        return charges.fallback_bytes
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Note: need to adapt for graph mode.
@@ -1219,7 +1332,8 @@ class NPUWorker(GPUWorker):
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
         set_random_seed(self.model_config.seed)
-        # Skip startup objects in cyclic collections during inference, as GPUWorker does.
+        # Collect cycles from startup before freezing the live objects for inference.
+        gc.unfreeze()
         freeze_gc_heap()
         return CompilationTimes(
             language_model=self.vllm_config.compilation_config.compilation_time,
@@ -1237,6 +1351,18 @@ class NPUWorker(GPUWorker):
         weight = torch.rand((2, 4), dtype=torch.float16).npu()
         c = torch.rand((4, 4), dtype=torch.float32).npu()
         torch_npu._npu_matmul_add_fp32(x, weight, c)
+
+    def _loaded_model(self) -> torch.nn.Module | None:
+        runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return None
+        if hasattr(runner, "model"):
+            return runner.model
+        return runner.get_model()
+
+    def reset_weights(self, *args, **kwargs) -> None:
+        require_private_weights(self._loaded_model(), "reset_weights")
+        super().reset_weights(*args, **kwargs)
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -1386,6 +1512,10 @@ class NPUWorker(GPUWorker):
 
         maybe_wrap_c8_v_scale_connector(self.model_runner, kv_cache_config, self.vllm_config.kv_transfer_config)
 
+    def _validate_profiler_config(self) -> None:
+        if self.profiler_config is not None and self.profiler_config.profiler not in (None, "torch"):
+            raise ValueError("Ascend supports only the torch NPU profiler.")
+
     def profile(
         self,
         is_start: bool = True,
@@ -1524,6 +1654,7 @@ class NPUWorker(GPUWorker):
         refresh_mxfp_v_scales(self._forward_context_layers(), kv_resident=not self._kv_cache_suspended)
 
     def reload_weights(self, *args, **kwargs) -> None:
+        require_private_weights(self._loaded_model(), "reload_weights")
         super().reload_weights(*args, **kwargs)
         self._refresh_after_weight_update()
 

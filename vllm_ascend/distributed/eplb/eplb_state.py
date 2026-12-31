@@ -35,6 +35,7 @@ from vllm.utils.network_utils import get_ip
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 from vllm_ascend import ascend_config
+from vllm_ascend.ascend_forward_context import current_loop_pass
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.placement import PlacementExporter
@@ -45,6 +46,7 @@ from vllm_ascend.distributed.eplb.tensor_ops import (
     count_allgather_tokens,
     make_allgather_mask,
 )
+from vllm_ascend.utils import vllm_version_is
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
 _EPLB_CLOSE_TIMEOUT_SECONDS = 300
@@ -132,6 +134,11 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
     ) -> None:
         """Record MRV2 load, constructing and gathering source eligibility when needed."""
         if not self.load_recording_enabled:
+            return
+        if current_loop_pass() == 0:
+            # Keep a loop model's first replay out of the load window.
+            # Return before the source-mask gather and accumulation so the skip
+            # removes the work, not just the recorded counts.
             return
         local_load = None
         if all_gather_mask is not None:
@@ -367,13 +374,16 @@ class AscendEplbState(_eplb_state.EplbState):
     def _tracks_load_sample_axis(self) -> bool:
         return self.uses_custom_load_stats or getattr(self, "_exporter", None) is not None
 
-    def add_model(self, model, model_config, model_name: str | None = None) -> None:
+    def add_model(self, model, model_config, model_name: str | None = None, is_draft: bool = False) -> None:
         """Build the EP-aware layout and initialize custom load statistics."""
         if self._hixl_session is not None:
             raise RuntimeError("Cannot add EPLB models after HIXL initialization")
         token = EXPERT_MAPPING_EP_SIZE.set(get_ep_group().world_size)
         try:
-            super().add_model(model, model_config, model_name=model_name)
+            if vllm_version_is("0.36.0"):
+                super().add_model(model, model_config, model_name=model_name)
+            else:
+                super().add_model(model, model_config, model_name=model_name, is_draft=is_draft)
         finally:
             EXPERT_MAPPING_EP_SIZE.reset(token)
         # Snapshot the placement for every profile, not just AllGather. The load

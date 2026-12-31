@@ -9,9 +9,9 @@ meta:
   date_updated: 2026-12-22
   # Single-node W8A8 TP16+EP has lab GSM8K evidence; PD W8A8 1P+2D is the
   # stronger AISBench path (CEval/GSM8K/PERF PASS, AIME PARTIAL). BF16 is not
-  # claimed. Keep supported rather than verified.
+  # claimed.
   hardware:
-    ascend_910c: supported
+    ascend_910c: verified
 
 strategy_hardware:
   single_node_tp:

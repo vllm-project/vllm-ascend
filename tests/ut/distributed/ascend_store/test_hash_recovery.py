@@ -199,7 +199,7 @@ def test_layerwise_tail_lookup_restores_shorter_exact_state(block_key):
     assert scheduler._lookup_external_hit_tokens(request, 0).hit_length == 0
 
 
-@pytest.mark.parametrize("state", ["cold", "warm", "shorter", "missing_rank", "local"])
+@pytest.mark.parametrize("state", ["cold", "warm", "shorter", "missing_rank", "local", "retained"])
 def test_layerwise_lookup_probes_only_needed_keys(state):
     scheduler = object.__new__(LayerwiseKVPoolScheduler)
     scheduler.enable_partial_hash_hits = True
@@ -216,6 +216,8 @@ def test_layerwise_lookup_probes_only_needed_keys(state):
     available = {(0, 32), (0, 44), (1, 40)}
     if state in ("warm", "missing_rank"):
         available.update([(0, 48), (0, 64), (0, 68), (1, 68)])
+    if state == "retained":
+        request.kv_transfer_params = {"do_remote_decode": True, "retained_window_start": 44}
     if state == "cold":
         available.clear()
     batches = []
@@ -236,7 +238,11 @@ def test_layerwise_lookup_probes_only_needed_keys(state):
     queried = [key for batch in batches for key in batch]
     assert len(queried) == len(set(queried))
     assert all(local < end <= 68 for _, end, _ in queried)
-    if state in ("cold", "warm"):
+    if state == "retained":
+        assert result.hit_length == 40
+        assert all(end <= 44 for _, end, _ in queried)
+        assert scheduler._lookup_external_hit_tokens(request, 44) is None
+    elif state in ("cold", "warm"):
         assert result.hit_length == (68 if state == "warm" else local)
         assert len(batches) == 1
         assert len(queried) == 16  # Eight candidates across two ranks.
@@ -632,12 +638,21 @@ def test_partial_lookup_reserves_all_mtp_lookahead_tokens(prompt_len, expected_h
     scheduler.cacheable_group_ids = scheduler.kv_cache_group_ids = [0, 1]
     scheduler.original_block_size = [16, 16]
     scheduler.cache_transfer_granularity = 16
+    scheduler._lookup_prefixes = None
     scheduler.client = Mock(closed=False, lookup=worker.lookup_scheduler)
     request = SimpleNamespace(request_id="replay", prompt_token_ids=list(range(prompt_len)), block_hashes=hashes)
 
     # The checkpoint at 28 can be reused once the prompt has both proof tokens.
     result = scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16)
     assert result is not None and result.hit_length == expected_hit
+
+    # Local lookup must recover the same length and tail keys without the client.
+    scheduler.client = None
+    scheduler.cache_coordinator = coord
+    scheduler.kv_role = kv_role
+    scheduler.store_scheduler = store
+    scheduler._lookup_prefixes = {g: [db._get_key_prefix(g)] for g in coord.cacheable_group_ids}
+    assert scheduler._lookup_external_hit_tokens(request, num_computed_tokens=16) == result
 
 
 class ByteStore:
