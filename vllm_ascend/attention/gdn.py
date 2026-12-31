@@ -616,31 +616,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             o: ``[1, T, Nv, Dv]`` and final_state: ``[N, Nv, Dv, Dk]``.
         """
         # TND layout: drop the leading batch dim (batch size is always 1 here).
-        q = l2norm_fwd(q.contiguous()).squeeze(0).contiguous()  # [T, Nk, Dk]
-        k = l2norm_fwd(k.contiguous()).squeeze(0).contiguous()  # [T, Nk, Dk]
-        v = v.squeeze(0).contiguous()  # [T, Nv, Dv]
-        g = g.squeeze(0).to(torch.float32).contiguous()  # [T, Nv]
-        beta = beta.squeeze(0).to(v.dtype).contiguous()  # [T, Nv]
-
-        # The fused op only supports a bfloat16 initial_state, while ssm_state may
-        # be float32 (the recurrent path keeps fp32 state). Cast to bf16 here.
-        initial_state = initial_state.to(torch.bfloat16).contiguous()
+        q = l2norm_fwd(q.contiguous())
+        k = l2norm_fwd(k.contiguous())
 
         # actual_seq_lengths is per-batch sequence length [N] (per the interface
         # doc), derived from the cumulative query_start_loc.
         actual_seq_lengths = torch.diff(cu_seqlens).to(torch.int32)
-
-        o, final_state = torch_npu.npu_chunk_gated_delta_rule(
-            q,
-            k,
-            v,
+        return DeviceOperator.cann_gdn_prefill(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
             beta=beta,
             initial_state=initial_state,
-            actual_seq_lengths=actual_seq_lengths,
             scale=scale,
-            g=g,
+            actual_seq_lengths=actual_seq_lengths,
         )
-        return o.unsqueeze(0), final_state
 
     def _split_ba_for_tp(self, ba: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if hasattr(self, "split_ba"):
@@ -1485,11 +1476,13 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 # Gather only the selected rows. Generic advanced indexing first
                 # materializes the complete cache when ssm_state has a padded
                 # batch stride under the hybrid KV-cache manager.
+                # Gather in the state dtype and cast once in the fused helper:
+                # the mixed-dtype Triton store is several hundred microseconds
+                # per layer on A2, while the fp32 gather plus cast is cheap.
                 initial_state = gather_ssm_states(
                     ssm_state,
                     prefill_state_indices,
                     prefill_has_initial_state,
-                    output_dtype=torch.bfloat16,
                 )
                 core_attn_out_non_spec, last_recurrent_state = (
                     AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(

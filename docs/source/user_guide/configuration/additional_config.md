@@ -592,8 +592,9 @@ Omitting `quant_dtype` selects MXFP8 on 950DT Products:
 
 Enable with `--additional-config '{"gdn_internal_prefill_checkpoints": true}'`.
 It is disabled by default. On supported A2/A3 paths, checkpoint prefill uses the
-fused FLA kernel when available and falls back to Triton otherwise. Other
-adaptor families keep the existing prefill fallback.
+CANN builtin `ChunkGatedDeltaRule` segmented path for Qwen4Exp/Qwen3.8 models
+when available; otherwise it uses the fused FLA kernel when available and falls
+back to Triton. Other adaptor families keep the existing prefill fallback.
 
 The option requires prefix caching in align mode, BF16 GDN layers with K=V=128,
 PCP=1 and no ubatching. For an eager non-pooled `MooncakeConnectorV2`

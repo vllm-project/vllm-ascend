@@ -1167,6 +1167,44 @@ class BaseDeviceAdaptor:
         return x
 
     @staticmethod
+    def cann_gdn_prefill(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        initial_state: torch.Tensor,
+        scale: float,
+        actual_seq_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the CANN builtin chunked GDN prefill on pre-normalized inputs.
+
+        q/k must already be L2-normalized because the builtin operator does not
+        normalize them. Inputs use sequence-major layout ``[1, T, H, D]`` and
+        the state is ``[N, Nv, Dv, Dk]``; returns ``[1, T, Nv, Dv]`` output and
+        the matching final state.
+        """
+        q = q.squeeze(0).contiguous()  # [T, Nk, Dk]
+        k = k.squeeze(0).contiguous()  # [T, Nk, Dk]
+        v = v.squeeze(0).contiguous()  # [T, Nv, Dv]
+        g = g.squeeze(0).to(torch.float32).contiguous()  # [T, Nv]
+        beta = beta.squeeze(0).to(v.dtype).contiguous()  # [T, Nv]
+        # The A2 CANN op accepts only bfloat16 initial/final state.
+        initial_state = initial_state.to(torch.bfloat16).contiguous()
+        actual_seq_lengths = actual_seq_lengths.to(torch.int32)
+        o, final_state = torch_npu.npu_chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            beta=beta,
+            initial_state=initial_state,
+            actual_seq_lengths=actual_seq_lengths,
+            scale=scale,
+            g=g,
+        )
+        return o.unsqueeze(0), final_state
+
+    @staticmethod
     def fla_gdn_prefill(
         q: torch.Tensor,
         k: torch.Tensor,

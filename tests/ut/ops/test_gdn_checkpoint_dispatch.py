@@ -9,6 +9,9 @@ import pytest
 import torch
 
 from vllm_ascend.attention import gdn
+from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+from vllm_ascend.device import device_op
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.ops import gdn_checkpoint
@@ -192,8 +195,40 @@ def test_initialize_gdn_checkpoints(monkeypatch, producer):
     gdn_checkpoint.initialize_gdn_checkpoints(layer)
 
     assert layer._ascend_internal_checkpoint_enabled
+    assert not getattr(layer, "_ascend_cann_gdn_prefill", False)
     assert layer._checkpoint_alignment == 64
     assert layer._checkpoint_exporter.state_len == 3
+
+
+def test_initialize_gdn_checkpoints_marks_qwen4_for_cann(monkeypatch):
+    config = SimpleNamespace(gdn_internal_prefill_checkpoints=True)
+    monkeypatch.setattr(gdn_checkpoint, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(
+        gdn_checkpoint, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A2)
+    )
+    layer = torch.nn.Module()
+    layer.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True, prefix_cache_retention_interval=0),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=1, decode_context_parallel_size=1, use_ubatching=False
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            hf_text_config=SimpleNamespace(model_type="qwen4_exp_text"),
+            architecture="Qwen4ExpForCausalLM",
+        ),
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=4096, async_scheduling=True, scheduler_cls=None),
+        kv_transfer_config=None,
+    )
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.conv_kernel_size = 4
+
+    gdn_checkpoint.initialize_gdn_checkpoints(layer)
+
+    assert layer._ascend_internal_checkpoint_enabled
+    assert layer._ascend_cann_gdn_prefill
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
@@ -347,3 +382,274 @@ def test_chunk_forward_only_returns_converted_intermediates_when_requested(monke
         assert result[4] is q
         torch.testing.assert_close(result[5], h)
         torch.testing.assert_close(result[6], v_new)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_copy_checkpoint_states_rounds_valid_rows(cache_dtype):
+    final = torch.tensor([1.00390625, 0.12345, 0.333], dtype=torch.float32).reshape(3, 1, 1, 1)
+    states = torch.full_like(final, -1.0)
+    checkpoint = SimpleNamespace(
+        checkpoint_offsets=torch.tensor([64, 0, 64], dtype=torch.int32),
+        valid_state_mask=torch.tensor([True, False, True]),
+    )
+    valid_offsets = gdn_checkpoint._copy_checkpoint_states(checkpoint, [64, 64, 64], final, states, cache_dtype)
+    if cache_dtype == torch.float32:
+        assert valid_offsets is None
+        expected = final
+    else:
+        assert valid_offsets == [64, 0, 64]
+        expected = final.clone()
+        expected[[0, 2]] = final[[0, 2]].to(cache_dtype).to(final.dtype)
+    torch.testing.assert_close(states, expected, rtol=0, atol=0)
+
+
+def test_segment_metadata_caches_host_descriptors():
+    first = gdn_checkpoint._segment_metadata((64, 5, 128))
+    assert gdn_checkpoint._segment_metadata((64, 5, 128)) is first
+    assert first.cu_seqlens_host == (0, 64, 69, 197)
+
+
+def test_copy_checkpoint_states_skips_exact_fp32_cache():
+    final = torch.tensor([1.00390625, 0.12345, 0.333], dtype=torch.bfloat16).reshape(3, 1, 1, 1)
+    states = torch.full(final.shape, -1.0)
+    assert gdn_checkpoint._copy_checkpoint_states(SimpleNamespace(), [64, 64, 64], final, states, torch.float32) is None
+    torch.testing.assert_close(states, final.float(), rtol=0, atol=0)
+
+
+def test_cann_prefill_bf16_final_with_fp32_cache_and_invalid_row(monkeypatch):
+    chunk = gdn_checkpoint._segment_metadata((73, 69))
+    tokens = torch.arange(142).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    initial = torch.zeros(2, 1, 1, 1, dtype=torch.float32)
+    states = torch.empty(2, 1, 1, 1, dtype=torch.float32)
+    checkpoint = SimpleNamespace(
+        offsets=[64, 64],
+        checkpoint_offsets=torch.tensor([64, 0], dtype=torch.int32),
+        state_indices=torch.tensor([5, -1], dtype=torch.int32),
+        valid_state_mask=torch.tensor([True, False]),
+    )
+    calls = []
+
+    monkeypatch.setattr(gdn_checkpoint, "l2norm_fwd", lambda x: x)
+
+    def fake_cann(q, k, v, g, beta, *, initial_state, scale, actual_seq_lengths):
+        calls.append((tuple(actual_seq_lengths.tolist()), initial_state.clone()))
+        return v.clone(), (initial_state.float() + 0.333).to(torch.bfloat16)
+
+    monkeypatch.setattr(gdn_checkpoint.DeviceOperator, "cann_gdn_prefill", staticmethod(fake_cann))
+    output, final = gdn_checkpoint._run_cann_prefill((tokens,) * 5, initial, chunk, checkpoint, states, torch.float32)
+
+    prefix_final = (initial + 0.333).to(torch.bfloat16)
+    assert len(calls) == 2
+    assert calls[0][0] == (64, 64)
+    assert calls[1][0] == (9, 5)
+    torch.testing.assert_close(states, prefix_final.float(), rtol=0, atol=0)
+    expected_final = (states + 0.333).to(torch.bfloat16)
+    assert final.dtype == torch.bfloat16
+    torch.testing.assert_close(output, tokens)
+    torch.testing.assert_close(final, expected_final)
+    assert not hasattr(checkpoint, "valid_offsets")
+
+
+@pytest.mark.parametrize("offsets", [None, [0, 0]])
+def test_cann_prefill_without_active_checkpoint_runs_single_batch(monkeypatch, offsets):
+    lengths = (7, 9)
+    chunk = gdn_checkpoint._segment_metadata(lengths)
+    tokens = torch.arange(16).reshape(1, 16, 1, 1).to(torch.bfloat16)
+    gate = torch.zeros(1, 16, 1, dtype=torch.float32)
+    beta = torch.zeros(1, 16, 1, dtype=torch.bfloat16)
+    inputs = (tokens, tokens, tokens, gate, beta)
+    initial = torch.zeros(2, 1, 1, 1)
+    checkpoint = (
+        None
+        if offsets is None
+        else SimpleNamespace(offsets=offsets, checkpoint_offsets=torch.zeros(2, dtype=torch.int32))
+    )
+    states = None if offsets is None else torch.full((2, 1, 1, 1), 5.0)
+    norm_calls, cann_calls = [], []
+
+    def fake_norm(x):
+        norm_calls.append(x)
+        return x
+
+    monkeypatch.setattr(gdn_checkpoint, "l2norm_fwd", fake_norm)
+
+    def fake_cann(q, k, v, g, beta, *, initial_state, scale, actual_seq_lengths):
+        cann_calls.append((actual_seq_lengths.tolist(), initial_state, q.shape))
+        return v.clone(), torch.zeros_like(initial_state)
+
+    monkeypatch.setattr(gdn_checkpoint.DeviceOperator, "cann_gdn_prefill", staticmethod(fake_cann))
+    output, final = gdn_checkpoint._run_cann_prefill(inputs, initial, chunk, checkpoint, states, torch.float32)
+
+    assert len(norm_calls) == 2
+    assert len(cann_calls) == 1
+    assert cann_calls[0][0] == [7, 9]
+    assert cann_calls[0][1] is initial
+    torch.testing.assert_close(output, tokens)
+    assert final.shape == initial.shape
+    if states is not None:
+        assert torch.equal(states, torch.full_like(states, 5.0))
+
+
+def test_cann_prefill_splits_checkpoint_and_preserves_row_order(monkeypatch):
+    lengths = (73, 5, 141)
+    total = sum(lengths)
+    chunk = gdn_checkpoint._segment_metadata(lengths)
+    tokens = torch.arange(total).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    gate = torch.zeros(1, total, 1, dtype=torch.float32)
+    beta = torch.zeros(1, total, 1, dtype=torch.bfloat16)
+    inputs = (tokens, tokens, tokens, gate, beta)
+    initial = torch.arange(3, dtype=torch.float32).reshape(3, 1, 1, 1)
+    states = torch.full((3, 1, 1, 1), -1.0)
+    offsets = [64, 0, 128]
+    checkpoint = SimpleNamespace(
+        offsets=offsets,
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32),
+        state_indices=torch.tensor([2, 3, 4], dtype=torch.int32),
+        valid_state_mask=torch.tensor([True, True, True]),
+    )
+    norm_calls, calls = [], []
+
+    def fake_norm(x):
+        norm_calls.append(x)
+        return x
+
+    monkeypatch.setattr(gdn_checkpoint, "l2norm_fwd", fake_norm)
+
+    def fake_cann(q, k, v, g, beta, *, initial_state, scale, actual_seq_lengths):
+        calls.append((tuple(actual_seq_lengths.tolist()), initial_state.clone()))
+        return v.clone(), (initial_state.float() + 0.333).to(torch.bfloat16)
+
+    monkeypatch.setattr(gdn_checkpoint.DeviceOperator, "cann_gdn_prefill", staticmethod(fake_cann))
+    output, final = gdn_checkpoint._run_cann_prefill(inputs, initial, chunk, checkpoint, states, torch.float32)
+
+    prefix_final = (initial + 0.333).to(torch.bfloat16)
+    assert len(norm_calls) == 2
+    assert len(calls) == 2
+    assert calls[0][0] == (64, 5, 128)
+    assert calls[1][0] == (9, 13)
+    torch.testing.assert_close(calls[0][1], initial)
+    torch.testing.assert_close(states, prefix_final.float(), rtol=0, atol=0)
+    torch.testing.assert_close(calls[1][1], states[[0, 2]].to(torch.float32), rtol=0, atol=0)
+    expected_final = prefix_final.clone()
+    expected_final[[0, 2]] = (states[[0, 2]] + 0.333).to(torch.bfloat16)
+    torch.testing.assert_close(output, tokens)
+    torch.testing.assert_close(final, expected_final)
+    assert not hasattr(checkpoint, "valid_offsets")
+
+
+def test_cann_prefill_keeps_unreserved_fp32_row_unsplit(monkeypatch):
+    chunk = gdn_checkpoint._segment_metadata((73, 69))
+    tokens = torch.arange(142).reshape(1, -1, 1, 1).to(torch.bfloat16)
+    initial = torch.zeros(2, 1, 1, 1, dtype=torch.bfloat16)
+    states = torch.empty(2, 1, 1, 1, dtype=torch.float32)
+    checkpoint = SimpleNamespace(
+        offsets=[64, 64],
+        checkpoint_offsets=torch.tensor([64, 0], dtype=torch.int32),
+        state_indices=torch.tensor([5, -1], dtype=torch.int32),
+        valid_state_mask=torch.tensor([True, False]),
+    )
+    calls = []
+
+    monkeypatch.setattr(gdn_checkpoint, "l2norm_fwd", lambda x: x)
+
+    def fake_cann(q, k, v, g, beta, *, initial_state, scale, actual_seq_lengths):
+        calls.append((tuple(actual_seq_lengths.tolist()), initial_state))
+        return v.clone(), initial_state.float() + 0.333
+
+    monkeypatch.setattr(gdn_checkpoint.DeviceOperator, "cann_gdn_prefill", staticmethod(fake_cann))
+    _, final = gdn_checkpoint._run_cann_prefill((tokens,) * 5, initial, chunk, checkpoint, states, torch.bfloat16)
+
+    assert len(calls) == 3
+    assert calls[0][0] == (64, 64)
+    assert calls[1][0] == (9,)
+    assert calls[1][1].dtype == torch.bfloat16
+    assert calls[1][1].shape[0] == 1
+    assert calls[2][0] == (5,)
+    assert calls[2][1].dtype == torch.float32
+    assert calls[2][1].shape[0] == 1
+    assert states[1].item() == pytest.approx(0.333)
+    assert final[1].item() == pytest.approx(0.666)
+    assert checkpoint.valid_offsets == [64, 0]
+
+
+def test_cann_gdn_prefill_operator_converts_layout_and_dtype(monkeypatch):
+    tokens, nk, nv, d = 7, 2, 4, 8
+    q = torch.randn(1, tokens, nk, d).to(torch.bfloat16)
+    k = torch.randn(1, tokens, nk, d).to(torch.bfloat16)
+    v = torch.randn(1, tokens, nv, d).to(torch.bfloat16)
+    g = torch.randn(1, tokens, nv).to(torch.bfloat16)
+    beta = torch.randn(1, tokens, nv)
+    initial = torch.randn(2, nv, d, d)
+    actual = torch.tensor([3, 4], dtype=torch.int64)
+    expected_out = torch.randn(tokens, nv, d).to(torch.bfloat16)
+    expected_final = torch.randn(2, nv, d, d).to(torch.bfloat16)
+
+    def fake_op(q_in, k_in, v_in, *, beta, initial_state, actual_seq_lengths, scale, g):
+        assert q_in.shape == (tokens, nk, d) and q_in.is_contiguous() and q_in.dtype == torch.bfloat16
+        assert k_in.shape == (tokens, nk, d) and k_in.is_contiguous() and k_in.dtype == torch.bfloat16
+        assert v_in.shape == (tokens, nv, d) and v_in.is_contiguous() and v_in.dtype == torch.bfloat16
+        assert g.shape == (tokens, nv) and g.is_contiguous() and g.dtype == torch.float32
+        assert beta.shape == (tokens, nv) and beta.is_contiguous() and beta.dtype == torch.bfloat16
+        assert initial_state.shape == (2, nv, d, d)
+        assert initial_state.dtype == torch.bfloat16 and initial_state.is_contiguous()
+        assert actual_seq_lengths.dtype == torch.int32
+        assert actual_seq_lengths.tolist() == [3, 4]
+        assert scale == d**-0.5
+        return expected_out, expected_final
+
+    monkeypatch.setattr(device_op.torch_npu, "npu_chunk_gated_delta_rule", fake_op, raising=False)
+    out, final = BaseDeviceAdaptor.cann_gdn_prefill(
+        q=q, k=k, v=v, g=g, beta=beta, initial_state=initial, scale=d**-0.5, actual_seq_lengths=actual
+    )
+    assert out.shape == (1, tokens, nv, d)
+    assert torch.equal(out.squeeze(0), expected_out)
+    assert final is expected_final
+
+
+@pytest.mark.parametrize(
+    "cann_flag,probe,fla_available,q_dtype,expected",
+    [
+        (True, True, True, torch.bfloat16, "cann"),
+        (True, False, True, torch.bfloat16, "fla"),
+        (True, False, False, torch.bfloat16, "triton"),
+        (False, True, True, torch.bfloat16, "fla"),
+        (False, True, False, torch.bfloat16, "triton"),
+        (True, True, True, torch.float16, "triton"),
+    ],
+)
+def test_gdn_checkpoint_backend_selection(monkeypatch, cann_flag, probe, fla_available, q_dtype, expected):
+    profile = get_hardware_profile(AscendDeviceType.A2)
+    monkeypatch.setattr(gdn_checkpoint, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(AscendGatedDeltaNetAttention, "_probe_fused_chunk", staticmethod(lambda: probe))
+    monkeypatch.setattr(gdn, "_get_fla_gdn_prefill_op", lambda: object() if fla_available else None)
+    calls = []
+    output = torch.zeros(1)
+    final = torch.zeros(1, 1)
+
+    def mark(name):
+        def backend(*args, **kwargs):
+            calls.append(name)
+            return output, final
+
+        return backend
+
+    monkeypatch.setattr(gdn_checkpoint, "_run_cann_prefill", mark("cann"))
+    monkeypatch.setattr(gdn_checkpoint, "_run_fla_prefill", mark("fla"))
+    monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", mark("triton"))
+    layer = SimpleNamespace(
+        _ascend_cann_gdn_prefill=cann_flag,
+        kv_cache=(torch.zeros(1), SimpleNamespace(dtype=torch.float32)),
+        _checkpoint_exporter=Mock(),
+    )
+    metadata = SimpleNamespace(
+        checkpoint=None,
+        prefill_query_start_loc=torch.zeros(2, dtype=torch.int32),
+        non_spec_prefill_metadata=SimpleNamespace(chunk=SimpleNamespace(cu_seqlens_host=(0, 16))),
+    )
+    q = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=q_dtype)
+    result_output, result_final = gdn_checkpoint.run_gdn_checkpoint_prefill(
+        layer, metadata, None, q, object(), object(), object(), object(), torch.zeros(1, 1, 1, 1)
+    )
+    assert calls == [expected]
+    assert result_output is output
+    torch.testing.assert_close(result_final, final.transpose(-1, -2) if expected == "triton" else final)
