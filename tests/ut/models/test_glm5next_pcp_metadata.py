@@ -24,6 +24,7 @@ from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 def _make_permutation_builder(builder_cls=recurrent_pcp.PCPRecurrentMetadataBuilderMixin):
     builder = builder_cls.__new__(builder_cls)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = True
     builder.pcp_rank = recurrent_pcp.get_pcp_group().rank_in_group
     builder.head_parallel_size = 2
     builder._init_pcp_buffers(8, torch.device("cpu"))
@@ -135,14 +136,44 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls, monke
     assert context.padded_gather_idx is None
 
 
+@pytest.mark.parametrize(
+    "sharded,dummy,phases,overrides,replicated",
+    [
+        pytest.param(False, False, [False, False], None, True, id="decode"),
+        pytest.param(False, False, [True, False], [True, False], True, id="prompt-tail-as-decode"),
+        pytest.param(False, False, [True, True], [True, False], False, id="partial-override"),
+        pytest.param(False, False, [True, False], None, False, id="mixed"),
+        pytest.param(False, False, [], None, False, id="empty"),
+        pytest.param(False, True, [True], None, True, id="replicated-dummy"),
+        pytest.param(True, True, [False], None, False, id="sharded-dummy"),
+        pytest.param(True, False, [False, False], None, False, id="sharded-decode"),
+    ],
+)
+def test_recurrent_pcp_replication_uses_effective_phases(monkeypatch, sharded, dummy, phases, overrides, replicated):
+    monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
+    builder = _make_permutation_builder()
+    builder._is_pcp_decode_sharded = sharded
+    context = replace(_make_permutation_context(2, len(phases)), has_unique_rows=False)
+    batch = context.global_batch
+    batch.is_dummy = dummy
+    batch.is_prefilling_np = phases
+    batch.prefill_runs_as_decode_np = overrides
+    metadata = builder._attach_pcp(SimpleNamespace(), context)
+    assert metadata.pcp_replicated is replicated
+    assert metadata.pcp_output_indices is None
+
+
 def test_replicated_decode_skips_permutation_until_prefill(monkeypatch):
     monkeypatch.setattr(recurrent_pcp, "get_pcp_group", lambda: SimpleNamespace(rank_in_group=0))
     builder = _make_permutation_builder()
-    context = replace(_make_permutation_context(2, 2), has_unique_rows=False, has_replicated_rows_only=True)
+    builder._is_pcp_decode_sharded = False
+    batch = SimpleNamespace(is_dummy=False, num_tokens=2, is_prefilling_np=[False, False])
+    context = replace(_make_permutation_context(2, 2), global_batch=batch, has_unique_rows=False)
     metadata = builder._attach_pcp(SimpleNamespace(), context)
     assert metadata.pcp_replicated
     assert metadata.pcp_output_indices is None
-    context = replace(context, has_unique_rows=True, has_replicated_rows_only=False)
+    batch.is_prefilling_np = [True, True]
+    context = replace(context, has_unique_rows=True)
     metadata = builder._attach_pcp(metadata, context)
     assert not metadata.pcp_replicated
     assert metadata.pcp_output_indices.tolist() == [0, 1, 0, 0]

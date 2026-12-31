@@ -70,6 +70,7 @@ def test_recoverssm_pcp_builder_allocates_buffers_without_mutating_runner_config
 def test_recoverssm_pcp_build_attaches_permutations_and_padding_masks():
     builder = object.__new__(AscendKimiKDARecoverSSMMetadataBuilder)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = True
     builder.pcp_rank = 0
     builder.head_parallel_size = 4
     builder._init_pcp_buffers(4, torch.device("cpu"))

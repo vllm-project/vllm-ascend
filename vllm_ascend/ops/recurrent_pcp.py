@@ -11,6 +11,7 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.ops.triton.recurrent_pcp import pcp_index_mask
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         parallel_config = vllm_config.parallel_config
         self.pcp_size = parallel_config.prefill_context_parallel_size
+        self._is_pcp_decode_sharded = parallel_config.pcp_shard_decode_requests
         self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
         self.head_parallel_size = self.pcp_size * parallel_config.tensor_parallel_size
         capacity = max(vllm_config.scheduler_config.max_num_batched_tokens, self.decode_cudagraph_max_bs)
@@ -107,7 +109,8 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
         scatter_tokens = (
             (global_tokens + self.head_parallel_size - 1) // self.head_parallel_size * self.head_parallel_size
         )
-        restore = context.hidden_restore_idx[: context.global_batch.num_tokens]
+        batch = context.global_batch
+        restore = context.hidden_restore_idx[: batch.num_tokens]
         if (
             global_tokens > self._pcp_restore_idx.numel()
             or scatter_tokens > self._pcp_scatter_idx.numel()
@@ -116,14 +119,19 @@ class PCPRecurrentMetadataBuilderMixin(_RecurrentMetadataBuilder):
             raise ValueError("Recurrent PCP token permutation exceeds the input capacity")
         metadata.pcp_context = context
         metadata.pcp_has_unique_rows = getattr(context, "has_unique_rows", False)
-        metadata.pcp_replicated = getattr(context, "has_replicated_rows_only", False)
+        # Unsharded dummies bypass partitioning. Real batches can run prompt tails as decode.
+        metadata.pcp_replicated = (
+            not self._is_pcp_decode_sharded
+            and not metadata.pcp_has_unique_rows
+            and (batch.is_dummy or (batch.num_tokens > 0 and not has_requests_to_run_as_prefill(batch)))
+        )
         metadata.pcp_restore_idx, metadata.pcp_restore_mask = stage_rows(
             self._pcp_restore_idx, self._pcp_restore_mask, restore, global_tokens
         )
         indices = context.local_token_indices
         if indices is None:
             # Capture dummies bypass partitioning. Reuse the preallocated logical range.
-            start = self.pcp_rank * local_tokens if context.global_batch.num_tokens > local_tokens else 0
+            start = self.pcp_rank * local_tokens if batch.num_tokens > local_tokens else 0
             indices = self._pcp_logical_idx[start : start + local_tokens]
         metadata.pcp_local_idx, metadata.pcp_local_mask = stage_rows(
             self._pcp_local_idx, self._pcp_local_mask, indices, local_tokens

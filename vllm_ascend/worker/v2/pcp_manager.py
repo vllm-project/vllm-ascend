@@ -83,8 +83,6 @@ class AscendPCPAttentionContext:
     segments_by_rank: list[list[PCPSegment]] | None = None
     # True when each scheduled token belongs to exactly one PCP rank.
     has_unique_rows: bool = False
-    # Every rank owns the entire batch in request order.
-    has_replicated_rows_only: bool = False
 
     # Shared across steps, with storage isolated from the local Group mapping.
     _kernel_block_table_groups: dict[int, tuple[AttentionGroup, torch.Tensor | None]] = field(
@@ -818,7 +816,6 @@ class AscendPCPManager(PCPManager):
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(
                 global_batch=input_batch,
-                has_replicated_rows_only=not self.shard_decode_requests,
                 local_request_state_indices=input_batch.idx_mapping,
                 local_num_tokens=num_tokens,
                 _kernel_block_table_groups=self._kernel_block_table_groups,
@@ -856,11 +853,6 @@ class AscendPCPManager(PCPManager):
             local_request_state_indices=local_batch.idx_mapping,
             segments_by_rank=self._segments_by_rank,
             has_unique_rows=self._num_assigned_tokens == global_batch.num_tokens,
-            has_replicated_rows_only=(
-                not self.shard_decode_requests
-                and global_batch.num_tokens > 0
-                and self._num_assigned_tokens == self.pcp_world_size * global_batch.num_tokens
-            ),
             local_num_tokens=local_batch.num_tokens_after_padding,
             _kernel_block_table_groups=self._kernel_block_table_groups,
             local_to_global_req_indices=local_to_global_req_indices,

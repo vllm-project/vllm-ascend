@@ -307,6 +307,7 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
     for pcp_rank, indices in enumerate(owners):
         builder = SimpleNamespace(
             pcp_size=2,
+            _is_pcp_decode_sharded=True,
             pcp_rank=pcp_rank,
             head_parallel_size=4,
             _pcp_restore_idx=torch.zeros(8, dtype=torch.long),
@@ -414,9 +415,10 @@ def test_qwen4_decoder_scatter_matches_pcp_and_tp_token_ownership(local_tokens, 
             assert [entry[0] for entry in communication.mock_calls] == expected_calls
 
 
-def _make_pcp_builder(pcp_rank=0):
+def _make_pcp_builder(pcp_rank=0, *, shard_decode=True):
     builder = recurrent_pcp.PCPRecurrentMetadataBuilderMixin.__new__(recurrent_pcp.PCPRecurrentMetadataBuilderMixin)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = shard_decode
     builder.pcp_rank = pcp_rank
     builder.head_parallel_size = builder.pcp_size
     builder._init_pcp_buffers(4, torch.device("cpu"))
@@ -454,14 +456,13 @@ def _make_pcp_packed_attention(pcp, *, pcp_rank=0, in_proj_qkvz=None, in_proj_ba
 def test_packed_replicated_decode_skips_gather_and_restore(mode, monkeypatch):
     pcp = SimpleNamespace(world_size=2, all_reduce=Mock(side_effect=lambda rows: rows * 2))
     attn = _make_pcp_packed_attention(pcp)
-    metadata = _make_pcp_builder()._attach_pcp(
+    metadata = _make_pcp_builder(shard_decode=False)._attach_pcp(
         SimpleNamespace(),
         SimpleNamespace(
             local_num_tokens=3,
-            global_batch=SimpleNamespace(num_tokens=2),
+            global_batch=SimpleNamespace(num_tokens=2, is_dummy=False, is_prefilling_np=[False, False]),
             hidden_restore_idx=torch.arange(2),
             local_token_indices=torch.arange(2),
-            has_replicated_rows_only=True,
         ),
     )
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
@@ -526,11 +527,11 @@ def test_pure_pcp_returns_local_rows_with_padding(pcp_rank, replicated, graph_mo
     monkeypatch.setattr(torch.ops.vllm, "pcp_reduce_scatter_or_select", recurrent_pcp.pcp_reduce_scatter_or_select)
 
     indices = owners[pcp_rank]
-    metadata = _make_pcp_builder(pcp_rank)._attach_pcp(
+    metadata = _make_pcp_builder(pcp_rank, shard_decode=False)._attach_pcp(
         SimpleNamespace(),
         SimpleNamespace(
             local_num_tokens=local_tokens,
-            global_batch=SimpleNamespace(num_tokens=5),
+            global_batch=SimpleNamespace(num_tokens=5, is_dummy=False, is_prefilling_np=[not replicated, True]),
             hidden_restore_idx=restore,
             local_token_indices=indices,
             has_unique_rows=not replicated,

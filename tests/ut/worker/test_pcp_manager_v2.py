@@ -218,7 +218,6 @@ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
         for manager, local in zip(managers, partitions, strict=True):
             context = manager.build_attention_context()
             assert context.has_unique_rows == unique
-            assert context.has_replicated_rows_only == (not unique and not any(prefilling))
             torch.testing.assert_close(gathered[context.hidden_restore_idx], batch.input_ids)
             torch.testing.assert_close(gathered[context.gathered_kv_write_mask].sort().values, batch.input_ids)
             if not local.num_tokens:
@@ -316,6 +315,7 @@ def test_kpool_decode_capture_permutations_are_refreshed_by_partition(rank, quer
     assert captured.padded_gather_idx is None
     builder = Glm5NextGDNHostMetadataBuilder.__new__(Glm5NextGDNHostMetadataBuilder)
     builder.pcp_size = builder.head_parallel_size = 2
+    builder._is_pcp_decode_sharded = True
     builder.pcp_rank = rank
     builder._init_pcp_buffers(32, torch.device("cpu"))
     indices = builder._attach_pcp(SimpleNamespace(), captured).pcp_output_indices

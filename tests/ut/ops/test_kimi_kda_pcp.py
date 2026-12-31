@@ -241,9 +241,10 @@ def test_pcp_kda_output_projection_does_not_enter_tp_only_fusion(monkeypatch):
     assert not layer._enable_o_proj_mm_reduce_scatter(SimpleNamespace(lora_config=None))
 
 
-def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder):
+def make_builder(pcp_rank, capacity=16, builder_cls=KimiKDAHostMetadataBuilder, *, shard_decode=True):
     builder = object.__new__(builder_cls)
     builder.pcp_size = 2
+    builder._is_pcp_decode_sharded = shard_decode
     builder.pcp_rank = pcp_rank
     builder.head_parallel_size = 4
     builder._init_pcp_buffers(capacity, torch.device("cpu"))
@@ -449,23 +450,33 @@ def test_explicit_projection_group_preserves_merged_checkpoint_shards(size):
         assert layer.tp_rank == rank and layer.tp_size == size
 
 
-@pytest.mark.parametrize("layout", ["unique", "replicated", "mixed"])
+@pytest.mark.parametrize(
+    "layout,phases,overrides",
+    [
+        ("unique", [True, True], None),
+        ("replicated", [False, False], None),
+        ("replicated", [True, False], [True, False]),
+        ("mixed", [False, True], None),
+        ("mixed", [True, True], [True, False]),
+    ],
+)
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
-def test_recurrent_ownership_routes_input_and_output(monkeypatch, layout, mode):
+def test_recurrent_ownership_routes_input_and_output(monkeypatch, layout, phases, overrides, mode):
     local = torch.tensor([[1.0], [2.0]])
     gathered = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
     replicated = layout == "replicated"
     unique = layout == "unique"
     restore = {"unique": [0, 2, 1, 3], "mixed": [0, 2, 1], "replicated": [0, 1]}[layout]
     ctx = SimpleNamespace(
-        global_batch=SimpleNamespace(num_tokens=len(restore)),
+        global_batch=SimpleNamespace(
+            num_tokens=len(restore), is_dummy=False, is_prefilling_np=phases, prefill_runs_as_decode_np=overrides
+        ),
         local_num_tokens=2,
         local_token_indices=torch.tensor([0, 1 if replicated else 2]),
         hidden_restore_idx=torch.tensor(restore),
         has_unique_rows=unique,
-        has_replicated_rows_only=replicated,
     )
-    metadata = make_builder(0)._attach_pcp(SimpleNamespace(), ctx)
+    metadata = make_builder(0, shard_decode=False)._attach_pcp(SimpleNamespace(), ctx)
     pcp = SimpleNamespace(
         world_size=2,
         all_gather=Mock(return_value=gathered),
