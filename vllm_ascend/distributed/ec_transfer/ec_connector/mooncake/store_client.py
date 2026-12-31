@@ -159,8 +159,7 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         pool = self._staging_pool.tensor
         if not self._bound or pool is None:
             raise EmbeddingStoreOperationError("Store staging pool is not bound")
-        if pool.device.type == "npu":
-            torch.npu.set_device(pool.device)
+        torch.npu.set_device(pool.device)
         width = _MOONCAKE_TENSOR_HEADER.size
         addresses, sizes = [], []
         for _, tensor in items:
@@ -201,8 +200,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
         self._check_healthy()
         if not self._bound:
             raise EmbeddingStoreOperationError("Store staging pool is not bound")
-        if device.type != "npu":
-            raise EmbeddingStoreOperationError("Ascend embedding target must be on an NPU")
         torch.npu.set_device(device)
         header_size = _MOONCAKE_TENSOR_HEADER.size
         sizes = [header_size + spec.nbytes for spec in expected.values()]
@@ -308,8 +305,6 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
     ) -> bytes:
         """Gather Store headers into one CPU buffer for validation."""
         headers = [buffer.narrow(0, 0, header_size) for buffer in buffers]
-        if buffers[0].device.type != "npu":
-            return torch.stack(headers).cpu().numpy().tobytes()
         with torch.npu.stream(self._get_copy_stream(device)):
             return torch.stack(headers).cpu().numpy().tobytes()
 
@@ -321,17 +316,11 @@ class AscendMooncakeEmbeddingStoreClient(MooncakeEmbeddingStoreClient):
     ) -> Any | None:
         """Enqueue cache copies without synchronizing the model stream.
 
-        CPU tensors occur only in mock tests and complete synchronously.  On
-        NPU, a private stream isolates Store copies from model work.  The model
+        A private NPU stream isolates Store copies from model work. The model
         stream waits on the recorded event device-side, while a completion
         worker retains the source lease until both the event and direct sends
         finish.
         """
-        if not loaded or next(iter(loaded.values())).device.type != "npu":
-            for key, target in loaded.items():
-                target.copy_(payloads[key], non_blocking=True)
-            return None
-
         copy_stream = self._get_copy_stream(device)
         compute_stream = torch.npu.current_stream(device)
         # Targets were allocated on this caller's stream. Cached blocks may

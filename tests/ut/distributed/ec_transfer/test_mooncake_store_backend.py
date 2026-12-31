@@ -5,6 +5,7 @@ import torch
 from vllm.distributed.ec_transfer.ec_connector.mooncake.store.store_client import EmbeddingStoreOperationError
 
 from tests.ut.distributed.ec_transfer.test_mooncake_store_client import _client
+from tests.ut.distributed.ec_transfer.test_mooncake_store_client import mock_npu_control_calls as mock_npu_control_calls
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_backend import AscendMooncakeEmbeddingStoreBackend
 
 

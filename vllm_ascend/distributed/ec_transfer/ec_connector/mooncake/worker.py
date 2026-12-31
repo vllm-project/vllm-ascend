@@ -324,7 +324,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         """Keep uncertain native users alive and wake blocked allocators."""
         self._producer_memory.poison()
         _PROCESS_LIFETIME_EC_OWNERS.append((self._transfer, (self._producer_memory, *owners)))
-        store = getattr(self, "_output_store", None)
+        store = self._output_store
         if store is not None:
             store.store_client._poison(owners)
 
@@ -337,7 +337,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         """Publish staged pool views through core PUT and measure only data-plane writes."""
         source_index = {push.spec.transfer_id: index for index, push in enumerate(pushes)}
         shared_index = {push.spec.mm_hash: index for index, push in enumerate(pushes)}
-        independent = getattr(self, "_use_store_independent_te", False)
+        independent = self._use_store_independent_te
         by_session: dict[
             str,
             list[tuple[torch.Tensor, int]],
@@ -367,7 +367,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
                 [tensor.nbytes for tensor, _ in items],
             )
 
-        store = getattr(self, "_output_store", None)
+        store = self._output_store
         try:
             if store is not None and staged.regions:
                 indices = [i for i, header in enumerate(staged.headers) if header is not None]
@@ -457,7 +457,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
         else:
             with store._pending_lock:
                 pending = set(store._deferred)
-        independent = getattr(self, "_use_store_independent_te", False)
+        independent = self._use_store_independent_te
 
         def source_id(push: ProducerPushRecord) -> str:
             return push.spec.transfer_id if independent else push.spec.mm_hash
@@ -517,7 +517,7 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
     ) -> None:
         """Send loaded or staged payloads while preserving Store and P2P ownership."""
         started_at = time.monotonic()
-        store = getattr(self, "_output_store", None)
+        store = self._output_store
         failure: Exception | None = None
         reads_settled = True
         collect_stats = self._collect_stats
@@ -569,8 +569,6 @@ class AscendECMooncakeWorker(ECMooncakeWorker):
 
     def _bind_push_source(self, tensor: torch.Tensor, mm_hash: str) -> None:
         """Bind an NPU source using an NPU readiness event."""
-        if tensor.device.type != "npu":
-            raise ValueError("Ascend ECMooncake source tensor must be on NPU")
         ready_event = torch.npu.Event()
         ready_event.record(torch.npu.current_stream(tensor.device))
         acquire_release = None

@@ -21,6 +21,15 @@ def pool_get():
     import ctypes
 
     client, pool, native = _client(512)
+
+    def copy_payloads(loaded, payloads, device):
+        for key, target in loaded.items():
+            target.copy_(payloads[key])
+
+    client._copy_loaded_payloads = copy_payloads
+    client._copy_metadata_to_cpu = (
+        lambda buffers, width, device: torch.stack([b[:width] for b in buffers]).numpy().tobytes()
+    )
     source = torch.arange(8, dtype=torch.float32).view(2, 4)
     spec = TensorSpec(tuple(source.shape), str(source.dtype), source.nbytes)
     blob = client_module._encode_mooncake_tensor_metadata(source) + source.numpy().tobytes()

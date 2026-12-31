@@ -90,7 +90,7 @@ class AscendConsumerMemoryPool(ConsumerMemoryPool):
     def _record_release_event(self) -> torch.Event | None:
         """Fence prior NPU stream work before a receive region can be reused."""
         pool = self.tensor
-        if pool is None or pool.device.type != "npu":
+        if pool is None:
             return None
         event = torch.npu.Event()
         event.record(torch.npu.current_stream(pool.device))
@@ -134,7 +134,7 @@ class AscendProducerMemoryPool(ProducerMemoryPool):
             self._allocator.prepare(device, self._transfer)
             if self.tensor is None:
                 raise RuntimeError("Could not initialize the fixed Ascend Mooncake pool")
-            if self.tensor.device.type == "npu" and self._pool_ready is None:
+            if self._pool_ready is None:
                 event = torch.npu.Event()
                 event.record(torch.npu.current_stream(self.tensor.device))
                 self._pool_ready = event

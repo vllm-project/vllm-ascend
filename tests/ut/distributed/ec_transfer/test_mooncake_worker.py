@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.ut.distributed.ec_transfer.test_mooncake_loading import pool_get as pool_get
+from tests.ut.distributed.ec_transfer.test_mooncake_store_client import mock_npu_control_calls as mock_npu_control_calls
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake import (
     worker as worker_module,
 )
@@ -49,6 +50,7 @@ def _make_lifecycle_worker() -> AscendECMooncakeWorker:
     worker._store_loader = None
     worker._get_p2p_executor = MagicMock()
     worker._output_store = None
+    worker._use_store_independent_te = False
     worker._producer_memory = MagicMock()
     worker._producer_memory.capacity = 1024
     worker._producer_memory._allocator.alignment = 256
@@ -108,7 +110,6 @@ def _make_capacity_worker(capacity):
     worker = _make_lifecycle_worker()
     client, pool, store = _client(capacity)
     worker._producer_memory = pool
-    worker._use_store_independent_te = False
     worker._validate_push_source = MagicMock()
     worker._notify_completions = MagicMock()
     worker._abandon_pushes = MagicMock()
