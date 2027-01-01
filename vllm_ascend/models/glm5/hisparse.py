@@ -9,6 +9,7 @@ from vllm.logger import logger
 
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl, AscendHiSparseMetadataBuilder
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.glm5 import env_enabled
 from vllm_ascend.models.glm5.qsfa import get_qsfa_kernel
 from vllm_ascend.models.glm5.sfa import Glm53MLAPrologMixin, Glm53SFABackend
 from vllm_ascend.models.glm54 import catlass
@@ -35,6 +36,15 @@ class Glm53HiSparseImpl(Glm53MLAPrologMixin, AscendHiSparseImpl):
             or self.topk != 2048
             or not get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
         ):
+            return
+        # Keep native overlap on leaders without requesting an extended
+        # plan. Followers consume fully resident rows after their swap event.
+        if (
+            self.index_group_index == 0
+            and self.ascend_hisparse_cache_handle is not None
+            and env_enabled("GLM53_FI_NATIVE_LEADER")
+        ):
+            logger.info_once("GLM-5.3 HiSparse native leader overlap, CATLASS followers.")
             return
         # Both GLMs use the same FP8 C8 row and TopK width. Request the
         # resolver's extended plan before the common workspace is allocated.
@@ -92,7 +102,14 @@ class Glm53HiSparseImpl(Glm53MLAPrologMixin, AscendHiSparseImpl):
             and (overlap_inputs is None or self.index_group_index != 0)
         ):
             result = catlass.try_qsfa(
-                self._qsfa_op, query, query_rope, packed_cache, physical_topk, indices_are_mapped, self.scale
+                self._qsfa_op,
+                query,
+                query_rope,
+                packed_cache,
+                physical_topk,
+                indices_are_mapped,
+                self.scale,
+                fuse_indices=True,
             )
             if result is not None:
                 logger.info_once("GLM-5.3 FlashInfer HiSparse paged QSFA executed.")

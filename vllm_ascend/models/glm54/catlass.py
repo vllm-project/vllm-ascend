@@ -238,7 +238,7 @@ class QSFAGather:
         return out.clone(memory_format=torch.contiguous_format)
 
 
-def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3fn):
+def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3fn, fuse_indices=False):
     if (
         cache.device != q.device
         or cache.dtype != dtype
@@ -259,17 +259,22 @@ def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3
     # TODO: Remove this translation when FlashInfer accepts physical row IDs.
     # Each Top-K column owns one virtual page. A negative *index* terminates
     # traversal, so use a negative *page* to skip holes and retain duplicates.
+    if fuse_indices and q.device.type == "npu" and slots.is_contiguous() and slots.shape[0] > 0:
+        from vllm_ascend.ops.triton.qsfa_page_indices import qsfa_page_indices
+
+        pages, indices = qsfa_page_indices(slots, _PAGE_SIZE)
+        return kv, pages, indices
     pages = slots // _PAGE_SIZE
     bases = torch.arange(0, GLM54_INDEX_TOPK * _PAGE_SIZE, _PAGE_SIZE, device=q.device, dtype=torch.int32)
     indices = bases + slots.remainder(_PAGE_SIZE)
     return kv, pages.contiguous(), indices.contiguous()
 
 
-def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale):
+def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale, *, fuse_indices=False):
     """Run only after residency resolution and refill have completed."""
     if not _supported_query(q, rope):
         return None
-    history = _history_pages(q, cache, slots, slots_are_mapped)
+    history = _history_pages(q, cache, slots, slots_are_mapped, fuse_indices=fuse_indices)
     if history is None:
         return None
     kv, pages, indices = history

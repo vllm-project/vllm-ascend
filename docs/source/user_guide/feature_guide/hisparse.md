@@ -303,6 +303,14 @@ and leave `GLM53_FI_FUSED_D` unset. When fused Decode is active, Copy-SFA
 owns the refill and attention instead. Check the worker logs for
 `Gather+QSFA executed` or `paged QSFA executed`.
 
+To keep native C8 overlap on eligible GLM-5.3 group leaders and run
+CATLASS paged QSFA on followers after their swap events, set
+`GLM53_FI_NATIVE_LEADER=1` on Decode workers and keep `GLM53_FI_FUSED_D=0`.
+The default for `GLM53_FI_NATIVE_LEADER` is `0`. This option only applies to
+Decode consumers using the FlashInfer MLA backend. It leaves Prefill,
+indexer selection, and fused Copy-SFA unchanged. Check for
+`native leader overlap, CATLASS followers` and `paged QSFA executed`.
+
 For GLM-5.3 with the FlashInfer MLA backend, Decode keeps native MLAPO by
 default. Set `GLM53_FI_D_MLA=1` to allow eligible Decode layers to use
 FlashInfer MLAProlog. For MX indexer pages, set `GLM53_FI_QLI_PROLOG=1`

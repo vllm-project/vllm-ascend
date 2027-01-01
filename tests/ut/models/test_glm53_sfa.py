@@ -98,9 +98,30 @@ def test_hisparse_preserves_native_lifecycle_and_mx_selector():
     assert metadata.topk_selector is None
 
 
+@pytest.mark.parametrize("consumer", [False, True])
+def test_native_leader_never_changes_prefill(monkeypatch, consumer):
+    monkeypatch.setenv("GLM53_FI_NATIVE_LEADER", "1")
+    monkeypatch.setattr(AscendHiSparseImpl, "__init__", lambda self: None)
+    load, paged = Mock(), Mock()
+    monkeypatch.setattr(hisparse.catlass, "load_op", load)
+    monkeypatch.setattr(hisparse, "get_qsfa_kernel", paged)
+    layer = Glm53HiSparseImpl.__new__(Glm53HiSparseImpl)
+    layer.vllm_config = SimpleNamespace(kernel_config=SimpleNamespace(sparse_indexer_topk_backend="auto"))
+    layer._fused_enabled, layer.enable_sparse_sfa_c8 = False, True
+    layer.is_kv_consumer, layer.is_kv_producer = consumer, True
+    layer.ascend_hisparse_cache_handle = Mock()
+    layer.__init__()
+    load.assert_not_called()
+    paged.assert_not_called()
+    layer.ascend_hisparse_cache_handle.enable_gather_plan.assert_not_called()
+    assert layer._qsfa_op is layer._qsfa_gather is None
+
+
+@pytest.mark.parametrize("native_leader", [True, False])
 @pytest.mark.parametrize("leader", [True, False])
 @pytest.mark.parametrize("backend,fused", [("auto", False), ("auto", True), ("flashinfer", False)])
-def test_hisparse_qsfa_preserves_copy_sfa_ownership(monkeypatch, backend, fused, leader):
+def test_hisparse_qsfa_preserves_copy_sfa_ownership(monkeypatch, backend, fused, leader, native_leader):
+    monkeypatch.setenv("GLM53_FI_NATIVE_LEADER", str(int(native_leader)))
     monkeypatch.setattr(AscendHiSparseImpl, "__init__", lambda self: None)
     monkeypatch.setattr(hisparse, "get_current_hardware_profile", Mock())
     load, paged = Mock(), Mock()
@@ -113,7 +134,7 @@ def test_hisparse_qsfa_preserves_copy_sfa_ownership(monkeypatch, backend, fused,
     layer.c8_cache_dtype, layer.num_heads, layer.topk = mx.FP8, 8, 2048
     layer.index_group_index, layer.ascend_hisparse_cache_handle = int(not leader), Mock()
     layer.__init__()
-    enabled = not fused
+    enabled = not fused and not (leader and native_leader)
     assert paged.called is enabled
     assert load.called is (enabled and leader)
     assert (layer._qsfa_op is not None) is enabled
