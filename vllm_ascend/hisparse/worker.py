@@ -17,6 +17,7 @@ from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager, uses_me
 
 class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     async_restore = False
+    _owner_mapping = None
     _restore_executor = None
 
     def initialize(
@@ -49,6 +50,13 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
             is_host_writer=is_host_writer,
             **host_leader_kwargs,
         )
+        # A private MTE pool exposes the owner's local DVA. URMA uses a
+        # separate arena and must not submit through the module-level API.
+        self._owner_mapping = None
+        if manager is not None and manager.is_host_writer and manager.shared_region is None:
+            registration = manager.source._hisparse_registration
+            if registration._urma_pool is None:
+                self._owner_mapping = registration
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
@@ -110,10 +118,13 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         super().shutdown()
 
     def _copy_pages(self, transfers):
-        mapping = None
+        background = self.async_restore
+        mapping = self._owner_mapping if background else None
         if self.shared_host_region is not None and not self.is_host_writer:
             mapping = self.shared_host_region.base_tensor._hisparse_registration
-        with self.backend.host_to_device_dma(mapping, background=self.async_restore):
+            # Preserve the existing single submission for shared followers.
+            background = False
+        with self.backend.host_to_device_dma(mapping, background=background):
             super()._restore_pages(transfers)
 
     def invalidate_blocks(self, block_ids, request_state_indices):

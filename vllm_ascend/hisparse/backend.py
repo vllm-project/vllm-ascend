@@ -213,6 +213,8 @@ class AscendHiSparseBackend(HiSparseBackend):
     _D2H_BATCH_LIMIT = 2047
     # Limit interference with concurrent decode on the background H2D path.
     _RESTORE_WINDOW = 32
+    # Short vector kernels let decode make progress between mapped copies.
+    _MAPPED_RESTORE_WINDOW = 256
 
     def __init__(self) -> None:
         self._failed_dma_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -376,7 +378,10 @@ class AscendHiSparseBackend(HiSparseBackend):
         direction = 0 if restoring else 1
         try:
             if mapping is not None:
-                self._restore_mapped_pages(src, dst, sizes, mapping)
+                if background:
+                    self._restore_owner_pages(src, dst, sizes, mapping)
+                else:
+                    self._restore_mapped_pages(src, dst, sizes, mapping)
                 return
             submit = torch.ops._C_ascend.swap_blocks_batch
             if count <= limit:
@@ -401,12 +406,31 @@ class AscendHiSparseBackend(HiSparseBackend):
             self._failed_dma_batches.append((src, dst, sizes))
             raise
 
+    def _restore_owner_pages(
+        self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
+    ) -> None:
+        if not src.numel():
+            return
+        # Validate the entire CPU batch before translating Host addresses.
+        if (
+            mapping.closed
+            or int(src.min()) < mapping.host_address
+            or int(sizes.min()) <= 0
+            or int(sizes.max()) > torch.iinfo(torch.int32).max
+            or int((src - mapping.host_address + sizes).max()) > mapping.nbytes
+        ):
+            raise ValueError("Invalid HiSparse restore range in mapped Host memory")
+        # Core records the completion event after all slices on this stream.
+        for start in range(0, src.numel(), self._MAPPED_RESTORE_WINDOW):
+            end = start + self._MAPPED_RESTORE_WINDOW
+            self._restore_mapped_pages(src[start:end], dst[start:end], sizes[start:end], mapping)
+
     def _restore_mapped_pages(
         self, src: torch.Tensor, dst: torch.Tensor, sizes: torch.Tensor, mapping: MappedHostTensor
     ) -> None:
         from memfabric_hybrid import offload
 
-        # Followers import a device mapping. Their CPU tensors only describe the owner's offsets.
+        # Translate the owner's Host addresses to this rank's device mapping.
         device = mapping.device
         mapped_src = src.to(device=device, non_blocking=True) + (mapping.device_ptr - mapping.host_address)
         device_dst = dst.to(device=device, non_blocking=True)
