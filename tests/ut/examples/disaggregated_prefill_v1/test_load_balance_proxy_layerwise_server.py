@@ -720,10 +720,12 @@ def _serve_mock_backend(port):
     async def complete(request: Request):
         body = await request.json()
         parent = request.headers["X-Request-Id"]
-        kv = body["kv_transfer_params"]
+        params_by_child = body["kv_transfer_params"]
+        children = params_by_child.get(proxy.BATCH_KV_TRANSFER_PARAMS)
+        kv = children[f"cmpl-{parent}-0"] if children is not None else params_by_child
         if kv.get("do_remote_decode"):
             calls[parent] += 1
-            params[parent] = kv
+            params[parent] = params_by_child
             if body["model"] == "fail-prefill":
                 return JSONResponse({"error": "prefill failed"}, status_code=503)
             await asyncio.sleep(0.05)
@@ -899,7 +901,7 @@ def test_recompute_text_budget_and_chat_replay(monkeypatch, stream, chat, max_to
         ({"frequency_penalty": 0, "presence_penalty": 0}, None),
         ({"prompt": [11, 12]}, "recompute_unsupported"),
         ({"prompt": [[11, 12]]}, "recompute_unsupported"),
-        ({"n": 2}, "recompute_unsupported"),
+        ({"n": 2}, "invalid_batch"),
         ({"prompt": ["hi", "bye"]}, "recompute_unsupported"),
     ],
 )
@@ -934,6 +936,9 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
         body = {"model": "m", "prompt": prompt, "max_tokens": 3, "stream": stream, **options}
         try:
             response = await proxy._handle_completions("/completions", _FakeResponse(body))
+            if error_code == "invalid_batch":
+                assert response.status_code == 400
+                return response.body
             result = b"".join([part async for part in response.body_iterator]) if stream else response.body
             assert response.status_code == (503 if error_code and not stream else 200)
             if error_code:
@@ -944,7 +949,10 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
                 await backend.client.aclose()
 
     result = asyncio.run(run())
-    if error_code:
+    if error_code == "invalid_batch":
+        assert not attempts
+        assert "n=1" in json.loads(result)["error"]["message"]
+    elif error_code:
         assert len(attempts) == 1
         payload = json.loads(result.split(b"\n\n")[0][6:]) if stream else json.loads(result)
         assert payload["error"]["code"] == error_code
@@ -952,7 +960,7 @@ def test_recompute_guards_before_replay(monkeypatch, stream, options, error_code
     else:
         assert len(attempts) == 2
         assert b'"error"' not in result
-    if stream:
+    if stream and error_code != "invalid_batch":
         assert result.endswith(DONE)
     assert not state.req_data_dict
     assert not state.metaserver_dispatch_tasks

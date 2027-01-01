@@ -24,6 +24,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_params import resolve_layerwise_params
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextReceiver,
 )
@@ -115,6 +116,11 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
                     self.use_layerwise,
                     kv_cache_config,
                 )
+
+    def on_new_request(self, request: "Request") -> None:
+        # vLLM checks may_load_async before asking D for a prefix match.
+        if self.is_consumer:
+            resolve_layerwise_params(request)
 
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         # vLLM main's scheduler uses this for skip_zeroing_group_ids: only

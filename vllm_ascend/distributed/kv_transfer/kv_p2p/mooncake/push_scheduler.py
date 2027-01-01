@@ -19,6 +19,10 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.core.single_type_kv_cache_manager import HiSparsePushWindowManager
+from vllm_ascend.distributed.kv_transfer.kv_p2p.layerwise_params import (
+    get_external_request_id,
+    resolve_layerwise_params,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
     GET_META_MSG,
     MooncakeBaseConnectorScheduler,
@@ -89,8 +93,9 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     self._metadata_thread = None
 
     def on_new_request(self, request: "Request") -> None:
+        # The base scheduler may truncate the producer prompt before cache lookup.
+        params = resolve_layerwise_params(request)
         super().on_new_request(request)
-        params = request.kv_transfer_params
         if not params or not params.get("do_remote_decode"):
             return
         start = params.get("retained_window_start")
@@ -230,7 +235,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 return
             assert self.metaserver_client is not None
             # The proxy matches external IDs; workers retain the full D ID.
-            external_request_id = request.request_id[:-9]
+            external_request_id = get_external_request_id(request.request_id)
             # D may replay the last prompt token. Align the published table's
             # endpoint with the KV range requested from P, excluding that token.
             remote_blocks = self._get_transfer_block_ids(
