@@ -54,6 +54,7 @@ def recovery(vllm_version_is):
         [
             "recover_acl_graphs",
             "_recover_v2_graphs",
+            "_capture_descriptors",
             "_recapture_model",
             "validate_graph_recovery",
             "_iter_speculator_graph_managers",
@@ -70,12 +71,16 @@ def recovery(vllm_version_is):
     ns["_renew_graph_pool"] = Mock(side_effect=lambda _: events.append("pool"))
     descs = [DESC(MODES.FULL, n, 1, 0, 1) for n in (8, 2)]
     graph = NS(
-        _capture_descs={MODES.FULL: descs},
         hidden_states=object(),
         aux_hidden_states=[object()],
         graphs={desc: object() for desc in descs},
         _graphs_captured=True,
     )
+
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {MODES.FULL: descs}
+    else:
+        graph.plan = NS(capture_descs={MODES.FULL: tuple(descs)})
 
     def release():
         events.append("release_graphs")
@@ -84,9 +89,8 @@ def recovery(vllm_version_is):
 
     def capture():
         events.append("capture")
-        graph.graphs = {
-            desc: object() for group in graph._capture_descs.values() for desc in group if desc.cg_mode == MODES.FULL
-        }
+        groups = graph._capture_descs if vllm_version_is("0.36.0") else graph.plan.capture_descs
+        graph.graphs = {desc: object() for group in groups.values() for desc in group if desc.cg_mode == MODES.FULL}
         graph._graphs_captured = True
 
     graph.release_graphs = Mock(side_effect=release)
@@ -128,7 +132,10 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode, vllm_ver
         return
     graph = runner.cudagraph_manager
     descriptors = [DESC(mode, n, 1, 0, 1) for n in (8, 2)]
-    graph._capture_descs = {mode: descriptors}
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {mode: descriptors}
+    else:
+        graph.plan = NS(capture_descs={mode: tuple(descriptors)})
     old_graphs = dict(graph.graphs)
     ns["recover_acl_graphs"](worker, "round")
     graph.release_graphs.assert_called_once_with()
@@ -140,7 +147,7 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode, vllm_ver
         assert (
             events.index("release_graphs") < events.index("reset_pool") < events.index("mc2") < events.index("capture")
         )
-    assert graph._capture_descs == {mode: descriptors}
+    assert ns["_capture_descriptors"](graph) == tuple(descriptors)
     assert all(obj is not old_graphs.get(key) for key, obj in graph.graphs.items())
     expected = [8, 2] if mode == MODES.FULL else []
     assert [call.args[0] for call in runner._dummy_run.call_args_list] == expected
@@ -377,10 +384,10 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
     old_pool = object()
     new_pool = object()
     desc = DESC(MODES.FULL, 4, 1, 0, 2)
+    key = desc if vllm_version_is("0.36.0") else (*desc, 3)
     draft_gm = NS(
-        _capture_descs={MODES.FULL: [desc]},
         _graphs_captured=failure != "never_captured",
-        graphs={},
+        graphs={} if failure == "never_captured" else {key: object()},
         pool=old_pool,
         hidden_states=object(),
         aux_hidden_states=[object()],
@@ -388,8 +395,10 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
     )
     if vllm_version_is("0.36.0"):
+        draft_gm._capture_descs = {MODES.FULL: [desc]}
         runner.speculator = NS(query_cudagraph_manager=draft_gm)
     else:
+        draft_gm.plan = None if failure == "never_captured" else NS(capture_descs={MODES.FULL: (desc,)})
         del draft_gm.pool
         runner.speculator = NS(cudagraph_manager=draft_gm)
     target_capture = runner.capture_model.side_effect
@@ -397,9 +406,12 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
     def capture():
         target_capture()
         draft_gm._graphs_captured = failure not in ("not_captured", "never_captured")
-        draft_gm.graphs = {} if failure in ("missing_graph", "never_captured") else {desc: object()}
+        draft_gm.graphs = {} if failure in ("missing_graph", "never_captured") else {key: object()}
         if failure == "changed_plan":
-            draft_gm._capture_descs = {}
+            if vllm_version_is("0.36.0"):
+                draft_gm._capture_descs = {}
+            else:
+                draft_gm.plan = NS(capture_descs={})
 
     runner.capture_model.side_effect = capture
 

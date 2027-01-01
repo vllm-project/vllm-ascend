@@ -51,15 +51,26 @@ def _recapture_model(runner) -> int:
             runner.profile_adaptive_verification = profile_override
 
 
+def _capture_descriptors(manager) -> tuple:
+    """Snapshot the existing plan without preparing a previously unused manager."""
+    if vllm_version_is("0.36.0"):
+        groups = manager._capture_descs
+    elif manager.plan is not None:
+        groups = manager.plan.capture_descs
+    else:
+        return ()
+    return tuple(desc for group in groups.values() for desc in group)
+
+
 def _recover_v2_graphs(worker, request_id: str) -> None:
     """Rebuild the original V2 capture plan, retaining replay checks for uniform decode plans."""
     runner = worker.model_runner
     graph_manager = runner.cudagraph_manager
     if graph_manager is None:
         raise RuntimeError("Retry graph recovery requires a V2 graph manager")
-    descriptors = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
+    descriptors = _capture_descriptors(graph_manager)
     draft_plans = [
-        (gm, [desc for descs in gm._capture_descs.values() for desc in descs], gm._graphs_captured)
+        (gm, _capture_descriptors(gm), gm._graphs_captured, frozenset(gm.graphs))
         for gm in _iter_speculator_graph_managers(runner)
     ]
     # _dummy_run cannot reproduce arbitrary descriptor shapes, LoRA counts
@@ -86,7 +97,7 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             graph_manager.hidden_states = None
             graph_manager.aux_hidden_states = []
             graph_manager.intermediate_tensors = None
-            for spec_gm, _, _ in draft_plans:
+            for spec_gm, _, _, _ in draft_plans:
                 if hasattr(spec_gm, "hidden_states"):
                     spec_gm.hidden_states = None
                 if hasattr(spec_gm, "aux_hidden_states"):
@@ -96,20 +107,24 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         try:
             _recapture_model(runner)
             torch.npu.synchronize()
-            rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
+            rebuilt = _capture_descriptors(graph_manager)
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
                 raise RuntimeError("Retry recovery did not rebuild the original V2 capture plan")
             full_descriptors = {desc for desc in descriptors if desc.cg_mode == CUDAGraphMode.FULL}
             if not full_descriptors.issubset(graph_manager.graphs):
                 raise RuntimeError("Retry recovery is missing recaptured V2 FULL graphs")
-            for spec_gm, plan, was_captured in draft_plans:
+            for spec_gm, plan, was_captured, recorded in draft_plans:
                 if not was_captured:
                     continue
-                rebuilt = [desc for descs in spec_gm._capture_descs.values() for desc in descs]
+                rebuilt = _capture_descriptors(spec_gm)
                 if rebuilt != plan or (plan and not spec_gm._graphs_captured):
                     raise RuntimeError("Retry recovery did not rebuild the original draft capture plan")
-                full_descriptors = {desc for desc in plan if desc.cg_mode == CUDAGraphMode.FULL}
-                if not full_descriptors.issubset(spec_gm.graphs):
+                # Dynamic drafts specialize FULL graph keys by draft width
+                # at capture time without modifying the plan on main.
+                expected = recorded
+                if vllm_version_is("0.36.0"):
+                    expected = frozenset(desc for desc in plan if desc.cg_mode == CUDAGraphMode.FULL)
+                if not expected.issubset(spec_gm.graphs):
                     raise RuntimeError("Retry recovery is missing recaptured draft FULL graphs")
             if verify_decode_replay:
                 graph_manager.recovery_replayed_graphs = set()
