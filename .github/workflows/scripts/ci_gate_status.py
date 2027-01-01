@@ -708,6 +708,9 @@ def write_status(
         payload,
         method="POST",
     )
+    # TODO: Remove this legacy Check Run drain (and drop `checks: write` back
+    # to `read` in bot_ci_gate_status.yaml) once the pre-switch `ci-gate` Check
+    # Runs have drained; the removed flow was their only creator.
     try:
         legacy = [
             cr
