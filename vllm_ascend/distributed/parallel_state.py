@@ -1,3 +1,5 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import torch
@@ -288,6 +290,36 @@ def get_gproj_tp_group() -> GroupCoordinator:
 
 def get_replicated_group() -> ReplicatedGroup:
     return _REPLICATED
+
+
+@contextmanager
+def single_tp_rank() -> Generator[None, None, None]:
+    """Reuse the rank-local group provided by single_pp_stage() for draft TP.
+
+    Delegates to upstream ``vllm.distributed.parallel_state.single_tp_rank``
+    when available; otherwise swaps ``vllm_parallel_state._TP`` to the active
+    rank-local PP group (world_size == 1) and restores it on exit.
+    """
+    upstream_single_tp_rank = getattr(vllm_parallel_state, "single_tp_rank", None)
+    if upstream_single_tp_rank is not None:
+        if vllm_parallel_state._TP is not None and vllm_parallel_state._TP.world_size == 1:
+            yield
+            return
+        with upstream_single_tp_rank():
+            yield
+        return
+
+    local_group = vllm_parallel_state.get_pp_group()
+    assert local_group.world_size == 1
+    target_tp = vllm_parallel_state._TP
+    if target_tp is local_group:
+        yield
+        return
+    vllm_parallel_state._TP = local_group
+    try:
+        yield
+    finally:
+        vllm_parallel_state._TP = target_tp
 
 
 def get_p_tp_group() -> GroupCoordinator:

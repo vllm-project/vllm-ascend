@@ -106,6 +106,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     init_sparse_kv_offload_manager,
     make_d2h_plan_launch_hook,
 )
+from vllm_ascend.distributed.parallel_state import single_tp_rank
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.hisparse.pcp import adapt_pcp_hisparse_connector
 from vllm_ascend.model_executor.offloader import create_offloader
@@ -150,7 +151,12 @@ from vllm_ascend.worker.v2.kvpp import KVPPRuntime
 from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPDecodeBalanceManager, AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
-from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode import (
+    can_reuse_speculator,
+    init_speculator,
+    is_replicated_draft,
+    validate_replicated_draft,
+)
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
@@ -218,6 +224,7 @@ class NPUModelRunner(GPUModelRunner):
         draft_config = vllm_config
         if self.ascend_config.tree_spec_config is not None:
             vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
+        validate_replicated_draft(getattr(draft_config, "speculative_config", None))
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -306,6 +313,7 @@ class NPUModelRunner(GPUModelRunner):
 
         # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
         self.spec_tree: AscendSpecTreeInputs | None = None
+        self._replicate_draft = is_replicated_draft(getattr(self, "speculative_config", None))
         self.speculator: Any
         if self.speculator is not None:
             # vLLM already constructed the speculator with this request state.
@@ -358,6 +366,17 @@ class NPUModelRunner(GPUModelRunner):
         ):
             return AscendPCPDecodeBalanceManager
         return AscendPCPManager
+
+    @contextmanager
+    def draft_context(self):
+        """Build and run the draft model in its own workspace lane, single PP
+        stage, and rank-local TP=1 group when replicating a standalone draft."""
+        with super().draft_context():
+            if getattr(self, "_replicate_draft", False):
+                with single_tp_rank():
+                    yield
+            else:
+                yield
 
     def load_lora_model(self, model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device) -> torch.nn.Module:
         from vllm_ascend.lora.utils import finalize_mla_lora, prepare_model_for_lora
