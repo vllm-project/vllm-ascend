@@ -12,6 +12,7 @@ from vllm_ascend.compilation import acl_graph
 from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 from vllm_ascend.device_allocator.sleep_mem_optimized import AclGraphSleepWakeupManager, HcclSleepWakeupManager
 from vllm_ascend.distributed.parallel_state import get_mc2_group
+from vllm_ascend.utils import vllm_version_is
 
 
 def validate_graph_recovery(worker, dead_dp_ranks) -> None:
@@ -56,10 +57,21 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
     graph_manager = runner.cudagraph_manager
     if graph_manager is None:
         raise RuntimeError("Retry graph recovery requires a V2 graph manager")
-    descriptors = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
+    if vllm_version_is("0.36.0"):
+        descriptor_map = graph_manager._capture_descs  # type: ignore[attr-defined]
+        draft_maps = [
+            (gm, gm._capture_descs, gm._graphs_captured)  # type: ignore[attr-defined]
+            for gm in _iter_speculator_graph_managers(runner)
+        ]
+    else:
+        descriptor_map = graph_manager.prepare_capture().capture_descs  # type: ignore[attr-defined]
+        draft_maps = [
+            (gm, gm.prepare_capture().capture_descs, gm._graphs_captured)  # type: ignore[attr-defined]
+            for gm in _iter_speculator_graph_managers(runner)
+        ]
+    descriptors = [desc for descs in descriptor_map.values() for desc in descs]
     draft_plans = [
-        (gm, [desc for descs in gm._capture_descs.values() for desc in descs], gm._graphs_captured)
-        for gm in _iter_speculator_graph_managers(runner)
+        (gm, [desc for descs in mapping.values() for desc in descs], captured) for gm, mapping, captured in draft_maps
     ]
     # _dummy_run cannot reproduce arbitrary descriptor shapes, LoRA counts
     # or microbatch layouts. Its limitations must not restrict recapture.
@@ -92,7 +104,11 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
         try:
             _recapture_model(runner)
             torch.npu.synchronize()
-            rebuilt = [desc for descs in graph_manager._capture_descs.values() for desc in descs]
+            if vllm_version_is("0.36.0"):
+                rebuilt_map = graph_manager._capture_descs  # type: ignore[attr-defined]
+            else:
+                rebuilt_map = graph_manager.prepare_capture().capture_descs  # type: ignore[attr-defined]
+            rebuilt = [desc for descs in rebuilt_map.values() for desc in descs]
             if rebuilt != descriptors or (descriptors and not graph_manager._graphs_captured):
                 raise RuntimeError("Retry recovery did not rebuild the original V2 capture plan")
             full_descriptors = {desc for desc in descriptors if desc.cg_mode == CUDAGraphMode.FULL}
@@ -101,7 +117,11 @@ def _recover_v2_graphs(worker, request_id: str) -> None:
             for spec_gm, plan, was_captured in draft_plans:
                 if not was_captured:
                     continue
-                rebuilt = [desc for descs in spec_gm._capture_descs.values() for desc in descs]
+                if vllm_version_is("0.36.0"):
+                    spec_map = spec_gm._capture_descs  # type: ignore[attr-defined]
+                else:
+                    spec_map = spec_gm.prepare_capture().capture_descs  # type: ignore[attr-defined]
+                rebuilt = [desc for descs in spec_map.values() for desc in descs]
                 if rebuilt != plan or (plan and not spec_gm._graphs_captured):
                     raise RuntimeError("Retry recovery did not rebuild the original draft capture plan")
                 full_descriptors = {desc for desc in plan if desc.cg_mode == CUDAGraphMode.FULL}
@@ -131,6 +151,9 @@ def _renew_graph_pool(runner) -> None:
     """Replace the retired graph pool for every owner without moving model or KV storage."""
     # The old pool handle is retired at use_count == 0 and cannot be reused.
     current_platform.reset_global_graph_pool()
+    if not vllm_version_is("0.36.0"):
+        # Main wrappers and graph managers resolve the global pool at capture.
+        return
     pool = current_platform.get_global_graph_pool()
     for wrapper in list(acl_graph._acl_graph_wrappers):
         wrapper.graph_pool = pool

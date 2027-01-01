@@ -747,6 +747,9 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     recorded_block_ids: set[int] = set()
     # vLLM #68860 renamed the write set on the verified vLLM main pin.
     offloading_scheduler._current_batch_write_candidate_block_ids = recorded_block_ids
+    # vLLM main gates the recording on write access and pending jobs.
+    offloading_scheduler.access_mode = SimpleNamespace(can_write=True)
+    offloading_scheduler._block_id_to_pending_jobs = {}
     sibling = SimpleNamespace(update_state_after_alloc=offloading_scheduler.update_state_after_alloc)
 
     chosen = _make_connector()
@@ -754,7 +757,7 @@ def test_update_state_after_alloc_tracks_offloading_blocks_when_sibling_chosen()
     connector._connectors = [chosen, sibling]
     connector._range_load = False
     connector._requests_to_connector = {"req-0": 0}
-    request = SimpleNamespace(request_id="req-0")
+    request = SimpleNamespace(request_id="req-0", num_computed_tokens=1, status=None)
     from vllm.v1.kv_offload.base import ReqContext
 
     status = SimpleNamespace(

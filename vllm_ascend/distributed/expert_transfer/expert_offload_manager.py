@@ -16,6 +16,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.utils import vllm_version_is
+
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
@@ -648,21 +650,32 @@ class ExpertOffloadManager:
             if not isinstance(dispatch_fn, partial) or dispatch_fn.func != self.dispatch_graph:
                 graph_manager.dispatch = partial(self.dispatch_graph, dispatch_fn)
         # Capture and dispatch must use the same padded descriptor capacity.
-        graph_manager._capture_descs = {
-            mode: [desc for desc in descs if self._supports_graph_descriptor(desc)]
-            for mode, descs in graph_manager._capture_descs.items()
-        }
-        graph_manager._candidates = {
-            key: [desc for desc in descs if self._supports_graph_descriptor(desc)]
-            for key, descs in graph_manager._candidates.items()
-        }
-        # Main also dispatches uniform decode through a request-indexed table.
-        # Capacity excludes a suffix; keep the surviving indices unchanged.
-        if hasattr(graph_manager, "_decode_descs"):
-            graph_manager._decode_descs = {
-                key: list(takewhile(self._supports_graph_descriptor, descs))
-                for key, descs in graph_manager._decode_descs.items()
+        if vllm_version_is("0.36.0"):
+            graph_manager._capture_descs = {
+                mode: [desc for desc in descs if self._supports_graph_descriptor(desc)]
+                for mode, descs in graph_manager._capture_descs.items()
             }
+            graph_manager._candidates = {
+                key: [desc for desc in descs if self._supports_graph_descriptor(desc)]
+                for key, descs in graph_manager._candidates.items()
+            }
+            # Main also dispatches uniform decode through a request-indexed table.
+            # Capacity excludes a suffix; keep the surviving indices unchanged.
+            if hasattr(graph_manager, "_decode_descs"):
+                graph_manager._decode_descs = {
+                    key: list(takewhile(self._supports_graph_descriptor, descs))
+                    for key, descs in graph_manager._decode_descs.items()
+                }
+        else:
+            plan = graph_manager.prepare_capture()
+            descriptors = [
+                desc for descs in plan.capture_descs.values() for desc in descs if self._supports_graph_descriptor(desc)
+            ]
+            graph_manager.plan = type(plan)(
+                [desc for desc in descriptors if desc.uniform_token_count is not None],
+                [desc for desc in descriptors if desc.uniform_token_count is None],
+                graph_manager.lora_capture_cases,
+            )
         if needs_capture():
             self.device = graph_manager.device
             self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)

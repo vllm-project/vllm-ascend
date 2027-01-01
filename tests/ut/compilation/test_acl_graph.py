@@ -31,6 +31,7 @@ from vllm_ascend.compilation.acl_graph import (
     ACLGraphWrapper,
 )
 from vllm_ascend.compilation.updatable_graph import ContextSource, GraphUpdateTask, SharedSource, UpdatableGraph
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestACLGraphWrapper(TestBase):
@@ -100,7 +101,8 @@ class TestACLGraphWrapper(TestBase):
 
                 self.assertEqual(wrapper.runnable, self.mock_runnable)
                 self.assertEqual(wrapper.vllm_config, self.mock_vllm_config)
-                self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
+                if vllm_version_is("0.36.0"):
+                    self.assertEqual(wrapper.graph_pool, self.mock_graph_pool)
                 self.assertEqual(wrapper.runtime_mode, CUDAGraphMode.FULL)
                 self.assertEqual(wrapper.is_debugging_mode, expected_debug)
                 self.assertIsInstance(wrapper.aclgraph_options, CUDAGraphOptions)

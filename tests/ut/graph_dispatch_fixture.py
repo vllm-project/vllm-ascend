@@ -12,6 +12,8 @@ from unittest.mock import patch
 import torch
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
+from vllm_ascend.utils import vllm_version_is
+
 
 class _ModelRunnerV2Dispatcher:
     def __init__(self, vllm_config):
@@ -37,6 +39,8 @@ class _ModelRunnerV2Dispatcher:
             )
         # dispatch() only selects initialized descriptors after this gate.
         # No graph is captured, installed in manager.graphs, or replayed here.
+        if not vllm_version_is("0.36.0"):
+            self.manager.prepare_capture()  # type: ignore[attr-defined]
         self.manager._graphs_captured = True
 
     def dispatch(self, num_tokens, uniform_decode=False):

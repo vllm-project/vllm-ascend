@@ -12,6 +12,7 @@ from vllm.platforms import current_platform
 if current_platform.device_type != "npu":
     pytest.skip("requires Ascend NPU", allow_module_level=True)
 
+from vllm_ascend.utils import vllm_version_is  # noqa: E402
 from vllm_ascend.worker.v2.spec_decode.suffix.speculator import AscendSuffixSpeculator  # noqa: E402
 
 DEVICE = torch.device("npu")
@@ -107,4 +108,8 @@ def _propose(spec, req_states, slots, num_sampled=None, num_rejected=None):
         None,
         None,
     )
-    return drafts.cpu().numpy(), spec.num_valid[:n].cpu().numpy()
+    if vllm_version_is("0.36.0"):
+        num_valid = spec.num_valid[:n]
+    else:
+        num_valid = spec.num_drafted_per_req[batch.idx_mapping]
+    return drafts.cpu().numpy(), num_valid.cpu().numpy()

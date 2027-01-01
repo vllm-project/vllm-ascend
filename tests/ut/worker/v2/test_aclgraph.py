@@ -18,6 +18,7 @@ from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.compilation import breakable_aclgraph
 from vllm_ascend.device.hardware_profile import MoECommPolicy
 from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import aclgraph_utils
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
     AutoRegressiveAclGraphManager,
@@ -39,6 +40,10 @@ def _parent_init(
     """Mock the parent graph manager initialization."""
     self._capture_descs = {}
     self.cudagraph_mode = cudagraph_mode
+    if not vllm_version_is("0.36.0"):
+        self.lora_capture_cases = lora_capture_cases or [0]
+        self.plan = cudagraph_utils.CudaGraphPlan([], [], self.lora_capture_cases)
+        self.prepare_capture = lambda: self.plan
 
 
 def _graph_config(pcp_size: int = 1) -> SimpleNamespace:
@@ -97,6 +102,11 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
     manager.ubatch_runner = None
     manager.graphs = {}
     manager.pool = None
+    if not vllm_version_is("0.36.0"):
+        manager.cudagraph_mode = CUDAGraphMode.FULL
+        manager.use_breakable_cg = False
+        manager.plan = cudagraph_utils.CudaGraphPlan([], [desc], [0])
+        manager.prepare_capture = lambda: manager.plan
     manager.vllm_config = MagicMock()
     manager.compilation_config = manager.vllm_config.compilation_config
     manager.max_num_reqs = 1
@@ -113,6 +123,7 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
         ) as prepare,
         patch.object(cudagraph_utils, "graph_capture"),
         patch.object(cudagraph_utils, "capture_pool"),
+        patch.object(cudagraph_utils.current_platform, "get_global_graph_pool", return_value=object()),
         patch.object(cudagraph_utils, "current_stream"),
         patch.object(cudagraph_utils, "get_offloader"),
         patch.object(cudagraph_utils, "is_global_first_rank", return_value=False),
@@ -133,33 +144,52 @@ def test_full_capture_static_kernel_warmup(static_kernel, npugraph_ex, expect_pr
 def _native_parent_init(self, config, device, mode, decode_query_lens, *, decode_request_sizes, **kwargs):
     query_len, max_num_reqs = next(iter(decode_query_lens.items()))
     """Build native dispatch tables without allocating device graphs."""
-    manager = SimpleNamespace(
-        compilation_config=SimpleNamespace(
-            prefill_cudagraph_capture_token_sizes=[4, 8, 12, 16],
-            decode_cudagraph_capture_request_sizes=[1, 2, 3, 4],
-            max_decode_cudagraph_capture_tokens=None,
-            max_cudagraph_capture_size=4096,
-        ),
-        cudagraph_mode=mode,
-        max_num_reqs=max_num_reqs,
-        decode_query_len=query_len,
-        decode_max_reqs={query_len: max_num_reqs},
-        decode_request_sizes=decode_request_sizes,
-        varlen_decode=False,
-        lora_capture_cases=[0],
-        vllm_config=SimpleNamespace(
-            uniform_decode_query_len=4,
-            model_config=SimpleNamespace(max_model_len=max_num_reqs),
-            cache_config=SimpleNamespace(use_kda_recoverssm=False),
-        ),
-        _capture_descs={},
-        _decode_descs={},
-        _candidates={},
-        _graphs_captured=True,
-        _maybe_ubatch_twin=lambda _: None,
-        _resolve_effective_loras=lambda count: count,
+    compilation_config = SimpleNamespace(
+        prefill_cudagraph_capture_token_sizes=[4, 8, 12, 16],
+        decode_cudagraph_capture_request_sizes=[1, 2, 3, 4],
+        max_decode_cudagraph_capture_tokens=None,
+        max_cudagraph_capture_size=4096,
     )
-    CudaGraphManager._init_candidates(manager)
+    vllm_config = SimpleNamespace(
+        uniform_decode_query_len=4,
+        model_config=SimpleNamespace(max_model_len=max_num_reqs),
+        cache_config=SimpleNamespace(use_kda_recoverssm=False),
+    )
+    if vllm_version_is("0.36.0"):
+        manager = SimpleNamespace(
+            compilation_config=compilation_config,
+            cudagraph_mode=mode,
+            max_num_reqs=max_num_reqs,
+            decode_query_len=query_len,
+            decode_max_reqs={query_len: max_num_reqs},
+            decode_request_sizes=decode_request_sizes,
+            varlen_decode=False,
+            lora_capture_cases=[0],
+            vllm_config=vllm_config,
+            _capture_descs={},
+            _decode_descs={},
+            _candidates={},
+            _graphs_captured=True,
+            _maybe_ubatch_twin=lambda _: None,
+            _resolve_effective_loras=lambda count: count,
+        )
+        CudaGraphManager._init_candidates(manager)
+        self.__dict__.update(vars(manager))
+        return
+    manager = object.__new__(CudaGraphManager)
+    manager.compilation_config = compilation_config
+    manager.cudagraph_mode = mode
+    manager.max_num_reqs = max_num_reqs
+    manager.decode_query_len = query_len
+    manager.decode_max_reqs = {query_len: max_num_reqs}
+    manager.decode_request_sizes = decode_request_sizes
+    manager.varlen_decode = False
+    manager.lora_capture_cases = [0]
+    manager.ubatch_runner = None
+    manager.plan = None
+    manager._graphs_captured = True
+    manager.vllm_config = vllm_config
+    CudaGraphManager.prepare_capture(manager)
     self.__dict__.update(vars(manager))
 
 
@@ -304,7 +334,11 @@ def test_a5_draft_full_graph_uses_descriptor_tokens(
                 decode_request_sizes=request_sizes,
             )
 
-    assert {desc.num_tokens for desc in manager._capture_descs.get(CUDAGraphMode.FULL, [])} == full_tokens
+    if vllm_version_is("0.36.0"):
+        captured = manager._capture_descs.get(CUDAGraphMode.FULL, [])  # type: ignore[attr-defined]
+    else:
+        captured = manager.plan.capture_descs.get(CUDAGraphMode.FULL, ())  # type: ignore[attr-defined]
+    assert {desc.num_tokens for desc in captured} == full_tokens
 
     for reqs in request_sizes:
         tokens = reqs * query_len

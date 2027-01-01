@@ -489,6 +489,7 @@ def test_dspark_full_proposal_reuses_built_metadata_for_replay(monkeypatch, back
     manager = dflash_graph.DFlashAclGraphManager.__new__(dflash_graph.DFlashAclGraphManager)
     manager.speculator = spec
     spec.query_cudagraph_manager = manager
+    spec.cudagraph_manager = manager
     replay = Mock()
     direct_replay = Mock()
     monkeypatch.setattr(upstream_dflash, "dispatch_cg_and_sync_dp", lambda *args, **kwargs: (desc, None))

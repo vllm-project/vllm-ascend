@@ -21,6 +21,7 @@ from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.models.deepseek_v41.dspark import DeepseekV41DSparkSWACache
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.aclgraph import DFlashAclGraphManager
 from vllm_ascend.worker.v2.spec_decode.dspark.speculator import AscendDSparkSpeculator
 
@@ -231,6 +232,7 @@ def test_v41_full_replay_builds_draft_metadata_once(monkeypatch, mixed):
     spec = manager.speculator = _speculator(
         attn_backends=backends,
         query_cudagraph_manager=manager,
+        cudagraph_manager=manager,
         input_buffers=SimpleNamespace(positions=torch.arange(32)),
         arange_np=np.arange(5, dtype=np.int32),
         use_dcp=False,
@@ -269,14 +271,17 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
 
     def init_manager(self, mode):
         modes.append(mode)
-        self.query_cudagraph_manager = SimpleNamespace()
+        manager = SimpleNamespace()
+        self.query_cudagraph_manager = manager
+        self.cudagraph_manager = manager
 
     monkeypatch.setattr(parent, "init_cudagraph_manager", init_manager)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
 
     assert modes == [CUDAGraphMode.NONE if enforce_eager else CUDAGraphMode.FULL_DECODE_ONLY]
-    assert speculator.query_cudagraph_manager.speculator is speculator
-    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+    manager = speculator.query_cudagraph_manager if vllm_version_is("0.36.0") else speculator.cudagraph_manager
+    assert manager.speculator is speculator
+    assert manager.update_stream is speculator.update_stream
 
 
 @pytest.mark.parametrize(

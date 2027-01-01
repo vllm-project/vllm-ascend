@@ -137,6 +137,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     spec._context_slot_mappings = [None]
     spec.parallel_drafting_token_id, spec.sample_from_anchor = 0, False
     spec.query_cudagraph_manager = None
+    spec.cudagraph_manager = None
     for name in ("context_positions", "sample_indices", "sample_pos", "sample_idx_mapping", "temperature", "seeds"):
         setattr(spec, name, None)
     monkeypatch.setattr(AscendDSparkSpeculator, "attn_vllm_config", property(lambda self: self.vllm_config))

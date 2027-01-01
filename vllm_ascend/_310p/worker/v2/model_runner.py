@@ -820,6 +820,8 @@ class NPUModelRunner310V2(NPUModelRunner):
             kv_cache_config=kv_cache_config,
             max_num_reqs=self.max_num_reqs,
         )
+        if not vllm_version_is("0.36.0") and getattr(self, "cudagraph_manager", None) is not None:
+            self.release_graphs()  # type: ignore[attr-defined]
         self.cudagraph_manager = ModelAclGraphManager310(
             self.vllm_config,
             self.device,

@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.sentinel import WorkerRecoveryResult
 
 
@@ -58,17 +59,21 @@ def recovery():
         set_current_vllm_config=lambda _: nullcontext(),
         get_dp_group=lambda: NS(dead_dp_ranks=set()),
         AclGraphSleepWakeupManager=sleep_manager,
+        vllm_version_is=vllm_version_is,
     )
     ns["_rebuild_mc2_after_recovery"] = Mock(side_effect=lambda *_: events.append("mc2"))
     ns["_renew_graph_pool"] = Mock(side_effect=lambda _: events.append("pool"))
     descs = [DESC(MODES.FULL, n, 1, 0, 1) for n in (8, 2)]
+    plan = NS(capture_descs={MODES.FULL: tuple(descs)})
     graph = NS(
         _capture_descs={MODES.FULL: descs},
+        plan=plan,
         hidden_states=object(),
         aux_hidden_states=[object()],
         graphs={desc: object() for desc in descs},
         _graphs_captured=True,
     )
+    graph.prepare_capture = lambda: graph.plan
 
     def release():
         events.append("release_graphs")
@@ -114,6 +119,8 @@ def test_recapture_rebuilds_original_plan_before_replay(recovery, mode):
     graph = runner.cudagraph_manager
     descriptors = [DESC(mode, n, 1, 0, 1) for n in (8, 2)]
     graph._capture_descs = {mode: descriptors}
+    if not vllm_version_is("0.36.0"):
+        graph.plan.capture_descs = {mode: tuple(descriptors)}
     old_graphs = dict(graph.graphs)
     ns["recover_acl_graphs"](worker, "round")
     graph.release_graphs.assert_called_once_with()
@@ -355,8 +362,10 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
     old_pool = object()
     new_pool = object()
     desc = DESC(MODES.FULL, 4, 1, 0, 2)
+    draft_plan = NS(capture_descs={MODES.FULL: (desc,)})
     draft_gm = NS(
         _capture_descs={MODES.FULL: [desc]},
+        plan=draft_plan,
         _graphs_captured=failure != "never_captured",
         graphs={},
         pool=old_pool,
@@ -365,6 +374,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         intermediate_tensors=object(),
         release_graphs=Mock(side_effect=lambda: events.append("release_draft_graphs")),
     )
+    draft_gm.prepare_capture = lambda: draft_gm.plan
     runner.speculator = NS(query_cudagraph_manager=draft_gm)
     target_capture = runner.capture_model.side_effect
 
@@ -374,6 +384,8 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         draft_gm.graphs = {} if failure in ("missing_graph", "never_captured") else {desc: object()}
         if failure == "changed_plan":
             draft_gm._capture_descs = {}
+            if not vllm_version_is("0.36.0"):
+                draft_gm.plan.capture_descs = {}
 
     runner.capture_model.side_effect = capture
 
@@ -387,6 +399,7 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         acl_graph=NS(_acl_graph_wrappers=[]),
         CudaGraphManager=NS,
         BreakableACLGraphWrapper=NS(_all_instances=[]),
+        vllm_version_is=vllm_version_is,
     )
     ns["_renew_graph_pool"] = pool_ns["_renew_graph_pool"]
 
@@ -404,8 +417,9 @@ def test_recapture_releases_and_renews_speculator_draft_graphs(recovery, failure
         < events.index("reset_pool")
         < events.index("capture")
     )
-    assert draft_gm.pool is new_pool
-    assert runner.cudagraph_manager.pool is new_pool
+    if vllm_version_is("0.36.0"):
+        assert draft_gm.pool is new_pool
+        assert runner.cudagraph_manager.pool is new_pool
     assert draft_gm.hidden_states is None
     assert draft_gm.aux_hidden_states == []
     assert draft_gm.intermediate_tensors is None

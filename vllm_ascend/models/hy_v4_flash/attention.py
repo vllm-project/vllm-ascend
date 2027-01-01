@@ -81,7 +81,7 @@ from vllm_ascend.quantization.methods.base import PreparedLinearInput as _Prepar
 from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
+from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch, vllm_version_is
 
 from .attention_backend import FlashAttentionBackend, FlashAttentionImpl, get_flash_attention_metadata
 from .attention_backend import FlashAttentionMetadata as FlashAttentionMetadata
@@ -1042,6 +1042,9 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             if config.sandwich_norm and (self.is_window_layer or not config.dsa_skip_attn_post_norm)
             else None
         )
+        if not vllm_version_is("0.36.0"):
+            # HYV4FlashDecoderLayer's deferred-reduction hook reads this on main.
+            self.defer_reduction = False
 
     def get_attn_backend(self):
         return FlashAttentionBackend
