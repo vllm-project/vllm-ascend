@@ -293,6 +293,7 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     runner.vocab_size = 16
     runner.max_model_len = 128
     runner.cache_config.kv_sharing_fast_prefill = False
+    runner.cudagraph_manager = None if is_profiling else MagicMock()
     # MagicMock makes aux_output_config.enabled truthy by default; disable it so
     # the test exercises the KV-connector path only (main-only branch).
     runner.vllm_config.aux_output_config.enabled = False
@@ -350,6 +351,10 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
 
     assert [id(tensor) for tensor in runner.kv_caches] == expected_runner_cache_ids
+    if not is_profiling and not vllm_version_is("0.36.0"):
+        runner.release_graphs.assert_called_once_with()
+    else:
+        runner.release_graphs.assert_not_called()
     collect_trackers.assert_not_called()
     assert "replayssm_block_copy_tensors" not in vars(runner)
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
