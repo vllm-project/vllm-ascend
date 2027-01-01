@@ -206,6 +206,12 @@ class AscendConfig:
             "VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK",
             ascend_envs.VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK,
         )
+        self.enable_prefill_aclgraph = self._get_config_value(
+            additional_config,
+            "enable_prefill_aclgraph",
+            "VLLM_ASCEND_ENABLE_PREFILL_ACLGRAPH",
+            ascend_envs.VLLM_ASCEND_ENABLE_PREFILL_ACLGRAPH,
+        )
 
         self.pd_tp_ratio = 1
         self.pd_head_ratio = 1

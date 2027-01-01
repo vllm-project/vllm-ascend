@@ -76,6 +76,25 @@ _CUSTOM_OP_REGISTERED = False
 MAX_CAPTURE_SIZES_FOR_950 = 4
 
 
+def extend_capture_sizes_for_prefill(capture_sizes: list[int], max_num_batched_tokens: int | None) -> list[int]:
+    """Append power-of-two prefill buckets above the largest decode size.
+
+    The decode capture sizes are kept untouched so decode steps still pick the
+    smallest sufficient graph, while prefill-sized batches can match an added
+    bucket instead of falling back to eager dispatch. Buckets are bounded by
+    ``max_num_batched_tokens`` so the capture cost stays within the configured
+    token budget.
+    """
+    if not capture_sizes or not max_num_batched_tokens:
+        return list(capture_sizes or [])
+    bucket = 1 << capture_sizes[-1].bit_length()  # smallest pow2 > largest
+    extended = list(capture_sizes)
+    while bucket <= max_num_batched_tokens:
+        extended.append(bucket)
+        bucket <<= 1
+    return extended
+
+
 def config_deprecated_logging():
     """Configure deprecated logging format, when used deprecated codes
     in vllm-ascend.
@@ -544,6 +563,24 @@ class NPUPlatform(Platform):
         # `apply_config_platform_defaults`, so this late pass should only honor
         # the current max / size inputs after the mode adjustments above.
         vllm_config._set_cudagraph_sizes()
+        if (
+            ascend_config.enable_prefill_aclgraph
+            and compilation_config.cudagraph_capture_sizes
+            and compilation_config.cudagraph_mode.requires_piecewise_compilation()
+        ):
+            extended_sizes = extend_capture_sizes_for_prefill(
+                compilation_config.cudagraph_capture_sizes,
+                getattr(vllm_config.scheduler_config, "max_num_batched_tokens", None),
+            )
+            if len(extended_sizes) > len(compilation_config.cudagraph_capture_sizes):
+                logger.info(
+                    "Extending cudagraph_capture_sizes with prefill buckets: %s -> %s",
+                    compilation_config.cudagraph_capture_sizes,
+                    extended_sizes,
+                )
+                compilation_config.cudagraph_capture_sizes = extended_sizes
+                compilation_config.max_cudagraph_capture_size = extended_sizes[-1]
+                compilation_config.post_init_cudagraph_sizes()
         # TODO delete graph size update here when compilation_config.pass_config.enable_sp
         # is supported by vllm-ascend.
         if (
