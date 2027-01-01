@@ -44,6 +44,45 @@ def _make_worker(*, enable_jit_warmup=True, speculative_config=None):
     return worker, registry
 
 
+@patch.object(kw, "HAS_TRITON", True)
+@pytest.mark.parametrize("fused,shared", [(True, False), (False, False), (True, True)])
+def test_qfa_warmup_only_registers_fused_producers(fused, shared):
+    from vllm_ascend.attention.attention_int8_gqa import AscendQFA3Int8Impl
+    from vllm_ascend.ops.triton.qfa_quant_cache import _QFA_QUANT_CACHE
+
+    worker, registry = _make_worker()
+    impl = object.__new__(AscendQFA3Int8Impl)
+    impl.num_heads = 16
+    impl._fused_quant_cache = fused
+    impl.kv_sharing_target_layer_name = "producer" if shared else None
+    kc = torch.empty_strided((1, 2, 8, 128, 32), (132128, 32768, 4096, 32, 1), dtype=torch.int8)
+    layer = SimpleNamespace(impl=impl, kv_cache=(kc, None, None))
+    worker.vllm_config.compilation_config.static_forward_context = {"a": layer, "b": layer}
+    registry.warmup = MagicMock()
+    kw.kernel_warmup(worker)
+    if fused and not shared:
+        expected = (worker.vllm_config.model_config.dtype, 16, 2, 256, 128, 132128)
+        assert registry._registrations[_QFA_QUANT_CACHE] == [(expected, {})]
+        registry.warmup.assert_called_once()
+    else:
+        assert _QFA_QUANT_CACHE not in registry._registrations
+
+
+@pytest.mark.parametrize("heads,kv_heads,count", [(8, 1, 6), (16, 2, 5)])
+def test_qfa_warmup_covers_runtime_tiles(heads, kv_heads, count):
+    from vllm_ascend.ops.triton import qfa_quant_cache as op
+
+    with (
+        patch.object(op, "get_vectorcore_num", return_value=48),
+        patch.object(op, "get_ub_size_bytes", return_value=192 * 1024),
+    ):
+        keys = op._QFA_QUANT_CACHE.get_warmup_keys(torch.bfloat16, heads, kv_heads, 256, 128, 66048 * kv_heads)
+        assert len(keys) == count
+        assert {(key.rows, key.kv_rows, key.full) for key in keys} == {
+            op._tiles(n, heads, kv_heads, 256, torch.bfloat16, 128, 48) for n in range(1, 1025)
+        }
+
+
 @patch.object(kw, "HAS_TRITON", False)
 def test_skips_without_triton():
     worker, registry = _make_worker()
