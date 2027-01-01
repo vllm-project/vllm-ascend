@@ -36,7 +36,7 @@ The caller owns allocation, ordering and verification budget assignment.
 Drafts and valid counts require exact equality against CPU references; confidence uses approximate comparison. Cases cover feature combinations, short histories, context limits and local/corpus selection.
 
 ```bash
-pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_suffix_finalize.py
+pytest -sv tests/e2e/pull_request/ops/singlecard_ops/triton/test_suffix_finalize.py
 ```
 
 ## Example

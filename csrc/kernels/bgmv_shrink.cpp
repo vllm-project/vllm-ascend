@@ -60,7 +60,7 @@ public:
 #if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
         // ReduceSum needs a temporary buffer that must not overlap its source.
         pipe_->InitBuffer(tmpBufferWork_, TILE_LENGTH * sizeof(float));
-        pipe_->InitBuffer(tmpBufferAcc_, 8 * sizeof(float));
+        pipe_->InitBuffer(tmpBufferAcc_, maxLoRARank_ * sizeof(float));
 #endif
 
         pipe_->InitBuffer(outQueueY_, 1, maxLoRARank_ * sizeof(Y_T));
@@ -83,6 +83,9 @@ public:
             }
             reqLoRAWeightOffset_ = reqLoRAIndex_ * singleLoRAWeightLen_;
 
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+            ProcessRows310P(idx);
+#else
             if (incremental_) {
                 ProcessImpl<true>(idx);
             } else {
@@ -90,11 +93,113 @@ public:
             }
 
             ScaleOutput();
+#endif
             CopyOut(idx);
         }
     }
 
 private:
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+    // DataCopy on 310P transfers complete 32-byte blocks only.
+    __aicore__ inline void LoadRow310P(AscendC::LocalTensor<X_T> dst, AscendC::GlobalTensor<X_T> src,
+                                       uint32_t count)
+    {
+        constexpr uint32_t elements = 32 / sizeof(X_T);
+        const uint32_t aligned = count / elements * elements;
+        if (aligned != 0) {
+            DataCopy(dst, src, aligned);
+        }
+        if (aligned != count) {
+            vllm_ascend::SetWaitFlag<AscendC::HardEvent::V_S>();
+            for (uint32_t i = aligned; i < count; ++i) {
+                dst.SetValue(i, src.GetValue(i));
+            }
+            vllm_ascend::SetWaitFlag<AscendC::HardEvent::S_V>();
+        }
+    }
+
+    __aicore__ inline void ProcessRows310P(int64_t idx)
+    {
+        auto out = outBufferY_.Get<float>();
+        auto tile = tmpBufferAcc_.Get<float>();
+        for (uint32_t col = 0, offset = 0; offset < inputHiddenDim_; ++col, offset += TILE_LENGTH) {
+            const uint32_t left = inputHiddenDim_ - offset;
+            const uint32_t width = left < TILE_LENGTH ? left : TILE_LENGTH;
+            ReduceTile310P(idx, col, width, col == 0 ? out : tile);
+            if (col != 0) {
+                Add(out, out, tile, maxLoRARank_);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+        }
+        auto result = outQueueY_.AllocTensor<Y_T>();
+        Muls(result, out, scale_, maxLoRARank_);
+        AscendC::PipeBarrier<PIPE_V>();
+        outQueueY_.EnQue<Y_T>(result);
+    }
+
+    __aicore__ inline void ReduceTile310P(int64_t idx, uint32_t col, uint32_t width,
+                                         AscendC::LocalTensor<float> out)
+    {
+        constexpr uint32_t lanes = 256 / sizeof(float);
+        constexpr uint32_t block = 32 / sizeof(float);
+        const uint32_t partials = width < lanes ? 1 : width / lanes;
+        const uint8_t stride = (partials + block - 1) / block;
+        const uint32_t pitch = stride * block;
+        // Only combine consecutive rows when their partial sums need no padding.
+        const uint32_t rows = width == inputHiddenDim_ && width * 2 <= TILE_LENGTH &&
+                              width == pitch * lanes && maxLoRARank_ % 2 == 0 ? 2 : 1;
+        const uint32_t count = rows * width;
+        auto x = tmpBufferX_.Get<float>();
+        auto w = tmpBufferW_.Get<float>();
+        auto sums = tmpBufferWork_.Get<float>();
+        CopyInX(idx, col, width);
+        auto xLocal = inQueueX_.DeQue<X_T>();
+        Cast(x, xLocal, AscendC::RoundMode::CAST_NONE, width);
+        AscendC::PipeBarrier<PIPE_V>();
+        inQueueX_.FreeTensor(xLocal);
+        if (rows == 2) {
+            Adds(x[width], x, 0.0f, width);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+
+        // Each row starts at a block boundary; the reduction mask excludes padding.
+        constexpr uint32_t maxPitch = (TILE_LENGTH / lanes + block - 1) / block * block;
+        constexpr uint32_t batch = TILE_LENGTH / maxPitch;
+        for (uint32_t first = 0; first < maxLoRARank_; first += batch) {
+            const uint32_t left = maxLoRARank_ - first;
+            const uint8_t repeats = left < batch ? left : batch;
+            for (uint32_t row = 0; row < repeats; row += rows) {
+                CopyInW(first + row, col, count);
+                auto weights = inQueueW_.DeQue<W_T>();
+                Cast(w, weights, AscendC::RoundMode::CAST_NONE, count);
+                AscendC::PipeBarrier<PIPE_V>();
+                inQueueW_.FreeTensor(weights);
+                Mul(w, x, w, count);
+                AscendC::PipeBarrier<PIPE_V>();
+                if (count < lanes) {
+                    AscendC::WholeReduceSum(sums[row * pitch], w, count, 1, 1, 1, 8);
+                } else {
+                    // Fold any incomplete repeat into the first vector without reading past the tile.
+                    if (count % lanes != 0) {
+                        Add(w, w, w[count / lanes * lanes], count % lanes);
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    AscendC::WholeReduceSum(sums[row * pitch], w, lanes, count / lanes, 1, 1, 8);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            if (partials > lanes) {
+                const AscendC::BinaryRepeatParams params = {1, 1, 1, stride, stride, stride};
+                AscendC::Add(sums, sums, sums[lanes], partials - lanes, repeats, params);
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+            const uint32_t mask = partials > lanes ? lanes : partials;
+            AscendC::WholeReduceSum(out[first], sums, mask, repeats, 1, 1, stride);
+            AscendC::PipeBarrier<PIPE_V>();
+        }
+    }
+#endif
+
     template <bool INCREMENTAL_MODE>
     __aicore__ inline void ProcessImpl(const int64_t idx)
     {
@@ -131,14 +236,22 @@ private:
     __aicore__ inline void CopyInX(const int64_t idx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        LoadRow310P(xLocal, xGm_[inputHiddenDim_ * idx + colIdx * TILE_LENGTH], numElements);
+#else
         DataCopy(xLocal, xGm_[inputHiddenDim_ * idx + colIdx * TILE_LENGTH], numElements);
+#endif
         inQueueX_.EnQue(xLocal);
     }
 
     __aicore__ inline void CopyInW(int32_t rowIdx, int32_t colIdx, int32_t numElements = TILE_LENGTH)
     {
         AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
+#if defined(__CCE_AICORE__) && (__CCE_AICORE__ == 200)
+        LoadRow310P(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+#else
         DataCopy(wLocal, wGm_[reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_ + colIdx * TILE_LENGTH], numElements);
+#endif
         inQueueW_.EnQue(wLocal);
     }
 

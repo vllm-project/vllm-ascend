@@ -64,10 +64,10 @@ def count_allgather_tokens(
     local_expert_start: int,
     local_expert_count: int,
 ) -> torch.Tensor:
-    """Count eligible routes owned locally without changing the GMM counts."""
-    local_ids = topk_ids.to(torch.int64) - local_expert_start
-    eligible = token_mask[:, None] & (local_ids >= 0) & (local_ids < local_expert_count)
-    indices = local_ids.clamp(0, local_expert_count - 1).reshape(-1)
-    counts = torch.zeros(local_expert_count, dtype=torch.int64, device=topk_ids.device)
-    counts.scatter_add_(0, indices, eligible.to(torch.int64).reshape(-1))
-    return counts
+    """Count eligible routes for local experts from signed physical IDs on NPU."""
+    routes = torch.where(token_mask[:, None], topk_ids, -1)
+    # histc includes its upper bound. Discard one extra unit-width bin so
+    # the next rank's first expert never contributes to the last local one.
+    bins = local_expert_count + 1
+    counts = torch.histc(routes, bins=bins, min=local_expert_start, max=local_expert_start + bins)
+    return counts[:-1].long()

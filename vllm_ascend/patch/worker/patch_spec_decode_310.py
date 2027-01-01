@@ -10,14 +10,12 @@ from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as ar_speculator
 
 from vllm_ascend._310p.worker.v2.spec_utils import (
-    prepare_decode_inputs_cpu,
     prepare_prefill_inputs_cpu,
     update_draft_inputs_cpu,
 )
 from vllm_ascend.worker.v2 import spec_decode as ascend_spec_decode
 
 ar_speculator.prepare_prefill_inputs = prepare_prefill_inputs_cpu
-ar_speculator.prepare_decode_inputs = prepare_decode_inputs_cpu
 ar_speculator.update_draft_inputs = update_draft_inputs_cpu
 # patch_eagle_speculator selects the 310P graph manager for both draft phases.
 

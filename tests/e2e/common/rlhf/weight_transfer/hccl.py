@@ -8,7 +8,8 @@ Draft coverage updates D1 and restores the initial D0 weights.
 """
 
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 
 import pytest
 import torch
@@ -29,6 +30,9 @@ from tests.e2e.common.rlhf.weight_transfer.draft import (
 )
 from tests.e2e.common.rlhf.weight_transfer.reference_check import (
     UPDATE_ROUNDS,
+    WORKER_EXTENSION_ARGS,
+    _worker_results,
+    assert_graph_execution_reused,
     generation_signature,
     reference_signature,
     weight_transfer_servers,
@@ -48,7 +52,16 @@ TRAINER_DEVICE_INDEX = INFERENCE_DEVICE_INDEX + 1
 GPU_MEMORY_UTILIZATION = 0.75
 
 
-def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bool, *, reload_mode: str):
+def run_hccl_weight_transfer_transaction(
+    case: WeightUpdateModelCase,
+    packed: bool,
+    *,
+    reload_mode: str,
+    use_load_plan: bool = False,
+    packed_buffer_size_bytes: int | None = None,
+    check_graph_reuse: bool = False,
+    snapshot_method: str | None = None,
+):
     if INFERENCE_DEVICE_INDEX < 0 or torch.npu.device_count() <= TRAINER_DEVICE_INDEX:
         pytest.skip("HCCL weight transfer e2e test requires at least 2 NPUs.")
 
@@ -60,6 +73,9 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         "VLLM_USE_V2_MODEL_RUNNER": "1",
         "ASCEND_RT_VISIBLE_DEVICES": server_visible_devices(INFERENCE_DEVICE_INDEX, INFERENCE_WORLD_SIZE),
     }
+
+    if use_load_plan or check_graph_reuse or snapshot_method is not None:
+        case = replace(case, extra_server_args=(*case.extra_server_args, *WORKER_EXTENSION_ARGS))
 
     seed_a = source.seed
     seeds = (seed_a,) * UPDATE_ROUNDS
@@ -96,30 +112,57 @@ def run_hccl_weight_transfer_transaction(case: WeightUpdateModelCase, packed: bo
         client = server.get_client()
 
         engine = create_hccl_trainer(
-            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT), source, packed
+            HTTPVLLMWeightSyncClient(base_url=server.url_root, timeout=UPDATE_TIMEOUT),
+            source,
+            packed,
+            use_load_plan=use_load_plan,
+            packed_buffer_size_bytes=packed_buffer_size_bytes,
         )
-        try:
+        with ExitStack() as cleanup:
+            cleanup.callback(engine.shutdown)
+            if check_graph_reuse:
+                # The server has warmed up and captured graphs. Dummy scales are
+                # uninitialized, so the first generation must follow update A.
+                previous = _worker_results(server, "start_graph_execution_capture", INFERENCE_WORLD_SIZE)
+                cleanup.callback(_worker_results, server, "finish_graph_execution_capture", INFERENCE_WORLD_SIZE)
+            if snapshot_method is not None:
+                initial_snapshot = _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE)
+
             for update_round, seed in enumerate(seeds, start=1):
                 source.seed = seed
                 print(f"[trainer] {case.id}: {reload_mode} update round={update_round} seed={seed}", flush=True)
                 post_control(server, "pause")
                 engine.send_weights()
                 post_control(server, "resume")
+                if use_load_plan:
+                    _worker_results(server, "check_weight_update_load_plan", INFERENCE_WORLD_SIZE)
                 signature = generation_signature(
                     client, case.model, prompts=case.prompts, image_prompt=case.image_prompt
                 )
                 assert signature == references[seed], (
                     f"{case.id}: {reload_mode} round {update_round} differs from cold loading seed {seed}"
                 )
-        finally:
-            engine.shutdown()
+                if check_graph_reuse:
+                    current = _worker_results(server, "snapshot_graph_execution", INFERENCE_WORLD_SIZE)
+                    assert_graph_execution_reused(
+                        previous, current, tensor_parallel_size=INFERENCE_WORLD_SIZE, roles=("target",)
+                    )
+                    previous = current
+                if snapshot_method is not None:
+                    assert _worker_results(server, snapshot_method, INFERENCE_WORLD_SIZE) == initial_snapshot, (
+                        f"{case.id}: {snapshot_method} changed at round {update_round}"
+                    )
 
 
-def create_hccl_trainer(client, source, packed: bool):
+def create_hccl_trainer(
+    client, source, packed: bool, *, use_load_plan: bool = False, packed_buffer_size_bytes: int | None = None
+):
     """Initialize HCCL for either a target or draft synchronization client."""
     from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
 
     register_engines_once()
+    if packed_buffer_size_bytes is None:
+        packed_buffer_size_bytes = packed_buffer_size_for(source)
     return WeightTransferTrainerFactory.trainer_init(
         HCCLTrainerInitInfo(
             rank=0,
@@ -127,7 +170,8 @@ def create_hccl_trainer(client, source, packed: bool):
             master_port=get_open_port(),
             world_size=INFERENCE_WORLD_SIZE + 1,
             packed=packed,
-            packed_buffer_size_bytes=packed_buffer_size_for(source),
+            use_load_plan=use_load_plan,
+            packed_buffer_size_bytes=packed_buffer_size_bytes,
         ),
         client=client,
         source=source,

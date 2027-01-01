@@ -10,6 +10,7 @@ from heapq import merge
 import numpy as np
 from vllm.logger import logger
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base import BatchResultShapeError
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import PoolObject, PoolRange, PoolRangeIndex
 
 
@@ -95,8 +96,8 @@ class MemcacheStoreLayoutIO:
     def batch_is_exist(self, keys: list[str]) -> list[int]:
         # Allocation alone is not a hit: only published objects are readable.
         values = self.backend.batch_is_readable(keys)
-        if len(values) != len(keys):
-            raise RuntimeError("MemCache returned an incomplete readability response")
+        if values is None or len(values) != len(keys) or any(type(value) is not bool for value in values):
+            raise BatchResultShapeError("MemCache returned an incomplete readability response")
         return [int(value) for value in values]
 
     def hold_keys(self, keys: Sequence[str], lease_ttl_ms: int) -> None:

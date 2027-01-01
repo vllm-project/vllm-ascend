@@ -59,6 +59,7 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.utils import maybe_model_redirect
 from vllm.utils.network_utils import get_open_port
 
+from tests.e2e.common import memcache_runtime
 from tests.e2e.common.multi_node.internal_dp.multi_node_config import DisaggregatedPrefillCfg, NodeInfo
 from tests.e2e.coverage_taxonomy import (
     validate_coverage_marker,
@@ -1601,6 +1602,35 @@ class ModelCache:
 
 
 model_cache = ModelCache()
+
+
+SPEC_DECODE_HCCL_TIMEOUT_S = "300"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_dockerenv_file():
+    """Create ``/.dockerenv`` in containers that were not started by Docker.
+
+    Without ``/.dockerenv``, the memcache KV pool workers deadlock during
+    initialization: a helper process forked during pool setup never exits, and
+    the worker waits for it forever. Containers created by containerd or
+    Kubernetes do not have this file. See also
+    https://github.com/vllm-project/vllm-ascend/issues/27342.
+    """
+    memcache_runtime.ensure_dockerenv_file()
+
+
+@pytest.fixture(autouse=True)
+def _spec_decode_hccl_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = request.node.get_closest_marker("spec_decode")
+    if marker is None:
+        return
+
+    # Bound collective waits after a peer fails, while respecting explicit CI settings.
+    if "HCCL_EXEC_TIMEOUT" not in os.environ:
+        monkeypatch.setenv("HCCL_EXEC_TIMEOUT", SPEC_DECODE_HCCL_TIMEOUT_S)
+    if (buffsize := marker.kwargs.get("hccl_buffsize")) is not None:
+        monkeypatch.setenv("HCCL_BUFFSIZE", str(buffsize))
 
 
 @pytest.fixture(scope="session", autouse=True)

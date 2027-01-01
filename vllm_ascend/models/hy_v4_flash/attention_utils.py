@@ -57,7 +57,9 @@ class HY4MLACacheMixin:
             wk, wv = self._kv_b_weights()
             wk = wk.contiguous()
             wv = wv.transpose(1, 2).contiguous()
-        q_latent = head_bmm(q_nope, wk)
+        # Quant MLA Prolog has already absorbed the key projection for SWA.
+        absorbed = getattr(self, "_hy4_quant_prolog", None) is not None and q_nope.shape[-1] == self.latent_dim
+        q_latent = q_nope if absorbed else head_bmm(q_nope, wk)
         return torch.cat((q_latent, q_pe), dim=-1), wv
 
     @staticmethod

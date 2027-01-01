@@ -21,11 +21,9 @@ from typing import Any
 import torch
 import torch_npu
 from vllm.logger import logger
+from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.utils import AttentionGroup, KVBlockZeroer
 
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
-)
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
 
@@ -108,7 +106,7 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
 
         for group in attn_groups_iter:
             spec = group.kv_cache_spec
-            if not isinstance(spec, FullAttentionSpec):
+            if not isinstance(spec, AttentionSpec):
                 continue
             if group.kv_cache_group_id >= len(kernel_block_sizes):
                 continue

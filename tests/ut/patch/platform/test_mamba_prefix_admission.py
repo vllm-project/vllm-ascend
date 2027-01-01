@@ -5,29 +5,87 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
+from vllm.v1.request import Request
 
+import vllm_ascend.patch.platform  # noqa: F401
 from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
     register_all_kvcache_specs,
 )
-from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
-from vllm_ascend.patch.platform import patch_mamba_manager
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import AscendHybridKVCacheCoordinator
-from vllm_ascend.patch.platform.patch_mamba_manager import AscendMambaManager
 from vllm_ascend.utils import vllm_version_is
 
 
-def upstream_reservation(manager, **kwargs):
-    return patch_mamba_manager._original_get_num_blocks_to_allocate(manager, **kwargs)
+def _num_free_blocks(manager: KVCacheManager) -> int:
+    if vllm_version_is("0.36.0"):
+        return manager.block_pool.get_num_free_blocks()
+    return manager.get_num_free_blocks()
+
+
+def _make_request(request_id: str, num_tokens: int, hash_block_size: int, seed: int = 1) -> Request:
+    num_hashes = num_tokens // hash_block_size
+    block_hashes = [f"{seed}:{i}".encode().ljust(32, b"\0") for i in range(num_hashes)]
+    return Request(
+        request_id=request_id,
+        prompt_token_ids=list(range(num_tokens)),
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        block_hashes=block_hashes,
+    )
+
+
+def _make_mamba_kv_manager(
+    num_blocks: int,
+    *,
+    block_size: int = 64,
+    enable_prefix_caching: bool = True,
+    num_speculative_blocks: int = 0,
+    hybrid_attn_block_size: int | None = None,
+) -> KVCacheManager:
+    groups = []
+    if hybrid_attn_block_size is not None:
+        attn_spec = AttentionSpec(
+            block_size=hybrid_attn_block_size,
+            num_kv_heads=1,
+            head_size=8,
+            dtype=torch.bfloat16,
+        )
+        groups.append(KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(attn_spec)}))
+    mamba_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+    )
+    groups.append(
+        KVCacheGroup.from_layers(
+            {
+                "mamba": MambaManager.layer_config(
+                    mamba_spec,
+                    enable_prefix_caching=enable_prefix_caching,
+                    num_speculative_blocks=num_speculative_blocks,
+                )
+            }
+        )
+    )
+    config = KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups)
+    hash_block_size = hybrid_attn_block_size if hybrid_attn_block_size is not None else block_size
+    return KVCacheManager(
+        kv_cache_config=config,
+        max_model_len=4096,
+        scheduler_block_size=block_size,
+        hash_block_size=hash_block_size,
+        enable_caching=enable_prefix_caching,
+    )
 
 
 def make_coordinator():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [
         FullAttentionSpec(block_size=b, num_kv_heads=1, head_size=8, dtype=torch.bfloat16) for b in (251904, 50688)
     ] + [
@@ -49,6 +107,11 @@ def make_coordinator():
         scheduler_block_size=8312832,
         max_in_flight_tokens=4096,
     )
+
+
+def test_mamba_manager_uses_native_upstream_allocator():
+    """Verify patch_mamba_manager is retired and upstream MambaManager runs unpatched."""
+    assert MambaManager.get_num_blocks_to_allocate.__module__ == "vllm.v1.core.single_type_kv_cache_manager"
 
 
 def test_partial_boundary_decode_fits_available_blocks():
@@ -79,49 +142,154 @@ def test_partial_boundary_decode_fits_available_blocks():
     assert coordinator.block_pool.get_num_free_blocks() >= 0
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
 @pytest.mark.parametrize(
-    "local,total,main,extra",
-    [(768, 768, 769, 0), (1536, 1536, 1537, 0), (0, 768, 769, 1), (768, 1024, 1025, 1), (768, 1024, 1024, 0)],
+    "ext_tokens,new_tokens,spec_blocks,expected_blocks",
+    [
+        (64, 32, 0, 2),
+        (64, 1, 0, 2),
+        (60, 1, 0, 1),
+        (64, 0, 0, 1),
+        (64, 32, 2, 4),
+        (64, 0, 2, 3),
+    ],
 )
-def test_external_state_reservation_uses_exact_local_token_count(local, total, main, extra):
-    coordinator = make_coordinator()
-    manager = coordinator.single_type_managers[2]
-    assert isinstance(manager, MambaManager)
-    assert manager.get_num_blocks_to_allocate.__func__ is AscendMambaManager.get_num_blocks_to_allocate
-    manager.allocate_new_blocks("request", local or 1, local or 1)
-    kwargs = dict(
-        request_id="request",
-        num_tokens=main,
-        new_computed_blocks=(),
-        total_computed_tokens=total,
-        num_local_computed_tokens=local,
-        num_tokens_main_model=main,
+@pytest.mark.parametrize("free_delta", [-1, 0, 1])
+def test_mamba_external_load_first_admission_boundaries(
+    prefix_caching: bool,
+    ext_tokens: int,
+    new_tokens: int,
+    spec_blocks: int,
+    expected_blocks: int,
+    free_delta: int,
+):
+    """Verify exact/-1/+1 free-block boundaries across prefix-caching and sync/async loads."""
+    # Reserve 1 block for the pool's null block.
+    num_blocks = 1 + expected_blocks + free_delta
+    manager = _make_mamba_kv_manager(
+        num_blocks=num_blocks,
+        block_size=64,
+        enable_prefix_caching=prefix_caching,
+        num_speculative_blocks=spec_blocks,
     )
-    base = upstream_reservation(manager, **kwargs)
-    assert manager.get_num_blocks_to_allocate(**kwargs) == base + extra
+    request = _make_request("req", max(ext_tokens + new_tokens, 65), hash_block_size=64)
+    result = manager.allocate_slots(
+        request,
+        num_new_tokens=new_tokens,
+        num_external_computed_tokens=ext_tokens,
+        delay_cache_blocks=(new_tokens == 0),
+    )
+    if free_delta < 0:
+        assert result is None
+        assert _num_free_blocks(manager) == expected_blocks - 1
+    else:
+        assert result is not None
+        assert _num_free_blocks(manager) == free_delta
 
 
-def test_external_extension_of_partial_local_hit_counts_state_once():
-    manager = make_coordinator().single_type_managers[2]
-    manager.allocate_new_blocks("seed", 768, 768)
-    kwargs = dict(
-        request_id="new",
-        num_tokens=1025,
-        new_computed_blocks=manager.req_to_blocks["seed"],
-        total_computed_tokens=1024,
-        num_local_computed_tokens=768,
-        num_tokens_main_model=1025,
+@pytest.mark.parametrize("prefix_caching", [False, True])
+@pytest.mark.parametrize("spec_blocks", [0, 2])
+@pytest.mark.parametrize("free_delta", [-1, 0, 1])
+def test_mamba_existing_blocks_after_async_external_load_boundaries(
+    prefix_caching: bool,
+    spec_blocks: int,
+    free_delta: int,
+):
+    """Verify follow-up step with existing blocks after an async external load."""
+    step1_blocks = 1 + spec_blocks
+    step2_blocks = 1
+    num_blocks = 1 + step1_blocks + step2_blocks + free_delta
+    manager = _make_mamba_kv_manager(
+        num_blocks=num_blocks,
+        block_size=64,
+        enable_prefix_caching=prefix_caching,
+        num_speculative_blocks=spec_blocks,
     )
-    if not vllm_version_is("0.35.0"):
-        kwargs.update(num_prompt_tokens=1536, retention_interval=0)
-    base = upstream_reservation(manager, **kwargs)
-    expected = base + 1 if vllm_version_is("0.35.0") else base
-    assert manager.get_num_blocks_to_allocate(**kwargs) == expected
+    request = _make_request("req", 128, hash_block_size=64)
+    step1 = manager.allocate_slots(
+        request,
+        num_new_tokens=0,
+        num_external_computed_tokens=64,
+        delay_cache_blocks=True,
+    )
+    assert step1 is not None
+    assert _num_free_blocks(manager) == step2_blocks + free_delta
+
+    request.num_computed_tokens = 64
+    manager.new_step_starts()
+    step2 = manager.allocate_slots(request, num_new_tokens=1)
+    if free_delta < 0:
+        assert step2 is None
+        assert _num_free_blocks(manager) == step2_blocks - 1
+    else:
+        assert step2 is not None
+        assert _num_free_blocks(manager) == free_delta
+
+
+@pytest.mark.parametrize(
+    "ext_tokens,new_tokens,expected_blocks",
+    [
+        # local=32 (2 attn blocks + 1 partial mamba block), all evictable in pool:
+        # no external, sync +1 token: 2 attn hits + 1 attn new + 1 mamba hit + 1 mamba CoW = 5
+        (0, 1, 5),
+        # sync external inside same mamba block (total=48, main=49):
+        # 2 attn hits + 1 attn ext + 1 attn new + 1 mamba hit + 1 mamba CoW = 6
+        (16, 1, 6),
+        # async external inside same mamba block (total=48, main=48):
+        # 2 attn hits + 1 attn ext + 1 mamba hit + 1 mamba CoW = 5
+        (16, 0, 5),
+        # sync external crossing into next mamba block (total=80, main=81):
+        # mamba block 0 is skipped (not touched/no CoW); 2 attn hits + 3 attn ext + 1 attn new + 1 mamba ext = 7
+        (48, 1, 7),
+        # async external crossing into next mamba block (total=80, main=80):
+        # mamba block 0 is skipped; 2 attn hits + 3 attn ext + 1 mamba ext = 6
+        (48, 0, 6),
+    ],
+)
+@pytest.mark.parametrize("free_delta", [-1, 0, 1])
+def test_mamba_partial_hit_with_external_load_boundaries(
+    ext_tokens: int,
+    new_tokens: int,
+    expected_blocks: int,
+    free_delta: int,
+):
+    """Verify exact/-1/+1 boundaries when combining partial local hits with sync/async external loads."""
+    # Seed uses 2 attn blocks + 1 mamba block (3 total); after free all blocks are free/evictable.
+    num_blocks = 1 + expected_blocks + free_delta
+    manager = _make_mamba_kv_manager(
+        num_blocks=num_blocks,
+        block_size=64,
+        enable_prefix_caching=True,
+        hybrid_attn_block_size=16,
+    )
+    seed_req = _make_request("seed", 33, hash_block_size=16, seed=7)
+    assert manager.allocate_slots(seed_req, num_new_tokens=32) is not None
+    manager.free(seed_req)
+    manager.new_step_starts()
+    assert _num_free_blocks(manager) == expected_blocks + free_delta
+
+    req = _make_request("reuse", 128, hash_block_size=16, seed=7)
+    computed_blocks, num_local_tokens, _ = manager.get_computed_blocks(req)
+    assert num_local_tokens == 32
+
+    result = manager.allocate_slots(
+        req,
+        num_new_tokens=new_tokens,
+        num_new_computed_tokens=num_local_tokens,
+        new_computed_blocks=computed_blocks,
+        num_external_computed_tokens=ext_tokens,
+        delay_cache_blocks=(new_tokens == 0),
+    )
+    if free_delta < 0:
+        assert result is None
+        assert _num_free_blocks(manager) == expected_blocks - 1
+    else:
+        assert result is not None
+        assert _num_free_blocks(manager) == free_delta
 
 
 def test_dcp8_prefix_reuses_checkpoint_and_copies_partial_attention_tail():
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = [FullAttentionSpec(block_size=1536, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)] + [
         LegacyMambaSpec(block_size=1536, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align")
         for _ in range(3)

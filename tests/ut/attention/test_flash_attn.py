@@ -15,6 +15,7 @@ from vllm.v1.attention.selector import AttentionSelectorConfig
 
 from vllm_ascend.attention import fa_v1
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.attention.backend_selector import _select_attn_backend_cls, _validate_flash_attn_backend
 from vllm_ascend.attention.fa_v1 import (
     AscendFlashAttentionBackend,
     AscendFlashAttentionImpl,
@@ -22,7 +23,6 @@ from vllm_ascend.attention.fa_v1 import (
 )
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.models.minimax_m3 import msa_m3
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 
 
@@ -40,9 +40,7 @@ def make_builder(monkeypatch, *impls, graph_mode=CUDAGraphMode.NONE, pcp_size=1)
             scheduler_config=SimpleNamespace(max_num_seqs=4),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
         )
-        builder = AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
-        builder.use_pcp = False
-        return builder
+        return AscendFlashAttentionMetadataBuilder(kv_spec, list(layers), config, torch.device("cpu"))
 
 
 @pytest.mark.parametrize("head_size,padding", [(128, None), (256, None), (192, None), (192, 64), (192, 1048576)])
@@ -216,6 +214,7 @@ def make_impl(query, *, num_kv_heads=1, window=None, layout="PA_BBND", sinks=Non
 @pytest.fixture
 def select_flash_attn(monkeypatch):
     from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware_profile import AttentionBackendFamily
 
     profile = SimpleNamespace(
@@ -223,9 +222,9 @@ def select_flash_attn(monkeypatch):
         attention_backend_family=AttentionBackendFamily.STANDARD,
         flash_attn_npu_3_models=frozenset(),
     )
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: profile)
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: None))
+    monkeypatch.setattr(backend_selector, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: None))
 
     def select(config, selector, tag="dflash_head"):
         monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
@@ -311,12 +310,10 @@ def test_flash_attn_is_selected_for_supported_glm53_dflash2_targets(select_flash
 def test_flash_attn_requires_live_dflash_loader_tag(monkeypatch, select_flash_attn, dflash2_config, tag):
     from vllm.compilation import backends
 
-    from vllm_ascend import platform
-
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: dflash2_config)
     monkeypatch.setattr(backends, "model_tag", tag)
     selector = AttentionSelectorConfig(head_size=128, block_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto")
-    assert not platform._validate_flash_attn_backend((False, False, False), selector)
+    assert not _validate_flash_attn_backend((False, False, False), selector)
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -355,13 +352,16 @@ FIA = "vllm_ascend.attention.attention_v1.AscendAttentionBackend"
     [
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "backbone", FA3),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "dflash_head", FA3),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", "backbone", FA3),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", "dflash_head", FA3),
         ("Qwen4ExpForCausalLM", "DFlash2DraftModel", "dflash_head", FA3),
         ("Qwen3_5ForConditionalGeneration", "Qwen3DFlashForCausalLM", "backbone", FIA),
         ("Qwen3_5ForConditionalGeneration", "DFlash2DraftModel", "eagle_head", FIA),
+        ("Qwen3_5ForConditionalGeneration", "LiLiCorrDraftModel", "eagle_head", FIA),
     ],
 )
 def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, tag, expected):
-    from vllm_ascend import platform
+    from vllm_ascend.attention import backend_selector
     from vllm_ascend.device.hardware import AscendDeviceType
     from vllm_ascend.device.hardware_profile import get_hardware_profile
 
@@ -372,11 +372,13 @@ def test_qwen_dflash2_fa3_routing(monkeypatch, dflash2_config, target, draft, ta
     config.speculative_config.draft_model_config.architectures = [draft]
     monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr("vllm.compilation.backends.model_tag", tag)
-    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
-    monkeypatch.setattr(platform, "_validate_fa3_backend", lambda *_: False)
-    monkeypatch.setattr(platform, "util", SimpleNamespace(find_spec=lambda _: object()))
+    monkeypatch.setattr(
+        backend_selector, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    monkeypatch.setattr(backend_selector, "_validate_fa3_backend", lambda *_: False)
+    monkeypatch.setattr(backend_selector, "util", SimpleNamespace(find_spec=lambda _: object()))
     selector = AttentionSelectorConfig(head_size=128, dtype=torch.bfloat16, kv_cache_dtype="auto", block_size=128)
-    assert platform.NPUPlatform._select_attn_backend_cls(selector) == expected
+    assert _select_attn_backend_cls(selector) == expected
 
 
 @pytest.mark.parametrize(
@@ -487,6 +489,7 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
         get_splitfuse_attn_mask=Mock(return_value=torch.ones(2, 2)),
     )
     common = SimpleNamespace(
+        pcp_partitioned=False,
         num_reqs=2,
         num_actual_tokens=12,
         query_start_loc_cpu=torch.tensor([0, 999, 1998], dtype=torch.int32) if cpu_mirrors else None,
@@ -516,13 +519,16 @@ def test_metadata_builder_does_not_materialize_exact_device_lengths(monkeypatch,
     assert ops.flash_attn_metadata.call_count == 1
     assert result.block_tables.shape == (2, 2)
     assert result.slot_mapping.shape == (12,)
-    builder.use_pcp, builder.pcp_size = True, 2
-    common.pcp_context = object()
-    builder._split_decodes_and_prefills = Mock(return_value=(1, 1, 6, 6))
+    assert not result.pcp_partitioned
+    builder.pcp_size = 2
+    builder.decode_threshold = 6
+    common.pcp_partitioned = True
+    common.query_start_loc_cpu = common.query_start_loc[:3]
+    common.is_prefilling = torch.tensor([False, True])
     pcp = builder.build_for_cudagraph_capture(common) if for_capture else builder.build(0, common)
     assert pcp.slot_mapping is common.slot_mapping
     assert pcp.pcp_local_num_input_tokens == 12
-    assert pcp.uses_pcp_sharded_layout and pcp.num_decode_tokens == 6
+    assert pcp.pcp_partitioned and pcp.num_decode_tokens == 6
     assert pcp.seq_lens_gpu.data_ptr() == common.seq_lens.data_ptr()
     torch.testing.assert_close(result.seq_lens_gpu, common.seq_lens[:2])
     torch.testing.assert_close(result.query_start_loc_gpu, common.query_start_loc[:3])
@@ -624,41 +630,29 @@ def test_draft_swa_padding_follows_upstream_lane(monkeypatch, backend, is_draft,
         ),
         speculative_config=None,
     )
-    getter_name = "get_kv_cache_config"
-    getter = getattr(layer, getter_name)
-    allocation = getter(config)
-    original = allocation.spec
-    upstream_drops_padding = not vllm_version_is("0.35.0") and is_draft and window is not None
-    if upstream_drops_padding:
+    original = layer.get_kv_cache_config(config).spec
+    if is_draft and window is not None:
         assert original.page_size_padded is None
-    incompatible = window is not None and padding_kind == "undersized"
-    if incompatible and not upstream_drops_padding:
+    incompatible = not is_draft and window is not None and padding_kind == "undersized"
+    if incompatible:
         with pytest.raises(AssertionError):
             _ = original.page_size_bytes
-    get_spec = Mock(wraps=getter)
-    monkeypatch.setattr(layer, getter_name, get_spec)
+    get_spec = Mock(wraps=layer.get_kv_cache_config)
+    monkeypatch.setattr(layer, "get_kv_cache_config", get_spec)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {"draft.attn": layer})
 
     layer_cache = attn_utils.get_kv_cache_layer_configs(config)["draft.attn"]
     spec = layer_cache.spec
     assert layer_cache.is_draft is is_draft
 
-    recover = incompatible and is_draft and not upstream_drops_padding
-    if incompatible and not is_draft:
+    if incompatible:
         with pytest.raises(AssertionError):
             _ = spec.page_size_bytes
     else:
-        expected_padding = None if recover else original.page_size_padded
-        assert spec.page_size_bytes == (expected_padding or natural_page)
-        assert spec.page_size_padded == expected_padding
+        assert spec.page_size_bytes == (original.page_size_padded or natural_page)
+        assert spec.page_size_padded == original.page_size_padded
     assert config.cache_config.skip_page_size_padded == padding
-    assert get_spec.call_count == (2 if recover else 1)
-    assert get_spec.call_args_list[0].args[0] is config
-    if recover:
-        layer_config = get_spec.call_args_list[1].args[0]
-        assert layer_config is not config
-        assert layer_config.cache_config is not config.cache_config
-        assert layer_config.cache_config.skip_page_size_padded is None
+    get_spec.assert_called_once_with(config)
 
 
 def test_flash_attn_pcp_selection(select_flash_attn, dflash2_config):

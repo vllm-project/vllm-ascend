@@ -13,9 +13,12 @@ pytest.importorskip("vllm.v1.hisparse.coordinator")
 import torch
 from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import KVTransferConfig
+from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector as CoreHiSparseConnector
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, HiSparseDeviceManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -25,22 +28,16 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvcache_specs
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
-from vllm_ascend.utils import vllm_version_is
-
-if vllm_version_is("0.35.0"):
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseResidentManager as HiSparseDeviceManager
-else:
-    from vllm.v1.core.single_type_kv_cache_manager import HiSparseDeviceManager
 
 
 def _device_managers(coordinator):
-    return coordinator.resident_managers if vllm_version_is("0.35.0") else coordinator.device_managers
+    return coordinator.device_managers
 
 
 BLOCK_SIZE = 16
@@ -85,10 +82,13 @@ def _cache_configs(
             max_model_len=max_model_blocks * block_size,
             supports_kv_cache_grouping=False,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1, world_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, decode_context_parallel_size=1, max_dcp_size=1, world_size=1
+        ),
         cache_config=SimpleNamespace(
             num_gpu_blocks_override=device_blocks,
             prefix_cache_retention_interval=None,
+            kv_cache_layout=None,
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
@@ -124,34 +124,35 @@ def _cache_configs(
     return config, cache
 
 
-def _cache_manager(config, cache):
+def _cache_manager(config, cache, *, enable_caching=False, enable_kv_cache_events=False):
     block_size = get_group_layout(cache.kv_cache_groups[0]).block_size
-    if vllm_version_is("0.35.0"):
-        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-
-        scheduler_config = generate_scheduler_kv_cache_config([cache])
-    else:
-        scheduler_config = replace(cache, kv_cache_tensors=[])
+    scheduler_config = replace(cache, kv_cache_tensors=[])
     return KVCacheManager(
         scheduler_config,
         max_model_len=config.model_config.max_model_len,
         scheduler_block_size=block_size,
         hash_block_size=block_size,
         max_in_flight_tokens=config.max_in_flight_tokens,
-        enable_caching=False,
+        enable_caching=enable_caching,
+        enable_kv_cache_events=enable_kv_cache_events,
     )
 
 
-def test_hybrid_ascendstore_admission_only_replaces_resident():
+class HiSparseConnector(CoreHiSparseConnector):
+    """Same name as the built-in connector, but imports external KV."""
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        return 128, True
+
+
+def test_hybrid_hisparse_connector_admission_and_indexer_packing():
     from tests.ut.core.test_kv_cache_config_builder import builder_inputs, make_hisparse_runtime, sparse_attention_specs
-    from vllm_ascend.core.kv_cache_interface import register_ascend_kv_cache_specs
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
         AscendStoreHiSparseResidentManager,
         AscendStoreHiSparseResidentSpec,
     )
 
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     runtime = make_hisparse_runtime(layout=KVCacheLayout.BLHNC)
     state = MambaSpec(block_size=128, shapes=((32,),), dtypes=(torch.float32,))
     inputs = builder_inputs({**sparse_attention_specs(), "state": state})
@@ -159,11 +160,30 @@ def test_hybrid_ascendstore_admission_only_replaces_resident():
 
     runtime.kv_transfer_config = _transfer_config(None)
     source, indexer, resident, hot, recurrent = builder.get_kv_cache_groups(runtime, inputs)
+
+    # Offloading addresses individual blocks and uses Core's unadjusted Resident budget.
+    runtime.kv_transfer_config = _transfer_config("OffloadingConnector")
+    _, offload_indexer, offload_resident, *_ = builder.get_kv_cache_groups(runtime, inputs)
+    assert offload_indexer.manager_cls is FullAttentionManager
+    assert offload_resident.max_allocated_blocks_per_request(runtime) == 8
+
+    # Only the connector that imports external KV needs the single-page layout.
+    for path, expected in (("vllm_ascend.hisparse.connector", indexer), (__name__, offload_indexer)):
+        child = dict(kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_module_path=path)
+        runtime.kv_transfer_config = KVTransferConfig(**child)
+        assert builder.get_kv_cache_groups(runtime, inputs)[1] == expected
+        runtime.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": [child]}
+        )
+        assert builder.get_kv_cache_groups(runtime, inputs)[1] == expected
+
     runtime.kv_transfer_config = _transfer_config("AscendStoreConnector")
     store_groups = builder.get_kv_cache_groups(runtime, inputs)
 
     store_source, store_indexer, store_resident, store_hot, store_recurrent = store_groups
-    assert (store_source, store_indexer, store_hot, store_recurrent) == (source, indexer, hot, recurrent)
+    assert (store_source, store_hot, store_recurrent) == (source, hot, recurrent)
+    assert indexer.manager_config.params.blocks_per_slab > 1
+    assert store_indexer == offload_indexer
     assert store_resident.layer_names == resident.layer_names
     assert not isinstance(get_group_layout(resident), AscendStoreHiSparseResidentSpec)
     assert isinstance(get_group_layout(store_resident), AscendStoreHiSparseResidentSpec)
@@ -327,7 +347,7 @@ def test_failed_resident_import_releases_reservation_and_can_retry_with_another_
     (resident,) = _device_managers(coordinator)
     host = coordinator.host_manager
     assert host is not None
-    pending_imports = coordinator._pending_imports if vllm_version_is("0.35.0") else coordinator._pending_import_tokens
+    pending_imports = coordinator._pending_import_tokens
     device_free = manager.block_pool.get_num_free_blocks()
     host_free = host.block_pool.get_num_free_blocks()
     requests = [Request(req_id, list(range(4 * block)), SamplingParams(max_tokens=1), None) for req_id in ("a", "b")]
@@ -386,3 +406,235 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+def _packed_cache_manager(slab_budget, in_flight=1024):
+    from vllm.v1.core.kv_cache_utils import resolve_cache_hit_alignment_tokens, resolve_kv_cache_block_sizes
+
+    from tests.ut.core.test_kv_cache_config_builder import _hybrid_c8_inputs
+
+    register_all_kvcache_specs(None)
+    runtime, inputs = _hybrid_c8_inputs()
+    runtime.max_in_flight_tokens = in_flight
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, inputs)
+    params = groups[1].manager_config.params
+    assert params.blocks_per_slab == 2
+    reserved = params.other_blocks
+    # KDA states, Resident pages including the pinned tail, and Hot buffers.
+    assert reserved == 69 * 2 + 3 * (in_flight // 128 + 2) + 3 * 32
+    num_blocks = 1 + reserved + slab_budget
+    config = KVCacheConfig(num_blocks, [], groups, hisparse_host_num_blocks=2048, prefix_cache_retention_interval=0)
+    block_size, hash_size = resolve_kv_cache_block_sizes(config, runtime)
+    assert block_size == hash_size == groups[0].block_size == 128
+    config.hash_block_size = hash_size
+    config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(config, runtime, block_size, hash_size)
+    config.needs_kv_cache_zeroing = True
+    return _cache_manager(runtime, config, enable_caching=True, enable_kv_cache_events=True)
+
+
+def _packed_request(req_id, length=4096):
+    hashes = [i.to_bytes(4, "big") for i in range(length // 128)]
+    return Request(req_id, list(range(length)), SamplingParams(max_tokens=512), None, block_hashes=hashes)
+
+
+def _prefill_chunk(manager, coordinator, request, tokens):
+    manager.new_step_starts()
+    assert manager.allocate_slots(request, tokens) is not None
+    request.num_computed_tokens += tokens
+    coordinator.advance_scheduled([(request.request_id, request.num_computed_tokens)])
+    return {t.transfer_id: 1 for t in coordinator.build_transfer_command().page_transfers}
+
+
+def test_packed_indexer_reset_waits_for_write_back():
+    manager = _packed_cache_manager(1)
+    coordinator = get_hisparse_coordinator(manager)
+    first = _packed_request("first", 128)
+    pending = _prefill_chunk(manager, coordinator, first, 128)
+    coordinator.update_transfers(pending, {})
+    first.status = RequestStatus.FINISHED_STOPPED
+    manager.free(first)
+
+    # The request released its Indexer pages, but the write-back still owns device blocks.
+    assert not manager.reset_prefix_cache()
+    coordinator.update_transfers({}, pending)
+    manager.new_step_starts()
+    second = _packed_request("second", 256)
+    assert manager.get_computed_blocks(second)[1] == 128
+    assert manager.reset_prefix_cache()
+    assert manager.get_computed_blocks(second)[1] == 0
+
+
+def test_packed_indexer_reuses_second_prompt_with_sparse_kda():
+    manager = _packed_cache_manager(17, in_flight=2048)
+    coordinator = get_hisparse_coordinator(manager)
+    # Replay the 2048-token scheduler budget. Ascend KDA only emits state
+    # at chunk ends, so there is no checkpoint at the 256-token grid's 3840.
+    first = _packed_request("first")
+    for chunk in (2048, 1920, 128):
+        completed = _prefill_chunk(manager, coordinator, first, chunk)
+        coordinator.update_transfers(completed, completed)
+    first_ids = manager.get_block_ids(first.request_id)[1]
+    manager.free(first)
+    manager.new_step_starts()
+    # For 34 logical pages, a one-page hit needs 18 slabs but all 32 cached
+    # pages plus two new ones fit in 17. Losing the last KDA checkpoint
+    # shortens the hit to 31 pages, which would need 18 slabs again.
+    longer = _packed_request("longer", 4225)
+    blocks, hit, _ = manager.get_computed_blocks(longer)
+    assert hit == 4096
+    manager.block_pool.evict_blocks({blocks.blocks[-1][-1].block_id})
+    assert manager.get_computed_blocks(longer)[1] == 0
+
+    # Check before a second prefill can create the missing shared checkpoint.
+    second = _packed_request("second")
+    computed, hit, _ = manager.get_computed_blocks(second)
+    assert hit == 3968
+
+    # Each logical page must publish its own hash. Reusing the slabs after
+    # draining the device queue must publish removals into the new queue.
+    def indexer_hashes(event_type):
+        return [
+            h
+            for event in manager.take_events()
+            if isinstance(event, event_type) and event.group_idx == 1
+            for h in event.block_hashes
+        ]
+
+    stored = indexer_hashes(BlockStored)
+    assert stored == [maybe_convert_block_hash(h) for h in first.block_hashes]
+    # Adopt all 31 cached pages. The replayed page must not overwrite the
+    # last page of the first request, even though its sibling was a hit.
+    assert manager.allocate_slots(second, 4096 - hit, hit, computed) is not None
+    second_ids = manager.get_block_ids(second.request_id)[1]
+    assert len(second_ids) == len(first_ids) == 32
+    assert second_ids[:-1] == first_ids[:-1]
+    assert second_ids[-1] != first_ids[-1]
+    manager.free(second)
+    stored.extend(indexer_hashes(BlockStored))
+    pool = manager.block_pool
+    slabs = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert sorted(indexer_hashes(BlockRemoved)) == sorted(stored)
+    pool.free_blocks(slabs)
+
+
+def _packed_indexer(slab_budget):
+    return _packed_cache_manager(slab_budget).coordinator.single_type_managers[1]
+
+
+def _cache_indexer_pages(pool, pages, hashes):
+    request = Request("a", [1] * (128 * len(hashes)), SamplingParams(max_tokens=1), None, block_hashes=hashes)
+    pool.cache_full_blocks(request, pages, 0, len(hashes), 128, 1)
+
+
+@pytest.mark.parametrize(
+    "cached_indices, tokens, slab_budget, alignment, expected_hit",
+    [
+        # A divergent fourth page needs a third slab to preserve the cached sibling.
+        ([0, 1, 2, 3], 512, 2, 128, 256),
+        ([0, 1, 2, 3], 512, 3, 128, 384),
+        # Separate slabs. Only the first page fits, and only at 128-token alignment.
+        ([0, 2], 640, 3, 128, 128),
+        ([0, 2], 640, 3, 256, 0),
+        # One page alone would exceed the budget but cannot be returned at this alignment.
+        ([0, 1], 512, 2, 256, 256),
+    ],
+)
+def test_packed_indexer_branch_admission(cached_indices, tokens, slab_budget, alignment, expected_hit):
+    manager = _packed_indexer(slab_budget)
+    pool = manager.block_pool
+    device = pool.device
+    # Leave only the Indexer budget available for the hit and its continuation.
+    others = device.get_new_blocks(manager.manager_config.params.other_blocks)
+    pages = manager.allocate_new_blocks("a", 512, 512)
+    cached = [pages[i] for i in cached_indices]
+    _cache_indexer_pages(pool, cached, [b"a", b"b", b"c", b"d"][: len(cached)])
+    device.free_blocks(manager.pop_blocks_for_free("a"))
+    assert device.get_num_free_blocks() == slab_budget
+
+    hashes = [b"a", b"b", b"c", b"e", b"f"][: tokens // 128]
+    (hits,), length = manager.find_longest_cache_hit(
+        hashes, tokens - 1, [1], pool, 128, manager.manager_config, alignment, num_request_tokens=tokens
+    )
+    assert length == expected_hit and hits == cached[: expected_hit // 128]
+    assert manager.get_num_blocks_to_allocate("b", tokens, hits, length, length, tokens) == slab_budget
+    manager.add_local_computed_blocks("b", hits, length, 0)
+    manager.allocate_new_blocks("b", tokens, tokens)
+    assert device.get_num_free_blocks() == 0
+    if length == 384:
+        assert manager.req_to_blocks["b"][3] is not pages[3]
+        assert pool.get_cached_block(b"d", [1]) == [pages[3]]
+    device.free_blocks(manager.pop_blocks_for_free("b"))
+    device.free_blocks(others)
+    assert device.reset_prefix_cache()
+    assert pool.get_cached_block(b"a", [1]) is None
+
+
+def test_packed_indexer_null_page_does_not_pin_a_slab():
+    manager = _packed_indexer(1)
+    assert manager.get_num_blocks_to_allocate("a", 128, [manager.block_pool.null_block], 128, 128, 128) == 0
+
+
+def test_packed_indexer_slab_lifetime():
+    from vllm.v1.core.block_pool import BlockPool
+
+    from vllm_ascend.hisparse.indexer_pool import _PackedPagePool
+
+    k = 5  # Also exercise a non-power-of-two page count.
+    device = BlockPool(4, True, 128)
+    pool = _PackedPagePool(device, k)
+    pages = pool.get_new_blocks(3 * k)
+    hashes = [i.to_bytes(4, "big") for i in range(k)]
+    _cache_indexer_pages(pool, pages[:k], hashes)
+    device.free_blocks(pages)
+    assert device.get_num_free_blocks() == 3
+
+    # A hit on all pages in the first slab must take just one physical reference.
+    pool.touch(pages[:k])
+    assert device.blocks[1].ref_cnt == 1
+    assert not pool.reset_prefix_cache()
+    device.free_blocks(pages[: k - 1])
+    assert device.get_num_free_blocks() == 2
+    device.free_blocks([pages[k - 1]])
+    assert device.get_num_free_blocks() == 3
+    # The last uncached slab is reused first, followed by the other uncached
+    # slab. Only reusing the cached slab should evict its logical pages.
+    for block_id in (3, 2):
+        assert device.get_new_blocks(1)[0].block_id == block_id
+    assert pool.get_cached_block(hashes[0], [1]) == [pages[0]]
+    assert device.get_new_blocks(1)[0].block_id == 1
+    assert all(pool.get_cached_block(h, [1]) is None for h in hashes)
+    device.free_blocks(device.blocks[1:])
+    assert device.reset_prefix_cache()
+
+
+def test_packed_indexer_shared_tail_allocation_and_delayed_free():
+    manager = _packed_indexer(2)
+    pool = manager.block_pool
+    free = pool.device.get_num_free_blocks()
+    prefix = manager.allocate_new_blocks("a", 128, 128)
+    (slab,) = manager.take_new_block_ids()
+    assert prefix[0].block_id == 2 * slab
+    _cache_indexer_pages(pool, prefix, [b"a"])
+    manager.new_step_starts()
+
+    def demand(rid):
+        return manager.get_num_blocks_to_allocate(rid, 256, prefix, 128, 128, 256)
+
+    assert demand("b") == demand("c") == 0
+    manager.add_local_computed_blocks("b", prefix, 128, 0)
+    (b,) = manager.allocate_new_blocks("b", 256, 256)
+    # The second branch must recheck the tail. Only a new slab needs zeroing.
+    assert not manager.take_new_block_ids()
+    assert demand("c") == 1
+    manager.add_local_computed_blocks("c", prefix, 128, 0)
+    (c,) = manager.allocate_new_blocks("c", 256, 256)
+    assert b.block_id == prefix[0].block_id + 1
+    assert c.block_id // 2 != b.block_id // 2
+    assert manager.take_new_block_ids() == [c.block_id // 2]
+
+    held = manager.pop_blocks_for_free("b")
+    for rid in ("a", "c"):
+        pool.device.free_blocks(manager.pop_blocks_for_free(rid))
+    assert pool.device.get_num_free_blocks() == free - 1
+    pool.device.free_blocks(held)
+    assert pool.device.get_num_free_blocks() == free

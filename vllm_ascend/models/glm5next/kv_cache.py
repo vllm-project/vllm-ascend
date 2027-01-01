@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV cache layers and metadata helpers for the GLM-Next pooled indexer."""
 
+import math
+
 import torch
 from torch import nn
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager, FullAttentionManager
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendIndexerKPoolSpec,
@@ -62,10 +64,6 @@ def format_indexer_kpool_slot_mapping(
 class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
     """Independently allocated compressed-K cache for the GLM-Next indexer."""
 
-    # Auxiliary caches use the GLM-specific small-page class instead of the
-    # generic attention/Mamba page-size class.
-    align_kv_cache_with_mamba = False
-
     def __init__(
         self,
         *,
@@ -103,18 +101,28 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
         return FullAttentionManager.layer_config(spec)
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig | None) -> KVCacheSpec:
-        del vllm_config
+        # Core needs the byte width of a pooled K and its scale to size the
+        # shared slab. The two components are bound as separate page views.
+        from vllm_ascend.hisparse.utils import is_hisparse_enabled
+
+        use_hisparse = is_hisparse_enabled(vllm_config)
+        if use_hisparse and self.dtype not in (torch.float8_e4m3fn, torch.int8):
+            raise ValueError("Pooled HiSparse requires an FP8 or INT8 indexer.")
+        scale_dtype = {torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8)
         return AscendIndexerKPoolSpec(
             block_size=self.cache_config.block_size,
             num_kv_heads=1,
             head_size=self.head_dim,
             dtype=self.dtype,
             scale_dim=1 if self.dtype in (torch.float8_e4m3fn, torch.int8) else 0,
-            scale_dtype={torch.float8_e4m3fn: torch.float32, torch.int8: torch.float16}.get(self.dtype, torch.int8),
+            scale_dtype=scale_dtype,
             cache_dtype_str=None,
             model_version="glm5_next",
             indexes_kv_by_block_stride=True,
             tokens_per_state=self.compress_ratio,
+            cache_role=SparseCacheRole.INDEXER if use_hisparse else None,
+            state_content_bytes=self.head_dim + scale_dtype.itemsize if use_hisparse else None,
+            block_stride_alignment=math.lcm(self.head_dim, scale_dtype.itemsize) if use_hisparse else None,
         )
 
     def get_attn_backend(self):
@@ -129,8 +137,6 @@ class Glm5NextIndexerCache(nn.Module, AttentionLayerBase):
 
 class Glm5NextTailCache(nn.Module, AttentionLayerBase):
     """Fixed per-request FP32 ring containing raw keys and gate scores."""
-
-    align_kv_cache_with_mamba = False
 
     def __init__(
         self,
