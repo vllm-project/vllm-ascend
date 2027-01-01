@@ -131,7 +131,7 @@ uint64_t ComputeFusedTmpBufBytes(uint32_t nv, uint32_t dk, uint32_t vStep, bool 
         }
     }
 
-    // 2. Ping-pong state buffers (always aligned to 512B phase=0 for bank-group disjointness)
+    // 2. Ping-pong state buffers (always aligned to 512B phase=0 for bank-group separation)
     if (stateFp32) {
         for (uint64_t p = 0; p < slots; ++p) {
             offset = AlignPhase512(offset, 0ULL) + alignVStep * alignK * sizeof(float);

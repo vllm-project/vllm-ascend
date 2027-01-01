@@ -357,7 +357,7 @@ private:
             }
         }
 
-        // 2. Ping-pong state buffers (always 512B phase=0 for bank-group disjointness)
+        // 2. Ping-pong state buffers (always 512B phase=0 for bank-group separation)
         if constexpr (STATE_FP32) {
             for (uint32_t p = 0U; p < stateBufNum_; ++p) {
                 offset = AlignPhase512(offset, 0U);

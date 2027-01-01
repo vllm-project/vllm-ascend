@@ -12,32 +12,18 @@ with zero dependency on model/framework integration, covering:
 
 from __future__ import annotations
 
+import importlib
 import math
+from contextlib import suppress
 
-try:
-    import pytest
-except ImportError:  # pragma: no cover - allow direct python3 execution without pytest
-    class _DummyPytest:
-        class mark:
-            @staticmethod
-            def parametrize(*_args, **_kwargs):
-                return lambda fn: fn
-
-        @staticmethod
-        def skip(msg: str) -> None:
-            raise RuntimeError(f"SKIPPED: {msg}")
-
-    pytest = _DummyPytest()  # type: ignore[assignment]
-
+import pytest
 import torch
 import torch.nn.functional as F
 
 
 def _lookup_fused_op():
-    try:
-        import vllm_ascend._C_ascend  # noqa: F401
-    except Exception:
-        pass
+    with suppress(Exception):
+        importlib.import_module("vllm_ascend._C_ascend")
     for ns_name in ("_C_ascend", "custom"):
         ns = getattr(torch.ops, ns_name, None)
         if ns is not None:
@@ -297,18 +283,52 @@ def test_fused_modeb_npugraph_and_invalid_slots():
     beta.zero_()
     a.zero_()
     _ = op(
-        q, k, v, beta, state_pool, d_win, k_win, dec_win, seq_lens, ssm_idx, buf_idx, prev_acc, prev_bank,
-        a=a, A_log=A_log, dt_bias=dt_bias, scale_value=scale,
-        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+        q,
+        k,
+        v,
+        beta,
+        state_pool,
+        d_win,
+        k_win,
+        dec_win,
+        seq_lens,
+        ssm_idx,
+        buf_idx,
+        prev_acc,
+        prev_bank,
+        a=a,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        scale_value=scale,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
     )
     torch.npu.synchronize()
 
     g = torch.npu.NPUGraph()
     with torch.npu.graph(g):
         res = op(
-            q, k, v, beta, state_pool, d_win, k_win, dec_win, seq_lens, ssm_idx, buf_idx, prev_acc, prev_bank,
-            a=a, A_log=A_log, dt_bias=dt_bias, scale_value=scale,
-            use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+            q,
+            k,
+            v,
+            beta,
+            state_pool,
+            d_win,
+            k_win,
+            dec_win,
+            seq_lens,
+            ssm_idx,
+            buf_idx,
+            prev_acc,
+            prev_bank,
+            a=a,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale_value=scale,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
         )
         out_buf.copy_(res)
 
@@ -391,19 +411,45 @@ def test_fused_modeb_edge_dims_and_noncanonical_t1():
             a = (torch.randn((T, HV), generator=gen, dtype=torch.bfloat16) * 0.3).to(device)
             out_buf = torch.empty((T, HV, dv), dtype=torch.bfloat16, device=device)
             out = op_out(
-                q, k, v, beta, state_pool, d_win, k_win, dec_win,
-                seq_lens, ssm_idx, buf_idx, prev_acc, prev_bank, out_buf,
-                a=a, A_log=A_log, dt_bias=dt_bias, scale_value=scale,
-                use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+                q,
+                k,
+                v,
+                beta,
+                state_pool,
+                d_win,
+                k_win,
+                dec_win,
+                seq_lens,
+                ssm_idx,
+                buf_idx,
+                prev_acc,
+                prev_bank,
+                out_buf,
+                a=a,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                scale_value=scale,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
             )
             torch.npu.synchronize()
             assert out.data_ptr() == out_buf.data_ptr()
             acc = [4, 3] if step < 2 else [4, 4]
             ref_out, golden_st = _golden_step_fp64(
-                q.cpu().view(B, Q, HK, DK), k.cpu().view(B, Q, HK, DK), v.cpu().view(B, Q, HV, dv),
-                beta.cpu().view(B, Q, HV), golden_st, scale, acc,
-                a=a.cpu().view(B, Q, HV), A_log=A_log.cpu(), dt_bias=dt_bias.cpu(),
-                use_qk_l2norm=True, use_gate_in_kernel=True, use_beta_sigmoid=True,
+                q.cpu().view(B, Q, HK, DK),
+                k.cpu().view(B, Q, HK, DK),
+                v.cpu().view(B, Q, HV, dv),
+                beta.cpu().view(B, Q, HV),
+                golden_st,
+                scale,
+                acc,
+                a=a.cpu().view(B, Q, HV),
+                A_log=A_log.cpu(),
+                dt_bias=dt_bias.cpu(),
+                use_qk_l2norm=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid=True,
             )
             diff = (out.cpu().view(B, Q, HV, dv).float() - ref_out.float()).abs().max().item()
             assert diff < 3e-3, f"dv={dv} step={step} diff={diff:.4e}"
@@ -416,12 +462,22 @@ def test_fused_modeb_edge_dims_and_noncanonical_t1():
             torch.zeros((1, HK, DK), dtype=torch.bfloat16, device=device),
             torch.zeros((1, HV, dv), dtype=torch.bfloat16, device=device),
             torch.zeros((1, HV), dtype=torch.bfloat16, device=device),
-            state_pool, d_win, k_win, dec_win,
+            state_pool,
+            d_win,
+            k_win,
+            dec_win,
             torch.zeros((B,), dtype=torch.int32, device=device),
-            ssm_idx, buf_idx, prev_acc, prev_bank,
+            ssm_idx,
+            buf_idx,
+            prev_acc,
+            prev_bank,
             a=torch.zeros((1, HV), dtype=torch.bfloat16, device=device),
-            A_log=A_log, dt_bias=dt_bias, scale_value=scale,
-            use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale_value=scale,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
         )
         torch.npu.synchronize()
         st_diff = (state_pool[1 : B + 1].cpu().float() - golden_st.float()).abs().max().item()
@@ -441,14 +497,26 @@ def test_fused_modeb_edge_dims_and_noncanonical_t1():
     A_log1 = torch.zeros((HV,), dtype=torch.float32, device=device)
     dt1 = torch.zeros((HV,), dtype=torch.float32, device=device)
     out1 = op(
-        q1, k1, v1, b1, st1, d1, kw1, dw1,
+        q1,
+        k1,
+        v1,
+        b1,
+        st1,
+        d1,
+        kw1,
+        dw1,
         torch.tensor([1], dtype=torch.int32, device=device),
         torch.tensor([0], dtype=torch.int32, device=device),
         torch.tensor([0], dtype=torch.int32, device=device),
         torch.tensor([0], dtype=torch.int32, device=device),
         torch.tensor([0], dtype=torch.int32, device=device),
-        a=a1, A_log=A_log1, dt_bias=dt1, scale_value=DK**-0.5,
-        use_qk_l2norm_in_kernel=True, use_gate_in_kernel=True, use_beta_sigmoid_in_kernel=True,
+        a=a1,
+        A_log=A_log1,
+        dt_bias=dt1,
+        scale_value=DK**-0.5,
+        use_qk_l2norm_in_kernel=True,
+        use_gate_in_kernel=True,
+        use_beta_sigmoid_in_kernel=True,
     )
     torch.npu.synchronize()
     assert out1.shape == (1, HV, DV) and torch.isfinite(out1).all()
@@ -478,9 +546,24 @@ def test_fused_modeb_path_b_gk_scale_and_meta():
     z = torch.zeros((B,), dtype=torch.int32, device=device)
 
     out = op(
-        q, k, v, beta, st.clone(), d_win, k_win, dec_win, seq_lens, idx, idx, z, z,
-        gk=gk, scale_value=scale,
-        use_qk_l2norm_in_kernel=False, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=True,
+        q,
+        k,
+        v,
+        beta,
+        st.clone(),
+        d_win,
+        k_win,
+        dec_win,
+        seq_lens,
+        idx,
+        idx,
+        z,
+        z,
+        gk=gk,
+        scale_value=scale,
+        use_qk_l2norm_in_kernel=False,
+        use_gate_in_kernel=False,
+        use_beta_sigmoid_in_kernel=True,
     )
     torch.npu.synchronize()
 
