@@ -2,7 +2,7 @@
 
 ## 1. 环境变量
 
-三台机器使用相同的代码、模型和镜像。以下示例使用 `quay.io/ascend/vllm-ascend:v0.35.0rc1-a3` 自带的 vLLM-Ascend。请将模型路径、节点 IP 和网卡名称替换为实际值。分别在 P、两个 D 和 Motor 的启动终端执行本节的两段命令。
+三台机器使用相同的代码、模型和镜像。本次验证使用 A3、CANN 9.3.0.P253、vLLM `15ed2a49` 和基于 vLLM-Ascend `3f890258a` 合入 #27946、#27947、#27969、#27974、#28026 的源码。请先在三台机器上安装相同版本，确认 Motor 和 Mooncake 可用。请将模型路径、节点 IP 和网卡名称替换为实际值。分别在 P、两个 D 和 Motor 的启动终端执行本节的两段命令。
 
 ```bash
 export M31_R26_ROOT=/vllm-workspace/vllm-ascend
@@ -39,7 +39,7 @@ export LD_LIBRARY_PATH="$vendor/op_api/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$LOG_DIR"
 ```
 
-公共配置：动态 EPLB、MegaMoE FC3、C8 跳过层 `0 1 2 57 58 59`、Indexer CP、`weight_nz_mode=1`、最大长度 `133000`、DSpark 7、草稿 KV BF16。
+公共配置：MegaMoE FC3、C8 跳过层 `0 1 2 57 58 59`、Indexer CP、`weight_nz_mode=2`、最大长度 `133000`、DSpark 7、草稿 KV BF16。
 
 ## 2. P 服务
 
@@ -86,13 +86,14 @@ vllm serve "$MODEL_PATH" \
   --long-prefill-token-threshold "$P_CHUNK" \
   --pp-microbatch-min-tokens "$P_PP_MIN_TOKENS" \
   --gpu-memory-utilization 0.86 \
+  --kernel-config '{"enable_jit_warmup":false}' \
   --enforce-eager \
   --reasoning-parser minimax_m3 \
   --enable-request-id-headers \
   --enable-eplb \
   --eplb-config '{"num_redundant_experts":4,"window_size":200,"step_interval":200,"use_async":true}' \
   --speculative-config '{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"standard","enforce_eager":true}' \
-  --additional-config '{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false}' \
+  --additional-config '{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":2,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false}' \
   --kv-transfer-config "{\"kv_connector\":\"MooncakeConnectorV2\",\"kv_role\":\"kv_producer\",\"kv_port\":44000,\"engine_id\":\"m31-p\",\"kv_load_failure_policy\":\"fail\",\"kv_connector_extra_config\":{\"use_ascend_direct\":true,\"use_layerwise\":false,\"prefill\":{\"dp_size\":1,\"tp_size\":4,\"pp_size\":4,\"pp_layer_partition\":\"$P_PARTITION\"},\"decode\":{\"dp_size\":8,\"tp_size\":4,\"pp_size\":1}}}" \
   >"$LOG_DIR/prefill.log" 2>&1
 ```
@@ -122,7 +123,7 @@ export DP_OFFSET=4
 ```bash
 export HCCL_IF_IP="$NODE_IP"
 export VLLM_HOST_IP="$NODE_IP"
-export HCCL_BUFFSIZE=256
+export HCCL_BUFFSIZE=128
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export VLLM_ASCEND_MSA_INDEX_A8C8=1
 export M31_DRAFT_KV=bfloat16
@@ -134,7 +135,7 @@ GPU_UTIL=0.94
 CAPTURE=512
 SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"standard","enforce_eager":false}'
 
-EXTRA='{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":1,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
+EXTRA='{"eplb_config":{"mode":"dynamic","load_collection_phase":"all"},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":2,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
 TOPOLOGY='{"use_ascend_direct":true,"use_layerwise":false,"prefill":{"dp_size":1,"tp_size":4,"pp_size":4,"pp_layer_partition":"16,15,15,14"},"decode":{"dp_size":8,"tp_size":4,"pp_size":1}}'
 
 for lane in 0 1 2 3; do
@@ -217,12 +218,18 @@ http://$COORDINATOR_IP:19080
 
 ## 5. 特殊 case
 
-启动前按下表替换对应脚本中的赋值。两台 D 节点使用相同配置。未列出的参数沿用默认值。
+启动前按下表修改对应脚本。两台 D 节点使用相同配置。未列出的参数沿用默认值。
 
 | Case | 节点 | 替换内容 |
 |---|---|---|
 | P-4K | P | `export P_PP_MIN_TOKENS=6144` |
-| D-128K-30、D-128K-50 | D | `export HCCL_BUFFSIZE=128`、`MAX_SEQS=16`、`MAX_BATCH=256`、`GPU_UTIL=0.93`、`CAPTURE=128` |
+| D-128K-30、D-128K-50 | D | `MAX_SEQS=16`、`MAX_BATCH=128`、`GPU_UTIL=0.95`、`CAPTURE=128`，关闭动态 EPLB |
+
+仅在纯 D 的两个 128K case 中，从 D 启动命令删除 `--enable-eplb` 和整行 `--eplb-config`，同时用下面的赋值替换 `EXTRA`，去掉 `eplb_config`。P 端仍开启动态 EPLB。
+
+```bash
+EXTRA='{"enable_cpu_binding":true,"enable_shared_expert_dp":true,"weight_nz_mode":2,"enable_flashcomm1":true,"enable_fused_mc2":3,"multistream_overlap_shared_expert":false,"finegrained_tp_config":{"lmhead_tensor_parallel_size":4,"embedding_tensor_parallel_size":4}}'
+```
 
 所有纯 D 性能测试（含上述两个 128K case）还需将 D 脚本中的 `SPEC` 替换为以下配置，固定 7 个草稿和 4.67 的合成接受长度。
 
@@ -230,7 +237,7 @@ http://$COORDINATOR_IP:19080
 SPEC='{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"bfloat16","rejection_sample_method":"synthetic","synthetic_acceptance_length":4.67,"enforce_eager":false}'
 ```
 
-PD 端到端测试、业务验证和 Profiling 使用第 3 节的默认标准拒绝采样配置。
+切回 PD 端到端测试（含 PD-128K）、业务验证或 Profiling 时，恢复第 2、3 节的默认配置并重启相关服务。D 端恢复动态 EPLB 和标准拒绝采样，移除 `synthetic_acceptance_length`。
 
 ## 6. TPS 目标
 
