@@ -108,6 +108,16 @@ def serve_launch(render: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
     return argv, env
 
 
+def recipe_extra_env(recipe: dict[str, Any]) -> dict[str, str]:
+    extra_env = recipe.get("extra_env", {})
+    if not isinstance(extra_env, dict) or any(
+        not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str)
+        for key, value in extra_env.items()
+    ):
+        raise ValueError("Recipe extra_env must map shell variable names to strings")
+    return extra_env
+
+
 def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[str, Any]:
     recipe = config["recipe"]
     selection = render["selection"]
@@ -122,6 +132,7 @@ def render_single_node(config: dict[str, Any], render: dict[str, Any]) -> dict[s
         raise ValueError("Recipe selection differs from the requested single-node configuration")
 
     argv, env = serve_launch(render)
+    env = {**env, **recipe_extra_env(recipe)}
     cases = []
     for case in config["test_cases"]:
         if case.get("service_mode", "openai") != "openai" or case["model"] != argv[2]:
@@ -327,12 +338,7 @@ def render_pd_cluster(config: dict[str, Any], render: dict[str, Any]) -> dict[st
         "prefill": routing["groups"]["prefiller"][0],
         "decode": routing["groups"]["decoder"][0],
     }
-    extra_env = recipe.get("extra_env", {})
-    if not isinstance(extra_env, dict) or any(
-        not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(value, str)
-        for key, value in extra_env.items()
-    ):
-        raise ValueError("PD Recipe extra_env must map shell variable names to strings")
+    extra_env = recipe_extra_env(recipe)
 
     placeholders = {
         "$PREFILL_NODE_1": f"${{NODE_{role_indices['prefill']}_IP}}",
