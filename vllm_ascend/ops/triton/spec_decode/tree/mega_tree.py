@@ -80,7 +80,15 @@ class PackDflash2ScoreOperandsKernel(AscendTritonJitKernel["PackDflash2ScoreOper
         rank: int,
         ids_dtype: torch.dtype,
     ) -> "PackDflash2ScoreOperandsKernel.CompileKey":
-        return self.CompileKey(pred_vocab, succ_vocab, rows, depth, candidates, rank, ids_dtype)
+        return self.CompileKey(
+            pred_vocab=pred_vocab,
+            succ_vocab=succ_vocab,
+            rows=rows,
+            depth=depth,
+            candidates=candidates,
+            rank=rank,
+            ids_dtype=ids_dtype,
+        )
 
     def get_warmup_keys(
         self,
@@ -265,7 +273,15 @@ class BuildTreeBestFirstKernel(AscendTritonJitKernel["BuildTreeBestFirstKernel.C
         ids_dtype: torch.dtype,
         slots_dtype: torch.dtype,
     ) -> "BuildTreeBestFirstKernel.CompileKey":
-        return self.CompileKey(depth, candidates, width, lanes, id_block, ids_dtype, slots_dtype)
+        return self.CompileKey(
+            depth=depth,
+            candidates=candidates,
+            width=width,
+            lanes=lanes,
+            id_block=id_block,
+            ids_dtype=ids_dtype,
+            slots_dtype=slots_dtype,
+        )
 
     def get_warmup_keys(
         self,
