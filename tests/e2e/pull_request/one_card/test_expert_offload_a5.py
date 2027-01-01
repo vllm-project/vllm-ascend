@@ -27,7 +27,7 @@ from vllm_ascend.quantization.methods.w4a8.w4a8_mxfp4 import (
     AscendW4A8MXFPDSDynamicFusedMoEMethod,
     maybe_normalize_mxfp_scale_layout,
 )
-from vllm_ascend.utils import is_950
+from vllm_ascend.utils import is_950, vllm_version_is
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -238,6 +238,11 @@ class ExpertOffloadAuditWorker:
             runner.cudagraph_manager.run_fullgraph = observed_replay
         audit = runner._expert_offload_test_audit
         bindings = tuple(manager.bindings.values())
+        graph_manager = runner.cudagraph_manager
+        if vllm_version_is("0.36.0"):
+            capture_descs = graph_manager._capture_descs
+        else:
+            capture_descs = graph_manager.plan.capture_descs if graph_manager.plan is not None else {}
         snapshot = {
             "steps": list(audit["steps"]),
             "replays": audit["replays"],
@@ -246,9 +251,7 @@ class ExpertOffloadAuditWorker:
             "pool_addresses": [
                 {name: tensor.data_ptr() for name, tensor in buffer.items()} for buffer in manager.full_pool.buffers
             ],
-            "capture_sizes": sorted(
-                {desc.num_tokens for descs in runner.cudagraph_manager._capture_descs.values() for desc in descs}
-            ),
+            "capture_sizes": sorted({desc.num_tokens for descs in capture_descs.values() for desc in descs}),
             "layer_names": [binding.layer_name for binding in bindings],
             "loaded": all(binding.host_store.prepared for binding in bindings),
             "policy_steps": {binding.layer_name: binding.lrc.layer_step(0) for binding in bindings},

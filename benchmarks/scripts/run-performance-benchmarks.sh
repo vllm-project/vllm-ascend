@@ -248,7 +248,7 @@ run_serving_tests() {
     fi
 
     server_command="python3 \
-      -m vllm.entrypoints.openai.api_server \
+      -m vllm.entrypoints.launchers.api_server.entry \
       $server_args"
 
     # run the server

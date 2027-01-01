@@ -13,6 +13,13 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGra
 
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import ACL_MEMCPY_HOST_TO_DEVICE
+from vllm_ascend.utils import vllm_version_is
+
+
+def _capture_inputs(descs):
+    if vllm_version_is("0.36.0"):
+        return {"_capture_descs": {CUDAGraphMode.FULL: descs}, "_candidates": {}, "_decode_descs": {}}
+    return {"_capture_descriptors": lambda: iter(descs)}
 
 
 def test_graph_capacity_includes_speculative_and_padding_rows():
@@ -22,10 +29,15 @@ def test_graph_capacity_includes_speculative_and_padding_rows():
         desc = SimpleNamespace(num_tokens=tokens, uniform_token_count=uniform)
         assert manager._supports_graph_descriptor(desc) is expected
     descs = [SimpleNamespace(num_tokens=n, uniform_token_count=4) for n in (4, 8, 16)]
-    graph = SimpleNamespace(_capture_descs={"full": descs}, _candidates={(3, 0): [descs[-1]]})
+    graph = SimpleNamespace(**_capture_inputs(descs))
+    if vllm_version_is("0.36.0"):
+        graph._candidates[(3, 0)] = [descs[-1]]
     manager.prepare_graph_capture(graph, lambda: False)
-    assert graph._capture_descs["full"] == descs[:2]
-    assert graph._candidates[(3, 0)] == []
+    if vllm_version_is("0.36.0"):
+        assert graph._capture_descs[CUDAGraphMode.FULL] == descs[:2]
+        assert graph._candidates[(3, 0)] == []
+    else:
+        assert list(graph._capture_descriptors()) == descs[:2]
 
 
 @pytest.mark.parametrize("uniform_token_count", [1, 4])
@@ -42,12 +54,22 @@ def test_decode_dispatch_respects_filtered_graph_capacity(uniform_token_count):
         for n in (1, 2, 4)
     }
     graph = object.__new__(CudaGraphManager)
-    graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
-    graph._candidates = {(n * uniform_token_count, 0): [descs[n if n < 3 else 4]] for n in range(1, 5)}
-    graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4]]}
-    graph._graphs_captured = True
     graph._lora_dispatch_map = {}
+    if vllm_version_is("0.36.0"):
+        graph._capture_descs = {CUDAGraphMode.FULL: list(descs.values())}
+        graph._candidates = {(n * uniform_token_count, 0): [descs[n if n < 3 else 4]] for n in range(1, 5)}
+        graph._decode_descs = {(uniform_token_count, 0, 1): [descs[1], descs[1], descs[2], descs[4], descs[4]]}
+    else:
+        graph.plan = None
+        graph.ubatch_runner = None
+        graph.lora_capture_cases = [0]
+        graph._capture_descriptors = lambda: iter(descs.values())
     manager.prepare_graph_capture(graph, lambda: False)
+    if not vllm_version_is("0.36.0"):
+        assert graph.plan is None
+        assert graph.needs_capture()
+        assert graph.prepare_capture().capture_descs[CUDAGraphMode.FULL] == (descs[2], descs[1])
+    graph._graphs_captured = True
 
     for n in (1, 2, 3, 4):
         actual = graph.dispatch(n, n * uniform_token_count, uniform_token_count, 0)
@@ -72,9 +94,7 @@ def test_graph_replay_refreshes_experts_and_reuses_storage(expert_factory, manag
     )
     desc = SimpleNamespace(num_tokens=1, uniform_token_count=1)
     capture = Mock(side_effect=lambda *a, **k: not manager.has_prefill)
-    graph = SimpleNamespace(
-        device=binding.device, _capture_descs={"full": [desc]}, _candidates={}, capture=capture, run_fullgraph=Mock()
-    )
+    graph = SimpleNamespace(device=binding.device, capture=capture, run_fullgraph=Mock(), **_capture_inputs([desc]))
     manager.prepare_graph_capture(graph, lambda: True)
     assert graph.capture("model", progress_bar_desc="test") is True
     capture.assert_called_once_with("model", progress_bar_desc="test")
@@ -266,10 +286,9 @@ def test_lrc_graph_and_eager_share_history_and_victim_order(expert_factory, mana
     graph_manager.prepare_graph_capture(
         SimpleNamespace(
             device=graph.device,
-            _capture_descs={"full": [desc]},
-            _candidates={},
             capture=Mock(),
             run_fullgraph=Mock(),
+            **_capture_inputs([desc]),
         ),
         lambda: True,
     )

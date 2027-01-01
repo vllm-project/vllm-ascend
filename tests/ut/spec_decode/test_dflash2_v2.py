@@ -663,8 +663,8 @@ def test_lilicorr_graph_dispatch(context_only, enforce_eager, support, expected)
         speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
     assert manager.call_args.args[2] == expected
     assert manager.call_args.kwargs["decode_query_lens"] == {8: 4}
-    assert speculator.query_cudagraph_manager.speculator is speculator
-    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+    assert manager.return_value.speculator is speculator
+    assert manager.return_value.update_stream is speculator.update_stream
 
 
 def test_lilicorr_prepare_context_anchor_masks_only_graph_padding(monkeypatch):

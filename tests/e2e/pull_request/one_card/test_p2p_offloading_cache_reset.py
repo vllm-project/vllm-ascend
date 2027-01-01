@@ -8,6 +8,7 @@ import pytest
 from vllm import SamplingParams, TokensPrompt
 from vllm.config import KVTransferConfig
 from vllm.transformers_utils.utils import maybe_model_redirect
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.metrics.reader import Gauge
 
@@ -46,7 +47,7 @@ def test_p2p_cache_reset_with_absent_decoder(monkeypatch: pytest.MonkeyPatch) ->
                 "cpu_bytes_to_use": CPU_CACHE_BYTES,
                 "block_size": NPU_BLOCK_SIZE,
                 "spec_name": "TieringOffloadingSpec",
-                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": 0}],
+                "secondary_tiers": [{"type": "p2p", "host": "127.0.0.1", "port": get_open_port()}],
             },
         ),
     ) as runner:

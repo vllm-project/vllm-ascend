@@ -67,15 +67,19 @@ def _make_graph_manager(buffers, mode, uniform, capture_size):
     manager.decode_query_len = uniform
     manager.max_num_reqs = len(buffers.seq_lens_cpu)
     manager.decode_max_reqs = {uniform: manager.max_num_reqs}
-    manager._decode_descs = {}
     manager.varlen_decode = False
     manager.ubatch_runner = None
     manager.lora_capture_cases = [0]
-    manager._capture_descs = {}
-    manager._candidates = {}
     manager._lora_dispatch_map = {}
     manager._graphs_captured = True
-    manager._init_candidates()
+    if vllm_version_is("0.36.0"):
+        manager._capture_descs = {}
+        manager._decode_descs = {}
+        manager._candidates = {}
+        manager._init_candidates()
+    else:
+        manager.plan = None
+        manager.prepare_capture()
     return manager
 
 

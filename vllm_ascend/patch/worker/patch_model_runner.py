@@ -177,6 +177,8 @@ def initialize_kv_cache(
         is_profiling=is_profiling,
         piecewise_capture_available=piecewise_capture_available,
     )
+    if not vllm_version_is("0.36.0") and self.cudagraph_manager is not None:
+        self.release_graphs()
     self.cudagraph_manager = upstream.ModelCudaGraphManager(
         self.vllm_config,
         self.device,

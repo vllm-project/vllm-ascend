@@ -15,7 +15,7 @@
 | --- | --- | --- | --- | --- |
 | `idx_mapping_ptr`, `num_sampled_ptr`, `num_rejected_ptr` | Input | Request slots and verification counts | int32 | `[B]` each |
 | `stats_ptr` | Input / Output | Counts by source/length bucket, draft position and accepted/observed field | int64 | `[18, K, 2]` |
-| `last_bucket_ptr`, `last_valid_ptr` | Input / Output | Previous bucket markers and valid draft counts; clearing writes only bucket markers | int32 | `[R]` each |
+| `last_bucket_ptr`, `num_drafted_ptr` (`last_valid_ptr` on v0.36.0) | Input / Output | Previous bucket markers and valid draft counts; clearing writes only bucket markers | int32 | `[R]` each |
 | `K`, `K_PO2`, `launch_options` | Attribute | Draft width, padded width and compiler options | Integers / mapping | Host values |
 
 ## Constraints

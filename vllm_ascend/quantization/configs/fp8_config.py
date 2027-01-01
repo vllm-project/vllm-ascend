@@ -13,7 +13,7 @@ from vllm.models.deepseek_v4 import DeepseekV4FP8Config
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
-from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD
+from vllm_ascend.utils import FP8_METHOD, NATIVE_FP8_METHOD, vllm_version_is
 
 from ..methods import get_scheme_class
 from ..utils import is_fused_moe_layer
@@ -116,14 +116,18 @@ class AscendFp8Config(Fp8Config):
 
     def _is_layer_skipped(self, prefix: str) -> bool:
         """Allow flat checkpoint prefixes to match layers under a model wrapper."""
-        if not getattr(self, "ignored_layers", None):
+        if not self.ignored_layers:
             return False
 
-        match_mode = getattr(self, "ignored_layers_match_mode", "exact")
-        if is_layer_skipped(prefix, self.ignored_layers, self.packed_modules_mapping, match_mode=match_mode):
+        if vllm_version_is("0.36.0"):
+            if is_layer_skipped(
+                prefix, self.ignored_layers, self.packed_modules_mapping, match_mode=self.ignored_layers_match_mode
+            ):
+                return True
+        elif self.is_ignored(prefix):
             return True
 
-        if match_mode == "suffix":
+        if self.ignored_layers_match_mode == "suffix":
             return False
 
         if is_layer_skipped(prefix, self.ignored_layers, self.packed_modules_mapping, match_mode="suffix"):
