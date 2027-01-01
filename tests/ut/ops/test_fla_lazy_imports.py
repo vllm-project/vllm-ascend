@@ -117,6 +117,7 @@ class TestFLALazyImports(unittest.TestCase):
             prenorm=True,
             residual_in_fp32=True,
             out=out,
+            token_indices=None,
         )
 
     def test_worker_registers_after_device_selection_before_model_runner(self):
@@ -133,23 +134,27 @@ class TestFLALazyImports(unittest.TestCase):
         runner_module.__dict__.update(NPUModelRunner=lambda *args: events.append("model_runner"))
         namespace = {
             "register_ascend_fla_customop": lambda: events.append("register"),
-            "init_workspace_manager": Mock(),
             "get_ascend_config": lambda: SimpleNamespace(
                 ascend_compilation_config=SimpleNamespace(
                     enable_static_kernel=False, enable_super_kernel=False, enable_npugraph_ex=False
                 )
             ),
             "logger": Mock(),
+            # init_device arms an atexit reporter after device selection; stub it so
+            # the function can be introspected in isolation here.
+            "atexit": Mock(),
         }
         init_device = _load_function("vllm_ascend/worker/worker.py", "init_device", namespace)
-        init_wam = _load_function("vllm_ascend/worker/worker.py", "_init_workspace_and_model_runner", namespace)
         make_model_runner = _load_function("vllm_ascend/worker/worker.py", "_make_model_runner", namespace)
         worker: SimpleNamespace = SimpleNamespace(
             _init_device=select_device,
-            _init_workspace_and_model_runner=lambda: init_wam(worker),
+            _init_workspace_and_model_runner=lambda: setattr(worker, "model_runner", worker._make_model_runner()),
             _make_model_runner=lambda: make_model_runner(worker),
+            _describe_worker_device=lambda: "npu:0",
+            _report_unclean_exit=lambda: None,
             vllm_config=SimpleNamespace(is_mm_encoder_only=False),
             rank=1,
+            _unclean_exit_reporter_armed=False,
         )
         with patch.dict(sys.modules, {"vllm_ascend.worker.v2.model_runner": runner_module}):
             init_device(worker)
@@ -160,8 +165,10 @@ class TestFLAImportBoundaries(unittest.TestCase):
     def test_discovery_paths_have_no_eager_fla_imports(self):
         paths = [
             "device/device_op.py",
+            "ops/head_parallel.py",
             "ops/kda.py",
             "ops/layernorm.py",
+            "models/glm5next/model.py",
             "models/glm5next/kda.py",
             "models/glm5next/ops/kda.py",
         ]
@@ -178,12 +185,25 @@ class TestFLAImportBoundaries(unittest.TestCase):
                 else:
                     self.generic_visit(node)
 
-            def visit_ImportFrom(self, node):
+            def check_module(self, node, module):
                 # Importing a Kimi or GLM5Next submodule also loads its model package and FLA.
-                if node.module and node.module.startswith(
-                    ("vllm.third_party.flash_linear_attention", "vllm.models.kimi_k3", "vllm.models.glm5next")
+                if module.startswith(
+                    (
+                        "vllm.third_party.flash_linear_attention",
+                        "vllm.models.kimi_k3",
+                        "vllm.models.glm5next",
+                    )
                 ):
-                    raise AssertionError(f"eager FLA import at line {node.lineno}: {node.module}")
+                    raise AssertionError(f"eager FLA import at line {node.lineno}: {module}")
+
+            def visit_Import(self, node):
+                for alias in node.names:
+                    self.check_module(node, alias.name)
+
+            def visit_ImportFrom(self, node):
+                self.check_module(node, node.module or "")
+                for alias in node.names:
+                    self.check_module(node, f"{node.module or ''}.{alias.name}")
 
         for path in paths:
             with self.subTest(path=path):

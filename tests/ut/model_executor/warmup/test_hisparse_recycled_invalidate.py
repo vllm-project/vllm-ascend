@@ -98,7 +98,7 @@ def test_warmup_uses_negative_state_without_invalidating_live_rows(binding):
         binding.sentinel, binding.sentinel, (0,) * BUCKET, 3, 10240, 128, 2048, grid=(2, 1, 5)
     )
     binding.sentinel_launch.assert_called_once_with(
-        binding.sentinel, binding.sentinel, *([0] * BUCKET), 3, 10240, 128, 2048
+        binding.sentinel, binding.sentinel, (0,) * BUCKET, 3, 10240, 128, 2048
     )
     binding.flag_warmup.assert_called_once_with(binding.sentinel, binding.sentinel, binding.flags, 0, 3, 10240, 7, 2048)
     assert binding.worker._pending_invalid_block_ids == [9, 1, 9]
@@ -176,7 +176,7 @@ def test_recycled_bucket_boundaries_deduplicate_and_pad(binding, ids):
     assert binding.launch.call_count == len(padded) // BUCKET
     for i, invocation in enumerate(binding.launch.call_args_list):
         chunk = padded[i * BUCKET : (i + 1) * BUCKET]
-        assert invocation.args == (binding.sentinel, states, *chunk, 3, 10240, 128, 2048)
+        assert invocation.args == (binding.sentinel, states, tuple(chunk), 3, 10240, 128, 2048)
 
 
 @pytest.mark.parametrize("active,count,use_flags", [(7, 255, False), (7, 256, True), (8, 64, False), (8, 65, True)])
@@ -251,5 +251,25 @@ def test_recycled_ids_use_precompiled_kernel_without_per_bucket_upload(binding):
     states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
     assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
     assert compiled.__getitem__.call_args_list == [call((2, 1, 5)), call((2, 2, 5))]
-    binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * (BUCKET - 1)))
+    binding.launch.assert_called_once_with(binding.sentinel, states, (1,) + (9,) * (BUCKET - 1))
     assert binding.upload.call_count == 2
+
+
+def test_legacy_launcher_flattens_blocks_after_warmup(binding):
+    binding.sentinel_launch.side_effect = [TypeError("launch expects 47 arguments, got 16"), None]
+    owner = recycled.RecycledGroupInvalidator.bind(binding.worker)
+    assert binding.sentinel_launch.call_args_list == [
+        call(binding.sentinel, binding.sentinel, (0,) * BUCKET, 3, 10240, 128, 2048),
+        call(binding.sentinel, binding.sentinel, *([0] * BUCKET), 3, 10240, 128, 2048),
+    ]
+    states = _tensor(binding.device, address=0x3000000, shape=(2,), dtype=torch.int64)
+    assert owner.try_call(binding.worker, binding.worker._pending_invalid_block_ids, states)
+    binding.launch.assert_called_once_with(binding.sentinel, states, 1, *([9] * (BUCKET - 1)), 3, 10240, 128, 2048)
+
+
+@pytest.mark.parametrize("message", ["launch expects 17 arguments, got 16", "invalid argument type"])
+def test_unrelated_warmup_errors_propagate(binding, message):
+    binding.sentinel_launch.side_effect = TypeError(message)
+    with pytest.raises(TypeError, match=message):
+        recycled.RecycledGroupInvalidator.bind(binding.worker)
+    binding.sentinel_launch.assert_called_once()

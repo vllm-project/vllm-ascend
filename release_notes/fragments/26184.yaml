@@ -1,0 +1,8 @@
+pr: 26184
+entries:
+  - category: feature
+    text: >-
+      On A3 and A5, LoRA now uses Triton for BGMV and SGMV projections in eager
+      and graph modes without requiring the native LoRA extension. Narrow output
+      slices and FP32 classification logits are supported.
+    hardware: [A3, A5]

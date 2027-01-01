@@ -153,15 +153,11 @@ class EngramModelState(AscendModelState):
         # this step is only known here; engram overlap dispatch keys off it.
         self._cg_mode = cudagraph_mode
         if self._replay_groups is None:
-            from vllm_ascend.core.kv_cache_compat import get_group_layout
-            from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
-
-            specs = [get_group_layout(group) for group in kv_cache_config.kv_cache_groups]
-            windows = [int(getattr(spec, "prefix_replay_tokens", getattr(spec, "sliding_window", 0))) for spec in specs]
+            groups = kv_cache_config.kv_cache_groups
             self._replay_groups = (
-                max(windows, default=0),
+                max((group.prefix_replay_tokens for group in groups), default=0),
                 torch.tensor(
-                    [i for i, spec in enumerate(specs) if is_prefix_cacheable(spec)],
+                    [i for i, group in enumerate(groups) if group.prefix_cacheable],
                     dtype=torch.int32,
                     device=self.device,
                 ),
@@ -350,7 +346,7 @@ class EngramModelState(AscendModelState):
         return self._engram_inputs is not None
 
     def prepare_engram(self) -> dict[str, Any]:
-        """Refresh buffers once inside eager forward or before FULL replay."""
+        """Refresh buffers once inside eager forward or before graph replay."""
         assert self._engram_inputs is not None
         model_inputs = self.model.prepare_engram_inputs(**self._engram_inputs)
         self._engram_inputs = None

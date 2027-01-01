@@ -115,19 +115,19 @@ If you prefer not to use the Docker image, you can build from source. Install vL
 
 1. Clone and install vLLM:
 
-   ```bash
-   git clone https://github.com/vllm-project/vllm.git
-   cd vllm
-   pip install -e .
-   ```
+    ```bash
+    git clone https://github.com/vllm-project/vllm.git
+    cd vllm
+    pip install -e .
+    ```
 
 2. Clone and install the vLLM Ascend repository:
 
-   ```bash
-   git clone https://github.com/vllm-project/vllm-ascend.git
-   cd vllm-ascend
-   pip install -e .
-   ```
+    ```bash
+    git clone https://github.com/vllm-project/vllm-ascend.git
+    cd vllm-ascend
+    pip install -e .
+    ```
 
 **Installation Verification:**
 
@@ -163,7 +163,6 @@ Single-node deployment runs both Prefill and Decode on the same node. The follow
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
     # Reduce memory fragmentation and avoid out-of-memory errors.
-
     # Ensure the model path matches the directory recorded during download
     vllm serve Eco-Tech/Qwen3-VL-30B-A3B-Instruct-w8a8-mxfp8 \
       --host 0.0.0.0 \
@@ -238,6 +237,7 @@ Key Parameter Descriptions:
 - `--limit-mm-per-prompt.video 0` disables video inputs and saves memory for image-only serving.
 - `--allowed-local-media-path /media` allows requests to use local files such as `file:///media/test.mp4`.
 - `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'` enables full decode ACLGraph replay to reduce dispatch overhead.
+- The vLLM recipe for this vision-language model does not configure a tool-call parser, so the launch commands above do not set `--enable-auto-tool-choice` or `--tool-call-parser`. If your client sends `tools` with `tool_choice: "auto"`, add `--enable-auto-tool-choice` and a compatible `--tool-call-parser` to the serving command; otherwise vLLM rejects the request with HTTP 400.
 
 Common Issues Tip: If you encounter issues, please refer to the [Public FAQs](../../faqs.md) for troubleshooting.
 
@@ -389,7 +389,7 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, refer to [Public FAQs](../../faqs.md). This section covers model-specific issues for Qwen3-VL-30B-A3B-Instruct and the container startup error described under [glibc version error when starting the container](#docker-runtime-glibc-faq).
 
 ### Q1: Why does the service report OOM during startup?
 
@@ -431,6 +431,6 @@ For common environment, installation, and general parameter issues, refer to [Pu
 
 **Solution:** Enable chat template application in the evaluation configuration. For lm_eval-based multimodal tasks, set `apply_chat_template` to true.
 
-### Container Start Fails with a Glibc Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

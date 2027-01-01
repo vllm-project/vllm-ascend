@@ -16,10 +16,10 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.utils import AttentionGroup
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.dcp_test_utils import local_visible_lengths
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
@@ -745,6 +745,15 @@ def test_a3_int8_prefill_keeps_native_dispatch(monkeypatch, mock_union_ops):
     native.assert_called_once()
     assert native.call_args.args[0].dtype == torch.bfloat16
     assert native.call_args.args[1] is cache and native.call_args.args[2] is indices
+
+    monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
+    valid_counts = (indices >= 0).sum(-1, dtype=torch.int32)
+    with patch.object(msa_m3_module, "_minimax_m3_sparse_attn_gbsa") as gbsa:
+        impl.forward(layer, query, cache, (None, (indices, valid_counts), None), output)
+    kwargs = gbsa.call_args.kwargs
+    assert kwargs["ordered_counts"] is valid_counts and kwargs["gbsa_metadata_cache"] is not None
+    torch.testing.assert_close(kwargs["int8_k_scale"], cache[2].squeeze(-1))
+    assert kwargs["int8_v_scale"] is layer.int8_v_scale and kwargs["int8_p_scale"] is layer.int8_p_scale
     union.assert_not_called()
     counts.assert_not_called()
     for extension in mock_union_ops[-1]:
@@ -772,7 +781,6 @@ def test_fp8_fallback_without_union_reuses_only_fused_topk(monkeypatch, mock_gbs
         msa_m3_module, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A5)
     )
     monkeypatch.setattr(msa_m3_module, "_USE_ASCENDC_INDEX_SCORE_PREFILL", True)
-    monkeypatch.setattr(msa_m3_module, "_can_use_index_score_topk_fusion", lambda topk: topk == 16)
     impl = AscendMiniMaxM3SparseImpl(
         16, 128, 0.5, 1, "fp8", topk_blocks=16, sparse_block_size=128, main_kv_cache_format="fp8_fallback"
     )
@@ -1490,13 +1498,9 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     ):
         monkeypatch.setattr(msa_m3_module, name, value)
 
-    def fill_local_lengths(source, out, world, owner, page):
-        torch.testing.assert_close(source, global_lengths, rtol=0, atol=0)
-        out.copy_(local_visible_lengths(source, world, owner, page))
-
-    lengths = MagicMock(side_effect=fill_local_lengths)
     remap = MagicMock()
-    monkeypatch.setattr(msa_m3_module, "build_local_key_lengths", lengths)
+    prepare = MagicMock()
+    monkeypatch.setattr(msa_m3_module, "prepare_index_decode", prepare)
     monkeypatch.setattr(msa_m3_module, "remap_index_slots", remap)
     span = 128 * tp * n
     spec = AscendSFAIndexerCacheSpec(
@@ -1516,7 +1520,6 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         builder.local_seq_lens_buffer,
         builder.local_page_limit_buffer,
         builder.index_slot_mapping,
-        builder.index_query_offsets,
     ]
     assert len({tensor.data_ptr() for tensor in persistent}) == len(persistent)
     common = _create_common_attn_metadata(BatchSpec(seq_lens, query_lens), span, device)
@@ -1526,12 +1529,10 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
     active, addresses = split[2] // query_len, None
     input_lengths = common.seq_lens.clone()
     for step in range(2):
-        lengths.reset_mock()
         remap.reset_mock()
+        prepare.reset_mock()
+        builder.local_page_limit_buffer.fill_(-1)
         common.block_table_tensor.add_(step)
-        global_lengths = common.seq_lens[:active]
-        if local_blocks:
-            global_lengths = (global_lengths - 1).clamp_min(0) // 128 * 128
         metadata = (
             group.build_metadata_for_cudagraph_capture(common)
             if step and not split[1]
@@ -1539,21 +1540,28 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
         )
         assert (metadata.num_decodes, metadata.num_prefills) == (active, split[1])
         torch.testing.assert_close(common.seq_lens, input_lengths, rtol=0, atol=0)
-        remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
-        buffers = [metadata.slot_mapping, builder.context_len_buffer, builder.index_query_offsets]
+        assert metadata.slot_mapping.data_ptr() == builder.index_slot_mapping.data_ptr()
+        assert metadata.slot_mapping.numel() == common.slot_mapping.numel()
+        decode = metadata.decode
+        if active:
+            assert decode.context_lens.data_ptr() == builder.context_len_buffer.data_ptr()
+            assert decode.local_seq_lens.data_ptr() == builder.local_seq_lens_buffer.data_ptr()
+            assert decode.local_page_limits.data_ptr() == builder.local_page_limit_buffer.data_ptr()
+            assert decode.local_page_limits.numel() == active * query_len
+            slots = common.slot_mapping, metadata.slot_mapping
+            lens = decode.seq_lens, decode.context_lens, decode.local_seq_lens
+            prepare.assert_called_once_with(
+                *slots, *lens, builder.local_page_limit_buffer, tp, rank, query_len, local_blocks
+            )
+            remap.assert_not_called()
+        else:
+            prepare.assert_not_called()
+            remap.assert_called_once_with(common.slot_mapping, metadata.slot_mapping, tp, rank)
+            assert not builder.local_page_limit_buffer.any()
+        buffers = [metadata.slot_mapping, builder.context_len_buffer]
         if metadata.prefill is not None:
             buffers += [metadata.prefill.cu_seqlens_q, metadata.prefill.context_lens]
         if active:
-            decode = metadata.decode
-            lengths.assert_called_once()
-            torch.testing.assert_close(decode.local_seq_lens, local_visible_lengths(global_lengths, tp, rank, 128))
-            assert lengths.call_args.args[0].data_ptr() == builder.local_seq_lens_buffer.data_ptr()
-            visible = (
-                (common.seq_lens[:active, None] - query_len + torch.arange(query_len, dtype=torch.int32) + 128) // 128
-            ).clamp_min(0)
-            expected_limits = local_visible_lengths((visible - local_blocks).clamp_min(0), tp, rank, 1).flatten()
-            torch.testing.assert_close(decode.local_page_limits, expected_limits, rtol=0, atol=0)
-            assert (builder.local_page_limit_buffer[expected_limits.numel() :] == 0).all()
             assert n != 1 or decode.block_table.data_ptr() == common.block_table_tensor.data_ptr()
             buffers += [
                 decode.block_table,
@@ -1565,7 +1573,6 @@ def test_sharded_indexer_metadata_routes_lengths_and_preserves_buffers(
             if decode.start_loc is not None:
                 buffers.append(decode.start_loc)
         else:
-            lengths.assert_not_called()
             assert metadata.decode is None or metadata.decode.seq_lens.numel() == 0
         pointers = [tensor.data_ptr() for tensor in buffers]
         assert addresses is None or pointers == addresses
@@ -2297,7 +2304,10 @@ def test_indexer_cp_validates_before_text_model_loading(monkeypatch, field, valu
 
 @pytest.mark.parametrize("tp,rank", [(tp, rank) for tp in (2, 4) for rank in range(tp)])
 @pytest.mark.parametrize("packed", [False, True])
-def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(monkeypatch, tp, rank, packed):
+@pytest.mark.parametrize("checkpoint_dtype", [torch.int64, torch.uint8, torch.float8_e8m0fnu])
+def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(
+    monkeypatch, tp, rank, packed, checkpoint_dtype
+):
     monkeypatch.setattr(msa_m3_module, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(msa_m3_module, "get_parallel_op", lambda *args: (None, None, None))
     monkeypatch.setattr(
@@ -2305,21 +2315,26 @@ def test_indexer_cp_weight_loaders_preserve_main_shards_and_full_index_query(mon
     )
     if packed:
         layer = msa_m3_module.AscendMiniMaxM3QKVParallelLinearWithIndexer(8, 4, 8, 4, 4, 4, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (32, 16, 16, 16, 4)]
-        local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:]
+        rows: tuple[int, ...] = (32, 16, 16, 16, 4)
     else:
         layer = AscendMiniMaxM3IndexerLinear(8, 4, 128, replicate_index_query=True)
-        parts = [torch.arange(n * 8).view(n, 8) for n in (512, 128)]
-        local = parts
+        rows = (512, 128)
+
+    # At TP=4 the smallest Q shard has 8 rows. Width 33 covers all bytes without repeating at rank boundaries.
+    width = 8 if checkpoint_dtype == torch.int64 else 33
+    storage_dtype = torch.uint8 if checkpoint_dtype == torch.float8_e8m0fnu else checkpoint_dtype
+    parts = [(torch.arange(n * width) + i).to(storage_dtype).reshape(n, width) for i, n in enumerate(rows)]
+    local = [part.chunk(tp)[rank] for part in parts[:3]] + parts[3:] if packed else parts
     layer.tp_size, layer.tp_rank = tp, rank
     expected, offset = torch.cat(local), 0
     param = torch.nn.Parameter(torch.empty_like(expected), requires_grad=False)
     param.output_dim = 0
     shard_ids = layer.shard_ids if packed else ("index_q", "index_k")
     for shard, weight, piece in zip(shard_ids, parts, local):
-        layer.weight_loader(param, weight, shard)
+        checkpoint = weight.view(checkpoint_dtype)
+        layer.weight_loader(param, checkpoint, shard)
         v2 = MagicMock()
-        layer.weight_loader_v2(v2, weight, shard)
+        layer.weight_loader_v2(v2, checkpoint, shard)
         args = v2.load_qkv_weight.call_args.kwargs
         assert (args["shard_offset"], args["shard_size"], args["tp_rank"]) == (offset, len(piece), rank)
         source_rank = rank if shard == "q" else rank // args["num_heads"]
@@ -2848,6 +2863,21 @@ def test_sharded_index_score_dispatch_and_errors(monkeypatch, fused_index_ops, e
     assert caught.value is failure
     gather.assert_not_called()
     assert fused_index_ops.call_args.kwargs["return_choice"] == 2
+
+
+@pytest.mark.parametrize(
+    "heads,tokens,packed_rows,local_only",
+    [(4, 191, None, False), (4, 192, None, True), (5, 192, None, False), (4, 0, 10_000, False)],
+)
+def test_index_page_exchange(monkeypatch, heads, tokens, packed_rows, local_only):
+    group = MagicMock(world_size=4)
+    exchange = MagicMock()
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    rows = heads * tokens if packed_rows is None else packed_rows
+    packed = torch.empty(rows, 16, 2, dtype=torch.int32)
+    _, owned = msa_m3_npu_module._exchange_index_pages(packed, tokens, group)
+    assert owned is exchange.called is local_only
+    assert group.all_gather.called is not local_only
 
 
 def test_index_score_skips_derivation_when_counts_unused(fused_index_ops: MagicMock) -> None:

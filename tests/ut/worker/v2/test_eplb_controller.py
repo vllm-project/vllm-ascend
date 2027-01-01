@@ -11,6 +11,7 @@ from vllm.model_executor.models.interfaces import SupportsMultiModal
 
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.eplb import AscendEPLBController, _unwrap_moe
 
 
@@ -116,9 +117,14 @@ class TestAscendEPLBController(unittest.TestCase):
                 self.assertEqual(controller._has_registered_models, enabled)
                 if enabled:
                     # vLLM main names the draft entry for the EPLB step log.
-                    controller.state.add_model.assert_called_once_with(
-                        speculator.model, draft_config, model_name="draft (draft)"
-                    )
+                    if vllm_version_is("0.36.0"):
+                        controller.state.add_model.assert_called_once_with(
+                            speculator.model, draft_config, model_name="draft (draft)"
+                        )
+                    else:
+                        controller.state.add_model.assert_called_once_with(
+                            speculator.model, draft_config, model_name="draft (draft)", is_draft=True
+                        )
                     speculator.set_eplb_state.assert_called_once_with(controller.state)
                 else:
                     controller.state.add_model.assert_not_called()

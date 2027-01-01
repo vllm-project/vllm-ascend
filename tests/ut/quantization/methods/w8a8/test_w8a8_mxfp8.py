@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.model_loader.reload import layerwise
 from vllm.model_executor.utils import get_live_param, kernel_parameters
 
 from tests.ut.base import TestBase
@@ -15,6 +16,7 @@ from tests.ut.quantization.conftest_quantization import (
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
+from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
     AscendW8A8MXFP8DSDynamicLinearMethod,
     AscendW8A8MXFP8DynamicFusedMoEMethod,
@@ -23,7 +25,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 )
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
-from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ, ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import ParallelOProjection, WeightSwitchConfig
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
@@ -92,7 +94,7 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.scheme.process_weights_after_loading(layer)
         self.assertTrue(hasattr(layer, "_mxfp8_original_shapes"))
         self.assertEqual(layer._mxfp8_original_shapes["weight"], (128, 256))
-        self.assertTrue(layer._mxfp8_transformed)
+        self.assertTrue(layer._already_called_process_weights_after_loading)
         self.assertEqual(layer.weight_scale.shape, (4, 128, 2))
         self.assertTrue(layer.weight.data.is_contiguous())
         self.assertTrue(layer.weight_scale.data.is_contiguous())
@@ -197,6 +199,89 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.assertEqual(layer.weight_scale.shape, (2, 64, 2))
         mock_cast.assert_not_called()
 
+    @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
+    @patch("torch_npu.npu_format_cast")
+    def test_agmm_v3_keeps_nd_views_after_nz_conversion(self, cast, _):
+        layer = nn.Module()
+        weight = torch.randn(128, 256).to(torch.float8_e4m3fn)
+        scales = torch.arange(128 * 8).reshape(128, 8).to(torch.uint8)
+        layer.weight = nn.Parameter(weight, requires_grad=False)
+        layer.weight_scale = nn.Parameter(scales, requires_grad=False)
+        layer.register_buffer("agmm_v3_weight", None, persistent=False)
+        layer.register_buffer("agmm_v3_scale", None, persistent=False)
+        cast.return_value = weight.t().contiguous()
+
+        self.scheme.process_weights_after_loading(layer)
+
+        self.assertEqual(layer.agmm_v3_weight.stride(), (1, 256))
+        self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
+        torch.testing.assert_close(layer.agmm_v3_weight.float(), weight.t().float())
+        expected = scales.reshape(128, 4, 2)
+        torch.testing.assert_close(layer.agmm_v3_scale, expected)
+        self.assertEqual(layer.weight.data_ptr(), cast.return_value.data_ptr())
+        self.assertTrue(cast.call_args.args[0].is_contiguous())
+        torch.testing.assert_close(cast.call_args.args[0].float(), weight.t().float())
+        self.assertNotEqual(layer.weight_scale.data_ptr(), scales.data_ptr())
+        self.assertTrue(layer.weight_scale.is_contiguous())
+        torch.testing.assert_close(layer.weight_scale, expected.transpose(0, 1))
+
+        qmm_weight_ptr = layer.weight.data_ptr()
+        qmm_scale_ptr = layer.weight_scale.data_ptr()
+        v3_weight = layer.agmm_v3_weight
+        v3_scale = layer.agmm_v3_scale
+        for restore in ("direct", "direct", "manual"):
+            new_weight = torch.randn(weight.shape).to(weight.dtype)
+            new_scales = torch.randint(0, 255, scales.shape, dtype=scales.dtype)
+            if restore == "manual":
+                # Manual restore exposes a transposed view with different strides.
+                self.scheme.restore_weights_for_rl_loading(layer)
+            else:
+                # Direct reload uses checkpoint views over the existing QMM storage.
+                layer.weight.data = layer.weight.data.view_as(new_weight)
+                layer.weight_scale.data = layer.weight_scale.data.view_as(new_scales)
+                del layer._already_called_process_weights_after_loading
+            layer.weight.data.copy_(new_weight)
+            layer.weight_scale.data.copy_(new_scales)
+            self.scheme.process_weights_after_loading(layer)
+
+            self.assertIs(layer.agmm_v3_weight, v3_weight)
+            self.assertIs(layer.agmm_v3_scale, v3_scale)
+            self.assertEqual(layer.agmm_v3_weight.data_ptr(), weight.data_ptr())
+            self.assertEqual(layer.agmm_v3_scale.data_ptr(), scales.data_ptr())
+            self.assertEqual(layer.weight.data_ptr(), qmm_weight_ptr)
+            self.assertEqual(layer.weight_scale.data_ptr(), qmm_scale_ptr)
+            expected_scale = new_scales.reshape(128, 4, 2)
+            torch.testing.assert_close(layer.agmm_v3_weight.float(), new_weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(layer.agmm_v3_scale, expected_scale)
+            torch.testing.assert_close(layer.weight.float(), new_weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(layer.weight_scale, expected_scale.transpose(0, 1))
+
+    def test_agmm_v3_refreshes_nd_views_on_layerwise_reload(self):
+        layer = nn.Module()
+        layer.quant_method = AscendLinearMethod(self.scheme)
+        layer.weight = nn.Parameter(torch.zeros(32, 128, dtype=torch.float8_e4m3fn), requires_grad=False)
+        layer.weight_scale = nn.Parameter(torch.zeros(32, 4, dtype=torch.uint8), requires_grad=False)
+        layer.register_buffer("agmm_v3_weight", None, persistent=False)
+        layer.register_buffer("agmm_v3_scale", None, persistent=False)
+        layerwise.record_metadata_for_reloading(layer)
+        self.scheme.process_weights_after_loading(layer)
+        v3_weight = layer.agmm_v3_weight
+        v3_scale = layer.agmm_v3_scale
+
+        for _ in range(2):
+            weight = torch.randn(32, 128).to(torch.float8_e4m3fn)
+            scale = torch.randint(0, 255, (32, 4), dtype=torch.uint8)
+            layerwise.initialize_layerwise_reload(layer)
+            layer.weight.weight_loader(layer.weight, weight)
+            layer.weight_scale.weight_loader(layer.weight_scale, scale)
+            layerwise.finalize_layerwise_reload(layer, create_mock_vllm_config().model_config)
+
+            self.assertIs(layer.agmm_v3_weight, v3_weight)
+            self.assertIs(layer.agmm_v3_scale, v3_scale)
+            torch.testing.assert_close(v3_weight.float(), weight.t().float(), rtol=0, atol=0)
+            torch.testing.assert_close(v3_scale, scale.reshape(32, 2, 2))
+
     def test_restore_after_process_returns_original_shape(self):
         layer = nn.Module()
         layer.weight = nn.Parameter(torch.randn(128, 256).to(torch.float8_e4m3fn), requires_grad=False)
@@ -207,7 +292,7 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
         self.scheme.restore_weights_for_rl_loading(layer)
         self.assertEqual(layer.weight.shape, original_weight_shape)
         self.assertEqual(layer.weight_scale.shape, original_scale_shape)
-        self.assertFalse(layer._mxfp8_transformed)
+        self.assertFalse(layer._already_called_process_weights_after_loading)
 
     @patch("vllm_ascend.utils._should_trans_nz", return_value=True)
     @patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
@@ -251,6 +336,64 @@ class TestAscendW8A8MXFP8LinearMethod(TestBase):
             torch.testing.assert_close(layer.weight_scale, new_s.reshape(128, 4, 2).transpose(0, 1))
         mock_cast.assert_called_once()
         self.assertEqual(mock_cast.call_args.kwargs["customize_dtype"], torch.float8_e4m3fn)
+
+    def test_reload_matches_cached_nz_format_before_copy(self):
+        # Model the A5 copy restriction on CPU, including an NZ variant returned by the initial cast.
+        nz_format = 50  # FRACTAL_NZ_C0_16
+
+        class NZWeight(torch.Tensor):
+            @property
+            def device(self):
+                return SimpleNamespace(type="npu")
+
+            def copy_(self, src, non_blocking=False):
+                if not isinstance(src, NZWeight):
+                    raise AssertionError("Cannot copy an ND weight into the cached NZ buffer")
+                return super().copy_(src, non_blocking=non_blocking)
+
+        def get_format(weight):
+            return nz_format if isinstance(weight, NZWeight) else ACL_FORMAT_FRACTAL_ND
+
+        def cast(weight, fmt, **kwargs):
+            return weight.clone().as_subclass(NZWeight)
+
+        for single_group in (False, True):
+            with (
+                self.subTest(single_group=single_group),
+                patch("torch_npu.get_npu_format", side_effect=get_format),
+                patch("torch_npu.npu_format_cast", side_effect=cast) as mock_cast,
+            ):
+                weight = torch.randn(16, 128).to(torch.float8_e4m3fn)
+                scale = torch.randint(0, 255, (16, 4), dtype=torch.uint8)
+                layer = SimpleNamespace(
+                    weight=SimpleNamespace(data=torch.zeros_like(weight)),
+                    weight_scale=SimpleNamespace(data=torch.zeros_like(scale)),
+                    _single_group_gmm_nz=single_group,
+                )
+                self.scheme.process_weights_after_loading(layer)
+                weight_ptr = layer.weight.data.data_ptr()
+                scale_ptr = layer.weight_scale.data.data_ptr()
+
+                # vLLM restores checkpoint parameters and clears the guard before post-processing.
+                layer.weight.data = weight
+                layer.weight_scale.data = scale
+                del layer._already_called_process_weights_after_loading
+                self.scheme.process_weights_after_loading(layer)
+                self.assertEqual(layer.weight.data.data_ptr(), weight_ptr)
+                self.assertEqual(layer.weight_scale.data.data_ptr(), scale_ptr)
+                self.assertEqual(layer._mxfp8_gmm_nz_layout, single_group)
+
+                expected_weight = weight.T
+                expected_scale = scale.reshape(16, 2, 2).transpose(0, 1)
+                if single_group:
+                    expected_weight = expected_weight.unsqueeze(0)
+                    expected_scale = expected_scale.unsqueeze(0)
+                actual_weight = layer.weight.data.as_subclass(torch.Tensor)
+                torch.testing.assert_close(actual_weight.float(), expected_weight.float(), rtol=0, atol=0)
+                torch.testing.assert_close(layer.weight_scale.data, expected_scale)
+                self.assertEqual(
+                    [call.args[1] for call in mock_cast.call_args_list], [ACL_FORMAT_FRACTAL_NZ, nz_format]
+                )
 
     @patch("torch_npu.npu_format_cast")
     def test_fused_preprocess_owns_nz_conversion(self, mock_cast):
@@ -764,8 +907,17 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         for call, original in zip(nz_weights.call_args_list, originals[:2]):
             torch.testing.assert_close(call.args[0].float(), original.float(), rtol=0, atol=0)
         self.assertIs(layer.cann_mega_moe_w13_weight_list, weights.w1)
-        self.assertIs(weight_views[0], weights.w1)
-        self.assertIs(weight_views[2], weights.w1_scale)
+        self._check_eplb_weight_views(weight_views, weights)
+
+    def _check_eplb_weight_views(self, views, weights):
+        for view, experts in zip(views[:2], (weights.w1, weights.w2), strict=True):
+            for tensor, expert in zip(view, experts, strict=True):
+                self.assertIs(tensor, expert)
+            # Gloo allocates receive buffers from the registered byte views.
+            buffer = torch.empty_like(view.view(torch.uint8))
+            self.assertEqual(buffer.nz_cast_spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+        self.assertIs(views[2], weights.w1_scale)
+        self.assertIs(views[3], weights.w2_scale)
 
     def test_per_expert_nz_weights_casts_each_npu_expert(self):
         npu_clone = Mock()
@@ -863,10 +1015,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         weight_views = self.scheme.get_eplb_weight_views(layer)
         fused_weights = self.scheme.get_fused_mc2_weights(layer)
         self.assertTrue(self.scheme.supports_eplb)
-        self.assertIs(weight_views[0], layer.w13_weight_list)
-        self.assertIs(weight_views[1], layer.w2_weight_list)
-        self.assertIs(weight_views[2], layer.w13_weight_scale_list)
-        self.assertIs(weight_views[3], layer.w2_weight_scale_list)
+        self._check_eplb_weight_views(weight_views, fused_weights)
         self.assertIs(fused_weights.w1, layer.w13_weight_list)
         self.assertIs(fused_weights.w2, layer.w2_weight_list)
         self.assertIs(fused_weights.w1_scale, layer.w13_weight_scale_list)
@@ -1023,10 +1172,15 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         )
 
     def test_swiglu_oai_fusion_prepares_ready_flag_and_routes_above_threshold(self):
-        self.scheme.use_expert_weight_list = False
+        for eplb in (False, True):
+            with self.subTest(eplb=eplb):
+                self._check_swiglu_oai_fusion(eplb)
+
+    def _check_swiglu_oai_fusion(self, eplb):
+        self.scheme.use_expert_weight_list = eplb
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         config = create_mock_vllm_config()
-        config.parallel_config.enable_eplb = False
+        config.parallel_config.enable_eplb = eplb
         config.lora_config = None
         layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=64)
         with (
@@ -1067,8 +1221,8 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(out_scale, expected_scale)
         fused_op.assert_called_once_with(
             quant_hidden,
-            [layer.w13_weight],
-            [layer.w13_weight_scale],
+            layer.w13_weight_list if eplb else [layer.w13_weight],
+            layer.w13_weight_scale_list if eplb else [layer.w13_weight_scale],
             pertoken_scale,
             mlp_compute_input.group_list,
             1,
@@ -1098,11 +1252,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertTrue(self.scheme._swiglu_oai_weight_ready)
 
     def test_swiglu_oai_fusion_falls_back_when_unready_invalid_attrs_or_below_threshold(self):
-        self.scheme.use_expert_weight_list = False
         self.scheme._dynamic_mx_quant_scale_alg = DynamicMXQuantScaleAlg.CEIL
         fallback_cases = (
             ("lora", False, DynamicMXQuantScaleAlg.CEIL, True),
-            ("eplb", True, DynamicMXQuantScaleAlg.CEIL, True),
+            ("eplb_nd_weight", True, DynamicMXQuantScaleAlg.CEIL, False),
             ("non_ceil", False, DynamicMXQuantScaleAlg.MAX_EXPONENT, True),
             ("nd_weight", False, DynamicMXQuantScaleAlg.CEIL, False),
         )
@@ -1110,6 +1263,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
             with self.subTest(case=name):
                 config = create_mock_vllm_config()
                 config.parallel_config.enable_eplb = enable_eplb
+                self.scheme.use_expert_weight_list = enable_eplb
                 config.lora_config = Mock() if name == "lora" else None
                 layer = create_mxfp_moe_layer(num_experts=2, hidden_size=128, intermediate_size=128)
                 with (
@@ -1135,6 +1289,7 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         cases = (
             ("unprepared_layer", False, 2 * 513, 7.0),
             ("below_threshold", True, 2 * 513 - 1, 7.0),
+            ("eplb_below_threshold", True, 2 * 513 - 1, 7.0),
             ("zero_limit", True, 2 * 513, 0.0),
         )
         for name, ready, num_tokens, swiglu_limit in cases:
@@ -1144,6 +1299,10 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
                     num_experts=2,
                     swiglu_limit=swiglu_limit,
                 )
+                self.scheme.use_expert_weight_list = name == "eplb_below_threshold"
+                if self.scheme.use_expert_weight_list:
+                    # EPLB releases the batch. The group list still describes both local experts.
+                    mlp_compute_input.layer.w13_weight = nn.Parameter(torch.empty(0), requires_grad=False)
                 self.scheme._swiglu_oai_weight_ready = ready
                 gmm1_out = torch.empty((num_tokens, 128), dtype=torch.bfloat16)
                 fallback_out = torch.empty((num_tokens, 64), dtype=torch.float8_e4m3fn)

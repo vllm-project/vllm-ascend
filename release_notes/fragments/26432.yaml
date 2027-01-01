@@ -1,0 +1,13 @@
+pr: 26432
+entries:
+  - category: bugfix
+    text: >-
+      Fixed false prefix cache hits that could produce incorrect output on hybrid
+      Mamba models using Mooncake with `use_layerwise=true`. AscendStore now skips
+      null blocks when saving and loading caches while preserving valid blocks
+      for the same prefix. This applies to Mooncake and Memcache with or without
+      layerwise transfers.
+  - category: bugfix
+    text: >-
+      KV cache initialization now stops immediately if Mooncake Store fails to
+      register a buffer. The error reports the buffer address, size, and return code.

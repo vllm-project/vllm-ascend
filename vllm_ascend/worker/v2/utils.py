@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -138,6 +138,13 @@ def torch_cuda_wrapper():
         torch.cuda.stream = torch.npu.stream
         torch.cuda.default_stream = torch.npu.default_stream
         torch.cuda.current_stream = torch.npu.current_stream
+        from vllm.v1.worker.gpu import cudagraph_utils, model_runner, pp_utils
+
+        # vLLM #73039 shares a CUDA thread-local stream cache between
+        # MRv2 and graph capture. NPU stream switches bypass that cache.
+        model_runner.current_stream = torch.npu.current_stream
+        pp_utils.current_stream = torch.npu.current_stream
+        cudagraph_utils.current_stream = torch.npu.current_stream
         torch.cuda.graph_pool_handle = torch.npu.graph_pool_handle
         torch.cuda.CUDAGraph = UpdatableGraph
         torch.cuda.graph = torch_npu_graph_wrapper
@@ -176,8 +183,16 @@ def communicator_switch():
 def torch_npu_graph_wrapper(*args, **kwargs):
     enable_super_kernel = get_ascend_config().ascend_compilation_config.enable_super_kernel
     graph = args[0] if args else (kwargs.get("cuda_graph") or kwargs.get("graph"))
+    capture: AbstractContextManager[None] = nullcontext()
+    if isinstance(graph, UpdatableGraph):
+        from vllm_ascend.hisparse.urma.prefetch import has_active_resources
 
-    with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
+        if has_active_resources():
+            from vllm_ascend.hisparse.urma.sync import capture_scope
+
+            capture = capture_scope(graph)
+
+    with capture, torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
         yield
     if enable_super_kernel and graph is not None:
         graph.super_kernel_optimize()

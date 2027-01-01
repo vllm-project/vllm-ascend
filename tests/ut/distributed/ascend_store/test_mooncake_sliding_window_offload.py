@@ -34,15 +34,10 @@ class Spec:
         return self.block_size // self.tokens_per_state * self.head_size * 2
 
 
-class Uniform(NS):
-    pass
-
-
 @pytest.fixture
 def make_plan(monkeypatch):
     policy = layerwise_cache_layout.CacheReusePolicy(spec_reuse_rules={Spec: True}, supported_backends=("mooncake",))
     monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
-    monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 
@@ -52,7 +47,7 @@ def make_plan(monkeypatch):
         for group in groups:
             by_stride = defaultdict(list)
             for name in group.layer_names:
-                by_stride[group.kv_cache_spec.kv_cache_specs[name].page_size_bytes].append(name)
+                by_stride[group.kv_cache_specs[name].page_size_bytes].append(name)
             buckets.extend(sorted(by_stride.items()))
         backing_size = sum(num_blocks * stride * len(names) for stride, names in buckets)
         tensors = []
@@ -116,7 +111,7 @@ def groups():
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
     return [
-        NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs), prefix_cacheable=True)
+        NS(layer_names=list(specs), kv_cache_specs=specs, prefix_cacheable=True, manager_config=NS(params=NS()))
         for specs in (full, auxiliary)
     ]
 
@@ -147,7 +142,7 @@ def test_dspark_draft_is_excluded_from_rotation(make_plan):
     cache_groups = groups()
     draft = "model.layers.43.self_attn"
     cache_groups[0].layer_names.append(draft)
-    cache_groups[0].kv_cache_spec.kv_cache_specs[draft] = Spec()
+    cache_groups[0].kv_cache_specs[draft] = Spec()
     plan = make_plan(config, cache_groups, 7)
     assert plan.layerwise_reuse_layout.draft_entry_names == frozenset({draft})
     assert draft not in plan.layerwise_reuse_layout.reused_cache_names
@@ -160,7 +155,7 @@ def make_shared_window_worker(page_tokens, *, window, transfer_granularity=None)
         group_uses_align_state=[False],
         cache_transfer_granularity=page_tokens if transfer_granularity is None else transfer_granularity,
         group_num_layers={0: 1},
-        kv_cache_config=NS(kv_cache_groups=[NS(kv_cache_spec=NS(num_retained_tokens=window - 1))]),
+        kv_cache_config=NS(kv_cache_groups=[NS(sliding_window_reach=window - 1)]),
         vllm_config=NS(speculative_config=NS(method="mtp")),
         _reused_layers_by_group={0: {0}},
         _block_key_snapshots={},
@@ -306,12 +301,6 @@ def test_prefill_uses_same_window_for_save_and_continuation(method):
     window = block_key_offload._continuation_window
     worker = make_shared_window_worker(2, window=8)
     worker.vllm_config.speculative_config = NS(method=method) if method else None
-    group = worker.kv_cache_config.kv_cache_groups[0]
-    group.layer_names = ["swa"]
-    group.kv_cache_spec.dcp_sharded = False
-    group.kv_cache_spec = block_key_offload.UniformTypeKVCacheSpecs(
-        block_size=2, kv_cache_specs={"swa": group.kv_cache_spec}
-    )
     saved = NS(target_token_len=114688, num_prompt_tokens=118046)
     resumed = NS(target_token_len=118046, num_prompt_tokens=118046)
     assert window(worker, 0, 114688, 2, saved) == slice(57340, 57344)

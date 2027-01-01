@@ -155,6 +155,7 @@ def test_nonstream_truncated_body_returns_error(
     if expected_status == 502:
         assert body["error"]["type"] == "upstream_error"
         assert body["error"]["code"] == "decode_backend_incomplete"
+        assert body["error"]["message"] == "Decode backend returned an incomplete response"
     else:
         assert body["choices"][0]["message"]["content"] == "hi"
 

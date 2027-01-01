@@ -40,7 +40,7 @@ def _attention_with_sink(layer, attention_op, query, cache, **kwargs):
     return attention_op(query, cache, sinks=sink, **kwargs)
 
 
-def initialize_cache(layer, max_num_reqs, block_size, device):
+def initialize_cache(layer, max_num_reqs, device):
     """Reserve bounded rings inside the model weight-loading memory profile.
 
     Request-state slots survive batch reorder. Separate layer rings cannot
@@ -57,7 +57,6 @@ def initialize_cache(layer, max_num_reqs, block_size, device):
         (1 + max_num_reqs * ring_pages, page, 1, FLASHMLA_QK_DIM), dtype=torch.bfloat16, device=device
     )
     layer.flashmla_ring_pages = ring_pages
-    layer.flashmla_c8_block_size = block_size
     adapter = FlashMLAImpl.load(
         FlashMLAConfig(layer.local_heads, layer.scale, mask_mode=4, sliding_window=layer.window)
     )
@@ -169,10 +168,12 @@ def write_packed(layer, meta, packed):
 def seed_decode_cache(layer, meta, plan):
     """Conditionally import new request windows inside the existing Decode graph."""
     if plan.seed_positions is not None:
+        # Hybrid KV groups can split scheduler blocks into smaller kernel pages.
+        cache = layer.kv_cache
         copy_c8_rows_to_bf16(
-            layer.kv_cache.view(-1, layer.kv_cache.shape[-1]),
+            cache.view(-1, cache.shape[-1]),
             meta.block_table,
-            layer.flashmla_c8_block_size,
+            cache.shape[2],
             plan.seed_positions,
             plan.seed_slots,
             layer.flashmla_cache.view(-1, FLASHMLA_QK_DIM),

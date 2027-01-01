@@ -1450,11 +1450,16 @@ async def _handle_completions(api: str, request: Request):
                     if not stream_flag and not retry:
                         if not final_document.get("choices"):
                             raise _DecodeError(
-                                f"decode backend returned no complete non-streaming response for request {request_id}",
+                                "Decode backend returned an incomplete response",
                                 error_code="decode_backend_incomplete",
                             )
                         yield json.dumps(final_document).encode("utf-8")
             except _DecodeError as exc:
+                if isinstance(exc, RecomputeUnsupportedError):
+                    logger.warning("Cannot recompute request_id=%s: %s", attempt_id, exc.detail["message"])
+                    exc.detail["message"] = (
+                        "Streaming generation failed" if stream_flag else "Recompute is not supported for this request"
+                    )
                 # Preserve the streaming API's named recompute errors and terminal event.
                 if not stream_flag or not isinstance(exc.detail["code"], str):
                     raise
@@ -1470,14 +1475,15 @@ async def _handle_completions(api: str, request: Request):
                     status = exc.response.status_code
                     if not 400 <= status < 600:
                         raise _DecodeError("Unexpected decoder HTTP status") from exc
-                    detail = exc.response.reason_phrase
+                    # A backend can put private diagnostics in its HTTP reason phrase.
+                    detail = httpx.codes.get_reason_phrase(status) or "Decoder request failed"
                 else:
                     status = 504 if isinstance(exc, httpx.TimeoutException) else 502
                     detail = "Decoder request interrupted"
                 if retry_count or _decode_may_have_started(exc):
                     raise _DecodeError(detail, code=status) from exc
                 raise HTTPException(status_code=status, detail=detail) from exc
-            except Exception as e:
+            except Exception:
                 logger.exception(
                     "Decoder %s failed for request_id=%s (retry_count=%d, completion_tokens=%d)",
                     decoder.url,
@@ -1487,7 +1493,10 @@ async def _handle_completions(api: str, request: Request):
                 )
                 if not stream_flag:
                     raise
-                yield encode_response({"error": {"message": str(e), "type": "server_error", "code": "500"}}, True)
+                yield encode_response(
+                    {"error": {"message": "Streaming generation failed", "type": "server_error", "code": "500"}},
+                    True,
+                )
                 yield b"data: [DONE]\n\n"
             finally:
                 # After streaming done, release tokens
@@ -1699,7 +1708,7 @@ async def metaserver(request: Request):
         await asyncio.shield(dispatch_task)
     except Exception as error:
         logger.exception("Post metaserver failed for parent request %s", parent_request_id)
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        raise HTTPException(status_code=502, detail="Prefill dispatch failed") from error
     finally:
         if ready_event.is_set() and parent_request_id in proxy_state._batch_expiry:
             await proxy_state.cleanup_request_batch(parent_request_id)

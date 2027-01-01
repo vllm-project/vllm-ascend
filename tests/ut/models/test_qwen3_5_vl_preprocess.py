@@ -18,6 +18,7 @@ import torch
 from PIL import Image
 from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.qwen3_vl import Qwen3_VisionTransformer, Qwen3VLMultiModalProcessor
+from vllm.multimodal.processing.processor import apply_token_matches
 
 from vllm_ascend.models import qwen3_5_vl
 from vllm_ascend.models.qwen3_5_vl import (
@@ -157,6 +158,62 @@ def test_field_config_follows_emitted_keys(monkeypatch):
     raw_cfg = proc._get_mm_fields_config({"image_hw": torch.tensor([[56, 56], [28, 56]])}, {})
     assert raw_cfg["pixel_values"] is not base["pixel_values"]
     assert "image_hw" in raw_cfg
+
+
+# ---------------------------------------------------------------------------
+# EVS video placeholder replacement
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("enable_evs", [True, False], ids=["evs", "stock"])
+@pytest.mark.parametrize("upstream_bare_only", [True, False], ids=["transformers-lt-5.25", "transformers-ge-5.25"])
+def test_evs_replaces_complete_video_placeholder(monkeypatch, enable_evs, upstream_bare_only):
+    """EVS frame wrappers must replace, not nest inside, Qwen3.5's wrapper."""
+    vision_start, video_pad, vision_end = 10, 11, 12
+    hf_config = SimpleNamespace(
+        vision_start_token_id=vision_start,
+        video_token_id=video_pad,
+        vision_end_token_id=vision_end,
+    )
+    tokenizer = SimpleNamespace(encode=lambda text, **kwargs: [{"<0.0 seconds>": 101, "<1.0 seconds>": 201}[text]])
+    info = SimpleNamespace(
+        ctx=SimpleNamespace(
+            tokenizer=tokenizer,
+            get_mm_config=lambda: SimpleNamespace(get_video_pruning_spec=lambda: ("evs", 0.75) if enable_evs else None),
+        ),
+        get_data_parser=lambda: None,
+        get_hf_config=lambda: hf_config,
+        get_hf_processor=lambda **kwargs: SimpleNamespace(image_token_id=13),
+        get_image_processor=lambda **kwargs: SimpleNamespace(merge_size=1),
+        get_tokenizer=lambda: tokenizer,
+    )
+    monkeypatch.setattr(Qwen3VLMultiModalProcessor, "_expands_only_video_token", upstream_bare_only)
+    proc = AscendQwen3_5VLProcessor(info, dummy_inputs=None)
+    # Enabling EVS on one processor must not change the default for other engines.
+    assert AscendQwen3_5VLProcessor._expands_only_video_token is upstream_bare_only
+    out_mm_kwargs = {
+        "video": [
+            {
+                "video_grid_thw": SimpleNamespace(data=torch.tensor([2, 1, 2])),
+                "timestamps": SimpleNamespace(data=[0.0, 1.0]),
+            }
+        ],
+    }
+
+    updates = proc._get_prompt_updates(None, {}, out_mm_kwargs)
+    assert [u.target for u in updates if u.modality == "image"] == [[13]]
+    video_updates = [u.resolve(0) for u in updates if u.modality == "video"]
+    wrapper = [vision_start, video_pad, vision_end]
+    second_frame = [] if enable_evs else [video_pad, video_pad]
+    frames = [101, vision_start, video_pad, video_pad, vision_end, 201, vision_start, *second_frame, vision_end]
+
+    bare_ids, _ = apply_token_matches([1, video_pad, 2], {"video": [video_updates]})
+    assert bare_ids == [1, *frames, 2]
+    expanded_ids, _ = apply_token_matches([1, *wrapper, 2], {"video": [video_updates]})
+    if not enable_evs and upstream_bare_only:
+        # Older HF processors keep the outer markers when pruning is disabled.
+        frames = [vision_start, *frames, vision_end]
+    assert expanded_ids == [1, *frames, 2]
 
 
 # ---------------------------------------------------------------------------

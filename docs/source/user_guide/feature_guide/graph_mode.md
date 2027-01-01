@@ -31,8 +31,13 @@ vLLM Ascend provides two graph paths:
 
 !!! warning "Model compilation deprecated"
     The `torch.compile` model compilation path and all compiler fusion passes in vLLM Ascend are deprecated and planned for removal in the next vLLM Ascend release.
-    For supported workloads, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` to enable Breakable ACLGraph for runtime graph capture and replay without model compilation.
-    Validate your workload with Breakable ACLGraph before upgrading.
+    The following models use Breakable ACLGraph by default and no longer support model compilation with `torch.compile`. You can leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset.
+
+    - GLM-5.3-Flash
+    - DeepSeek V4
+    - DeepSeek V4.1 Flash
+
+    For other models, set `VLLM_USE_BREAKABLE_CUDAGRAPH=1` to capture and replay graphs without model compilation. This option is experimental for those models. Test your workload before using it in production.
 
 The default graph path on Ascend involves two stages: **compile-time optimization** and **runtime capture/replay**. ACLGraph handles the runtime capture/replay. The compile-time stage differs by `cudagraph_mode`:
 

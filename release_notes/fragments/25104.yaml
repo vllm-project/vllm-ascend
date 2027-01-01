@@ -1,0 +1,8 @@
+pr: 25104
+entries:
+  - category: feature
+    text: >-
+      Model Runner V2 now uses decode attention for short prefills when both
+      prefill context parallelism (PCP) and decode context parallelism (DCP)
+      are enabled. This applies automatically when a step adds one prompt token
+      to a previously computed prefix, with or without multi-token prediction (MTP).

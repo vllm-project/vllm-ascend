@@ -7,10 +7,8 @@ The upstream DSA-PCP acceptance case in
 rebuilds both legs itself with TP2 x PCP2 + EP, so the control leg is our own
 bare engine instead of the online test.
 
-Acceptance is recorded, not gated: the upstream floors were calibrated at
-``max_num_seqs=4``, while the perf segment now runs 128 requests at concurrency
-16 and times only the last 80. Output prefixes, exact hit tokens, R4 and the
-A/B throughput gate remain.
+The accuracy check enforces per-position acceptance floors on both legs
+and compares pool acceptance against the no-pool baseline.
 """
 
 import os
@@ -21,11 +19,9 @@ from unittest.mock import patch
 import pytest
 from transformers import AutoTokenizer
 from vllm import SamplingParams
-from vllm.utils.network_utils import get_open_port
 from vllm.v1.metrics.reader import Counter, Vector
 
-from tests.e2e.common.kv_pool.config import MemcacheKVPoolConfig
-from tests.e2e.common.single_node.kv_pool_runtime import SingleNodeMemcacheManager
+from tests.e2e.common.cp_test_utils import start_cp_memcache_pool
 from tests.e2e.conftest import VllmRunner, wait_until_npu_memory_free
 from tests.e2e.pull_request.kv_pool_watch import (
     POOL_SECRET,
@@ -46,10 +42,10 @@ PREFILL_CONTEXT_PARALLEL_SIZE = 2
 NUM_SPECULATIVE_TOKENS = 3
 MAX_NUM_SEQS = 32
 ACCURACY_MAX_TOKENS = 1024
-# Crash guards only, not regression detectors: the 2026-12-10 A3 runs measure
-# pos0 0.72-0.78, pos1 0.43-0.55, pos2 0.217-0.249, so every floor sits 28-45%
-# below the observed minimum and has never fired.
-MIN_ACCEPTANCE_RATES = [0.52, 0.26, 0.12]
+# Both legs dropped to about 0.53 at position 0 in #27646, so the A/B
+# ratio alone missed the regression. The floors allow 11-16% below the
+# lowest rates on #22909 and #28354 (0.694, 0.404, 0.190).
+MIN_ACCEPTANCE_RATES = [0.62, 0.35, 0.16]
 # The pool leg must stay within 35% of the no-pool leg at every position. The
 # ratio moves on noise alone at the deeper positions: on A3 the pos1 ratio was
 # 1.12 / 1.11 / 0.92 / 0.79 across four runs of this case, so a 20% bound
@@ -70,35 +66,6 @@ EXPECTED_OUTPUT_PREFIXES = {
     "The capital of France is": "The capital of France is Paris",
     "The future of AI is": "The future of AI is not just about technology;",
 }
-
-POOL_KV_TRANSFER_CONFIG = {
-    "kv_connector": "AscendStoreConnector",
-    "kv_role": "kv_both",
-    "kv_connector_extra_config": {
-        "backend": "memcache",
-        "lookup_rpc_port": "1",
-        "use_layerwise": False,
-    },
-}
-
-
-def _build_memcache_pool_config() -> MemcacheKVPoolConfig:
-    return MemcacheKVPoolConfig(
-        standalone_dram_size="20GB",  # TP2 x PCP2 x 5GB
-        meta_service_port=get_open_port(),
-        config_store_port=get_open_port(),
-        config={
-            "meta": {"ock.mmc.log_level": "error"},
-            "local": {
-                "ock.mmc.log_level": "error",
-                "ock.mmc.local_service.world_size": 256,
-                "ock.mmc.local_service.protocol": "device_sdma",
-                # Per-die DRAM: 5GB x 4 local services = 20GB total.
-                "ock.mmc.local_service.dram.size": "5GB",
-            },
-        },
-    )
-
 
 CASE_NAME = "dsv4_pcp2_mtp_pool_watch"
 
@@ -139,9 +106,7 @@ def _leg(use_pool: bool, case_name: str):
             },
         )
         if use_pool:
-            pool = stack.enter_context(SingleNodeMemcacheManager(_build_memcache_pool_config(), case_name))
-            stack.enter_context(patch.dict(os.environ, pool.server_envs))
-            kwargs["kv_transfer_config"] = POOL_KV_TRANSFER_CONFIG
+            kwargs["kv_transfer_config"] = start_cp_memcache_pool(stack, case_name)
         print(f"[kv_pool_leg] {case_name} pool={use_pool}", flush=True)
         yield stack.enter_context(VllmRunner(MODEL, **kwargs))
 

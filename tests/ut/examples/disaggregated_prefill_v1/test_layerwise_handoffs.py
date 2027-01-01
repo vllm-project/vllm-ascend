@@ -199,7 +199,9 @@ async def test_decode_stream_reports_failure_after_first_frame(routing, failure,
                 yield _frame("", "recomputed", terminal=True, request_id=request_id)
                 return
         if failure is httpx.HTTPStatusError:
-            httpx.Response(503, request=httpx.Request("POST", "http://decode")).raise_for_status()
+            httpx.Response(
+                503, request=httpx.Request("POST", "http://decode"), extensions={"reason_phrase": b"private diagnostic"}
+            ).raise_for_status()
         raise failure("transport failed")
 
     async with routing(prefill=False, stream=decode) as state:
@@ -212,6 +214,7 @@ async def test_decode_stream_reports_failure_after_first_frame(routing, failure,
     first, error, end = response.content.split(b"\n\n")
     assert first + b"\n\n" == _frame("partial", request_id=calls[0]) and end == b""
     assert json.loads(error.removeprefix(b"data: "))["error"]["code"] == code
+    assert b"private diagnostic" not in error
     assert len(calls) == (2 if code == 503 else 1)
 
 
@@ -391,8 +394,8 @@ async def test_callback_preserves_transfer_ids_and_dispatches_once(routing, pref
             callbacks = [client.post("/v1/metaserver", json=item) for item in reversed(params.values())]
             results = await asyncio.wait_for(asyncio.gather(*callbacks), timeout=2)
             assert [r.status_code for r in results] == [502 if fail else 200] * len(ids)
-            if not fail:
-                assert [r.json() for r in results] == [{"status": "ok"}] * len(ids)
+            expected_body = {"detail": "Prefill dispatch failed"} if fail else {"status": "ok"}
+            assert [r.json() for r in results] == [expected_body] * len(ids)
         sent = [call.args[3] for call in prefill_dispatch.await_args_list]
         assert len(sent) == len(ids)
         by_child = {data["kv_transfer_params"]["request_id"]: data for data in sent}
