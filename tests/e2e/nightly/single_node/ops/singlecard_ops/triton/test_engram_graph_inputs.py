@@ -64,3 +64,7 @@ def test_stage_graph_inputs(capacity, depth, mapping_dtype):
     stage()
     check()
     assert not try_stage_graph_inputs(out, mapping, computed, tokens, 0, query, graph_query, graph_valid, 0)
+    for invalid in (out.flatten(), out.unsqueeze(0)):
+        assert not try_stage_graph_inputs(invalid, mapping, computed, tokens, 1, query, graph_query, graph_valid, 3)
+    for invalid in (tokens.flatten(), tokens.unsqueeze(-1)):
+        assert not try_stage_graph_inputs(out, mapping, computed, invalid, 1, query, graph_query, graph_valid, 3)

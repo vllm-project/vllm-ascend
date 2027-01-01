@@ -102,6 +102,8 @@ def try_stage_graph_inputs(
     valid_tokens: int,
 ) -> bool:
     """Refresh the caller-owned graph buffers in a single current-stream launch."""
+    if lookback.ndim != 2 or all_token_ids.ndim != 2:
+        return False
     capacity, depth = lookback.shape
     if (
         lookback.device.type != "npu"
