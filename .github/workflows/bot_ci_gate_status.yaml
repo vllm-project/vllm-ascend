@@ -22,9 +22,10 @@ name: CI Gate Status
 # the GitHub Statuses API so its source app remains `GitHub Actions` and
 # branch protection rules stay locked to `GitHub Actions` (never weakened to
 # `Any source`). `checks: write` stays only to complete the legacy
-# non-terminal `ci-gate` Check Runs the pre-switch flow left behind.
-# TODO: Drop `checks: write` back to `read` (and remove the legacy drain in
-# write_status) once those runs have drained; the pre-switch flow was the
+# non-terminal `ci-gate` Check Runs and reconcile completed legacy failures
+# the pre-switch flow left behind. TODO: Drop `checks: write` back to `read`
+# (and remove the legacy drain/reconciliation in write_status) once those
+# runs no longer need completing or reconciling; the pre-switch flow was the
 # only creator of those check runs. Commit statuses are not attached to
 # GitHub Actions check suites: a Check Run created with `GITHUB_TOKEN` can
 # land in an older check suite and stop counting toward required checks once

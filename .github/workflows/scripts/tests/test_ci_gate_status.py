@@ -1044,10 +1044,8 @@ class TestWriteStatusCommitStatus:
         assert len(runs) == 101
         assert [cr["id"] for cr in runs[:2]] == [101, 100]
         assert urls == [
-            "https://api.github.com/repos/o/r/commits/abc/check-runs"
-            "?check_name=ci-gate&filter=all&per_page=100&page=1",
-            "https://api.github.com/repos/o/r/commits/abc/check-runs"
-            "?check_name=ci-gate&filter=all&per_page=100&page=2",
+            "https://api.github.com/repos/o/r/commits/abc/check-runs?check_name=ci-gate&filter=all&per_page=100&page=1",
+            "https://api.github.com/repos/o/r/commits/abc/check-runs?check_name=ci-gate&filter=all&per_page=100&page=2",
         ]
 
     def test_completes_legacy_non_terminal_check_runs_with_the_verdict(self, monkeypatch):
@@ -1091,6 +1089,136 @@ class TestWriteStatusCommitStatus:
             "https://api.github.com/repos/o/r/check-runs/501",
         ]
         assert all(
+            body["status"] == "completed" and body["conclusion"] == "failure" and body["completed_at"].endswith("Z")
+            for method, _, body in calls
+            if method == "PATCH"
+        )
+
+    def test_success_verdict_reconciles_completed_failed_legacy_runs(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 801,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 802,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "id": 803,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "in_progress",
+                        },
+                        {
+                            "id": 804,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "queued",
+                        },
+                        {
+                            "id": 805,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": "legacy-job-uuid",
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 806,
+                            "name": "ci-gate",
+                            "app": {"slug": "other-app"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                    ]
+                }
+            return {"id": 801}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("success", "all green"), "https://example/run/9", "tok")
+        assert not [url for method, url, _ in calls if method == "POST" and url.endswith("/check-runs")]
+        assert [url for method, url, _ in calls if method == "PATCH"] == [
+            "https://api.github.com/repos/o/r/check-runs/804",
+            "https://api.github.com/repos/o/r/check-runs/803",
+            "https://api.github.com/repos/o/r/check-runs/801",
+        ]
+        patch_bodies = [body for method, _, body in calls if method == "PATCH"]
+        assert patch_bodies
+        for body in patch_bodies:
+            assert body is not None
+            assert body["status"] == "completed"
+            assert body["conclusion"] == "success"
+            assert body["completed_at"].endswith("Z")
+            assert body["details_url"] == "https://example/run/9"
+            assert body["output"] == {"title": "all green", "summary": "all green"}
+
+    def test_failure_verdict_leaves_completed_legacy_runs_unchanged(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 811,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
+                        {
+                            "id": 812,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 813,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "in_progress",
+                        },
+                        {
+                            "id": 814,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "queued",
+                        },
+                    ]
+                }
+            return {"id": 813}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/10", "tok")
+        assert [url for method, url, _ in calls if method == "PATCH"] == [
+            "https://api.github.com/repos/o/r/check-runs/814",
+            "https://api.github.com/repos/o/r/check-runs/813",
+        ]
+        assert all(
             body["status"] == "completed" and body["conclusion"] == "failure"
             for method, _, body in calls
             if method == "PATCH"
@@ -1110,13 +1238,32 @@ class TestWriteStatusCommitStatus:
                             "app": {"slug": "github-actions"},
                             "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
                             "status": "in_progress",
-                        }
+                        },
+                        {
+                            "id": 602,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "failure",
+                        },
+                        {
+                            "id": 603,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                            "conclusion": "success",
+                        },
                     ]
                 }
             return {"id": 601}
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/3", "chk-tok")
+        assert [url for method, url, _ in calls if method == "PATCH"] == [
+            "https://api.github.com/repos/o/r/check-runs/601"
+        ]
         patches = [body for method, _, body in calls if method == "PATCH"]
         assert patches and all(body["status"] == "queued" for body in patches)
 

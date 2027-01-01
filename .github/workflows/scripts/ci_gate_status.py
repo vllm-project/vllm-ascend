@@ -67,7 +67,7 @@ Needs two tokens:
   and ``checks: write`` while the legacy ``ci-gate`` Check Runs drain) to write
   the required ``ci-gate`` commit status under the ``GitHub Actions`` App,
   post/update the gate report comment as ``github-actions[bot]``, and complete
-  any legacy ``ci-gate`` Check Runs;
+  or reconcile any legacy ``ci-gate`` Check Runs;
 - ``GH_TOKEN`` (``PAT_TOKEN``) to read and verify live PR state.
 
 Environment: ``GITHUB_REPOSITORY``, ``GH_TOKEN``, ``CHECK_TOKEN``,
@@ -644,7 +644,8 @@ def find_gate_check_runs(repo: str, sha: str, token: str) -> list[dict]:
 
     Used to keep ownership of PRs evaluated before the switch to commit
     statuses (for example `/ci skip revoke` when the commit has no suite
-    statuses) and to drain their non-terminal runs in ``write_status``.
+    statuses) and to drain their non-terminal runs or reconcile their
+    completed failures in ``write_status``.
     New evaluations never create check runs.
     """
     runs: list[dict] = []
@@ -693,7 +694,10 @@ def write_status(
     Then drains the legacy Checks-API ``ci-gate`` check runs the pre-switch
     flow left queued or in progress: a non-terminal check run with the
     required context keeps the merge box pending next to the commit status,
-    and the old flow (the only creator of those runs) is gone.
+    and the old flow (the only creator of those runs) is gone. When the latest
+    verdict is ``success``, also reconcile completed legacy failures, because
+    GitHub requires both a check run and a commit status of the same name to
+    pass for a required check.
     """
     state = verdict.state if verdict.state in ("pending", "success", "failure") else "failure"
     payload = {
@@ -708,14 +712,18 @@ def write_status(
         payload,
         method="POST",
     )
-    # TODO: Remove this legacy Check Run drain (and drop `checks: write` back
-    # to `read` in bot_ci_gate_status.yaml) once the pre-switch `ci-gate` Check
-    # Runs have drained; the removed flow was their only creator.
+    # TODO: Remove this legacy Check Run drain and reconciliation (and drop
+    # `checks: write` back to `read` in bot_ci_gate_status.yaml) once the
+    # pre-switch `ci-gate` Check Runs no longer need completing or reconciling;
+    # the removed flow was their only creator.
     try:
         legacy = [
             cr
             for cr in find_gate_check_runs(repo, sha, token)
             if cr.get("status") in ("queued", "in_progress")
+            # A completed legacy failure keeps blocking the required check
+            # next to a now-green commit status; reconcile it on success.
+            or (state == "success" and cr.get("status") == "completed" and cr.get("conclusion") != "success")
         ]
     except Exception as error:  # noqa: BLE001 - the commit status is already written
         print(
@@ -738,6 +746,7 @@ def write_status(
         run_payload = {
             "status": "completed",
             "conclusion": conclusion,
+            "completed_at": datetime.now(timezone(timedelta(0))).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "details_url": target_url,
             "output": output,
         }
@@ -754,12 +763,12 @@ def write_status(
                 continue
             print(
                 f"::warning::could not update legacy ci-gate check run {cr['id']} "
-                f"(HTTP {exc.code}); it may stay pending."
+                f"(HTTP {exc.code}); it may not reflect the latest verdict."
             )
         except Exception as error:  # noqa: BLE001 - draining is best-effort after the status write
             print(
                 f"::warning::could not update legacy ci-gate check run {cr['id']} "
-                f"({error}); it may stay pending."
+                f"({error}); it may not reflect the latest verdict."
             )
 
 
