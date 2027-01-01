@@ -66,6 +66,7 @@ from vllm.v1.worker.utils import KVBlockZeroer, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
+    _SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS,
     MoECommType,
     get_mc2_tokens_capacity,
     override_mrv2_in_profile_run,
@@ -1013,11 +1014,22 @@ class NPUModelRunner(GPUModelRunner):
                     capacity_comm_method is MoECommType.ALLGATHER
                     and select_moe_comm_method(profile_tokens, self.vllm_config) is MoECommType.ALLTOALL
                 ):
+                    dummy_tokens = mc2_tokens_capacity
+                    if (
+                        capacity_comm_method is MoECommType.ALLGATHER
+                        and getattr(self.vllm_config, "lora_config", None) is not None
+                    ):
+                        lora_allgather_tokens = max(mc2_tokens_capacity, _SINGLE_NODE_LORA_ALLGATHER_MAX_TOKENS)
+                        if (
+                            lora_allgather_tokens < profile_tokens
+                            and select_moe_comm_method(lora_allgather_tokens, self.vllm_config) is MoECommType.ALLGATHER
+                        ):
+                            dummy_tokens = lora_allgather_tokens
                     # Use a call-scoped bypass because skip_compiled would
                     # require runner-specific ForwardContext plumbing.
                     with disable_compilation(self.get_model()):
                         self._dummy_run(
-                            mc2_tokens_capacity,
+                            dummy_tokens,
                             skip_attn=True,
                             skip_eplb=True,
                             is_profile=True,

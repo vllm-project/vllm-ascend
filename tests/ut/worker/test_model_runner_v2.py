@@ -2226,6 +2226,43 @@ def test_profile_run_dummy_profiles_allgather_capacity_peak(profile_tokens, capa
     parent.assert_called_once_with(randomize_inputs=False)
 
 
+@pytest.mark.parametrize(
+    ("profile_tokens", "capacity", "expect_dummy_tokens"),
+    [
+        (8192, 2048, 4096),
+        (4096, 2048, None),
+        (8192, 4096, 4096),
+    ],
+    ids=["lora_above_4096_profiles_4096", "lora_at_4096_uses_parent_profile", "lora_capacity_4096_profiles_4096"],
+)
+def test_profile_run_dummy_profiles_lora_allgather_peak(profile_tokens, capacity, expect_dummy_tokens):
+    runner = _make_runner()
+    runner.max_num_tokens = profile_tokens
+    runner.vllm_config.lora_config = object()
+    runner.get_model = MagicMock(return_value="m")
+    runner._dummy_run = MagicMock()
+
+    def fake_select(num_tokens, _vllm_config):
+        return MoECommType.ALLGATHER if num_tokens <= 4096 else MoECommType.ALLTOALL
+
+    with (
+        patch("vllm_ascend.worker.v2.model_runner.get_mc2_tokens_capacity", return_value=capacity),
+        patch("vllm_ascend.worker.v2.model_runner.select_moe_comm_method", side_effect=fake_select),
+        patch("vllm_ascend.worker.v2.model_runner.override_mrv2_in_profile_run", return_value=nullcontext()),
+        patch("vllm_ascend.worker.v2.model_runner.disable_compilation", return_value=nullcontext()),
+        patch.object(GPUModelRunner, "profile_run") as parent,
+    ):
+        runner.profile_run(randomize_inputs=False)
+
+    if expect_dummy_tokens is not None:
+        runner._dummy_run.assert_called_once_with(
+            expect_dummy_tokens, skip_attn=True, skip_eplb=True, is_profile=True, randomize_inputs=False
+        )
+    else:
+        runner._dummy_run.assert_not_called()
+    parent.assert_called_once_with(randomize_inputs=False)
+
+
 @pytest.mark.parametrize("fail_warmup", [False, True])
 @pytest.mark.parametrize("moe_type", [MoECommType.MC2, MoECommType.FUSED_MC2])
 def test_profile_run_disables_nested_backbone_compilation(fail_warmup, moe_type):
