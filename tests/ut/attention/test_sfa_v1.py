@@ -46,6 +46,7 @@ from vllm_ascend.quantization.methods import (
     AscendW8A8LinearMethod,
     AscendW8A8MXFP8DynamicLinearMethod,
 )
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
 
 class TestAscendSFABackend(TestBase):
@@ -1474,6 +1475,27 @@ class TestAscendSFAImpl(TestBase):
 
     def test_process_weights_for_fused_prolog_v3_mxfp(self):
         self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
+
+    def test_int8_prolog_splits_logical_weight_without_c8_cache(self):
+        impl = self.impl
+        impl._quant_type = AscendW8A8DynamicLinearMethod
+        impl.enable_sparse_sfa_c8 = False
+        impl.q_lora_rank = 4
+        logical = torch.arange(32, dtype=torch.int8).reshape(4, 8)
+        internal = torch.zeros_like(logical)
+        impl.fused_qkv_a_proj = SimpleNamespace(weight=internal, weight_scale=torch.ones(8))
+        impl.q_proj = SimpleNamespace(weight=torch.zeros(4, 4, dtype=torch.int8), weight_scale=torch.ones(4))
+
+        def cast(weight, fmt):
+            return logical if fmt == ACL_FORMAT_FRACTAL_ND else weight
+
+        with (
+            patch("vllm_ascend.attention.sfa_v1.is_internal_npu_format", return_value=True),
+            patch("torch_npu.npu_format_cast", side_effect=cast),
+        ):
+            impl._process_weights_for_fused_prolog_v3()
+        torch.testing.assert_close(impl.weight_dq, logical[:, :4])
+        torch.testing.assert_close(impl.weight_dkv_kr, logical[:, 4:])
 
     def test_prolog_v3_binding_follows_rope_mode(self):
         cann = MagicMock()

@@ -201,20 +201,32 @@ class AscendSharedExperts:
             and self.swiglu_limit == 0.0
             and get_current_hardware_profile().supports(HardwareCapability.FUSED_SWIGLU_REQUIRES_POSITIVE_CLAMP)
         ):
-            # Import locally to avoid a cycle. method_adapters loads this module
-            # via ops.fused_moe before defining the base classes used by methods.online.
+            # Import locally to avoid the method_adapters -> ops.fused_moe cycle.
+            from vllm_ascend.quantization.method_adapters import AscendLinearMethod
             from vllm_ascend.quantization.methods.online.int8 import AscendInt8PerChannelOnlineLinearMethod
+            from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
 
-            # Shared linears can use a different recipe from the routed experts.
-            # Use contiguous [gate, up] for online INT8 and leave checkpoint layouts untouched.
-            if all(
-                isinstance(getattr(proj, "quant_method", None), AscendInt8PerChannelOnlineLinearMethod)
-                for proj in (layer.gate_up_proj, layer.down_proj)
-            ):
-                mode = 0 if self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0 else 1
+            methods = [getattr(proj, "quant_method", None) for proj in (layer.gate_up_proj, layer.down_proj)]
+            online = all(isinstance(method, AscendInt8PerChannelOnlineLinearMethod) for method in methods)
+            standard = self.swiglu_alpha == 1.0 and self.swiglu_beta == 0.0
+            # ModelSlim W4A8 can pair routed INT4 weights with two dynamic INT8
+            # shared projections. SiluAndMul consumes halves, not alternating pairs.
+            # Match the exact linear scheme to exclude FP8 subclasses.
+            mixed_int = (
+                quant_type == QuantType.W4A8
+                and standard
+                and isinstance(layer.act_fn, SiluAndMul)
+                and all(
+                    isinstance(method, AscendLinearMethod)
+                    and type(method.quant_method) is AscendW8A8DynamicLinearMethod
+                    for method in methods
+                )
+            )
+            if online or mixed_int:
+                mode = 0 if standard else 1
                 # TODO: Remove the finite bound once all supported aclnn V2 builds accept
                 # zero as "no clipping" in both modes (EZ0026 on Ascend 950).
-                self._online_int8_swiglu = (mode, torch.finfo(torch.float32).max)
+                self._int8_swiglu = (mode, torch.finfo(torch.float32).max)
         self.quant_type = quant_type
         self.lora_context = None
         ascend_config = get_ascend_config()
@@ -1278,7 +1290,7 @@ class AscendSharedExperts:
                 quant_mode="dynamic",
             )
         else:
-            mode, limit = getattr(self, "_online_int8_swiglu", (1, self.swiglu_limit))
+            mode, limit = getattr(self, "_int8_swiglu", (1, self.swiglu_limit))
             quantized_x, swiglu_out_scale = torch.ops._C_ascend.npu_dequant_swiglu_quant(
                 x=submitted_gate_up.gate_up,
                 weight_scale=self.layer.gate_up_proj.weight_scale_fp32,

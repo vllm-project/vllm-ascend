@@ -410,6 +410,9 @@ class HardwareProfile:
     # Empirical row threshold for passing tuning_config=[0, 0, -1] to W4A8 MoE
     # GMM2, lifting CANN's extra-workspace cap at the cost of higher activation memory.
     w4a8_gmm2_tuning_min_rows: int | None = None
+    # Group width of the ND S8S4 GMM used for per-channel MoE weights.
+    # None keeps the native NZ path.
+    w4a8_nd_group_size: int | None = None
     # Minimum per-rank token stride where eager AllGather W4A8 MoE uses
     # microbatch SDMA pipelining. None disables the pipeline.
     moe_allgather_microbatch_min_tokens: int | None = None
@@ -601,6 +604,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A5: HardwareProfile(
             _device_type=AscendDeviceType.A5,
+            w4a8_nd_group_size=256,
             # A5 uses CANN flash_attn by default. Step5 temporarily uses the
             # ecosystem FA3 operator because CANN flash_attn does not support it.
             # TODO: Route Step5 back to CANN flash_attn and remove this exception

@@ -120,6 +120,10 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
       ``[num_experts, 2 * moe_intermediate_size]``.
     - ``w2_weight_scale``: ``torch.int64``,
       ``[num_experts, 1, hidden_sizes]``.
+
+    The ND GMM path keeps the same packed values and correction terms.
+    Its two scale tensors use ``[num_experts, K // group_size, N]``,
+    with K and N taken from the corresponding projection.
     """
 
     supports_eplb = True
@@ -127,6 +131,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
     quant_type: QuantType = QuantType.W4A8
     act_quant_type: torch.dtype = torch.int8
     fused_activations = frozenset({"silu", "situ"})
+    _use_nd_gmm: bool = False
 
     def __init__(self):
         vllm_config = get_current_vllm_config()
@@ -330,8 +335,33 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             self.process_weights_after_loading_compressed_tensors(layer)
         else:
             self.process_weights_after_loading_modelslim(layer)
-        # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
-        # Keep this operator requirement local; other weights retain their policy.
+        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
+        group_size = get_current_hardware_profile().w4a8_nd_group_size
+        # TODO: Use fused NZ once its INT4 storage descriptor can represent
+        # packed INT8 weights viewed as INT32. Keep the separate list and
+        # MegaMoE layouts on their existing paths.
+        self._use_nd_gmm = False
+        if (
+            group_size is not None
+            and self.quant_method == ASCEND_QUANTIZATION_METHOD
+            and not self.use_expert_weight_list
+            and not use_mega_moe
+            and layer.activation == MoEActivation.SILU
+            and layer.w13_weight.shape[-2] % group_size == 0
+            and layer.w2_weight.shape[-2] % group_size == 0
+        ):
+            # V5 consumes [E, K / group_size, N]. Repeat each channel's scale
+            # once at load time and keep the original scale_bias correction.
+            for weight, scale in (
+                (layer.w13_weight, layer.w13_weight_scale),
+                (layer.w2_weight, layer.w2_weight_scale),
+            ):
+                k = weight.shape[-2]
+                weight.data = self._pack_to_int32(weight.data)
+                scale.data = scale.data.reshape(weight.shape[0], 1, -1).expand(-1, k // group_size, -1).contiguous()
+            self._use_nd_gmm = True
+            return
+
         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
         layer.w2_weight.data = torch_npu.npu_format_cast(layer.w2_weight.data, ACL_FORMAT_FRACTAL_NZ)
         tensor_names = (
@@ -342,7 +372,6 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
             "w13_scale_bias",
             "w2_scale_bias",
         )
-        use_mega_moe = not draft_megamoe_requires_mxfp() and use_cann_megamoe(get_current_vllm_config())
         if self.use_expert_weight_list:
             for tensor_name in tensor_names:
                 tensor = getattr(layer, tensor_name)
@@ -432,6 +461,8 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         if group_list_type == 0:
             group_list = torch.cat([group_list[:1], torch.diff(group_list, dim=0)])
             group_list_type = 1
+        if self._use_nd_gmm:
+            group_list = group_list.to(torch.int64)
         return group_list, group_list_type
 
     def get_fused_mc2_weights(self, layer):
@@ -526,7 +557,7 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         )
 
     def supports_fused_activation(self, activation: MoEActivation | str) -> bool:
-        if not super().supports_fused_activation(activation):
+        if self._use_nd_gmm or not super().supports_fused_activation(activation):
             return False
         activation = MoEActivation(activation)
         if activation == MoEActivation.SILU and (getattr(self, "tp_size", 1) > 1 or not enable_fusion_gmmswigluquant()):
@@ -579,14 +610,9 @@ class AscendW4A8DynamicFusedMoEMethod(AscendMoEScheme):
         w1, w1_scale, _, _ = self._get_mlp_weights(layer)
         bias1, _ = self._get_mlp_scale_bias(layer)
         group_list, group_list_type = self._maybe_convert_group_list(mlp_compute_input)
-        # W4A8 only supports per-channel weights (is_per_channel_weight is
-        # always True), so the A8W4 gmm scale must always be in [E, 1, N]
-        # layout (unsqueeze -2); otherwise the kernel tiling treats the
-        # flattened per-channel scale as the quant group count and computes
-        # out-of-bounds memory addresses. The scale dtype is already unified
-        # by _process_scale() at load time, so unsqueeze(-2) (a zero-copy
-        # view) is the only runtime work needed here.
-        scale = [item.unsqueeze(-2) for item in w1_scale]
+        # Both kernels require [E, Q, N]. Only NZ still needs its singleton
+        # group axis restored. Passing [E, N] misleads the tiling code.
+        scale = w1_scale if self._use_nd_gmm else [item.unsqueeze(-2) for item in w1_scale]
         hidden_states = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=w1 if isinstance(w1, list) else [w1],

@@ -95,6 +95,7 @@ from vllm_ascend.utils import (
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp,
     enable_sp,
+    is_internal_npu_format,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -1413,8 +1414,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
-            # Slice logical ND weights to avoid unsupported INT8 NZ TransData.
+        if qt is AscendW8A8DynamicLinearMethod and is_internal_npu_format(fused_weight):
+            # Slicing NZ before contiguous() requires an unsupported internal-format
+            # clone on ACLNN-only devices, independently of the KV cache dtype.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()

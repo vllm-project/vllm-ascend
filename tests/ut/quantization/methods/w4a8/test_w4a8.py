@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 
 import regex as re
 import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
 from tests.ut.base import TestBase
 from tests.ut.quantization.conftest_quantization import identity
@@ -334,6 +335,40 @@ class TestAscendW4A8DynamicFusedMoEMethod(TestBase):
         self.assertEqual(mock_comm.fused_experts.call_args.kwargs["fused_experts_input"], mock_fused_input)
         self.assertTrue(torch.equal(output, expected_output))
 
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.get_current_vllm_config", return_value=None)
+    @patch("vllm_ascend.quantization.methods.w4a8.w4a8.use_cann_megamoe", return_value=False)
+    @patch("torch.Tensor.npu", new=lambda self: self, create=True)
+    def test_a5_modelslim_nd_gmm(self, _mega, _config):
+        self.experts, self.input_size, self.output_size = 2, 256, 512
+        layer = self.build_layer()
+        layer.activation = MoEActivation.SILU
+        layer.w13_weight.data.random_(-128, 128)
+        layer.w13_weight_scale.data.uniform_()
+        layer.w2_scale_bias.data.fill_(0.25)
+        packed = layer.w13_weight.transpose(1, 2).contiguous().view(torch.int32)
+        scale = layer.w13_weight_scale.squeeze(-1).view(torch.int32).long()
+        method = self.quant_method
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w4a8.w4a8.get_current_hardware_profile",
+                return_value=get_hardware_profile(AscendDeviceType.A5),
+            ),
+            patch("torch_npu.npu_format_cast", side_effect=AssertionError("Expected packed ND weights")),
+        ):
+            method.process_weights_after_loading(layer)
+
+        self.assertFalse(method.supports_fused_activation(MoEActivation.SILU))
+        torch.testing.assert_close(layer.w13_weight, packed)
+        torch.testing.assert_close(layer.w13_weight_scale, scale[:, None, :].expand(-1, 2, -1))
+        self.assertTrue(layer.w13_weight_scale.is_contiguous())
+        self.assertEqual(layer.w2_weight_scale.shape, (2, 1, 512))
+        torch.testing.assert_close(layer.w2_scale_bias, torch.full((2, 512), 4.0))
+        counts, kind = method._maybe_convert_group_list(
+            SimpleNamespace(group_list=torch.tensor([0, 7], dtype=torch.int32), group_list_type=0)
+        )
+        self.assertEqual(kind, 1)
+        torch.testing.assert_close(counts, torch.tensor([0, 7], dtype=torch.int64))
+
     def test_apply_gmm2_tuning_config(self):
         mlp_input = SimpleNamespace(layer=self.build_layer(), group_list=torch.tensor([1]), group_list_type=1)
         scale = torch.empty(1)
@@ -517,8 +552,6 @@ class TestAscendW4A8DynamicFusedMoEEpFalseDpTp(TestBase):
             self._build_method(enable_expert_parallel=False, tp_size=1, dp_size=3, pcp_size=1)
 
     def test_supports_fused_activation_disables_fused_silu_when_moe_tp_gt_1(self):
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-
         with patch(
             "vllm_ascend.quantization.methods.w4a8.w4a8.enable_fusion_gmmswigluquant",
             return_value=True,
