@@ -24,6 +24,10 @@ def make_allgather_mask(
         valid = rows < num_unpadded_tokens
     elif is_padding.numel() == num_tokens:
         valid = ~is_padding
+    elif is_padding.ndim == 1 and 0 <= tp_rank < tp_size and is_padding.numel() >= num_tokens * tp_size:
+        # Draft decoding can supply a capacity-sized buffer. Slice the local
+        # rows before masking to avoid a zero-width pad of the entire TP span.
+        valid = ~is_padding[start : start + num_tokens]
     else:
         padding = max(0, num_tokens * tp_size - is_padding.numel())
         padded = torch.nn.functional.pad(is_padding[: num_tokens * tp_size], (0, padding), value=True)
