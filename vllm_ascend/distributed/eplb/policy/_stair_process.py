@@ -8,29 +8,41 @@ import sys
 import traceback
 from io import BytesIO
 from multiprocessing.connection import Connection
+from typing import TypedDict, cast
 
 import numpy as np
 
 from vllm_ascend.ascend_config import StairConfig
 
-_PLAN_FIELDS = (
-    "rank_expert_ids",
-    "source_rank_ids",
-    "source_slot_ids",
-    "predicted_mean_ratios",
-    "imbalance_ratios",
-)
-_REQUEST_FIELDS = (
-    "logical_load_values",
-    "current_rank_expert_ids",
-    "last_committed_mean_ratios",
-    "rank_node_ids",
-)
+
+class _PlanFields(TypedDict, total=False):
+    rank_expert_ids: np.ndarray
+    source_rank_ids: np.ndarray
+    source_slot_ids: np.ndarray
+    predicted_mean_ratios: np.ndarray
+    imbalance_ratios: np.ndarray
+
+
+class _RequestFields(TypedDict, total=False):
+    logical_load_values: np.ndarray
+    current_rank_expert_ids: np.ndarray
+    last_committed_mean_ratios: np.ndarray
+    rank_node_ids: np.ndarray
+
+
+class _PlannerArrays(_PlanFields, _RequestFields, total=False):
+    metadata: np.ndarray
+    error: np.ndarray
+
+
+_PLAN_FIELDS = tuple(_PlanFields.__annotations__)
+_REQUEST_FIELDS = tuple(_RequestFields.__annotations__)
 
 
 def _send_arrays(connection: Connection, arrays: dict[str, np.ndarray]) -> None:
     buffer = BytesIO()
-    np.savez(buffer, **arrays)
+    # Only protocol fields are expanded here, never NumPy's allow_pickle keyword.
+    np.savez(buffer, **cast(_PlannerArrays, arrays))
     connection.send_bytes(buffer.getvalue())
 
 

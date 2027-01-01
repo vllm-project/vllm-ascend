@@ -2,11 +2,14 @@
 """Request dispatch for Qwen4Exp: Union GBSA prefill and standard GBSA decode."""
 
 from dataclasses import dataclass, replace
+from typing import Any
 
 import torch
 
+from vllm_ascend.ops import gbsa
+
 from .gbsa import qsa_gbsa_attention
-from .gbsa_union import qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
+from .gbsa_union import UnionScales, _build_union_gbsa_kwargs, qsa_union_gbsa_attention, qsa_union_gbsa_attention_batch
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,8 @@ class QSAUnionPreparedBatch:
     fixed_q_length: int | None
     fixed_kv_length: int | None
     sparse_counts: torch.Tensor
+    candidate_slots: int
+    gbsa_metadata: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,7 @@ class QSARequestPlan:
     union_batches: tuple[QSAUnionBatch, ...]
     decode_spans: tuple[tuple[int, int], ...]
     prepared_union_batches: tuple[QSAUnionPreparedBatch, ...] = ()
+    covered_rows: int = -1
 
     def __getitem__(self, index: int) -> QSARequest:
         return self.requests[index]
@@ -100,7 +106,15 @@ def build_qsa_request_plan(
         )
         for batch in union_requests
     )
-    return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans))
+    # Establish once on scheduler CPU metadata whether every live row is
+    # dispatched exactly once. Unknown/manual plans retain zero initialization.
+    covered = 0
+    for request in requests_tuple:
+        if request.query_start != covered:
+            covered = -1
+            break
+        covered = request.query_end
+    return QSARequestPlan(requests_tuple, union_batches, tuple(decode_spans), covered_rows=covered)
 
 
 def _union_metadata_tensor(
@@ -118,6 +132,7 @@ def prepare_qsa_union_batches(
     block_table: torch.Tensor,
     *,
     candidate_slots: int,
+    gbsa_metadata_config: tuple[int, int, int, str, gbsa.GBSAQuantMode] | None = None,
 ) -> QSARequestPlan:
     """Materialize request-invariant Union metadata once per model step."""
     prepared: list[QSAUnionPreparedBatch] = []
@@ -133,31 +148,62 @@ def prepare_qsa_union_batches(
             selected_lengths = seq_lens.index_select(0, selected)
             selected_table = block_table.index_select(0, selected)
         seq_lens_cpu = selected_lengths.to(device="cpu", dtype=torch.int32)
-        widths = cu_q_cpu.diff()
         if len(request_indices) == 1:
             max_query_length = batch.query_end - batch.query_start
             fixed_q_length = max_query_length
             fixed_kv_length = int(seq_lens_cpu[0])
+            if gbsa_metadata_config is not None:
+                groups = (max_query_length + 7) // 8
+                max_kv_length = fixed_kv_length
         else:
-            q_lengths = widths.tolist()
+            q_lengths = cu_q_cpu.diff().tolist()
             kv_lengths = seq_lens_cpu.tolist()
             max_query_length = max(q_lengths)
             fixed_q_length = q_lengths[0] if len(set(q_lengths)) == 1 else None
             fixed_kv_length = kv_lengths[0] if len(set(kv_lengths)) == 1 else None
+            if gbsa_metadata_config is not None:
+                groups = sum((width + 7) // 8 for width in q_lengths)
+                max_kv_length = max(kv_lengths)
         # Share the existing boundaries transfer. Keep both NPU views aligned.
         num_rows = batch.query_end - batch.query_start
         boundary_words = cu_q_cpu.numel() * 2
         count_offset = ((boundary_words + 127) // 128) * 128
-        staging = torch.empty(count_offset + num_rows, dtype=torch.int32, device="cpu")
+        cap_start = count_offset + num_rows
+        if gbsa_metadata_config is not None:
+            qh, kh, dim, layout, quant_mode = gbsa_metadata_config
+            capacity = min(8 * (candidate_slots + 1), max(1, (max_kv_length + 3) // 4))
+            cap_start = ((cap_start + 127) // 128) * 128
+            words = cap_start + groups * kh
+            staging = torch.empty(words, dtype=torch.int32, device="cpu")
+            staging[cap_start:].zero_()
+        else:
+            staging = torch.empty(cap_start, dtype=torch.int32, device="cpu")
         staging[:boundary_words].view(torch.int64).copy_(cu_q_cpu)
         staging[boundary_words:count_offset].zero_()
-        staging[count_offset:].fill_(candidate_slots)
+        staging[count_offset:cap_start].fill_(candidate_slots)
         packed = staging.to(device=seq_lens.device)
         cu_q = packed[:boundary_words].view(torch.int64)
-        sparse_counts = packed[count_offset:].view(1, num_rows)
+        sparse_counts = packed[count_offset : count_offset + num_rows].view(1, num_rows)
+        metadata = None
+        if gbsa_metadata_config is not None:
+            # Union schedules query groups with zero placeholder counts. Each layer supplies its actual counts to GBSA.
+            capacity_idx = torch.empty((kh, groups, capacity), dtype=torch.int32, device=seq_lens.device)
+            metadata = gbsa.generic_block_sparse_attention_metadata(
+                capacity_idx,
+                packed[cap_start:].view(kh, groups),
+                qh,
+                kh,
+                dim,
+                [8, 4],
+                max_seqlen_q=max_query_length,
+                max_seqlen_kv=selected_table.shape[1] * 128,
+                **_build_union_gbsa_kwargs(cu_q, selected_lengths, layout, quant_mode),
+            )
         prepared.append(
             QSAUnionPreparedBatch(
                 sparse_counts=sparse_counts,
+                candidate_slots=candidate_slots,
+                gbsa_metadata=metadata,
                 fixed_q_length=fixed_q_length,
                 fixed_kv_length=fixed_kv_length,
                 cu_q_cpu=cu_q_cpu,
@@ -182,6 +228,9 @@ def dispatch_qsa_attention(
     seq_lens: torch.Tensor,
     output: torch.Tensor,
     request_plan: QSARequestPlan | None,
+    *,
+    scales: UnionScales | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # None is the decode-only metadata sentinel, including graph capture.
     # Device KV
@@ -199,11 +248,19 @@ def dispatch_qsa_attention(
             output,
         )
 
+    single_full_union = (
+        allow_separate_result
+        and len(request_plan.union_batches) == 1
+        and not request_plan.decode_spans
+        and request_plan.covered_rows == output.shape[0]
+    )
+    extra_union_kwargs: dict[str, Any] = {"allow_separate_result": True} if single_full_union else {}
+    result = output
     for batch_index, batch in enumerate(request_plan.union_batches):
         rows = slice(batch.query_start, batch.query_end)
         prepared = request_plan.prepared_union_batches[batch_index]
         if len(batch.request_indices) == 1:
-            qsa_union_gbsa_attention(
+            batch_out = qsa_union_gbsa_attention(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -215,9 +272,11 @@ def dispatch_qsa_attention(
                 output[rows],
                 request_index=batch.request_indices[0],
                 prepared=prepared,
+                scales=scales,
+                **extra_union_kwargs,
             )
         else:
-            qsa_union_gbsa_attention_batch(
+            batch_out = qsa_union_gbsa_attention_batch(
                 query[rows],
                 key_cache,
                 value_cache,
@@ -230,11 +289,21 @@ def dispatch_qsa_attention(
                 query_starts=batch.query_starts,
                 request_indices=batch.request_indices,
                 prepared=prepared,
+                scales=scales,
+                **extra_union_kwargs,
             )
+        if single_full_union:
+            result = batch_out
     for start, end in request_plan.decode_spans:
         rows = slice(start, end)
+        decode_query = query[rows]
+        decode_scales = {}
+        if scales is not None:
+            decode_scales = dict(k_scale=scales.k, v_scale=scales.v, p_scale=scales.p)
+            if scales.p is None:
+                decode_query, decode_scales["q_scale"] = scales.prepare_query(decode_query)
         qsa_gbsa_attention(
-            query[rows],
+            decode_query,
             key_cache,
             value_cache,
             compact_indices[rows],
@@ -243,5 +312,6 @@ def dispatch_qsa_attention(
             logical_positions[rows],
             seq_lens,
             output[rows],
+            **decode_scales,
         )
-    return output
+    return result

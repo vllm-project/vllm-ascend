@@ -21,6 +21,23 @@ from vllm_ascend.models.kimi_k3 import kimi_k3
 from vllm_ascend.ops import mla
 
 
+def test_dflash_context_kv_keeps_per_layer_k_norm():
+    from vllm_ascend.patch.worker import patch_qwen3_dflash  # noqa: F401
+
+    norms = [nn.LayerNorm(4), nn.LayerNorm(4)]
+    model = SimpleNamespace(
+        hidden_norm=nn.LayerNorm(4),
+        layers=[SimpleNamespace(self_attn=SimpleNamespace(k_norm=norm)) for norm in norms],
+        use_aux_hidden_state=False,
+        _attn_layers=[],
+        _fused_kv_weight=torch.ones(8, 4),
+    )
+    states = torch.randn(3, 4)
+    cls = upstream_dflash.DFlashQwen3Model
+    torch.testing.assert_close(cls._normalize_context_states(model, states), model.hidden_norm(states))
+    assert set(cls.context_kv_modules(model)) == {model.hidden_norm, *norms}
+
+
 @pytest.fixture
 def build_mla_layer(monkeypatch):
     speculative_config: Any = SimpleNamespace(
@@ -43,8 +60,9 @@ def build_mla_layer(monkeypatch):
     monkeypatch.setattr(kimi_k3, "get_rope", lambda *args, **kwargs: nn.Identity())
 
     # Capture what the registered Kimi wrapper supplies at backend construction.
-    def attention_layer(*, sliding_window, dflash_draft_window, **kwargs):
+    def attention_layer(*, layer_name, sliding_window, dflash_draft_window, **kwargs):
         return SimpleNamespace(
+            layer_name=layer_name,
             sliding_window=sliding_window,
             impl=SimpleNamespace(dflash_draft_window=dflash_draft_window),
             process_weights_after_loading=lambda: None,

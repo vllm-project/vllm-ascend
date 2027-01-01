@@ -1,0 +1,7 @@
+pr: 28251
+entries:
+  - category: bugfix
+    text: >-
+      Users no longer receive garbled or empty responses when sending
+      system-only chat requests (or a leading system message followed directly
+      by an assistant turn) to DeepSeek-V4.1 models.

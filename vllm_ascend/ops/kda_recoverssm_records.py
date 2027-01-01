@@ -29,8 +29,9 @@ class AscendKDARecords(KDARecoverSSMRecords):
         dtype: torch.dtype,
         device: torch.device,
         *,
+        verify_dtype: torch.dtype = torch.bfloat16,
         chunked_workspace: "KDAChunkedVerifyWorkspace | None" = None,
     ) -> "AscendKDARecords":
         records = KDARecoverSSMRecords.allocate(max_num_reqs, num_heads, spec_query_len, head_dim, dtype, device)
-        decay, normalized_key = allocate_kda_verify_caches(records.key_gate)
+        decay, normalized_key = allocate_kda_verify_caches(records.key_gate, dtype=verify_dtype)
         return cls(records.correction, records.key_gate, decay, normalized_key, chunked_workspace=chunked_workspace)

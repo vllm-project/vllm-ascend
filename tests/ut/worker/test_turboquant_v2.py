@@ -4,12 +4,14 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.model_executor.layers.attention.attention import Attention
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, KVCacheTensor
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import dsa_v1
 from vllm_ascend.attention.dsa_v1 import AscendDSAC4Backend, AscendDSAImpl
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache
 from vllm_ascend.worker.v2 import attn_utils
@@ -18,15 +20,10 @@ from vllm_ascend.worker.v2 import attn_utils
 def _runtime_views(raw, spec, num_blocks, *, block_stride=None):
     from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
 
-    shapes = AscendDSAC4Backend.get_runtime_shapes(spec, num_blocks, None)
-    dtypes = (spec.dtype, spec.scale_dtype) if getattr(spec, "scale_dim", 0) else (spec.dtype,)
-    cache_shapes = [
-        (blocks, tokens, heads, content_bytes // get_dtype_size(dtype))
-        for (blocks, heads, tokens, content_bytes), dtype in zip(shapes, dtypes)
-    ]
+    shapes, dtypes = AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, num_blocks)
     return create_cache_component_views(
         raw,
-        cache_shapes,
+        shapes,
         dtypes,
         spec.page_size_bytes if block_stride is None else block_stride,
     )
@@ -93,7 +90,7 @@ def test_dsv4_cache_view_validates_backing_size_in_bytes():
     config = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(spec)})],
     )
     raw = torch.empty(
         spec.page_size_bytes // torch.empty((), dtype=torch.bfloat16).element_size(),
@@ -125,7 +122,7 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
     config = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[descriptor],
-        kv_cache_groups=[KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=spec)],
+        kv_cache_groups=[KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(spec)})],
     )
     layers = {"attn": SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend)}
     runtime = SimpleNamespace(
@@ -140,7 +137,7 @@ def test_unified_dsv4_rejects_undersized_block_stride(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     with pytest.raises(ValueError, match="exceeds its backing allocation"):
-        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128])
+        attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128])
 
 
 def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
@@ -166,8 +163,8 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         model_version="deepseek_v4",
     )
     groups = [
-        KVCacheGroupSpec(layer_names=list(specs), kv_cache_spec=UniformTypeKVCacheSpecs.from_specs(specs)),
-        KVCacheGroupSpec(layer_names=["swa"], kv_cache_spec=UniformTypeKVCacheSpecs.from_specs({"swa": swa})),
+        KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(s) for name, s in specs.items()}),
+        KVCacheGroup.from_layers({"swa": FullAttentionManager.layer_config(swa)}),
     ]
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in (*specs, "swa")}
     runtime = SimpleNamespace(
@@ -191,7 +188,7 @@ def test_tq_v2_uses_one_backing_and_preserves_strided_pages(monkeypatch):
         return torch.zeros(size, dtype=torch.int8)
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 32])
+    caches = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 32])
     assert allocations == [descriptors[0].size]
     views = {}
     for d in descriptors:
@@ -236,15 +233,14 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
             KVCacheTensor(size=pool_size, layers=[alias_name], offset=0, layer_stride=0, block_stride=stride),
         ],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                [*names, consumer_name],
-                UniformTypeKVCacheSpecs.from_specs(dict.fromkeys([*names, consumer_name], spec)),
+            KVCacheGroup.from_layers(
+                {name: FullAttentionManager.layer_config(spec) for name in (*names, consumer_name)}
             ),
-            KVCacheGroupSpec([alias_name], UniformTypeKVCacheSpecs.from_specs({alias_name: spec})),
+            KVCacheGroup.from_layers({alias_name: FullAttentionManager.layer_config(spec)}),
         ],
     )
     layers = {name: SimpleNamespace(get_attn_backend=lambda: AscendDSAC4Backend) for name in (*names, alias_name)}
-    consumer = Mock(spec=attn_utils.Attention, kv_sharing_target_layer_name=names[1])
+    consumer = Mock(spec=Attention, kv_sharing_target_layer_name=names[1])
     runtime = SimpleNamespace(
         additional_config={},
         kv_transfer_config=object() if kv_transfer else None,
@@ -274,7 +270,7 @@ def test_unified_dsv4_allocates_aligned_views_and_aliases(monkeypatch, turboquan
         return buf
 
     monkeypatch.setattr(attn_utils, "_allocate_int8_cache_tensor", allocate)
-    actual = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), None, [128, 128])
+    actual = attn_utils.allocate_kv_cache_main(config, torch.device("cpu"), KVCacheLayout.LBNHC, [128, 128])
     assert len(allocated) == 1 and allocated[0].numel() == pool_size
     if kv_transfer:
         assert allocated[0].data_ptr() % (2 * 1024 * 1024) == 0
@@ -318,9 +314,9 @@ def test_dsa_runtime_shapes_are_byte_shapes_from_storage_spec(monkeypatch, scale
         "get_kv_cache_shape",
         Mock(side_effect=AssertionError("Runtime shapes must derive from the spec")),
     )
-    assert AscendDSAC4Backend.get_runtime_shapes(spec, 3, None, 128) == (
-        (3, 1, 32, 128),
-        (3, 1, 32, get_dtype_size(scale_dtype)),
+    assert AscendDSAC4Backend.get_runtime_shapes_and_dtypes(spec, 3, kernel_block_size=128) == (
+        ((3, 32, 1, 128), (3, 32, 1, 1)),
+        (torch.int8, scale_dtype),
     )
     raw = torch.zeros(3 * spec.page_size_bytes, dtype=torch.int8)
     components = _runtime_views(raw, spec, 3)

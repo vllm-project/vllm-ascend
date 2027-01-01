@@ -421,7 +421,7 @@ def _mapped_engram_gather_dequant_kernel(
         exponent = (bits >> 3) & 0xF
         mantissa = bits & 7
         normal = ((bits & 0x80) << 24) | ((exponent + 120) << 23) | (mantissa << 20)
-        subnormal = mantissa.to(tl.float32) * (2.0**-9) * tl.where(bits & 0x80, -1.0, 1.0)
+        subnormal = mantissa.to(tl.float32) * (2.0**-9) * tl.where((bits & 0x80) != 0, -1.0, 1.0)
         value = tl.where(exponent == 0, subnormal, normal.to(tl.float32, bitcast=True))
         value = tl.where((bits & 0x7F) == 0x7F, float("nan"), value)
     else:

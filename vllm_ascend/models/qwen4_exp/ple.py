@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
+from dataclasses import replace
 from functools import wraps
 from typing import Any, Literal
 
@@ -25,14 +27,16 @@ import torch.nn.functional as F
 import torch_npu
 from vllm.distributed import get_pcp_group
 from vllm.logger import logger
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.models.qwen4_exp.amd.ple_layer import Qwen4ExpPLELayer
+from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionBackend,
     PleShortConvAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
-from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
+from vllm_ascend.attention.utils import iter_pcp_segment_ranges, wait_for_kv_layer_from_connector
 from vllm_ascend.ops.recurrent_pcp import PCPRecurrentMetadataBuilderMixin, pcp_gather_tokens, pcp_scatter_tokens
 from vllm_ascend.ops.triton_ple import (
     ple_conv_decode,
@@ -41,8 +45,17 @@ from vllm_ascend.ops.triton_ple import (
 )
 
 
+class _AscendPLECheckpointExporter(MambaPrefillCheckpointExporter):
+    def export(self, checkpoint, *, conv_state, **kwargs) -> None:
+        # The Ascend convolution uses [slot, history, channel]. The exporter
+        # addresses channels first and accepts the transposed view's strides.
+        super().export(checkpoint, conv_state=conv_state.transpose(-1, -2), **kwargs)
+
+
 def _ple_conv_ascend(*args: Any, mode: Literal["decode", "spec", "prefill"], **kwargs: Any) -> None:
     if mode == "prefill":
+        if getattr(kwargs.get("conv_state"), "_ple_skip_writeback", False):
+            kwargs["write_back"] = False
         ple_conv_prefill(*args, **kwargs)
     elif mode == "decode":
         ple_conv_decode(*args, **kwargs)
@@ -221,6 +234,28 @@ def _short_conv_dilated_prefill_batched(
     return output
 
 
+def _pcp_prefill_state(inputs: torch.Tensor, metadata: Any, conv_state: torch.Tensor) -> torch.Tensor:
+    tails = get_pcp_group().all_gather(inputs.index_select(0, metadata.pcp_send_rows), dim=0)
+    rows = metadata.pcp_window_rows
+    slots = metadata.state_indices_tensor.long()
+    # Slicing off the MTP extension before indexing can copy the entire cache on NPU.
+    state = conv_state.index_select(0, slots)
+    base_state = state[:, : rows.size(1)]
+    history = torch.where(metadata.has_initial_states_p[:, None, None], base_state, 0)
+    sources = torch.cat((history.flatten(0, 1), tails), dim=0)
+    windows = sources.index_select(0, rows.flatten()).view(*rows.shape, inputs.size(-1))
+
+    # All segments now have private copies of the old history. Commit the
+    # same request suffix on every rank without touching the MTP extension.
+    update = (slots != NULL_BLOCK_ID) & (metadata.query_start_loc_p.diff() > 0)
+    final = windows[: metadata.num_prefills].to(state.dtype)
+    base_state.copy_(torch.where(update[:, None, None], final, base_state))
+    conv_state.index_copy_(0, slots, state)
+    # Upstream passes these temporary windows through as conv_state without copying.
+    windows._ple_skip_writeback = True
+    return windows
+
+
 def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     """Replace the upstream PLE short convolution with the Ascend SD path.
 
@@ -299,13 +334,18 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                         f"expect at least {state_capacity}."
                     )
                 conv_state = conv_state[:, -state_capacity:, :]
-            use_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
+            local_metadata = getattr(layer_attn_metadata, "pcp_local", None)
+            if local_metadata is not None:
+                conv_state = _pcp_prefill_state(inputs, layer_attn_metadata, conv_state)
+                layer_attn_metadata = local_metadata
+            global_pcp = hasattr(layer_attn_metadata, "pcp_restore_idx")
             conv_inputs = inputs
-            conv_residual = residual
-            if use_pcp:
+            if global_pcp:
                 pcp_size = get_pcp_group().world_size
                 conv_inputs = pcp_gather_tokens(inputs, pcp_size, self.prefix)
-                conv_residual = torch.zeros_like(conv_inputs)
+            # Both PCP paths round to BF16 between the two residual additions.
+            use_pcp = local_metadata is not None or global_pcp
+            conv_residual = torch.zeros_like(conv_inputs) if use_pcp else residual
             self._short_conv_dilated_dispatch(
                 inputs=conv_inputs,
                 residual=conv_residual,
@@ -314,8 +354,10 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
                 conv_state=conv_state,
                 conv_weights=conv_weights.to(dtype=inputs.dtype),
             )
+            if global_pcp:
+                conv_residual = pcp_scatter_tokens(conv_residual, pcp_size, self.prefix)
             if use_pcp:
-                residual.add_(pcp_scatter_tokens(conv_residual, pcp_size, self.prefix))
+                residual.add_(conv_residual)
                 if outer_residual is not None:
                     residual.add_(outer_residual)
             return None
@@ -325,8 +367,115 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
     return wrapped
 
 
-class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, PleShortConvAttentionMetadataBuilder):
-    pass
+class AscendPLEMetadataBuilder(PleShortConvAttentionMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        if vllm_config.cache_config.use_replayssm:
+            # PLE keeps speculative convolution history inside its one state
+            # page. It has neither Mamba2 replay rings nor GDN replay records.
+            # Isolate metadata flags without changing the target/scheduler's
+            # cache geometry or speculative acceptance buffers.
+            vllm_config = copy(vllm_config)
+            vllm_config.cache_config = copy(vllm_config.cache_config)
+            vllm_config.cache_config.use_replayssm = False
+            vllm_config.cache_config.use_kda_recoverssm = False
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+
+
+class AscendPLEBackend(PleShortConvAttentionBackend):
+    @staticmethod
+    def get_builder_cls() -> type[AscendPLEMetadataBuilder]:
+        return AscendPLEMetadataBuilder
+
+
+class AscendPLELayer(Qwen4ExpPLELayer):
+    def get_attn_backend(self) -> type[AscendPLEBackend]:
+        return AscendPLEBackend
+
+
+class AscendPCPPLEMetadataBuilder(PCPRecurrentMetadataBuilderMixin, AscendPLEMetadataBuilder):
+    def _attach_pcp(self, metadata, context):
+        # All ranks must take the same path when any rank has no work.
+        segments = context.segments_by_rank if context is not None else None
+        if not segments or not all(segments):
+            return super()._attach_pcp(metadata, context)
+
+        # Checkpoints can require interior rows that the exchanged tails omit.
+        num_reqs = metadata.num_prefills
+        prefill_only = num_reqs > 0 and metadata.num_decodes == 0 and metadata.spec_sequence_masks is None
+        if not prefill_only or metadata.checkpoint is not None:
+            return super()._attach_pcp(metadata, context)
+
+        width = self.compilation_config.static_forward_context[self.layer_names[0]].conv_state_len
+        # Count one final window per request and one initial window per local segment.
+        # Use the largest rank so every peer makes the same collective choice.
+        window_rows = (num_reqs + max(map(len, segments))) * width
+        if window_rows >= context.global_batch.num_tokens:
+            return super()._attach_pcp(metadata, context)
+
+        # Rank 0 owns all its replicated rows. If it sends every row without
+        # padding, the all-gather cannot shrink on any rank.
+        starts = context.global_batch.query_start_loc_np
+        for _, _, local_start, length in iter_pcp_segment_ranges(segments[0], starts):
+            if length > width:
+                break
+            if local_start + length == context.local_num_tokens:
+                return super()._attach_pcp(metadata, context)
+
+        # Only a segment's last W inputs can occur in a later window. Keep
+        # the first copy of replicated tokens, just like hidden_restore_idx.
+        send_rows: list[list[int]] = [[] for _ in segments]
+        owners: dict[int, tuple[int, int]] = {}
+        for rank, chunks in enumerate(segments):
+            for _, start, local_start, length in iter_pcp_segment_ranges(chunks, starts):
+                end = start + length
+                for row in range(max(start, end - width), end):
+                    if row not in owners:
+                        owners[row] = (rank, len(send_rows[rank]))
+                        send_rows[rank].append(local_start + row - start)
+
+        stride = max(map(len, send_rows))
+        if not stride or stride >= context.local_num_tokens:
+            return super()._attach_pcp(metadata, context)
+
+        # Index [old request windows, rank-major gathered tails]. A window
+        # can span several short chunks, but never crosses a request boundary.
+        def window(req, end):
+            start = int(starts[req])
+            rows = []
+            for row in range(end - width, end):
+                if row < start:
+                    rows.append((req + 1) * width + row - start)
+                else:
+                    rank, offset = owners[row]
+                    rows.append(num_reqs * width + rank * stride + offset)
+            return rows
+
+        local = segments[self.pcp_rank]
+        send = send_rows[self.pcp_rank]
+        windows = [window(req, int(starts[req + 1])) for req in range(num_reqs)]
+        request_indices = []
+        local_offsets = [0]
+        for req, start, local_start, length in iter_pcp_segment_ranges(local, starts):
+            windows.append(window(req, start))
+            request_indices.append(req)
+            local_offsets.append(local_start + length)
+        metadata.pcp_send_rows = async_tensor_h2d(send + [0] * (stride - len(send)), device=self.device)
+        metadata.pcp_window_rows = async_tensor_h2d(windows, device=self.device)
+
+        # Segment history follows the final request windows, leaving slot 0 for nulls.
+        requests = async_tensor_h2d(request_indices, device=self.device)
+        valid = metadata.state_indices_tensor.index_select(0, requests) != NULL_BLOCK_ID
+        slots = torch.arange(num_reqs, len(windows), device=self.device, dtype=torch.int32)
+        metadata.pcp_local = replace(
+            metadata,
+            num_prefills=len(local),
+            num_actual_tokens=context.local_num_tokens,
+            num_prefill_tokens=context.local_num_tokens,
+            state_indices_tensor=torch.where(valid, slots, NULL_BLOCK_ID),
+            has_initial_states_p=valid,
+            query_start_loc_p=async_tensor_h2d(local_offsets, device=self.device, dtype=torch.int32),
+        )
+        return metadata
 
 
 class AscendPCPPLEBackend(PleShortConvAttentionBackend):
@@ -339,7 +488,7 @@ class AscendPCPPLEBackend(PleShortConvAttentionBackend):
         return AscendPCPPLEMetadataBuilder
 
 
-class AscendPCPPLELayer(Qwen4ExpPLELayer):
+class AscendPCPPLELayer(AscendPLELayer):
     def get_attn_backend(self) -> type[AscendPCPPLEBackend]:
         return AscendPCPPLEBackend
 
@@ -361,6 +510,40 @@ def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
     setattr(ple_layer_cls, method_name, _short_conv_dilated_prefill_batched)
 
 
+def _ascend_ple_short_conv_op(
+    inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None, layer_name: str
+) -> None:
+    """Keep NPU format options and per-request convolution state outside Dynamo."""
+    from vllm.forward_context import get_forward_context
+
+    layer = get_forward_context().no_compile_layers[layer_name]
+    layer._ascend_short_conv_impl(inputs, residual, outer_residual)
+
+
+def _ascend_ple_short_conv_fake(
+    inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None, layer_name: str
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_ascend_ple_short_conv_",
+    op_func=_ascend_ple_short_conv_op,
+    fake_impl=_ascend_ple_short_conv_fake,
+    mutates_args=["residual"],
+    dispatch_key="PrivateUse1",
+)
+
+
+def _ascend_ple_short_conv(
+    self: Any, inputs: torch.Tensor, residual: torch.Tensor, outer_residual: torch.Tensor | None
+) -> None:
+    if torch.compiler.is_compiling():
+        torch.ops.vllm.qwen4_exp_ascend_ple_short_conv_(inputs, residual, outer_residual, self.prefix)
+    else:
+        self._ascend_short_conv_impl(inputs, residual, outer_residual)
+
+
 def patch_upstream_ple_short_conv() -> None:
     """Install Ascend PLE runtime adaptations on the upstream classes."""
     from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple_layer
@@ -371,12 +554,14 @@ def patch_upstream_ple_short_conv() -> None:
     # The AMD PLE class binds this function at module import time.  Replace
     # only that model-local binding; other platforms keep the upstream kernel.
     upstream_ple_layer.ple_conv = _ple_conv_ascend
+    upstream_ple_layer.MambaPrefillCheckpointExporter = _AscendPLECheckpointExporter
 
     original_attr = "_ascend_original_short_conv"
     if not hasattr(Qwen4ExpPLELayer, original_attr):
         original = Qwen4ExpPLELayer._short_conv
         setattr(Qwen4ExpPLELayer, original_attr, original)
-        Qwen4ExpPLELayer._short_conv = _wrap_ple_short_conv(original)
+        Qwen4ExpPLELayer._ascend_short_conv_impl = _wrap_ple_short_conv(original)
+        Qwen4ExpPLELayer._short_conv = _ascend_ple_short_conv
 
     patch_modelslim_ple()
 

@@ -1,0 +1,5 @@
+pr: 25922
+entries:
+  - category: performance
+    text: HiSparse decode on Atlas A3 now spreads the page resolver operator of every decode step across the vector cores when top-k is a multiple of 8 but not of 512 (top-k 512 and above), such as top-k 2176. Before, only top-k values that were multiples of 512 took this path, and other top-k values ran the operator on a single core in every decode step.
+    hardware: [A3]

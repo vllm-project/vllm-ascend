@@ -191,6 +191,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
     # Replace your_model_path with the directory recorded in Section 3.1 Model Weight
     vllm serve your_model_path \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --served-model-name qwen3 \
         --trust-remote-code \
         --quantization ascend \
@@ -210,6 +212,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0,1
     # Replace your_model_path with the directory recorded in Section 3.1 Model Weight
     vllm serve your_model_path \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --port 8004 \
         --data-parallel-size 1 \
         --tensor-parallel-size 2 \
@@ -240,6 +244,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0
 
     vllm serve Eco-Tech/Qwen3-8B-w8a8sc-310-vllm/TP1/Qwen3-8B-w8a8sc-310-vllm-tp1 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 1 \
@@ -262,6 +268,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0
 
     vllm serve Eco-Tech/Qwen3-14B-w8a8sc-310-vllm/TP1/Qwen3-14B-w8a8sc-310-vllm-tp1 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 1 \
@@ -284,6 +292,8 @@ Single-node deployment completes both Prefill and Decode within the same node, s
     export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 
     vllm serve Eco-Tech/Qwen3-32B-w8a8sc-310-vllm/TP4/Qwen3-32B-w8a8sc-310-vllm-tp4 \
+        --enable-auto-tool-choice \
+        --tool-call-parser hermes \
         --host 127.0.0.1 \
         --port 8080 \
         --tensor-parallel-size 4 \
@@ -309,6 +319,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
 - `--gpu-memory-utilization`: fraction of NPU memory reserved for the KV cache; reduce it when startup or runtime requests report OOM.
 - `--quantization ascend`: required for the W8A8/W4A4/W8A8SC weights listed in Section 3.1; remove it when serving BF16 weights.
 - `--distributed-executor-backend "mp"`: uses multi-process execution for multi-card tensor parallelism.
+- `--enable-auto-tool-choice` and `--tool-call-parser hermes` enable automatic tool selection and parse Qwen3 tool calls into OpenAI-compatible `tool_calls` responses.
 
 !!! note
 
@@ -522,6 +533,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --served-model-name qwen3 \
     --trust-remote-code \
     --distributed-executor-backend "mp" \
@@ -546,6 +559,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --host <host_ip> \
     --port <port> \
     --served-model-name qwen3 \
@@ -571,6 +586,8 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 
 vllm serve your_model_path \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes \
     --served-model-name qwen3 \
     --trust-remote-code \
     --distributed-executor-backend "mp" \
@@ -595,8 +612,8 @@ Please refer to the [Feature Matrix](../../user_guide/support_matrix/feature_mat
 
 ## 10 FAQ
 
-For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This section covers issues specific to Qwen3 Dense models and the container startup error described under [GLIBC version error when starting the container](#docker-runtime-glibc-faq).
+For common environment, installation, and general parameter issues, please refer to the [Public FAQs](../../faqs.md). This section covers issues specific to Qwen3 Dense models and the container startup error described under [Glibc version error when starting the container](#docker-runtime-glibc-faq).
 
-### Container Start Fails with a GLIBC Version Error {: #docker-runtime-glibc-faq }
+### Container Start Fails with a glibc Version Error {: #docker-runtime-glibc-faq }
 
 {% include "getting_started/installation/ascend_docker_runtime_glibc_faq.inc.md" %}

@@ -27,11 +27,14 @@ CLASS_NAME_ALIASES = {
 }
 
 
-def test_mooncake_entries_resolve_to_ordinary_and_compatible_implementations(monkeypatch):
+@pytest.mark.parametrize("pre_registered", [False, True])
+def test_mooncake_entries_resolve_to_ordinary_and_compatible_implementations(monkeypatch, pre_registered):
     from vllm_ascend.distributed.kv_transfer import register_connector
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 
     monkeypatch.setattr(KVConnectorFactory, "_registry", {})
+    if pre_registered:
+        KVConnectorFactory.register_connector("MooncakePullConnector", "upstream", "MooncakePullConnector")
     register_connector()
     assert KVConnectorFactory._registry["MooncakePullConnector"]() is MooncakeSFACompatibleConnector
     assert KVConnectorFactory._registry["MooncakeConnectorV2"]() is MooncakeSFACompatibleConnector

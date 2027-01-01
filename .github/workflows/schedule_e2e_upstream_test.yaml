@@ -53,11 +53,18 @@ permissions:
 
 jobs:
     resolve-tag:
-        runs-on: linux-amd64-cpu-1-hk
+        runs-on: linux-cpu-1
         outputs:
             release_tag: ${{ steps.vllm.outputs.release_tag }}
         steps:
           - uses: actions/checkout@v7
+            with:
+              persist-credentials: false
+              sparse-checkout: |
+                .github/actions/read-vllm-release-tag/**
+                .github/vllm-release-tag.commit
+                .github/vllm-main-verified.commit
+              sparse-checkout-cone-mode: false
           - name: Read vLLM release tag
             id: vllm
             uses: ./.github/actions/read-vllm-release-tag
@@ -91,6 +98,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -114,6 +122,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -177,11 +186,13 @@ jobs:
               uv pip install msguard openpyxl
               uv pip install --no-deps mhc==0.5.5
               uv pip install "smg-grpc-servicer==0.16.0"
+              uv pip install --no-deps botocore boto3 s3transfer
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -217,6 +228,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -240,6 +252,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -289,10 +302,11 @@ jobs:
               uv pip install tblib
               uv pip install "mteb[bm25s]"
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -326,6 +340,7 @@ jobs:
           - name: Checkout vllm-project/vllm-ascend repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               submodules: recursive
           - name: Check npu and CANN info
             run: |
@@ -349,6 +364,7 @@ jobs:
           - name: Checkout vllm-project/vllm repo
             uses: actions/checkout@v7
             with:
+              persist-credentials: false
               repository: vllm-project/vllm
               ref: ${{ needs.resolve-tag.outputs.release_tag }}
               path: ./vllm-empty
@@ -399,10 +415,11 @@ jobs:
               uv pip install "runai-model-streamer[s3,gcs]"
               uv pip install timm "accelerate>=1.1.0" 
 
-          - name: Install FLA NPU for A2 upstream tests
+          - name: Install FLA NPU and FlashInfer Ascend for A2 upstream tests
             run: |
               set -euo pipefail
               uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261210
+              uv pip install --no-deps flashinfer-ascend-a2===0.1.0b4
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test

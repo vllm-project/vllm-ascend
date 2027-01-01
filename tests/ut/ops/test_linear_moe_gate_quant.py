@@ -115,13 +115,6 @@ def test_without_quant_config(monkeypatch):
     assert ascend_linear._resolve_moe_shared_expert_gate_quant_config(_LAYER, _GATE_PREFIX, None) is None
 
 
-def test_mtp_draft_excluded_from_quantization_stays_unquantized(monkeypatch):
-    """A draft head the checkpoint excludes from quantization keeps an unquantized gate."""
-    _patch_current_config(monkeypatch, _vllm_config(None))
-
-    assert ascend_linear._resolve_moe_shared_expert_gate_quant_config(_LAYER, _GATE_PREFIX, None) is None
-
-
 def test_resolution_follows_the_model_being_built(monkeypatch):
     """The config is read per construction, so the MTP draft may differ from the target."""
     target_config = _ModelSlimStub([_GATE_PREFIX])

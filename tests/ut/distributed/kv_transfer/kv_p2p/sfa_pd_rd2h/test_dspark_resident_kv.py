@@ -16,6 +16,7 @@ from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    CacheReusePolicy,
     apply_layerwise_kv_cache_plan,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -24,7 +25,6 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
     get_sparse_kv_offload_cpu_pool_size_bytes,
     plan_sparse_kv_offload_memory,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
@@ -66,7 +66,7 @@ def _prefill_runner(
     connector="SfaRemoteD2HConnector",
 ):
     runner = NPUModelRunner.__new__(NPUModelRunner)
-    runner.debugger = None
+    runner._msprobe = None
     runner.model_state = SimpleNamespace()
     runner.prompt_logprobs_worker = None
     runner.is_pooling_model = False
@@ -245,9 +245,15 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
     worker.model_runner = SimpleNamespace(
         speculator=SimpleNamespace(draft_attn_layer_names={"draft.attn"}), initialize_kv_cache=Mock()
     )
-    worker.cache_config = SimpleNamespace()
+    worker.cache_config = SimpleNamespace(enable_extensible_kv_cache=False)
+    worker._kvpp_cache_allocation_plan = None
     cache_config = SimpleNamespace(
-        has_mamba_layers=False, needs_kv_cache_zeroing=False, hash_block_size=128, cache_hit_alignment_tokens=128
+        num_blocks=8,
+        kv_cache_layout=None,
+        has_mamba_layers=False,
+        needs_kv_cache_zeroing=False,
+        hash_block_size=128,
+        cache_hit_alignment_tokens=128,
     )
     enabled = method == "dspark" and (
         connector == "SfaRemoteD2HConnector"
@@ -259,7 +265,10 @@ def test_worker_registers_draft_ownership_before_sfa_or_layerwise_connector_cons
         assert config is worker.vllm_config
         assert getattr(cache, "dspark_draft_layer_names", ()) == (("draft.attn",) if enabled else ())
 
-    with patch.object(module, "ensure_kv_transfer_initialized", side_effect=check_registration) as initialize:
+    with (
+        patch("vllm.v1.worker.gpu_worker.ensure_kv_transfer_initialized", side_effect=check_registration) as initialize,
+        patch("vllm.v1.worker.gpu_worker.has_kv_transfer_group", return_value=False),
+    ):
         worker.initialize_from_config(cache_config)
     initialize.assert_called_once_with(worker.vllm_config, cache_config)
     worker.model_runner.initialize_kv_cache.assert_called_once()
@@ -296,17 +305,11 @@ def test_worker_reports_draft_specs_to_core_for_budget(pd_connector, method):
         ),
     ):
         result = worker.get_kv_cache_spec()
-    if vllm_version_is("0.34.0"):
-        assert result is specs
-    else:
-        assert all(result[name] is spec for name, spec in specs.items())
+    assert all(result[name] is spec for name, spec in specs.items())
     assert set(result) == {"target.attn", "draft.attn"}
 
 
 def _mock_runner_cache_specs(specs):
-    if vllm_version_is("0.34.0"):
-        return patch.object(GPUModelRunner, "get_kv_cache_spec", return_value=specs)
-
     from vllm_ascend.worker.v2 import model_runner
 
     return patch.object(model_runner, "get_kv_cache_layer_configs", return_value=make_layer_cache_configs(specs))
@@ -363,11 +366,8 @@ def test_dspark_non_last_pp_rank_has_no_resident_draft():
     specs = {"target.attn": _mla_spec()}
     with _mock_runner_cache_specs(specs):
         result = runner.get_kv_cache_spec()
-        if vllm_version_is("0.34.0"):
-            assert result is specs
-        else:
-            assert result.keys() == specs.keys()
-            assert result["target.attn"] is specs["target.attn"]
+        assert result.keys() == specs.keys()
+        assert result["target.attn"] is specs["target.attn"]
     assert specs["target.attn"].store_on_host
 
 
@@ -458,7 +458,7 @@ def test_resident_draft_is_counted_in_hbm_not_host_budget():
     runtime = SimpleNamespace(
         max_in_flight_tokens=1024,
         model_config=SimpleNamespace(max_model_len=1024),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, max_dcp_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=4),
     )
     device_page_bytes = draft.page_size_bytes + indexer.page_size_bytes
@@ -518,7 +518,6 @@ def test_real_allocator_separates_host_target_and_persistent_mla_draft(monkeypat
     ]
     runtime = SimpleNamespace(kv_transfer_config=None, compilation_config=SimpleNamespace(static_forward_context={}))
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: runtime)
-    monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda _: SimpleNamespace(size=1))
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _: False)
     monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
@@ -574,9 +573,8 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
         kv_role="kv_producer",
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 1},
     )
-    layout = LayerwiseCachePlanner(
-        config, runtime, transfer.kv_connector_extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
-    ).build()
+    policy = CacheReusePolicy(spec_reuse_rules={AscendMLAAttentionSpec: True})
+    layout = LayerwiseCachePlanner(config, runtime, transfer.kv_connector_extra_config, reuse_policy=policy).build()
     worker_config = apply_layerwise_kv_cache_plan(config, transfer, layout)
     assert layout.draft_entry_names == frozenset(draft_names)
     assert layout.reused_cache_names == frozenset(target_names[1:])

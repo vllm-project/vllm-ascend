@@ -8,11 +8,9 @@ import torch
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import CandidateSampler
 
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 
 
-@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="vLLM 0.34.0 lacks DSpine")
 @pytest.mark.parametrize(
     "adaptive,draft_tp,target_tp,fp64",
     [
@@ -36,6 +34,7 @@ def test_dspine_constructor_defers_to_shared_runtime(monkeypatch, adaptive, draf
 
     def initialize_runtime(self, vllm_config, device):
         # Device/attention setup is outside this constructor regression.
+        self.context_kv_only = False
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         self.max_num_reqs = 2
         self.num_speculative_steps = 3

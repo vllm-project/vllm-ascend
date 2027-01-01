@@ -83,26 +83,33 @@ def test_metadata_launches_use_preallocated_request_and_tail_buffers(monkeypatch
 
 
 @pytest.mark.parametrize("use_output_buffer", [False, True])
-def test_business_shape_index_packing_reuses_output_without_running_kernel(monkeypatch, use_output_buffer):
+@pytest.mark.parametrize("pooled_indices", [False, True], ids=["token-ids", "pool-ids"])
+def test_index_packing_launch_and_output_storage(monkeypatch, pooled_indices, use_output_buffer):
     launch = MagicMock()
     monkeypatch.setattr(adapters, "_pack_indices_kernel", launch)
-    adapters.triton.next_power_of_2.return_value = 4096
-    indices = torch.empty(3, 2051, dtype=torch.int32)
+    indices = torch.empty(3, 512 if pooled_indices else 2051, dtype=torch.int32)
     storage = torch.empty(5, 2080, dtype=torch.int32) if use_output_buffer else None
     metadata = SimpleNamespace(
         positions=torch.empty(2, dtype=torch.int64), cum_query_lens=torch.empty(2, dtype=torch.int64)
     )
-    result = adapters.pack_keypool_indices(indices, metadata, 2048, 4, storage)
-    output = storage if use_output_buffer else indices
+    options = {"pooled_indices": True} if pooled_indices else {}
+    result = adapters.pack_keypool_indices(indices, metadata, 2048, 4, storage, **options)
     assert result.shape == (3, 1, 2051)
-    assert result.data_ptr() == output.data_ptr()
-    assert result.stride(0) == output.stride(0)
+    if storage is not None:
+        assert result.data_ptr() == storage.data_ptr()
+    elif pooled_indices:
+        assert result.data_ptr() != indices.data_ptr()
+    else:
+        assert result.data_ptr() == indices.data_ptr()
+    width = storage.shape[1] if storage is not None else 2051
+    assert result.stride(0) == width
+    launch.__getitem__.assert_called_once_with((3,))
     args = launch.__getitem__.return_value.call_args.args
     assert args[0] is indices
     assert args[1] is metadata.positions
     assert args[2] is metadata.cum_query_lens
-    assert args[3].data_ptr() == output.data_ptr()
-    assert args[4:11] == (2051, output.stride(0), 2048, 4, 2, output.shape[1], 4096)
+    assert args[3].data_ptr() == result.data_ptr()
+    assert args[4:] == (indices.stride(0), width, 2048, 4, 2, width, pooled_indices, 4096)
 
 
 @pytest.mark.parametrize("quantized", [False, True])

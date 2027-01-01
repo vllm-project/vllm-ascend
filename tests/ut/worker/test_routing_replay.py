@@ -38,6 +38,7 @@ def test_upstream_routed_experts_binder_supports_ascend_router():
     model_runner = NPUModelRunner.__new__(NPUModelRunner)
     model_runner.model = model
     capturer = MagicMock()
+    capturer.pcp_size = 1
 
     binder = getattr(model_runner, "_bind_routed_experts_capturer", None)
     if binder is not None:

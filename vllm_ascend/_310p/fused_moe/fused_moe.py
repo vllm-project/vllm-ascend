@@ -144,7 +144,7 @@ class AscendUnquantizedFusedMoEMethod310(UnquantizedFusedMoEMethod):
 
 
 class AscendRoutedExperts310(AscendRoutedExperts):
-    def __init__(self, *args, n_shared_experts: int = 0, **kwargs):
+    def __init__(self, *args, n_shared_experts: int | None = None, **kwargs):
         super().__init__(*args, n_shared_experts=n_shared_experts, **kwargs)
         if self.quant_config is None:
             # Preserve the pre-refactor BF16 lifecycle: let upstream create
@@ -157,6 +157,12 @@ class AscendRoutedExperts310(AscendRoutedExperts):
 
 
 class AscendMoERunner310(AscendMoERunner):
+    @property
+    def _shared_gate_add_enabled(self) -> bool:
+        # The 310P finish hook returns gated shared output, not a combined
+        # routed/shared result. Keep the inherited runner's ordinary tail add.
+        return False
+
     def __init__(
         self,
         layer_name,
