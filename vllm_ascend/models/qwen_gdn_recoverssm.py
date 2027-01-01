@@ -6,7 +6,6 @@ Keep this module free of worker/operator imports: platform validation runs
 before NPU workers and their custom operators are initialized.
 """
 
-import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -74,8 +73,7 @@ def get_gdn_fused_replayssm_options(vllm_config: "VllmConfig | None") -> dict[st
         raw_max_compact_slots = getattr(replay_cfg, "max_compact_slots", None)
         raw_fused_modeb = getattr(replay_cfg, "fused_modeb", False)
     max_compact_slots = int(raw_max_compact_slots) if raw_max_compact_slots is not None else None
-    env_fused = os.environ.get("VLLM_ASCEND_GDN_FUSED_REPLAYSSM", "0").strip().lower() in ("1", "true")
-    fused_modeb = _parse_bool_option(raw_fused_modeb) or env_fused
+    fused_modeb = _parse_bool_option(raw_fused_modeb)
     return {
         "max_compact_slots": max_compact_slots,
         "fused_modeb": fused_modeb,

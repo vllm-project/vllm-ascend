@@ -14,8 +14,9 @@ strided QKV + fused Prev-Commit & Cur-Verify) into vLLM-Ascend:
 
 from __future__ import annotations
 
-import os
+import importlib
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 from weakref import finalize
@@ -29,20 +30,8 @@ _META_BLOCK_SIZE = 256
 
 
 def _get_fused_replayssm_op():
-    try:
-        import vllm_ascend._C_ascend  # noqa: F401
-    except Exception:
-        pass
-    for ns_name in ("_C_ascend", "custom"):
-        ns = getattr(torch.ops, ns_name, None)
-        if ns is not None:
-            op = getattr(ns, "npu_fused_current_gated_delta_rule_replayssm", None)
-            if op is not None:
-                return op
-    try:
-        import replayssm_ops  # noqa: F401
-    except ImportError:
-        pass
+    with suppress(Exception):
+        importlib.import_module("vllm_ascend._C_ascend")
     for ns_name in ("_C_ascend", "custom"):
         ns = getattr(torch.ops, ns_name, None)
         if ns is not None:
@@ -375,7 +364,11 @@ class GDNFusedReplaySSMCoordinator:
         self.register_layer(layer_key)
         batch_size = int(state_indices.numel())
         is_leader = layer_key == self._leader_layer_key
-        if not is_leader and self._current_verify is not None and self._current_verify.ssm_state_indices.shape[0] == batch_size:
+        if (
+            not is_leader
+            and self._current_verify is not None
+            and self._current_verify.ssm_state_indices.shape[0] == batch_size
+        ):
             return self._current_verify
 
         if is_leader:
@@ -429,7 +422,7 @@ class GDNFusedReplaySSMCoordinator:
         if batch_size > 0:
             s_i32 = _as_contig_i32(state_indices)
             has_mask = active_mask is not None
-            mask_i32 = _as_contig_i32(active_mask[:batch_size]) if has_mask else s_i32
+            mask_i32 = _as_contig_i32(active_mask[:batch_size]) if active_mask is not None else s_i32
             _fused_step_meta_kernel[(triton.cdiv(batch_size, _META_BLOCK_SIZE),)](
                 s_i32,
                 s_i32,
@@ -498,8 +491,12 @@ class GDNFusedReplaySSMLayerState:
         self._bound_ssm_state = bound_ssm_state
 
         slots, w = coordinator.num_buf_slots, coordinator.window_len
-        self.d_window = torch.zeros((slots, 2, self.num_v_heads, w, self.head_v_dim), dtype=torch.float16, device=device)
-        self.k_window = torch.zeros((slots, 2, self.num_k_heads, w, self.head_k_dim), dtype=torch.float16, device=device)
+        self.d_window = torch.zeros(
+            (slots, 2, self.num_v_heads, w, self.head_v_dim), dtype=torch.float16, device=device
+        )
+        self.k_window = torch.zeros(
+            (slots, 2, self.num_k_heads, w, self.head_k_dim), dtype=torch.float16, device=device
+        )
         self.decay_window = torch.ones((slots, 2, self.num_v_heads, w), dtype=torch.float32, device=device)
         # Reusable 1-token dummy inputs for cur_seq=0 flush-only kernel calls.
         self._flush_q = torch.zeros((1, self.num_k_heads, self.head_k_dim), dtype=torch.bfloat16, device=device)
@@ -528,9 +525,7 @@ class GDNFusedReplaySSMLayerState:
         self._bound_ssm_state = ssm_state
         if state_indices.numel() == 0:
             return
-        snap = self.coordinator.prepare_flush_step(
-            self.layer_key, state_indices, active_mask=active_mask, tag=tag
-        )
+        snap = self.coordinator.prepare_flush_step(self.layer_key, state_indices, active_mask=active_mask, tag=tag)
         _get_fused_replayssm_op()(
             self._flush_q,
             self._flush_k,
@@ -604,9 +599,6 @@ def _resolve_fused_max_active_slots(vllm_config: Any, num_kv_blocks: int) -> int
     override = get_gdn_fused_replayssm_options(vllm_config).get("max_compact_slots")
     if override is not None:
         return int(override)
-    env_override = os.environ.get("VLLM_ASCEND_GDN_FUSED_MAX_COMPACT_SLOTS")
-    if env_override:
-        return int(env_override)
     max_num_seqs = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 256) or 256)
     return min(num_kv_blocks - 1, max(max_num_seqs * 4 + 32, 256))
 
@@ -662,10 +654,8 @@ def get_or_create_gdn_fused_replayssm_state(
         bound_ssm_state=ssm_state,
     )
     _FUSED_LAYER_STATES[layer_id] = state
-    try:
+    with suppress(TypeError):
         finalize(layer, _cleanup_layer_state, layer_id, layer_key, coord_key, coordinator)
-    except TypeError:
-        pass
     return state
 
 

@@ -204,7 +204,14 @@ def _validate_layer_caches(
         raise ValueError("GDN RecoverSSM requires at least the null page")
     for cache in layer_caches:
         if cache.replay is not None:
-            validate_gdn_state_replay(cache.checkpoint, cache.replay, num_value_heads, value_dim, key_dim, spec_query_len)
+            validate_gdn_state_replay(
+                cache.checkpoint,
+                cache.replay,
+                num_value_heads,
+                value_dim,
+                key_dim,
+                spec_query_len,
+            )
         else:
             if cache.checkpoint.ndim != 4 or cache.checkpoint.shape[1:] != (num_value_heads, value_dim, key_dim):
                 raise ValueError("GDN Fused ReplaySSM checkpoint has incompatible shape")
