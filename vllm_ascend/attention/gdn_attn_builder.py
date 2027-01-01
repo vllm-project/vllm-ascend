@@ -14,7 +14,7 @@
 # limitations under the License.
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 
 import torch
@@ -165,9 +165,74 @@ class GDNSpecCausalConv1dMetadata:
 
 
 @dataclass
+class GDNFLACheckpointPlan:
+    """Two-stage FLA prefill plan when at least one row has an internal checkpoint.
+
+    TODO: Adapt to single-stage intermediate state export in a follow-up PR once
+    FLA supports exact-offset checkpoint export natively.
+    """
+
+    first: GDNChunkedPrefillMetadata
+    second: GDNChunkedPrefillMetadata
+    first_tokens: int
+    pack: torch.Tensor | None
+    tail_rows: torch.Tensor | slice | None
+
+
+def plan_fla_checkpoints(
+    builder,
+    lengths: list[int],
+    offsets: list[int],
+    device: torch.device,
+) -> GDNFLACheckpointPlan | None:
+    """Build a two-stage FLA plan, or return None when single-stage chunk metadata suffices."""
+    first_cu, second_cu = [0], [0]
+    first_ranges, second_ranges, rows = [], [], []
+    start = 0
+    for row, (length, offset) in enumerate(zip(lengths, offsets, strict=True)):
+        if length <= 0 or not 0 <= offset <= length:
+            raise ValueError("Expected compacted GDN rows with in-range checkpoint offsets")
+        cut = offset or length
+        first_cu.append(first_cu[-1] + cut)
+        first_ranges.append((start, start + cut))
+        if cut < length:
+            second_cu.append(second_cu[-1] + length - cut)
+            second_ranges.append((start + cut, start + length))
+            rows.append(row)
+        start += length
+
+    if not rows:
+        return None
+
+    def chunks(cu):
+        return _build_non_spec_chunked_prefill_metadata(
+            builder, torch.tensor(cu, dtype=torch.int32, device="cpu"), device, build_device_metadata=False
+        )
+
+    # The common single-request case only needs slices. The same holds when
+    # only the last row is split. Never read a device scalar in this planner.
+    pack = None
+    tail_rows: torch.Tensor | slice | None = None
+    if rows[0] != len(lengths) - 1:
+        order = torch.cat([torch.arange(a, b, device="cpu") for a, b in first_ranges + second_ranges])
+        pack = order.to(device, non_blocking=True)
+    if len(rows) != len(lengths):
+        # A contiguous run can resume from a view and copy back directly.
+        # Skipped rows in the middle still require an explicit row map.
+        if rows[-1] - rows[0] + 1 == len(rows):
+            tail_rows = slice(rows[0], rows[-1] + 1)
+        else:
+            tail_rows = torch.tensor(rows, dtype=torch.long, device="cpu").to(device, non_blocking=True)
+    return GDNFLACheckpointPlan(chunks(first_cu), chunks(second_cu), first_cu[-1], pack, tail_rows)
+
+
+@dataclass
 class GDNPrefillMetadata:
     causal_conv1d: GDNCausalConv1dMetadata
     chunk: GDNChunkedPrefillMetadata
+    # TODO: Adapt to single-stage intermediate state export in a follow-up PR
+    # once FLA supports exact-offset checkpoint export natively.
+    fla_checkpoint_plan: GDNFLACheckpointPlan | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -447,6 +512,9 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             or not all(getattr(context.get(name), "_ascend_internal_checkpoint_enabled", False) for name in layer_names)
         ):
             raise ValueError("Internal GDN checkpoint specs require Ascend-owned checkpoint-capable layers")
+        self._fla_checkpoint_prefill = self._ascend_gdn_checkpoints and all(
+            getattr(context.get(name), "_ascend_gdn_prefill_backend", None) == "fla" for name in layer_names
+        )
         self.supports_update_block_table = (
             self._supports_block_table_update()
             # Checkpoint offsets are masked against each group's actual state pages.
@@ -647,6 +715,17 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_num_rows = attn_metadata.non_spec_query_start_loc.size(0) - 1
         # MRV2 builds complete request metadata for recurrent attention.
         # Fresh requests must ignore reused convolution state on every rank.
+        checkpoint_plan = None
+        checkpoint = getattr(attn_metadata, "checkpoint", None)
+        if checkpoint is not None and self._fla_checkpoint_prefill:
+            if checkpoint.query_lens is None or checkpoint.offsets is None:
+                raise ValueError("FLA checkpoint prefill requires host lengths and offsets")
+            checkpoint_plan = plan_fla_checkpoints(
+                self,
+                checkpoint.query_lens,
+                checkpoint.offsets,
+                attn_metadata.prefill_query_start_loc.device,
+            )
         attn_metadata.non_spec_prefill_metadata = GDNPrefillMetadata(
             causal_conv1d=GDNCausalConv1dMetadata(
                 query_start_loc=attn_metadata.non_spec_query_start_loc,
@@ -654,6 +733,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 initial_state_mode=initial_state_mode,
             ),
             chunk=chunk_metadata,
+            fla_checkpoint_plan=checkpoint_plan,
         )
         return attn_metadata
 
@@ -1295,15 +1375,24 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
                 if checkpoint is not None:
                     # Do not round at a boundary without a reserved cache page.
-                    valid_state_mask = checkpoint.state_indices != NULL_BLOCK_ID
-                    checkpoint.checkpoint_offsets.masked_fill_(~valid_state_mask, 0)
-                    checkpoint.valid_state_mask = valid_state_mask
+                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+                    targets = getattr(m, "mamba_prefill_checkpoints", None)
+                    if self._fla_checkpoint_prefill and targets is not None:
+                        # The host scheduler plan uses batch rows before spec
+                        # filtering and padding compaction. Match the device mask.
+                        checkpoint.offsets = [
+                            offset if page != NULL_BLOCK_ID else 0
+                            for offset, page in (targets.get(row, (0, NULL_BLOCK_ID)) for row in prefill_rows)
+                        ]
+                        if not any(checkpoint.offsets):
+                            checkpoint = None
             if self._USE_COMMON_KERNEL_METADATA:
                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
                     self,
                     prefill_query_start_loc_cpu,
                     query_start_loc.device,
-                    build_device_metadata=self.build_device_chunk_metadata or self._ascend_gdn_checkpoints,
+                    build_device_metadata=(self.build_device_chunk_metadata or self._ascend_gdn_checkpoints)
+                    and not self._fla_checkpoint_prefill,
                 )
                 # Common GDN/KDA callers also consume the upstream chunk fields.
                 chunk_indices = non_spec_chunked_prefill_metadata.chunk_indices_chunk64

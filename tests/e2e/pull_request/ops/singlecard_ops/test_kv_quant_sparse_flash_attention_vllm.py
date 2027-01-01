@@ -876,6 +876,7 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
     assert torch.unique(scales).numel() > 1
 
     impl = SimpleNamespace(
+        prefill_sfa_hook=None,
         is_kimi_k31=False,
         is_pcp_decode_sharded=False,
         enable_sparse_sfa_c8=True,

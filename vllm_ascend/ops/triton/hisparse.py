@@ -638,7 +638,7 @@ def build_urma_descriptors(source, destination, counts, bank, bindings, layouts,
     Layout order matches _cache_layout caller: (host_rows, hot_rows, width, page, stride_bytes).
     Bank is the profiled uint8 storage. Column offsets use actual shape, never max capacity.
     """
-    from vllm_ascend.hisparse.urma_layout import (
+    from vllm_ascend.hisparse.urma.layout import (
         COUNT_ITEMSIZE,
         MAX_BATCH,
         NUM_FOLLOWERS,
