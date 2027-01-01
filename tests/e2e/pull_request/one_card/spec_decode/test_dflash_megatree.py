@@ -17,6 +17,15 @@ import pytest
 
 from tests.e2e.pull_request.utils import _run_speculative_decoding
 
+
+def _fa3_custom_mask_available() -> bool:
+    try:
+        from flash_attn_npu_3.custom_mask import fa3_custom_mask
+
+        return callable(fa3_custom_mask)
+    except (ImportError, AttributeError):
+        return False
+
 TARGET_MODEL = "Qwen/Qwen3.8-27B"
 DRAFT_MODEL = "z-lab/Qwen3.8-27B-DFlash2"
 
@@ -72,6 +81,11 @@ ACCEPTANCE_LENGTH = 9.5
 ACCEPTANCE_RTOL = 0.15
 
 
+@pytest.mark.skipif(
+    not _fa3_custom_mask_available(),
+    reason="flash-attn-npu lacks fa3_custom_mask (needs v0.7.0+); "
+           "the CI image pins an older version",
+)
 @pytest.mark.e2e_coverage(
     arch="mamba_ssm",
     feature="spec_decode",
