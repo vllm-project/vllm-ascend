@@ -20,6 +20,7 @@ import vllm.v1.kv_cache_interface as kv_cache_interface
 from vllm.config import AttentionConfig, CompilationConfig, ParallelConfig
 from vllm.distributed.aux_output_connector import connector as aux_connector
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.outputs import ModelRunnerOutput
@@ -219,7 +220,7 @@ def make_scheduler(cls):
     manager.get_computed_blocks.return_value = (empty_blocks, 0, 0)
     manager.defers_hit.return_value = False
     manager.allocate_slots.return_value = empty_blocks
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         manager.coordinator.get_num_blocks_to_allocate.return_value = 0
     else:
         manager.get_request_remaining_blocks.return_value = 0
@@ -519,13 +520,12 @@ def platform_runtime(monkeypatch):
 def make_platform_config(*, async_enabled=False, role="kv_consumer", recompute=False):
     config = SimpleNamespace(
         additional_config={},
-        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        cache_config=SimpleNamespace(enable_prefix_caching=True, cache_dtype="auto"),
         kv_transfer_config=SimpleNamespace(kv_role=role, kv_connector="TestConnector", has_connector=lambda _: False),
         scheduler_config=SimpleNamespace(scheduler_cls=None, async_scheduling=async_enabled, policy="fcfs"),
         parallel_config=SimpleNamespace(data_parallel_size=1, nnodes_within_dp=1, worker_cls="test.Worker"),
     )
     policies = SimpleNamespace(
-        enable_balance_scheduling=False,
         recompute_scheduler_enable=recompute,
         decoder_append_prefill_enable=True,
         **{
@@ -554,6 +554,9 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
     old = pool.get_new_blocks(2)
     pool.cache_full_blocks(req, old, 0, 2, 16, 0)
     manager = PreemptOffloadScheduler.__new__(PreemptOffloadScheduler)
+    kv_manager = KVCacheManager.__new__(KVCacheManager)
+    kv_manager.block_pool = pool
+    manager.bind_kv_cache_manager(kv_manager)
     spec = kv_cache_interface.AttentionSpec(
         block_size=16,
         num_kv_heads=1,
@@ -563,7 +566,6 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(combined, evict_before_
     )
     group = kv_cache_interface.KVCacheGroup.from_layers({"layer.0": FullAttentionManager.layer_config(spec)})
     manager.__dict__.update(
-        _gpu_block_pool=pool,
         cpu_block_pool=cpu_pool,
         enable_offload_prefix_caching=True,
         cpu_kv_cache_config=SimpleNamespace(kv_cache_groups=[group]),
@@ -732,7 +734,7 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     req.sampling_params.routed_experts_prompt_start = 0
     req.block_hashes = [b"a", b"b", b"c", b"d"]
     manager = combined.kv_cache_manager
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         manager.block_pool.hash_block_size = 8
         manager.block_pool.get_cached_block.side_effect = [[object()], None]
         manager.coordinator.full_attention_group_id = 0

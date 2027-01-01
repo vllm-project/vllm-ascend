@@ -468,7 +468,7 @@ class TestHY4FlashMLA(unittest.TestCase):
             "torch": torch,
             "get_forward_context": lambda: self.forward,
             "_head_bmm": self.numeric.head_bmm,
-            "BATCH_VERIFY_MAX_QUERIES": 6,
+            "BATCH_VERIFY_MAX_QUERIES": 8,
             "__package__": "vllm_ascend.models.hy_v4_flash",
             "logger": Mock(),
         }

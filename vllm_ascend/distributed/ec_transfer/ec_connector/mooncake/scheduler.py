@@ -19,7 +19,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.async_store_get i
 )
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import bypasses_encoder
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.data import TensorSpec
 else:
@@ -42,6 +42,11 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
     def __init__(self, vllm_config: Any) -> None:
         """Initialize asynchronous GET admission budgets and request waiters."""
         super().__init__(vllm_config)
+        if not vllm_version_is("0.36.0"):
+            # The NPU worker installs its own Store before start_services, so
+            # it never starts the upstream StoreLoadWorker. Only dispatch GETs
+            # through Ascend's ensure_cache_available / AsyncStoreGetExecutor.
+            self._store_loading = None
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         extra = ec_config.ec_connector_extra_config
@@ -76,7 +81,7 @@ class AscendECMooncakeScheduler(ECMooncakeScheduler):
             identifier = feature.identifier
             if feature.modality != "image" or identifier in self._local_cache:
                 continue
-            if not vllm_version_is("0.35.0") and bypasses_encoder(self._vllm_config, feature.modality):
+            if not vllm_version_is("0.36.0") and bypasses_encoder(self._vllm_config, feature.modality):
                 continue
             state = self._store_get_states.get(identifier)
             if state in (_StoreGetState.PENDING, _StoreGetState.ABANDONED):

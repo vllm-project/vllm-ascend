@@ -56,11 +56,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence im
     attention_transfer_window,
 )
 from vllm_ascend.distributed.parallel_state import get_otp_group
-from vllm_ascend.lora.custom_layer import AscendDeepseekV4GroupedWoAWithLoRA
+from vllm_ascend.lora.dsa import (
+    assert_dsa_wo_b_oproj_tp_supported,
+    is_lora_wrapped,
+    project_dsa_wo_a_with_lora,
+)
 from vllm_ascend.models.deepseek_v4.cache_reuse import get_swa_save_layer_name
 from vllm_ascend.models.deepseek_v4.compressor import AscendCompressorMetadata
 from vllm_ascend.models.deepseek_v4.grouped_wo_a import grouped_wo_a_projection
-from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan
+from vllm_ascend.models.deepseek_v4.indexer import AscendIndexerMetadata, IndexerOverlapPlan, get_indexer_kv_format
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa, get_dspark_rope_views, get_full_cos_and_sin_dsa
@@ -800,6 +804,11 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
             and not getattr(self.model_config.hf_config, "vision_n_layers", 0)
         )
 
+    def _indexer_quant_mode(self) -> int:
+        # The indexer dtype comes from the model configuration: a fallback builder's own
+        # kv_cache_spec may describe the main attention cache, not the indexer cache.
+        return DeviceOperator.get_dsa_indexer_quant_mode(get_indexer_kv_format(self.vllm_config))
+
     def __init__(
         self,
         kv_cache_spec: AscendMLAAttentionSpec,
@@ -911,8 +920,9 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.sas_metadata_buffer: torch.Tensor = torch.zeros(
             self.sas_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
+        qli_metadata_buffer_size = DeviceOperator.get_dsa_lightning_indexer_metadata_buffer_size(self.device)
         self.qli_metadata_buffer: torch.Tensor = torch.zeros(
-            QLI_METADATA_BUFFER_SIZE, dtype=torch.int32, device=self.device
+            qli_metadata_buffer_size, dtype=torch.int32, device=self.device
         )
         # QLI v2 PA_BBND reads the compressed K length plus the residual from
         # the original length. Persistent buffers keep their addresses stable
@@ -2035,9 +2045,12 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         max_seqlen_q: int,
         max_seqlen_kv: int,
     ) -> torch.Tensor:
+        quant_mode = self._indexer_quant_mode()
+        qli_cache_key = ("qli", quant_mode)
+        qli_output_key = ("qli_output", quant_mode)
         use_specialized_metadata = self._use_specialized_metadata()
-        if use_specialized_metadata and "qli_output" in metadata_cache:
-            return metadata_cache["qli_output"][0]
+        if use_specialized_metadata and qli_output_key in metadata_cache:
+            return metadata_cache[qli_output_key][0]
         # Share the tiling output AND its length/residual buffers for this batch.
         seq_lens_i32 = seq_lens
         if seq_lens_i32.dtype != torch.int32:
@@ -2048,14 +2061,14 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
         torch.div(seq_lens_i32, 4, rounding_mode="floor", out=qli_seqused_k)
         torch.remainder(seq_lens_i32, 4, out=qli_cmp_residual_k)
 
-        qli_metadata = metadata_cache.get("qli")
+        qli_metadata = metadata_cache.get(qli_cache_key)
         if qli_metadata is None:
-            qli_metadata = torch.ops._C_ascend.npu_quant_lightning_indexer_v2_metadata(
-                num_heads_q=self.model_config.hf_config.index_n_heads,  # 64
+            qli_metadata_kwargs = dict(
+                num_heads_q=self.model_config.hf_config.index_n_heads,
                 num_heads_k=1,
-                head_dim=self.model_config.hf_config.index_head_dim,  # 128
+                head_dim=self.model_config.hf_config.index_head_dim,
                 topk=self.model_config.hf_config.index_topk,
-                quant_mode=DeviceOperator.get_dsa_indexer_quant_mode(),
+                quant_mode=quant_mode,
                 cu_seqlens_q=query_start_loc,
                 seqused_k=qli_seqused_k,
                 cmp_residual_k=qli_cmp_residual_k,
@@ -2068,11 +2081,12 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
                 cmp_ratio=4,
                 device=str(self.seqused_q.device),
             )
-            metadata_cache["qli"] = qli_metadata
+            qli_metadata = DeviceOperator.get_dsa_lightning_indexer_metadata(**qli_metadata_kwargs)
+            metadata_cache[qli_cache_key] = qli_metadata
 
-        self.qli_metadata_buffer[:QLI_METADATA_BUFFER_SIZE] = qli_metadata
+        self.qli_metadata_buffer.copy_(qli_metadata)
         if use_specialized_metadata:
-            metadata_cache["qli_output"] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
+            metadata_cache[qli_output_key] = (self.qli_metadata_buffer, qli_seqused_k, qli_cmp_residual_k)
         return self.qli_metadata_buffer
 
     def build_req_metadata(
@@ -2123,7 +2137,7 @@ class AscendDSAIndexerMetadataBuilder(AscendDSAAttentionMetadataBuilder):
             req.qli_metadata = build_qli_metadata()
         req.qli_cu_seqlens_q = req.query_start_loc
         if self._use_specialized_metadata():
-            _, req.qli_seqused_k, req.qli_cmp_residual_k = metadata_cache["qli_output"]
+            _, req.qli_seqused_k, req.qli_cmp_residual_k = metadata_cache[("qli_output", self._indexer_quant_mode())]
         else:
             num_reqs = req.seq_lens.shape[0]
             req.qli_seqused_k = self.qli_seqused_k[:num_reqs]
@@ -2284,8 +2298,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
 
     def _wo_a_bmm(self, o_proj_input: torch.Tensor) -> torch.Tensor:
         """Project grouped activations with FP8 or BF16, preserving the 3D layout."""
-        if isinstance(self.wo_a, AscendDeepseekV4GroupedWoAWithLoRA):
-            return self.wo_a(o_proj_input)
+        if is_lora_wrapped(self.wo_a):
+            return project_dsa_wo_a_with_lora(self, o_proj_input)
         return grouped_wo_a_projection(
             o_proj_input,
             self.wo_a.weight,
@@ -2323,6 +2337,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
     @staticmethod
     def _can_bypass_module_call(layer: Any) -> bool:
         """Return whether calling ``layer.custom_op.apply_into`` directly preserves module semantics."""
+        if is_lora_wrapped(layer):
+            return False
         if not isinstance(layer, nn.Module):
             return True
         module = nn.modules.module
@@ -2392,6 +2408,7 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             # Quantization stays after all-to-all; communication buffers keep their input dtype.
             o_proj_input = self._wo_a_bmm(o_proj_input)
             o_proj_input = o_proj_input.reshape(oproj_tp_size * exchange_num_tokens, -1)
+            assert_dsa_wo_b_oproj_tp_supported(self.wo_b)
             o_proj_output = self.wo_b(o_proj_input)
             # reduce_scatter via a raw dist collective into an address-stable
             # static buffer. oproj_group.reduce_scatter is a list-based wrapper
@@ -2532,7 +2549,12 @@ class AscendDSAImpl(AttentionImplBase[Any]):
         write_swa_cache=True,
     ):
         """Run the MLA prolog on the current stream."""
-        share_hs_quant = _is_w8a8_dynamic(self.wq_a) and _is_w8a8_dynamic(self.wkv)
+        share_hs_quant = (
+            _is_w8a8_dynamic(self.wq_a)
+            and _is_w8a8_dynamic(self.wkv)
+            and not is_lora_wrapped(self.wq_a)
+            and not is_lora_wrapped(self.wkv)
+        )
         if share_hs_quant:
             hs_int8, hs_pertoken_scale = torch_npu.npu_dynamic_quant(hidden_states)
             q_a = torch_npu.npu_quant_matmul(
@@ -2547,7 +2569,8 @@ class AscendDSAImpl(AttentionImplBase[Any]):
             q_a = self.wq_a(hidden_states)
 
         # q
-        if _is_w8a8_dynamic(self.wq_b):
+        indexer_wq_b = getattr(getattr(self, "indexer", None), "wq_b", None)
+        if _is_w8a8_dynamic(self.wq_b) and not is_lora_wrapped(self.wq_b) and not is_lora_wrapped(indexer_wq_b):
             qr, qr_pertoken_scale = torch.ops._C_ascend.npu_rms_norm_dynamic_quant(
                 q_a, self.q_norm.weight, epsilon=self.eps
             )

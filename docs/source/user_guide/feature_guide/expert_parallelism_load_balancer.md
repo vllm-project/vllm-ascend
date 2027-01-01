@@ -1,5 +1,7 @@
 # Expert Parallelism Load Balancer (EPLB)
 
+This document introduces the Expert Parallelism Load Balancer (EPLB) feature for MoE models in LLM serving, covering when and when not to enable EPLB, how many redundant experts to configure, the EPLB parameters and constraints, and the performance ceiling analysis, and is intended for users deploying MoE models with expert parallelism on Ascend NPUs.
+
 ## Feature Introduction
 
 Expert balancing for MoE (Mixture of Experts) models in LLM (Large Language Model) serving is essential for optimal performance.
@@ -11,15 +13,82 @@ Our solution aims to minimize the impact of these pauses. EPLB feature provides 
 
 ### Usage Scenarios
 
-EPLB is not recommended in the following scenarios because the load-balancing benefit may not offset its runtime overhead:
+Use the guidelines below to decide **whether to enable EPLB** for your deployment and **how many redundant experts (`num_redundant_experts`)** to configure.
 
-- P node workloads with input sequences shorter than `1024` tokens.
-- D node workloads where the number of experts per die is `> 8` (`> 16` on 950DT Products), or where the per-die load is below `128` tokens.
+#### When to Enable EPLB
+
+Enable EPLB when expert routing is skewed across EP ranks and per-die MoE load is high enough that reducing straggler rank latency yields a net end-to-end speedup (the hottest rank is compute-bound or communication-bound rather than weight-load bound):
+
+- **High-load Prefill (P) nodes**: large uncached prefill batches whose effective per-die token load `B_loc` clearly exceeds `B_loc,crit` (see the threshold formula below). As a quick rule of thumb for typical 256-expert Top-8 deployments:
+    - Narrow EP (~32 experts per die, e.g., `EP = 8`): `>= 1024` uncached input tokens per die per step.
+    - Wide EP (~8 experts per die, e.g., `EP = 32`): `>= 100–430` uncached input tokens per die per step (depending on hardware, quantization format, and routing skew `rho_0`).
+- **High-load wide-EP Decode (D) nodes**: few experts per die (`<= 8`, or `<= 16` on 950DT Products) with high per-die token load (`>= 128` effective tokens per die per step, factoring in speculative decoding verification length) and `B_loc` clearly above `B_loc,crit`.
+- **Cross-node EP over lower-bandwidth fabrics (such as RoCE)**: all-to-all Incast congestion on the hottest rank can become the bottleneck before the compute roof is reached, so EPLB can deliver a net gain even below the compute-only `B_loc,crit` estimate below.
+
+#### When Not to Enable EPLB
+
+Leave EPLB disabled in the following scenarios, where balancing tokens cannot reduce step latency or the extra weight footprint of redundant experts hurts overall throughput:
+
+- **Low-load, memory-bound workloads (`B_loc < B_loc,crit`)**: step latency is bounded by HBM weight loading rather than compute, so redistributing tokens does not speed up the hottest rank (and configuring `num_redundant_experts > 0` adds extra HBM weight reads on every step, even in `mode="static"`). As a quick rule of thumb for typical 256-expert Top-8 deployments:
+    - **P nodes**: `< 1024` uncached input tokens per die under narrow EP (~32 experts per die, e.g., `EP = 8`), or `< 100–430` tokens per die under wide EP (~8 experts per die, e.g., `EP = 32`).
+    - **D nodes**: `> 8` experts per die (`> 16` on 950DT Products), or `< 128` effective tokens per die per step.
+- **HBM-constrained long-context workloads**: reserving redundant expert slots consumes extra HBM across all MoE layers; if that reduces KV-cache capacity enough to cap concurrency (`B_loc`), keep `num_redundant_experts = 0` or leave EPLB disabled.
+- **Nearly balanced workloads (`rho_0` close to `1.0`)**: when rank-level routing skew is negligible, there is little straggler latency left to recover.
+
+#### Estimating the Break-Even Threshold (B_loc,crit)
+
+Define `B_loc` as the **effective tokens entering MoE per die per step**:
+
+- **Prefill (P node)**: uncached input tokens per die per step (excluding Prefix Cache hits; per chunk when chunked prefill is enabled).
+- **Decode (D node)**: per-die request concurrency multiplied by speculative verification length (for example, `concurrency * 2` with MTP-1; equals concurrency without speculative decoding).
+
+On high-bandwidth scale-up interconnects (compute-wall dominated), EPLB breaks even approximately when `B_loc` exceeds:
+
+```text
+B_loc,crit = (E / EP + r) * M_ridge / (rho_0 * k)
+```
+
+Treat `B_loc,crit` as an approximate break-even boundary rather than a sharp cutoff, because `M_ridge` is a reference estimate, real hardware transitions smoothly between memory-bound and compute-bound regimes, and dynamic EPLB adds minor load-recording and migration overhead:
+
+- **Clearly above `B_loc,crit` (`B_loc > B_loc,crit`)**: enable EPLB.
+- **Near `B_loc,crit` (borderline zone)**: start with `num_redundant_experts = 0` or benchmark your actual workload to confirm a net end-to-end gain before enabling redundant experts.
+- **Clearly below `B_loc,crit` (`B_loc < B_loc,crit`)**: leave EPLB disabled (especially `num_redundant_experts > 0`).
+
+- `E`: total routed experts per MoE layer; `k`: active routed experts per token (`top_k`).
+- `EP`: expert parallel size (`E_loc = E / EP` is the base number of experts per die); `r`: redundant expert slots added per die (`num_redundant_experts / EP`, non-negative integer).
+- `rho_0`: pre-EPLB **rank-level** peak-to-mean token load ratio (`max_rank_tokens / mean_rank_tokens >= 1`). Measure it on your target workload with `--enable-eplb` (keeping `num_redundant_experts=0`) in either of two ways:
+    - Enable `--eplb-config.log_balancedness true`, and average `rho_0 = 1 / balancedness` across steady-traffic steps **before the first rearrangement** (roughly the first `step_interval / 4` steps by default, or with `step_interval` temporarily raised; each log line already aggregates all MoE layers).
+    - Set `additional_config.eplb_config.expert_placement_path` and read the `initial EPLB baseline peak_to_mean_ratio` logged before the first rearrangement (see the Placement Export section below).
+- `M_ridge`: single-expert compute-to-bandwidth ridge point (`tokens / expert`), approximated by `P_eff * b_w / (2 * B_eff)`, where `P_eff` is the effective per-die MoE compute throughput for that format (`FLOP/s`), `B_eff` is the effective per-die HBM bandwidth (`bytes/s`), `b_w` is the average bytes per weight parameter (including block-scale overhead for MXFP), and `2` comes from `1 MAC = 2 FLOPs`. Approximate reference values under typical effective MoE GEMM and HBM utilization:
+
+| Hardware (per die) | `W4A8` (INT) | `W8A8` (INT) | `W4A4 MXFP` | `W4A8 MXFP` | `W8A8 MXFP` | `BF16` |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Atlas A3** | ~134 | ~268 | — | — | — | ~258 |
+| **950DT Products** | ~70 | ~139 | ~148 | ~74 | ~143 | ~136 |
+| **950PR Products** | ~170 | ~339 | ~384 | ~180 | ~349 | ~325 |
+
+#### Choosing the Number of Redundant Experts (num_redundant_experts)
+
+`(E + num_redundant_experts)` must be divisible by `EP`. In a standard MoE deployment where `E` is divisible by `EP`, set `num_redundant_experts = r * EP` to add `r` redundant physical expert slots to every die (adding `r / E_loc` extra routed-MoE weight memory and per-step HBM weight-read traffic per die). Choose `r` according to your hardware, workload headroom, and routing skew:
+
+- **`num_redundant_experts = 0` (`r = 0`, zero-redundancy placement)**:
+    - **Required on Atlas A2** (redundant experts are not supported).
+    - Recommended on Atlas A3 / 950DT / 950PR when `B_loc` is close to `B_loc,crit` or when HBM/KV-cache headroom is tight.
+    - Permutes whole experts across ranks with zero extra weight memory and zero extra HBM weight-read traffic; helps when multiple hot experts collide on the same rank, though it cannot split a single hot expert across ranks.
+- **`num_redundant_experts = EP` (`r = 1`, 1 redundant slot per die — recommended starting point)**:
+    - Default production recommendation on hardware that supports redundant experts (for example, `16` for `EP = 16`, `32` for `EP = 32`).
+    - Replicates the hottest experts across ranks so single-expert hotspots can be split, capturing most of the achievable load-balance speedup while keeping extra routed-MoE weight memory and HBM weight-read cost small (`1 / E_loc`).
+- **`num_redundant_experts = 2 * EP` (`r = 2`, 2 redundant slots per die — severe skew with ample headroom only)**:
+    - Increase `r` beyond `1` only when all three conditions hold:
+        1. Post-EPLB load with `r = 1` still shows noticeable imbalance (for example, `balancedness` stays well below `0.90` under `--eplb-config.log_balancedness true`).
+        2. The workload stays compute-bound with the extra slots: both `B_loc > B_loc,crit` and `r <= (B_loc * k) / M_ridge - E / EP` (if `(B_loc * k) / M_ridge - E / EP < 2`, stay at `r = 1` or `r = 0` so balanced ranks do not become weight-load bound again).
+        3. HBM has enough spare capacity that adding `r / E_loc` more routed-MoE weights per die across all MoE layers does not shrink KV-cache capacity enough to cap concurrency.
+- **Avoid `r > 2` in typical deployments**: load-balance gains diminish rapidly beyond 1–2 redundant slots per die, while HBM capacity usage and per-step weight-read overhead grow linearly with `r` (only consider higher `r` if profiling confirms severe skew on a high-load workload with ample spare HBM).
 
 !!!WARNING
 
-    Meeting the above conditions may lead to performance degradation.
-    When there are around 8 experts per die, the EPLB benefit may be comparable to its overhead. Benchmark the actual workload and enable EPLB only after confirming a performance gain.
+    `rho_0` varies widely across models, routing schemes, and traffic distributions.
+    When `B_loc` is close to `B_loc,crit` (for example around 8 experts per die), benchmark your actual workload—or sweep synthetic skew via `enable_force_eplb` in the Performance Ceiling Analysis section below—and enable EPLB only after confirming an end-to-end gain.
 
 vLLM Ascend uses the upstream vLLM EPLB controller, configuration, load window,
 asynchronous worker, and rearrangement lifecycle. Ascend adds the STAIR policy
@@ -51,9 +120,10 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
+| Block-wise FP8 (`fp8_mode: "mxfp8"`) | Conditional | On Ascend 950, EPLB moves the converted MXFP8 expert weights in NZ format and the scales in ND format. Each expert reduction dimension must contain an even number of complete MX groups. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
-| FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
+| Block-wise FP8 (`fp8_mode: "native"`) | Rejected | Native block-wise FP8 is incompatible with EPLB and CANN MegaMoE. Use `fp8_mode: "mxfp8"` for EPLB. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 
@@ -63,14 +133,12 @@ of hardware generation.
 
 #### When enabling EPLB prevents startup
 
-In the following two cases on 950PR and 950DT, CANN MegaMoE works with EPLB off. With the same model, weights, and parallel configuration, enabling EPLB **causes a startup error and the service exits without falling back to another mode**.
+On 950PR and 950DT, check the following weight constraints before enabling EPLB.
 
 | Affected configuration | EPLB mode | Why startup fails | Workaround |
 | --- | --- | --- | --- |
-| Block-wise FP8 checkpoint converted to MXFP8 at load time (`fp8_mode="mxfp8"`) | Dynamic and static | The framework checks the block-wise FP8 loader before conversion and raises `EPLB is not supported`. | To use both features, load an EPLB-compatible W8A8 MXFP checkpoint directly. To keep the original checkpoint, disable EPLB. Setting `enable_fused_mc2=0` alone does not resolve the error. |
+| Block-wise FP8 converted to MXFP8 with incomplete or unpaired MX groups | Dynamic and static | EPLB requires paired scales and cannot fall back to BF16. | Choose a parallel layout where each rank's `w13` and `w2` reduction dimensions are multiples of twice the MX group size (64 elements for groups of 32). |
 | W4A4 MXFP on builds without [#25594](https://github.com/vllm-project/vllm-ascend/pull/25594) | Dynamic only | Dynamic EPLB tries to register batched weights for expert migration after CANN MegaMoE has released them. Static EPLB skips this step. | Upgrade to a build with the fix. Until then, use a matching static snapshot to keep CANN MegaMoE or manually set `enable_fused_mc2=0` to keep dynamic EPLB. |
-
-The first row applies only to block-wise FP8 converted at load time. Native block-wise FP8 (`fp8_mode="native"`) cannot use CANN MegaMoE even with EPLB off.
 
 #### CANN MegaMoE settings you can keep
 
@@ -102,7 +170,7 @@ The table lists common configurations you can use with EPLB. For W4A4 MXFP with 
   <tbody style="background-color: rgba(128, 128, 128, 0.12)">
     <tr>
       <th scope="row" style="vertical-align: middle">950PR<br>950DT</th>
-      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4)</td><td align="center">✅</td><td align="center">Conditional</td>
+      <td>Directly loaded MXFP (W8A8, W4A8, or W4A4) or block-wise FP8 converted to MXFP8 with paired scales</td><td align="center">✅</td><td align="center">Conditional</td>
     </tr>
   </tbody>
   <tbody>
@@ -176,10 +244,13 @@ above deviate from them, and when to do the same:
   hot-expert reserve that keeps `(num_experts + num_redundant_experts)`
   divisible by the expert-parallel size — for example `16` for
   Qwen3-30B-A3B with EP 16, which gives every rank one spare expert slot.
-- `window_size` / `step_interval`: keep the `1000` / `3000` defaults in
-  production. The `200` / `200` values in the validation example exist only
-  to shorten the feedback loop of short benchmark or accuracy runs; they
-  increase rearrangement frequency and trade stability for faster response.
+- `window_size` / `step_interval`: the upstream defaults (`1000` / `3000`) are
+  suited only for PD-colocated deployments. For PD-disaggregated deployments,
+  tune both parameters according to
+  [Load Window and Rearrangement Interval](#load-window-and-rearrangement-interval).
+  The `200` / `200` values in the validation example exist only to shorten the
+  feedback loop of short benchmark or accuracy runs; they increase
+  rearrangement frequency and trade stability for faster response.
 
 These fields may also be passed together as JSON through `--eplb-config`.
 Keep upstream fields in `--eplb-config`; Ascend EPLB fields under
@@ -299,8 +370,8 @@ Pipeline parallelism and speculative MoE drafts with EPLB enabled are supported;
 vLLM Ascend supports asynchronous EPLB only and normalizes `use_async=false` to
 asynchronous movement. It rejects:
 
-- elastic expert parallelism,
-- communicators other than Gloo and HIXL,
+- elastic expert parallelism.
+- communicators other than Gloo and HIXL.
 - weight offload and prefetch: enabling EPLB with `cpu_offload_gb > 0` or
   `offload_group_size > 0` raises a configuration error.
 
@@ -358,6 +429,47 @@ graph mode. Compare throughput, TTFT, and TPOT against the `1.0` baseline.
     Use this mode only for performance testing.
 
 ## Tuning Suggestions
+
+### Load Window and Rearrangement Interval
+
+The upstream defaults (`window_size = 1000`, `step_interval = 3000`) apply only
+to **PD-colocated** deployments. In **PD-disaggregated** deployments, prefill
+and decode nodes have very different step latencies and batch characteristics,
+so tune `window_size` and `step_interval` separately using the following
+guidelines:
+
+- **Set `window_size` to an integer multiple of STAIR's `load_window_bins`
+  (default `64`)**: STAIR compresses the `window_size` chronological samples
+  into `load_window_bins` time bins via integer division when computing
+  per-expert means, variances, and pairwise covariances. Choosing a multiple of
+  `load_window_bins` gives every bin the exact same number of steps (equal
+  sample weight), avoiding uneven bin weights and boundary-rounding bias in
+  STAIR's risk estimation.
+- **Keep `step_interval > window_size + 2 * num_moe_layers`**: asynchronous
+  EPLB commits at most one rearranged MoE layer per forward step, and
+  committing a new placement invalidates load samples recorded under the
+  previous mapping. Reserving more than `2 * num_moe_layers` steps above
+  `window_size` covers per-layer weight transfer, per-step layer commits, and
+  scheduling jitter across all MoE layers, ensuring the previous rearrangement
+  cycle completes and a full, clean `window_size` of post-rearrangement samples
+  is collected before the next rearrangement triggers.
+- **Prefill (P) nodes in PD-disaggregated deployments**: set `window_size` to
+  `128–320` (`2×–5×` the default `64` bins) and `step_interval` to `256–640`
+  (still keeping `step_interval > window_size + 2 * num_moe_layers` for deeper
+  models). Each prefill step takes much longer than a decode step and processes
+  large uncached token batches across mostly fresh requests (low step-to-step
+  autocorrelation), so expert-load statistics converge in fewer steps; keeping
+  the `1000` / `3000` colocated defaults stretches each cycle over many minutes
+  and slows adaptation to traffic shifts.
+- **Decode (D) nodes in PD-disaggregated deployments**: set `window_size` to
+  `512–1024` (`8×–16×` the default `64` bins) and `step_interval` to
+  `1024–2048`. Decode steps are much shorter and strongly autocorrelated across
+  consecutive steps (serving the same active requests), so a longer window is
+  needed to smooth transient request fluctuations while still keeping
+  rearrangements responsive enough to track traffic drift without overlapping
+  cycles.
+
+### Advanced STAIR Parameters
 
 The default STAIR policy already covers general workloads; change the
 advanced parameters below only after measuring a specific need. They live
@@ -417,7 +529,9 @@ rebalances a layer only when the hysteresis gates above fire, so lowering
 ## Critical Considerations
 
 1. Parameter Tuning:
-    - Tune `window_size` and `step_interval` against the target workload.
+    - Tune `window_size` and `step_interval` against the deployment mode and
+      target workload (see
+      [Load Window and Rearrangement Interval](#load-window-and-rearrangement-interval)).
     - `num_redundant_experts` must make `(num_experts +
       num_redundant_experts)` divisible by the expert-parallel size.
 

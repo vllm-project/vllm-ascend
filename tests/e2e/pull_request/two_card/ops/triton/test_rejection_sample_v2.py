@@ -512,7 +512,6 @@ def test_block_verification_keeps_greedy_results(has_draft_logits):
     torch.testing.assert_close(sampled[valid], expected[valid])
 
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="The release lacks independent draft temperature")
 @pytest.mark.parametrize("use_block_verification", [False, True])
 @torch.inference_mode()
 def test_independent_draft_temperature(use_block_verification):
@@ -738,8 +737,26 @@ def test_rejection_sample_zero_residual_and_trailing_zero_mass_block():
     assert num_sampled.cpu().tolist() == [1, 1]
     assert sampled[:, 0].cpu().tolist() == [54321, 124 * 1024 + 42]
 
+    if not vllm_version_is("0.36.0"):
+        # Force rejection with p == q and equal support in separate vocabulary blocks.
+        logits = torch.full((2048,), float("-inf"), device=device)
+        logits[7] = logits[1031] = 0.0
+        inputs = _build_rejection_sample_inputs(
+            logits, logits, num_speculative_steps=1, temperature=1.0, num_trials=256
+        )
+        sampled, num_sampled = rejection_sample(
+            **inputs,
+            num_speculative_steps=1,
+            synthetic_conditional_rates=torch.zeros(1, device=device),
+            use_entropy_verify=False,
+        )
+        assert (num_sampled == 1).all()
+        tokens = sampled[:, 0].cpu()
+        assert ((tokens == 7) | (tokens == 1031)).all()
+        assert 0.35 < (tokens == 7).float().mean().item() < 0.65
 
-@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="NaN draft-logit fallback is main-only")
+
+@pytest.mark.skipif(vllm_version_is("0.36.0"), reason="NaN draft-logit fallback is main-only")
 @pytest.mark.skipif(
     get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
     reason="Requires Ascend A2/A3/A5",

@@ -17,6 +17,7 @@
 
 import math
 import os
+from contextlib import contextmanager
 
 import torch
 import torch_npu
@@ -24,6 +25,7 @@ from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tp_group
 from vllm.forward_context import is_forward_context_available
 from vllm.logger import logger
+from vllm.model_executor.layers import rotary_embedding as upstream_rope
 from vllm.model_executor.layers.rotary_embedding import (
     DeepseekScalingRotaryEmbedding,
     Gemma4RotaryEmbedding,
@@ -37,7 +39,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.platform import NPUPlatform
-from vllm_ascend.utils import enable_sp, has_rope, is_vl_model, vllm_version_is
+from vllm_ascend.utils import enable_sp, has_rope, is_vl_model
 
 if HAS_TRITON:
     from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
@@ -129,6 +131,11 @@ def gather_mla_rope(cos_sin_cache: torch.Tensor, positions: torch.Tensor) -> tup
     return cos.repeat(1, 2)[:, None, None, :], sin.repeat(1, 2)[:, None, None, :]
 
 
+def get_mla_rotary_buffers() -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the persistent MLA output buffers initialized by the runner."""
+    return _cos_mla, _sin_mla
+
+
 def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     global _cos_cache
     global _sin_cache
@@ -187,6 +194,63 @@ def get_cos_and_sin_mla(positions, use_cache=False, *, use_rope=True):
     _cos_mla[:num_tokens, ...] = cos
     _sin_mla[:num_tokens, ...] = sin
     return _cos_mla[:num_tokens, ...], _sin_mla[:num_tokens, ...]
+
+
+_STATIC_ROPE_CACHES = ("_cos_sin_cache", "_cos_cache", "_sin_cache", "_cos_sin_flat")
+
+
+def clear_rope_caches() -> None:
+    """Drop references to cached RoPE modules and their static buffers."""
+    upstream_rope._ROPE_DICT.clear()
+    for name in _STATIC_ROPE_CACHES:
+        globals()[name] = None
+
+
+@contextmanager
+def rope_cache_construction():
+    """Start with empty RoPE caches and restore the previous references on failure."""
+    instances = upstream_rope._ROPE_DICT
+    previous_instances = dict(instances)
+    previous_caches = {name: globals()[name] for name in _STATIC_ROPE_CACHES}
+    clear_rope_caches()
+    try:
+        yield
+    except BaseException:
+        instances.clear()
+        instances.update(previous_instances)
+        globals().update(previous_caches)
+        raise
+
+
+def rebind_rope_caches(model: torch.nn.Module) -> None:
+    """Publish the first RoPE module's buffers after IPC replaces them."""
+    global _cos_sin_cache, _cos_cache, _sin_cache, _cos_sin_flat
+
+    for module in model.modules():
+        if isinstance(module, (AscendRotaryEmbedding, AscendYaRNRotaryEmbedding, AscendGemma4RotaryEmbedding)):
+            _cos_sin_cache = module.cos_sin_cache
+            if not isinstance(module, AscendRotaryEmbedding):
+                # YaRN and Gemma4 publish only the main table at construction;
+                # IPC replaces that buffer but cannot update its global alias.
+                return
+            cos = module._rope_derived_cos_cache
+            sin = module._rope_derived_sin_cache
+            _cos_cache, _sin_cache = cos, sin
+            width = cos.shape[-1]
+            if (
+                cos.untyped_storage().data_ptr() == sin.untyped_storage().data_ptr()
+                and cos.stride() == sin.stride() == (2 * width, 1)
+                and sin.storage_offset() == cos.storage_offset() + width
+            ):
+                # Restore the daemon's interleaved view without allocating.
+                flat = cos.as_strided((cos.shape[0] * 2, width), (width, 1))
+            else:
+                # Defensive path for a producer that published the two views
+                # in separate storages; own the rebuilt cache as a buffer.
+                flat = torch.stack((cos, sin), dim=1).flatten(0, 1)
+                module.register_buffer("_rope_preload_interleaved_cache", flat, persistent=False)
+            _cos_sin_flat = flat
+            return
 
 
 def _record_cos_sin_cache(cos_sin_cache):
@@ -543,18 +607,17 @@ class AscendGemma4RotaryEmbedding(Gemma4RotaryEmbedding):
         dtype: torch.dtype,
         scaling_factor: float = 1.0,
     ) -> None:
-        if vllm_version_is("0.35.0"):
-            super().__init__(head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype)
-        else:
-            super().__init__(
-                head_size,
-                rotary_dim,
-                max_position_embeddings,
-                base,
-                is_neox_style,
-                dtype,
-                scaling_factor=scaling_factor,
-            )
+        # v0.36.0 added `scaling_factor` to the upstream proportional RoPE; both
+        # the release lane and vLLM main forward it, so drop the old 0.35 branch.
+        super().__init__(
+            head_size,
+            rotary_dim,
+            max_position_embeddings,
+            base,
+            is_neox_style,
+            dtype,
+            scaling_factor=scaling_factor,
+        )
         vllm_config = get_current_vllm_config()
         self.use_mtp = vllm_config.speculative_config and vllm_config.speculative_config.method == "mtp"
         _record_cos_sin_cache(self.cos_sin_cache)

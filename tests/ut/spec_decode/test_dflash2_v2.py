@@ -29,6 +29,7 @@ import pytest
 import torch
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.forward_context import is_forward_context_available, override_forward_context
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -117,6 +118,7 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         method="dflash",
         target_model_config=target_config,
         draft_model_config=draft_config,
+        draft_tensor_parallel_size=None,
         enforce_eager=True,
         attention_backend=None,
         kv_cache_dtype="auto",
@@ -129,7 +131,9 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         attention_config=AttentionConfig(),
         cache_config=CacheConfig(cache_dtype="fp8"),
         load_config=object(),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1, decode_context_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1, decode_context_parallel_size=1, tensor_parallel_size=1
+        ),
         quant_config=None,
     )
     draft_model = SimpleNamespace(model=object(), config=draft_config.hf_config)
@@ -187,111 +191,112 @@ def test_v2_loader_selects_flash_attn_and_restores_target_context(
         select.cache_clear()
 
 
-if not vllm_version_is("0.35.0"):
+@pytest.mark.parametrize(
+    "source,layers,expected",
+    [
+        ("hc_mean", (0,), [1.0]),
+        ("hc_mean", (1,), [7.0]),
+        ("hc_mix", (1,), [15.0]),
+        ("hc_mean", (0, 1, 2), [1.0, 7.0, 4.0]),
+        ("hc_mix", (0, 1, 2), [11.0, 15.0, 13.0]),
+    ],
+)
+def test_qwen4_exp_dflash2_aux_hidden_states(monkeypatch, source, layers, expected):
+    from vllm_ascend.models.qwen4_exp import model
 
-    @pytest.mark.parametrize(
-        "source,layers,expected",
-        [
-            ("hc_mean", (0,), [1.0]),
-            ("hc_mean", (1,), [7.0]),
-            ("hc_mix", (1,), [15.0]),
-            ("hc_mean", (0, 1, 2), [1.0, 7.0, 4.0]),
-            ("hc_mix", (0, 1, 2), [11.0, 15.0, 13.0]),
-        ],
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(model, "get_pp_group", lambda: group)
+    monkeypatch.setattr(model.upstream_model, "get_pp_group", lambda: group)
+    net = object.__new__(model.AscendQwen4ExpModel)
+    torch.nn.Module.__init__(net)
+    net.config = SimpleNamespace(hc_count=2, hidden_size=1, num_hidden_layers=2)
+    net.use_hc_sequence_parallel = False
+    net._mtp_hidden_buffer = None
+    net.start_layer, net.end_layer = 0, 2
+
+    # DeepStack adds 3 to both streams before the second layer.
+    # Its mean is 7, while the mixed input is (2 + 3) + 10 = 15.
+    streams = torch.tensor([[2.0, 6.0]])
+
+    def decode(*, hidden_states, return_aux_hidden_state=False, **kwargs):
+        result = (streams, torch.ones(1, 1), torch.ones(1, 1))
+        return (*result, hidden_states[:, :1] + 10) if return_aux_hidden_state else result
+
+    layer = MagicMock(side_effect=decode)
+    layer.mlp_hyper_connection.combine.return_value = streams
+    net.layers = [layer, layer]
+    net.hyper_connection_mixer = MagicMock()
+    net.hyper_connection_mixer.mix.return_value = (streams, torch.tensor([[13.0]]), None)
+    net.hyper_connection_mixer.combine_and_mix.return_value = net.hyper_connection_mixer.mix.return_value
+    net._aux_hidden_state_source = source
+    net.aux_hidden_state_layers = layers
+    result = net.forward(
+        None,
+        torch.arange(1),
+        inputs_embeds=torch.ones(1, 1),
+        deepstack_input_embeds={"deepstack_input_embeds_0": torch.tensor([[3.0]])},
     )
-    def test_qwen4_exp_dflash2_aux_hidden_states(monkeypatch, source, layers, expected):
-        from vllm_ascend.models.qwen4_exp import model
+    assert isinstance(result, tuple)
+    output, aux = result
+    torch.testing.assert_close(output, torch.tensor([[13.0]]))
+    assert isinstance(aux, list)
+    torch.testing.assert_close(aux, [torch.tensor([[value]]) for value in expected])
 
-        group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
-        monkeypatch.setattr(model, "get_pp_group", lambda: group)
-        monkeypatch.setattr(model.upstream_model, "get_pp_group", lambda: group)
-        net = object.__new__(model.AscendQwen4ExpModel)
-        torch.nn.Module.__init__(net)
-        net.config = SimpleNamespace(hc_count=2, hidden_size=1, num_hidden_layers=2)
-        net.use_hc_sequence_parallel = False
-        net._mtp_hidden_buffer = None
-        net.start_layer, net.end_layer = 0, 2
 
-        # DeepStack adds 3 to both streams before the second layer.
-        # Its mean is 7, while the mixed input is (2 + 3) + 10 = 15.
-        streams = torch.tensor([[2.0, 6.0]])
+def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
+    from vllm.config import AttentionConfig
+    from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
 
-        def decode(*, hidden_states, return_aux_hidden_state=False, **kwargs):
-            result = (streams, torch.ones(1, 1), torch.ones(1, 1))
-            return (*result, hidden_states[:, :1] + 10) if return_aux_hidden_state else result
+    target_config = SimpleNamespace(dtype=torch.float16)
+    draft_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(num_hidden_layers=1))
+    spec = SimpleNamespace(
+        draft_model_config=draft_config,
+        draft_tensor_parallel_size=None,
+        attention_backend=None,
+        kv_cache_dtype=None,
+        apply_draft_eplb_overrides=lambda config: config,
+    )
+    config = _loader_config(
+        model_config=target_config,
+        speculative_config=spec,
+        attention_config=AttentionConfig(),
+        cache_config=None,
+        load_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    target = torch.nn.Module()
+    target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
+    draft = torch.nn.Module()
+    draft.model = torch.nn.Module()
+    draft.config = draft_config.hf_config
 
-        layer = MagicMock(side_effect=decode)
-        layer.mlp_hyper_connection.combine.return_value = streams
-        net.layers = [layer, layer]
-        net.hyper_connection_mixer = MagicMock()
-        net.hyper_connection_mixer.mix.return_value = (streams, torch.tensor([[13.0]]), None)
-        net.hyper_connection_mixer.combine_and_mix.return_value = net.hyper_connection_mixer.mix.return_value
-        net._aux_hidden_state_source = source
-        net.aux_hidden_state_layers = layers
-        result = net.forward(
-            None,
-            torch.arange(1),
-            inputs_embeds=torch.ones(1, 1),
-            deepstack_input_embeds={"deepstack_input_embeds_0": torch.tensor([[3.0]])},
-        )
-        assert isinstance(result, tuple)
-        output, aux = result
-        torch.testing.assert_close(output, torch.tensor([[13.0]]))
-        assert isinstance(aux, list)
-        torch.testing.assert_close(aux, [torch.tensor([[value]]) for value in expected])
+    def get_model(*, vllm_config, model_config):
+        assert vllm_config.model_config is not target_config
+        assert vllm_config.model_config.dtype == model_config.dtype == torch.bfloat16
+        return draft
 
-    def test_dflash2_bf16_draft_shares_fp16_target_head(monkeypatch):
-        from vllm.config import AttentionConfig
-        from vllm.v1.worker.gpu.spec_decode.dflash import utils as loader
+    monkeypatch.setattr(loader, "get_draft_load_config", lambda _: None)
+    monkeypatch.setattr(loader, "get_model", get_model)
+    speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
+    speculator.vllm_config = config
+    speculator.model = speculator.load_draft_model(target, set())
+    assert config.model_config is target_config
+    assert target_config.dtype == torch.float16
+    assert draft.lm_head is target.lm_head
 
-        target_config = SimpleNamespace(dtype=torch.float16)
-        draft_config = SimpleNamespace(dtype=torch.bfloat16, hf_config=SimpleNamespace(num_hidden_layers=1))
-        spec = SimpleNamespace(
-            draft_model_config=draft_config,
-            attention_backend=None,
-            kv_cache_dtype=None,
-            apply_draft_eplb_overrides=lambda config: config,
-        )
-        config = _loader_config(
-            model_config=target_config,
-            speculative_config=spec,
-            attention_config=AttentionConfig(),
-            cache_config=None,
-            load_config=None,
-        )
-        target = torch.nn.Module()
-        target.lm_head = torch.nn.Linear(2, 2, bias=False, dtype=torch.float16)
-        draft = torch.nn.Module()
-        draft.model = torch.nn.Module()
-        draft.config = draft_config.hf_config
-
-        def get_model(*, vllm_config, model_config):
-            assert vllm_config.model_config is not target_config
-            assert vllm_config.model_config.dtype == model_config.dtype == torch.bfloat16
-            return draft
-
-        monkeypatch.setattr(loader, "get_draft_load_config", lambda _: None)
-        monkeypatch.setattr(loader, "get_model", get_model)
-        speculator = AscendDFlash2Speculator.__new__(AscendDFlash2Speculator)
-        speculator.vllm_config = config
-        speculator.model = speculator.load_draft_model(target, set())
-        assert config.model_config is target_config
-        assert target_config.dtype == torch.float16
-        assert draft.lm_head is target.lm_head
-
-        # Only the shared head takes FP16. The selector still consumes BF16 draft states.
-        speculator.num_speculative_steps = speculator.top_k = 1
-        speculator.num_query_per_req = 2
-        speculator.sample_indices = torch.tensor([1])
-        speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([0, 1]))
-        compute_candidates = MagicMock(return_value=(torch.tensor([[1]]), torch.ones(1, 1)))
-        selector = MagicMock()
-        draft.compute_candidates = compute_candidates
-        draft.model.candidate_selector = selector
-        hidden = torch.tensor([[0.0, 0.0], [1.0, 2.0]], dtype=torch.bfloat16)
-        speculator._prepare_candidates(hidden, num_reqs=1)
-        torch.testing.assert_close(compute_candidates.call_args.args[0], hidden[1:].half())
-        torch.testing.assert_close(selector.call_args.args[2], hidden[1:].view(1, 1, 2))
+    # Only the shared head takes FP16. The selector still consumes BF16 draft states.
+    speculator.num_speculative_steps = speculator.top_k = 1
+    speculator.num_query_per_req = 2
+    speculator.sample_indices = torch.tensor([1])
+    speculator.input_buffers = SimpleNamespace(input_ids=torch.tensor([0, 1]))
+    compute_candidates = MagicMock(return_value=(torch.tensor([[1]]), torch.ones(1, 1)))
+    selector = MagicMock()
+    draft.compute_candidates = compute_candidates
+    draft.model.candidate_selector = selector
+    hidden = torch.tensor([[0.0, 0.0], [1.0, 2.0]], dtype=torch.bfloat16)
+    speculator._prepare_candidates(hidden, num_reqs=1)
+    torch.testing.assert_close(compute_candidates.call_args.args[0], hidden[1:].half())
+    torch.testing.assert_close(selector.call_args.args[2], hidden[1:].view(1, 1, 2))
 
 
 @pytest.mark.parametrize("causal", [False, True])
@@ -461,7 +466,7 @@ def test_registered_dflash2_model_resolves_dflash2_speculator_config_and_routes(
         architectures=["DFlash2DraftModel"],
     )
     assert type(speculative.speculator_config) is DFlash2SpeculatorConfig
-    if vllm_version_is("0.35.0"):
+    if vllm_version_is("0.36.0"):
         assert speculative.speculator_config.supports_watermarking is False
     else:
         assert speculative.speculator_config.supports_watermarking is True
@@ -548,7 +553,6 @@ def test_lilicorr_uses_ascend_dflash_runtime_hooks():
     assert issubclass(AscendLiLiCorrSpeculator, AscendDFlash2Speculator)
     assert AscendLiLiCorrSpeculator._build_attn_metadata is AscendDFlashSpeculator._build_attn_metadata
     assert AscendLiLiCorrSpeculator.propose is AscendDFlashSpeculator.propose
-    assert "init_cudagraph_manager" in AscendLiLiCorrSpeculator.__dict__
     assert AscendLiLiCorrSpeculator._generate_draft is LiLiCorrSpeculator._generate_draft
     assert AscendLiLiCorrSpeculator._score_candidates is LiLiCorrSpeculator._score_candidates
 
@@ -586,6 +590,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
         ),
         attention_backend=None,
         draft_load_config=None,
+        draft_tensor_parallel_size=None,
         kv_cache_dtype=None,
         apply_draft_eplb_overrides=lambda cfg: cfg,
     )
@@ -597,6 +602,7 @@ def test_lilicorr_draft_loading_with_lora_embedding(monkeypatch, context_only):
         cache_config=None,
         load_config=LoadConfig(),
         model_config=SimpleNamespace(dtype=base.weight.dtype),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     if context_only:
         assert proposer.load_draft_model(target, set()) is draft
@@ -632,19 +638,79 @@ def test_lilicorr_validates_selected_vocabulary_layouts(monkeypatch, embedding_m
         assert speculator.target_embeddings is embedding
 
 
-@pytest.mark.parametrize("context_only,enforce_eager", [(False, True), (True, False), (False, False)])
-def test_lilicorr_requires_enforce_eager(context_only, enforce_eager):
+@pytest.mark.parametrize(
+    "context_only,enforce_eager,support,expected",
+    [
+        (False, False, AttentionCGSupport.UNIFORM_BATCH, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, None, AttentionCGSupport.ALWAYS, CUDAGraphMode.FULL_DECODE_ONLY),
+        (False, True, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (True, False, AttentionCGSupport.ALWAYS, CUDAGraphMode.NONE),
+        (False, False, AttentionCGSupport.UNIFORM_SINGLE_TOKEN_DECODE, CUDAGraphMode.NONE),
+    ],
+)
+def test_lilicorr_graph_dispatch(context_only, enforce_eager, support, expected):
     speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
     speculator.context_kv_only = context_only
+    speculator._replicated_pcp_draft = False
     speculator.speculative_config = SimpleNamespace(enforce_eager=enforce_eager)
-    with patch.object(AscendDFlashSpeculator, "init_cudagraph_manager") as init:
-        if context_only or enforce_eager:
-            speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_called_once_with(CUDAGraphMode.NONE)
-        else:
-            with pytest.raises(NotImplementedError, match="graph mode"):
-                speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
-            init.assert_not_called()
+    speculator.attn_cg_support = SimpleNamespace(min_cg_support=support, min_cg_attn_backend="test")
+    speculator.vllm_config = object()
+    speculator.device = torch.device("cpu")
+    speculator.num_query_per_req = 8
+    speculator.max_num_reqs = 4
+    speculator.update_stream = object()
+    with patch.object(dflash_module.dflash_speculator, "DFlashCudaGraphManager") as manager:
+        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)
+    assert manager.call_args.args[2] == expected
+    assert manager.call_args.kwargs["decode_query_lens"] == {8: 4}
+    assert speculator.query_cudagraph_manager.speculator is speculator
+    assert speculator.query_cudagraph_manager.update_stream is speculator.update_stream
+
+
+def test_lilicorr_prepare_context_anchor_masks_only_graph_padding(monkeypatch):
+    """Verify the Ascend override masks padded FULL-graph rows without affecting eager profiling."""
+    dtype = torch.bfloat16
+    speculator = AscendLiLiCorrSpeculator.__new__(AscendLiLiCorrSpeculator)
+    speculator.num_speculative_steps = 2
+    speculator.hidden_states = torch.arange(36, dtype=dtype).view(9, 4)
+    speculator._num_rejected = torch.tensor([1, 2, 0], dtype=torch.int32)
+    speculator.sample_idx_mapping = torch.full((6,), -1, dtype=torch.int64)
+    speculator.anchor_hidden = torch.full((4, 4), 23.0, dtype=dtype)
+    speculator.anchor_valid = torch.ones(4, dtype=torch.bool)
+    speculator.model = SimpleNamespace(model=SimpleNamespace(hidden_norm=lambda value: value * 2))
+    query_start_loc = torch.tensor([0, 3, 6, 9], dtype=torch.int32)
+
+    fixed = (speculator.anchor_hidden, speculator.anchor_valid)
+    addresses = [tensor.data_ptr() for tensor in fixed]
+
+    # Graph path: row 2 has a nonempty padded span in query_start_loc, but
+    # sample_idx_mapping == -1 marks it as padding and zeroes it in place.
+    speculator.sample_idx_mapping[:4] = 0
+
+    def forbid_host_read(*args, **kwargs):
+        raise AssertionError("LiLiCorr graph anchor preparation must not read device tensors on the host")
+
+    with monkeypatch.context() as no_host:
+        for operation in ("item", "cpu", "tolist"):
+            no_host.setattr(torch.Tensor, operation, forbid_host_read)
+        speculator.prepare_context_anchor(3, query_start_loc, speculator._num_rejected)
+
+    expected_live = speculator.hidden_states[torch.tensor([1, 3])] * 2
+    torch.testing.assert_close(speculator.anchor_hidden[:2], expected_live, rtol=0, atol=0)
+    torch.testing.assert_close(speculator.anchor_valid[:2], torch.tensor([True, True]))
+    assert not speculator.anchor_valid[2]
+    assert not speculator.anchor_hidden[2].any()
+    assert [tensor.data_ptr() for tensor in fixed] == addresses
+
+    # Eager path: unpopulated sample_idx_mapping (-1, e.g. during profiling)
+    # must not mask out live rows when num_rejected is not the persistent buffer.
+    speculator.sample_idx_mapping.fill_(-1)
+    eager_rejected = torch.tensor([1, 3], dtype=torch.int32)
+    speculator.prepare_context_anchor(2, query_start_loc, eager_rejected)
+
+    expected_eager = torch.stack([speculator.hidden_states[1] * 2, torch.zeros(4, dtype=dtype)])
+    torch.testing.assert_close(speculator.anchor_hidden[:2], expected_eager, rtol=0, atol=0)
+    torch.testing.assert_close(speculator.anchor_valid[:2], torch.tensor([True, False]))
 
 
 def test_selector_scores_without_forward_context():

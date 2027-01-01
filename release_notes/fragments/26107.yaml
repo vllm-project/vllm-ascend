@@ -1,0 +1,9 @@
+pr: 26107
+entries:
+  - category: feature
+    text: >-
+      Disaggregated SFA serving with HiSparse on Decode now supports Prefill PCP,
+      DCP (including combined PCP+DCP), and layerwise Prefill KV offload over
+      layerwise Push (`MooncakeConnectorV2` with `use_layerwise: true` and
+      `transfer_backend: memfabric`). Decode continues to require `PP=1`, `PCP=1`,
+      and `DCP=1`.

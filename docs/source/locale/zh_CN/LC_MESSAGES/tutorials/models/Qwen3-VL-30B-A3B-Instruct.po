@@ -259,6 +259,18 @@ msgstr ""
 "| 场景 | 节点角色 | NPU数 | TP | PP | 最大序列数 | 最大模型长度 | 最大批处理令牌数 | 前缀缓存 | 主要优化 |"
 
 msgid ""
+"| Image-only serving | Single node | 2 or more | 2 | 1 | 16 | 128000 | 4096 | Workload dependent | FullGraph, EP, video disabled |"
+msgstr "| 纯图像服务 | 单节点 | 2个或更多| 2 | 1 | 16 | 128000 | 4096 | 视工作负载而定 | FullGraph, EP, 禁用视频 |"
+
+msgid ""
+"| Video serving | Single node | 2 or more | 2 | 1 | 8 | 128000 | 4096 | Workload dependent | FullGraph, EP, local media path |"
+msgstr "| 视频服务 | 单节点 | 2个或更多 | 2 | 1 | 8 | 128000 | 4096 | 视工作负载而定 | FullGraph, EP, 本地媒体路径 |"
+
+msgid ""
+"| Graph validation | Single node | 2 | 1 | 2 | Tune by test | 4096 | 1024 | Off | FullGraph capture sizes |"
+msgstr "| 图验证 | 单节点 | 2 | 1 | 2 | Tune by test | 4096 | 1024 | Off | FullGraph capture sizes |"
+
+msgid ""
 "> For complete startup commands and parameter descriptions, please refer to "
 "the deployment examples in [Chapter 5](#5-online-service-deployment)."
 msgstr "> 完整的启动命令和参数说明，请参考[第5章](#5-online-service-deployment)中的部署示例。"

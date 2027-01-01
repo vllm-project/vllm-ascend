@@ -38,16 +38,12 @@ def encoder_output_spec():
 
 def _scheduler(max_bytes: int = 1024) -> AscendECMooncakeScheduler:
     scheduler = object.__new__(AscendECMooncakeScheduler)
-    scheduler._store_get_enabled = True
-    scheduler._store_get_max_bytes = max_bytes
-    scheduler._store_get_bytes = 0
-    scheduler._store_get_states = {}
-    scheduler._store_get_sizes = {}
-    scheduler._store_get_waiters = {}
-    scheduler._store_get_to_dispatch = {}
-    scheduler._store_get_to_consume = set()
-    scheduler._store_get_to_recompute = set()
-    scheduler._store_get_to_discard = set()
+    scheduler._cross_encoder_cache = True
+    if not vllm_version_is("0.36.0"):
+        scheduler._store_loading = MagicMock()
+    config = SimpleNamespace(ec_connector_extra_config={"ascend_store_get_async_bytes": max_bytes})
+    with patch.object(module.ECMooncakeScheduler, "__init__", return_value=None):
+        scheduler.__init__(SimpleNamespace(ec_transfer_config=config))
     scheduler._is_producer = True
     scheduler._vllm_config = SimpleNamespace(model_config=SimpleNamespace(multimodal_config=None))
     scheduler._local_cache = set()
@@ -68,6 +64,8 @@ def _request(identifier: str = "image") -> SimpleNamespace:
 
 def test_async_store_get_defers_until_worker_reports_terminal_hit():
     scheduler = _scheduler()
+    if not vllm_version_is("0.36.0"):
+        assert scheduler.get_async_load_scheduler() is None
     request = _request()
     with patch.object(
         module.ECMooncakeScheduler,
@@ -113,7 +111,7 @@ def test_async_store_get_defers_until_worker_reports_terminal_hit():
     [
         False,
         pytest.param(
-            True, marks=pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Requires encoder bypass support")
+            True, marks=pytest.mark.skipif(vllm_version_is("0.36.0"), reason="Requires encoder bypass support")
         ),
     ],
 )

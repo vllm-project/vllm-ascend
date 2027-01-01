@@ -130,7 +130,7 @@ The Ascend 950 single-card test compares visible lengths, owners, defined
 page prefixes and optional TopK lengths with a host reference for both ratios.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_paged_mqa_rows.py
 ```
 
 ### Warmup tests
@@ -149,7 +149,7 @@ launches reuse the prewarmed in-process keys across the 16-to-17 request
 boundary.
 
 ```bash
-pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_paged_mqa_rows.py -k warmup_covers_unseen_chunks
+pytest -q tests/e2e/pull_request/ops/singlecard_ops/triton/test_paged_mqa_rows.py -k warmup_covers_unseen_chunks
 ```
 
 ## Example

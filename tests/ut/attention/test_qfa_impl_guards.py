@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Startup guard coverage for the QFA INT8 backend (review findings)."""
+"""Tests for QFA INT8 startup guards and batch metadata."""
 
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -8,12 +8,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_ascend.attention.attention_int8_gqa import (
     AscendQFA3Int8Impl,
     qfa_int8_cache_spec,
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionBackendImpl
+from vllm_ascend.compilation import updatable_graph
 from vllm_ascend.quantization.methods.kv_cache.kv_c8 import AscendQFAKVCacheAttentionMethod
 
 PROFILE_PATCH = "vllm_ascend.attention.attention_int8_gqa.get_current_hardware_profile"
@@ -26,8 +28,7 @@ def _profile(supported: bool):
 
 
 def _impl_with(vllm_config):
-    # object.__new__ bypasses the full backend __init__ (NPU-bound); the
-    # guards only read vllm_config, mirroring the mxfp ut pattern.
+    # Bypass the NPU-bound backend initializer.
     impl = object.__new__(AscendQFA3Int8Impl)
     impl.vllm_config = vllm_config
     return impl
@@ -42,24 +43,61 @@ def _config(pcp=1, skip_layers=()):
 
 def test_supported_config_passes():
     with patch(PROFILE_PATCH, return_value=_profile(True)):
-        _impl_with(_config())._validate_supported_config()
-
-
-def test_rejects_prefill_context_parallelism():
-    with (
-        patch(PROFILE_PATCH, return_value=_profile(True)),
-        pytest.raises(NotImplementedError, match="prefill context parallelism"),
-    ):
         _impl_with(_config(pcp=2))._validate_supported_config()
 
 
-@pytest.mark.parametrize("tag", ["dflash_head", "dspark_head"])
-def test_replicated_draft_allows_physical_pcp(tag):
-    from vllm.compilation.backends import set_model_tag
+@pytest.mark.parametrize("sharded", [False, True], ids=["replicated-decode", "sharded-decode"])
+def test_pcp_gathers_kv_before_int8_scatter(sharded):
+    impl = _impl_with(_config(pcp=2))
+    impl.is_pcp_decode_sharded = sharded
+    metadata = SimpleNamespace(
+        pcp_partitioned=True,
+        pcp_local_num_input_tokens=3,
+        num_actual_tokens=2,
+        num_decode_tokens=1,
+        slot_mapping=torch.tensor([1, 2, -1, 131 if sharded else 1, 132, -1]),
+    )
+    x = torch.arange(4.0).view(4, 1, 1)
+    cache = torch.empty(2, 1, 1, 128, 1)
+    with (
+        patch("vllm.v1.attention.ops.pcp.get_pcp_group") as group,
+        patch("torch_npu.npu_dynamic_quant", side_effect=lambda k, **kw: (k * 2, k.squeeze(-1)), create=True),
+        patch("torch_npu.npu_quantize", side_effect=lambda v, *a, **kw: v * 3, create=True),
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_kv_payload") as payload,
+        patch("vllm_ascend.ops.triton.qfa_kv_scatter.scatter_k_descale") as descale,
+        patch("vllm_ascend.attention.attention_int8_gqa.notify_kv_cache_written"),
+    ):
+        group.return_value.world_size = 2
+        group.return_value.all_gather.side_effect = lambda t, dim: torch.cat((t, t + 10))
+        impl.reshape_and_cache(x, x, x + 20, (cache,) * 3, metadata, v_scale=torch.ones(1))
 
-    impl = _impl_with(_config(pcp=4))
-    with set_model_tag(tag), patch(PROFILE_PATCH, return_value=_profile(True)):
-        impl._validate_supported_config()
+    expected = torch.tensor([0.0, 1, 2, 10, 11, 12] if sharded else [0.0, 1, 2, 11, 12])
+    slots = torch.tensor([1, 2, 0, 131, 132, 0] if sharded else [1, 2, 0, 132, 0])
+    key, value = payload.call_args_list
+    for call, data in ((key, expected * 2), (value, (expected + 20) * 3), (descale.call_args, expected)):
+        torch.testing.assert_close(call.args[0].flatten(), data)
+        pages, offsets = call.args[2]
+        torch.testing.assert_close(pages, slots // 128)
+        torch.testing.assert_close(offsets, slots % 128)
+
+
+def test_pcp_idle_rank_participates_in_cache_write():
+    impl = _impl_with(_config(pcp=2))
+    impl.attn_type = AttentionType.DECODER
+    impl.sliding_window = None
+    impl.kv_sharing_target_layer_name = None
+    impl.num_kv_heads = 1
+    layer = SimpleNamespace(v_cache_scale=torch.ones(1))
+    metadata = SimpleNamespace(pcp_partitioned=True, num_actual_tokens=0)
+    x = torch.empty(2, 1, 1)
+    output = torch.empty_like(x)
+    with (
+        patch.object(impl, "reshape_and_cache") as write,
+        patch("vllm_ascend.attention.attention_int8_gqa.attention_transfer_window") as window,
+    ):
+        assert impl.forward(layer, x, x, x, (x,) * 3, metadata, output) is output
+    write.assert_called_once()
+    window.return_value.__enter__.assert_called_once()
 
 
 def test_rejects_skip_layers():
@@ -76,6 +114,56 @@ def test_rejects_unsupported_device():
         pytest.raises(NotImplementedError, match="A2/A3 hardware"),
     ):
         _impl_with(_config())._validate_supported_config()
+
+
+def test_static_kernel_plain_graph_capture_isolates_qfa_step_cache():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(
+        query_start_loc_gpu=torch.tensor([0, 1]),
+        seq_lens_gpu=torch.tensor([1]),
+        qfa_int8_step_cache={},
+    )
+
+    # Patch the torch.npu object the implementation reads. String-target patch
+    # resolves sys.modules["torch.npu"], which another test in this xdist worker
+    # may have replaced without updating the attribute on torch.
+    with patch.object(torch.npu, "is_current_stream_capturing", return_value=True) as is_capturing:
+        _, collected = impl._step_lengths(metadata, num_tokens=1)
+        assert metadata.qfa_int8_step_cache == {}
+
+        # The live forward uses the same metadata object as the dump graph.
+        is_capturing.return_value = False
+        metadata.seq_lens_gpu.fill_(5)
+        _, live = impl._step_lengths(metadata, num_tokens=1)
+        _, next_layer = impl._step_lengths(metadata, num_tokens=1)
+
+    assert collected.tolist() == [1]
+    assert live.tolist() == [5]
+    assert next_layer is live
+
+
+def test_updatable_graph_capture_shares_qfa_step_lengths_across_layers():
+    impl = _impl_with(_config())
+    metadata = SimpleNamespace(
+        query_start_loc_gpu=torch.tensor([0, 1]),
+        seq_lens_gpu=torch.tensor([1]),
+        qfa_int8_step_cache={},
+    )
+    graph = SimpleNamespace(capture_resources={})
+    graph.get_capture_resource = lambda key, factory, use_max_workspace=False: (
+        updatable_graph.UpdatableGraph.get_capture_resource(graph, key, factory, use_max_workspace)
+    )
+
+    with (
+        patch.object(torch.npu, "is_current_stream_capturing", return_value=True),
+        patch.object(updatable_graph, "_ACTIVE_GRAPH", SimpleNamespace(get=lambda: graph)),
+    ):
+        first = impl._step_lengths(metadata, num_tokens=1)
+        second = impl._step_lengths(metadata, num_tokens=1)
+
+    assert second is first
+    assert metadata.qfa_int8_step_cache == {}
+    assert "lengths" in next(iter(graph.capture_resources.values()))
 
 
 @dataclass

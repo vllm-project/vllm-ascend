@@ -22,7 +22,7 @@ from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.store_client impo
 from vllm_ascend.distributed.ec_transfer.ec_connector.mooncake.transfer import AscendMooncakeTransfer
 from vllm_ascend.utils import vllm_version_is
 
-if TYPE_CHECKING or not vllm_version_is("0.35.0"):
+if TYPE_CHECKING or not vllm_version_is("0.36.0"):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.store.backend import (
         MooncakeEmbeddingStoreBackend,
         _StoreSave,
@@ -109,6 +109,7 @@ def create_ascend_mooncake_embedding_store_client(
     staging_pool: AscendProducerMemoryPool,
     registration_transfer: AscendMooncakeTransfer,
     read_buffer_bytes: int = 128 * 1024**2,  # 128 MiB
+    preferred_segment: str | None = None,
 ) -> AscendMooncakeEmbeddingStoreClient:
     """Create an embedding Store using the selected Ascend engine topology."""
     config = MooncakeStoreConfig.load_from_config()
@@ -128,6 +129,8 @@ def create_ascend_mooncake_embedding_store_client(
 
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
 
+    if not vllm_version_is("0.36.0"):
+        preferred_segment = rdma_utils.get_configured_preferred_segment({"preferred_segment": preferred_segment})
     store = MooncakeDistributedStore()
     local_hostname = rdma_utils.get_requester_local_hostname(get_ip())
     use_fabric_mem = os.getenv("ASCEND_ENABLE_USE_FABRIC_MEM", "0") == "1"
@@ -157,6 +160,8 @@ def create_ascend_mooncake_embedding_store_client(
 
     replicate_config = ReplicateConfig()
     replicate_config.data_type = ObjectDataType.TENSOR
+    if preferred_segment is not None:
+        replicate_config.preferred_segment = preferred_segment
     logger.info(
         "Initialized embedding Mooncake store with %s mode=%s global_segment_size=%d local_buffer_size=%d",
         engine_topology,
@@ -253,9 +258,8 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()
             if (
-                len(self._pending) >= self.max_pending_items
-                or self._pending_bytes + budget_bytes > self.max_pending_bytes
-            ):
+                self.max_pending_items is not None and len(self._pending) >= self.max_pending_items
+            ) or self._pending_bytes + budget_bytes > self.max_pending_bytes:
                 return False
             save = _DeferredSave(
                 identifier=identifier,
@@ -269,7 +273,7 @@ class AscendDeferredStoreBackend(MooncakeEmbeddingStoreBackend):
             self._pending_bytes += budget_bytes
         return True
 
-    def prepare_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
+    def claim_deferred_saves(self, identifiers: list[str]) -> dict[str, PreparedStoreSave]:
         """Claim admitted outputs for shared staging without waiting for Store I/O."""
         prepared = {}
         with self._pending_lock:

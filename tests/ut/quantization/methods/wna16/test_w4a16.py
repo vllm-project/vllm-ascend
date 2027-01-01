@@ -273,7 +273,7 @@ class TestAscendW4A16FusedMoEMethod(TestBase):
         self.assertEqual(layer.w2_weight_offset.data.shape, torch.Size([8, 1, 128]))
         self.assertTrue(layer.w13_weight_scale.data.is_contiguous())
 
-    @patch("vllm_ascend.quantization.methods.wna16.w4a16._EXTRA_CTX")
+    @patch("vllm_ascend.quantization.methods.wna16.base._EXTRA_CTX")
     def test_apply_uses_explicit_dispatch_and_mlp_args(self, mock_extra_ctx):
         tokens = 3
         hidden_size = self.output_size

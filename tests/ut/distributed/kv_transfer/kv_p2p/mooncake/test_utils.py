@@ -298,30 +298,18 @@ def test_coalesce_adjacent_page_components_merges_full_packed_pages_and_respects
     assert coalesce_adjacent_page_components(zero_len) == zero_len
 
 
-@pytest.mark.parametrize("is_v035", [True, False])
-def test_group_distinct_specs_handles_empty_local_pp_group_across_vllm_versions(
-    monkeypatch: pytest.MonkeyPatch,
-    is_v035: bool,
-) -> None:
-    monkeypatch.setattr(utils, "vllm_version_is", lambda version: is_v035 and version == "0.35.0")
+def test_group_distinct_specs_handles_empty_local_pp_group() -> None:
     remote_spec = make_full_spec(block_size=16)
     local_spec = make_full_spec(block_size=32)
-    if is_v035:
-        local_groups = [
-            SimpleNamespace(kv_cache_specs={}, distinct_specs=(remote_spec,)),
-            SimpleNamespace(kv_cache_specs={"l1": local_spec}, distinct_specs=(local_spec,)),
-        ]
-        kv_cache_config = SimpleNamespace(kv_cache_groups=local_groups)
-    else:
-        local_groups = [
-            SimpleNamespace(kv_cache_specs={}),
-            SimpleNamespace(kv_cache_specs={"l1": local_spec}),
-        ]
-        global_groups = (
-            SimpleNamespace(kv_cache_specs={"l0a": remote_spec, "l0b": remote_spec}),
-            SimpleNamespace(kv_cache_specs={"l1": local_spec}),
-        )
-        kv_cache_config = SimpleNamespace(kv_cache_groups=local_groups, global_kv_cache_groups=global_groups)
+    local_groups = [
+        SimpleNamespace(kv_cache_specs={}),
+        SimpleNamespace(kv_cache_specs={"l1": local_spec}),
+    ]
+    global_groups = (
+        SimpleNamespace(kv_cache_specs={"l0a": remote_spec, "l0b": remote_spec}),
+        SimpleNamespace(kv_cache_specs={"l1": local_spec}),
+    )
+    kv_cache_config = SimpleNamespace(kv_cache_groups=local_groups, global_kv_cache_groups=global_groups)
 
     groups = get_global_kv_cache_groups(kv_cache_config)  # type: ignore[arg-type]
     assert [get_group_distinct_specs(group) for group in groups] == [(remote_spec,), (local_spec,)]
