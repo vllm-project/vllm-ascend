@@ -1,0 +1,9 @@
+pr: 29701
+entries:
+  - category: bugfix
+    text: >-
+      Fixed startup failures for GLM-5.2 checkpoints with ModelSlim W4A8 experts
+      on Ascend 950. These checkpoints can now load with the default weight
+      layout and serve requests without changing the quantized weights.
+    model: GLM-5.2
+    hardware: [A5]
