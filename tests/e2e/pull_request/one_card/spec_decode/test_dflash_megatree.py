@@ -38,9 +38,8 @@ TREE_BUDGET = 32
 # GSM8K-style arithmetic prompts matching the online evaluation recipe: a
 # step-by-step request with the boxed-answer suffix, thinking mode disabled.
 PROMPTS = (
-    "A baker makes 24 muffins in the morning and sells 15 of them by noon. "
-    "In the afternoon he bakes twice as many muffins as he had left, then "
-    "sells 30 more. How many muffins does the baker have at the end of the day?"
+    "A store had 120 apples. It sold 1/4 of them in the morning and 35 more "
+    "in the afternoon. How many apples are left?"
     "\nPlease reason step by step, and put your final answer within \\boxed{}.",
     "A library had 480 books. It lent out one third of them on Monday, and on "
     "Tuesday it received 60 new donations. How many books does the library "
@@ -56,7 +55,7 @@ PROMPTS = (
 
 # Greedy decoding makes these four outputs deterministic; with the baseline
 # run dropped, the boxed answers guard output correctness at zero extra cost.
-EXPECTED_BOXED_ANSWERS = ("18", "380", "240", "5")
+EXPECTED_BOXED_ANSWERS = ("55", "380", "240", "5")
 
 # Same shape as the online deployment on one A5 device, with the sequence
 # length and token budget bounded for CI.
