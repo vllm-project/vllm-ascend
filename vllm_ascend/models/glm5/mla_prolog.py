@@ -92,11 +92,16 @@ def prepare(layer, src, uq):
     return Adapter(op, role, packed, logical, not mc.enforce_eager)
 
 
-def _int32_slots(layer, slots: torch.Tensor) -> torch.Tensor:
+def _step_metadata(layer):
+    if not is_forward_context_available():
+        return None
+    metadata = get_forward_context().attn_metadata
+    return metadata.get(getattr(layer, "layer_name", None)) if isinstance(metadata, dict) else None
+
+
+def _int32_slots(step, slots: torch.Tensor) -> torch.Tensor:
     """Reuse the int32 source of SFA's per-step cast for this exact cache index."""
-    if slots.dtype == torch.int64 and is_forward_context_available():
-        metadata = get_forward_context().attn_metadata
-        step = metadata.get(getattr(layer, "layer_name", None)) if isinstance(metadata, dict) else None
+    if slots.dtype == torch.int64:
         pair = getattr(step, "kv_slots_i64", None)
         if pair is not None:
             original, converted = pair
@@ -150,12 +155,16 @@ class Adapter:
             layer.q_a_layernorm.weight,
             layer.kv_a_layernorm.weight,
         )
+        step = _step_metadata(layer)
+        # Only a prepared prefill QSFA can rejoin the two views without a
+        # copy. Decode Copy-SFA consumes separate contiguous inputs.
+        packed_query = self.role == "P" and getattr(step, "qsfa", None) is not None and layer.local_num_heads == 64
         options = dict(
             eps_cq=kwargs["rmsnorm_epsilon_cq"],
             eps_ckv=kwargs["rmsnorm_epsilon_ckv"],
             qc_qr_scale=kwargs["qc_qr_scale"],
             kc_scale=kwargs["kc_scale"],
-            query_layout=0,
+            query_layout=int(packed_query),
             weight_layout=1,
             backend="catlass_dsl",
         )
@@ -180,7 +189,7 @@ class Adapter:
             kwargs["rope_cos"].to(torch.bfloat16),
             kv,
             kr,
-            _int32_slots(layer, kwargs["cache_index"]),
+            _int32_slots(step, kwargs["cache_index"]),
             kwargs["dequant_scale_x"],
             *self.scales,
         )
@@ -189,6 +198,8 @@ class Adapter:
         q, rope, updated_kv, updated_kr, qscale, norm, norm_scale = self.op(*args, **options)
         if updated_kv is not kv or updated_kr is not kr:
             raise RuntimeError("GLM-5.3 FlashInfer MLAProlog must update the supplied caches in place")
+        if packed_query:
+            q, rope = q.split((layer.kv_lora_rank, layer.qk_rope_head_dim), dim=-1)
         if self.graph:
             if capturing:
                 self.captured = True

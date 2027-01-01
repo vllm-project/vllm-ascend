@@ -175,46 +175,37 @@ def test_mla_reuses_only_current_layer_slot_storage(monkeypatch):
     monkeypatch.setattr(mla, "get_forward_context", lambda: context)
 
     slots = converted.view(-1)
-    reused = mla._int32_slots(layer, slots)
+    reused = mla._int32_slots(mla._step_metadata(layer), slots)
     assert reused.data_ptr() == original.data_ptr()
     torch.testing.assert_close(reused, original.view(-1))
 
     for other in (slots.clone(), slots[:2], slots[::2]):
-        result = mla._int32_slots(layer, other)
+        result = mla._int32_slots(step, other)
         assert result.data_ptr() != original.data_ptr()
         torch.testing.assert_close(result, other.int())
 
     context.attn_metadata = {"other": step}
-    assert mla._int32_slots(layer, slots).data_ptr() != original.data_ptr()
+    assert mla._int32_slots(mla._step_metadata(layer), slots).data_ptr() != original.data_ptr()
 
     # Sharing a pointer and length is insufficient for a strided view.
     converted = torch.arange(6, dtype=torch.int64)
     context.attn_metadata = {layer.layer_name: SimpleNamespace(kv_slots_i64=(original.view(-1), converted[:3]))}
-    torch.testing.assert_close(mla._int32_slots(layer, converted[::2]), converted[::2].int())
+    torch.testing.assert_close(mla._int32_slots(mla._step_metadata(layer), converted[::2]), converted[::2].int())
 
 
 def test_mla_casts_native_int64_slots_without_forward_context(monkeypatch):
     monkeypatch.setattr(mla, "is_forward_context_available", lambda: False)
     slots = torch.tensor([19, -1, 4], dtype=torch.int64)
-    torch.testing.assert_close(mla._int32_slots(None, slots), slots.int())
+    torch.testing.assert_close(mla._int32_slots(mla._step_metadata(None), slots), slots.int())
 
 
-@pytest.mark.parametrize("stage", ["replaced_scale", "cold_capture", "launch"])
-def test_mla_only_falls_back_before_launch(stage, monkeypatch):
+@pytest.fixture
+def mla_inputs():
     scales = tuple(torch.zeros(1) for _ in mla.SCALE_NAMES)
     layer = SimpleNamespace(**dict(zip(mla.SCALE_NAMES, scales)))
     layer.weight_dq = layer.weight_uq_qr = layer.W_UK_T = layer.weight_dkv_kr = torch.empty(1)
     layer.q_a_layernorm = layer.kv_a_layernorm = SimpleNamespace(weight=torch.empty(1))
-    monkeypatch.setattr(
-        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: stage == "cold_capture"), raising=False
-    )
-    monkeypatch.setattr(mla, "is_forward_context_available", lambda: False)
-    op = Mock(side_effect=RuntimeError("kernel launch failed"))
-    adapter = mla.Adapter(op, "D", (), scales, stage == "cold_capture")
-    if stage == "replaced_scale":
-        layer.weight_dq_scale = layer.weight_dq_scale.clone()
     rope = torch.empty(1, 64)
-    native = Mock()
     kwargs = dict(
         token_x=torch.empty(1, 6144),
         dequant_scale_x=torch.empty(1, 192),
@@ -229,6 +220,52 @@ def test_mla_only_falls_back_before_launch(stage, monkeypatch):
         kc_scale=1.0,
         query_norm_flag=True,
     )
+    return layer, scales, kwargs
+
+
+@pytest.mark.parametrize(
+    "role,heads,planned,packed",
+    [
+        ("P", 64, True, True),
+        ("P", 8, True, False),
+        ("P", 64, False, False),
+        ("D", 64, True, False),
+        ("MTP", 64, True, False),
+    ],
+)
+def test_mla_packs_only_for_prefill_qsfa(monkeypatch, mla_inputs, role, heads, planned, packed):
+    layer, scales, kwargs = mla_inputs
+    layer.local_num_heads, layer.kv_lora_rank, layer.qk_rope_head_dim = heads, 512, 64
+    kernel = Mock(return_value=(torch.empty(1, heads, 512), None))
+    plan = FlashInferQSFA(1, Mock(), Mock(), None, kernel)
+    monkeypatch.setattr(mla, "_step_metadata", lambda _: SimpleNamespace(qsfa=plan if planned else None))
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: False), raising=False)
+    query = torch.randn(1, heads, 576, dtype=torch.bfloat16)
+    outputs = (query, torch.empty(0)) if packed else (query[..., :512].clone(), query[..., 512:].clone())
+    op = Mock(return_value=(*outputs, kwargs["kv_cache"], kwargs["kr_cache"], None, None, None))
+    q, rope, *_ = mla.Adapter(op, role, (), scales, False)(layer, Mock(), **kwargs)
+    assert op.call_args.kwargs["query_layout"] == int(packed)
+    if packed:
+        plan.run(q, rope, kwargs["kv_cache"], torch.zeros(1, 1, 2048, dtype=torch.int32), 1.0)
+        actual = kernel.call_args.args[0]
+        assert actual.data_ptr() == query.data_ptr()
+        torch.testing.assert_close(actual, query)
+    else:
+        assert q is outputs[0] and rope is outputs[1]
+
+
+@pytest.mark.parametrize("stage", ["replaced_scale", "cold_capture", "launch"])
+def test_mla_only_falls_back_before_launch(stage, monkeypatch, mla_inputs):
+    layer, scales, kwargs = mla_inputs
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(is_current_stream_capturing=lambda: stage == "cold_capture"), raising=False
+    )
+    monkeypatch.setattr(mla, "is_forward_context_available", lambda: False)
+    op = Mock(side_effect=RuntimeError("kernel launch failed"))
+    adapter = mla.Adapter(op, "D", (), scales, stage == "cold_capture")
+    if stage == "replaced_scale":
+        layer.weight_dq_scale = layer.weight_dq_scale.clone()
+    native = Mock()
     if stage == "launch":
         with pytest.raises(RuntimeError, match="kernel launch failed"):
             adapter(layer, native, **kwargs)
