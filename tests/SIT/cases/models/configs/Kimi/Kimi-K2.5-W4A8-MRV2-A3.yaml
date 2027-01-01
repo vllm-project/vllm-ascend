@@ -5,9 +5,11 @@
 # Environment used to collect the parity data:
 #   Hardware        : Atlas 800I A3, single node, 8 logical NPUs / 16 chips,
 #                     64 GB HBM per chip, driver 26.2.rc1
-#   Model revision  : Eco-Tech/Kimi-K2.5-W4A8 (ModelScope master, 499.1 GiB,
-#                     126 safetensors shards); official alternative is
-#                     moonshotai/Kimi-K2.5 (554.3 GiB, 64 shards)
+#   Model revision  : Eco-Tech/Kimi-K2.5-W4A8 (ModelScope, NOT a git repo).
+#                     Pinned by fingerprint: 126 shards, 535,846,192,968 B,
+#                     index sha256   eaea6655258a65e5fdb90f191d7bba07180247654da4c085040533f958f9da55
+#                     config sha256  b192afdc6340ee8e5ac16ce6c41af051ce2eb0f4eb6766dd9e394e70de589824
+#                     Full record: REPRODUCE-kimi-k25-mrv.md §4 (in the nightly test dir).
 #   Image           : quay.io/ascend/vllm-ascend:v0.30.0-a3
 #   Python          : 3.12.16
 #   CANN            : 9.2.1
@@ -21,8 +23,10 @@
 #   Source env      : /usr/local/Ascend/ascend-toolkit/set_env.sh
 #                     /usr/local/Ascend/nnal/atb/set_env.sh
 #
-# Full launch command (inside the container):
-#   docker exec vllm-ascend-a3 bash /mnt/weight/serve_kimi_mrv.sh mrv2
+# Full launch command, weight download, fingerprint and snapshot collection:
+#   tests/e2e/nightly/single_node/model_runner_v2/REPRODUCE-kimi-k25-mrv.md §6
+# (the host-side helper /mnt/weight/serve_kimi_mrv.sh is NOT in this repo;
+#  the exact self-contained serve command is recorded in that REPRODUCE file)
 # --additional-config {"ascend_scheduler_config":{"enabled":false},
 # "torchair_graph_config":{"enabled":false}} is intentionally omitted: the
 # VllmConfig in this image rejects both keys as unexpected keyword arguments.
@@ -47,12 +51,14 @@ env_common: &env_common
   VLLM_ASCEND_ENABLE_FUSED_MC2: "1"
   VLLM_ENGINE_READY_TIMEOUT_S: "7200"
   SERVER_PORT: "8000"
+  # Overridable model path / ModelScope repo id; no host-specific absolute path.
+  KIMI_MODEL_PATH: "Eco-Tech/Kimi-K2.5-W4A8"
 
 deployment:
   - envs:
       <<: *env_common
     server_cmd: >
-      vllm serve /mnt/weight/Kimi-K2.5-W4A8
+      vllm serve $KIMI_MODEL_PATH
         --host 0.0.0.0
         --port $SERVER_PORT
         --served-model-name kimi

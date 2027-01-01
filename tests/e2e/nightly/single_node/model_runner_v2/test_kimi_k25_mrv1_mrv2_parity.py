@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""Kimi K2.5 Model Runner V1 / V2 parity regression.
+"""Kimi K2.5 Model Runner V1 / V2 parity regression (snapshot mode).
 
 Two identically configured servers are started from
 ``tests/SIT/cases/models/configs/Kimi/Kimi-K2.5-W4A8-MRV{1,2}-A3.yaml``.
-They differ only in ``VLLM_USE_V2_MODEL_RUNNER``.  While the MRV2 server is up,
-run ``python test_kimi_k25_mrv1_mrv2_parity.py mrv2`` (and the equivalent for
-``mrv1``) to store raw responses under ``KIMI_K25_PARITY_DIR``; the pytest cases
-then compare the two snapshots.
+They differ only in ``VLLM_USE_V2_MODEL_RUNNER``.  While each server is up,
+run ``python test_kimi_k25_mrv1_mrv2_parity.py mrv1`` (resp. ``mrv2``) to store
+raw responses under ``KIMI_K25_PARITY_DIR``; the pytest cases then compare the
+two snapshots.  **This file does not start a server and does not collect data**;
+the complete weight fingerprint, download / serve commands and the manual
+collection procedure are in ``REPRODUCE-kimi-k25-mrv.md`` next to this file.
+A missing snapshot is a hard ``pytest.fail``, never a skip, so an unpopulated
+CI job cannot pass as "all green but nothing tested".
 
 Accuracy gate: greedy token strings must match exactly and the logprob of the
 selected token must stay within ``LOGPROB_ABS_TOL``.  Non-greedy sampling with a
@@ -17,6 +21,7 @@ upstream Model Runner V2 parity discussion).  This mirrors the repository's
 existing accuracy rules instead of inventing a new tolerance.
 
 Environment:
+  KIMI_MODEL            model id recorded in snapshots / e2e_model marker
   KIMI_K25_BASE_URL     OpenAI-compatible base URL (default http://127.0.0.1:8000/v1)
   KIMI_K25_PARITY_DIR   directory holding mrv1.json / mrv2.json (default /tmp/kimi_k25_parity)
 """
@@ -30,7 +35,7 @@ from typing import Any
 import pytest
 import requests
 
-MODEL = "Eco-Tech/Kimi-K2.5-W4A8"
+MODEL = os.getenv("KIMI_MODEL", "Eco-Tech/Kimi-K2.5-W4A8")
 SERVED_MODEL_NAME = "kimi"
 SEED = 1234
 MAX_TOKENS = 128
@@ -53,7 +58,18 @@ PROMPTS: dict[str, str] = {
     "boundary": "",
 }
 
-pytestmark = pytest.mark.e2e_model(MODEL)
+pytestmark = [
+    pytest.mark.e2e_model(MODEL),
+    pytest.mark.e2e_coverage(
+        arch="moe",
+        feature="logprobs,long_sequence,mixed_lengths",
+        parallel="TP,DP,EP",
+        deploy="pd_mix",
+        hardware="A3",
+        quantization="W4A8",
+        graph_mode="full_decode_only",
+    ),
+]
 
 
 def _base_url() -> str:
@@ -67,7 +83,11 @@ def _parity_dir() -> Path:
 def _snapshot(runner: str) -> dict[str, Any]:
     path = _parity_dir() / f"{runner}.json"
     if not path.exists():
-        pytest.skip(f"missing parity snapshot {path}; collect it first with `python {__file__} {runner}`")
+        pytest.fail(
+            f"missing parity snapshot {path}; collect it first with "
+            f"`python {__file__} {runner}` while the {runner} server is up. "
+            "See REPRODUCE-kimi-k25-mrv.md §6 for the full procedure."
+        )
     return json.loads(path.read_text(encoding="utf-8"))
 
 
