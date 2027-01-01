@@ -16,6 +16,8 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.utils import vllm_version_is
+
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
 from .expert_weight_transfer import TorchExpertTransfer
@@ -640,6 +642,9 @@ class ExpertOffloadManager:
             and all(0 < desc.num_tokens * binding.top_k <= binding.num_slots for binding in self.bindings.values())
         )
 
+    def _supported_graph_descriptors(self, descriptors) -> Iterator[BatchExecutionDescriptor]:
+        return filter(self._supports_graph_descriptor, descriptors())
+
     def prepare_graph_capture(self, graph_manager, needs_capture) -> None:
         if self.dspark_expert_pool is not None:
             dispatch_fn = graph_manager.dispatch
@@ -648,21 +653,26 @@ class ExpertOffloadManager:
             if not isinstance(dispatch_fn, partial) or dispatch_fn.func != self.dispatch_graph:
                 graph_manager.dispatch = partial(self.dispatch_graph, dispatch_fn)
         # Capture and dispatch must use the same padded descriptor capacity.
-        graph_manager._capture_descs = {
-            mode: [desc for desc in descs if self._supports_graph_descriptor(desc)]
-            for mode, descs in graph_manager._capture_descs.items()
-        }
-        graph_manager._candidates = {
-            key: [desc for desc in descs if self._supports_graph_descriptor(desc)]
-            for key, descs in graph_manager._candidates.items()
-        }
-        # Main also dispatches uniform decode through a request-indexed table.
-        # Capacity excludes a suffix; keep the surviving indices unchanged.
-        if hasattr(graph_manager, "_decode_descs"):
+        if vllm_version_is("0.36.0"):
+            graph_manager._capture_descs = {
+                mode: [desc for desc in descs if self._supports_graph_descriptor(desc)]
+                for mode, descs in graph_manager._capture_descs.items()
+            }
+            graph_manager._candidates = {
+                key: [desc for desc in descs if self._supports_graph_descriptor(desc)]
+                for key, descs in graph_manager._candidates.items()
+            }
+            # Capacity excludes a suffix of the request-indexed decode table.
             graph_manager._decode_descs = {
                 key: list(takewhile(self._supports_graph_descriptor, descs))
                 for key, descs in graph_manager._decode_descs.items()
             }
+        else:
+            # vLLM #78041 builds both capture and dispatch from the final sizes.
+            # Filter their common source without freezing the plan during init.
+            descriptors = graph_manager._capture_descriptors
+            if not isinstance(descriptors, partial) or descriptors.func != self._supported_graph_descriptors:
+                graph_manager._capture_descriptors = partial(self._supported_graph_descriptors, descriptors)
         if needs_capture():
             self.device = graph_manager.device
             self.graph_load_stream = torch.npu.Stream(device=graph_manager.device)

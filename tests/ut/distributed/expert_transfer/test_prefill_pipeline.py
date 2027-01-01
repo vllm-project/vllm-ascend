@@ -179,7 +179,13 @@ def test_prompt_tail_full_replay_drains_and_fences_before_pool_miss(monkeypatch)
         return desc
 
     graph = SimpleNamespace(
-        device=bindings[0].device, _capture_descs={}, _candidates={}, capture=lambda: None, run_fullgraph=replay
+        device=bindings[0].device,
+        _capture_descriptors=lambda: iter(()),
+        _capture_descs={},
+        _candidates={},
+        _decode_descs={},
+        capture=lambda: None,
+        run_fullgraph=replay,
     )
     manager.prepare_graph_capture(graph, lambda: True)
     assert graph.run_fullgraph("prompt-tail") == "prompt-tail"
