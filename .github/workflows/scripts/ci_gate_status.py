@@ -640,9 +640,10 @@ GATE_CHECK_EXTERNAL_ID = "vllm-ascend-ci-gate"
 def find_gate_check_runs(repo: str, sha: str, token: str) -> list[dict]:
     """Return legacy Checks-API ci-gate check runs on ``sha`` (newest first).
 
-    Only used to keep ownership of PRs evaluated before the switch to commit
+    Used to keep ownership of PRs evaluated before the switch to commit
     statuses (for example `/ci skip revoke` when the commit has no suite
-    statuses). New evaluations never create check runs.
+    statuses) and to drain their non-terminal runs in ``write_status``.
+    New evaluations never create check runs.
     """
     data = (
         gh_request(
@@ -678,6 +679,11 @@ def write_status(
     posting the status with the same token always satisfies the required
     ``ci-gate`` context (GitHub docs: "Check runs created with GITHUB_TOKEN
     stay 'Expected'").
+
+    Then drains the legacy Checks-API ``ci-gate`` check runs the pre-switch
+    flow left queued or in progress: a non-terminal check run with the
+    required context keeps the merge box pending next to the commit status,
+    and the old flow (the only creator of those runs) is gone.
     """
     state = verdict.state if verdict.state in ("pending", "success", "failure") else "failure"
     payload = {
@@ -692,6 +698,36 @@ def write_status(
         payload,
         method="POST",
     )
+    legacy = [cr for cr in find_gate_check_runs(repo, sha, token) if cr.get("status") in ("queued", "in_progress")]
+    if not legacy:
+        return
+    output = {
+        "title": status_description(verdict.description),
+        "summary": verdict.description[:65000],
+    }
+    if state == "pending":
+        # The gate is still running; keep the legacy runs non-terminal,
+        # exactly like the old flow's pending path.
+        run_payload: dict = {"status": "queued", "details_url": target_url, "output": output}
+    else:
+        conclusion = "success" if state == "success" else "failure"
+        run_payload = {
+            "status": "completed",
+            "conclusion": conclusion,
+            "details_url": target_url,
+            "output": output,
+        }
+    for cr in legacy:
+        try:
+            gh_request(
+                f"{API_ROOT}/repos/{repo}/check-runs/{cr['id']}",
+                token,
+                run_payload,
+                method="PATCH",
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (403, 404, 422):
+                raise
 
 
 def render_approval_status(failures: list[str]) -> list[str]:

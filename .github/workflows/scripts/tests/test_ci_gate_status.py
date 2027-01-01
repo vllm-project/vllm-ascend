@@ -995,7 +995,7 @@ class TestWriteStatusCommitStatus:
         ("state", "expected"),
         [("success", "success"), ("failure", "failure"), ("pending", "pending")],
     )
-    def test_posts_commit_status_and_never_touches_check_runs(self, monkeypatch, state, expected):
+    def test_posts_commit_status_and_looks_up_legacy_check_runs(self, monkeypatch, state, expected):
         calls: list[tuple[str, str, str, dict | None]] = []
 
         def fake_gh(url, token, body=None, method="GET"):
@@ -1004,19 +1004,86 @@ class TestWriteStatusCommitStatus:
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict(state, "verdict text"), "https://example/run/1", "status-tok")
-        assert calls == [
-            (
-                "POST",
-                "https://api.github.com/repos/o/r/statuses/abc",
-                "status-tok",
-                {
-                    "state": expected,
-                    "context": "ci-gate",
-                    "description": "verdict text",
-                    "target_url": "https://example/run/1",
-                },
-            )
+        assert calls[0] == (
+            "POST",
+            "https://api.github.com/repos/o/r/statuses/abc",
+            "status-tok",
+            {
+                "state": expected,
+                "context": "ci-gate",
+                "description": "verdict text",
+                "target_url": "https://example/run/1",
+            },
+        )
+        # No legacy check runs on the commit: only the status lookup follows.
+        assert [method for method, _, _, _ in calls] == ["POST", "GET"]
+        assert calls[1][1].endswith("/repos/o/r/commits/abc/check-runs?check_name=ci-gate&per_page=100")
+
+    def test_completes_legacy_non_terminal_check_runs_with_the_verdict(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 501,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "in_progress",
+                        },
+                        {
+                            "id": 502,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "queued",
+                        },
+                        {
+                            "id": 503,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "completed",
+                        },
+                    ]
+                }
+            return {"id": 501}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/2", "chk-tok")
+        # Newest first (502 before 501); the completed run is left alone.
+        assert [url for method, url, _ in calls if method == "PATCH"] == [
+            "https://api.github.com/repos/o/r/check-runs/502",
+            "https://api.github.com/repos/o/r/check-runs/501",
         ]
+        assert all(body["conclusion"] == "failure" for method, _, body in calls if method == "PATCH")
+
+    def test_pending_verdict_keeps_legacy_check_runs_queued(self, monkeypatch):
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url, body))
+            if "/check-runs?" in url:
+                return {
+                    "check_runs": [
+                        {
+                            "id": 601,
+                            "name": "ci-gate",
+                            "app": {"slug": "github-actions"},
+                            "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                            "status": "in_progress",
+                        }
+                    ]
+                }
+            return {"id": 601}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("pending", "running"), "https://example/run/3", "chk-tok")
+        patches = [body for method, _, body in calls if method == "PATCH"]
+        assert patches and all(body["status"] == "queued" for body in patches)
 
     def test_description_is_capped_to_the_status_limit(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
@@ -1028,7 +1095,7 @@ class TestWriteStatusCommitStatus:
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         long_reason = "x" * 200
         cgs.write_status("o/r", "abc", self._verdict("failure", long_reason), "https://example/run/5", "chk-tok")
-        body = calls[-1][2]
+        body = calls[0][2]
         assert body is not None
         assert body["description"] == cgs.status_description(long_reason)
         assert len(body["description"]) <= cgs.STATUS_DESCRIPTION_LIMIT
@@ -1042,8 +1109,8 @@ class TestWriteStatusCommitStatus:
 
         monkeypatch.setattr(cgs, "gh_request", fake_gh)
         cgs.write_status("o/r", "abc", self._verdict("unexpected"), "https://example/run/6", "chk-tok")
-        assert bodies[-1] is not None
-        assert bodies[-1]["state"] == "failure"
+        assert bodies[0] is not None
+        assert bodies[0]["state"] == "failure"
 
     def test_skip_revoke_detects_existing_check_run_ownership(self, monkeypatch):
         monkeypatch.setattr(
