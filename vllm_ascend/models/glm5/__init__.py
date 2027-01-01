@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5 attention adapters. Only eligible GLM-5.3 checkpoints opt in."""
 
+import os
+
 import torch
+
+
+def env_enabled(name: str) -> bool:
+    value = os.getenv(name, "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def tensor_signature(t: torch.Tensor) -> tuple:

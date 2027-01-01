@@ -40,6 +40,9 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legac
     )
     impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
+    # The stub skips __init__, so set the fused-path attributes by hand.
+    impl._fused_enabled = False
+    impl._fused_plan = None
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = True
     impl.index_group_index = 0

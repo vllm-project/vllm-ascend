@@ -50,6 +50,8 @@ def make_configs():
         enable_fused_mc2=0,
         multistream_overlap_shared_expert=False,
         rl_config=SimpleNamespace(enabled=False),
+        # The stub has fields only; derive_and_validate() also calls this method on it.
+        _configure_hisparse=lambda _vc: None,
     )
     return vc, ac
 

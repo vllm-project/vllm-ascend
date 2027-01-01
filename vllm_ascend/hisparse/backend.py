@@ -13,6 +13,7 @@ import torch
 from vllm.logger import logger
 from vllm.v1.hisparse.backend import HiSparseBackend
 
+from vllm_ascend.hisparse.fused_ops import fused_decode_enabled, fused_ops_enabled, resolve_fused_decode
 from vllm_ascend.utils import get_aux_stream
 
 if TYPE_CHECKING:
@@ -135,6 +136,9 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     leaders = []
+    # Resolve for the complete target and draft before allocating either
+    # workspace. An incompatible layer keeps all groups on the resolver.
+    fused = vllm_config is not None and resolve_fused_decode(vllm_config, forward_context) is None
     hisparse_layers = [
         layer for layer in forward_context.values() if getattr(layer, "hisparse_cache", None) is not None
     ]
@@ -150,6 +154,13 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
         cache = layer.hisparse_cache
         runtime = cache.runtime
         group = runtime.index_group
+        if fused:
+            from vllm_ascend.hisparse.fused_ops import create_fused_ops
+
+            if getattr(group, "_ascend_profiled_fused", None) is None:
+                group._ascend_profiled_fused = create_fused_ops(runtime=group.leader, leader_ops=None)
+            runtime._ascend_profiled_cache_ops = None, _allocate_attention_lengths(runtime)
+            continue
         if runtime is group.leader:
             # Restore the producer and discard the previous bank before re-profiling.
             producer = getattr(group, "_ascend_urma_producer_stream", None)
@@ -250,7 +261,8 @@ class AscendHiSparseBackend(HiSparseBackend):
                 raise RuntimeError("Ascend HiSparse requires the compiled Ascend DMA extension.") from error
             if not hasattr(torch.ops._C_ascend, "swap_blocks_batch"):
                 raise RuntimeError("Ascend HiSparse requires the Ascend swap_blocks_batch operator.")
-        _load_resolver()
+        if not fused_ops_enabled():
+            _load_resolver()
 
     def pin_tensor(self, tensor: torch.Tensor) -> None:
         from vllm_ascend.hisparse.host_pool import MappedHostTensor
@@ -267,8 +279,12 @@ class AscendHiSparseBackend(HiSparseBackend):
 
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
+        leader_ops = None
+        fused = fused_decode_enabled()
         if runtime is group.leader:
-            workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
+            workspace = None
+            if not fused:
+                workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
         else:
             leader_ops = group.leader.cache_ops
             if not isinstance(leader_ops, HiSparseNPUOps):
@@ -326,7 +342,19 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_lengths=attention_lengths,
             logical_attention_capacity=logical_attention_capacity,
         )
-        if is_c8:
+        if fused:
+            from vllm_ascend.hisparse.fused_ops import create_fused_ops
+
+            if not is_c8:
+                raise ValueError("HiSparse QLIH requires C8 cache storage")
+            # Upstream can initialize the KV caches again and unbind the first
+            # ones. The group state outlives them; the model runner binds the
+            # fused decode again at the end of its initialize_kv_cache.
+            state = getattr(group, "_ascend_profiled_fused", None)
+            if state is not None and runtime is group.leader:
+                state.on_rebind()
+            ops.fused = state or create_fused_ops(runtime=runtime, leader_ops=leader_ops)
+        elif is_c8:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

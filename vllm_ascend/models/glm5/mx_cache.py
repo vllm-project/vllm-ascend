@@ -1,24 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3 shared P/D indexer cache. Keep physical pages in MXFP8 end to end."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from importlib import import_module
 from inspect import Parameter, signature
 
 import torch
 from vllm.logger import logger
 
+from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 
 FP8 = torch.float8_e4m3fn
 MX = torch.float8_e8m0fnu
+_CANN_QLI = QLIMetadataConfig(32, 128, quant_mode=3, topk=2048)
+_KERNEL = "catlass_dsl/attention/quant_lightning_indexer/Ascend950"
 
 
-def supports_max_kv_len() -> bool:
-    """Older FlashInfer builds only support dispatch by physical table width."""
-    from flashinfer import quant_lightning_indexer
-
+def load_qli(*, graph: bool):
+    """Choose the kernel before any layer writes its cache or enters capture."""
     try:
-        param = signature(quant_lightning_indexer).parameters.get("max_kv_len")
+        from flashinfer import quant_lightning_indexer
+        from flashinfer.config import jit_disabled
+
+        if jit_disabled() or not callable(quant_lightning_indexer):
+            return None
+        import_module("catlass.tla")
+        if graph:
+            from flashinfer.npu import GraphCapability, graph_requirements
+
+            capability, updates = graph_requirements(_KERNEL)
+            if capability != GraphCapability.CAPTURE_SAFE or updates:
+                return None
+    except (ImportError, AttributeError, OSError, KeyError, ValueError, RuntimeError) as exc:
+        logger.warning_once("GLM-5.3 FlashInfer QLI unavailable, using CANN MXFP8 QLI (%s).", exc)
+        return None
+    return quant_lightning_indexer
+
+
+def supports_max_kv_len(qli) -> bool:
+    """Older FlashInfer builds only support dispatch by physical table width."""
+    try:
+        param = signature(qli).parameters.get("max_kv_len")
     except (TypeError, ValueError):
         return False
     return param is not None and param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
@@ -95,6 +119,8 @@ class MXPlan:
     boundaries: tuple[int, ...] | None = None
     max_kv_len: int | None = None
     pcp_prefill: bool = False
+    qli: Callable | None = None
+    cann_metadata: torch.Tensor | None = None
 
     def __call__(self, query, weights, indexer, metadata, scale):
         """Use the native indexer's topk_selector contract for either projection path."""
@@ -111,6 +137,8 @@ class MXPlans:
         self.decode = not vc.model_config.enforce_eager or bool(
             getattr(getattr(vc, "kv_transfer_config", None), "is_kv_consumer", False)
         )
+        self.qli = load_qli(graph=not vc.model_config.enforce_eager)
+        self.cann_buffers = QLIMetadataBuffers(_CANN_QLI, max_reqs)
 
     def build(self, key, common, metadata, *, pcp_prefill=False, short_kv=False):
         cu, used, table = metadata.query_start_loc, metadata.actual_seq_lengths_key, metadata.block_table
@@ -121,14 +149,17 @@ class MXPlans:
             or used.shape != (b,)
             or table.ndim != 2
             or table.shape[0] != b
-            or not 1 <= table.shape[1] <= 32768
+            or table.shape[1] < 1
         ):
             raise RuntimeError("Bad MX indexer metadata geometry")
+        # CANN consumes the same MX pages. Produce its mode-3 metadata once
+        # per group and step, including when a graph exceeds the FI limits.
+        use_cann = (
+            self.qli is None or table.shape[1] > 32768 or (self.decode and (b > 256 or common.num_input_tokens > 4096))
+        )
         # Decode always captures the full table width. A host-derived short
         # bound must never be frozen into a graph that replays longer contexts.
         if self.decode:
-            if b > 256 or common.num_input_tokens > 4096:
-                raise RuntimeError("MX decode graph exceeds FI limits")
             if key not in self.buffers:
                 opts = dict(device=table.device, dtype=torch.int32)
                 self.buffers[key] = (
@@ -146,7 +177,23 @@ class MXPlans:
                 q[b + 1 :].copy_(cu[-1:].expand(self.max_reqs - b))
                 k[b:].zero_()
                 pages[b:].zero_()
-            return MXPlan(q[: b + 1], k[:b], pages[:b], common.num_input_tokens)
+            cu, used, table = q[: b + 1], k[:b], pages[:b]
+            if not use_cann:
+                return MXPlan(cu, used, table, common.num_input_tokens, qli=self.qli)
+
+        if use_cann:
+            from cann_ops_transformer import ops
+
+            inputs = self.cann_buffers.build(key, cu, used, ops.quant_lightning_indexer_metadata)
+            return MXPlan(
+                inputs.query_start_loc,
+                inputs.seq_lens,
+                table.int().contiguous(),
+                common.num_input_tokens if self.decode else metadata.num_actual_tokens,
+                pcp_prefill=pcp_prefill,
+                qli=ops.quant_lightning_indexer,
+                cann_metadata=inputs.metadata,
+            )
 
         live = metadata.num_actual_tokens
         host = common.query_start_loc_cpu
@@ -171,22 +218,36 @@ class MXPlans:
             cuts,
             max_kv_len=bound,
             pcp_prefill=pcp_prefill,
+            qli=self.qli,
         )
 
 
 def select_mx(plan: MXPlan, query, sq, weights, cache):
-    from flashinfer import quant_lightning_indexer
-
     key, sk = cache
     rows = query.shape[0]
+    if plan.qli is None:
+        raise RuntimeError("MX selection requires a prepared QLI operator")
     if not 0 < plan.live <= rows:
         raise RuntimeError(f"Invalid MX indexer live token count {plan.live} for {rows} query rows")
+    if (
+        query.dtype != FP8
+        or query.shape != (rows, 32, 128)
+        or sq is None
+        or sq.dtype != MX
+        or sq.shape != (rows, 32, 2, 2)
+        or key.dtype != FP8
+        or key.shape[1:] != (128, 1, 128)
+        or sk.dtype != MX
+        or sk.shape != (*key.shape[:-1], 4)
+        or weights.shape != (rows, 32)
+    ):
+        raise ValueError("GLM-5.3 QLI requires E4M3 Q/K, four E8M0 scale bytes and 128-token pages")
 
     # The worker owns a flat four-byte scale component. Only the kernel needs pairs.
     sk = sk.unflatten(-1, (2, 2))
 
     def run(start, end, cu, used, table):
-        indices, _ = quant_lightning_indexer(
+        indices, _ = plan.qli(
             query[start:end].contiguous(),
             key,
             weights[start:end].float().contiguous(),
@@ -196,15 +257,40 @@ def select_mx(plan: MXPlan, query, sq, weights, cache):
             used,
             table,
             topk=2048,
+            backend="catlass_dsl",
             **({"max_kv_len": plan.max_kv_len} if plan.max_kv_len is not None else {}),
         )
         return indices
 
     if plan.boundaries is None:
-        indices = run(0, plan.live, plan.cu, plan.used, plan.table)
-        logger.info_once(
-            "GLM53 FI QLI hit: direct physical MXFP8 pages, bounded KV=%s", plan.max_kv_len is not None, scope="process"
-        )
+        if plan.cann_metadata is None:
+            indices = run(0, plan.live, plan.cu, plan.used, plan.table)
+            logger.info_once(
+                "GLM53 FI QLI hit: direct physical MXFP8 pages, bounded KV=%s",
+                plan.max_kv_len is not None,
+                scope="process",
+            )
+        else:
+            indices, _ = plan.qli(
+                query[: plan.live].contiguous(),
+                key,
+                weights[: plan.live].float().contiguous(),
+                sq[: plan.live].contiguous(),
+                sk,
+                topk=_CANN_QLI.topk,
+                quant_mode=_CANN_QLI.quant_mode,
+                cu_seqlens_q=plan.cu,
+                seqused_k=plan.used,
+                block_table=plan.table,
+                metadata=plan.cann_metadata,
+                max_seqlen_q=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+                return_value=0,
+            )
+            logger.info_once("GLM-5.3 CANN MXFP8 QLI (quant_mode=3).")
         if plan.live == rows:
             return indices
         out = indices.new_full((rows, 1, 2048), -1)

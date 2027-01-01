@@ -453,7 +453,7 @@ def test_private_host_allocator_selects_explicit_memfabric(
     )
     if nested:
         transfer = NS(kv_connector="MultiConnector", kv_connector_extra_config={"connectors": [vars(transfer)]})
-    vllm_config = NS(kv_transfer_config=transfer)
+    vllm_config = NS(kv_transfer_config=transfer, attention_config=NS(hisparse_config=None))
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: vllm_config if active_config else None)
     monkeypatch.setattr(ascend_config, "_INIT_VLLM_CONFIG", None if active_config else vllm_config)
     monkeypatch.setattr(core_backend, "get_hisparse_backend", AscendHiSparseBackend)
@@ -1036,6 +1036,7 @@ def prefill_mask_builder(monkeypatch):
     builder.device = torch.device("cpu")
     builder._row_capacity = 16
     builder._request_row_buffers = {}
+    builder._fused_decode = False
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
     monkeypatch.setattr(sfa_hisparse, "build_hisparse_prefill_staging_plan", lambda *args: NS())
@@ -1076,6 +1077,8 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     observed = []
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.ascend_hisparse_cache_handle = None
+    impl._fused_plan = None
+    impl._fused_enabled = False
     impl.index_group_index = 0
     impl.index_group = NS(set_logical_topk_ready=lambda index: None, physical_kv_cache=lambda index: None)
     impl.enable_sparse_sfa_c8 = False
@@ -1375,6 +1378,9 @@ def test_c8_overlap_refreshes_shared_route_on_every_leader_forward(prefill_mask_
         cache._forwards[None] = replace(cache.forward, prefetch_decode_group=True)
     handle = sfa_hisparse.AscendHiSparseCacheHandle(cache)
     impl.ascend_hisparse_cache_handle = handle
+    impl._fused_plan = None
+    impl._fused_checked = True
+    impl._fused_enabled = False
     impl.hisparse_cache = cache
     impl.index_group = NS(prepare_for_batch=lambda *args: None)
     monkeypatch.setattr(sfa_hisparse, "prepare_pcp_query_states", lambda *args: None)

@@ -15,11 +15,11 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
     AscendSFAMetadataBuilder,
-    _write_paged_cache,
 )
 from vllm_ascend.attention.utils import PreprocessType
+from vllm_ascend.attention.utils import write_paged_cache as _write_paged_cache
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm5 import mla_prolog
+from vllm_ascend.models.glm5 import env_enabled, mla_prolog
 from vllm_ascend.models.glm5.indexer import Glm53MXIndexerBackend, PCPOverlap, pcp_overlap
 from vllm_ascend.models.glm5.qsfa import FlashInferQSFA, get_qsfa_kernel, supports_qsfa
 from vllm_ascend.ops.triton.pcp_kv_cache import copy_pcp_kv_cache
@@ -79,7 +79,10 @@ class Glm53MLAPrologMixin(AscendSFAImpl):
         super().process_weights_after_loading(act_dtype)
 
     def _process_weights_for_fused_prolog_v3(self) -> None:
-        if self._quant_type is not AscendW8A8MXFP8DynamicLinearMethod:
+        # Decode and MTP keep native MLAPO unless explicitly opted in.
+        if self._quant_type is not AscendW8A8MXFP8DynamicLinearMethod or (
+            self.is_kv_consumer and not env_enabled("GLM53_FI_D_MLA")
+        ):
             return super()._process_weights_for_fused_prolog_v3()
 
         # Native setup disposes source projections on the KV consumer. Retain

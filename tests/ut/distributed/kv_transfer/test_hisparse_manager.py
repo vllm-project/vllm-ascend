@@ -154,6 +154,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
     from vllm_ascend.hisparse.host_pool import AscendHiSparseOffloadManager
     from vllm_ascend.platform import NPUPlatform
 
+    monkeypatch.delenv("GLM53_FI_FUSED_D", raising=False)
     use_private_memfabric = connector in ("ascendstore_memfabric", "standalone_memfabric") and not shared
     pd_memfabric = connector in ("pd_memfabric", "pd_init_error")
     if connector in ("standalone", "standalone_memfabric"):

@@ -16,7 +16,7 @@ from vllm_ascend.attention.indexer import (
     AscendSFAIndexerMetadataBuilder,
 )
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
-from vllm_ascend.models.glm5 import mx_cache, qli_prolog
+from vllm_ascend.models.glm5 import env_enabled, mx_cache, qli_prolog
 
 
 class Glm53IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
@@ -24,13 +24,18 @@ class Glm53IndexerMetadataBuilder(AscendSFAIndexerMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if self.kernel_block_size != 128 or kv_cache_spec.scale_dtype != mx_cache.MX or kv_cache_spec.scale_dim != 4:
+        if (
+            self.kernel_block_size != 128
+            or kv_cache_spec.dtype != mx_cache.FP8
+            or kv_cache_spec.scale_dtype != mx_cache.MX
+            or kv_cache_spec.scale_dim != 4
+        ):
             raise ValueError("Incompatible MX indexer cache metadata")
         # Never pass grouped MX scales to the native per-token C8 selector.
         self._qli_metadata_buffers = None
         self.mx_plans = mx_cache.MXPlans(vllm_config, self._max_num_reqs)
         self.eager_pcp = not self.mx_plans.decode and vllm_config.parallel_config.prefill_context_parallel_size == 8
-        self.short_kv = self.eager_pcp and mx_cache.supports_max_kv_len()
+        self.short_kv = self.eager_pcp and mx_cache.supports_max_kv_len(self.mx_plans.qli)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False, **kwargs):
         # A rank can have only prefill rows while a peer owns the decode rows.
@@ -97,7 +102,7 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
 
     def process_weights_after_loading(self):
         super().process_weights_after_loading()
-        self.prolog = qli_prolog.prepare(self)
+        self.prolog = qli_prolog.prepare(self) if env_enabled("GLM53_FI_QLI_PROLOG") else None
 
     def can_overlap_pcp(self, metadata, rows: int) -> bool:
         plan = metadata.topk_selector
@@ -114,7 +119,7 @@ class Glm53MXIndexerBackend(AscendSFAIndexerBackend):
         selector = indexer_metadata.topk_selector
         has_plan = isinstance(selector, mx_cache.MXPlan)
         if compute_topk and indexer_metadata.num_actual_tokens and not has_plan:
-            raise RuntimeError("MX indexer selection requires the matching FlashInfer plan")
+            raise RuntimeError("MX indexer selection requires a matching MX plan")
         projected = None
         if self.prolog is not None and compute_topk:
             projected = self.prolog.run(self, hidden_states, q_c, k_hidden_states, indexer_metadata)

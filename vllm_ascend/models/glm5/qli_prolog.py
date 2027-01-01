@@ -61,7 +61,12 @@ def _weight_versions(layer):
 
 def prepare(layer):
     """Validate the source layout before converting it to the FlashInfer ABI."""
-    from flashinfer.glm_v5 import qli_prolog
+    try:
+        from flashinfer.glm_v5 import qli_prolog
+    except (ImportError, AttributeError, OSError):
+        return _fallback("FlashInfer QLIProlog unavailable, using native projections")
+    if not callable(qli_prolog):
+        return _fallback("FlashInfer QLIProlog is not callable")
 
     wk, wq, ln = layer.wk_weights_proj, layer.wq_b, layer.k_norm
     scale = getattr(wq, "weight_scale", None)
@@ -78,7 +83,7 @@ def prepare(layer):
         or scale.shape != (32, 4096, 2)
         or scale.dtype not in (torch.float8_e8m0fnu, torch.uint8)
     ):
-        raise ValueError("GLM-5.3 QLIProlog requires bias-free projections, LayerNorm bias and MXFP8 Q weights")
+        return _fallback("unsupported GLM-5.3 projection or LayerNorm weights")
 
     wk_weight = _nd(wk.weight.detach())
     if wk_weight.shape == (160, 6144):

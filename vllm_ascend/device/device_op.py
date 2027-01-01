@@ -1604,16 +1604,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     @staticmethod
     @lru_cache(maxsize=1)
     def _check_flashinfer_indexer() -> None:
-        # Both endpoints must implement the same scale format. Do not silently
-        # choose native C8 on a worker with an incomplete FlashInfer install.
-        try:
-            from catlass import tla  # noqa: F401
-            from flashinfer import config, quant_lightning_indexer
-            from flashinfer.glm_v5 import qli_prolog
-        except (ImportError, OSError, AttributeError) as exc:
-            raise RuntimeError("The MX indexer requires FlashInfer Ascend and CATLASS DSL") from exc
-        if not HAS_TRITON or config.jit_disabled() or not callable(quant_lightning_indexer) or not callable(qli_prolog):
-            raise RuntimeError("The MX indexer requires Triton, FlashInfer QLI and QLIProlog with JIT enabled")
+        # MXPlan chooses FlashInfer QLI or CANN mode 3 before capture.
+        # Both use four E8M0 scales. Projection fusion is optional.
+        if not HAS_TRITON:
+            raise RuntimeError("GLM-5.3 MX indexer requires Triton for strided MX page writes")
 
     @staticmethod
     def get_indexer_metadata_config(cache_spec, hf_config) -> "QLIMetadataConfig | None":

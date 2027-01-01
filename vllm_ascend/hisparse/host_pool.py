@@ -13,17 +13,22 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
 from vllm.triton_utils import triton
+
+from vllm_ascend.cpu_binding import DeviceInfo
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
@@ -464,6 +469,52 @@ class AscendHiSparseOffloadManager:
         return manager
 
 
+def _local_pool_cpus(nodes: tuple[int, ...] = ()) -> tuple[int, list[int]]:
+    device = torch.npu.current_device()
+    if nodes:
+        from vllm.platforms import current_platform
+
+        die = current_platform.visible_device_id_to_physical_device_id(device)
+        if not 0 <= die < len(nodes):
+            raise ValueError(f"hisparse_host_numa_nodes has no entry for physical die {die}")
+        node = nodes[die]
+        cpus = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip()
+        logger.info("[hisparse] Host pool placement for physical die %d requests NUMA node %d", die, node)
+        return die, DeviceInfo.expand_cpu_list(cpus)
+
+    # Import only in a live worker. The worker itself imports the HiSparse backend.
+    from vllm_ascend.worker.worker import resolve_card_id_for_health
+
+    card, reason = resolve_card_id_for_health(device)
+    if card is None:
+        raise RuntimeError(f"cannot map visible NPU {device} to a card ({reason})")
+    return card, DeviceInfo.parse_topo_affinity(timeout=10).get(card, [])
+
+
+@contextmanager
+def _local_host_allocation(nodes: tuple[int, ...] = ()) -> Iterator[None]:
+    """Place pinned pages at allocation time, before worker CPU binding and graph capture."""
+    try:
+        card, local = _local_pool_cpus(nodes)
+        original = os.sched_getaffinity(0)
+        allowed = original.intersection(local)
+        if not allowed:
+            raise RuntimeError(f"no permitted local CPUs for NPU {card}")
+        if allowed != original:
+            os.sched_setaffinity(0, allowed)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.warning("[hisparse] Using existing CPU affinity for Host pool allocation (%s)", exc)
+        yield
+        return
+
+    try:
+        logger.info("[hisparse] Allocating private Host pool on %d local CPUs for NPU %d", len(allowed), card)
+        yield
+    finally:
+        if allowed != original:
+            os.sched_setaffinity(0, original)
+
+
 def install() -> None:
     from vllm.config import get_current_vllm_config_or_none
     from vllm.v1.hisparse import runtime
@@ -478,11 +529,22 @@ def install() -> None:
 
     @wraps(original_pinned)
     def allocate_pinned(size):
+        from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
         backend = get_hisparse_backend()
         if isinstance(backend, AscendHiSparseBackend):
             config = get_current_vllm_config_or_none() or ascend_config._INIT_VLLM_CONFIG
             transfer = config.kv_transfer_config if config is not None else None
-            payload = allocate_mapped_host((size,), torch.int8, memfabric=_uses_memfabric(transfer))
+            memfabric = _uses_memfabric(transfer)
+            extra = getattr(config, "additional_config", None) or {}
+            nodes = extra.get("hisparse_host_numa_nodes", ())
+            local = nodes or (
+                fused_ops_enabled(config)
+                and get_current_hardware_profile().supports(HardwareCapability.CLUSTER_CPU_TOPOLOGY)
+            )
+            bind = local and not memfabric and extra.get("enable_cpu_binding", True)
+            with _local_host_allocation(nodes) if bind else nullcontext():
+                payload = allocate_mapped_host((size,), torch.int8, memfabric=memfabric)
             registration = payload._hisparse_registration
             registered = registration.tensor.view(torch.int8)
             registered._hisparse_registration = registration

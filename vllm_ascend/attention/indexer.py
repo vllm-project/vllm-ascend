@@ -65,6 +65,7 @@ from vllm_ascend.utils import (
     _round_up,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
+    is_mtp_layer,
     is_pd_decode_recompute_scheduler_enabled,
 )
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
@@ -482,6 +483,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     @classmethod
     def supports_fused_cache_store(cls) -> bool:
         return cls is AscendSFAIndexerBackend
+
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        return get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
 
     @property
     def enable_sparse_li_quant(self) -> bool:
@@ -1340,6 +1344,54 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
     @staticmethod
     def get_builder_cls():
         return AscendHiSparseIndexerMetadataBuilder
+
+    def _resolve_cache_quantization(self, vllm_config: VllmConfig) -> tuple[bool, bool]:
+        # The config alone misses a GLM MTP draft under FP8. Its C8 override lives in
+        # _uses_c8_cache, and __init__ reaches that only through this hook.
+        enable_c8, enable_c4 = super()._resolve_cache_quantization(vllm_config)
+        if enable_c8 or enable_c4:
+            return enable_c8, enable_c4
+        from vllm_ascend.hisparse.fused_ops import fused_ops_enabled
+
+        # A GLM-5.3 MX subclass starts from the same FP8 payload, then
+        # replaces the scale spec and both write/selection implementations.
+        use_mx = (
+            getattr(getattr(vllm_config, "kernel_config", None), "sparse_indexer_topk_backend", None) == "flashinfer"
+        )
+        if use_mx:
+            from vllm_ascend.models.glm5 import matches_model
+
+            use_mx = matches_model(vllm_config)
+        return (use_mx or fused_ops_enabled(vllm_config)) and self._uses_c8_cache(vllm_config), False
+
+    def _uses_c8_cache(self, vllm_config: VllmConfig) -> bool:
+        if super()._uses_c8_cache(vllm_config):
+            return True
+
+        speculative_config = vllm_config.speculative_config
+        target_config = getattr(speculative_config, "target_model_config", None) or vllm_config.model_config
+        hf_config = target_config.hf_config
+        if (
+            vllm_config.attention_config.indexer_kv_dtype != "fp8"
+            or hf_config.model_type != "glm_moe_dsa"
+            or getattr(speculative_config, "method", None) != "mtp"
+            or self.head_dim != 128
+            or not is_mtp_layer(hf_config, self.k_cache.prefix)
+            or not get_current_hardware_profile().supports(HardwareCapability.INDEXER_QUANT_CACHE)
+        ):
+            return False
+
+        # A draft checkpoint can omit cache quantization metadata even though
+        # the user selected FP8. Reuse the C8 writer and reader in that case.
+        # A dense draft Indexer would impose its whole-page alignment on the
+        # shared Hot/Resident pool. Honor explicit per-layer cache overrides.
+        cache_quant_key = self.k_cache.prefix.removesuffix(".k_cache") + ".quant_type"
+        description = getattr(vllm_config.quant_config, "quant_description", None)
+        return not isinstance(description, dict) or not any(
+            isinstance(key, str)
+            and (key == cache_quant_key or key.endswith(f".{cache_quant_key}") or cache_quant_key.endswith(f".{key}"))
+            for key in description
+        )
 
     def write_cache(
         self,
