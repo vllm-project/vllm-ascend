@@ -8,7 +8,7 @@ from vllm.config import OffloadConfig, UVAOffloadConfig
 from vllm.model_executor.offloader import UVAOffloader, create_offloader
 from vllm.utils import torch_utils as upstream_torch_utils
 
-import vllm_ascend.patch.platform.patch_weight_offload  # noqa: F401
+import vllm_ascend.patch.platform.patch_weight_offload as patch_weight_offload
 from vllm_ascend.platform import NPUPlatform
 
 
@@ -31,6 +31,45 @@ def test_npu_weight_offload_uses_pinned_cpu_copies(monkeypatch) -> None:
     assert isinstance(offloader, UVAOffloader)
     assert offloader.pin_memory
     assert not offloader.uva_offloading
+
+
+def test_offload_stages_non_persistent_cpu_buffers() -> None:
+    class Module(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+            self.register_buffer("_derived_gamma", torch.zeros(2), persistent=False)
+
+    module = Module()
+    staged = patch_weight_offload._stage_parameter_restorations(module, {}, torch.device("cpu"))
+
+    assert "_derived_gamma" in staged
+    assert torch.equal(staged["_derived_gamma"], module._derived_gamma)
+
+
+def test_offload_restores_recorded_npu_internal_format(monkeypatch) -> None:
+    import torch_npu
+
+    class Module(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+
+    module = Module()
+    tensor = torch.ones(2)
+    monkeypatch.setattr(
+        torch_npu,
+        "npu_format_cast",
+        lambda value, fmt: ("formatted", value, fmt),
+    )
+    assert patch_weight_offload._stage_tensor_with_npu_format(module, "weight", tensor) is tensor
+
+    setattr(module.weight, patch_weight_offload._OFFLOAD_NPU_FORMAT_ATTR, 29)
+    assert patch_weight_offload._stage_tensor_with_npu_format(module, "weight", tensor) == (
+        "formatted",
+        tensor,
+        29,
+    )
 
 
 def test_npu_uva_helper_requires_pinned_memory() -> None:

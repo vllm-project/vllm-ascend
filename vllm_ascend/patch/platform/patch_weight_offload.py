@@ -87,6 +87,30 @@ def _patch_device_loading_context() -> None:
         pass
 
 
+def _stage_parameter_restorations(module, parameters, target_device):
+    restored = None
+    for name, value in parameters.items():
+        if not isinstance(value, torch.Tensor) or value.device.type != "npu":
+            continue
+        staged = _stage_tensor_with_npu_format(module, name, value)
+        if staged is not value:
+            if restored is None:
+                restored = dict(parameters)
+            restored[name] = staged
+    if target_device is not None:
+        # state_dict() omits non-persistent buffers such as derived norm/gate
+        # constants; stage their CPU copies for the forward.
+        for name, buffer in module.named_buffers():
+            if name in parameters or not isinstance(buffer, torch.Tensor):
+                continue
+            if buffer.device.type != "cpu":
+                continue
+            if restored is None:
+                restored = dict(parameters)
+            restored[name] = buffer.to(device=target_device, non_blocking=True)
+    return parameters if restored is None else restored
+
+
 def _patch_explicit_copy_functional_call() -> None:
     if upstream_uva_offloader is None:
         return
@@ -96,31 +120,15 @@ def _patch_explicit_copy_functional_call() -> None:
 
     def _functional_call(module, parameters, *args, **kwargs):
         if parameters:
-            restored = None
-            target_device = None
-            for name, value in parameters.items():
-                if not isinstance(value, torch.Tensor) or value.device.type != "npu":
-                    continue
-                if target_device is None:
-                    target_device = value.device
-                staged = _stage_tensor_with_npu_format(module, name, value)
-                if staged is not value:
-                    if restored is None:
-                        restored = dict(parameters)
-                    restored[name] = staged
-            if target_device is not None:
-                # state_dict() omits non-persistent buffers such as derived
-                # norm/gate constants; stage their CPU copies for the forward.
-                for name, buffer in module.named_buffers():
-                    if name in parameters or not isinstance(buffer, torch.Tensor):
-                        continue
-                    if buffer.device.type != "cpu":
-                        continue
-                    if restored is None:
-                        restored = dict(parameters)
-                    restored[name] = buffer.to(device=target_device, non_blocking=True)
-            if restored is not None:
-                parameters = restored
+            target_device = next(
+                (
+                    value.device
+                    for value in parameters.values()
+                    if isinstance(value, torch.Tensor) and value.device.type == "npu"
+                ),
+                None,
+            )
+            parameters = _stage_parameter_restorations(module, parameters, target_device)
         return original_functional_call(module, parameters, *args, **kwargs)
 
     _functional_call._vllm_ascend_wrapped = True
