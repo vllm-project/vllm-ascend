@@ -272,8 +272,10 @@ def test_draft_graph_manager_binds_speculator_and_update_stream(monkeypatch, mod
     def init_manager(self, mode):
         modes.append(mode)
         manager = SimpleNamespace()
-        self.query_cudagraph_manager = manager
-        self.cudagraph_manager = manager
+        if vllm_version_is("0.36.0"):
+            self.query_cudagraph_manager = manager
+        else:
+            self.cudagraph_manager = manager
 
     monkeypatch.setattr(parent, "init_cudagraph_manager", init_manager)
     speculator.init_cudagraph_manager(CUDAGraphMode.FULL_DECODE_ONLY)

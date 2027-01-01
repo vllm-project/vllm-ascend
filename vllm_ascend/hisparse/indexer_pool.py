@@ -79,7 +79,9 @@ class _PackedPagePool(SharedEventQueueBlockPool):
     def deferred_device_blocks(self, deferred_blocks: Sequence[KVCacheBlock]) -> list[KVCacheBlock]:
         """Return device slabs pinned only by this pool's deferred pages."""
         deferred = Counter(
-            block.block_id for block in deferred_blocks if not block.is_null and block.pool is self._weak_self
+            block.block_id
+            for block in deferred_blocks
+            if not block.is_null and (block.pool() if callable(block.pool) else block.pool) is self
         )
         slabs = []
         seen = set()

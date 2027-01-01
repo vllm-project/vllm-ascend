@@ -16,6 +16,9 @@ from vllm_ascend.utils import vllm_version_is
 _MIN_VOTING_WIDTH = 2
 
 
+# vLLM 0.36.0 emits batch-ordered `num_valid`/`last_valid` outputs, while
+# upstream #74924 replaced them with per-request `num_drafted_per_req`.
+# Drop the 0.36.0 branch once v0.36.0 support is removed.
 if vllm_version_is("0.36.0"):
 
     @triton.jit

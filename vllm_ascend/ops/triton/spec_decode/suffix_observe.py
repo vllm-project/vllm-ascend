@@ -34,6 +34,10 @@ def _len_bucket(match_len):
     )
 
 
+# vLLM 0.36.0 passes the valid draft count via `last_valid_ptr`, paired with
+# the batch-ordered `num_valid` output; upstream #74924 switched to
+# per-request `num_drafted_per_req`. Drop the 0.36.0 branch once v0.36.0
+# support is removed.
 if vllm_version_is("0.36.0"):
 
     @triton.jit
