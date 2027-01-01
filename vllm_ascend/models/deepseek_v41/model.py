@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import typing
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import copy
 from dataclasses import dataclass
 from itertools import islice
@@ -1793,10 +1793,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin, WeightReloadValidator):
                     self._engram_prefetch_stream = (
                         torch.npu.Stream(device=self.device) if self._engram_overlap_enabled else None
                     )
-                    for i in local_layer_ids:
-                        self.layers[i].engram.init_staging(
-                            self._engram_max_tokens, self.device, self._engram_prefetch_stream
-                        )
+                    # Captured HCCL collectives keep staging buffers mapped across sleep.
+                    # TODO: Drop this separate pool when HCCL lets CaMem unmap graph inputs.
+                    with (
+                        torch.npu.memory.use_mem_pool(torch.npu.memory.MemPool())
+                        if vllm_config.model_config.enable_sleep_mode
+                        else nullcontext()
+                    ):
+                        for i in local_layer_ids:
+                            self.layers[i].engram.init_staging(
+                                self._engram_max_tokens, self.device, self._engram_prefetch_stream
+                            )
             self.register_buffer("engram_rotation", engram_rotation, persistent=False)
 
             self.decoder_replay_start = self.end_layer

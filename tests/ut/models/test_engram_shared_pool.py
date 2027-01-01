@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import types
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -534,6 +534,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
     context: dict[str, object] = {}
     vc = types.SimpleNamespace(
         additional_config={},
+        model_config=types.SimpleNamespace(enable_sleep_mode=False),
         load_config=types.SimpleNamespace(load_format="real"),
         quant_config=object(),
         scheduler_config=types.SimpleNamespace(max_num_batched_tokens=64),
@@ -554,6 +555,7 @@ def test_no_pool_model_uses_uva_and_initializes_replay(dp_shared_memory):
 
     ns = dict(
         ExitStack=ExitStack,
+        nullcontext=nullcontext,
         self=model_obj,
         config=config,
         vllm_config=vc,
