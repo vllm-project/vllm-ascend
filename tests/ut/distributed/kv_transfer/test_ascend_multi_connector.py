@@ -147,6 +147,7 @@ def _mock_mooncake_engine(monkeypatch, connector):
     "name",
     [
         "MooncakeConnectorV1",
+        "MooncakeLayerwiseConnector",
         "MooncakeD2RHConnectorV1",
         "MooncakeConnectorV2",
         "MooncakePullConnector",
@@ -170,12 +171,13 @@ def test_mooncake_remaps_only_shared_engine_buffers(monkeypatch, name):
     connector.restore_kv_caches()
     assert engine.mock_calls == [call.unregister_memory(0x1000), call.register_memory(0x1000, 64)]
 
-    # A MemFabric worker must leave another connector's registrations alone.
+    # Schedulers and MemFabric workers must leave other connectors' registrations alone.
     engine.reset_mock()
-    connector.connector_worker.engine = object()
-    connector.unregister_kv_caches()
-    connector.restore_kv_caches()
-    assert engine.mock_calls == []
+    for worker in (SimpleNamespace(engine=object()), None):
+        connector.connector_worker = worker
+        connector.unregister_kv_caches()
+        connector.restore_kv_caches()
+        assert engine.mock_calls == []
 
 
 @pytest.mark.parametrize("store_first", [True, False])

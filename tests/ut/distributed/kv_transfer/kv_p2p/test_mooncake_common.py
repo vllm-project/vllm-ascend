@@ -4,7 +4,8 @@ from dataclasses import dataclass
 
 import msgspec
 
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_v1.common import protocol
+from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_connector as pull
+from vllm_ascend.distributed.kv_transfer.kv_p2p import mooncake_layerwise_connector as layerwise
 
 
 def test_pull_wire_field_order_and_omitted_defaults():
@@ -19,7 +20,7 @@ def test_pull_wire_field_order_and_omitted_defaults():
         "block_lens",
         "block_strides",
     )
-    metadata = protocol.PullAgentMetadata("engine-0", 9090, {}, 128, [[1024]], [[1]], 4, [[1024]], [[16]])
+    metadata = pull.MooncakeAgentMetadata("engine-0", 9090, {}, 128, [[1024]], [[1]], 4, [[1024]], [[16]])
     assert tuple(msgspec.msgpack.decode(msgspec.msgpack.encode(metadata))) == fields
 
     metadata.local_ip = "127.0.0.1"
@@ -37,7 +38,7 @@ def test_layerwise_stride_metadata_decodes_legacy_peers():
 
     legacy = LegacyLayerMetadata([0], [1024], [64], [1])
     wire = msgspec.msgpack.encode({"te_rpc_port": 9090, "layer_metadata": {"layer": legacy}})
-    decoded = msgspec.msgpack.decode(wire, type=protocol.LayerwiseAgentMetadata)
+    decoded = msgspec.msgpack.decode(wire, type=layerwise.MooncakeAgentMetadata)
     assert decoded.layer_metadata["layer"].block_stride == []
 
     decoded.layer_metadata["layer"].block_stride = [128]
