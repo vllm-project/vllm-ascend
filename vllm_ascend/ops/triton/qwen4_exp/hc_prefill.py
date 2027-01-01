@@ -38,8 +38,8 @@ class _Tuning(NamedTuple):
 
 
 def _tuning_for(device: AscendDeviceType) -> _Tuning | None:
-    # On A3 replay regressed at 2048 rows and materializing BF16 was faster.
-    if device == AscendDeviceType.A3:
+    # On A2/A3 replay regressed at 2048 rows and materializing BF16 was faster.
+    if device in (AscendDeviceType.A2, AscendDeviceType.A3):
         return _Tuning(2816, recompute_norm=False)
     if device == AscendDeviceType.A5:
         return _Tuning(3072, recompute_norm=True)

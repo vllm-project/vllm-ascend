@@ -283,7 +283,8 @@ def _mix_inputs(rows):
 
 
 @pytest.mark.parametrize(
-    "device,minimum,recompute", [(AscendDeviceType.A3, 2816, False), (AscendDeviceType.A5, 3072, True)]
+    "device,minimum,recompute",
+    [(AscendDeviceType.A2, 2816, False), (AscendDeviceType.A3, 2816, False), (AscendDeviceType.A5, 3072, True)],
 )
 def test_hc_prefill_supported(monkeypatch, prefill, device, minimum, recompute):
     tuning = hc_prefill._tuning_for(device)
@@ -295,7 +296,7 @@ def test_hc_prefill_supported(monkeypatch, prefill, device, minimum, recompute):
     assert not hc_prefill.supports_mix_rows((1 << 31) // 512 + 1, 256, 512)
 
 
-@pytest.mark.parametrize("device,invariant", [(AscendDeviceType.A2, False), (AscendDeviceType.A5, True)])
+@pytest.mark.parametrize("device,invariant", [(AscendDeviceType._310P, False), (AscendDeviceType.A5, True)])
 def test_hc_prefill_fallback(monkeypatch, prefill, device, invariant):
     monkeypatch.setattr(hc_prefill, "TUNING", hc_prefill._tuning_for(device))
     monkeypatch.setattr(hc.envs, "VLLM_BATCH_INVARIANT", invariant)
