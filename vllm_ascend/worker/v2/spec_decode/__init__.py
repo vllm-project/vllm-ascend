@@ -108,7 +108,8 @@ def validate_replicated_draft(speculative_config: Any) -> None:
     dcp = getattr(speculative_config, "draft_decode_context_parallel_size", 1)
     if dcp is None:
         dcp = 1
-    draft_ep = bool(getattr(speculative_config.draft_parallel_config, "enable_expert_parallel", False))
+    draft_parallel = getattr(speculative_config, "draft_parallel_config", None)
+    draft_ep = bool(getattr(draft_parallel, "enable_expert_parallel", False))
     if dcp != 1 or draft_ep:
         raise ValueError("Replicated drafts need DCP=1 and EP disabled")
 

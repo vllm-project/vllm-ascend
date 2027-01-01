@@ -30,13 +30,15 @@ class AscendStandaloneARSpeculator(StandaloneARSpeculator):
         target_attn_layer_names: set[str],
     ) -> torch.nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
+        draft_vllm_config = getattr(self, "_draft_vllm_config", None)
         if (
             is_replicated_draft(self.speculative_config)
-            and self.vllm_config.parallel_config is not self._draft_vllm_config.parallel_config
+            and draft_vllm_config is not None
+            and self.vllm_config.parallel_config is not draft_vllm_config.parallel_config
         ):
             # Use the loader's TP=1 config with the worker's own compile cache rank.
             self.vllm_config = copy.copy(self.vllm_config)
-            self.vllm_config.parallel_config = self._draft_vllm_config.parallel_config
+            self.vllm_config.parallel_config = draft_vllm_config.parallel_config
         return model
 
     def _build_attn_metadata(
