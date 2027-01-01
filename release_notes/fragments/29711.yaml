@@ -1,0 +1,4 @@
+pr: 29711
+entries:
+  - category: performance
+    text: EPLB spends less time preparing AllGather load masks in eager execution on Ascend 910B when the source buffer covers all tensor-parallel ranks. No configuration change is required.
