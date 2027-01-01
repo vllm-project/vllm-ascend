@@ -3,7 +3,7 @@
 """GLM bounded-gate contracts for the AscendC KDA operators."""
 
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
-from vllm_ascend.ops.kda import run_chunk_kda, run_recurrent_kda
+from vllm_ascend.ops.kda import FlashKDAPrefillPlan, run_chunk_kda, run_flash_kda, run_recurrent_kda
 from vllm_ascend.ops.triton.kda.output_writeback import write_recurrent_output
 
 KDA_MAX_RECURRENT_TOKENS = 8
@@ -88,11 +88,18 @@ def chunk_kda(
     dt_bias,
     lower_bound,
 ):
-    """Run prefill with CPU chunk descriptors prepared by the GDN builder."""
+    """Write final states and return any snapshots for the layer's checkpoint exporter."""
     if metadata.keep_meta is not None:
         state_indices = state_indices[metadata.keep_meta]
         has_initial_state = has_initial_state[metadata.keep_meta]
     initial_state = gather_initial_states(state, state_indices, has_initial_state).float().contiguous()
+    if isinstance(metadata, FlashKDAPrefillPlan):
+        output, final_state, saved = run_flash_kda(
+            q, k, v, raw_gate, raw_beta, initial_state, a_log, dt_bias, lower_bound, metadata
+        )
+        scatter_states(state, final_state.to(state.dtype), state_indices)
+        return output, saved
+
     cu_seqlens = metadata.cu_seqlens_host if metadata.cu_seqlens_kern is None else metadata.cu_seqlens_kern
     output, final_state = run_chunk_kda(
         q,
@@ -109,4 +116,4 @@ def chunk_kda(
         use_qk_l2norm_in_kernel=True,
     )
     scatter_states(state, final_state.to(state.dtype), state_indices)
-    return output
+    return output, None
