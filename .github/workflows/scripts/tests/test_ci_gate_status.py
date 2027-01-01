@@ -1116,6 +1116,64 @@ class TestWriteStatusCommitStatus:
         patches = [body for method, _, body in calls if method == "PATCH"]
         assert patches and all(body["status"] == "queued" for body in patches)
 
+    def test_legacy_lookup_failure_is_warned_after_status_write(self, monkeypatch, capsys):
+        calls: list[tuple[str, str]] = []
+
+        def fake_gh(url, token, body=None, method="GET"):
+            calls.append((method, url))
+            if method == "GET":
+                raise cgs.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+            return {"id": 1}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/7", "tok")
+        assert calls == [
+            ("POST", "https://api.github.com/repos/o/r/statuses/abc"),
+            (
+                "GET",
+                "https://api.github.com/repos/o/r/commits/abc/check-runs"
+                "?check_name=ci-gate&filter=all&per_page=100&page=1",
+            ),
+        ]
+        assert "::warning::could not look up legacy ci-gate check runs" in capsys.readouterr().out
+
+    def test_legacy_patch_failures_warn_and_continue(self, monkeypatch, capsys):
+        patches: list[int] = []
+
+        def make_run(run_id: int) -> dict:
+            return {
+                "id": run_id,
+                "name": "ci-gate",
+                "app": {"slug": "github-actions"},
+                "external_id": cgs.GATE_CHECK_EXTERNAL_ID,
+                "status": "in_progress",
+            }
+
+        def fake_gh(url, token, body=None, method="GET"):
+            if "/check-runs?" in url:
+                return {"check_runs": [make_run(701), make_run(702), make_run(703), make_run(704)]}
+            if method == "PATCH":
+                run_id = int(url.rsplit("/", 1)[1])
+                patches.append(run_id)
+                if run_id == 701:
+                    raise cgs.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+                if run_id == 702:
+                    raise cgs.urllib.error.HTTPError(url, 422, "Unprocessable", {}, None)
+                if run_id == 703:
+                    raise cgs.urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if run_id == 704:
+                    raise OSError("network down")
+            return {"id": 1}
+
+        monkeypatch.setattr(cgs, "gh_request", fake_gh)
+        cgs.write_status("o/r", "abc", self._verdict("failure", "bad"), "https://example/run/8", "tok")
+        assert patches == [704, 703, 702, 701]
+        out = capsys.readouterr().out
+        assert "check run 704 (network down)" in out
+        assert "check run 701 (HTTP 403)" in out
+        assert "check run 702 (HTTP 422)" in out
+        assert "check run 703" not in out
+
     def test_description_is_capped_to_the_status_limit(self, monkeypatch):
         calls: list[tuple[str, str, dict | None]] = []
 

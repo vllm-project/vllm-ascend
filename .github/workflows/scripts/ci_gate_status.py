@@ -706,7 +706,18 @@ def write_status(
         payload,
         method="POST",
     )
-    legacy = [cr for cr in find_gate_check_runs(repo, sha, token) if cr.get("status") in ("queued", "in_progress")]
+    try:
+        legacy = [
+            cr
+            for cr in find_gate_check_runs(repo, sha, token)
+            if cr.get("status") in ("queued", "in_progress")
+        ]
+    except Exception as error:  # noqa: BLE001 - the commit status is already written
+        print(
+            "::warning::could not look up legacy ci-gate check runs "
+            f"({error}); the ci-gate status still records the verdict."
+        )
+        return
     if not legacy:
         return
     output = {
@@ -734,8 +745,17 @@ def write_status(
                 method="PATCH",
             )
         except urllib.error.HTTPError as exc:
-            if exc.code not in (403, 404, 422):
-                raise
+            if exc.code == 404:
+                continue
+            print(
+                f"::warning::could not update legacy ci-gate check run {cr['id']} "
+                f"(HTTP {exc.code}); it may stay pending."
+            )
+        except Exception as error:  # noqa: BLE001 - draining is best-effort after the status write
+            print(
+                f"::warning::could not update legacy ci-gate check run {cr['id']} "
+                f"({error}); it may stay pending."
+            )
 
 
 def render_approval_status(failures: list[str]) -> list[str]:
