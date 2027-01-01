@@ -126,6 +126,34 @@ def native_plan(plan, topk):
     return plan.view(-1)[: rows * width].view(rows, width)
 
 
+def _c8_pages(flat: torch.Tensor, block: int, stride: int) -> torch.Tensor | None:
+    """Expose whole CATLASS pages without changing any resolver row IDs."""
+    rows = flat.shape[0]
+    tail = -rows % _PAGE_SIZE
+    if tail:
+        # HMA may interleave 128-row blocks at a 576-row stride. With an
+        # even block count the last valid row ends halfway through a page.
+        # The resolver never addresses the tail. Alias only existing storage
+        # in the last stride, preserving the layer's offset and logical size.
+        end = flat.storage_offset() + (rows + tail) * C8_ROW_BYTES
+        if (
+            block != _PAGE_SIZE
+            or block + tail > stride
+            or rows + tail >= 2**31
+            or end * flat.element_size() > flat.untyped_storage().nbytes()
+        ):
+            logger.warning_once(
+                "HiSparse CATLASS cannot expose a complete final page (rows=%d, block=%d, stride=%d). "
+                "Using native attention.",
+                rows,
+                block,
+                stride,
+            )
+            return None
+        flat = flat.as_strided((rows + tail, 1, C8_ROW_BYTES), flat.stride())
+    return flat.view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES)
+
+
 class QSFAGather:
     """Fuse the C8 leader's mapped Host reads, Hot writes and first-pass attention."""
 
@@ -158,10 +186,11 @@ class QSFAGather:
             return None
         # The resolver already mapped the slots across interleaved pages. Preserve
         # the physical gaps and alias the actual allocation for in-place refill.
-        flat_cache, _, _, _ = c8_storage_view(cache)
-        if flat_cache.shape[0] % _PAGE_SIZE:
+        flat_cache, block, stride, _ = c8_storage_view(cache)
+        pages = _c8_pages(flat_cache, block, stride)
+        if pages is None:
             return None
-        hot_pages = flat_cache.view(torch.uint8).view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES)
+        hot_pages = pages.view(torch.uint8)
 
         capturing = torch.npu.is_current_stream_capturing()
         if self._host_cache_ref is None or self._host_cache_ref() is not host_cache:
@@ -221,7 +250,8 @@ def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3
     ):
         return None
     flat, block, stride, capacity = c8_storage_view(cache)
-    if flat.shape[0] % _PAGE_SIZE:
+    kv = _c8_pages(flat, block, stride)
+    if kv is None:
         return None
     if not slots_are_mapped:
         slots = map_c8_physical_indices(slots, block, stride, capacity)
@@ -232,7 +262,7 @@ def _history_pages(q, cache, slots, slots_are_mapped, *, dtype=torch.float8_e4m3
     pages = slots // _PAGE_SIZE
     bases = torch.arange(0, GLM54_INDEX_TOPK * _PAGE_SIZE, _PAGE_SIZE, device=q.device, dtype=torch.int32)
     indices = bases + slots.remainder(_PAGE_SIZE)
-    return flat.view(-1, _PAGE_SIZE, 1, C8_ROW_BYTES), pages.contiguous(), indices.contiguous()
+    return kv, pages.contiguous(), indices.contiguous()
 
 
 def try_qsfa(qsfa_kernel, q, rope, cache, slots, slots_are_mapped, scale):

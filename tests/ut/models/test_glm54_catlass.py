@@ -71,6 +71,71 @@ class TestGlm54Catlass(unittest.TestCase):
         self.assertEqual(used.tolist(), [2048 * 128, 2048 * 128, 0])
         self.assertIs(impl._loop_decode_kv[1], self.slots)
 
+    def test_interleaved_partial_page_keeps_layer_offset_and_physical_slots(self):
+        # Same stride and page parity as a 40,370-block GLM-5.3 pool.
+        storage = torch.zeros(2, 576, 656, dtype=self.history.dtype)
+        cache = storage[:, 384:512]
+        slots = self.slots.clone()
+        slots[0, :5] = torch.tensor([127, 128, 255, -1, 128])
+        kv, pages, indices = catlass._history_pages(self.query, cache, slots, False)
+        self.assertEqual(kv.shape, (6, 128, 1, 656))
+        self.assertEqual(kv.data_ptr(), cache.data_ptr())
+        self.assertEqual(pages[0, :5].tolist(), [0, 4, 5, -1, 4])
+        self.assertEqual(indices[0, :5].tolist(), [127, 192, 319, 511, 576])
+        self.assertEqual(kv[5, 63].data_ptr(), cache[1, 127].data_ptr())
+        self.assertEqual(cache.shape, (2, 128, 656))
+
+    def test_hma_page_count_does_not_change_dispatch(self):
+        for blocks in (40369, 40370, 40371):
+            slab = torch.empty(blocks, 576, 656, dtype=self.history.dtype, device="meta")
+            for offset in (0, 128, 256, 384):
+                cache = slab[:, offset : offset + 128]
+                flat, block, stride, capacity = catlass.c8_storage_view(cache)
+                pages = catlass._c8_pages(flat, block, stride)
+                self.assertIsNotNone(pages)
+                self.assertEqual(pages.storage_offset(), cache.storage_offset())
+                self.assertEqual(capacity, blocks * 128)
+                self.assertEqual(pages.shape[0], ((blocks - 1) * 576 + 127) // 128 + 1)
+
+    def test_last_token_mapping_is_independent_of_sequence_length(self):
+        for length in (4096, 16384, 65536, 131072, 1048576 - 1024, 1048576):
+            for delta in (-1, 0, 1):
+                last = length + delta - 1
+                blocks = last // 128 + 1
+                slab = torch.empty(blocks, 576, 656, dtype=self.history.dtype, device="meta")
+                cache = slab[:, 384:512]
+                slots = self.slots.clone()
+                slots[0, :4] = torch.tensor([0, last, -1, blocks * 128])
+                flat, block, stride, capacity = catlass.c8_storage_view(cache)
+                kv = catlass._c8_pages(flat, block, stride)
+                mapped = catlass.map_c8_physical_indices(slots, block, stride, capacity)
+                row = mapped[0, 1].item()
+                self.assertEqual(row, (last // 128) * 576 + last % 128)
+                self.assertLess(row, kv.shape[0] * 128)
+                self.assertEqual(mapped[0, 2:4].tolist(), [-1, -1])
+
+    @patch.object(catlass, "_supported_query", return_value=True)
+    def test_gather_and_paged_require_backed_final_page(self, _):
+        launch = Mock(return_value=self.query)
+        gather = catlass.QSFAGather(launch)
+        plan = torch.zeros(3, catlass.gather_plan_width(2048), dtype=torch.int32)
+        host = torch.zeros(256, 1, 656, dtype=self.history.dtype)
+        with patch.object(catlass.torch, "npu", create=True) as npu:
+            npu.is_current_stream_capturing.return_value = False
+            for offset in (384, 385):
+                storage = torch.zeros(2, 576, 656, dtype=self.history.dtype)
+                cache = storage[:, offset : offset + 128]
+                result = gather(self.query, self.rope, cache, self.slots, plan, host, 0.125)
+                history = catlass._history_pages(self.query, cache, self.slots, True)
+                if offset == 384:
+                    self.assertIsNotNone(result)
+                    self.assertEqual(launch.call_args.args[3].data_ptr(), cache.data_ptr())
+                    self.assertEqual(history[0].data_ptr(), cache.data_ptr())
+                else:
+                    self.assertIsNone(result)
+                    self.assertIsNone(history)
+        launch.assert_called_once()
+
     def test_refill_selection_is_batch_local(self):
         impl = Glm54HiSparseImpl.__new__(Glm54HiSparseImpl)
         impl.index_group_index = 0
